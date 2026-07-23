@@ -209,6 +209,13 @@ windows-sys = "0.61.2"
 loom = { version = "0.7" }
 shuttle = { version = "0.8.1" }
 
+# Without optimizations the compiler gives each local value its own stack
+# slot, so a stack frame can be 40 times larger than in a release build, and
+# a deeply nested query overflows the stack. opt-level 1 reuses stack slots.
+# Debug assertions, overflow checks and debug information stay on.
+[profile.dev]
+opt-level = 1
+
 # Proc macros run inside rustc each time that a crate that uses them compiles.
 # For example, #[turso_macros::test] runs on more than 800 functions in each
 # rebuild of tests/integration. Proc macros spend most of their time in syn,
@@ -228,8 +235,9 @@ opt-level = 3
 [profile.dev.package.similar]
 opt-level = 3
 
-# CI runs the simulator built with this profile. A simulation runs about ten
-# times faster than with the dev profile, and a rebuild after a change to
+# CI runs the simulator built with this profile. It has the opt-level of the
+# dev profile and less debug information. A simulation runs about ten times
+# faster than without optimizations, and a rebuild after a change to
 # turso_core takes about twice as long. opt-level 2 runs no faster than 1.
 # Debug assertions and overflow checks stay on, as in dev.
 [profile.simulator]
