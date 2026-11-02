@@ -112,6 +112,7 @@ impl AvailableIndexes {
                     resolver.with_schema(jt.namespace.database_id, |schema| {
                         schema
                             .indices_including_backing(jt.namespace.id, &jt.table.legacy_name_ref())
+                            .filter(|index| !index.has_unknown_collation())
                             .cloned()
                             .collect()
                     });
@@ -2651,6 +2652,7 @@ fn where_term_rejects_null_row(
 /// Enforce INDEXED BY / NOT INDEXED hints by validating index existence and
 /// filtering constraint candidates accordingly.
 fn enforce_indexed_by_hints(
+    resolver: &Resolver,
     table_references: &TableReferences,
     available_indexes: &AvailableIndexes,
     where_clause: &[WhereTerm],
@@ -2683,6 +2685,15 @@ fn enforce_indexed_by_hints(
                     idx_name,
                 );
                 let Some(forced_index) = forced_index else {
+                    let skipped_for_unknown_collation =
+                        resolver.with_schema(table_ref.namespace.database_id, |schema| {
+                            schema
+                                .get_index(table_ref.namespace.id, table_ref.table.name(), idx_name)
+                                .is_some_and(|index| index.has_unknown_collation())
+                        });
+                    if skipped_for_unknown_collation {
+                        crate::bail_parse_error!("no query solution");
+                    }
                     crate::bail_parse_error!("no such index: {}", idx_name);
                 };
                 // A partial index can omit rows that a later RIGHT or FULL JOIN must keep.
@@ -3010,6 +3021,7 @@ fn find_table_access_plan(
     // a null-rejecting WHERE term can turn a LEFT JOIN into an INNER JOIN and
     // then safely prove a forced partial index.
     enforce_indexed_by_hints(
+        resolver,
         table_references,
         available_indexes,
         where_clause,

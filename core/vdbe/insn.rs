@@ -2819,29 +2819,33 @@ impl Insn {
     /// The collations this instruction compares values with.
     #[cfg(feature = "test_helper")]
     pub(crate) fn collations(&self) -> Vec<CollationSeq> {
+        let mut collations = Vec::new();
+        self.for_each_collation(|collation| collations.push(collation.clone()));
+        collations
+    }
+
+    /// Calls `f` with each collation this instruction compares values with.
+    pub(crate) fn for_each_collation(&self, mut f: impl FnMut(&CollationSeq)) {
         match self {
             Insn::Eq { collation, .. }
             | Insn::Ne { collation, .. }
             | Insn::Lt { collation, .. }
             | Insn::Le { collation, .. }
             | Insn::Gt { collation, .. }
-            | Insn::Ge { collation, .. } => vec![collation.clone()],
-            Insn::Compare { key_info, .. } => {
-                key_info.iter().map(|key| key.collation.clone()).collect()
-            }
+            | Insn::Ge { collation, .. } => f(collation),
+            Insn::Compare { key_info, .. } => key_info.iter().for_each(|key| f(&key.collation)),
             Insn::SorterOpen { data } => data
                 .order_collations_nulls
                 .iter()
-                .map(|(_, collation, _)| collation.clone())
-                .collect(),
-            Insn::AggStep { data } => vec![data.collation.clone()],
+                .for_each(|(_, collation, _)| f(collation)),
+            Insn::AggStep { data } => f(&data.collation),
             Insn::AggFinal { collation, .. } | Insn::AggValue { collation, .. } => {
-                collation.iter().cloned().collect()
+                collation.iter().for_each(&mut f)
             }
-            Insn::HashBuild { data } => data.collations.clone(),
-            Insn::HashDistinct { data } => data.collations.clone(),
-            Insn::Function { func, .. } => vec![func.collation.clone()],
-            _ => Vec::new(),
+            Insn::HashBuild { data } => data.collations.iter().for_each(&mut f),
+            Insn::HashDistinct { data } => data.collations.iter().for_each(&mut f),
+            Insn::Function { func, .. } => f(&func.collation),
+            _ => {}
         }
     }
 
