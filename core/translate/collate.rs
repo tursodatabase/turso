@@ -1,6 +1,6 @@
 use std::{borrow::Borrow, cmp::Ordering, collections::HashMap, hash::Hasher, str::FromStr as _};
 
-use crate::ast::{self, Expr, UnaryOperator};
+use crate::ast::{self, Expr, Literal, UnaryOperator};
 use crate::dialect::{
     CastContext, Dialect, DialectOrdering, KeyRequirement, OperandType, OperatorChoice, Untyped,
 };
@@ -60,7 +60,20 @@ pub enum TextCollation {
     /// number in [CUSTOM_COLLATIONS]. Two registrations of the same name get
     /// different numbers.
     Custom(u32),
+    /// A collation that the schema names but that is neither built in nor a
+    /// locale, by its number in [UNKNOWN_COLLATIONS]. The schema is shared by
+    /// all connections, so it cannot know whether a connection registered the
+    /// name. A statement that needs the collation looks the name up on its
+    /// connection (see [CatalogContext::resolve_schema_collation]) and fails
+    /// with `no such collation sequence` when it is not registered, as in
+    /// SQLite. Nothing compares with this collation.
+    Unknown(u32),
 }
+
+/// The names of [TextCollation::Unknown] collations, by their number. Names are
+/// never removed, so a number stays valid for the life of the process.
+static UNKNOWN_COLLATIONS: LazyLock<RwLock<Vec<String>>> =
+    LazyLock::new(|| RwLock::new(Vec::new()));
 
 /// Every registered custom collation, by its number in [CollationSeq::Custom].
 /// Comparing with a custom collation looks up its callback here, so the
@@ -100,6 +113,11 @@ impl CollationSeq {
     #[inline]
     pub(crate) const fn is_custom(&self) -> bool {
         matches!(self, Self::Text(TextCollation::Custom(_)))
+    }
+
+    #[inline]
+    pub(crate) const fn is_unknown(&self) -> bool {
+        matches!(self, Self::Text(TextCollation::Unknown(_)))
     }
 
     /// Whether values can be hashed so that values this collation calls equal
@@ -264,6 +282,33 @@ impl TextCollation {
             .map(Self::Locale)
     }
 
+    /// The collation that a column, index or constraint definition in the
+    /// schema names. A name that is neither built in nor a locale is
+    /// [Self::Unknown], so a database whose schema uses a collation this
+    /// connection has not registered still opens.
+    pub(crate) fn from_schema(collation: &str) -> Self {
+        Self::new(collation).unwrap_or_else(|_| Self::unknown(collation))
+    }
+
+    fn unknown(collation: &str) -> Self {
+        if let Some(number) = UNKNOWN_COLLATIONS
+            .read()
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(collation))
+        {
+            return Self::Unknown(number as u32);
+        }
+        let mut names = UNKNOWN_COLLATIONS.write();
+        if let Some(number) = names
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(collation))
+        {
+            return Self::Unknown(number as u32);
+        }
+        names.push(collation.to_string());
+        Self::Unknown((names.len() - 1) as u32)
+    }
+
     pub fn name(self) -> String {
         match self {
             Self::Binary => "Binary".to_string(),
@@ -271,6 +316,7 @@ impl TextCollation {
             Self::Rtrim => "RTrim".to_string(),
             Self::Locale(id) => LocaleCollationRegistry::global().name(id),
             Self::Custom(number) => custom_collation(number).name.clone(),
+            Self::Unknown(number) => UNKNOWN_COLLATIONS.read()[number as usize].clone(),
         }
     }
 
@@ -292,6 +338,9 @@ impl TextCollation {
             Self::Custom(_) => {
                 unreachable!("hash tables reject collations that cannot hash (see can_hash)")
             }
+            Self::Unknown(_) => {
+                unreachable!("a statement resolves an unknown collation before it compares")
+            }
         }
     }
 
@@ -303,6 +352,9 @@ impl TextCollation {
             Self::Rtrim => rtrim_cmp(lhs, rhs),
             Self::Locale(id) => LocaleCollationRegistry::global().compare(id, lhs, rhs),
             Self::Custom(number) => custom_collation(number).compare(lhs, rhs),
+            Self::Unknown(_) => {
+                unreachable!("a statement resolves an unknown collation before it compares")
+            }
         }
     }
 }
@@ -511,18 +563,35 @@ fn text_comparison_collation(
 ) -> Result<CollationSeq> {
     let catalog = lhs_context.catalog();
     let collation = if has_collate_operator(lhs) {
-        expr_collation_if_any(lhs, lhs_context, catalog)?
+        schema_collation_if_any(lhs, lhs_context, catalog)?
     } else if has_collate_operator(rhs) {
-        expr_collation_if_any(rhs, rhs_context, catalog)?
+        schema_collation_if_any(rhs, rhs_context, catalog)?
     } else {
-        match expr_collation_if_any(lhs, lhs_context, catalog)? {
+        match schema_collation_if_any(lhs, lhs_context, catalog)? {
             Some(collation) => Some(collation),
-            None => expr_collation_if_any(rhs, rhs_context, catalog)?,
+            None => schema_collation_if_any(rhs, rhs_context, catalog)?,
         }
     };
-    Ok(CollationSeq::Text(
-        collation.unwrap_or(TextCollation::Binary),
-    ))
+    let collation = match collation {
+        // A comparison with NULL gives NULL, or for IS a test for NULL,
+        // whatever the collation, so it does not need the connection to
+        // register one. SQLite only skips the lookup for `x IS NULL`, and
+        // rejects `x = NULL`.
+        Some(TextCollation::Unknown(_)) if is_null_literal(lhs) || is_null_literal(rhs) => {
+            TextCollation::Binary
+        }
+        Some(collation) => catalog.resolve_schema_collation(collation)?,
+        None => TextCollation::Binary,
+    };
+    Ok(CollationSeq::Text(collation))
+}
+
+fn is_null_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(Literal::Null) => true,
+        Expr::Parenthesized(exprs) => exprs.len() == 1 && is_null_literal(&exprs[0]),
+        _ => false,
+    }
 }
 
 /// [comparison_collation_across_queries] for `x IN (SELECT ...)`, where the
@@ -680,17 +749,28 @@ pub(super) fn compound_column_collation(
     if let Some(collation) = engine_order_of_typed_keys(values.clone(), KeyRequirement::Equality)? {
         return Ok(collation);
     }
-    check_comparable_types(
-        resolver.catalog.dialect.as_ref(),
-        values
-            .clone()
-            .map(|(expr, context)| (type_of(expr, &context.type_env()), context.schema())),
-    )?;
+    check_compound_column_types(arms, column, resolver)?;
     if let Some(ordering) = common_type_ordering(values)? {
         return Ok(CollationSeq::Type(ordering));
     }
     first_text_collation(compound_result_column_exprs(arms, column, resolver))
         .map(CollationSeq::Text)
+}
+
+/// Checks that the values of column `column` of a compound SELECT compare, in
+/// every SELECT in `arms` and every row of a VALUES list. A compound SELECT
+/// that never compares its rows also needs the check, because its result
+/// column has one type.
+pub(super) fn check_compound_column_types(
+    arms: &[&SelectPlan],
+    column: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    check_comparable_types(
+        resolver.catalog.dialect.as_ref(),
+        compound_column_exprs(arms, column, resolver)
+            .map(|(expr, context)| (type_of(expr, &context.type_env()), context.schema())),
+    )
 }
 
 /// The type that the dialect gives `inputs` together: the common type of the
@@ -1866,6 +1946,18 @@ fn expr_collation_if_any(
     metadata: &impl ExprProperties,
     catalog: &CatalogContext<'_>,
 ) -> Result<Option<TextCollation>> {
+    schema_collation_if_any(expr, metadata, catalog)?
+        .map(|collation| catalog.resolve_schema_collation(collation))
+        .transpose()
+}
+
+/// [expr_collation_if_any] before an [TextCollation::Unknown] collation of a
+/// column is looked up on the connection.
+fn schema_collation_if_any(
+    expr: &Expr,
+    metadata: &impl ExprProperties,
+    catalog: &CatalogContext<'_>,
+) -> Result<Option<TextCollation>> {
     match expr {
         Expr::Column {
             table,
@@ -1889,14 +1981,14 @@ fn expr_collation_if_any(
             let first_column = columns
                 .first()
                 .expect("a merged column must have at least two source columns");
-            expr_collation_if_any(first_column, metadata, catalog)
+            schema_collation_if_any(first_column, metadata, catalog)
         }
         Expr::Cast { expr, .. } | Expr::Unary(UnaryOperator::Positive, expr) => {
-            expr_collation_if_any(expr, metadata, catalog)
+            schema_collation_if_any(expr, metadata, catalog)
         }
         Expr::Parenthesized(exprs) => {
             let first = exprs.first().expect("parentheses must hold an expression");
-            expr_collation_if_any(first, metadata, catalog)
+            schema_collation_if_any(first, metadata, catalog)
         }
         Expr::Collate(_, name) => Ok(Some(catalog.resolve_collation(name.as_str())?)),
         _ => {
@@ -1907,7 +1999,7 @@ fn expr_collation_if_any(
                 }
             });
             match operand_with_collate {
-                Some(operand) => expr_collation_if_any(operand, metadata, catalog),
+                Some(operand) => schema_collation_if_any(operand, metadata, catalog),
                 None => Ok(None),
             }
         }

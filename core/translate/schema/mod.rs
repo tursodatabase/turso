@@ -702,12 +702,7 @@ fn validate(
                     // In a typed dialect, the typer reads the collation with the column's type.
                     ast::ColumnConstraint::Collate { .. } if binder.typing.has_typer() => {}
                     ast::ColumnConstraint::Collate { collation_name } => {
-                        let collation = resolver.resolve_collation(collation_name.as_str())?;
-                        if collation.is_custom() {
-                            bail_parse_error!(
-                                "custom collations are not supported in schema definitions"
-                            );
-                        }
+                        validate_collation(collation_name.as_str(), resolver)?;
                     }
                     _ => {}
                 }
@@ -726,6 +721,18 @@ fn validate(
                 }
             }
         }
+        for constraint in constraints {
+            if let ast::TableConstraint::PrimaryKey { columns, .. }
+            | ast::TableConstraint::Unique { columns, .. } = &constraint.constraint
+            {
+                for column in columns {
+                    if let ast::Expr::Collate(_, collation_name) = column.expr.as_ref() {
+                        validate_collation(collation_name.as_str(), resolver)?;
+                    }
+                }
+            }
+        }
+
         let is_strict = options.contains_strict();
 
         for c in columns {
@@ -1369,6 +1376,14 @@ pub(super) fn check_column_type(
             expected,
             provided
         );
+    }
+    Ok(())
+}
+
+fn validate_collation(name: &str, resolver: &CatalogContext) -> Result<()> {
+    let collation = resolver.resolve_collation(name)?;
+    if collation.is_custom() {
+        bail_parse_error!("custom collations are not supported in schema definitions");
     }
     Ok(())
 }
