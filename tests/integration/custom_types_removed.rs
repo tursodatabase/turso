@@ -13,6 +13,15 @@ impl Dialect for CustomTypesDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
+    fn resolve_sql_function(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
+        Ok(None)
+    }
+
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
         false
     }

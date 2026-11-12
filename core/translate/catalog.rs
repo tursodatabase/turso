@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 use crate::ast;
@@ -9,9 +10,10 @@ use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::Schema;
 use crate::sync::Arc;
 use crate::util::normalize_ident;
-use crate::{DatabaseCatalog, LimboError, Result, RwLock, SymbolTable};
+use crate::{AggregateClause, DatabaseCatalog, LimboError, Result, RwLock, SymbolTable};
 
 use super::collate::TextCollation;
+use super::insert::expr_contains_subquery;
 use super::plan::BitSet;
 
 pub(crate) struct CatalogContext<'a> {
@@ -44,6 +46,31 @@ pub(crate) struct CatalogContext<'a> {
     /// The first one is where CREATE puts an object whose name has no
     /// qualifier.
     search_order: Vec<NamespaceRef>,
+}
+
+/// How deep the expression that takes the place of a call may be, counted in
+/// expressions that hold one another, from the call down. The code that
+/// compiles an expression calls itself for each level, so a deeper
+/// expression would run out of stack: a debug build with a 2 MiB stack does
+/// at a depth between 360 and 400. A function whose body calls the
+/// function again would otherwise be inlined forever.
+const MAX_INLINE_DEPTH: usize = 128;
+
+/// How many calls of SQL functions are inlined in place of one call of a
+/// statement. Each call that a body makes more than once multiplies the
+/// size of the expression, so a short chain of functions could make an
+/// expression too large to compile.
+const MAX_INLINED_CALLS: usize = 1000;
+
+/// The clauses of a function call that only an aggregate or a window
+/// function takes.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct AggregateClauses {
+    pub distinct: bool,
+    pub order_by: bool,
+    pub within_group: bool,
+    pub filter: bool,
+    pub over: bool,
 }
 
 /// Context for restricting table resolution while compiling the body of a
@@ -183,6 +210,225 @@ impl<'a> CatalogContext<'a> {
                 .symbol_table
                 .resolve_function(func_name, arg_count)
                 .map(Func::External)),
+        }
+    }
+
+    /// The expression that the engine compiles in place of a call of
+    /// function `name` with `args`, or None when the call is not of an SQL
+    /// function: it is of a built-in function, an extension function, or no
+    /// function at all. A function of the dialect's own comes first, then an
+    /// SQL function, then an extension function, so callers ask for the
+    /// expression before they look the name up. The calls of SQL functions
+    /// inside the expression are inlined too, but not the ones inside the
+    /// subqueries of `args`, which are compiled on their own.
+    pub(crate) fn inline_function_call(
+        &self,
+        name: &str,
+        args: &[Box<ast::Expr>],
+        clauses: AggregateClauses,
+    ) -> Result<Option<ast::Expr>> {
+        let mut inlined_calls = 1;
+        let Some(mut inlined) =
+            self.inline_one_function_call(name, args, clauses, name, 0, &mut inlined_calls)?
+        else {
+            return Ok(None);
+        };
+        self.inline_function_calls_in(&mut inlined, name, 1, &mut inlined_calls)?;
+        Ok(Some(inlined))
+    }
+
+    /// Inlines the calls of SQL functions in `expr`. `expr` is a part of
+    /// the expression that takes the place of a call of function
+    /// `called`, `depth` levels below that call, and `inlined_calls` counts
+    /// the calls inlined for it.
+    fn inline_function_calls_in(
+        &self,
+        expr: &mut ast::Expr,
+        called: &str,
+        depth: usize,
+        inlined_calls: &mut usize,
+    ) -> Result<()> {
+        use crate::translate::expr::{walk_expr_mut, WalkControl};
+
+        if depth > MAX_INLINE_DEPTH {
+            return Err(LimboError::NotSupported(format!(
+                "function {called} stands for an expression that is nested more than \
+                 {MAX_INLINE_DEPTH} levels deep, which is not supported"
+            )));
+        }
+        if let ast::Expr::FunctionCall { name, args, .. } = &*expr {
+            let clauses = AggregateClauses::of(expr);
+            if let Some(inlined) = self.inline_one_function_call(
+                name.as_str(),
+                args,
+                clauses,
+                called,
+                depth,
+                inlined_calls,
+            )? {
+                count_inlined_calls(inlined_calls, 1, called)?;
+                *expr = ast::Expr::Parenthesized(vec![Box::new(inlined)]);
+            }
+        }
+        // The walk gives `expr` first and then each expression that `expr`
+        // holds. Each of those is inlined with its own depth, so the walk
+        // does not go into it.
+        let mut is_expr_itself = true;
+        walk_expr_mut(expr, &mut |inner| {
+            if std::mem::take(&mut is_expr_itself) {
+                return Ok(WalkControl::Continue);
+            }
+            self.inline_function_calls_in(inner, called, depth + 1, inlined_calls)?;
+            Ok(WalkControl::SkipChildren)
+        })?;
+        Ok(())
+    }
+
+    /// The body of the SQL function that a call of `name` with `args`
+    /// calls, with `args` in place of the parameters and the calls inside it
+    /// as the dialect wrote them. None when the call is not of an SQL
+    /// function. The call is a part of the expression that takes the place
+    /// of a call of function `called`, `depth` levels below that call, and
+    /// `inlined_calls` counts the calls inlined for it.
+    fn inline_one_function_call(
+        &self,
+        name: &str,
+        args: &[Box<ast::Expr>],
+        clauses: AggregateClauses,
+        called: &str,
+        depth: usize,
+        inlined_calls: &mut usize,
+    ) -> Result<Option<ast::Expr>> {
+        let Some(function) = self.resolve_sql_function(name, args.len())? else {
+            return Ok(None);
+        };
+        clauses.check_scalar_function(name)?;
+        let mut body = function.body;
+        let uses = parameter_uses(&body, args.len())?;
+        // The argument that takes the place of each parameter. One that the
+        // body reads more than once is a copy with its calls inlined.
+        let mut substitutes: Vec<Cow<'_, ast::Expr>> = Vec::with_capacity(args.len());
+        for (position, arg) in args.iter().enumerate() {
+            let is_literal = match &**arg {
+                ast::Expr::Literal(_) | ast::Expr::Parameter(_) => true,
+                ast::Expr::Unary(ast::UnaryOperator::Negative, operand) => {
+                    matches!(**operand, ast::Expr::Literal(ast::Literal::Numeric(_)))
+                }
+                _ => false,
+            };
+            // An argument for a parameter that the body does not read is
+            // left out, so it is never compiled: an error in it is not
+            // reported, and an aggregate in it does not make the calling
+            // query an aggregate query, as both happen when the function is
+            // called. A literal or a parameter of the calling statement has
+            // neither.
+            if uses[position] == 0 && !is_literal {
+                return Err(LimboError::NotSupported(format!(
+                    "an argument of function {name} that is not a literal for parameter {}, \
+                     which its body does not read is not supported",
+                    position + 1
+                )));
+            }
+            if uses[position] <= 1 {
+                substitutes.push(Cow::Borrowed(&**arg));
+                continue;
+            }
+            // The body computes the argument once for each time it reads
+            // the parameter, where a call of the function would compute it
+            // once. That is the same value unless the argument is volatile,
+            // so a call with such an argument is not inlined. The calls of
+            // SQL functions in the argument are inlined first, so what such
+            // a function computes decides and not how it is declared. The
+            // limits on inlining then also end the look at functions that
+            // call each other.
+            let calls_before = *inlined_calls;
+            let mut inlined = (**arg).clone();
+            self.inline_function_calls_in(&mut inlined, called, depth + 1, inlined_calls)?;
+            if self.can_give_another_value(&inlined)? {
+                return Err(LimboError::NotSupported(format!(
+                    "function {name} reads parameter {} more than once, and an argument \
+                     for it that can give a different value each time it is computed is \
+                     not supported",
+                    position + 1
+                )));
+            }
+            // Each further copy of the argument has the same calls.
+            let calls_in_argument = *inlined_calls - calls_before;
+            count_inlined_calls(
+                inlined_calls,
+                (uses[position] - 1).saturating_mul(calls_in_argument),
+                called,
+            )?;
+            substitutes.push(Cow::Owned(inlined));
+        }
+        substitute_arguments(&mut body, &substitutes)?;
+        Ok(Some(body))
+    }
+
+    /// Whether computing `expr` twice in one statement can give two values:
+    /// it has a subquery, which is not looked into, or calls a function that
+    /// changes within a statement.
+    fn can_give_another_value(&self, expr: &ast::Expr) -> Result<bool> {
+        use crate::translate::expr::{expr_contains_function, is_volatile_function};
+
+        Ok(expr_contains_subquery(expr)
+            || expr_contains_function(expr, self, |func| {
+                is_volatile_function(func, self.dialect.as_ref())
+            })?)
+    }
+
+    /// Fails when a call of `name` with `argument_count` arguments calls an
+    /// SQL function, for `place`, such as "an index", which keeps the values
+    /// that the call computes. They would be computed with the function as
+    /// it is defined now, and would not match a later definition of it.
+    pub(crate) fn refuse_sql_function_call(
+        &self,
+        name: &str,
+        argument_count: usize,
+        place: &str,
+    ) -> Result<()> {
+        if self.resolve_sql_function(name, argument_count)?.is_none() {
+            return Ok(());
+        }
+        Err(LimboError::NotSupported(format!(
+            "function {name} is not supported in {place}"
+        )))
+    }
+
+    /// The SQL function that a call of `name` with `argument_count`
+    /// arguments calls, or None when the call is of a built-in function, an
+    /// extension function, or no function at all.
+    fn resolve_sql_function(
+        &self,
+        name: &str,
+        argument_count: usize,
+    ) -> Result<Option<crate::dialect::SqlFunction>> {
+        // A name with the wrong number of arguments for a built-in function
+        // is still that function's name.
+        if !matches!(
+            self.dialect.resolve_function(name, argument_count),
+            Ok(None)
+        ) {
+            return Ok(None);
+        }
+        let function =
+            self.dialect
+                .resolve_sql_function(&self.function_scope(), name, argument_count)?;
+        if let Some(function) = &function {
+            crate::turso_assert!(
+                !expr_contains_subquery(&function.body),
+                "the body of an SQL function has a subquery"
+            );
+        }
+        Ok(function)
+    }
+
+    /// What the dialect looks its own functions up in.
+    fn function_scope(&self) -> crate::dialect::FunctionScope<'_> {
+        crate::dialect::FunctionScope {
+            schema: self.schema,
+            qualifiers: self.qualifiers,
+            search_order: &self.search_order,
         }
     }
 
@@ -617,4 +863,109 @@ impl<'a> CatalogContext<'a> {
     pub(crate) fn name_of_namespace(&self, namespace: NamespaceRef) -> Option<String> {
         self.qualifiers.name_of(namespace)
     }
+}
+
+impl AggregateClauses {
+    /// The clauses of `call`, which is a function call.
+    pub(crate) fn of(call: &ast::Expr) -> Self {
+        let ast::Expr::FunctionCall {
+            distinctness,
+            order_by,
+            within_group,
+            filter_over,
+            ..
+        } = call
+        else {
+            panic!("AggregateClauses::of expects a function call, got {call:?}");
+        };
+        Self::new(distinctness, order_by, within_group, filter_over)
+    }
+
+    /// The clauses of a function call with these parts.
+    pub(crate) fn new(
+        distinctness: &Option<ast::Distinctness>,
+        order_by: &[ast::SortedColumn],
+        within_group: &[ast::SortedColumn],
+        filter_over: &ast::FunctionTail,
+    ) -> Self {
+        Self {
+            distinct: distinctness.is_some(),
+            order_by: !order_by.is_empty(),
+            within_group: !within_group.is_empty(),
+            filter: filter_over.filter_clause.is_some(),
+            over: filter_over.over_clause.is_some(),
+        }
+    }
+
+    /// Fails when the call of scalar function `name` has one of the clauses.
+    /// ORDER BY, OVER and FILTER are reported as on a call of a built-in
+    /// scalar function.
+    fn check_scalar_function(self, name: &str) -> Result<()> {
+        let clause = if self.distinct {
+            Some(AggregateClause::Distinct)
+        } else if self.within_group {
+            Some(AggregateClause::WithinGroup)
+        } else {
+            super::expr::refused_clause(true, self.filter, self.over, self.order_by)
+        };
+        clause.map_or(Ok(()), |clause| {
+            Err(LimboError::InvalidFunctionType {
+                name: name.to_string(),
+                clause,
+            })
+        })
+    }
+}
+
+/// Adds `calls` to `inlined_calls`, the calls of SQL functions inlined for
+/// a call of function `called`, and fails when they are too many.
+fn count_inlined_calls(inlined_calls: &mut usize, calls: usize, called: &str) -> Result<()> {
+    *inlined_calls = inlined_calls.saturating_add(calls);
+    if *inlined_calls > MAX_INLINED_CALLS {
+        return Err(LimboError::NotSupported(format!(
+            "function {called} stands for an expression with more than \
+             {MAX_INLINED_CALLS} calls of functions that are inlined, \
+             which is not supported"
+        )));
+    }
+    Ok(())
+}
+
+/// How many times `body`, the body of an SQL function with
+/// `parameter_count` parameters, reads each parameter.
+fn parameter_uses(body: &ast::Expr, parameter_count: usize) -> Result<Vec<usize>> {
+    use crate::translate::expr::{walk_expr, WalkControl};
+
+    let mut uses = vec![0usize; parameter_count];
+    walk_expr(body, &mut |expr: &ast::Expr| {
+        if let ast::Expr::Parameter(parameter) = expr {
+            let position = parameter.index.get() as usize - 1;
+            crate::turso_assert!(
+                position < parameter_count,
+                "the body of an SQL function reads a parameter that the function does not have"
+            );
+            uses[position] += 1;
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(uses)
+}
+
+/// Replaces each parameter in `body`, the body of an SQL function, by its
+/// argument of `args`.
+fn substitute_arguments(body: &mut ast::Expr, args: &[Cow<'_, ast::Expr>]) -> Result<()> {
+    use crate::translate::expr::{walk_expr_mut, WalkControl};
+
+    walk_expr_mut(body, &mut |expr| {
+        let ast::Expr::Parameter(parameter) = expr else {
+            return Ok(WalkControl::Continue);
+        };
+        *expr = args[parameter.index.get() as usize - 1]
+            .clone()
+            .into_owned();
+        // A variable inside the argument is a parameter of the calling
+        // statement, not of the function.
+        Ok(WalkControl::SkipChildren)
+    })?;
+    Ok(())
 }

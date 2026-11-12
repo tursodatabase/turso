@@ -37,10 +37,10 @@ pub use catalog::{
 };
 pub use checks::DialectChecks;
 
-use crate::ast::{self, Cmd, CreateTableBody, IdentityKind, Privilege, QualifiedName, Stmt};
+use crate::ast::{self, Cmd, CreateTableBody, Expr, IdentityKind, Privilege, QualifiedName, Stmt};
 use crate::{
     function::ScalarFunc,
-    namespace::NamespaceId,
+    namespace::{NamespaceId, NamespaceRef, Qualifiers},
     schema::{BTreeTable, Schema, SchemaBuilder, TypeDef},
     security::{policy::RowPolicy, roles::RoleId},
     vdbe::Register,
@@ -52,6 +52,32 @@ use std::{cell::Cell, ops::Range, sync::Arc};
 /// Prefix the PostgreSQL frontend puts before the `CREATE TABLE` text it
 /// stores in `sqlite_schema`.
 pub const POSTGRES_TABLE_SQL_PREFIX: &str = "/* turso_frontend:postgres */ ";
+
+/// What a dialect looks its own functions up in when a statement calls one.
+pub struct FunctionScope<'a> {
+    pub schema: &'a Schema,
+    /// The names that can qualify a function name, with their namespaces.
+    pub qualifiers: &'a Qualifiers,
+    /// The namespaces that a function name without a qualifier is looked up
+    /// in, in order.
+    pub search_order: &'a [NamespaceRef],
+}
+
+/// A function that a user defined with an SQL expression, as a dialect
+/// finds it for a call. The engine does not call such a function: it
+/// compiles the body in place of the call, with the arguments in place of
+/// the parameters, so the optimizer sees what the function computes.
+pub struct SqlFunction {
+    /// The expression that a call computes. The variable with the number n
+    /// in it is parameter n of the function. The dialect puts in it the
+    /// conversions that a parameter or the result needs.
+    ///
+    /// The body has no subquery. The engine compiles it in places that
+    /// cannot run a subquery, such as a CHECK constraint, and it would
+    /// compute the subquery by the rules of the statement that has the
+    /// call, not as a query of the function.
+    pub body: Expr,
+}
 
 /// What a scalar function may read besides its arguments.
 pub struct ScalarFuncContext<'a> {
@@ -337,6 +363,18 @@ pub trait Dialect: Send + Sync + 'static {
     ) -> Result<Value> {
         Err(LimboError::ParseError(format!("no such function: {name}")))
     }
+
+    /// The SQL function that a call of `name` with `argument_count`
+    /// arguments calls, or None when the dialect has no such function. A
+    /// dialect uses it for functions that users define with an SQL
+    /// expression. Consulted for a name that [`Dialect::resolve_function`]
+    /// does not resolve, before extension functions.
+    fn resolve_sql_function(
+        &self,
+        scope: &FunctionScope<'_>,
+        name: &str,
+        argument_count: usize,
+    ) -> Result<Option<SqlFunction>>;
 
     /// Whether this dialect needs the custom-type machinery (ENCODE,
     /// affinity metadata) regardless of the experimental database flag.

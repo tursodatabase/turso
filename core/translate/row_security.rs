@@ -845,6 +845,11 @@ fn prepare_policy_expr(
                 filter_over,
                 schema_expr: _schema_expr,
             } => {
+                // The checks here are of the condition as it is stored. The
+                // expression that takes the place of a call is not checked.
+                resolver
+                    .catalog
+                    .refuse_sql_function_call(name.as_str(), args.len(), "a policy")?;
                 check_policy_function(name.as_str(), args.len(), resolver)?;
                 // Reject FILTER, OVER and ORDER BY on a scalar function now. Otherwise
                 // CREATE POLICY succeeds and every later statement on the table fails.
@@ -992,6 +997,15 @@ mod tests {
     impl Dialect for RowSecurityInSchemasWithState {
         fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
             crate::schema::ident::SqliteIdentRules::get()
+        }
+
+        fn resolve_sql_function(
+            &self,
+            _scope: &crate::dialect::FunctionScope<'_>,
+            _name: &str,
+            _argument_count: usize,
+        ) -> crate::Result<Option<crate::dialect::SqlFunction>> {
+            Ok(None)
         }
 
         fn is_stable_function(&self, _func: &crate::function::Func) -> bool {

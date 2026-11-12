@@ -5,7 +5,7 @@ use crate::namespace::NamespaceRef;
 use crate::schema::{
     SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME, TEMP_SCHEMA_TABLE_NAME_ALT,
 };
-use crate::translate::catalog::CatalogContext;
+use crate::translate::catalog::{AggregateClauses, CatalogContext};
 use crate::translate::expand::{append_table_star, expand_star, CteScope};
 use crate::translate::plan::{
     alias_or_stored_name, is_schema_table, merge_columns, resolve_unqualified_column_except,
@@ -210,6 +210,19 @@ impl SelfReference {
             crate::bail_parse_error!("no such column: {name}");
         }
         Ok(())
+    }
+
+    /// How a message names the expression when it cannot call an SQL
+    /// function, or None when it can. An index and a generated column keep
+    /// the values that the function computed, which would not match a later
+    /// definition of it. A policy is checked as it is stored, not as the
+    /// expression that takes the place of a call. A CHECK constraint
+    /// computes the function again for each row that it checks.
+    fn place_without_sql_functions(self) -> Option<&'static str> {
+        if self == SelfReference::Check {
+            return None;
+        }
+        Some(self.schema_expr_kind().map_or("a policy", pure_call_place))
     }
 }
 
@@ -612,6 +625,11 @@ fn bind_expr(
         if stopped {
             return Ok(WalkControl::SkipChildren);
         }
+        if inline_call(node, scope, resolver)? {
+            // The walk goes on with the children of the node it is at, so it
+            // binds the whole expression.
+            return Ok(WalkControl::Continue);
+        }
         if matches!(
             node,
             Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. }
@@ -647,6 +665,40 @@ fn bind_expr(
     })?;
     count_column_reads(expr, binding.tables.as_deref(), scope)?;
     Ok(stopped)
+}
+
+/// Replaces `expr`, when it is a call of an SQL function, by the body of the
+/// function in parentheses, with the arguments in place of the parameters.
+/// Returns whether it did. An expression of the stored schema keeps the
+/// call: a statement that evaluates it inlines the call with the definition
+/// that the function has then. Fails when the expression cannot have such a
+/// call.
+fn inline_call(expr: &mut Expr, scope: &BindScope<'_>, resolver: &Resolver<'_>) -> Result<bool> {
+    let Expr::FunctionCall { name, args, .. } = &*expr else {
+        return Ok(false);
+    };
+    // ALTER TABLE binds the new column of a table as an expression of the
+    // stored schema, so this also checks an expression of that kind.
+    if let Some(place) = scope
+        .self_reference
+        .and_then(SelfReference::place_without_sql_functions)
+    {
+        resolver
+            .catalog
+            .refuse_sql_function_call(name.as_str(), args.len(), place)?;
+    }
+    if scope.stored_schema {
+        return Ok(false);
+    }
+    let clauses = AggregateClauses::of(expr);
+    let Some(inlined) = resolver
+        .catalog
+        .inline_function_call(name.as_str(), args, clauses)?
+    else {
+        return Ok(false);
+    };
+    *expr = Expr::Parenthesized(vec![Box::new(inlined)]);
+    Ok(true)
 }
 
 /// Binds each expression of a list with [bind_expr], until one stops the
@@ -1616,7 +1668,7 @@ fn function_call_error(
             None
         }
         Ok(None) if stored_schema => refused_clause(
-            None,
+            false,
             filter_over.filter_clause.is_some(),
             filter_over.over_clause.is_some(),
             has_order_by,
@@ -2518,9 +2570,9 @@ pub(crate) fn validate_function_tail(
         name: name.to_string(),
         clause,
     };
-    let refused = |func: &Func| {
+    let refused = || {
         error(
-            refused_clause(Some(func), has_filter, has_over, has_order_by)
+            refused_clause(true, has_filter, has_over, has_order_by)
                 .expect("the call has a clause"),
         )
     };
@@ -2529,7 +2581,7 @@ pub(crate) fn validate_function_tail(
         // SQLite reports OVER on a scalar function before a wrong argument count.
         Err(err) if has_over => {
             match crate::functions::builtin::resolve_builtin_function_name(name, arg_count) {
-                Ok(Some(func @ Func::Scalar(_))) => return Err(refused(&func)),
+                Ok(Some(Func::Scalar(_))) => return Err(refused()),
                 _ => return Err(err),
             }
         }
@@ -2542,16 +2594,16 @@ pub(crate) fn validate_function_tail(
         None => clause_refused_by_parser(has_over, has_order_by)
             .map_or(Ok(()), |clause| Err(error(clause))),
         Some(Func::External(func)) if func.func.is_aggregate() => Ok(()),
-        Some(func) => Err(refused(&func)),
+        Some(_) => Err(refused()),
     }
 }
 
 /// The clause that SQLite reports on a call that has FILTER (`has_filter`),
 /// OVER (`has_over`) or ORDER BY (`has_order_by`) when the function is not an
-/// aggregate or a window function. `func` is the function, or None when
-/// SQLite does not find it. None when the call has none of these clauses.
-fn refused_clause(
-    func: Option<&Func>,
+/// aggregate or a window function. `is_found` is whether SQLite finds the
+/// function. None when the call has none of these clauses.
+pub(crate) fn refused_clause(
+    is_found: bool,
     has_filter: bool,
     has_over: bool,
     has_order_by: bool,
@@ -2562,7 +2614,7 @@ fn refused_clause(
     // to check, so OVER on it is reported as FILTER.
     if let Some(clause) = clause_refused_by_parser(has_over, has_order_by) {
         Some(clause)
-    } else if has_over && func.is_some() {
+    } else if has_over && is_found {
         Some(AggregateClause::Over)
     } else if has_filter || has_over {
         Some(AggregateClause::Filter)

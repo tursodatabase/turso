@@ -491,7 +491,11 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
 /// value, because SQLite runs `random()` separately at each place it appears.
 ///
 pub fn expr_is_nondeterministic(expr: &ast::Expr, resolver: &Resolver<'_>) -> Result<bool> {
-    expr_contains_function(expr, resolver, is_nondeterministic_scalar_like_function)
+    expr_contains_function(
+        expr,
+        &resolver.catalog,
+        is_nondeterministic_scalar_like_function,
+    )
 }
 
 /// Whether `expr` is volatile: it calls a volatile scalar function, one that
@@ -503,11 +507,19 @@ pub fn expr_is_nondeterministic(expr: &ast::Expr, resolver: &Resolver<'_>) -> Re
 /// the same value for the whole statement, or a function that the dialect says
 /// is stable.
 pub fn expr_is_volatile(expr: &ast::Expr, resolver: &Resolver<'_>) -> Result<bool> {
-    expr_contains_function(expr, resolver, |func| {
-        is_nondeterministic_scalar_like_function(func)
-            && !matches!(func, Func::Scalar(f) if f.is_date_time_function())
-            && !resolver.catalog.dialect.is_stable_function(func)
+    expr_contains_function(expr, &resolver.catalog, |func| {
+        is_volatile_function(func, resolver.catalog.dialect.as_ref())
     })
+}
+
+/// Whether `func` is volatile: two calls of it with the same arguments within
+/// one statement can return different values, as for `random()`. A
+/// deterministic function, an aggregate, a window function, a date and time
+/// function and a function that `dialect` says is stable are not volatile.
+pub(crate) fn is_volatile_function(func: &Func, dialect: &dyn crate::dialect::Dialect) -> bool {
+    is_nondeterministic_scalar_like_function(func)
+        && !matches!(func, Func::Scalar(f) if f.is_date_time_function())
+        && !dialect.is_stable_function(func)
 }
 
 fn is_nondeterministic_scalar_like_function(func: &Func) -> bool {
@@ -533,10 +545,10 @@ fn is_nondeterministic_scalar_like_function(func: &Func) -> bool {
 }
 
 /// Returns true if this expression calls a function for which
-/// `matches_function` returns true.
-pub(super) fn expr_contains_function(
+/// `matches_function` returns true. `catalog` resolves the names.
+pub(crate) fn expr_contains_function(
     expr: &ast::Expr,
-    resolver: &Resolver<'_>,
+    catalog: &crate::translate::catalog::CatalogContext<'_>,
     matches_function: impl Fn(&Func) -> bool,
 ) -> Result<bool> {
     let mut found = false;
@@ -554,12 +566,12 @@ pub(super) fn expr_contains_function(
                 within_group: _within_group,
                 filter_over: _filter_over,
                 schema_expr: _schema_expr,
-            } => resolver.resolve_function(name.as_str(), args.len())?,
+            } => catalog.resolve_function(name.as_str(), args.len())?,
             ast::Expr::FunctionCallStar {
                 name,
                 filter_over: _filter_over,
                 schema_expr: _schema_expr,
-            } => resolver.resolve_function(name.as_str(), 0)?,
+            } => catalog.resolve_function(name.as_str(), 0)?,
             _ => None,
         };
 
