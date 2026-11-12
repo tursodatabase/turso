@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use turso_core::ast::Cmd;
 use turso_core::ast::CreateTableBody;
+use turso_core::ast::Expr;
 use turso_core::ast::QualifiedName;
 use turso_core::ast::Stmt;
 use turso_core::dialect::*;
@@ -235,6 +236,97 @@ impl Dialect for TestDialect {
         turso_core::dialect::resolve_builtin_function(name, arg_count)
     }
 
+    fn resolve_sql_function(
+        &self,
+        _scope: &FunctionScope<'_>,
+        name: &str,
+        argument_count: usize,
+    ) -> Result<Option<SqlFunction>> {
+        use turso_core::ast::{Literal, Name, Operator, Parameter};
+
+        if argument_count != 1 {
+            return Ok(None);
+        }
+        let parameter = || {
+            Box::new(Expr::Parameter(Parameter::indexed(
+                std::num::NonZeroU32::new(1).unwrap(),
+            )))
+        };
+        let two = || Box::new(Expr::Literal(Literal::Numeric("2".to_string())));
+        let call_again = |name: &str| Expr::FunctionCall {
+            name: Name::exact(name.to_string()),
+            distinctness: None,
+            args: vec![parameter()],
+            order_by: Vec::new(),
+            within_group: Vec::new(),
+            filter_over: turso_core::ast::FunctionTail {
+                filter_clause: None,
+                over_clause: None,
+            },
+            schema_expr: Default::default(),
+        };
+        let body = match name.to_ascii_lowercase().as_str() {
+            // Reads its parameter once.
+            "test_twice" => Expr::Binary(parameter(), Operator::Multiply, two()),
+            // Reads its parameter twice.
+            "test_square" => Expr::Binary(parameter(), Operator::Multiply, parameter()),
+            // Does not read its parameter.
+            "test_two" => *two(),
+            // Calls a function that returns another value each time.
+            "test_dice" => Expr::Binary(
+                parameter(),
+                Operator::Multiply,
+                Box::new(Expr::FunctionCall {
+                    name: Name::exact("random".to_string()),
+                    distinctness: None,
+                    args: Vec::new(),
+                    order_by: Vec::new(),
+                    within_group: Vec::new(),
+                    filter_over: turso_core::ast::FunctionTail {
+                        filter_clause: None,
+                        over_clause: None,
+                    },
+                    schema_expr: Default::default(),
+                }),
+            ),
+            "test_forever" => call_again("test_forever"),
+            // Calls an aggregate.
+            "test_sum" => Expr::FunctionCall {
+                name: Name::exact("sum".to_string()),
+                distinctness: None,
+                args: vec![parameter()],
+                order_by: Vec::new(),
+                within_group: Vec::new(),
+                filter_over: turso_core::ast::FunctionTail {
+                    filter_clause: None,
+                    over_clause: None,
+                },
+                schema_expr: Default::default(),
+            },
+            // 40 calls of abs, each one the argument of the one before it.
+            "test_deep" => (0..40).fold(*parameter(), |inner, _| Expr::FunctionCall {
+                name: Name::exact("abs".to_string()),
+                distinctness: None,
+                args: vec![Box::new(inner)],
+                order_by: Vec::new(),
+                within_group: Vec::new(),
+                filter_over: turso_core::ast::FunctionTail {
+                    filter_clause: None,
+                    over_clause: None,
+                },
+                schema_expr: Default::default(),
+            }),
+            // Calls itself twice, so each level doubles the calls.
+            "test_fork" => Expr::Binary(
+                Box::new(call_again("test_fork")),
+                Operator::Add,
+                Box::new(call_again("test_fork")),
+            ),
+            _ => return Ok(None),
+        };
+        Ok(Some(SqlFunction { body }))
+    }
+
     fn exec_scalar_function(
         &self,
         _conn: &Connection,
@@ -380,6 +472,15 @@ impl Dialect for StrictTestDialect {
 
     fn is_value_keyword(&self, _word: &str) -> bool {
         false
+    }
+
+    fn resolve_sql_function(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
+        Ok(None)
     }
 
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
@@ -801,6 +902,15 @@ impl Dialect for NoFunctionsDialect {
         false
     }
 
+    fn resolve_sql_function(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
+        Ok(None)
+    }
+
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
         false
     }
@@ -897,6 +1007,15 @@ impl Dialect for ShoutingUpperDialect {
 
     fn is_value_keyword(&self, _word: &str) -> bool {
         false
+    }
+
+    fn resolve_sql_function(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
+        Ok(None)
     }
 
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
@@ -1029,6 +1148,15 @@ impl Dialect for NoMinusForTextDialect {
 
     fn is_value_keyword(&self, _word: &str) -> bool {
         false
+    }
+
+    fn resolve_sql_function(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
+        Ok(None)
     }
 
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
@@ -1592,6 +1720,275 @@ fn typed_call_of_a_strict_function_rejects_the_null_row_of_an_outer_join() {
 }
 
 #[test]
+fn call_of_an_sql_function_is_inlined() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = open_db(&io, "sql-function.db", Arc::new(TestDialect::default())).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let query = |sql: &str| conn.prepare(sql).unwrap().run_collect_rows().unwrap();
+
+    conn.execute("CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER DEFAULT (test_twice(4)))")
+        .unwrap();
+    conn.execute("INSERT INTO t (a) VALUES (1), (2), (3)")
+        .unwrap();
+
+    assert_eq!(
+        query("SELECT test_twice(a), b FROM t WHERE a = test_twice(1)"),
+        vec![vec![Value::from_i64(4), Value::from_i64(8)]]
+    );
+    // The inlined expression is compiled like any other, so its arguments
+    // can be aggregates, subqueries and other inlined calls.
+    assert_eq!(
+        query("SELECT test_twice(count(*)), test_twice((SELECT max(a) FROM t)) FROM t"),
+        vec![vec![Value::from_i64(6), Value::from_i64(6)]]
+    );
+    assert_eq!(
+        query("SELECT test_twice(test_twice(a)) FROM t ORDER BY test_twice(a) DESC LIMIT 1"),
+        vec![vec![Value::from_i64(12)]]
+    );
+    conn.execute("CREATE VIEW v AS SELECT test_twice(a) AS doubled FROM t")
+        .unwrap();
+    assert_eq!(
+        query("SELECT doubled FROM v WHERE doubled > 2 ORDER BY doubled"),
+        vec![vec![Value::from_i64(4)], vec![Value::from_i64(6)]]
+    );
+
+    // A CHECK constraint can call the function too.
+    conn.execute("CREATE TABLE c (a INTEGER CHECK (a = test_twice(2)))")
+        .unwrap();
+    conn.execute("INSERT INTO c VALUES (4)").unwrap();
+    let err = conn.execute("INSERT INTO c VALUES (5)").unwrap_err();
+    assert!(err.to_string().contains("CHECK constraint failed"), "{err}");
+
+    // The body of test_square reads its parameter twice, so the argument is
+    // computed twice. That is refused for an argument that can give a
+    // different value each time.
+    assert_eq!(
+        query("SELECT test_square(a), test_square(abs(-3)), test_square(test_twice(1)) FROM t WHERE a = 3"),
+        vec![vec![
+            Value::from_i64(9),
+            Value::from_i64(9),
+            Value::from_i64(4)
+        ]]
+    );
+    // An aggregate gives one value for a group, and a date and time function
+    // one value for a statement.
+    assert_eq!(
+        query(
+            "SELECT test_square(sum(a)), test_square(count(*)), \
+             test_square(unixepoch()) = unixepoch() * unixepoch() FROM t"
+        ),
+        vec![vec![
+            Value::from_i64(36),
+            Value::from_i64(9),
+            Value::from_i64(1)
+        ]]
+    );
+    for sql in [
+        "SELECT test_square(random())",
+        "SELECT test_square(sum(random())) FROM t",
+        "SELECT test_square((SELECT 1))",
+        "SELECT test_square(test_dice(1))",
+    ] {
+        let err = conn.prepare(sql).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("function test_square reads parameter 1 more than once"),
+            "{sql}: {err}"
+        );
+    }
+    // The calls of SQL functions in the argument are inlined first, so what
+    // they compute decides.
+    assert_eq!(
+        query("SELECT test_square(test_square(2))"),
+        vec![vec![Value::from_i64(16)]]
+    );
+    // The limits on inlining also end the look at an argument whose
+    // functions call each other. Each level of test_fork doubles the calls.
+    let err = conn
+        .prepare("SELECT test_square(test_fork(1))")
+        .unwrap_err();
+    assert!(err.to_string().contains("nested more than"), "{err}");
+    // Each test_square has two copies of its argument. Fourteen of them,
+    // one in the other, make more expressions than a call may add to its
+    // statement, and the call is refused before the copies are made.
+    let squares = |levels: usize| {
+        format!(
+            "SELECT {}1{}",
+            "test_square(".repeat(levels),
+            ")".repeat(levels)
+        )
+    };
+    assert_eq!(query(&squares(8)), vec![vec![Value::from_i64(1)]]);
+    let err = conn.prepare(squares(14)).unwrap_err();
+    assert!(
+        err.to_string().contains("more than 10000 expressions"),
+        "{err}"
+    );
+
+    // The body of test_two does not read its parameter, so the argument is
+    // never compiled. Only a literal is accepted for it.
+    assert_eq!(
+        query("SELECT test_two(5), test_two(-5), test_two(NULL)"),
+        vec![vec![
+            Value::from_i64(2),
+            Value::from_i64(2),
+            Value::from_i64(2)
+        ]]
+    );
+    let err = conn.prepare("SELECT test_two(a) FROM t").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("for parameter 1, which its body does not read"),
+        "{err}"
+    );
+
+    // The optimizer sees the expression: the comparison with the primary
+    // key is a seek, not a scan.
+    let plan = query("EXPLAIN QUERY PLAN SELECT b FROM t WHERE a = test_twice(1)");
+    let detail = plan[0].last().unwrap().to_string();
+    assert!(detail.contains("SEARCH"), "{detail}");
+
+    // The dialect has the function only with one argument.
+    let err = conn.prepare("SELECT test_twice(1, 2)").unwrap_err();
+    assert!(err.to_string().contains("no such function"), "{err}");
+
+    // The function is a scalar function, so the clauses of an aggregate or
+    // a window function are errors.
+    for (sql, message) in [
+        (
+            "SELECT test_twice(a) OVER () FROM t",
+            "test_twice() may not be used as a window function",
+        ),
+        (
+            "SELECT test_twice(DISTINCT a) FROM t",
+            "DISTINCT may not be used with non-aggregate test_twice()",
+        ),
+        (
+            "SELECT test_twice(a ORDER BY a) FROM t",
+            "ORDER BY may not be used with non-aggregate test_twice()",
+        ),
+        (
+            "SELECT test_twice(a) FILTER (WHERE a > 1) FROM t",
+            "FILTER may not be used with non-aggregate test_twice()",
+        ),
+    ] {
+        let err = conn.prepare(sql).unwrap_err();
+        assert!(err.to_string().contains(message), "{sql}: {err}");
+    }
+
+    // An index and a generated column keep values that the function
+    // computed, which would not match a later definition of it.
+    for (sql, message) in [
+        (
+            "CREATE INDEX t_twice ON t (test_twice(a))",
+            "function test_twice is not supported in an index",
+        ),
+        (
+            "CREATE INDEX t_partial ON t (a) WHERE test_twice(a) > 2",
+            "function test_twice is not supported in an index",
+        ),
+        (
+            "CREATE TABLE g (a INTEGER, b INTEGER AS (test_twice(a)))",
+            "function test_twice is not supported in a generated column",
+        ),
+        (
+            "ALTER TABLE t ADD COLUMN g INTEGER AS (test_twice(a))",
+            "function test_twice is not supported in a generated column",
+        ),
+        (
+            "ALTER TABLE t ALTER COLUMN b TO b INTEGER AS (test_twice(a))",
+            "function test_twice is not supported in a generated column",
+        ),
+    ] {
+        let err = conn
+            .prepare(sql)
+            .and_then(|mut stmt| stmt.run_ignore_rows())
+            .unwrap_err();
+        assert!(err.to_string().contains(message), "{sql}: {err}");
+    }
+
+    // A statement can have any number of calls; only what one call stands
+    // for is limited.
+    conn.execute("CREATE TABLE many (a INTEGER)").unwrap();
+    let values = vec!["(test_twice(1))"; 1500].join(", ");
+    conn.execute(format!("INSERT INTO many VALUES {values}"))
+        .unwrap();
+    assert_eq!(
+        query("SELECT count(*), sum(a) FROM many"),
+        vec![vec![Value::from_i64(1500), Value::from_i64(3000)]]
+    );
+
+    // The body takes the place of a call of a scalar function. With an
+    // aggregate in it, the query would give one row for the rows of `many`.
+    let err = conn.prepare("SELECT a, test_sum(a) FROM many").unwrap_err();
+    assert!(err.to_string().contains("aggregate"), "{err}");
+
+    // An expression that calls the function again is an error instead of
+    // a statement that never finishes compiling.
+    let err = conn.prepare("SELECT test_forever(1)").unwrap_err();
+    assert!(err.to_string().contains("nested more than"), "{err}");
+    let err = conn
+        .prepare("CREATE TABLE u (a INTEGER DEFAULT (test_forever(1)))")
+        .and_then(|mut stmt| stmt.run_ignore_rows())
+        .and_then(|()| conn.execute("INSERT INTO u DEFAULT VALUES"))
+        .unwrap_err();
+    assert!(err.to_string().contains("nested more than"), "{err}");
+    conn.close().unwrap();
+}
+
+/// A level of an expression that is a function call takes the most stack to
+/// compile. The body of test_deep has 40 such levels. A call of it 40 such
+/// levels below the top of an expression makes 80 levels, which do not fit
+/// in a stack of 2 MiB, so the call is refused and not compiled.
+#[test]
+fn deep_call_of_a_deep_sql_function_is_refused() {
+    let run = || {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = open_db(
+            &io,
+            "deep-sql-function.db",
+            Arc::new(TestDialect::default()),
+        )
+        .unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        let nested = |levels: usize, inner: &str| {
+            format!("{}{inner}{}", "abs(".repeat(levels), ")".repeat(levels))
+        };
+
+        // The whole expression is within the limit.
+        let rows = conn
+            .prepare(format!("SELECT {}", nested(4, "test_deep(-1)")))
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows, vec![vec![Value::from_i64(1)]]);
+
+        let deep = nested(40, "test_deep(-1)");
+        let err = conn.prepare(format!("SELECT {deep}")).unwrap_err();
+        assert!(err.to_string().contains("nested more than"), "{err}");
+        // A column default is compiled without binding, so the call is
+        // inlined 40 levels deep in the compilation of the default.
+        let err = conn
+            .prepare(format!("CREATE TABLE u (a INTEGER DEFAULT ({deep}))"))
+            .and_then(|mut stmt| stmt.run_ignore_rows())
+            .and_then(|()| conn.execute("INSERT INTO u DEFAULT VALUES"))
+            .unwrap_err();
+        assert!(err.to_string().contains("nested more than"), "{err}");
+        conn.close().unwrap();
+    };
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn dialect_function_alias_preserves_outer_join() {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
     let db = open_db(
@@ -2008,6 +2405,15 @@ impl Dialect for NamespacesAndOwnBuilderDialect {
         false
     }
 
+    fn resolve_sql_function(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
+        Ok(None)
+    }
+
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
         false
     }
@@ -2218,6 +2624,15 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
 
     fn is_value_keyword(&self, _word: &str) -> bool {
         false
+    }
+
+    fn resolve_sql_function(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
+        Ok(None)
     }
 
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
@@ -2563,6 +2978,15 @@ impl Dialect for DialectThatKeepsNan {
         false
     }
 
+    fn resolve_sql_function(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
+        Ok(None)
+    }
+
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
         false
     }
@@ -2778,6 +3202,15 @@ impl Dialect for LabelledDialect {
 
     fn is_value_keyword(&self, _word: &str) -> bool {
         false
+    }
+
+    fn resolve_sql_function(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
+        Ok(None)
     }
 
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {

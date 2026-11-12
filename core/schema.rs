@@ -9150,14 +9150,20 @@ impl Column {
     }
 
     /// Binds [Column::default] for a statement that makes the column, as ALTER
-    /// TABLE ADD COLUMN does.
+    /// TABLE ADD COLUMN does. The statement checks the default as an
+    /// expression of its own, so a call of a function that does not exist is
+    /// an error. The column keeps the default as the stored schema binds it:
+    /// a call of an SQL function stays a call, so a later definition of the
+    /// function applies, as it does when the schema is read again.
     pub(crate) fn bind_default(
         &mut self,
         resolver: &crate::translate::emitter::Resolver,
     ) -> Result<()> {
         if let Some(default) = self.default.as_deref() {
+            let mut checked = default.clone();
+            crate::translate::expr::bind_column_default(&mut checked, false, resolver)?;
             let mut default = default.clone();
-            crate::translate::expr::bind_column_default(&mut default, false, resolver)?;
+            crate::translate::expr::bind_column_default(&mut default, true, resolver)?;
             self.default_bound = Some(Box::new(default));
         }
         Ok(())
@@ -10113,6 +10119,15 @@ mod tests {
 
         fn is_value_keyword(&self, _word: &str) -> bool {
             false
+        }
+
+        fn resolve_sql_function(
+            &self,
+            _scope: &crate::dialect::FunctionScope<'_>,
+            _name: &str,
+            _argument_count: usize,
+        ) -> crate::Result<Option<crate::dialect::SqlFunction>> {
+            Ok(None)
         }
 
         fn is_stable_function(&self, _func: &crate::function::Func) -> bool {

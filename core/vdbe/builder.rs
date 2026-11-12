@@ -305,6 +305,9 @@ pub struct ProgramBuilder {
     /// zero, a constant stays where it is emitted, so its register cannot be
     /// reused.
     constants_in_place_depth: usize,
+    /// How many expressions hold the expression that is compiled now, in
+    /// the expression that it is a part of. See [Self::compile_nested_expr].
+    expr_depth: usize,
     /// Cursors that are referenced by the program. Indexed by [CursorKey].
     /// Certain types of cursors do not need a [CursorKey] (e.g. temp tables, sorter),
     /// because they never need to use [ProgramBuilder::resolve_cursor_id] to find it
@@ -933,6 +936,7 @@ impl ProgramBuilder {
             constant_spans: Vec::new(),
             reusable_constants: Vec::new(),
             constants_in_place_depth: 0,
+            expr_depth: 0,
             label_to_resolved_offset: Vec::with_capacity(opts.approx_num_labels),
             max_label_anchor: None,
             explain: ExplainInfo::default(),
@@ -1328,6 +1332,24 @@ impl ProgramBuilder {
             self.constant_spans.push((first_insn, self.insns.len() - 1));
         }
         Ok(result)
+    }
+
+    /// Runs `compile`, which compiles one expression, one level deeper in
+    /// the expression that is compiled now.
+    pub(crate) fn compile_nested_expr<T>(
+        &mut self,
+        compile: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        self.expr_depth += 1;
+        let result = compile(self);
+        self.expr_depth -= 1;
+        result
+    }
+
+    /// How many expressions hold the expression that is compiled now, in
+    /// the expression that it is a part of. The top of an expression has 0.
+    pub(crate) fn depth_of_compiled_expr(&self) -> usize {
+        self.expr_depth.saturating_sub(1)
     }
 
     /// Check if there is a constant span that is currently open.

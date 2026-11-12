@@ -134,6 +134,8 @@ pub struct WrongObjectType {
 /// takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AggregateClause {
+    Distinct,
+    WithinGroup,
     OrderBy,
     Filter,
     Over,
@@ -167,6 +169,10 @@ pub enum LimboError {
     /// is the one that SQLite gives.
     #[error("{0}")]
     UndefinedColumn(String),
+    /// A statement uses something the engine does not support, such as a
+    /// feature in a place where the engine cannot run it.
+    #[error("{0}")]
+    NotSupported(String),
     /// A call gives function `name` a clause that a function of its type
     /// does not take, such as ORDER BY to a function that is not an
     /// aggregate. The message is the one that SQLite gives.
@@ -408,13 +414,14 @@ impl LimboError {
 }
 
 fn invalid_function_type_message(name: &str, clause: &AggregateClause) -> String {
-    match clause {
-        AggregateClause::OrderBy => {
-            format!("ORDER BY may not be used with non-aggregate {name}()")
-        }
-        AggregateClause::Filter => format!("FILTER may not be used with non-aggregate {name}()"),
-        AggregateClause::Over => format!("{name}() may not be used as a window function"),
-    }
+    let clause = match clause {
+        AggregateClause::Distinct => "DISTINCT",
+        AggregateClause::WithinGroup => "WITHIN GROUP",
+        AggregateClause::OrderBy => "ORDER BY",
+        AggregateClause::Filter => "FILTER",
+        AggregateClause::Over => return format!("{name}() may not be used as a window function"),
+    };
+    format!("{clause} may not be used with non-aggregate {name}()")
 }
 
 fn sequence_bound(ascending: &bool) -> &'static str {

@@ -3083,6 +3083,18 @@ impl Connection {
         self.db.dialect()
     }
 
+    /// Fails when `body` cannot be the body of SQL function `name` of the
+    /// dialect, because the engine cannot compile it in place of a call. A
+    /// dialect checks a function with this when it makes the function.
+    pub fn check_sql_function_body(&self, name: &str, body: &ast::Expr) -> Result<()> {
+        crate::translate::catalog::check_sql_function_body(
+            name,
+            body,
+            &*self.dialect(),
+            &self.syms.read(),
+        )
+    }
+
     /// The dialect of the database, as a reference. Opcodes call this for
     /// each row: a clone of the `Arc` and its drop each change the shared
     /// reference count with an atomic operation.

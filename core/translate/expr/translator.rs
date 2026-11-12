@@ -1,5 +1,6 @@
 use super::*;
 use crate::dialect::CastDecision;
+use crate::translate::catalog::AggregateClauses;
 use crate::types::StrictType;
 
 /// Reason why [translate_expr_no_constant_opt()] was called.
@@ -96,8 +97,8 @@ pub fn resolve_expr(
     // As in SQLite, a constant that calls a function is not reused: the
     // translation of some functions depends on where they are called, such as
     // `union_value()` on the column it writes.
-    let reusable =
-        expr.is_constant(resolver) && !walk::expr_contains_function(expr, resolver, |_| true)?;
+    let reusable = expr.is_constant(resolver)
+        && !walk::expr_contains_function(expr, &resolver.catalog, |_| true)?;
     if reusable {
         if let Some(reg) = program.reusable_constant_register(expr) {
             return Ok(reg);
@@ -163,7 +164,9 @@ pub fn translate_expr(
         target_register,
         resolver,
     )? {
-        translate_expr_by_kind(program, referenced_tables, expr, target_register, resolver)?;
+        program.compile_nested_expr(|program| {
+            translate_expr_by_kind(program, referenced_tables, expr, target_register, resolver)
+        })?;
     }
 
     if let Some(span) = constant_span {
@@ -1214,24 +1217,36 @@ fn translate_function_call_expr(
 ) -> Result<usize> {
     let ast::Expr::FunctionCall {
         name,
-        distinctness: _,
+        distinctness,
         args,
         filter_over,
-        order_by: _,
-        within_group: _,
+        order_by,
+        within_group,
         schema_expr,
     } = expr
     else {
         unreachable!("translate_function_call_expr expects Expr::FunctionCall");
     };
     let args_count = args.len();
-    let func_type = resolver.resolve_function(name.as_str(), args_count)?;
-
-    if func_type.is_none() {
-        crate::bail_parse_error!("no such function: {}", name.as_str());
+    // Binding inlines the calls it sees. An expression that is compiled
+    // without binding, like a column default, gets here.
+    if let Some(inlined) = resolver.catalog.inline_function_call(
+        name.as_str(),
+        args,
+        AggregateClauses::new(distinctness, order_by, within_group, filter_over),
+        program.depth_of_compiled_expr(),
+    )? {
+        return translate_expr(
+            program,
+            referenced_tables,
+            &inlined,
+            target_register,
+            resolver,
+        );
     }
-
-    let func = func_type.unwrap();
+    let Some(func) = resolver.resolve_function(name.as_str(), args_count)? else {
+        crate::bail_parse_error!("no such function: {}", name.as_str());
+    };
     let collation = if func.needs_collation() {
         first_collation(
             args.iter()
