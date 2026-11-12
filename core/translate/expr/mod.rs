@@ -47,7 +47,8 @@ pub(crate) use binding::{
     QueryBindContext, SelfReference,
 };
 pub(crate) use binding::{
-    column_dialect_type, expr_dialect_type, pure_call_place, typing_context, validate_function_tail,
+    column_dialect_type, expr_dialect_type, pure_call_place, refused_clause, typing_context,
+    validate_function_tail,
 };
 mod columns;
 mod condition;
@@ -137,7 +138,7 @@ pub use utils::{
     skip_parens_and_collate, truth_test_rhs, unwrap_parens, unwrap_parens_owned,
 };
 pub use vectors::expr_vector_size;
-pub(crate) use walk::expression_can_fail_on_input;
+pub(crate) use walk::{expr_contains_function, expression_can_fail_on_input, is_volatile_function};
 pub use walk::{
     expr_is_nondeterministic, expr_is_volatile, expr_references_any_subquery,
     expr_references_outer_query, expr_references_subquery_id, walk_expr, walk_expr_mut,

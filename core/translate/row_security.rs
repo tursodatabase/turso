@@ -14,6 +14,7 @@
 use std::sync::Arc;
 
 use crate::ast::{self, TableInternalId};
+use crate::translate::catalog::AggregateClauses;
 
 use crate::{
     bail_parse_error,
@@ -839,22 +840,33 @@ fn prepare_policy_expr(
             ast::Expr::FunctionCall {
                 name,
                 args,
-                distinctness: _distinctness,
+                distinctness,
                 order_by,
-                within_group: _within_group,
+                within_group,
                 filter_over,
                 schema_expr: _schema_expr,
             } => {
-                check_policy_function(name.as_str(), args.len(), resolver)?;
-                // Reject FILTER, OVER and ORDER BY on a scalar function now. Otherwise
-                // CREATE POLICY succeeds and every later statement on the table fails.
-                validate_function_tail(
-                    name.as_str(),
-                    args.len(),
-                    filter_over,
-                    !order_by.is_empty(),
-                    &resolver.catalog,
-                )?;
+                let clauses =
+                    AggregateClauses::new(distinctness, order_by, within_group, filter_over);
+                // The policy keeps a call of an SQL function: a statement
+                // that applies the policy inlines it with the function's
+                // definition at that time.
+                let inlines = resolver
+                    .catalog
+                    .inline_function_call(name.as_str(), args, clauses, 0)?
+                    .is_some();
+                if !inlines {
+                    check_policy_function(name.as_str(), args.len(), resolver)?;
+                    // Reject FILTER, OVER and ORDER BY on a scalar function now. Otherwise
+                    // CREATE POLICY succeeds and every later statement on the table fails.
+                    validate_function_tail(
+                        name.as_str(),
+                        args.len(),
+                        filter_over,
+                        !order_by.is_empty(),
+                        &resolver.catalog,
+                    )?;
+                }
             }
             ast::Expr::FunctionCallStar {
                 name,
@@ -979,6 +991,15 @@ mod tests {
 
         fn is_value_keyword(&self, _word: &str) -> bool {
             false
+        }
+
+        fn resolve_sql_function(
+            &self,
+            _scope: &crate::dialect::FunctionScope<'_>,
+            _name: &str,
+            _argument_count: usize,
+        ) -> crate::Result<Option<crate::dialect::SqlFunction>> {
+            Ok(None)
         }
 
         fn is_stable_function(&self, _func: &crate::function::Func) -> bool {

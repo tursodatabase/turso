@@ -115,6 +115,15 @@ fn collect_triggers_for_alter_target(
     triggers
 }
 
+/// Whether ALTER TABLE ADD COLUMN leaves `default` out of the rows that the
+/// table has. Such a row does not store the column, and a statement that
+/// reads the column computes the default. For any other default, ADD COLUMN
+/// needs an empty table or writes the value into each row, so every row
+/// stores the column.
+pub(crate) fn add_column_leaves_default_unstored(default: &ast::Expr) -> bool {
+    is_strict_constant_default(default) && !default_requires_empty_table(default)
+}
+
 /// Check if an expression is a valid "constant" default for ALTER TABLE ADD COLUMN.
 /// SQLite is very strict here - it only allows:
 /// - Literals (numbers, strings, blobs, NULL, CURRENT_TIME/DATE/TIMESTAMP)
@@ -1139,9 +1148,10 @@ pub fn translate_alter_table(
                 // CURRENT_TIMESTAMP — is permitted only if the table is empty,
                 // checked at runtime (mirroring SQLite's sqlite3ErrorIfNotEmpty).
                 // PostgreSQL instead writes the default into every existing row.
-                let has_non_constant_default = column.default.as_ref().is_some_and(|default| {
-                    default_requires_empty_table(default) || !is_strict_constant_default(default)
-                });
+                let has_non_constant_default = column
+                    .default
+                    .as_ref()
+                    .is_some_and(|default| !add_column_leaves_default_unstored(default));
                 computes_default_for_existing_rows = (has_non_constant_default
                     || dialect_converts_default(&column, resolver)?)
                     && connection
