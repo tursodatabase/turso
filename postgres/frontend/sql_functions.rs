@@ -17,7 +17,6 @@ use std::sync::Arc;
 
 use turso_core::ast;
 use turso_core::namespace::{NamespaceId, NamespaceRef, Qualifier};
-use turso_core::native_ext::ReturnType;
 use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
 use turso_core::{
@@ -188,15 +187,9 @@ fn find_function<'a>(
     let (schema_name, function_name) = split_function_name(name);
     let namespaces = match schema_name {
         Some(schema_name) => {
-            match schema_namespace(schema_name, scope.qualifiers.get(schema_name)) {
-                Ok(namespace) => {
-                    check_function_schema_usage(scope, namespace, schema_name)?;
-                    vec![namespace]
-                }
-                // tursopg has the functions of the auth schema built in.
-                Err(_) if schema_name == crate::auth_functions::SCHEMA => return Ok(None),
-                Err(error) => return Err(error),
-            }
+            let namespace = schema_namespace(schema_name, scope.qualifiers.get(schema_name))?;
+            check_function_schema_usage(scope, namespace, schema_name)?;
+            vec![namespace]
         }
         None => search_namespaces(scope.search_order.iter().copied()),
     };
@@ -279,7 +272,6 @@ pub(crate) fn create_statement(
     check_catalog_qualified_calls(conn, &stmt.definition.catalog_qualified_calls)?;
     let definition = Definition::new(stmt.definition.clone())?;
     check_name_is_not_built_in(conn, &stmt.name, definition.parameters.len())?;
-    check_returns_the_type_of_the_built_in(conn, &schema_name, &stmt.name, &definition)?;
     definition.check_body_compiles(conn)?;
 
     let argument_count = definition.parameters.len();
@@ -486,49 +478,6 @@ fn check_name_is_not_built_in(
         ));
     }
     Ok(())
-}
-
-/// Fails when the function has the name of a function that tursopg has
-/// built in for its schema, such as `auth.uid()`, and returns another type
-/// than the built-in function.
-///
-/// In a statement, a function of a user comes before such a built-in
-/// function. But the engine binds the CHECK constraints of a table without
-/// the functions of users: when it opens a database, it reads the tables
-/// before the frontend loads its functions. There a call has the type of the
-/// built-in function, so a constraint would be bound with the wrong type.
-// FIXME(pg-catalog): PostgreSQL has only the function of the user in pg_proc, and its prorettype is the type of each call. A lookup of the function when the engine binds a stored expression replaces the refusal.
-fn check_returns_the_type_of_the_built_in(
-    conn: &Connection,
-    schema_name: &str,
-    name: &str,
-    definition: &Definition,
-) -> turso_core::Result<()> {
-    let qualified = qualified_function_name(schema_name, name);
-    let Some(built_in) = conn
-        .syms
-        .read()
-        .resolve_function(&qualified, definition.parameters.len())
-    else {
-        return Ok(());
-    };
-    let built_in_type = match built_in.func.return_type() {
-        Some(ReturnType::Text) => Some("text"),
-        Some(ReturnType::Boolean) => Some("bool"),
-        Some(ReturnType::Custom(type_name)) => Some(type_name),
-        // These name no single type of PostgreSQL.
-        Some(ReturnType::Integer | ReturnType::Real | ReturnType::Blob | ReturnType::Array)
-        | None => None,
-    };
-    let returns_the_same_type = built_in_type
-        .and_then(crate::catalog::pg_type_oid)
-        .is_some_and(|oid| crate::catalog::pg_type_oid(&definition.return_type) == Some(oid));
-    if returns_the_same_type {
-        return Ok(());
-    }
-    Err(not_supported(format!(
-        "a function with the name of the built-in function {qualified} and another return type"
-    )))
 }
 
 /// Looks up the functions of a DROP FUNCTION statement as PostgreSQL does,

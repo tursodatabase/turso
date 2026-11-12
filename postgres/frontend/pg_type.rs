@@ -80,7 +80,7 @@ pub(crate) use resolve::{
     type_exists, type_has_array, ResolvedType,
 };
 pub use text::Text;
-pub(crate) use uuid::{random_uuid, uuid_bytes, uuid_output};
+pub(crate) use uuid::{random_uuid, uuid_output};
 pub use varchar::Varchar;
 pub(crate) use vector::{int2vector_value, oidvector_value, vector_text};
 

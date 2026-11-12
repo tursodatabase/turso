@@ -2579,30 +2579,17 @@ expect error {
     cannot drop function me\(\) because other objects depend on it
 }
 
-# CREATE POLICY accepts auth.uid() while it is tursopg's built-in function.
-# A function created later with that name takes its place in the policy.
-@skip-if postgres "PostgreSQL has no built-in auth.uid()"
-test policy-whose-built-in-function-a-sql-function-replaces {
+test policy-that-calls-a-function-of-a-schema-that-does-not-exist-errors {
     CREATE TABLE p (a uuid);
-    INSERT INTO p VALUES ('00000000-0000-0000-0000-000000000001'), ('00000000-0000-0000-0000-000000000002');
     ALTER TABLE p ENABLE ROW LEVEL SECURITY;
     CREATE POLICY p0 ON p USING (a = auth.uid());
-    CREATE ROLE r;
-    GRANT SELECT ON p TO r;
-    CREATE SCHEMA auth;
-    CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE
-        AS $$ SELECT '00000000-0000-0000-0000-000000000002'::uuid $$;
-    SET ROLE r;
-    SELECT * FROM p;
 }
-expect {
-    00000000-0000-0000-0000-000000000002
+@sqlstate 3F000
+expect error {
+    schema "auth" does not exist
 }
 
-# tursopg has auth.jwt() built in. A function of that name that a user
-# defines takes its place, and a default has the type that the function
-# returns.
-test default-with-a-function-that-replaces-a-built-in-function {
+test default-with-a-function-of-a-schema-that-returns-jsonb {
     CREATE SCHEMA auth;
     CREATE FUNCTION auth.jwt() RETURNS jsonb LANGUAGE sql AS $$ SELECT '{"a": 1}'::jsonb $$;
     CREATE TABLE j (a jsonb DEFAULT auth.jwt(), b text DEFAULT auth.jwt() ->> 'a');
@@ -2624,10 +2611,6 @@ expect error {
     column "a" is of type integer but default expression is of type jsonb
 }
 
-# tursopg binds the CHECK constraints of a table without the functions that
-# users defined, so it types the call as its built-in auth.uid(), which
-# returns uuid. It refuses a function of that name with another return type.
-@compat-gap "syntax:create-function"
 test function-that-replaces-a-built-in-function-with-another-return-type-errors {
     CREATE SCHEMA auth;
     CREATE FUNCTION auth.uid() RETURNS int LANGUAGE sql AS 'SELECT 7';
@@ -2638,12 +2621,8 @@ test function-that-replaces-a-built-in-function-with-another-return-type-errors 
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a function with the name of the built-in function auth\.uid and another return type is not supported
-}
 
-test check-constraint-with-a-function-that-replaces-a-built-in-function-of-the-same-type {
+test check-constraint-with-a-function-of-a-schema-that-returns-uuid {
     CREATE SCHEMA auth;
     CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql
         AS $$ SELECT '00000000-0000-0000-0000-000000000002'::uuid $$;
@@ -2656,7 +2635,7 @@ expect error {
     new row for relation "u" violates check constraint "u_b_check"
 }
 
-test function-that-replaces-a-built-in-function-with-its-return-type {
+test functions-of-a-schema-that-return-text-and-jsonb {
     CREATE SCHEMA auth;
     CREATE FUNCTION auth.email() RETURNS text LANGUAGE sql AS $$ SELECT 'a@example.com' $$;
     CREATE FUNCTION auth.jwt() RETURNS jsonb LANGUAGE sql AS $$ SELECT '{"a": 1}'::jsonb $$;
@@ -4586,18 +4565,12 @@ expect @tursopg error {
     function public\.many stands for more than 10000 expressions with the bodies of its functions in place of the calls, which is not supported
 }
 
-# tursopg has auth.uid() built in. A function that a user creates later with
-# that name takes its place in a default.
-@skip-if postgres "PostgreSQL has no built-in auth.uid()"
-test default-whose-built-in-function-a-sql-function-replaces {
+test default-that-calls-a-function-of-a-schema-that-does-not-exist-errors {
     CREATE TABLE p (id int, a uuid DEFAULT auth.uid());
-    CREATE SCHEMA auth;
-    CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT '00000000-0000-0000-0000-000000000002'::uuid $$;
-    INSERT INTO p (id) VALUES (1);
-    SELECT a FROM p;
 }
-expect {
-    00000000-0000-0000-0000-000000000002
+@sqlstate 3F000
+expect error {
+    schema "auth" does not exist
 }
 
 # Bodies with other clauses
@@ -6599,19 +6572,12 @@ expect @tursopg error {
     no such function: public\.a\.b
 }
 
-# tursopg has the functions of the schema auth built in. Thus a call of a
-# function of that schema is not an error for the missing schema.
-@compat-gap "syntax:create-function"
 test call-of-a-function-of-the-schema-auth-that-does-not-exist-errors {
     SELECT auth.nosuch();
 }
 @sqlstate 3F000
 expect error {
     schema "auth" does not exist
-}
-@sqlstate 42883
-expect @tursopg error {
-    no such function: auth\.nosuch
 }
 
 # PARALLEL in quotes
