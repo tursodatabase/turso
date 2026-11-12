@@ -1115,3 +1115,34 @@ expect {
     {"is_anonymous": false}
     t|t
 }
+
+# pg_get_expr prints a default with the schema of the function, so a client
+# that reads the default back gets a name that finds the function.
+@setup auth_functions
+test auth-functions-in-defaults-are-printed-as-schema-and-function {
+    CREATE TABLE notes (owner uuid DEFAULT auth.uid(), mail text DEFAULT auth.email());
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef ORDER BY adnum;
+}
+expect {
+    auth.uid()
+    auth.email()
+}
+
+# The call is printed as schema and function. A column name with a dot and a
+# string that looks like the call are printed as they were written. tursopg
+# shows the rest of the condition as the engine stores it.
+@setup auth_functions
+@compat-gap "function:pg_get_constraintdef"
+test auth-uid-in-a-check-constraint-is-printed-as-schema-and-function {
+    CREATE TABLE notes (
+        "owner.id" uuid,
+        CONSTRAINT own CHECK ("owner.id" = auth.uid() AND "owner.id"::text <> '"auth.uid" ()')
+    );
+    SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'own';
+}
+expect {
+    CHECK ((("owner.id" = auth.uid()) AND (("owner.id")::text <> '"auth.uid" ()'::text)))
+}
+expect @tursopg {
+    CHECK (("owner.id" = auth.uid()) AND (CAST ("owner.id" AS text) != '"auth.uid" ()'))
+}

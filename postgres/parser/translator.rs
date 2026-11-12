@@ -11801,7 +11801,7 @@ fn no_such_function(name: &str) -> ParseError {
 fn function_name(names: &[pg_query::protobuf::Node]) -> Result<String, ParseError> {
     if let [schema, name] = extract_key_columns(names)?.as_slice() {
         if schema == "auth" {
-            let qualified_name = format!("{schema}.{name}");
+            let qualified_name = qualified_function_name(schema, name);
             return match name.as_str() {
                 "uid" | "email" | "jwt" => Ok(qualified_name),
                 _ => Err(no_such_function(&qualified_name)),
@@ -11809,7 +11809,7 @@ fn function_name(names: &[pg_query::protobuf::Node]) -> Result<String, ParseErro
         }
     }
     let name = object_name(names, is_pg_catalog, "function")?;
-    if name.contains('.') {
+    if name.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR) {
         return Err(no_such_function(&name));
     }
     // libpg_query lowercases unquoted names, so an uppercase letter means the
@@ -11826,6 +11826,24 @@ fn function_name(names: &[pg_query::protobuf::Node]) -> Result<String, ParseErro
         ));
     }
     Ok(name)
+}
+
+const QUALIFIED_FUNCTION_NAME_SEPARATOR: char = '.';
+
+/// The name that a call of function `name` of schema `schema` has in the
+/// translated statement.
+fn qualified_function_name(schema: &str, name: &str) -> String {
+    format!("{schema}{QUALIFIED_FUNCTION_NAME_SEPARATOR}{name}")
+}
+
+/// The schema and the function that the function name `name` of a
+/// translated statement stands for. The schema is None for a name that was
+/// written without one.
+pub fn split_function_name(name: &str) -> (Option<&str>, &str) {
+    match name.split_once(QUALIFIED_FUNCTION_NAME_SEPARATOR) {
+        Some((schema, name)) => (Some(schema), name),
+        None => (None, name),
+    }
 }
 
 /// FIXME(pg-catalog): A call of jsonb_delete by name is refused because tursopg cannot check the types of its arguments as PostgreSQL does: a string literal and a text value both have the type text in core, and only the literal is jsonb input for PostgreSQL. Core still calls the function for the operator `-`, whose rows check the types. Argument types from pg_proc, checked when the statement is planned, replace this, and jsonb_delete leaves the list.
@@ -16826,5 +16844,17 @@ mod tests {
                 "{sql}: {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn function_name_with_a_schema_splits_into_the_schema_and_the_function() {
+        let parsed = crate::parse("SELECT auth.uid()").unwrap();
+        let translated = PostgreSQLTranslator::new().translate(&parsed).unwrap();
+        assert!(translated.to_string().contains("auth.uid"), "{translated}");
+        assert_eq!(
+            split_function_name(&qualified_function_name("auth", "uid")),
+            (Some("auth"), "uid")
+        );
+        assert_eq!(split_function_name("lower"), (None, "lower"));
     }
 }
