@@ -1,0 +1,959 @@
+//! Functions that users define with `CREATE FUNCTION ... LANGUAGE sql`.
+//!
+//! [`crate::function_catalog`] stores them. CREATE FUNCTION and DROP
+//! FUNCTION are checked here, with what PostgreSQL checks, and then run as
+//! the engine's statements of the same name, which the frontend's catalog
+//! stores.
+//!
+//! The engine never calls such a function. The body is one SELECT of one
+//! expression. The engine asks the dialect, through
+//! [`turso_core::Dialect::resolve_sql_function`], for the function that a
+//! call names, and compiles the body's expression in place of the call,
+//! with the arguments in place of the parameters. PostgreSQL does the same
+//! with simple SQL functions. It means that `user_id = auth.uid()` can use
+//! an index on `user_id`.
+
+use std::sync::{Arc, OnceLock};
+
+use turso_core::ast;
+use turso_core::dialect::resolve_builtin_function;
+use turso_core::namespace::{NamespaceId, NamespaceRef, Qualifier};
+use turso_core::schema::Schema;
+use turso_core::security::roles::RoleId;
+use turso_core::{
+    walk_expr_mut, Connection, Dialect, Func, FunctionScope, LimboError, WalkControl, MAIN_DB_ID,
+};
+use turso_pg_parser::sqlstate::{
+    SQLSTATE_AMBIGUOUS_FUNCTION, SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
+    SQLSTATE_DUPLICATE_FUNCTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
+    SQLSTATE_INVALID_FUNCTION_DEFINITION, SQLSTATE_INVALID_SCHEMA_NAME, SQLSTATE_UNDEFINED_COLUMN,
+    SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_PARAMETER,
+};
+use turso_pg_parser::translator::{
+    parse_sql_function_definition, qualified_function_name, split_function_name,
+    FunctionPlannerHints, FunctionVolatility, PgCreateFunctionStmt, PgDropFunctionStmt,
+    PgFunctionTarget, SqlFunctionDefinition, SqlFunctionParameter,
+};
+
+use crate::error::{not_supported, sqlstate_error};
+use crate::schema_state;
+
+/// A function that a user defined in SQL.
+#[derive(Debug)]
+pub(crate) struct SqlFunction {
+    pub(crate) oid: i64,
+    pub(crate) name: String,
+    pub(crate) namespace: NamespaceId,
+    pub(crate) owner: RoleId,
+    /// The number of parameters.
+    pub(crate) argument_count: usize,
+    /// The text of the CREATE FUNCTION statement.
+    sql: String,
+    definition: OnceLock<turso_core::Result<Definition>>,
+}
+
+/// What the stored statement of a function defines, read once from its
+/// text.
+#[derive(Debug, Clone)]
+pub(crate) struct Definition {
+    pub(crate) parameters: Vec<SqlFunctionParameter>,
+    pub(crate) return_type: String,
+    pub(crate) volatility: FunctionVolatility,
+    /// The body as written.
+    pub(crate) source: String,
+    /// The expression of the body, cast to the return type, with the
+    /// variable `$n`, cast to the type of parameter n, wherever the body
+    /// reads that parameter by number or by name.
+    body: ast::Expr,
+    pub(crate) hints: FunctionPlannerHints,
+}
+
+/// [`turso_core::Dialect::resolve_sql_function`] for the PostgreSQL
+/// frontend.
+pub(crate) fn resolve_sql_function(
+    scope: &FunctionScope<'_>,
+    name: &str,
+    argument_count: usize,
+) -> turso_core::Result<Option<turso_core::SqlFunction>> {
+    let Some(function) = find_function(scope, name, argument_count)? else {
+        // The engine matches the names of its functions without regard to
+        // case, and PostgreSQL matches them exactly. No function of tursopg
+        // itself has an uppercase letter in its name, so a name with one
+        // that no user defined names no function.
+        let (schema_name, function_name) = split_function_name(name);
+        if schema_name.is_some() && function_name.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Err(sqlstate_error(
+                SQLSTATE_UNDEFINED_FUNCTION,
+                format!("no such function: {name}"),
+                None,
+            ));
+        }
+        return Ok(None);
+    };
+    let definition = function.definition()?;
+    Ok(Some(turso_core::SqlFunction {
+        body: definition.body.clone(),
+    }))
+}
+
+/// [`turso_core::Dialect::stored_function_name`] for the PostgreSQL
+/// frontend. PostgreSQL stores the oid of the function that a default, a
+/// CHECK constraint or a view calls, so the call keeps its function when the
+/// search path changes. tursopg stores the name with the schema that the
+/// function is found in now.
+pub(crate) fn stored_call_name(
+    scope: &FunctionScope<'_>,
+    name: &str,
+    argument_count: usize,
+) -> turso_core::Result<Option<String>> {
+    let (schema_name, function_name) = split_function_name(name);
+    if schema_name.is_some() {
+        return Ok(None);
+    }
+    let Some(function) = find_function(scope, name, argument_count)? else {
+        return Ok(None);
+    };
+    let schema_name = function.schema_name(scope.schema)?;
+    Ok(Some(qualified_function_name(schema_name, function_name)))
+}
+
+/// The function that a call of `name`, as the translated statement names
+/// it, with `argument_count` arguments calls, or None when no function that
+/// a user defined has that name.
+fn find_function<'a>(
+    scope: &'a FunctionScope<'_>,
+    name: &str,
+    argument_count: usize,
+) -> turso_core::Result<Option<&'a Arc<SqlFunction>>> {
+    let (schema_name, function_name) = split_function_name(name);
+    let namespaces = match schema_name {
+        Some(schema_name) => {
+            match schema_namespace(schema_name, scope.qualifiers.get(schema_name)) {
+                Ok(namespace) => vec![namespace],
+                // tursopg has the functions of the auth schema built in.
+                Err(_) if schema_name == crate::auth_functions::SCHEMA => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+        None => search_namespaces(scope.search_order.iter().copied()),
+    };
+    let Some(state) = schema_state::schema_state(scope.schema) else {
+        return Ok(None);
+    };
+    Ok(namespaces.into_iter().find_map(|namespace| {
+        state
+            .functions
+            .get(namespace, function_name, argument_count)
+    }))
+}
+
+/// The namespace of schema `name`, given `qualifier`, which is what looking
+/// the name up found. The name of a database, like main, is not the name of
+/// a schema.
+fn schema_namespace(name: &str, qualifier: Option<Qualifier>) -> turso_core::Result<NamespaceId> {
+    match qualifier {
+        Some(qualifier) if !qualifier.is_database() && qualifier.database_id() == MAIN_DB_ID => {
+            Ok(qualifier.target.id)
+        }
+        _ => Err(crate::session::undefined_schema(name)),
+    }
+}
+
+/// The schemas that a function name without a schema is looked up in, first
+/// to last, given the namespaces of the search path.
+fn search_namespaces(search_order: impl IntoIterator<Item = NamespaceRef>) -> Vec<NamespaceId> {
+    search_order
+        .into_iter()
+        .filter(|namespace| namespace.database_id == MAIN_DB_ID && !namespace.id.is_root())
+        .map(|namespace| namespace.id)
+        .collect()
+}
+
+/// Checks a CREATE FUNCTION statement as PostgreSQL does, and returns the
+/// engine's statement that stores the function in the schema that it goes
+/// in.
+pub(crate) fn create_statement(
+    conn: &Arc<Connection>,
+    stmt: &PgCreateFunctionStmt,
+) -> turso_core::Result<ast::Stmt> {
+    let (schema_name, namespace) = creation_namespace(conn, stmt.schema.as_deref())?;
+    let definition = Definition::new(stmt.definition.clone())?;
+    check_name_is_not_built_in(conn, &stmt.name, definition.parameters.len())?;
+    definition.check_body_compiles(conn, &schema_name, &stmt.name)?;
+
+    let argument_count = definition.parameters.len();
+    let schema = conn.current_schema();
+    let existing = schema_state::schema_state(&schema)
+        .and_then(|state| state.functions.get(namespace, &stmt.name, argument_count));
+    if let Some(existing) = existing {
+        let existing_definition = existing.definition()?;
+        let same_argument_types = existing_definition
+            .parameters
+            .iter()
+            .map(|parameter| &parameter.type_name)
+            .eq(definition.parameters.iter().map(|p| &p.type_name));
+        if !same_argument_types {
+            return Err(sqlstate_error(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                format!(
+                    "function {} already exists with other argument types; \
+                     two functions of a schema with the same name and number of arguments \
+                     are not supported",
+                    stmt.name
+                ),
+                None,
+            ));
+        }
+        if !stmt.or_replace {
+            return Err(sqlstate_error(
+                SQLSTATE_DUPLICATE_FUNCTION,
+                format!(
+                    "function \"{}\" already exists with same argument types",
+                    stmt.name
+                ),
+                None,
+            ));
+        }
+        if existing_definition.return_type != definition.return_type {
+            return Err(sqlstate_error(
+                SQLSTATE_INVALID_FUNCTION_DEFINITION,
+                "cannot change return type of existing function",
+                None,
+            ));
+        }
+        // PostgreSQL's ProcedureCreate refuses to rename a parameter that
+        // has a name, because a call can name the parameter.
+        for (position, old) in existing_definition.parameters.iter().enumerate() {
+            let Some(old_name) = &old.name else {
+                continue;
+            };
+            let new_name = definition
+                .parameters
+                .get(position)
+                .and_then(|parameter| parameter.name.as_ref());
+            if new_name != Some(old_name) {
+                return Err(crate::error::sqlstate_error_with_hint(
+                    SQLSTATE_INVALID_FUNCTION_DEFINITION,
+                    format!("cannot change name of input parameter \"{old_name}\""),
+                    format!("Use DROP FUNCTION {} first.", existing.signature()?),
+                ));
+            }
+        }
+    }
+    Ok(ast::Stmt::CreateFunction {
+        or_replace: stmt.or_replace,
+        name: qualified_name(&schema_name, &stmt.name),
+        argument_count,
+        sql: stmt.sql.clone(),
+    })
+}
+
+/// The name of function `name` of schema `schema`, as the engine's
+/// statements name it.
+fn qualified_name(schema: &str, name: &str) -> ast::QualifiedName {
+    ast::QualifiedName::fullname(
+        ast::Name::exact(schema.to_string()),
+        ast::Name::exact(name.to_string()),
+    )
+}
+
+/// The namespace of the schema of function `name`, as the engine's
+/// statements name it: the schema that the name has, or else the first
+/// schema of the search path.
+pub(crate) fn function_namespace(
+    conn: &Connection,
+    name: &ast::QualifiedName,
+) -> turso_core::Result<NamespaceId> {
+    let schema = name.namespace.as_ref().map(|schema| schema.as_str());
+    creation_namespace(conn, schema).map(|(_, namespace)| namespace)
+}
+
+/// The name of the schema that CREATE FUNCTION makes a function in: the
+/// one the statement names, or else the first schema of the search path.
+pub(crate) fn creation_schema_name(
+    conn: &Connection,
+    schema: Option<&str>,
+) -> turso_core::Result<String> {
+    creation_namespace(conn, schema).map(|(name, _)| name)
+}
+
+fn creation_namespace(
+    conn: &Connection,
+    schema: Option<&str>,
+) -> turso_core::Result<(String, NamespaceId)> {
+    let qualifier = match schema {
+        // PostgreSQL lets a superuser make a function in these schemas.
+        // tursopg keeps no objects of users in them.
+        Some(schema)
+            if crate::catalog::BUILTIN_SCHEMAS
+                .iter()
+                .any(|(_, built_in)| *built_in == schema) =>
+        {
+            return Err(not_supported(format!("a function in the schema {schema}")));
+        }
+        Some(schema) => {
+            let namespace = schema_namespace(schema, conn.qualifier(schema))?;
+            return Ok((schema.to_string(), namespace));
+        }
+        None => conn.search_order().into_iter().next().ok_or_else(|| {
+            sqlstate_error(
+                SQLSTATE_INVALID_SCHEMA_NAME,
+                "no schema has been selected to create in",
+                None,
+            )
+        })?,
+    };
+    let name = qualifier.name.clone();
+    let namespace = schema_namespace(&name, Some(qualifier))?;
+    Ok((name, namespace))
+}
+
+/// Fails when a call of function `name` with `argument_count` arguments
+/// without a schema would not call the function that CREATE FUNCTION
+/// defines.
+///
+/// Such a call finds a function that tursopg has first. PostgreSQL would
+/// call the function a user defined where it has no such function itself,
+/// as for `hex()`, and the `::jsonb` cast of tursopg calls a function of
+/// its own.
+///
+/// PostgreSQL also has built-in functions that tursopg does not have, such
+/// as `left(text, integer)`. In PostgreSQL the call finds those in
+/// pg_catalog before a function of a user with the same argument types,
+/// where tursopg would call the function of the user.
+// FIXME(pg-catalog): The function is refused when pg_catalog has a function of the name that takes the number of arguments, of any types. PostgreSQL creates the function, and a call chooses between the two by the types of the arguments (pg_proc.proargtypes): `left(integer, integer)` of a user is called for two integers. A lookup of the call in pg_proc by argument types replaces the refusal.
+fn check_name_is_not_built_in(
+    conn: &Connection,
+    name: &str,
+    argument_count: usize,
+) -> turso_core::Result<()> {
+    let is_built_in = !matches!(
+        crate::catalog::PostgresDialect.resolve_function(name, argument_count),
+        Ok(None)
+    ) || conn
+        .syms
+        .read()
+        .resolve_function(name, argument_count)
+        .is_some();
+    let is_built_in_of_postgres = || {
+        turso_pg_catalog::PG_PROC.iter().any(|function| {
+            let most = usize::try_from(function.pronargs).unwrap_or(0);
+            let fewest =
+                most.saturating_sub(usize::try_from(function.pronargdefaults).unwrap_or(0));
+            // The last parameter of a VARIADIC function takes one argument
+            // or more.
+            let takes_the_arguments = (fewest..=most).contains(&argument_count)
+                || (function.provariadic != 0 && argument_count > most);
+            function.pronamespace == crate::procs::PG_CATALOG
+                && function.proname.eq_ignore_ascii_case(name)
+                && takes_the_arguments
+        })
+    };
+    if is_built_in || is_built_in_of_postgres() {
+        return Err(sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            format!(
+                "a function with the name and number of parameters of the built-in \
+                 function {name} is not supported"
+            ),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+/// Looks up the functions of a DROP FUNCTION statement as PostgreSQL does,
+/// and returns the engine's statement that deletes them, or None when IF
+/// EXISTS skips every one.
+pub(crate) fn drop_statement(
+    conn: &Arc<Connection>,
+    stmt: &PgDropFunctionStmt,
+) -> turso_core::Result<Option<ast::Stmt>> {
+    let schema = conn.current_schema();
+    let mut dropped: Vec<Arc<SqlFunction>> = Vec::new();
+    for target in &stmt.functions {
+        if let Some(built_in) = find_built_in_function(conn, &schema, target)? {
+            return Err(sqlstate_error(
+                SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
+                format!(
+                    "cannot drop function {built_in} because it is required by the database system"
+                ),
+                None,
+            ));
+        }
+        match find_named_function(conn, &schema, target, stmt.if_exists)? {
+            // PostgreSQL drops a function once when the statement names it
+            // more than once.
+            Some(function) if dropped.iter().any(|dropped| dropped.oid == function.oid) => {}
+            Some(function) => {
+                // PostgreSQL checks the owner of each function when it has
+                // found the function, before it looks for dependent objects.
+                check_owner(conn, &schema, &function)?;
+                dropped.push(function);
+            }
+            None if stmt.if_exists => {}
+            None => return Err(undefined_function(target)),
+        }
+    }
+    let mut functions = Vec::with_capacity(dropped.len());
+    let mut dependents = Vec::new();
+    for function in &dropped {
+        let schema_name = function.schema_name(&schema)?;
+        let signature = function.signature()?;
+        for dependent in dependents_of(&schema, function, schema_name, None)? {
+            // PostgreSQL drops the dependent object too, or the default of
+            // a column, which tursopg cannot do.
+            if stmt.cascade {
+                return Err(not_supported(format!(
+                    "DROP FUNCTION ... CASCADE when an object depends on the function \
+                     ({dependent} depends on function {signature})"
+                )));
+            }
+            dependents.push(format!("{dependent} depends on function {signature}"));
+        }
+        let argument_types = function
+            .definition()?
+            .parameters
+            .iter()
+            .map(|parameter| parameter.type_name.clone())
+            .collect();
+        functions.push(ast::FunctionSignature {
+            name: qualified_name(schema_name, &function.name),
+            argument_types: Some(argument_types),
+        });
+    }
+    if let [function] = dropped.as_slice() {
+        if !dependents.is_empty() {
+            return Err(LimboError::dependent_objects(
+                format!("function {}", function.signature()?),
+                dependents,
+            ));
+        }
+    } else if !dependents.is_empty() {
+        return Err(crate::error::several_dropped_objects_have_dependents(
+            LimboError::dependent_objects(String::new(), dependents),
+        ));
+    }
+    Ok((!functions.is_empty()).then_some(ast::Stmt::DropFunction {
+        if_exists: stmt.if_exists,
+        functions,
+    }))
+}
+
+/// Fails when the current role is not an owner of `function`, as DROP
+/// FUNCTION and COMMENT ON FUNCTION need.
+pub(crate) fn check_owner(
+    conn: &Connection,
+    schema: &Schema,
+    function: &SqlFunction,
+) -> turso_core::Result<()> {
+    if conn.current_role_is_superuser()
+        || crate::roles::schema_roles(schema).has_privileges_of(conn.current_role(), function.owner)
+    {
+        return Ok(());
+    }
+    Err(sqlstate_error(
+        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+        format!("must be owner of function {}", function.name),
+        None,
+    ))
+}
+
+/// Fails when `target` names a built-in function of PostgreSQL, which
+/// tursopg keeps no comment for.
+pub(crate) fn check_is_not_built_in(
+    conn: &Connection,
+    schema: &Schema,
+    target: &PgFunctionTarget,
+) -> turso_core::Result<()> {
+    match find_built_in_function(conn, schema, target)? {
+        Some(built_in) => Err(not_supported(format!(
+            "COMMENT ON the built-in function {built_in}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The built-in function of PostgreSQL that `target` names, as DROP
+/// FUNCTION and COMMENT ON FUNCTION find it, written as an error message
+/// names a function, such as `lower(text)`. None when `target` names no
+/// built-in function. The built-in functions are in the schema pg_catalog,
+/// which a name without a schema looks in before the search path.
+// FIXME(pg-catalog): The types of `target` are compared by the oid that
+// their names have in pg_type, and a name without a list of types finds a
+// built-in function only when no function of a user has the name.
+// PostgreSQL's LookupFuncWithArgs looks the name up in pg_proc over
+// pg_catalog and the search path together. That lookup would replace this
+// function and find_named_function.
+fn find_built_in_function(
+    conn: &Connection,
+    schema: &Schema,
+    target: &PgFunctionTarget,
+) -> turso_core::Result<Option<String>> {
+    if target
+        .schema
+        .as_deref()
+        .is_some_and(|schema| schema != "pg_catalog")
+    {
+        return Ok(None);
+    }
+    let argument_types: Option<Vec<Option<i64>>> = target.argument_types.as_ref().map(|types| {
+        types
+            .iter()
+            .map(|name| crate::catalog::pg_type_oid(name))
+            .collect()
+    });
+    let mut built_in = turso_pg_catalog::PG_PROC.iter().filter(|function| {
+        // An aggregate or a procedure is not dropped as a function.
+        function.pronamespace == crate::procs::PG_CATALOG
+            && matches!(function.prokind, 'f' | 'w')
+            && function.proname == target.name
+            && argument_types.as_ref().is_none_or(|types| {
+                types
+                    .iter()
+                    .copied()
+                    .eq(function.proargtypes.iter().map(|&oid| Some(i64::from(oid))))
+            })
+    });
+    let Some(function) = built_in.next() else {
+        return Ok(None);
+    };
+    // A name without a list of types has to name one function.
+    let of_user = target.schema.is_none()
+        && target.argument_types.is_none()
+        && !matches!(find_named_function(conn, schema, target, true), Ok(None));
+    if built_in.next().is_some() || of_user {
+        return Err(sqlstate_error(
+            SQLSTATE_AMBIGUOUS_FUNCTION,
+            format!("function name \"{}\" is not unique", target.name),
+            None,
+        ));
+    }
+    let types: Vec<String> = function
+        .proargtypes
+        .iter()
+        .map(|&oid| crate::functions::format_type(i64::from(oid), None))
+        .collect();
+    Ok(Some(format!("{}({})", function.proname, types.join(","))))
+}
+
+/// A description of each object with an expression stored in `schema` that
+/// calls `function`, a function of the schema named `schema_name`: a
+/// default, a CHECK constraint, a policy or a view. An object of namespace
+/// `outside` does not count. Without the function, such an object could not
+/// be used. PostgreSQL records such a use in pg_depend and refuses the
+/// DROP. The body of another function is not such a use: PostgreSQL drops a
+/// function that the body of another one calls.
+// FIXME(pg-catalog): This finds the uses of a function by the name that a
+// stored expression has for the call, which [`stored_call_name`] writes with
+// the schema of the function. A pg_depend table, with a row for each function
+// that a stored expression calls, would replace the search.
+fn dependents_of(
+    schema: &Schema,
+    function: &SqlFunction,
+    schema_name: &str,
+    outside: Option<NamespaceId>,
+) -> turso_core::Result<Vec<String>> {
+    let mut dependents: Vec<String> = Vec::new();
+    turso_core::walk_schema_expressions(
+        schema,
+        &crate::catalog::PostgresDialect,
+        &mut |owner_namespace, owner, expr| {
+            if let ast::Expr::FunctionCall { name, args, .. } = expr {
+                let is_call = args.len() == function.argument_count
+                    && split_function_name(name.as_str())
+                        == (Some(schema_name), function.name.as_str());
+                if is_call && outside != Some(owner_namespace) {
+                    let owner = owner.to_string();
+                    if !dependents.contains(&owner) {
+                        dependents.push(owner);
+                    }
+                }
+            }
+            Ok(WalkControl::Continue)
+        },
+    )?;
+    Ok(dependents)
+}
+
+/// The error for `target`, a function that does not exist.
+pub(crate) fn undefined_function(target: &PgFunctionTarget) -> LimboError {
+    let message = match &target.argument_types {
+        Some(types) => format!(
+            "function {}({}) does not exist",
+            target.name,
+            types.join(", ")
+        ),
+        None => format!("could not find a function named \"{}\"", target.name),
+    };
+    sqlstate_error(SQLSTATE_UNDEFINED_FUNCTION, message, None)
+}
+
+/// The function that `target` names, which DROP FUNCTION or COMMENT ON
+/// FUNCTION finds as PostgreSQL does, or None when there is none.
+/// `if_exists` makes a schema that does not exist find no function.
+pub(crate) fn find_named_function(
+    conn: &Connection,
+    schema: &Schema,
+    target: &PgFunctionTarget,
+    if_exists: bool,
+) -> turso_core::Result<Option<Arc<SqlFunction>>> {
+    let Some(state) = schema_state::schema_state(schema) else {
+        return Ok(None);
+    };
+    let namespaces = match &target.schema {
+        Some(name) => match schema_namespace(name, conn.qualifier(name)) {
+            Ok(namespace) => vec![namespace],
+            // PostgreSQL does not report a missing schema for DROP FUNCTION
+            // IF EXISTS.
+            Err(_) if if_exists => return Ok(None),
+            Err(error) => return Err(error),
+        },
+        None => search_namespaces(
+            conn.search_order()
+                .into_iter()
+                .map(|qualifier| qualifier.target),
+        ),
+    };
+    for namespace in namespaces {
+        let mut functions = state
+            .functions
+            .iter()
+            .filter(|function| function.namespace == namespace && function.name == target.name)
+            .filter(|function| {
+                target
+                    .argument_types
+                    .as_ref()
+                    .is_none_or(|types| function.has_argument_types(types))
+            });
+        let Some(function) = functions.next() else {
+            continue;
+        };
+        if functions.next().is_some() {
+            return Err(sqlstate_error(
+                SQLSTATE_AMBIGUOUS_FUNCTION,
+                format!("function name \"{}\" is not unique", target.name),
+                None,
+            ));
+        }
+        return Ok(Some(Arc::clone(function)));
+    }
+    Ok(None)
+}
+
+/// A description of the first object outside `namespace` that calls a
+/// function of `namespace`, such as `the default of column v in table t
+/// depends on function f()`. DROP SCHEMA ... CASCADE drops the functions of
+/// the schema, and PostgreSQL drops such an object, or the default of a
+/// column, with them.
+pub(crate) fn dependent_on_schema_functions(
+    conn: &Connection,
+    namespace: NamespaceId,
+) -> turso_core::Result<Option<String>> {
+    let schema = conn.current_schema();
+    let Some(state) = schema_state::schema_state(&schema) else {
+        return Ok(None);
+    };
+    for function in state.functions.in_namespace(namespace) {
+        let schema_name = function.schema_name(&schema)?;
+        if let Some(dependent) = dependents_of(&schema, function, schema_name, Some(namespace))?
+            .into_iter()
+            .next()
+        {
+            return Ok(Some(format!(
+                "{dependent} depends on function {}",
+                function.signature()?
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Fails when `parse_result` calls a function that a user defined with the
+/// schema pg_catalog, such as `pg_catalog.f(1)`, which PostgreSQL looks up
+/// only in pg_catalog. CREATE FUNCTION refuses the name and number of
+/// parameters of a built-in function, so such a call is of no built-in
+/// function.
+pub(crate) fn check_catalog_qualified_calls(
+    conn: &Connection,
+    parse_result: &turso_pg_parser::ParseResult,
+) -> turso_core::Result<()> {
+    let calls = turso_pg_parser::translator::catalog_qualified_function_calls(parse_result);
+    if calls.is_empty() {
+        return Ok(());
+    }
+    let schema = conn.current_schema();
+    let Some(state) = schema_state::schema_state(&schema) else {
+        return Ok(());
+    };
+    for (name, argument_count) in calls {
+        let is_user_function = state
+            .functions
+            .iter()
+            .any(|function| function.name == name && function.argument_count == argument_count);
+        if is_user_function {
+            return Err(sqlstate_error(
+                SQLSTATE_UNDEFINED_FUNCTION,
+                format!("function pg_catalog.{name} does not exist"),
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn schema_has_functions(conn: &Connection, namespace: NamespaceId) -> bool {
+    let schema = conn.current_schema();
+    schema_state::schema_state(&schema)
+        .is_some_and(|state| state.functions.in_namespace(namespace).next().is_some())
+}
+
+impl SqlFunction {
+    /// The function with `oid`, whose CREATE FUNCTION statement is `sql`.
+    pub(crate) fn new(
+        oid: i64,
+        name: String,
+        namespace: NamespaceId,
+        owner: RoleId,
+        argument_count: usize,
+        sql: String,
+    ) -> Self {
+        Self {
+            oid,
+            name,
+            namespace,
+            owner,
+            argument_count,
+            sql,
+            definition: OnceLock::new(),
+        }
+    }
+
+    /// The name of the schema of the function, which is in `schema`.
+    fn schema_name<'a>(&self, schema: &'a Schema) -> turso_core::Result<&'a str> {
+        schema.namespace_name(self.namespace).ok_or_else(|| {
+            LimboError::InternalError(format!(
+                "function {} is in a schema without a name",
+                self.name
+            ))
+        })
+    }
+
+    /// The function as an error message names it: its name and the types of
+    /// its parameters, as its definition writes them.
+    fn signature(&self) -> turso_core::Result<String> {
+        // A message names the types as PostgreSQL's format_procedure does:
+        // as format_type prints each, such as `integer` for `int4`, with a
+        // comma and no space between them. A type that neither knows, such as a
+        // domain, keeps the name it was written with.
+        let types: Vec<String> = self
+            .definition()?
+            .parameters
+            .iter()
+            .map(|parameter| {
+                let name = &parameter.type_name;
+                crate::catalog::pg_type_oid(name)
+                    .map(|oid| crate::functions::format_type(oid, None))
+                    .filter(|formatted| formatted != "unknown")
+                    .unwrap_or_else(|| name.clone())
+            })
+            .collect();
+        Ok(format!("{}({})", self.name, types.join(",")))
+    }
+
+    /// Whether the parameters of the function have the types `types`, as
+    /// DROP FUNCTION and COMMENT ON FUNCTION list them. The translator
+    /// names a type in both places without its schema and type modifier,
+    /// with the name that PostgreSQL's grammar gives it, such as `int4`
+    /// for `integer`. A function whose stored statement cannot be read has
+    /// no types.
+    // FIXME(pg-catalog): PostgreSQL compares the oids of the types
+    // (pg_proc.proargtypes), so a type written with another schema, or a
+    // domain of the same name in another schema, is another type. A lookup
+    // of the types in pg_type would replace the comparison of names.
+    fn has_argument_types(&self, types: &[String]) -> bool {
+        self.definition().is_ok_and(|definition| {
+            definition
+                .parameters
+                .iter()
+                .map(|parameter| parameter.type_name.as_str())
+                .eq(types.iter().map(String::as_str))
+        })
+    }
+
+    /// What the function's stored statement defines.
+    pub(crate) fn definition(&self) -> turso_core::Result<&Definition> {
+        self.definition
+            .get_or_init(|| {
+                let parsed = parse_sql_function_definition(&self.sql).map_err(|error| {
+                    LimboError::Corrupt(format!(
+                        "the stored definition of function {} cannot be read: {error}",
+                        self.name
+                    ))
+                })?;
+                Definition::new(parsed)
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+}
+
+impl Definition {
+    /// Checks the definition that a CREATE FUNCTION statement gives and
+    /// numbers the parameters that the body reads by name.
+    fn new(parsed: SqlFunctionDefinition) -> turso_core::Result<Self> {
+        let SqlFunctionDefinition {
+            parameters,
+            return_type,
+            volatility,
+            source,
+            mut body,
+            hints,
+        } = parsed;
+        // The body reads a parameter as its argument cast to the type of
+        // the parameter.
+        // FIXME(pg-catalog): The cast is where the body reads the parameter, so an argument for a parameter that the body does not read is not checked against the type of the parameter: `f('abc')` for an int parameter that the body does not read gives no error. An expression tree that carries PostgreSQL types would check each argument against pg_proc.proargtypes, as PostgreSQL does when it analyzes the call.
+        walk_expr_mut(&mut body, &mut |expr| {
+            match expr {
+                ast::Expr::Id(name) => {
+                    let Some(position) = parameters
+                        .iter()
+                        .position(|parameter| parameter.name.as_deref() == Some(name.as_str()))
+                    else {
+                        return Err(sqlstate_error(
+                            SQLSTATE_UNDEFINED_COLUMN,
+                            format!("column \"{}\" does not exist", name.as_str()),
+                            None,
+                        ));
+                    };
+                    *expr = parameters[position].value.clone();
+                    return Ok(WalkControl::SkipChildren);
+                }
+                ast::Expr::Parameter(variable) => {
+                    let number = variable.index.get() as usize;
+                    if number > parameters.len() {
+                        return Err(sqlstate_error(
+                            SQLSTATE_UNDEFINED_PARAMETER,
+                            format!("there is no parameter ${number}"),
+                            None,
+                        ));
+                    }
+                    *expr = parameters[number - 1].value.clone();
+                    return Ok(WalkControl::SkipChildren);
+                }
+                ast::Expr::Qualified(..) | ast::Expr::DoublyQualified(..) => {
+                    return Err(not_supported("a name with a qualifier in a function body"));
+                }
+                // PostgreSQL does not put a body with a subquery in place of
+                // the call. It runs the body as a query of its own for each
+                // call, so the subquery sees or does not see the changes of
+                // the calling statement as the volatility of the function
+                // says. An inlined body cannot do that.
+                ast::Expr::Subquery(_) | ast::Expr::Exists(_) | ast::Expr::InSelect { .. } => {
+                    return Err(not_supported("a subquery in a function body"));
+                }
+                ast::Expr::FunctionCallStar { .. } => {
+                    return Err(not_supported("an aggregate function in a function body"));
+                }
+                ast::Expr::FunctionCall {
+                    name,
+                    args,
+                    filter_over,
+                    ..
+                } => {
+                    let is_aggregate_or_window = filter_over.over_clause.is_some()
+                        || matches!(
+                            resolve_builtin_function(name.as_str(), args.len()),
+                            Ok(Some(Func::Agg(_) | Func::Window(_)))
+                        );
+                    if is_aggregate_or_window {
+                        return Err(not_supported(
+                            "an aggregate or window function in a function body",
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            Ok(WalkControl::Continue)
+        })?;
+        Ok(Self {
+            parameters,
+            return_type,
+            volatility,
+            source,
+            body,
+            hints,
+        })
+    }
+
+    /// Compiles the body with NULL for every argument, so that CREATE
+    /// FUNCTION reports a body that names a function or table that does not
+    /// exist, as PostgreSQL does. `schema_name` and `name` name the function
+    /// that is being defined.
+    fn check_body_compiles(
+        &self,
+        conn: &Arc<Connection>,
+        schema_name: &str,
+        name: &str,
+    ) -> turso_core::Result<()> {
+        self.check_does_not_call_itself(conn, schema_name, name)?;
+        let mut body = self.body.clone();
+        walk_expr_mut(&mut body, &mut |expr| {
+            if matches!(expr, ast::Expr::Parameter(_)) {
+                *expr = ast::Expr::Literal(ast::Literal::Null);
+            }
+            Ok(WalkControl::Continue)
+        })?;
+        let select = ast::Stmt::Select(ast::Select {
+            with: None,
+            body: ast::SelectBody {
+                select: ast::OneSelect::Select {
+                    distinctness: None,
+                    columns: vec![ast::ResultColumn::Expr(Box::new(body), None)],
+                    from: None,
+                    where_clause: None,
+                    group_by: None,
+                    window_clause: vec![],
+                },
+                compounds: vec![],
+            },
+            order_by: vec![],
+            limit: None,
+        });
+        let input = select.to_string();
+        conn.prepare_translated_stmt(select, &input)?;
+        Ok(())
+    }
+
+    /// The body takes the place of a call, so a body that calls its own
+    /// function would be inlined forever.
+    fn check_does_not_call_itself(
+        &self,
+        conn: &Connection,
+        schema_name: &str,
+        name: &str,
+    ) -> turso_core::Result<()> {
+        let first_schema_of_search_path = crate::session::current_schema(conn);
+        let mut body = self.body.clone();
+        walk_expr_mut(&mut body, &mut |expr| {
+            if let ast::Expr::FunctionCall {
+                name: called, args, ..
+            } = expr
+            {
+                let calls_itself = args.len() == self.parameters.len()
+                    && match split_function_name(called.as_str()) {
+                        (Some(schema), called) => schema == schema_name && called == name,
+                        (None, called) => {
+                            called == name
+                                && first_schema_of_search_path.as_deref() == Some(schema_name)
+                        }
+                    };
+                if calls_itself {
+                    return Err(not_supported("a function that calls itself"));
+                }
+            }
+            Ok(WalkControl::Continue)
+        })?;
+        Ok(())
+    }
+}

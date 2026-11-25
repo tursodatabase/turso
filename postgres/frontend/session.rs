@@ -15,6 +15,7 @@ use crate::settings::{
     find_parameter, ConfigParameter, ConnectionSettings, Parameter, PgSessionState, SetRole,
     SettingScope,
 };
+use crate::sql_functions;
 use crate::statement::{PgTxState, PostRunFn, StatementResultKind, TxRole};
 use turso_core::ast::{self};
 use turso_core::dialect::Dialect;
@@ -524,6 +525,7 @@ fn translate_statement<'a>(
     if pg_conn.tx.is_aborted() && !is_tx_exit_stmt(&parse_result) {
         return Err(in_failed_sql_transaction_error());
     }
+    sql_functions::check_catalog_qualified_calls(&pg_conn.conn, &parse_result)?;
 
     if let Some(execute) = turso_pg_parser::prepared::try_extract_execute(&parse_result)
         .map_err(|e| translation_error(&pg_conn.conn, e))?
@@ -1388,6 +1390,21 @@ impl DeferredOperation {
                             return Err(LimboError::ReadOnly);
                         }
                         drop_relations_commands(conn, stmt)?
+                    }
+                    FrontendStmt::CreateFunction(stmt) => {
+                        if conn.is_tx_read_only() {
+                            return Err(LimboError::ReadOnly);
+                        }
+                        vec![ast_statement(sql_functions::create_statement(conn, stmt)?)]
+                    }
+                    FrontendStmt::DropFunction(stmt) => {
+                        if conn.is_tx_read_only() {
+                            return Err(LimboError::ReadOnly);
+                        }
+                        sql_functions::drop_statement(conn, stmt)?
+                            .map(ast_statement)
+                            .into_iter()
+                            .collect()
                     }
                     FrontendStmt::CopyFrom(stmt) => {
                         *active = Some(crate::Statement::new(prepare_copy_columns(
@@ -2255,6 +2272,8 @@ fn try_prepare_special(
         | FrontendStmt::CreateSchema(_)
         | FrontendStmt::DropSchema(_)
         | FrontendStmt::DropRelations(_)
+        | FrontendStmt::CreateFunction(_)
+        | FrontendStmt::DropFunction(_)
         | FrontendStmt::CopyFrom(_)
         | FrontendStmt::RefreshMatview(_)
         | FrontendStmt::CommentOn(_)
@@ -2373,6 +2392,15 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
         FrontendStmt::DropSchema(stmt) => {
             PermissionDenied::owner(Action::Drop, Object::Schema(stmt.name.clone()))
         }
+        FrontendStmt::CreateFunction(stmt) => PermissionDenied::privilege(
+            Action::Create,
+            Object::Schema(sql_functions::creation_schema_name(
+                conn,
+                stmt.schema.as_deref(),
+            )?),
+        ),
+        // Who may drop a function is decided when the function is found.
+        FrontendStmt::DropFunction(_) => return Ok(()),
         FrontendStmt::CopyFrom(stmt) => {
             PermissionDenied::privilege(Action::Read, Object::File(stmt.filename.clone()))
         }
@@ -2776,7 +2804,9 @@ fn drop_schema_commands(
     }
 
     let objects = schema_objects(conn, &name)?;
-    if !stmt.cascade && !objects.is_empty() {
+    let namespace = conn.qualifier(&name).expect("the schema exists").target.id;
+    let has_functions = sql_functions::schema_has_functions(conn, namespace);
+    if !stmt.cascade && (!objects.is_empty() || has_functions) {
         return Err(sqlstate_error(
             SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
             format!("cannot drop schema \"{name}\" because other objects depend on it"),
@@ -2784,6 +2814,17 @@ fn drop_schema_commands(
         ));
     }
     reject_users_of_types_outside(conn, &name)?;
+
+    if let Some(dependent) = sql_functions::dependent_on_schema_functions(conn, namespace)? {
+        return Err(sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            format!(
+                "DROP SCHEMA \"{name}\" CASCADE is not supported when an object of another \
+                 schema depends on an object of the schema: {dependent}"
+            ),
+            None,
+        ));
+    }
 
     let dropped_with_a_table = sequences_owned_by_tables(conn, &name, &objects);
     let mut commands: Vec<_> = views_of_other_schemas_that_read(conn, &name, &objects)
@@ -2848,6 +2889,13 @@ fn reject_users_of_types_outside(conn: &Arc<Connection>, schema_name: &str) -> R
 fn engine_statement(sql: String) -> DeferredStatement {
     DeferredStatement {
         command: DeferredCommand::Engine(sql),
+        context: CommandContext::Default,
+    }
+}
+
+fn ast_statement(stmt: ast::Stmt) -> DeferredStatement {
+    DeferredStatement {
+        command: DeferredCommand::Ast(stmt),
         context: CommandContext::Default,
     }
 }

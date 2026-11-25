@@ -48,6 +48,7 @@ use crate::catalog::{engine_role_by_name, role_oid, role_oid_by_name};
 use crate::catalog_writer::{CatalogWriter, Duplicates, RowRegs};
 use crate::descriptions::{emit_delete_comments, Dropped};
 use crate::error::{not_supported, sqlstate_error, sqlstate_error_with_hint};
+use crate::function_catalog;
 use crate::oids::emit_allocate_oid;
 pub(crate) use crate::oids::FIRST_NORMAL_OBJECT_ID;
 use crate::policies::{self, TablePolicies};
@@ -881,11 +882,11 @@ impl Catalog for PostgresCatalog {
         ctx: &CmdContext<'_>,
         cmd: &CatalogCmd<'_>,
     ) -> turso_core::Result<()> {
-        // FIXME: These two commands return before the catalog of SQLite sees
+        // FIXME: These commands return before the catalog of SQLite sees
         // them. A schema has no row in `sqlite_schema`, and the catalog of
-        // SQLite stores no namespaces, so it refuses both commands with an
-        // error. Every other command goes to it first, for its
-        // `sqlite_schema` rows, and gets its class rows below. A catalog
+        // SQLite stores no namespaces and no functions, so it refuses these
+        // commands with an error. Every other command goes to it first, for
+        // its `sqlite_schema` rows, and gets its class rows below. A catalog
         // that says for each command whether the catalog of SQLite has a
         // part in it would replace this early return.
         match cmd {
@@ -893,7 +894,16 @@ impl Catalog for PostgresCatalog {
                 return crate::namespaces::emit_create_schema(program, ctx, schema)
             }
             CatalogCmd::DropSchema(schema) => {
-                return crate::namespaces::emit_drop_schema(program, ctx, schema)
+                // The frontend dropped the schema's other objects with
+                // statements of their own before this one.
+                function_catalog::emit_drop_schema_functions(program, ctx, schema.id)?;
+                return crate::namespaces::emit_drop_schema(program, ctx, schema);
+            }
+            CatalogCmd::CreateFunction(create) => {
+                return function_catalog::emit_create_function(program, ctx, create)
+            }
+            CatalogCmd::DropFunction(drop) => {
+                return function_catalog::emit_drop_function(program, ctx, drop)
             }
             _ => {}
         }
@@ -1094,9 +1104,10 @@ impl Catalog for PostgresCatalog {
             | CatalogCmd::CreateType(_)
             | CatalogCmd::ReplaceType(_)
             | CatalogCmd::CreateSchema(_)
-            | CatalogCmd::DropSchema(_)
-            | CatalogCmd::CreateFunction(_)
-            | CatalogCmd::DropFunction(_) => {}
+            | CatalogCmd::DropSchema(_) => {}
+            CatalogCmd::CreateFunction(_) | CatalogCmd::DropFunction(_) => {
+                unreachable!("functions are stored above")
+            }
         }
         Ok(())
     }

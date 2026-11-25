@@ -14,6 +14,7 @@ mod role;
 mod row_security;
 mod schema_types;
 mod sequence;
+mod sql_functions;
 mod table;
 mod type_aliases;
 mod update_from;

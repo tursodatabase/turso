@@ -56,6 +56,7 @@ mod text_out;
 pub use builtin_catalog::{BuiltinCatalog, BuiltinRows, CatalogTable, RowSink};
 pub use float_out::{float4_text, float8_text, float_numeric_text};
 pub use generated::*;
+pub use text_out::push_array;
 
 #[cfg(test)]
 mod tests {
