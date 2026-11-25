@@ -2833,6 +2833,24 @@ impl turso_core::Catalog for NotesCommands {
                     .push(format!("drop schema {}", schema.name));
                 return Ok(());
             }
+            // SQLite's catalog stores no functions, so this one stores
+            // nothing either.
+            turso_core::CatalogCmd::CreateFunction(function) => {
+                self.commands.lock().unwrap().push(format!(
+                    "create function {} with {} parameters: {}",
+                    function.name, function.argument_count, function.sql
+                ));
+                return Ok(());
+            }
+            turso_core::CatalogCmd::DropFunction(drop) => {
+                for function in drop.functions {
+                    self.commands
+                        .lock()
+                        .unwrap()
+                        .push(format!("drop function {}", function.name));
+                }
+                return Ok(());
+            }
             _ => {}
         }
         turso_core::SqliteCatalog.emit(program, ctx, cmd)
@@ -2865,6 +2883,155 @@ fn the_catalog_gets_a_new_trigger_and_a_dropped_trigger() {
             "drop tr"
         ]
     );
+}
+
+/// A CREATE FUNCTION and a DROP FUNCTION as a frontend translates them.
+fn function_statements() -> [turso_core::ast::Stmt; 2] {
+    use turso_core::ast::{FunctionSignature, Name, QualifiedName, Stmt};
+    let name = QualifiedName::single(Name::exact("answer".to_string()));
+    [
+        Stmt::CreateFunction {
+            or_replace: false,
+            name: name.clone(),
+            argument_count: 0,
+            body: Box::new(turso_core::ast::Expr::Literal(
+                turso_core::ast::Literal::Numeric("42".to_string()),
+            )),
+            sql: "CREATE FUNCTION answer() RETURNS int AS 'SELECT 42'".to_string(),
+        },
+        Stmt::DropFunction {
+            if_exists: false,
+            functions: vec![FunctionSignature {
+                name,
+                argument_types: Some(Vec::new()),
+            }],
+        },
+    ]
+}
+
+#[test]
+fn the_catalog_gets_a_new_function_and_a_dropped_function() {
+    let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let dialect = Arc::new(DialectWithCatalog {
+        catalog: NotesCommands {
+            commands: commands.clone(),
+        },
+        namespaces: false,
+    });
+    let db = Database::open_file(Arc::new(MemoryIO::new()), ":memory:", dialect).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    for stmt in function_statements() {
+        conn.prepare_ast_stmt(stmt)
+            .unwrap()
+            .run_ignore_rows()
+            .unwrap();
+    }
+
+    assert_eq!(
+        *commands.lock().unwrap(),
+        [
+            "create function answer with 0 parameters: \
+             CREATE FUNCTION answer() RETURNS int AS 'SELECT 42'",
+            "drop function answer"
+        ]
+    );
+}
+
+#[test]
+fn a_printed_create_function_has_the_parameters_and_the_body() {
+    use turso_core::ast::{Expr, Name, Operator, Parameter, QualifiedName, Stmt};
+    let parameter = |position| {
+        Box::new(Expr::Parameter(Parameter::indexed(
+            std::num::NonZeroU32::new(position).unwrap(),
+        )))
+    };
+    let [answer, _] = function_statements();
+    let plus = Stmt::CreateFunction {
+        or_replace: true,
+        name: QualifiedName::single(Name::exact("plus".to_string())),
+        argument_count: 2,
+        body: Box::new(Expr::Binary(parameter(1), Operator::Add, parameter(2))),
+        sql: "CREATE OR REPLACE FUNCTION plus(a int, b int) RETURNS int AS 'SELECT a + b'"
+            .to_string(),
+    };
+
+    assert_eq!(answer.to_string(), "CREATE FUNCTION answer () RETURN 42");
+    assert_eq!(
+        plus.to_string(),
+        "CREATE OR REPLACE FUNCTION plus (?1, ?2) RETURN ?1 + ?2"
+    );
+}
+
+/// The engine compiles the body of a function in place of a call, so it
+/// refuses a CREATE FUNCTION whose body it cannot compile that way. The
+/// catalog does not get the function.
+#[test]
+fn create_function_with_a_body_that_calls_an_aggregate_is_refused() {
+    use turso_core::ast::{Expr, FunctionTail, Literal, Name, QualifiedName, Stmt};
+    let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let dialect = Arc::new(DialectWithCatalog {
+        catalog: NotesCommands {
+            commands: commands.clone(),
+        },
+        namespaces: false,
+    });
+    let db = Database::open_file(Arc::new(MemoryIO::new()), ":memory:", dialect).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    let err = conn
+        .prepare_ast_stmt(Stmt::CreateFunction {
+            or_replace: false,
+            name: QualifiedName::single(Name::exact("total".to_string())),
+            argument_count: 0,
+            body: Box::new(Expr::FunctionCall {
+                name: Name::exact("sum".to_string()),
+                distinctness: None,
+                args: vec![Box::new(Expr::Literal(Literal::Numeric("1".to_string())))],
+                order_by: Vec::new(),
+                within_group: Vec::new(),
+                filter_over: FunctionTail {
+                    filter_clause: None,
+                    over_clause: None,
+                },
+                schema_expr: Default::default(),
+            }),
+            sql: "CREATE FUNCTION total() RETURNS int AS 'SELECT sum(1)'".to_string(),
+        })
+        .unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("an aggregate or window function in the body of function total"),
+        "{err}"
+    );
+    assert!(commands.lock().unwrap().is_empty());
+}
+
+#[test]
+fn sqlite_catalog_refuses_functions() {
+    let db = Database::open_file(
+        Arc::new(MemoryIO::new()),
+        ":memory:",
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    let [create, drop] = function_statements();
+    for (stmt, message) in [
+        (create, "CREATE FUNCTION is not supported"),
+        (drop, "DROP FUNCTION is not supported"),
+    ] {
+        let error = conn.prepare_ast_stmt(stmt).expect_err("refused");
+        assert!(error.to_string().contains(message), "{error}");
+    }
 }
 
 #[test]
