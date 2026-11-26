@@ -3541,10 +3541,7 @@ impl Pager {
 
     #[instrument(skip_all, level = Level::DEBUG)]
     pub fn maybe_allocate_page1(&self) -> IOResultOr<()> {
-        turso_assert!(
-            self.is_authenticated(),
-            "page allocation requires an authenticated pager"
-        );
+        self.check_authenticated()?;
         if !self.db_initialized() {
             if let Some(_lock) = self.shared.init_lock.try_lock() {
                 return Ok(self.allocate_page1()?.map(|_| ()));
@@ -5981,10 +5978,7 @@ impl Pager {
 
     #[instrument(skip_all, level = Level::DEBUG)]
     pub fn allocate_page1(&self) -> IOResultOr<PageRef> {
-        turso_assert!(
-            self.is_authenticated(),
-            "page allocation requires an authenticated pager"
-        );
+        self.check_authenticated()?;
         let state = self.allocate_page1_state.read().clone();
         match state {
             AllocatePage1State::Start => {
