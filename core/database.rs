@@ -534,6 +534,7 @@ impl AuthenticatedHeader {
                 "authenticated header belongs to another database".into(),
             ));
         }
+        database.check_authenticated_cipher(self.cipher)?;
         Ok((self.page_size, self.reserved_space, self.io_ctx))
     }
 }
