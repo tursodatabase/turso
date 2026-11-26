@@ -1659,6 +1659,19 @@ impl SharedPagerState {
         self.verifier.get().is_some()
     }
 
+    /// Keeps a sample encrypted with `key` after `key` decrypted page 1 of a
+    /// database that was opened without a key. Only the key of the database
+    /// decrypts page 1, so a sample that exists already belongs to the same
+    /// key and stays.
+    pub(crate) fn set_verifier_from_page_1_key(&self, key: &EncryptionKey) -> Result<()> {
+        if self.has_verifier() {
+            return Ok(());
+        }
+        let identity = EncryptionIdentity::new(self.encryption_cipher(), key)?;
+        let _ = self.verifier.set(identity.verifier);
+        Ok(())
+    }
+
     /// Makes the database encrypted without the checks of
     /// [Pager::encrypt_new_database], like a connection on another thread
     /// that does it while a header is being authenticated.
