@@ -3233,6 +3233,9 @@ impl Pager {
 
     /// Set the page size of an empty database for all of its pagers. Does nothing once page 1 exists.
     pub fn set_initial_page_size(&self, size: PageSize) -> Result<()> {
+        // Under the lock, because PRAGMA cipher and PRAGMA hexkey can make a
+        // new database encrypted.
+        let _lock = self.shared.init_lock.lock();
         if self.encryption_cipher() != CipherMode::None {
             if self.get_page_size_unchecked() == size {
                 return Ok(());
@@ -3241,7 +3244,6 @@ impl Pager {
                 "encrypted database page size is fixed when opening the database".into(),
             ));
         }
-        let _lock = self.shared.init_lock.lock();
         if self.db_initialized() {
             return Ok(());
         }
