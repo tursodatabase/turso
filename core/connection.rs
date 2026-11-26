@@ -10,6 +10,7 @@ use crate::schema::ident::Ident;
 use crate::security::roles::RoleId;
 use crate::state_machine::StateMachine;
 use crate::statement::{SqlText, StatementOrigin};
+use crate::storage::encryption::{encryption_pragma_refused, EncryptionSetting};
 use crate::storage::{checksum::CHECKSUM_REQUIRED_RESERVED_BYTES, pager::SavepointResult};
 use crate::sync::{
     atomic::{
@@ -718,6 +719,12 @@ pub struct Connection {
     /// because only the connections of an encrypted database have a key,
     /// and inline it takes 33 bytes.
     pub(crate) encryption_key: OnceLock<Box<EncryptionKey>>,
+    /// The value that `PRAGMA cipher` or `PRAGMA hexkey` accepted while the
+    /// other value is not known yet.
+    pub(super) pending_encryption: Mutex<Option<EncryptionSetting>>,
+    /// True while `pending_encryption` holds a value. Lets each statement
+    /// check for an incomplete encryption setup without taking the lock.
+    pub(super) encryption_setup_pending: AtomicBool,
     sync_mode: AtomicSyncMode,
     temp_store: AtomicTempStore,
     data_sync_retry: AtomicBool,
@@ -977,6 +984,8 @@ impl Connection {
             executing_triggers: crate::connection::TriggerStack::new(),
             encryption_key: encryption_key
                 .map_or_else(OnceLock::new, |key| OnceLock::from(Box::new(key))),
+            pending_encryption: Mutex::new(None),
+            encryption_setup_pending: AtomicBool::new(false),
             sync_mode: AtomicSyncMode::new(SyncMode::Full),
             temp_store: AtomicTempStore::new(crate::TempStore::Default),
             data_sync_retry: AtomicBool::new(false),
