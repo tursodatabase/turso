@@ -15,7 +15,7 @@ use crate::sync::{
     atomic::{
         AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering,
     },
-    Arc, Mutex, RwLock,
+    Arc, Mutex, OnceLock, RwLock,
 };
 use crate::translate::catalog::{namespace_usage_denied, role_may_use_namespace};
 use crate::types::IOResult;
@@ -713,9 +713,10 @@ pub struct Connection {
     /// while it runs (see `op_program`), but other triggers on the same table
     /// fire.
     pub executing_triggers: TriggerStack,
-    /// Boxed, because only the connections of an encrypted database have a
-    /// key, and inline it takes 33 bytes.
-    pub(crate) encryption_key: Option<Box<EncryptionKey>>,
+    /// The key of the main database. It is set when the connection is
+    /// created. Boxed, because only the connections of an encrypted database
+    /// have a key, and inline it takes 33 bytes.
+    pub(crate) encryption_key: OnceLock<Box<EncryptionKey>>,
     sync_mode: AtomicSyncMode,
     temp_store: AtomicTempStore,
     data_sync_retry: AtomicBool,
@@ -973,7 +974,8 @@ impl Connection {
             metrics: RwLock::new(ConnectionMetrics::new()),
             nestedness: AtomicI32::new(0),
             executing_triggers: crate::connection::TriggerStack::new(),
-            encryption_key: encryption_key.map(Box::new),
+            encryption_key: encryption_key
+                .map_or_else(OnceLock::new, |key| OnceLock::from(Box::new(key))),
             sync_mode: AtomicSyncMode::new(SyncMode::Full),
             temp_store: AtomicTempStore::new(crate::TempStore::Default),
             data_sync_retry: AtomicBool::new(false),
@@ -2788,7 +2790,7 @@ impl Connection {
 
     #[cfg(feature = "conn_raw_api")]
     pub fn reload_wal_after_external_restore(&self) -> Result<()> {
-        let encryption_key = self.encryption_key.as_deref().cloned();
+        let encryption_key = self.encryption_key.get().map(Box::as_ref).cloned();
         self.db
             .reload_wal_after_external_restore_with_encryption_key(encryption_key)
     }
