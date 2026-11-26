@@ -268,3 +268,76 @@ fn encryption_pragmas_are_refused_on_an_encrypted_database() {
     assert_eq!(markers(&conn), [(MARKER.to_string(),)]);
 }
 
+/// The old PRAGMA path encrypted only the connection that ran it: other
+/// connections kept plaintext pagers, and the process-wide registry gave
+/// the database to keyless openers and refused the right key.
+#[test]
+fn encryption_pragmas_wait_for_other_connections_and_bind_the_database() {
+    let env = Env::new();
+    let db = env.open();
+    let owner = connect(&db, None).unwrap();
+    let peer = connect(&db, None).unwrap();
+    assert_refused(
+        owner.execute(cipher_sql(CIPHER)),
+        "other connections use the database",
+    );
+    assert_eq!(hexkey_state(&owner), KEY_NOT_SET);
+    peer.close().unwrap();
+    drop(peer);
+
+    encrypt(&owner);
+    assert!(connect(&db, None).is_err());
+    assert!(connect(&db, Some(OTHER_KEY)).is_err());
+    assert!(Database::open(
+        env.io.clone(),
+        &env.path,
+        env.options(DatabaseOpts::new().with_encryption(true))
+    )
+    .is_err());
+    assert!(env.open_keyed(CIPHER, OTHER_KEY).is_err());
+    assert!(env.open_keyed("aes256gcm", KEY).is_err());
+    let cached = env.open_keyed(CIPHER, KEY).unwrap();
+    assert!(Arc::ptr_eq(&cached, &db));
+    let second = connect(&cached, Some(KEY)).unwrap();
+    fill(&owner);
+    assert_eq!(markers(&second), [(MARKER.to_string(),)]);
+    let third = connect(&cached, Some(KEY)).unwrap();
+    assert_eq!(markers(&third), [(MARKER.to_string(),)]);
+}
+
+#[test]
+fn encryption_pragmas_wait_for_an_attached_copy_of_the_database() {
+    let env = Env::new();
+    let target = env.open();
+    let owner = connect(&target, None).unwrap();
+    let main = Database::open(
+        env.io.clone(),
+        &env.path_of("main.db"),
+        env.options(DatabaseOpts::new().with_encryption(true).with_attach(true)),
+    )
+    .unwrap();
+    let main_conn = connect(&main, None).unwrap();
+    main_conn
+        .execute(format!("ATTACH '{}' AS aux", env.path))
+        .unwrap();
+    assert_refused(
+        owner.execute(cipher_sql(CIPHER)),
+        "other connections use the database",
+    );
+    main_conn.execute("DETACH aux").unwrap();
+
+    encrypt(&owner);
+    fill(&owner);
+    assert!(main_conn
+        .execute(format!("ATTACH '{}' AS aux", env.path))
+        .is_err());
+    main_conn
+        .execute(format!(
+            "ATTACH 'file:{}?cipher={CIPHER}&hexkey={KEY}' AS aux",
+            env.path
+        ))
+        .unwrap();
+    let rows: Vec<(String,)> = main_conn.exec_rows("SELECT v FROM aux.t");
+    assert_eq!(rows, [(MARKER.to_string(),)]);
+}
+
