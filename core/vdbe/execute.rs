@@ -19499,7 +19499,7 @@ fn op_journal_mode_inner(
                     let mv_store = journal_mode::open_mv_store(
                         pager.io.clone(),
                         &db_path,
-                        connection.db.open_flags,
+                        connection.db.open_flags(),
                         connection.db.durable_storage.clone(),
                         enc_ctx,
                         connection.db.allocators.mv_store.clone(),
