@@ -6039,7 +6039,7 @@ impl Pager {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub(super) fn allocate_page1(&self) -> IOResultOr<PageRef> {
+    pub(crate) fn allocate_page1(&self) -> IOResultOr<PageRef> {
         self.check_authenticated()?;
         let state = self.allocate_page1_state.read().clone();
         match state {
