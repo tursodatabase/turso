@@ -423,3 +423,112 @@ fn schema_qualified_encryption_pragmas_apply_only_to_main() {
     assert_reopens_encrypted(&env, CIPHER, KEY);
 }
 
+/// The old PRAGMA path let `PRAGMA cipher` without `PRAGMA hexkey` write a
+/// plaintext database that the user thought was encrypted.
+#[test]
+fn incomplete_encryption_setup_refuses_other_statements() {
+    let env = Env::new();
+    {
+        let db = env.open();
+        let conn = connect(&db, None).unwrap();
+        let mut prepared_before = conn.prepare("CREATE TABLE early(v TEXT)").unwrap();
+        conn.execute(cipher_sql(CIPHER)).unwrap();
+
+        let error = conn.execute("CREATE TABLE t(v TEXT)").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("encryption setup is incomplete: set PRAGMA hexkey"),
+            "{error}"
+        );
+        assert!(conn.execute("SELECT 1").is_err());
+        assert!(prepared_before.step().is_err());
+        drop(prepared_before);
+        // Read-back shows that the database is not encrypted yet.
+        assert_eq!(hexkey_state(&conn), KEY_NOT_SET);
+        assert!(active_cipher(&conn).is_empty());
+        assert_eq!(env.size(), 0);
+
+        assert!(conn.prepare("CREATE TABLE late(v TEXT)").is_err());
+
+        conn.execute(key_sql(KEY)).unwrap();
+        fill(&conn);
+        conn.close().unwrap();
+    }
+    assert_reopens_encrypted(&env, CIPHER, KEY);
+
+    // A statement prepared before the setup runs again after it completes.
+    let env = Env::new();
+    {
+        let db = env.open();
+        let conn = connect(&db, None).unwrap();
+        let mut create = conn.prepare("CREATE TABLE t(v TEXT)").unwrap();
+        encrypt(&conn);
+        create.run_ignore_rows().unwrap();
+        drop(create);
+        conn.execute(format!("INSERT INTO t VALUES ('{MARKER}')"))
+            .unwrap();
+        conn.close().unwrap();
+    }
+    assert_reopens_encrypted(&env, CIPHER, KEY);
+}
+
+/// The old PRAGMA path kept a refused key, so `PRAGMA hexkey` said that a
+/// key was set while the database stayed plaintext.
+#[test]
+fn refused_key_keeps_the_encryption_setup_incomplete() {
+    let env = Env::new();
+    {
+        let db = env.open();
+        let conn = connect(&db, None).unwrap();
+        conn.execute(cipher_sql("aes128gcm")).unwrap();
+        let error = conn.execute(key_sql(KEY)).unwrap_err().to_string();
+        assert!(error.contains("Invalid key size"), "{error}");
+        assert_eq!(hexkey_state(&conn), KEY_NOT_SET);
+        assert!(active_cipher(&conn).is_empty());
+        assert!(conn.execute("CREATE TABLE t(v TEXT)").is_err());
+        assert_eq!(env.size(), 0);
+
+        conn.execute(key_sql(KEY_128)).unwrap();
+        fill(&conn);
+        conn.close().unwrap();
+    }
+    assert_reopens_encrypted(&env, "aes128gcm", KEY_128);
+}
+
+/// Raw WAL writes do not run SQL, so they check for an incomplete setup too.
+#[test]
+fn incomplete_encryption_setup_refuses_raw_wal_writes() {
+    let env = Env::new();
+    {
+        let db = env.open();
+        let conn = connect(&db, None).unwrap();
+        conn.execute(cipher_sql(CIPHER)).unwrap();
+        let error = conn.wal_insert_begin().unwrap_err().to_string();
+        assert!(error.contains("encryption setup is incomplete"), "{error}");
+        assert_eq!(env.size(), 0);
+        conn.execute(key_sql(KEY)).unwrap();
+        fill(&conn);
+        conn.close().unwrap();
+    }
+    assert_reopens_encrypted(&env, CIPHER, KEY);
+}
+
+/// Another connection can write the database while one value waits. Then
+/// the setup can never finish, and the error says so.
+#[test]
+fn incomplete_encryption_setup_that_cannot_finish_says_so() {
+    let env = Env::new();
+    let db = env.open();
+    let owner = connect(&db, None).unwrap();
+    owner.execute(cipher_sql(CIPHER)).unwrap();
+    let peer = connect(&db, None).unwrap();
+    peer.execute("CREATE TABLE t(v TEXT)").unwrap();
+    peer.close().unwrap();
+    drop(peer);
+    assert_refused(owner.execute(key_sql(KEY)), "not empty");
+    let error = owner.execute("SELECT 1").unwrap_err().to_string();
+    assert!(error.contains("cannot finish"), "{error}");
+    assert!(env.header().starts_with(b"SQLite format 3\0"));
+}
+
