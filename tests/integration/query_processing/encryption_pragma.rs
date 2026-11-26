@@ -673,3 +673,27 @@ fn incomplete_encryption_setup_that_cannot_finish_says_so() {
     assert!(env.header().starts_with(b"SQLite format 3\0"));
 }
 
+/// Other processes can use the same new file with the multiprocess WAL.
+#[test]
+fn encryption_pragmas_are_refused_with_multiprocess_wal() {
+    let env = Env::new();
+    // The open refuses the multiprocess WAL with an IO that cannot share the
+    // WAL between processes, such as the default IO on Windows.
+    if !env.io.supports_shared_wal_coordination() {
+        println!("skipping: platform IO does not support multiprocess WAL");
+        return;
+    }
+    let db = Database::open(
+        env.io.clone(),
+        &env.path,
+        env.options(
+            DatabaseOpts::new()
+                .with_encryption(true)
+                .with_multiprocess_wal(true),
+        ),
+    )
+    .unwrap();
+    let conn = connect(&db, None).unwrap();
+    assert_refused(conn.execute(cipher_sql(CIPHER)), "multiprocess WAL");
+    assert_refused(conn.execute(key_sql(KEY)), "multiprocess WAL");
+}
