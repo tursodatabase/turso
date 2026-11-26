@@ -4391,6 +4391,35 @@ mod database_tests {
         }
     }
 
+    /// PRAGMA cipher and PRAGMA hexkey can make a new database encrypted
+    /// while another connection is opening. A header authenticated for the
+    /// plaintext database before that change must not give a pager.
+    #[test]
+    fn plaintext_header_is_refused_after_the_database_becomes_encrypted() {
+        let io: Arc<dyn IO> = Arc::new(crate::MemoryIO::new());
+        let db = Database::open(
+            io.clone(),
+            ":memory:header-before-encryption",
+            OpenOptions::new(Arc::new(DialectThatCannotParse))
+                .db_opts(DatabaseOpts::new().with_encryption(true)),
+        )
+        .unwrap();
+        let mut state = super::HeaderAuthenticationState::default();
+        let header = crate::util::IOExt::block(io.as_ref(), || {
+            db.read_authenticated_header(&mut state, None, None, true)
+        })
+        .unwrap();
+
+        let key = EncryptionKey::new_256([1; 32]);
+        db.pager_state
+            .encrypt_for_test(crate::CipherMode::Aegis256, &key);
+
+        let error = db.init_pager(header).err().unwrap();
+        assert!(error.to_string().contains("encryption changed"), "{error}");
+        assert!(db._init(None, None).is_err());
+        assert!(db._init(Some(&key), None).is_ok());
+    }
+
     /// A caller that keeps its open state after the open, as the SDK kit
     /// does, must not keep a connection or a pager of the database.
     #[test]
