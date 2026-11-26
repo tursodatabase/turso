@@ -3261,22 +3261,7 @@ impl Pager {
         };
         header.page_size = size;
 
-        let page = Arc::new(Page::new(DatabaseHeader::PAGE_ID as i64));
-        {
-            let inner = page.get();
-            inner.set_buffer(Arc::new(Buffer::new_temporary(size.get() as usize)));
-        }
-
-        page.get_contents().write_database_header(&header);
-        page.set_loaded();
-        page.clear_wal_tag();
-
-        btree_init_page(
-            &page,
-            PageType::TableLeaf,
-            DatabaseHeader::SIZE,
-            (size.get() - header.reserved_space as u32) as usize,
-        );
+        let page = initial_page1_with_header(&header);
 
         self.shared.set_initial_page_1(Some(page));
         self.set_page_size(size);
@@ -6545,16 +6530,22 @@ pub(crate) fn default_page1_with_size(cipher: Option<&CipherMode>, size: PageSiz
         default_header.reserved_space = reserved_space_bytes;
     }
 
+    initial_page1_with_header(&default_header)
+}
+
+/// Builds the page 1 of a new database: `header` followed by an empty
+/// `sqlite_schema` table leaf that ends where the reserved space starts.
+fn initial_page1_with_header(header: &DatabaseHeader) -> PageRef {
     let page = Arc::new(Page::new(DatabaseHeader::PAGE_ID as i64));
 
     {
         let inner = page.get();
         inner.set_buffer(Arc::new(Buffer::new_temporary(
-            default_header.page_size.get() as usize,
+            header.page_size.get() as usize
         )));
     }
 
-    page.get_contents().write_database_header(&default_header);
+    page.get_contents().write_database_header(header);
     page.set_loaded();
     page.clear_wal_tag();
 
@@ -6562,7 +6553,7 @@ pub(crate) fn default_page1_with_size(cipher: Option<&CipherMode>, size: PageSiz
         &page,
         PageType::TableLeaf,
         DatabaseHeader::SIZE, // offset of 100 bytes
-        (default_header.page_size.get() - default_header.reserved_space as u32) as usize,
+        (header.page_size.get() - header.reserved_space as u32) as usize,
     );
 
     page
