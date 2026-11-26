@@ -381,6 +381,19 @@ pub trait Dialect: Send + Sync + 'static {
         argument_count: usize,
     ) -> Result<Option<SqlFunction>>;
 
+    /// The name that an expression stored in the schema has for a call of
+    /// function `name` with `argument_count` arguments, when the call is of
+    /// an SQL function that the dialect finds by the search path: a name
+    /// that finds the same function with any search path. None when the
+    /// expression stores `name`. Consulted when
+    /// [`Dialect::binds_names_at_create`] is true.
+    fn stored_function_name(
+        &self,
+        scope: &FunctionScope<'_>,
+        name: &str,
+        argument_count: usize,
+    ) -> Result<Option<String>>;
+
     /// Whether this dialect needs the custom-type machinery (ENCODE,
     /// affinity metadata) regardless of the experimental database flag.
     /// A dialect whose type system leans on custom types (e.g. PostgreSQL)
@@ -463,8 +476,9 @@ pub trait Dialect: Send + Sync + 'static {
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules;
 
     /// Whether an expression stored in the schema is bound when it is
-    /// created. A sequence named without a schema is bound to the schema it
-    /// is found in, and a call in a column DEFAULT is chosen and checked.
+    /// created. A sequence, or an SQL function of the dialect, named without
+    /// a schema is bound to the schema it is found in, and a call in a
+    /// column DEFAULT is chosen and checked.
     ///
     /// SQLite stores such an expression as written and resolves it when a
     /// statement uses it, so a database can hold a DEFAULT that names no

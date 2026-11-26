@@ -124,6 +124,15 @@ impl Dialect for TestDialect {
         word == TEST_KEYWORD
     }
 
+    fn stored_function_name(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<String>> {
+        Ok(None)
+    }
+
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
         false
     }
@@ -472,6 +481,15 @@ impl Dialect for StrictTestDialect {
 
     fn is_value_keyword(&self, _word: &str) -> bool {
         false
+    }
+
+    fn stored_function_name(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<String>> {
+        Ok(None)
     }
 
     fn resolve_sql_function(
@@ -902,6 +920,15 @@ impl Dialect for NoFunctionsDialect {
         false
     }
 
+    fn stored_function_name(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<String>> {
+        Ok(None)
+    }
+
     fn resolve_sql_function(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
@@ -1007,6 +1034,15 @@ impl Dialect for ShoutingUpperDialect {
 
     fn is_value_keyword(&self, _word: &str) -> bool {
         false
+    }
+
+    fn stored_function_name(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<String>> {
+        Ok(None)
     }
 
     fn resolve_sql_function(
@@ -1148,6 +1184,15 @@ impl Dialect for NoMinusForTextDialect {
 
     fn is_value_keyword(&self, _word: &str) -> bool {
         false
+    }
+
+    fn stored_function_name(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<String>> {
+        Ok(None)
     }
 
     fn resolve_sql_function(
@@ -2405,6 +2450,15 @@ impl Dialect for NamespacesAndOwnBuilderDialect {
         false
     }
 
+    fn stored_function_name(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<String>> {
+        Ok(None)
+    }
+
     fn resolve_sql_function(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
@@ -2624,6 +2678,15 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
 
     fn is_value_keyword(&self, _word: &str) -> bool {
         false
+    }
+
+    fn stored_function_name(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<String>> {
+        Ok(None)
     }
 
     fn resolve_sql_function(
@@ -3070,6 +3133,15 @@ impl Dialect for DialectThatKeepsNan {
         false
     }
 
+    fn stored_function_name(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<String>> {
+        Ok(None)
+    }
+
     fn resolve_sql_function(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
@@ -3294,6 +3366,15 @@ impl Dialect for LabelledDialect {
 
     fn is_value_keyword(&self, _word: &str) -> bool {
         false
+    }
+
+    fn stored_function_name(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<String>> {
+        Ok(None)
     }
 
     fn resolve_sql_function(
