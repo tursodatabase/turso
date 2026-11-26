@@ -4169,6 +4169,7 @@ impl Pager {
     /// Unlike commit_wal, this function does not commit, checkpoint nor sync the WAL/Database.
     #[instrument(skip_all, level = Level::DEBUG)]
     pub fn cacheflush(&self) -> IOResultOr<Vec<Completion>> {
+        self.check_authenticated()?;
         let wal = self
             .wal
             .as_ref()
@@ -4737,6 +4738,7 @@ impl Pager {
         sync_mode: SyncMode,
         data_sync_retry: bool,
     ) -> IOResultOr<()> {
+        self.check_authenticated()?;
         {
             let mut commit_info = self.commit_info.write();
             if commit_info.state == CommitState::PrepareWal {
