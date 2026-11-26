@@ -496,6 +496,35 @@ fn refused_key_keeps_the_encryption_setup_incomplete() {
     assert_reopens_encrypted(&env, "aes128gcm", KEY_128);
 }
 
+/// The old PRAGMA path kept the reserved space that a statement read before
+/// the key, and the B-tree then wrote cells into the space of the cipher.
+#[test]
+fn encryption_pragmas_after_a_read_use_the_cipher_reserved_space() {
+    let env = Env::new();
+    {
+        let db = env.open();
+        let conn = connect(&db, None).unwrap();
+        let tables: Vec<(String,)> = conn.exec_rows("SELECT name FROM sqlite_schema");
+        assert!(tables.is_empty());
+        encrypt(&conn);
+        fill(&conn);
+        for i in 0..300 {
+            conn.execute(format!("INSERT INTO t VALUES ('{}')", "x".repeat(200 + i)))
+                .unwrap();
+        }
+        let check: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+        assert_eq!(check, [("ok".to_string(),)]);
+        conn.close().unwrap();
+    }
+    assert_eq!(env.header()[20], 48);
+    let db = env.open_keyed(CIPHER, KEY).unwrap();
+    let conn = connect(&db, Some(KEY)).unwrap();
+    let count: Vec<(i64,)> = conn.exec_rows("SELECT count(*) FROM t");
+    assert_eq!(count, [(301,)]);
+    let check: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+    assert_eq!(check, [("ok".to_string(),)]);
+}
+
 /// Raw WAL writes do not run SQL, so they check for an incomplete setup too.
 #[test]
 fn incomplete_encryption_setup_refuses_raw_wal_writes() {
