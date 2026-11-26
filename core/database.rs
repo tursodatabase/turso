@@ -762,6 +762,7 @@ impl OpenDbAsyncState {
         self.pager = None;
         self.db = None;
         self.building_db = None;
+        self.encryption_key = None;
         if let HeaderValidationState::Start { init, .. } = &mut self.header_validation_state {
             init.cancel();
         }
