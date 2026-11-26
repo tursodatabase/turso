@@ -4385,6 +4385,31 @@ mod database_tests {
         }
     }
 
+    /// A caller that keeps its open state after the open, as the SDK kit
+    /// does, must not keep a connection or a pager of the database.
+    #[test]
+    fn completed_async_open_keeps_no_connection() {
+        let io: Arc<dyn IO> = Arc::new(crate::MemoryIO::new());
+        let path = ":memory:kept-open-state";
+        let file = io.open_file(path, OpenFlags::Create, true).unwrap();
+        let options = OpenOptions::new(Arc::new(DialectThatCannotParse))
+            .storage(Arc::new(DatabaseFile::new(file)))
+            .flags(OpenFlags::Create);
+        let mut state = OpenDbAsyncState::new();
+        let db = loop {
+            match Database::open_async(&mut state, io.clone(), path, &options).unwrap() {
+                IOResult::Done(db) => break db,
+                IOResult::IO(completion) => completion.wait(&*io).unwrap(),
+            }
+        };
+        assert_eq!(
+            db.n_connections.load(crate::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(Arc::strong_count(&db.pager_state), 1);
+        drop(state);
+    }
+
     #[cfg(feature = "fs")]
     #[test]
     fn cold_encrypted_init_authenticates_before_configuring_shared_buffers() {
