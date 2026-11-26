@@ -2162,7 +2162,7 @@ impl Database {
         loop {
             match st {
                 HeaderValidationState::Start { init } => {
-                    // `_init` does not modify `open_flags` (the autovacuum
+                    // `_init` does not change the open flags (the autovacuum
                     // override happens later in `Validate`), so capturing
                     // `is_readonly` across the `_init` yields is stable.
                     let pager =
@@ -2196,7 +2196,7 @@ impl Database {
                         tracing::warn!(
                             "Database has autovacuum enabled but --experimental-autovacuum flag is not set. Opening in readonly mode."
                         );
-                        self.open_flags |= OpenFlags::ReadOnly;
+                        self.forced_read_only.store(true, Ordering::Release);
                     }
 
                     let header: HeaderRefMut = return_if_io!(HeaderRefMut::from_pager(pager));
