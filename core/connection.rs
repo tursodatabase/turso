@@ -4556,6 +4556,32 @@ impl Connection {
         pager.check_can_encrypt_new_database()
     }
 
+    /// Refuses a statement while `PRAGMA cipher` or `PRAGMA hexkey` waits for
+    /// the other value, because the statement could write the database as
+    /// plaintext. Callers do not call it for the encryption PRAGMAs, which
+    /// give the value that is missing.
+    pub(crate) fn check_encryption_setup_complete(&self) -> Result<()> {
+        if !self.encryption_setup_pending.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let missing = match *self.pending_encryption.lock() {
+            None => return Ok(()),
+            Some(EncryptionSetting::Key(_)) => "PRAGMA cipher",
+            Some(EncryptionSetting::Cipher(_)) => "PRAGMA hexkey",
+        };
+        // Another connection can write the database while a value waits.
+        // Then the setup can never finish, so do not ask for the other value.
+        let pager = self.pager.load();
+        if pager.db_initialized() || pager.encryption_cipher() != CipherMode::None {
+            return Err(LimboError::InvalidArgument(
+                "encryption setup is incomplete and cannot finish, because the database is no longer new and empty; close the connection".into(),
+            ));
+        }
+        Err(LimboError::InvalidArgument(format!(
+            "encryption setup is incomplete: set {missing} before other statements, or close the connection"
+        )))
+    }
+
     pub fn set_reserved_bytes(&self, reserved_bytes: u8) -> Result<()> {
         let pager = self.pager.load();
         if pager.encryption_cipher() != CipherMode::None {
