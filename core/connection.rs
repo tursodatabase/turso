@@ -4463,12 +4463,16 @@ impl Connection {
         Arc::as_ptr(&self.db) as usize
     }
 
+    /// Always returns an error. Give the key in [ConnectOpts] and the cipher
+    /// in the open options, or use `PRAGMA cipher` and `PRAGMA hexkey` on a
+    /// new, empty database.
     pub fn set_encryption_key(&self, _key: EncryptionKey) -> Result<()> {
         Err(LimboError::InvalidArgument(
             "encryption must be configured when opening the database".into(),
         ))
     }
 
+    /// Always returns an error. See [Connection::set_encryption_key].
     pub fn set_encryption_cipher(&self, _cipher_mode: CipherMode) -> Result<()> {
         Err(LimboError::InvalidArgument(
             "encryption must be configured when opening the database".into(),
