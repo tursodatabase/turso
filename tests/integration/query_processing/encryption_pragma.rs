@@ -1,0 +1,164 @@
+//! Tests for `PRAGMA cipher` and `PRAGMA hexkey`, which encrypt a new,
+//! empty database. Most tests also check that a defect of the old PRAGMA
+//! path does not come back: a keyless connection next to an encrypted
+//! database, a cached database that ignores the PRAGMA encryption, keys that
+//! apply inside a transaction or to the wrong database, and plaintext writes
+//! after a setup that failed or is not complete.
+
+use crate::common::ExecRows;
+use std::sync::Arc;
+use turso_core::{
+    ConnectOpts, Connection, Database, DatabaseOpts, EncryptionKey, EncryptionOpts, OpenOptions,
+    PlatformIO, SessionRole, IO,
+};
+use turso_sqlite::SqliteDialect;
+
+const CIPHER: &str = "aegis256";
+const KEY: &str = "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327";
+const OTHER_KEY: &str = "a2ccfeb5f690ed0ebf01a843f22222f11ed11d9348213f6d8113b677ae84ad38";
+const KEY_128: &str = "b1bbfda4f589dc9daaf004fe21111e00";
+const MARKER: &str = "pragma-encryption-marker";
+const REFUSED: &str = "encryption must be configured when opening the database";
+const KEY_SET: &str = "encryption key is set for this session";
+const KEY_NOT_SET: &str = "encryption key is not set for this session";
+
+struct Env {
+    directory: tempfile::TempDir,
+    io: Arc<dyn IO>,
+    path: String,
+}
+
+impl Env {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("test.db");
+        Self {
+            path: path.to_str().unwrap().to_string(),
+            directory,
+            io: Arc::new(PlatformIO::new().unwrap()),
+        }
+    }
+
+    fn path_of(&self, name: &str) -> String {
+        self.directory
+            .path()
+            .join(name)
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn options(&self, db_opts: DatabaseOpts) -> OpenOptions {
+        OpenOptions::new(Arc::new(SqliteDialect)).db_opts(db_opts)
+    }
+
+    /// Opens the database without encryption options, like `tursodb test.db`.
+    fn open(&self) -> Arc<Database> {
+        Database::open(
+            self.io.clone(),
+            &self.path,
+            self.options(DatabaseOpts::new().with_encryption(true)),
+        )
+        .unwrap()
+    }
+
+    fn open_keyed(&self, cipher: &str, hexkey: &str) -> turso_core::Result<Arc<Database>> {
+        Database::open(
+            self.io.clone(),
+            &self.path,
+            self.options(DatabaseOpts::new().with_encryption(true))
+                .encryption(EncryptionOpts {
+                    cipher: cipher.into(),
+                    hexkey: hexkey.into(),
+                }),
+        )
+    }
+
+    fn size(&self) -> u64 {
+        std::fs::metadata(&self.path).unwrap().len()
+    }
+
+    fn header(&self) -> Vec<u8> {
+        std::fs::read(&self.path).unwrap()[..100].to_vec()
+    }
+
+    /// Returns true if any file of the database directory holds `text`.
+    fn holds(&self, text: &str) -> bool {
+        std::fs::read_dir(self.directory.path())
+            .unwrap()
+            .map(|entry| std::fs::read(entry.unwrap().path()).unwrap())
+            .any(|bytes| {
+                bytes
+                    .windows(text.len())
+                    .any(|window| window == text.as_bytes())
+            })
+    }
+}
+
+fn connect(db: &Arc<Database>, hexkey: Option<&str>) -> turso_core::Result<Arc<Connection>> {
+    db.connect(
+        ConnectOpts::new(SessionRole::Superuser).with_encryption_key(
+            hexkey.map(|hexkey| EncryptionKey::from_hex_string(hexkey).unwrap()),
+        ),
+    )
+}
+
+fn cipher_sql(cipher: &str) -> String {
+    format!("PRAGMA cipher = '{cipher}'")
+}
+
+fn key_sql(hexkey: &str) -> String {
+    format!("PRAGMA hexkey = '{hexkey}'")
+}
+
+fn encrypt(conn: &Arc<Connection>) {
+    conn.execute(cipher_sql(CIPHER)).unwrap();
+    conn.execute(key_sql(KEY)).unwrap();
+}
+
+fn fill(conn: &Arc<Connection>) {
+    conn.execute("CREATE TABLE t(v TEXT)").unwrap();
+    conn.execute(format!("INSERT INTO t VALUES ('{MARKER}')"))
+        .unwrap();
+}
+
+fn markers(conn: &Arc<Connection>) -> Vec<(String,)> {
+    conn.exec_rows("SELECT v FROM t")
+}
+
+fn hexkey_state(conn: &Arc<Connection>) -> String {
+    let rows: Vec<(String,)> = conn.exec_rows("PRAGMA hexkey");
+    rows[0].0.clone()
+}
+
+fn active_cipher(conn: &Arc<Connection>) -> Vec<(String,)> {
+    conn.exec_rows("PRAGMA cipher")
+}
+
+#[track_caller]
+fn assert_refused(result: turso_core::Result<()>, reason: &str) {
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains(REFUSED), "{error}");
+    assert!(error.contains(reason), "{error}");
+}
+
+/// Reopens the closed database cold and checks that only the right
+/// credentials open it and that the rows survived.
+fn assert_reopens_encrypted(env: &Env, cipher: &str, hexkey: &str) {
+    assert!(env.header().starts_with(b"Turso"));
+    assert!(!env.holds(MARKER), "plaintext row found on disk");
+    assert!(Database::open(
+        env.io.clone(),
+        &env.path,
+        env.options(DatabaseOpts::new().with_encryption(true))
+    )
+    .is_err());
+    let wrong_key = if hexkey == OTHER_KEY { KEY } else { OTHER_KEY };
+    let wrong_key = &wrong_key[..hexkey.len()];
+    assert!(env.open_keyed(cipher, wrong_key).is_err());
+    let db = env.open_keyed(cipher, hexkey).unwrap();
+    let conn = connect(&db, Some(hexkey)).unwrap();
+    assert_eq!(markers(&conn), [(MARKER.to_string(),)]);
+    assert_eq!(active_cipher(&conn), [(cipher.to_string(),)]);
+}
+
