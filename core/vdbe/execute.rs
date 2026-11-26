@@ -19334,6 +19334,8 @@ fn op_journal_mode_inner(
                     .page_ref
                     .as_ref()
                     .expect("page_ref should be set");
+                // On a new database, this is the first write of page 1.
+                pager.start_page1_write();
                 let completion = begin_write_btree_page(pager, page, None)?;
                 state.active_op_state.journal_mode().sub_state = OpJournalModeSubState::Finalize;
                 return Ok(state.suspend_on_io(IOCompletions(completion)));
