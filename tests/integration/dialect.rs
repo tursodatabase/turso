@@ -60,6 +60,15 @@ impl Dialect for TestDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
+    fn stored_function_name(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<String>> {
+        Ok(None)
+    }
+
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
         false
     }
@@ -250,6 +259,15 @@ impl StrictTestDialect {
 impl Dialect for StrictTestDialect {
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn stored_function_name(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<String>> {
+        Ok(None)
     }
 
     fn resolve_sql_function(
@@ -671,6 +689,15 @@ impl Dialect for NoFunctionsDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
+    fn stored_function_name(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<String>> {
+        Ok(None)
+    }
+
     fn resolve_sql_function(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
@@ -767,6 +794,15 @@ struct ShoutingUpperDialect;
 impl Dialect for ShoutingUpperDialect {
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn stored_function_name(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<String>> {
+        Ok(None)
     }
 
     fn resolve_sql_function(
@@ -899,6 +935,15 @@ struct NoMinusForTextDialect;
 impl Dialect for NoMinusForTextDialect {
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn stored_function_name(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<String>> {
+        Ok(None)
     }
 
     fn resolve_sql_function(
@@ -1938,6 +1983,15 @@ impl Dialect for NamespacesAndOwnBuilderDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
+    fn stored_function_name(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<String>> {
+        Ok(None)
+    }
+
     fn resolve_sql_function(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
@@ -2148,6 +2202,15 @@ struct DialectWithCatalog<C> {
 impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn stored_function_name(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<String>> {
+        Ok(None)
     }
 
     fn resolve_sql_function(
@@ -2582,6 +2645,15 @@ impl Dialect for DialectThatKeepsNan {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
+    fn stored_function_name(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<String>> {
+        Ok(None)
+    }
+
     fn resolve_sql_function(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
@@ -2794,6 +2866,15 @@ struct LabelledDialect(TypeOrdering);
 impl Dialect for LabelledDialect {
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn stored_function_name(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<String>> {
+        Ok(None)
     }
 
     fn resolve_sql_function(

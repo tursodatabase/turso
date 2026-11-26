@@ -999,6 +999,15 @@ mod tests {
             crate::schema::ident::SqliteIdentRules::get()
         }
 
+        fn stored_function_name(
+            &self,
+            _scope: &crate::dialect::FunctionScope<'_>,
+            _name: &str,
+            _argument_count: usize,
+        ) -> crate::Result<Option<String>> {
+            Ok(None)
+        }
+
         fn resolve_sql_function(
             &self,
             _scope: &crate::dialect::FunctionScope<'_>,

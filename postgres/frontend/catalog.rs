@@ -540,6 +540,16 @@ impl Dialect for PostgresDialect {
         crate::identifiers::PostgresIdentRules::get()
     }
 
+    fn stored_function_name(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<String>> {
+        // The frontend has no functions that users define in SQL.
+        Ok(None)
+    }
+
     fn resolve_sql_function(
         &self,
         _scope: &turso_core::FunctionScope<'_>,

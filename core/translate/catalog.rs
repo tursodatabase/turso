@@ -395,6 +395,24 @@ impl<'a> CatalogContext<'a> {
         )))
     }
 
+    /// [`crate::Dialect::stored_function_name`] for a call of function
+    /// `name` with `argument_count` arguments.
+    pub(crate) fn stored_function_name(
+        &self,
+        name: &str,
+        argument_count: usize,
+    ) -> Result<Option<String>> {
+        // A name of a function of the dialect's own names no SQL function.
+        if !matches!(
+            self.dialect.resolve_function(name, argument_count),
+            Ok(None)
+        ) {
+            return Ok(None);
+        }
+        self.dialect
+            .stored_function_name(&self.function_scope(), name, argument_count)
+    }
+
     /// The SQL function that a call of `name` with `argument_count`
     /// arguments calls, or None when the call is of a built-in function, an
     /// extension function, or no function at all.
