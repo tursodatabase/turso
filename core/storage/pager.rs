@@ -5342,6 +5342,7 @@ impl Pager {
         clear_page_cache: bool,
         lock_source: CheckpointLockSource,
     ) -> IOResultOr<CheckpointResult> {
+        self.check_authenticated()?;
         let Some(wal) = self.wal.as_ref() else {
             turso_soft_unreachable!("checkpoint() called on database without WAL");
             return Err(LimboError::InternalError(
@@ -5781,6 +5782,7 @@ impl Pager {
         allowed_auto_actions: WalAutoActions,
         sync_mode: crate::SyncMode,
     ) -> Result<()> {
+        self.check_authenticated()?;
         let mut attempts = 0;
         {
             let Some(wal) = self.wal.as_ref() else {
