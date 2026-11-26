@@ -2479,6 +2479,14 @@ pub enum Insn {
         source_reg: usize,
         dest: usize,
     },
+
+    /// Runs `PRAGMA cipher = ...` or `PRAGMA hexkey = ...` on the main
+    /// database. The value applies when the statement runs, not when it is
+    /// prepared, so `EXPLAIN` and a prepared statement that never runs, or
+    /// is prepared again, change nothing.
+    SetEncryption {
+        setting: crate::storage::encryption::EncryptionSetting,
+    },
 }
 
 const fn get_insn_virtual_table() -> [InsnFunction; InsnVariants::COUNT] {
@@ -2722,6 +2730,7 @@ impl InsnVariants {
             InsnVariants::DialectArrayNext => execute::op_dialect_array_next,
             InsnVariants::DialectArrayPush => execute::op_dialect_array_push,
             InsnVariants::DialectArrayClose => execute::op_dialect_array_close,
+            InsnVariants::SetEncryption => execute::op_set_encryption,
         }
     }
 }
