@@ -4367,6 +4367,81 @@ mod database_tests {
         }
     }
 
+    /// A pager of an encrypted database that has no verified key must not
+    /// read encrypted pages as plaintext or write plaintext pages into the
+    /// file. Each entry point that does I/O refuses it.
+    #[test]
+    fn pager_without_a_verified_key_refuses_io() {
+        use crate::storage::wal::CheckpointMode;
+        use crate::{LimboError, WalAutoActions};
+
+        let io: Arc<dyn IO> = Arc::new(crate::MemoryIO::new());
+        let key = EncryptionKey::new_256([1; 32]);
+        let db = Database::open(
+            io.clone(),
+            ":memory:refused-io",
+            OpenOptions::new(Arc::new(DialectThatCannotParse))
+                .db_opts(DatabaseOpts::new().with_encryption(true))
+                .encryption(EncryptionOpts {
+                    cipher: "aegis256".into(),
+                    hexkey: "01".repeat(32),
+                }),
+        )
+        .unwrap();
+        let owner = db
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(Some(key)))
+            .unwrap();
+        let owner_pager = owner.get_pager();
+        crate::util::IOExt::block(io.as_ref(), || owner_pager.maybe_allocate_page1()).unwrap();
+        let page_1 = crate::storage::pager::default_page1(Some(&crate::CipherMode::Aegis256));
+
+        let pager = crate::Pager::new(
+            db.db_file.clone(),
+            None,
+            io.clone(),
+            crate::storage::page_cache::PageCache::default(),
+            db.buffer_pool.clone(),
+            db.pager_state.clone(),
+        )
+        .unwrap();
+        assert!(!pager.is_authenticated());
+        let refused = |error: &LimboError| matches!(error, LimboError::NotADB);
+        let refused_io =
+            |result: crate::types::IOResultOr<()>| matches!(result, Err(error) if refused(&error));
+        assert!(matches!(pager.begin_read_tx(), Err(error) if refused(&error)));
+        assert!(refused_io(pager.begin_write_tx(WalAutoActions::empty())));
+        assert!(refused_io(pager.maybe_allocate_page1()));
+        assert!(refused_io(
+            pager.allocate_page1().map(|_| IOResult::Done(()))
+        ));
+        assert!(refused_io(pager.read_page(2).map(|_| IOResult::Done(()))));
+        assert!(matches!(
+            pager.read_page_no_cache(1, None, false, None),
+            Err(error) if refused(&error)
+        ));
+        assert!(refused_io(pager.cacheflush().map(|_| IOResult::Done(()))));
+        assert!(refused_io(
+            pager
+                .checkpoint(
+                    CheckpointMode::Passive {
+                        upper_bound_inclusive: None
+                    },
+                    crate::SyncMode::Full,
+                    false
+                )
+                .map(|_| IOResult::Done(()))
+        ));
+        assert!(matches!(
+            pager.checkpoint_shutdown(WalAutoActions::all_enabled(), crate::SyncMode::Full),
+            Err(error) if refused(&error)
+        ));
+        assert!(matches!(pager.wal_state(), Err(error) if refused(&error)));
+        assert!(matches!(
+            crate::storage::sqlite3_ondisk::begin_write_btree_page(&pager, &page_1, None),
+            Err(error) if refused(&error)
+        ));
+    }
+
     #[test]
     fn authenticated_header_is_bound_to_its_database() {
         let io: Arc<dyn IO> = Arc::new(crate::MemoryIO::new());
