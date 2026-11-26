@@ -567,6 +567,54 @@ fn invalid_encryption_pragma_values_are_refused() {
     fill(&conn);
 }
 
+/// The value applies when the statement runs. `EXPLAIN` and a statement that
+/// is never run change nothing, and `EXPLAIN` does not show the key.
+#[test]
+fn explained_or_unexecuted_encryption_pragmas_change_nothing() {
+    let env = Env::new();
+    {
+        let db = env.open();
+        let conn = connect(&db, None).unwrap();
+        let text = conn
+            .prepare(format!("EXPLAIN PRAGMA hexkey = '{KEY}'"))
+            .unwrap()
+            .run_collect_rows()
+            .unwrap()
+            .iter()
+            .flatten()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("SetEncryption"), "{text}");
+        assert!(!text.contains(KEY), "EXPLAIN showed the key: {text}");
+        drop(conn.prepare(cipher_sql(CIPHER)).unwrap());
+        assert_eq!(hexkey_state(&conn), KEY_NOT_SET);
+        fill(&conn);
+        conn.close().unwrap();
+    }
+    assert!(env.header().starts_with(b"SQLite format 3\0"));
+}
+
+/// Each PRAGMA makes the statements prepared before it prepare again when
+/// they run, so the two PRAGMAs also work when both are prepared first.
+#[test]
+fn encryption_pragmas_prepared_before_they_run() {
+    let env = Env::new();
+    {
+        let db = env.open();
+        let conn = connect(&db, None).unwrap();
+        let mut cipher = conn.prepare(cipher_sql(CIPHER)).unwrap();
+        let mut key = conn.prepare(key_sql(KEY)).unwrap();
+        cipher.run_ignore_rows().unwrap();
+        key.run_ignore_rows().unwrap();
+        drop((cipher, key));
+        assert_eq!(hexkey_state(&conn), KEY_SET);
+        fill(&conn);
+        conn.close().unwrap();
+    }
+    assert_reopens_encrypted(&env, CIPHER, KEY);
+}
+
 /// Raw WAL writes do not run SQL, so they check for an incomplete setup too.
 #[test]
 fn incomplete_encryption_setup_refuses_raw_wal_writes() {
