@@ -1595,6 +1595,9 @@ impl Savepoint {
 }
 
 pub struct SharedPagerState {
+    /// Serializes the first write of page 1, changes to the initial page 1 of
+    /// a new database, the change of a new database to encrypted, and the
+    /// check that installs an authenticated header on a pager.
     init_lock: Mutex<()>,
     init_page_1: ArcSwapOption<Page>,
     /// The encryption of the database. It is set when the database is opened
@@ -1640,6 +1643,16 @@ impl SharedPagerState {
         self.encryption
             .get()
             .map_or(CipherMode::None, |identity| identity.cipher)
+    }
+
+    /// Makes the database encrypted without the checks of
+    /// [Pager::encrypt_new_database], like a connection on another thread
+    /// that does it while a header is being authenticated.
+    #[cfg(test)]
+    pub(crate) fn encrypt_for_test(&self, cipher: CipherMode, key: &EncryptionKey) {
+        let _lock = self.init_lock.lock();
+        let page_1 = default_page1_with_size(Some(&cipher), self.page_size().unwrap_or_default());
+        self.set_encryption(EncryptionIdentity::new(cipher, key).unwrap(), page_1);
     }
 
     pub(crate) fn verify_encryption_key(&self, key: &EncryptionKey) -> Result<EncryptionContext> {
@@ -1692,6 +1705,16 @@ impl SharedPagerState {
             crate::thread::yield_now();
             crate::sync::encryption_schedule_point(false);
         }
+    }
+
+    /// Makes a new database encrypted and replaces its initial page 1 with
+    /// `page_1`, which has the reserved space of the cipher. The caller holds
+    /// `init_lock` and has checked that page 1 does not exist and that no
+    /// other pager uses the database.
+    fn set_encryption(&self, identity: EncryptionIdentity, page_1: PageRef) {
+        let result = self.encryption.set(identity);
+        turso_assert!(result.is_ok(), "database encryption is set only one time");
+        self.set_initial_page_1(Some(page_1));
     }
 
     pub(crate) fn is_init_locked(&self) -> bool {
