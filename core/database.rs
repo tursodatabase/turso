@@ -3795,6 +3795,12 @@ impl Database {
                     let header = bytemuck::from_bytes::<DatabaseHeader>(
                         &buf.as_slice()[..DatabaseHeader::SIZE],
                     );
+                    // The key decrypted page 1, so it is the key of the
+                    // database. A database that was opened without a key keeps
+                    // a sample now, to check later keys without I/O.
+                    if let Some(key) = encryption_key {
+                        database.set_verifier_from_page_1_key(key)?;
+                    }
                     return Ok(IOResult::Done(AuthenticatedHeader {
                         database,
                         cipher,
