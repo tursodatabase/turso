@@ -509,6 +509,8 @@ impl Default for HeaderAuthenticationState {
 
 pub(crate) struct AuthenticatedHeader {
     database: Arc<SharedPagerState>,
+    /// The database encryption that the header was authenticated for.
+    cipher: CipherMode,
     page_size: PageSize,
     reserved_space: Option<u8>,
     io_ctx: IOContext,
@@ -3642,6 +3644,7 @@ impl Database {
                             io_ctx.set_encryption(context);
                             return Ok(IOResult::Done(AuthenticatedHeader {
                                 database: self.pager_state.clone(),
+                                cipher,
                                 page_size,
                                 reserved_space: Some(cipher.metadata_size() as u8),
                                 io_ctx,
@@ -3762,6 +3765,7 @@ impl Database {
                     }
                     return Ok(IOResult::Done(AuthenticatedHeader {
                         database: self.pager_state.clone(),
+                        cipher,
                         page_size,
                         reserved_space,
                         io_ctx,
@@ -3788,6 +3792,7 @@ impl Database {
                     );
                     return Ok(IOResult::Done(AuthenticatedHeader {
                         database,
+                        cipher,
                         page_size: header.page_size,
                         reserved_space: Some(header.reserved_space),
                         io_ctx,
