@@ -2508,7 +2508,7 @@ impl Database {
                         unreachable!("state is OpenWal");
                     };
 
-                    self.shared_wal = shared_wal;
+                    self.install_shared_wal(shared_wal);
                     let last_checksum_and_max_frame =
                         self.shared_wal.read().last_checksum_and_max_frame();
                     let wal =
