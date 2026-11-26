@@ -1953,12 +1953,16 @@ impl Database {
                     db.replace_schema(loader.into_schema());
 
                     state.phase = OpenDbAsyncPhase::Done;
-                    return Ok(IOResult::Done(
-                        state
-                            .db
-                            .take()
-                            .expect("db must be initialized in Init phase"),
-                    ));
+                    let db = state
+                        .db
+                        .take()
+                        .expect("db must be initialized in Init phase");
+                    // A caller can keep the state after the open, as the SDK
+                    // kit does. Release the connection, pager and key of the
+                    // open now, like a blocking open that drops its state, so
+                    // the caller does not keep a hidden connection open.
+                    state.clear_open_resources();
+                    return Ok(IOResult::Done(db));
                 }
 
                 OpenDbAsyncPhase::Done => {
