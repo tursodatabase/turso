@@ -1602,10 +1602,17 @@ pub struct SharedPagerState {
     /// check that installs an authenticated header on a pager.
     init_lock: Mutex<()>,
     init_page_1: ArcSwapOption<Page>,
-    /// The encryption of the database. It is set when the database is opened
-    /// with encryption options, or one time by `PRAGMA cipher` and
+    /// The cipher of the database. It is set when the database is opened
+    /// with encryption options, when an open without a key finds the header
+    /// of an encrypted database, or one time by `PRAGMA cipher` and
     /// `PRAGMA hexkey` before page 1 exists. It does not change after that.
-    encryption: OnceLock<EncryptionIdentity>,
+    cipher: OnceLock<CipherMode>,
+    /// A sample that is encrypted with the key of the database, to check keys
+    /// without I/O. It is set before the cipher, except when an open without a
+    /// key set the cipher: then the first key that decrypts page 1 sets it.
+    /// Thus a reader that sees the cipher of a database that was not opened
+    /// without a key also sees the sample.
+    verifier: OnceLock<Box<[u8]>>,
     page_size: AtomicU32,
 }
 
@@ -1626,25 +1633,24 @@ impl SharedPagerState {
                 .page_size
                 .get()
         });
-        let encryption = match cipher {
-            CipherMode::None => OnceLock::new(),
-            cipher => OnceLock::from(EncryptionIdentity::new(
-                cipher,
-                key.expect("encrypted pager initialization requires a key"),
-            )?),
-        };
-        Ok(Self {
+        let state = Self {
             init_lock: Mutex::new(()),
             init_page_1: ArcSwapOption::new(init_page_1),
-            encryption,
+            cipher: OnceLock::new(),
+            verifier: OnceLock::new(),
             page_size: AtomicU32::new(page_size),
-        })
+        };
+        if cipher != CipherMode::None {
+            state.set_identity(EncryptionIdentity::new(
+                cipher,
+                key.expect("encrypted pager initialization requires a key"),
+            )?);
+        }
+        Ok(state)
     }
 
     pub(crate) fn encryption_cipher(&self) -> CipherMode {
-        self.encryption
-            .get()
-            .map_or(CipherMode::None, |identity| identity.cipher)
+        self.cipher.get().copied().unwrap_or(CipherMode::None)
     }
 
     /// Makes the database encrypted without the checks of
@@ -1659,12 +1665,14 @@ impl SharedPagerState {
 
     pub(crate) fn verify_encryption_key(&self, key: &EncryptionKey) -> Result<EncryptionContext> {
         // The key is not stored in shared database state, so verify it by decrypting the sample.
-        let identity = self
-            .encryption
+        // A database without a sample was opened without a key, and its callers check its key
+        // against page 1 instead.
+        let verifier = self
+            .verifier
             .get()
             .expect("encrypted database has a verifier");
-        let context = EncryptionContext::new(identity.cipher, key, identity.verifier.len())?;
-        context.decrypt_page(&identity.verifier, 1).map_err(|_| {
+        let context = EncryptionContext::new(self.encryption_cipher(), key, verifier.len())?;
+        context.decrypt_page(verifier, 1).map_err(|_| {
             LimboError::CompletionError(CompletionError::DecryptionError { page_idx: 1 })
         })?;
         Ok(context)
@@ -1732,9 +1740,19 @@ impl SharedPagerState {
     /// `init_lock` and has checked that page 1 does not exist and that no
     /// other pager uses the database.
     fn set_encryption(&self, identity: EncryptionIdentity, page_1: PageRef) {
-        let result = self.encryption.set(identity);
-        turso_assert!(result.is_ok(), "database encryption is set only one time");
+        self.set_identity(identity);
         self.set_initial_page_1(Some(page_1));
+    }
+
+    /// Sets the sample and then the cipher, so that a reader that sees the
+    /// cipher also sees the sample.
+    fn set_identity(&self, identity: EncryptionIdentity) {
+        let verifier_set = self.verifier.set(identity.verifier);
+        let cipher_set = self.cipher.set(identity.cipher);
+        turso_assert!(
+            verifier_set.is_ok() && cipher_set.is_ok(),
+            "database encryption is set only one time"
+        );
     }
 
     pub(crate) fn is_init_locked(&self) -> bool {
