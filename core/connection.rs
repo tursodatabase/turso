@@ -4487,6 +4487,43 @@ impl Connection {
         self.check_new_database_encryption(false)
     }
 
+    /// Runs `PRAGMA cipher = ...` or `PRAGMA hexkey = ...` on the main
+    /// database. The value waits until the other value is known. Then the
+    /// new, empty database becomes encrypted and the connection gets the key.
+    ///
+    /// While only one value is known, the connection refuses other statements
+    /// (see [Connection::check_encryption_setup_complete]), so it cannot write
+    /// a plaintext database that the user wanted encrypted. A refused value
+    /// changes nothing: a value that was accepted before stays.
+    pub(crate) fn set_encryption_pragma(&self, setting: EncryptionSetting) -> Result<()> {
+        self.check_new_database_encryption(true)?;
+        let mut pending = self.pending_encryption.lock();
+        match (pending.as_ref(), &setting) {
+            (Some(EncryptionSetting::Cipher(cipher)), EncryptionSetting::Key(key))
+            | (Some(EncryptionSetting::Key(key)), EncryptionSetting::Cipher(cipher)) => {
+                let (cipher, key) = (*cipher, key.clone());
+                self.pager.load().encrypt_new_database(cipher, &key)?;
+                // The database was plaintext, and a connection to a plaintext
+                // database has no key.
+                let stored = self.encryption_key.set(key);
+                turso_assert!(
+                    stored.is_ok(),
+                    "connection to a plaintext database had a key"
+                );
+                *pending = None;
+            }
+            // The first value, or a value that replaces the waiting one.
+            _ => *pending = Some(setting),
+        }
+        self.encryption_setup_pending
+            .store(pending.is_some(), Ordering::Release);
+        // Statements prepared before this one must be prepared again, because
+        // they were prepared for the plaintext page layout and before the check
+        // for an incomplete setup.
+        self.bump_prepare_context_generation();
+        Ok(())
+    }
+
     /// Checks that the main database can become encrypted through this
     /// connection. `running` is true when the PRAGMA runs. Only then are the
     /// active statements checked: the running PRAGMA is one of them, and a
