@@ -909,7 +909,7 @@ impl fmt::Debug for Database {
         let mut debug_struct = f.debug_struct("Database");
         debug_struct
             .field("path", &self.path)
-            .field("open_flags", &self.open_flags);
+            .field("open_flags", &self.open_flags());
 
         // Database state information
         let db_state_value = if self.initialized() {
@@ -1906,7 +1906,7 @@ impl Database {
                     if state.mvcc_convert_stmt.is_some()
                         || (db.opts.enable_mvcc
                             && db.get_mv_store().is_none()
-                            && !db.open_flags.contains(OpenFlags::ReadOnly))
+                            && !db.open_flags().contains(OpenFlags::ReadOnly))
                     {
                         if state.mvcc_convert_stmt.is_none() {
                             let conn = state
@@ -2177,7 +2177,7 @@ impl Database {
                         return_if_io!(self._init_nonblock(init, encryption_key, page_codec));
                     let log_exists =
                         journal_mode::logical_log_exists(std::path::Path::new(&self.path));
-                    let is_readonly = self.open_flags.contains(OpenFlags::ReadOnly);
+                    let is_readonly = self.open_flags().contains(OpenFlags::ReadOnly);
                     turso_assert!(pager.wal.is_none(), "Pager should have no WAL yet");
                     *st = HeaderValidationState::Validate {
                         pager,
@@ -2433,7 +2433,7 @@ impl Database {
                                 *driver = Some(WalFileShared::open_shared_if_exists_begin(
                                     &self.io,
                                     &self.wal_path,
-                                    self.open_flags,
+                                    self.open_flags(),
                                 )?);
                             }
                             return_if_io!(driver.as_mut().expect("driver initialized above").poll())
@@ -2444,7 +2444,7 @@ impl Database {
                             // synchronously here, so the blocking shims are
                             // fine. (Driver field is unused on host.)
                             let _ = &driver;
-                            let flags = self.open_flags;
+                            let flags = self.open_flags();
                             let shared_authority = self.open_shared_wal_coordination_for_open()?;
                             if let Some(authority) = shared_authority.as_ref() {
                                 WalFileShared::open_shared_from_authority_if_exists(
@@ -2493,7 +2493,7 @@ impl Database {
                             self.wal_path,
                             self.path
                         );
-                        if self.open_flags.contains(OpenFlags::ReadOnly) {
+                        if self.open_flags().contains(OpenFlags::ReadOnly) {
                             // A read-only open must not delete files, so just
                             // detach the WAL. This is the same state a
                             // read-only open reaches when there is no WAL file
@@ -2537,7 +2537,7 @@ impl Database {
                         let mv_store = journal_mode::open_mv_store(
                             self.io.clone(),
                             &canonical_path,
-                            self.open_flags,
+                            self.open_flags(),
                             self.durable_storage.clone(),
                             enc_ctx,
                             self.allocators.mv_store.clone(),
@@ -2589,7 +2589,7 @@ impl Database {
         }
         let encryption_context =
             self.validate_external_restore_encryption(encryption_key.as_ref())?;
-        let flags = self.open_flags;
+        let flags = self.open_flags();
         #[cfg(host_shared_wal)]
         let shared_authority = self.open_shared_wal_coordination_for_open()?;
         #[cfg(not(host_shared_wal))]
@@ -2624,7 +2624,7 @@ impl Database {
             let mv_store = journal_mode::open_mv_store(
                 self.io.clone(),
                 &self.path,
-                self.open_flags,
+                self.open_flags(),
                 self.durable_storage.clone(),
                 encryption_context.clone(),
                 self.allocators.mv_store.clone(),
@@ -3374,7 +3374,7 @@ impl Database {
         }
 
         let path = storage::wal::coordination_path_for_wal_path(&self.wal_path);
-        let authority = if self.open_flags.contains(OpenFlags::ReadOnly) {
+        let authority = if self.open_flags().contains(OpenFlags::ReadOnly) {
             let Some(authority) = MappedSharedWalCoordination::open_existing(
                 &self.io,
                 std::path::Path::new(&path),
