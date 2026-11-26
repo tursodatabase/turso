@@ -21,7 +21,7 @@ use crate::sync::atomic::{
     AtomicBool, AtomicIsize, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
 use crate::sync::Arc;
-use crate::sync::{Mutex, RwLock};
+use crate::sync::{Mutex, OnceLock, RwLock};
 use crate::types::IOResultOr;
 use crate::types::{IOCompletions, WalState};
 use crate::util::IOExt as _;
@@ -1597,10 +1597,10 @@ impl Savepoint {
 pub struct SharedPagerState {
     init_lock: Mutex<()>,
     init_page_1: ArcSwapOption<Page>,
-    // Encryption
-    encryption_cipher: CipherMode,
-    /// Encrypted sample for checking keys before the first write and on cached opens.
-    encryption_verifier: Option<Box<[u8]>>,
+    /// The encryption of the database. It is set when the database is opened
+    /// with encryption options, or one time by `PRAGMA cipher` and
+    /// `PRAGMA hexkey` before page 1 exists. It does not change after that.
+    encryption: OnceLock<EncryptionIdentity>,
     page_size: AtomicU32,
 }
 
@@ -1621,43 +1621,35 @@ impl SharedPagerState {
                 .page_size
                 .get()
         });
-        let encryption_verifier = if cipher != CipherMode::None {
-            let page = default_page1(Some(&cipher));
-            let contents = page.get_contents();
-            let context = EncryptionContext::new(
+        let encryption = match cipher {
+            CipherMode::None => OnceLock::new(),
+            cipher => OnceLock::from(EncryptionIdentity::new(
                 cipher,
                 key.expect("encrypted pager initialization requires a key"),
-                contents.as_ptr().len(),
-            )?;
-            Some(
-                context
-                    .encrypt_page(contents.as_ptr(), 1)?
-                    .into_boxed_slice(),
-            )
-        } else {
-            None
+            )?),
         };
         Ok(Self {
             init_lock: Mutex::new(()),
             init_page_1: ArcSwapOption::new(init_page_1),
-            encryption_cipher: cipher,
-            encryption_verifier,
+            encryption,
             page_size: AtomicU32::new(page_size),
         })
     }
 
     pub(crate) fn encryption_cipher(&self) -> CipherMode {
-        self.encryption_cipher
+        self.encryption
+            .get()
+            .map_or(CipherMode::None, |identity| identity.cipher)
     }
 
     pub(crate) fn verify_encryption_key(&self, key: &EncryptionKey) -> Result<EncryptionContext> {
         // The key is not stored in shared database state, so verify it by decrypting the sample.
-        let sample = self
-            .encryption_verifier
-            .as_deref()
+        let identity = self
+            .encryption
+            .get()
             .expect("encrypted database has a verifier");
-        let context = EncryptionContext::new(self.encryption_cipher, key, sample.len())?;
-        context.decrypt_page(sample, 1).map_err(|_| {
+        let context = EncryptionContext::new(identity.cipher, key, identity.verifier.len())?;
+        context.decrypt_page(&identity.verifier, 1).map_err(|_| {
             LimboError::CompletionError(CompletionError::DecryptionError { page_idx: 1 })
         })?;
         Ok(context)
@@ -6559,6 +6551,27 @@ fn initial_page1_with_header(header: &DatabaseHeader) -> PageRef {
     );
 
     page
+}
+
+/// The cipher of an encrypted database and a sample to check keys with.
+struct EncryptionIdentity {
+    cipher: CipherMode,
+    /// Encrypted sample for checking keys before the first write and on cached opens.
+    verifier: Box<[u8]>,
+}
+
+impl EncryptionIdentity {
+    fn new(cipher: CipherMode, key: &EncryptionKey) -> Result<Self> {
+        let page = default_page1(Some(&cipher));
+        let contents = page.get_contents();
+        let context = EncryptionContext::new(cipher, key, contents.as_ptr().len())?;
+        Ok(Self {
+            cipher,
+            verifier: context
+                .encrypt_page(contents.as_ptr(), 1)?
+                .into_boxed_slice(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
