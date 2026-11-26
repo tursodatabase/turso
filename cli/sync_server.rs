@@ -109,6 +109,10 @@ impl TursoSyncServer {
             "encrypted sync requires matching --sync-encryption-cipher and --sync-encryption-key-file");
         conn.wal_auto_actions_disable();
         conn.set_portable_logical_changes_enabled(true);
+        // All clients share the connection. One client must not encrypt the
+        // database with its own key, or start a setup that refuses the
+        // statements of all clients until the second value comes.
+        conn.disable_encryption_pragmas();
 
         Ok(Self {
             address,
@@ -1738,6 +1742,8 @@ fn open_db_handle(path: &Path, config: &OpenConfig) -> Result<Arc<DbHandle>> {
     );
     conn.set_portable_logical_changes_enabled(true);
     conn.wal_auto_actions_disable();
+    // See TursoSyncServer::new.
+    conn.disable_encryption_pragmas();
     Ok(Arc::new(DbHandle {
         conn: Mutex::new(conn),
         path: path_str,
