@@ -2542,6 +2542,19 @@ impl Database {
         }
     }
 
+    /// Makes the state in `shared_wal` the WAL state of the database. The
+    /// pagers keep the `Arc` of `self.shared_wal`, so the state moves into it.
+    /// The locks of `self.shared_wal` stay: the open steps run while no pager
+    /// holds them, and an external restore replaces the state below its
+    /// connections.
+    fn install_shared_wal(&self, shared_wal: Arc<RwLock<WalFileShared>>) {
+        // Completed recovery callbacks may retain the Arc; leave them an empty state.
+        let state = std::mem::replace(&mut *shared_wal.write(), WalFileShared::new_noop_state());
+        self.shared_wal
+            .write()
+            .replace_after_external_restore(state);
+    }
+
     pub fn get_database_canonical_path(&self) -> String {
         if self.is_in_memory_db() {
             // For in-memory databases, SQLite shows empty string
@@ -2632,15 +2645,7 @@ impl Database {
         } else {
             None
         };
-        // Completed recovery callbacks may retain the Arc; leave them an empty state.
-        let restored = std::mem::replace(
-            &mut *new_shared_wal.write(),
-            WalFileShared::new_noop_state(),
-        );
-        self.shared_wal
-            .write()
-            .replace_after_external_restore(restored);
-        drop(new_shared_wal);
+        self.install_shared_wal(new_shared_wal);
         self.mv_store.store(new_mv_store.clone());
         if let Some(mv_store) = new_mv_store {
             let mvcc_bootstrap_conn = self._connect(
