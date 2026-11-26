@@ -1765,7 +1765,7 @@ impl Database {
                 OpenDbAsyncPhase::ValidatingHeader => {
                     let db = state
                         .building_db
-                        .as_mut()
+                        .as_ref()
                         .expect("building_db must be set in Init phase");
                     let mut hv_state = std::mem::take(&mut state.header_validation_state);
                     let result = db.header_validation(
@@ -2162,7 +2162,7 @@ impl Database {
     /// make progress on runtimes (e.g. WASM) that cannot pump `io.step`
     /// synchronously.
     fn header_validation(
-        &mut self,
+        &self,
         st: &mut HeaderValidationState,
         encryption_key: Option<&EncryptionKey>,
         page_codec: Option<&Arc<dyn PageCodec>>,
