@@ -3714,8 +3714,12 @@ impl Database {
             match st {
                 HeaderAuthenticationState::ReadHeader(hdr_st) => {
                     if let Some(key) = encryption_key {
-                        if let Some(page_size) =
-                            self.pager_state.page_size().filter(|_| use_cached_header)
+                        // Without a sample, no key was verified yet, and only
+                        // page 1 can verify this one.
+                        if let Some(page_size) = self
+                            .pager_state
+                            .page_size()
+                            .filter(|_| use_cached_header && self.pager_state.has_verifier())
                         {
                             // The key check needs no I/O, so a wrong key fails before any read.
                             let mut context = self.pager_state.verify_encryption_key(key)?;
