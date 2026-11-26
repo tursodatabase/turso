@@ -3046,6 +3046,8 @@ impl Database {
             compiling_triggers: crate::connection::TriggerStack::new("compilation"),
             executing_triggers: crate::connection::TriggerStack::new("execution"),
             encryption_key: encryption_key.map_or_else(OnceLock::new, OnceLock::from),
+            pending_encryption: Mutex::new(None),
+            encryption_setup_pending: AtomicBool::new(false),
             sync_mode: AtomicSyncMode::new(SyncMode::Full),
             temp_store: AtomicTempStore::new(TempStore::Default),
             data_sync_retry: AtomicBool::new(false),

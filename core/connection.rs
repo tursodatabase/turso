@@ -8,6 +8,7 @@ use crate::namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
 use crate::security::roles::RoleId;
 use crate::state_machine::StateMachine;
 use crate::statement::StatementOrigin;
+use crate::storage::encryption::{encryption_pragma_refused, EncryptionSetting};
 use crate::storage::{checksum::CHECKSUM_REQUIRED_RESERVED_BYTES, pager::SavepointResult};
 use crate::sync::{
     atomic::{
@@ -562,6 +563,12 @@ pub struct Connection {
     /// The key of the main database. It is set when the connection is
     /// created, or one time by `PRAGMA cipher` and `PRAGMA hexkey`.
     pub(crate) encryption_key: OnceLock<EncryptionKey>,
+    /// The value that `PRAGMA cipher` or `PRAGMA hexkey` accepted while the
+    /// other value is not known yet.
+    pub(super) pending_encryption: Mutex<Option<EncryptionSetting>>,
+    /// True while `pending_encryption` holds a value. Lets each statement
+    /// check for an incomplete encryption setup without taking the lock.
+    pub(super) encryption_setup_pending: AtomicBool,
     pub(super) sync_mode: AtomicSyncMode,
     pub(super) temp_store: AtomicTempStore,
     pub(super) data_sync_retry: AtomicBool,
