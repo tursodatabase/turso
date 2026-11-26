@@ -162,3 +162,68 @@ fn assert_reopens_encrypted(env: &Env, cipher: &str, hexkey: &str) {
     assert_eq!(active_cipher(&conn), [(cipher.to_string(),)]);
 }
 
+#[test]
+fn pragma_cipher_and_hexkey_encrypt_a_new_database() {
+    for cipher_first in [true, false] {
+        let env = Env::new();
+        {
+            let db = env.open();
+            let conn = connect(&db, None).unwrap();
+            assert_eq!(hexkey_state(&conn), KEY_NOT_SET);
+            if cipher_first {
+                conn.execute(cipher_sql(CIPHER)).unwrap();
+                conn.execute(key_sql(KEY)).unwrap();
+            } else {
+                conn.execute(key_sql(KEY)).unwrap();
+                conn.execute(cipher_sql(CIPHER)).unwrap();
+            }
+            assert_eq!(hexkey_state(&conn), KEY_SET);
+            assert_eq!(active_cipher(&conn), [(CIPHER.to_string(),)]);
+            assert_eq!(env.size(), 0, "the PRAGMAs wrote the database");
+            fill(&conn);
+            assert!(!env.holds(MARKER), "plaintext row found in the WAL");
+            conn.close().unwrap();
+        }
+        assert_reopens_encrypted(&env, CIPHER, KEY);
+    }
+}
+
+#[test]
+fn page_size_set_before_the_encryption_pragmas_is_kept() {
+    let env = Env::new();
+    {
+        let db = env.open();
+        let conn = connect(&db, None).unwrap();
+        conn.execute("PRAGMA page_size = 8192").unwrap();
+        encrypt(&conn);
+        // The page layout of an encrypted database does not change after that.
+        assert!(conn.execute("PRAGMA page_size = 4096").is_err());
+        fill(&conn);
+        conn.close().unwrap();
+    }
+    let header = env.header();
+    assert_eq!(u16::from_be_bytes([header[16], header[17]]), 8192);
+    // AEGIS-256 stores a 32-byte nonce and a 16-byte tag in each page.
+    assert_eq!(header[20], 48);
+    assert_reopens_encrypted(&env, CIPHER, KEY);
+    let db = env.open_keyed(CIPHER, KEY).unwrap();
+    let conn = connect(&db, Some(KEY)).unwrap();
+    let page_size: Vec<(i64,)> = conn.exec_rows("PRAGMA page_size");
+    assert_eq!(page_size, [(8192,)]);
+}
+
+#[test]
+fn encryption_pragmas_before_mvcc_encrypt_the_logical_log() {
+    let env = Env::new();
+    {
+        let db = env.open();
+        let conn = connect(&db, None).unwrap();
+        encrypt(&conn);
+        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        fill(&conn);
+        assert!(!env.holds(MARKER), "plaintext row found in the logical log");
+        conn.close().unwrap();
+    }
+    assert_reopens_encrypted(&env, CIPHER, KEY);
+}
+
