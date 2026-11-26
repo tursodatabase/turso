@@ -4475,6 +4475,18 @@ impl Connection {
         ))
     }
 
+    /// Checks an assignment to `PRAGMA cipher` or `PRAGMA hexkey` when it is
+    /// prepared, so that a refused assignment fails before it runs.
+    /// [Connection::set_encryption_pragma] checks again when it runs.
+    pub(crate) fn check_encryption_pragma(&self, database_id: usize) -> Result<()> {
+        if database_id != MAIN_DB_ID {
+            return Err(encryption_pragma_refused(
+                "an attached database takes its key from the ATTACH URI",
+            ));
+        }
+        self.check_new_database_encryption(false)
+    }
+
     /// Checks that the main database can become encrypted through this
     /// connection. `running` is true when the PRAGMA runs. Only then are the
     /// active statements checked: the running PRAGMA is one of them, and a
