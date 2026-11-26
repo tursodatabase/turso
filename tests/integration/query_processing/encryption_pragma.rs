@@ -227,3 +227,44 @@ fn encryption_pragmas_before_mvcc_encrypt_the_logical_log() {
     assert_reopens_encrypted(&env, CIPHER, KEY);
 }
 
+/// A key PRAGMA on a database that has pages used to install the key
+/// without checking it, and every later read failed.
+#[test]
+fn encryption_pragmas_are_refused_on_a_database_with_pages() {
+    let env = Env::new();
+    {
+        let db = env.open();
+        let conn = connect(&db, None).unwrap();
+        fill(&conn);
+        assert_refused(conn.execute(cipher_sql(CIPHER)), "not empty");
+        assert_refused(conn.execute(key_sql(KEY)), "not empty");
+        assert_eq!(markers(&conn), [(MARKER.to_string(),)]);
+        conn.close().unwrap();
+    }
+    let db = env.open();
+    let conn = connect(&db, None).unwrap();
+    assert_refused(conn.execute(key_sql(KEY)), "not empty");
+    assert_eq!(markers(&conn), [(MARKER.to_string(),)]);
+    assert!(env.header().starts_with(b"SQLite format 3\0"));
+}
+
+#[test]
+fn encryption_pragmas_are_refused_on_an_encrypted_database() {
+    let env = Env::new();
+    let db = env.open_keyed(CIPHER, KEY).unwrap();
+    let conn = connect(&db, Some(KEY)).unwrap();
+    assert_refused(conn.execute(key_sql(OTHER_KEY)), "already encrypted");
+    assert_refused(conn.execute(cipher_sql("aes256gcm")), "already encrypted");
+    assert_eq!(active_cipher(&conn), [(CIPHER.to_string(),)]);
+
+    // The same holds after the PRAGMAs encrypted a database.
+    let env = Env::new();
+    let db = env.open();
+    let conn = connect(&db, None).unwrap();
+    encrypt(&conn);
+    assert_refused(conn.execute(key_sql(OTHER_KEY)), "already encrypted");
+    assert_refused(conn.execute(cipher_sql("aes256gcm")), "already encrypted");
+    fill(&conn);
+    assert_eq!(markers(&conn), [(MARKER.to_string(),)]);
+}
+
