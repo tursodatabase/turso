@@ -5609,6 +5609,52 @@ mod shuttle_encryption_tests {
         });
     }
 
+    /// A keyless connect that races `PRAGMA cipher` and `PRAGMA hexkey` on
+    /// the only connection of a new database: exactly one of them succeeds,
+    /// so no plaintext pager exists next to the encrypted database.
+    #[test]
+    fn seeded_encryption_pragma_races_keyless_connect() {
+        seeded("encryption PRAGMA races a keyless connect", || {
+            let db = Database::open(
+                Arc::new(crate::MemoryIO::new()),
+                ":memory:",
+                crate::OpenOptions::new(Arc::new(
+                    crate::dialect::cannot_parse::DialectThatCannotParse,
+                ))
+                .db_opts(DatabaseOpts::new().with_encryption(true)),
+            )
+            .unwrap();
+            let owner = db
+                .connect(ConnectOpts::new(crate::SessionRole::Superuser))
+                .unwrap();
+            let peer_db = db.clone();
+            // Each thread returns its connection, so both stay open until the check.
+            let owner = thread::spawn(move || {
+                let encrypted = owner
+                    .set_encryption_pragma(EncryptionSetting::Cipher(CipherMode::Aegis256))
+                    .is_ok()
+                    && owner
+                        .set_encryption_pragma(EncryptionSetting::Key(key(1)))
+                        .is_ok();
+                (owner, encrypted)
+            });
+            let peer = thread::spawn(move || {
+                peer_db
+                    .connect(ConnectOpts::new(crate::SessionRole::Superuser))
+                    .ok()
+            });
+            let (_owner, encrypted) = owner.join().unwrap();
+            let peer = peer.join().unwrap();
+            assert_ne!(encrypted, peer.is_some());
+            if let Some(peer) = peer {
+                assert_eq!(peer.get_encryption_cipher_mode(), None);
+                assert_eq!(db.encryption_cipher(), CipherMode::None);
+            } else {
+                assert_single_binding(&db, CipherMode::Aegis256, 1);
+            }
+        });
+    }
+
     fn connections() -> (Arc<Database>, Arc<Connection>, Arc<Connection>) {
         let db = Database::open(
             Arc::new(crate::MemoryIO::new()),
