@@ -595,6 +595,28 @@ fn explained_or_unexecuted_encryption_pragmas_change_nothing() {
     assert!(env.header().starts_with(b"SQLite format 3\0"));
 }
 
+/// In-place VACUUM builds its temporary database with the key of the
+/// connection, which the PRAGMAs set.
+#[test]
+fn vacuum_keeps_the_encryption_that_the_pragmas_set() {
+    let env = Env::new();
+    {
+        let db = Database::open(
+            env.io.clone(),
+            &env.path,
+            env.options(DatabaseOpts::new().with_encryption(true).with_vacuum(true)),
+        )
+        .unwrap();
+        let conn = connect(&db, None).unwrap();
+        encrypt(&conn);
+        fill(&conn);
+        conn.execute("VACUUM").unwrap();
+        assert_eq!(markers(&conn), [(MARKER.to_string(),)]);
+        conn.close().unwrap();
+    }
+    assert_reopens_encrypted(&env, CIPHER, KEY);
+}
+
 /// Each PRAGMA makes the statements prepared before it prepare again when
 /// they run, so the two PRAGMAs also work when both are prepared first.
 #[test]
