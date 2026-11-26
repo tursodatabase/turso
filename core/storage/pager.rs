@@ -4153,6 +4153,7 @@ impl Pager {
     }
 
     pub fn wal_state(&self) -> Result<WalState> {
+        self.check_authenticated()?;
         let Some(wal) = self.wal.as_ref() else {
             turso_soft_unreachable!("wal_state() called on database without WAL");
             return Err(LimboError::InternalError(
@@ -5089,12 +5090,14 @@ impl Pager {
 
     #[instrument(skip_all, level = Level::DEBUG)]
     pub fn wal_changed_pages_after(&self, frame_watermark: u64) -> Result<Vec<u32>> {
+        self.check_authenticated()?;
         let wal = self.wal.as_ref().unwrap();
         wal.changed_pages_after(frame_watermark)
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
     pub fn wal_get_frame(&self, frame_no: u64, frame: Arc<Buffer>) -> Result<Completion> {
+        self.check_authenticated()?;
         let Some(wal) = self.wal.as_ref() else {
             turso_soft_unreachable!("wal_get_frame() called on database without WAL");
             return Err(LimboError::InternalError(
@@ -5116,10 +5119,7 @@ impl Pager {
         id = "wal_insert_frame_marks_cached_page_with_frame_number"
     )]
     pub fn wal_insert_frame(&self, frame_no: u64, frame: &[u8]) -> Result<WalFrameInfo> {
-        turso_assert!(
-            self.is_authenticated(),
-            "WAL frame insertion requires an authenticated pager"
-        );
+        self.check_authenticated()?;
         if frame.len() < crate::storage::sqlite3_ondisk::WAL_FRAME_HEADER_SIZE {
             return Err(LimboError::InvalidArgument(
                 "WAL frame is shorter than its header".into(),
