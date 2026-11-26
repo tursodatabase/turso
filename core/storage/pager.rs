@@ -1653,6 +1653,12 @@ impl SharedPagerState {
         self.cipher.get().copied().unwrap_or(CipherMode::None)
     }
 
+    /// Returns true when keys can be checked without I/O, because the
+    /// database was opened with its key or a key decrypted its page 1.
+    pub(crate) fn has_verifier(&self) -> bool {
+        self.verifier.get().is_some()
+    }
+
     /// Makes the database encrypted without the checks of
     /// [Pager::encrypt_new_database], like a connection on another thread
     /// that does it while a header is being authenticated.
