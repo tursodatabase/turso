@@ -1668,6 +1668,24 @@ impl SharedPagerState {
         Ok(context)
     }
 
+    /// Checks that the database encryption is still `cipher`, the encryption
+    /// that a header was authenticated for.
+    ///
+    /// `PRAGMA cipher` and `PRAGMA hexkey` can make a new database encrypted
+    /// while a connection is opening. The check holds `init_lock`, which that
+    /// change also holds, so a connection never gets a pager whose header was
+    /// authenticated for a plaintext database that is now encrypted.
+    pub(crate) fn check_authenticated_cipher(&self, cipher: CipherMode) -> Result<()> {
+        let _lock = self.init_lock.lock();
+        if self.encryption_cipher() != cipher {
+            return Err(LimboError::InvalidArgument(
+                "the database encryption changed while the connection was opening; connect again"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn page_size(&self) -> Option<PageSize> {
         PageSize::new(self.page_size.load(Ordering::SeqCst))
     }
