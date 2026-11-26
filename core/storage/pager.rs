@@ -6526,6 +6526,18 @@ impl Pager {
             || self.encryption_verified.load(Ordering::Acquire)
     }
 
+    /// Refuses I/O through a pager of an encrypted database that has no
+    /// verified key. Such a pager would read encrypted pages as plaintext and
+    /// write plaintext pages into an encrypted file, so the transaction, read,
+    /// write and checkpoint entry points call this before they do any I/O.
+    pub(crate) fn check_authenticated(&self) -> Result<()> {
+        if self.is_authenticated() {
+            Ok(())
+        } else {
+            Err(LimboError::NotADB)
+        }
+    }
+
     /// Makes the new database of this pager encrypted with `cipher` and
     /// `key`. `PRAGMA cipher` and `PRAGMA hexkey` call it when both values
     /// are known.
