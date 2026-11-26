@@ -13,7 +13,7 @@ use crate::sync::{
     atomic::{
         AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering,
     },
-    Arc, Mutex, RwLock,
+    Arc, Mutex, OnceLock, RwLock,
 };
 use crate::types::IOResult;
 #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
@@ -559,7 +559,9 @@ pub struct Connection {
     /// Stack of currently executing triggers to prevent recursive trigger execution
     /// Only prevents the same trigger from firing again, allowing different triggers on the same table to fire
     pub executing_triggers: TriggerStack,
-    pub(crate) encryption_key: Option<EncryptionKey>,
+    /// The key of the main database. It is set when the connection is
+    /// created, or one time by `PRAGMA cipher` and `PRAGMA hexkey`.
+    pub(crate) encryption_key: OnceLock<EncryptionKey>,
     pub(super) sync_mode: AtomicSyncMode,
     pub(super) temp_store: AtomicTempStore,
     pub(super) data_sync_retry: AtomicBool,
@@ -2442,7 +2444,7 @@ impl Connection {
 
     #[cfg(feature = "conn_raw_api")]
     pub fn reload_wal_after_external_restore(&self) -> Result<()> {
-        let encryption_key = self.encryption_key.clone();
+        let encryption_key = self.encryption_key.get().cloned();
         self.db
             .reload_wal_after_external_restore_with_encryption_key(encryption_key)
     }
