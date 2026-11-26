@@ -4475,6 +4475,38 @@ impl Connection {
         ))
     }
 
+    /// Checks that the main database can become encrypted through this
+    /// connection. `running` is true when the PRAGMA runs. Only then are the
+    /// active statements checked: the running PRAGMA is one of them, and a
+    /// PRAGMA that is prepared again when it starts to run is one as well.
+    fn check_new_database_encryption(&self, running: bool) -> Result<()> {
+        let pager = self.pager.load();
+        if !pager.is_encryption_enabled() {
+            return Err(LimboError::InvalidArgument(
+                "encryption is an opt in feature".into(),
+            ));
+        }
+        if pager.encryption_cipher() != CipherMode::None {
+            return Err(encryption_pragma_refused(
+                "the database is already encrypted",
+            ));
+        }
+        if self.mvcc_enabled() {
+            return Err(encryption_pragma_refused("MVCC is enabled"));
+        }
+        // Other processes can use the same new database file.
+        if self.db.opts.enable_multiprocess_wal {
+            return Err(encryption_pragma_refused("multiprocess WAL is enabled"));
+        }
+        if !self.get_auto_commit() || self.get_tx_state() != TransactionState::None {
+            return Err(encryption_pragma_refused("a transaction is open"));
+        }
+        if running && self.n_active_root_statements.load(Ordering::SeqCst) > 1 {
+            return Err(encryption_pragma_refused("another statement is running"));
+        }
+        pager.check_can_encrypt_new_database()
+    }
+
     pub fn set_reserved_bytes(&self, reserved_bytes: u8) -> Result<()> {
         let pager = self.pager.load();
         if pager.encryption_cipher() != CipherMode::None {
