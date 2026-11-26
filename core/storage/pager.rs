@@ -1807,6 +1807,10 @@ pub struct Pager {
     #[cfg(feature = "autovacuum")]
     vacuum_state: RwLock<VacuumState>,
     pub(crate) io_ctx: RwLock<IOContext>,
+    /// True when `io_ctx` encrypts with a verified key. A pager of a
+    /// plaintext database has no key, so it does no I/O after `PRAGMA
+    /// cipher` and `PRAGMA hexkey` on another connection make the database
+    /// encrypted.
     encryption_verified: AtomicBool,
     /// encryption is an opt-in feature. we will enable it only if the flag is passed
     enable_encryption: AtomicBool,
@@ -6598,11 +6602,12 @@ impl Pager {
         if let Some(reserved_space) = reserved_space {
             self.set_reserved_space(reserved_space);
         }
+        let encrypted = io_ctx.encryption_context().is_some();
         *self.io_ctx.write() = io_ctx.clone();
         if let Some(wal) = self.wal.as_ref() {
             wal.set_io_context(io_ctx);
         }
-        self.encryption_verified.store(true, Ordering::Release);
+        self.encryption_verified.store(encrypted, Ordering::Release);
         Ok(())
     }
 
