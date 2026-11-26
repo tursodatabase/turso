@@ -858,7 +858,14 @@ pub struct Database<
     pub(crate) shared_wal: Arc<RwLock<WalFileShared>>,
     #[cfg(host_shared_wal)]
     shared_wal_coordination: OnceLock<Arc<MappedSharedWalCoordination>>,
-    pub(crate) open_flags: OpenFlags,
+    /// The flags that the caller gave to the open. Read the flags of the
+    /// database with [Database::open_flags], which adds `forced_read_only`.
+    open_flags: OpenFlags,
+    /// True when the open found a database that uses autovacuum while the
+    /// autovacuum feature is off. Such a database is opened read-only. An
+    /// atomic, so that the open steps can run on a database that other
+    /// threads can already use.
+    forced_read_only: AtomicBool,
     // Use parking lot RwLock here and not `crate::sync::RwLock` because it relies on `data_ptr` and that is experimental
     // in std.
     pub builtin_syms: parking_lot::RwLock<SymbolTable>,
@@ -1038,6 +1045,7 @@ impl Database {
             dialect,
             io: io.clone(),
             open_flags: flags,
+            forced_read_only: AtomicBool::new(false),
             opts,
             buffer_pool: BufferPool::begin_init(io, arena_size),
             n_connections: AtomicUsize::new(0),
@@ -3100,7 +3108,17 @@ impl Database {
     }
 
     pub fn is_readonly(&self) -> bool {
-        self.open_flags.contains(OpenFlags::ReadOnly)
+        self.open_flags().contains(OpenFlags::ReadOnly)
+    }
+
+    /// The flags of the open, with `ReadOnly` when the open found an
+    /// autovacuum database while the autovacuum feature is off.
+    pub(crate) fn open_flags(&self) -> OpenFlags {
+        if self.forced_read_only.load(Ordering::Acquire) {
+            self.open_flags | OpenFlags::ReadOnly
+        } else {
+            self.open_flags
+        }
     }
 
     /// Non-blocking read of the 512-byte database file header (page 1's
