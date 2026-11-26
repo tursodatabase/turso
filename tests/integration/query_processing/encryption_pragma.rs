@@ -341,3 +341,45 @@ fn encryption_pragmas_wait_for_an_attached_copy_of_the_database() {
     assert_eq!(rows, [(MARKER.to_string(),)]);
 }
 
+/// The old PRAGMA path applied a key inside an open transaction, which lost
+/// the transaction, and under a running scan, which ended the scan early.
+#[test]
+fn encryption_pragmas_are_refused_in_a_transaction_or_under_a_running_statement() {
+    let env = Env::new();
+    let db = env.open();
+    let conn = connect(&db, None).unwrap();
+    conn.execute("BEGIN").unwrap();
+    assert_refused(conn.execute(cipher_sql(CIPHER)), "a transaction is open");
+    conn.execute("ROLLBACK").unwrap();
+
+    let mut scan = conn
+        .prepare("SELECT value FROM generate_series(1, 50)")
+        .unwrap();
+    let mut rows = 0;
+    let step = |scan: &mut turso_core::Statement| {
+        let row = scan.run_one_step_blocking(|| Ok(()), || Ok(())).unwrap();
+        row.is_some()
+    };
+    assert!(step(&mut scan));
+    rows += 1;
+    // The scan holds a read transaction, so either refusal reason is right.
+    let error = conn.execute(cipher_sql(CIPHER)).unwrap_err().to_string();
+    assert!(error.contains(REFUSED), "{error}");
+    assert!(
+        error.contains("a transaction is open") || error.contains("another statement is running"),
+        "{error}"
+    );
+    while step(&mut scan) {
+        rows += 1;
+    }
+    assert_eq!(rows, 50);
+    drop(scan);
+
+    encrypt(&conn);
+    fill(&conn);
+    conn.close().unwrap();
+    drop(conn);
+    drop(db);
+    assert_reopens_encrypted(&env, CIPHER, KEY);
+}
+
