@@ -383,3 +383,43 @@ fn encryption_pragmas_are_refused_in_a_transaction_or_under_a_running_statement(
     assert_reopens_encrypted(&env, CIPHER, KEY);
 }
 
+/// The old PRAGMA path ignored the schema name and encrypted the main
+/// database when the user meant an attached one.
+#[test]
+fn schema_qualified_encryption_pragmas_apply_only_to_main() {
+    let env = Env::new();
+    let aux_path = env.path_of("aux.db");
+    {
+        let db = Database::open(
+            env.io.clone(),
+            &env.path,
+            env.options(DatabaseOpts::new().with_encryption(true).with_attach(true)),
+        )
+        .unwrap();
+        let conn = connect(&db, None).unwrap();
+        conn.execute(format!("ATTACH '{aux_path}' AS aux")).unwrap();
+        assert_refused(conn.execute("PRAGMA aux.cipher = 'aegis256'"), "ATTACH URI");
+        assert_refused(
+            conn.execute(format!("PRAGMA aux.hexkey = '{KEY}'")),
+            "ATTACH URI",
+        );
+        assert_refused(
+            conn.execute(format!("PRAGMA temp.hexkey = '{KEY}'")),
+            "ATTACH URI",
+        );
+        assert_eq!(hexkey_state(&conn), KEY_NOT_SET);
+        conn.execute(format!("PRAGMA main.cipher = '{CIPHER}'"))
+            .unwrap();
+        conn.execute(format!("PRAGMA main.hexkey = '{KEY}'"))
+            .unwrap();
+        fill(&conn);
+        conn.execute("CREATE TABLE aux.t(v TEXT)").unwrap();
+        conn.execute("INSERT INTO aux.t VALUES ('aux plaintext')")
+            .unwrap();
+        conn.close().unwrap();
+    }
+    let aux = std::fs::read(&aux_path).unwrap();
+    assert!(aux.starts_with(b"SQLite format 3\0"));
+    assert_reopens_encrypted(&env, CIPHER, KEY);
+}
+
