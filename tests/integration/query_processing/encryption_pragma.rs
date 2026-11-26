@@ -525,6 +525,48 @@ fn encryption_pragmas_after_a_read_use_the_cipher_reserved_space() {
     assert_eq!(check, [("ok".to_string(),)]);
 }
 
+#[test]
+fn encryption_pragmas_need_the_encryption_feature_and_no_mvcc() {
+    let env = Env::new();
+    let db = Database::open(env.io.clone(), &env.path, env.options(DatabaseOpts::new())).unwrap();
+    let conn = connect(&db, None).unwrap();
+    let error = conn.execute(cipher_sql(CIPHER)).unwrap_err().to_string();
+    assert!(error.contains("opt in feature"), "{error}");
+
+    let env = Env::new();
+    let db = Database::open(
+        env.io.clone(),
+        &env.path,
+        env.options(DatabaseOpts::new().with_encryption(true).with_mvcc(true)),
+    )
+    .unwrap();
+    let conn = connect(&db, None).unwrap();
+    assert_refused(conn.execute(cipher_sql(CIPHER)), "MVCC is enabled");
+    assert_refused(conn.execute(key_sql(KEY)), "MVCC is enabled");
+}
+
+#[test]
+fn invalid_encryption_pragma_values_are_refused() {
+    let env = Env::new();
+    let db = env.open();
+    let conn = connect(&db, None).unwrap();
+    let error = conn.execute(cipher_sql("rot13")).unwrap_err().to_string();
+    assert!(error.contains("Unknown cipher name"), "{error}");
+    let error = conn.execute(key_sql("not hex")).unwrap_err().to_string();
+    assert!(error.contains("Invalid hex string"), "{error}");
+    let error = conn.execute(key_sql("abcd")).unwrap_err().to_string();
+    assert!(error.contains("16 or 32 bytes"), "{error}");
+    // A key in the wrong quotes is refused without showing it.
+    let error = conn
+        .execute(format!("PRAGMA hexkey = \"{KEY}\""))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("single quotes"), "{error}");
+    assert!(!error.contains(KEY), "the error showed the key: {error}");
+    // None of them started a setup.
+    fill(&conn);
+}
+
 /// Raw WAL writes do not run SQL, so they check for an incomplete setup too.
 #[test]
 fn incomplete_encryption_setup_refuses_raw_wal_writes() {
