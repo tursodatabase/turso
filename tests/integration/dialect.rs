@@ -324,7 +324,10 @@ impl Dialect for TestDialect {
             ),
             _ => return Ok(None),
         };
-        Ok(Some(SqlFunction { body }))
+        Ok(Some(SqlFunction {
+            qualified_name: name.to_string(),
+            body,
+        }))
     }
 
     fn exec_scalar_function(

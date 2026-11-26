@@ -1312,15 +1312,31 @@ pub(crate) fn emit_drop_sequence(
     Ok(true)
 }
 
-/// Qualifies each sequence named without a schema in the expressions that
-/// `stmt` stores in the schema with the schema it resolves to now, so the
-/// expressions keep that sequence after the search path changes. Returns
-/// whether a name was qualified.
-pub(crate) fn bind_sequence_names_in_stored_expressions(
+/// What a statement that makes an object stores for the names in the
+/// expressions of the object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredNames {
+    /// The names as the statement wrote them, so the text of the statement
+    /// says what is stored.
+    AsWritten,
+    /// At least one name with the namespace that it resolves to now, so
+    /// the stored text is written from the changed statement.
+    Bound,
+}
+
+/// Qualifies each sequence, and each SQL function of the dialect,
+/// named without a schema in the expressions that `stmt` stores in the
+/// schema with the schema it resolves to now, so the expressions keep that
+/// sequence or function after the search path changes. A dialect that does
+/// not bind names when an object is made keeps them as written.
+pub(crate) fn bind_names_in_stored_expressions(
     stmt: &mut ast::Stmt,
     resolver: &Resolver,
-) -> Result<bool> {
-    match stmt {
+) -> Result<StoredNames> {
+    if !resolver.catalog.dialect.binds_names_at_create() {
+        return Ok(StoredNames::AsWritten);
+    }
+    let bound = match stmt {
         ast::Stmt::CreateTable { body, .. } => bind_sequence_names_in_table_body(body, resolver),
         ast::Stmt::AlterTable(alter) => match &mut alter.body {
             ast::AlterTableBody::AddColumn(column)
@@ -1391,7 +1407,12 @@ pub(crate) fn bind_sequence_names_in_stored_expressions(
         | ast::Stmt::CreateSchema { .. }
         | ast::Stmt::DropSchema { .. }
         | ast::Stmt::DropPolicy { .. } => Ok(false),
-    }
+    }?;
+    Ok(if bound {
+        StoredNames::Bound
+    } else {
+        StoredNames::AsWritten
+    })
 }
 
 fn bind_sequence_names_in_table_body(
@@ -1451,6 +1472,7 @@ fn bind_sequence_names(expr: &mut ast::Expr, resolver: &Resolver) -> Result<bool
     let mut bound = false;
     walk_expr_mut(expr, &mut |expr: &mut ast::Expr| {
         bound |= bind_sequence_call(expr, resolver);
+        bound |= bind_function_name(expr, resolver)?;
         if let ast::Expr::Subquery(select)
         | ast::Expr::Exists(select)
         | ast::Expr::InSelect { rhs: select, .. } = expr
@@ -1466,6 +1488,7 @@ fn bind_sequence_names_in_select(select: &mut ast::Select, resolver: &Resolver) 
     let mut bound = false;
     rewrite_select_expressions(select, &mut |expr: &mut ast::Expr| {
         bound |= bind_sequence_call(expr, resolver);
+        bound |= bind_function_name(expr, resolver)?;
         if let ast::Expr::Subquery(select)
         | ast::Expr::Exists(select)
         | ast::Expr::InSelect { rhs: select, .. } = expr
@@ -1475,6 +1498,25 @@ fn bind_sequence_names_in_select(select: &mut ast::Select, resolver: &Resolver) 
         Ok(())
     })?;
     Ok(bound)
+}
+
+/// Gives the call `expr` of an SQL function the name that finds the function
+/// with any search path. Returns whether the name changed.
+fn bind_function_name(expr: &mut ast::Expr, resolver: &Resolver) -> Result<bool> {
+    let ast::Expr::FunctionCall { name, args, .. } = expr else {
+        return Ok(false);
+    };
+    let Some(function) = resolver
+        .catalog
+        .resolve_sql_function(name.as_str(), args.len())?
+    else {
+        return Ok(false);
+    };
+    if function.qualified_name == name.as_str() {
+        return Ok(false);
+    }
+    *name = ast::Name::exact(function.qualified_name);
+    Ok(true)
 }
 
 fn bind_sequence_call(expr: &mut ast::Expr, resolver: &Resolver) -> bool {

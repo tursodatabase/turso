@@ -439,7 +439,7 @@ impl<'a> CatalogContext<'a> {
     /// The SQL function that a call of `name` with `argument_count`
     /// arguments calls, or None when the call is of a built-in function, an
     /// extension function, or no function at all.
-    fn resolve_sql_function(
+    pub(crate) fn resolve_sql_function(
         &self,
         name: &str,
         argument_count: usize,

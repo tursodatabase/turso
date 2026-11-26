@@ -70,6 +70,11 @@ pub struct FunctionScope<'a> {
 /// compiles the body in place of the call, with the arguments in place of
 /// the parameters, so the optimizer sees what the function computes.
 pub struct SqlFunction {
+    /// A name that finds this function with any search path, such as
+    /// `public.f`. An expression stored in the schema calls the function
+    /// by this name, so the expression keeps its function when the search
+    /// path changes.
+    pub qualified_name: String,
     /// The expression that a call computes. The variable with the number n
     /// in it is parameter n of the function. The dialect puts in it the
     /// conversions that a parameter or the result needs.
@@ -463,8 +468,9 @@ pub trait Dialect: Send + Sync + 'static {
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules;
 
     /// Whether an expression stored in the schema is bound when it is
-    /// created. A sequence named without a schema is bound to the schema it
-    /// is found in, and a call in a column DEFAULT is chosen and checked.
+    /// created. A sequence, or an SQL function of the dialect, named without
+    /// a schema is bound to the schema it is found in, and a call in a
+    /// column DEFAULT is chosen and checked.
     ///
     /// SQLite stores such an expression as written and resolves it when a
     /// statement uses it, so a database can hold a DEFAULT that names no
