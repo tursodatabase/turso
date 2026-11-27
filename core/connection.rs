@@ -2661,6 +2661,15 @@ impl Connection {
         self.cdc_transaction_id.store(id, Ordering::SeqCst);
     }
     pub fn get_page_size(&self) -> PageSize {
+        // A locked connection to a locked database knows only the page size
+        // of the header, which no key authenticated yet.
+        if let Some(page_size) = self
+            .is_locked()
+            .then(|| self.db.locked_page_size())
+            .flatten()
+        {
+            return page_size;
+        }
         self.pager.load().get_page_size_unchecked()
     }
 
@@ -2714,6 +2723,7 @@ impl Connection {
     /// or at the next VACUUM command that is run on the same database connection while not in WAL mode.
     /// `VACUUM INTO` uses it for the output database even in WAL mode.
     pub fn reset_page_size(&self, database_id: usize, size: u32) -> Result<()> {
+        self.check_unlocked()?;
         if self
             .get_pager_from_database_index(&database_id)?
             .encryption_cipher()
