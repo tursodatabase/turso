@@ -701,6 +701,7 @@ fn update_pragma(
                     EncryptionSetting::Key(EncryptionKey::from_hex_string(&value)?)
                 }
             };
+            connection.check_encryption_setting(&setting)?;
             program.emit_insn(Insn::SetEncryption { setting });
             Ok(TransactionMode::None)
         }
