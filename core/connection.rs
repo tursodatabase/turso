@@ -2013,6 +2013,7 @@ impl Connection {
         page_idx: u32,
         frame_watermark: Option<u64>,
     ) -> Result<Option<(Arc<Page>, Completion)>> {
+        self.check_unlocked()?;
         let pager = self.pager.load();
         let (page_ref, c) =
             match pager.read_page_no_cache(page_idx as i64, frame_watermark, true, None) {
@@ -2048,11 +2049,13 @@ impl Connection {
     /// (so, if concurrent connection wrote something to the WAL - this method will not see this change)
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn wal_changed_pages_after(&self, frame_watermark: u64) -> Result<Vec<u32>> {
+        self.check_unlocked()?;
         self.pager.load().wal_changed_pages_after(frame_watermark)
     }
 
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn wal_state(&self) -> Result<WalState> {
+        self.check_unlocked()?;
         self.pager.load().wal_state()
     }
 
@@ -2061,6 +2064,7 @@ impl Connection {
         use crate::storage::sqlite3_ondisk::parse_wal_frame_header;
         use crate::Buffer;
 
+        self.check_unlocked()?;
         let buffer = Arc::new(Buffer::new_temporary(frame.len()));
         let pager = self.pager.load();
         let started_read_tx = !pager.holds_read_lock();
@@ -2087,13 +2091,15 @@ impl Connection {
     /// If attempt to write frame at the position `frame_no` will create gap in the WAL - method will return error
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn wal_insert_frame(&self, frame_no: u64, frame: &[u8]) -> Result<WalFrameInfo> {
+        self.check_unlocked()?;
         self.pager.load().wal_insert_frame(frame_no, frame)
     }
 
     /// Start WAL session by initiating read+write transaction for this connection
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn wal_insert_begin(&self) -> Result<()> {
-        // WAL frames are written without SQL, so this API needs its own check.
+        // WAL frames are written without SQL, so this API needs its own checks.
+        self.check_unlocked()?;
         self.check_encryption_setup_complete()?;
         let pager = self.pager.load();
         pager.begin_read_tx()?;
@@ -2123,6 +2129,7 @@ impl Connection {
     pub fn wal_insert_end(self: &Arc<Connection>, force_commit: bool) -> Result<()> {
         use crate::{return_if_io, types::IOResult};
 
+        self.check_unlocked()?;
         {
             let pager = self.pager.load();
 
@@ -2449,6 +2456,7 @@ impl Connection {
     /// raw WAL-insert session open.
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn commit_main_mvcc_tx_for_wal_session(self: &Arc<Self>) -> Result<()> {
+        self.check_unlocked()?;
         let mv_store_handle = self.mv_store();
         let Some(mv_store) = mv_store_handle.as_ref() else {
             return Ok(());
