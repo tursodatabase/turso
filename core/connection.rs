@@ -1303,6 +1303,11 @@ impl Connection {
     /// This function must be called outside of any transaction because internally it will start transaction session by itself.
     /// In multi-process mode, this is the only way to discover schema changes made by other processes.
     pub fn maybe_reparse_schema(self: &Arc<Connection>) -> Result<()> {
+        // A locked connection has no schema to keep current, and it must not
+        // read the schema of the database.
+        if self.is_locked() {
+            return Ok(());
+        }
         let pager = self.pager.load().clone();
 
         // maybe_reparse_schema must be called outside any explicit transaction
@@ -1386,6 +1391,7 @@ impl Connection {
     }
 
     fn force_reparse_schema_inner(self: &Arc<Connection>, publish: bool) -> Result<()> {
+        self.check_unlocked()?;
         if self.get_tx_state() != TransactionState::None {
             return Err(LimboError::Busy);
         }
@@ -1779,7 +1785,9 @@ impl Connection {
     }
 
     pub fn maybe_update_schema(&self) {
-        if self.schema_reparse_in_progress() {
+        // A locked connection must not see the schema that another
+        // connection loaded.
+        if self.schema_reparse_in_progress() || self.is_locked() {
             return;
         }
         // Inside a transaction the schema cannot change under the
@@ -1872,6 +1880,10 @@ impl Connection {
     }
 
     pub(crate) fn refresh_schema_for_reprepare(self: &Arc<Self>) -> Result<()> {
+        // See maybe_update_schema.
+        if self.is_locked() {
+            return Ok(());
+        }
         let in_snapshot_without_ddl = matches!(
             self.get_tx_state(),
             TransactionState::Read
@@ -1920,6 +1932,7 @@ impl Connection {
     /// Read schema version at current transaction
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn read_schema_version(&self) -> Result<u32> {
+        self.check_unlocked()?;
         let pager = self.pager.load();
         pager
             .io
@@ -1933,6 +1946,7 @@ impl Connection {
     /// Write transaction must be opened in advance - otherwise method will panic
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn write_schema_version(self: &Arc<Connection>, version: u32) -> Result<()> {
+        self.check_unlocked()?;
         let TransactionState::Write { .. } = self.get_tx_state() else {
             return Err(LimboError::InternalError(
                 "write_schema_version must be called from within Write transaction".to_string(),
@@ -2357,6 +2371,11 @@ impl Connection {
     /// Publish the connection's current schema snapshot to the shared database
     /// cache after a successful commit so other live connections can refresh.
     pub fn publish_schema_if_newer(&self) {
+        // The schema of a locked connection is empty, not the schema of the
+        // database.
+        if self.is_locked() {
+            return;
+        }
         let schema = self.schema.read().clone();
         self.db.update_schema_if_newer(schema);
     }
@@ -2828,6 +2847,11 @@ impl Connection {
     pub fn reparse_schema_after_extension_load(self: &Arc<Connection>) -> Result<()> {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
+        }
+        // A locked connection has no schema yet. It takes the schema of the
+        // database when a key unlocks it.
+        if self.is_locked() {
+            return Ok(());
         }
         // Collect row data from the Statement first, then drop the Statement
         // before taking the schema write lock. This prevents a deadlock in MVCC
