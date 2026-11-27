@@ -1870,6 +1870,68 @@ mod tests {
         }
     }
 
+    /// An encrypted database that is opened without a key is locked, and a
+    /// server cannot serve it: its clients cannot set the key. Both modes
+    /// fail when they start, as the open of such a database used to.
+    #[test]
+    fn server_refuses_an_encrypted_database_without_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("encrypted.db");
+        let path_str = path.to_str().unwrap();
+        let encryption = turso_core::EncryptionOpts {
+            cipher: "aegis256".into(),
+            hexkey: "8d71289cf871b1d2357a560fe943995adcaf1400668e4dda5fd35b20101d8b47".into(),
+        };
+        {
+            let db = Database::open_file_with_flags(
+                Arc::new(turso_core::PlatformIO::new().unwrap()),
+                path_str,
+                OpenFlags::Create,
+                DatabaseOpts::new().with_encryption(true),
+                Some(encryption.clone()),
+                Arc::new(SqliteDialect),
+            )
+            .unwrap();
+            let conn = db
+                .connect(
+                    ConnectOpts::new(SessionRole::Superuser).with_encryption_key(Some(
+                        turso_core::EncryptionKey::from_hex_string(&encryption.hexkey).unwrap(),
+                    )),
+                )
+                .unwrap();
+            conn.execute("CREATE TABLE t(x)").unwrap();
+            conn.close().unwrap();
+        }
+        let single = (|| -> Result<TursoSyncServer> {
+            let db = Database::open_file_with_flags(
+                Arc::new(turso_core::PlatformIO::new()?),
+                path_str,
+                OpenFlags::Create,
+                DatabaseOpts::new().with_encryption(true),
+                None,
+                Arc::new(SqliteDialect),
+            )?;
+            let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+            TursoSyncServer::new(
+                "127.0.0.1:0".into(),
+                path_str.into(),
+                conn,
+                Arc::new(AtomicUsize::new(0)),
+                TEST_WORKERS,
+                None,
+            )
+        })();
+        assert!(single.is_err());
+        let config = OpenConfig {
+            vfs: None,
+            flags: OpenFlags::Create,
+            db_opts: DatabaseOpts::new().with_encryption(true),
+            max_open: 1,
+            encryption: None,
+        };
+        assert!(open_db_handle(&path, &config).is_err());
+    }
+
     #[test]
     fn server_rejects_encryption_without_a_key_before_opening() {
         let dir = tempfile::tempdir().unwrap();
