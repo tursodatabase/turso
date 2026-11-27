@@ -773,6 +773,18 @@ impl OpenDbAsyncState {
     }
 }
 
+/// How far the open of a database went. An open without a key stops after
+/// it reads the header of an encrypted database: no key can check that
+/// header yet. The open runs its other steps when a key unlocks the database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenLock {
+    /// The open ran all its steps.
+    Open,
+    /// The open stopped at the header of an encrypted database.
+    /// `page_size` comes from that header, which is not authenticated.
+    Locked { page_size: PageSize },
+}
+
 /// Per-path entry in the database registry.
 pub(crate) enum RegistryEntry {
     /// Another caller is currently opening this database. Callers that see
@@ -882,6 +894,10 @@ pub struct Database<
     pub(crate) incarnation: u64,
 
     pager_state: Arc<SharedPagerState>,
+    /// How far the open went. An open without the key of an encrypted
+    /// database stops early, and the database is locked: its connections
+    /// read and write nothing before a key unlocks it.
+    open_lock: Mutex<OpenLock>,
     /// Key of this database's entry in `DATABASE_MANAGER`, set once the
     /// database is registered. `Drop` uses it to remove the entry.
     registry_key: OnceLock<DatabaseKey>,
@@ -1067,6 +1083,7 @@ impl Database {
                 encryption_cipher_mode.unwrap_or(CipherMode::None),
                 encryption.as_ref().map(|(_, key)| key),
             )?),
+            open_lock: Mutex::new(OpenLock::Open),
             registry_key: OnceLock::new(),
 
             page_codec_id: options.page_codec.as_deref().map(PageCodec::codec_id),
@@ -1980,6 +1997,22 @@ impl Database {
                     panic!("do_open_async_internal called after completion");
                 }
             }
+        }
+    }
+
+    /// Returns true while the database waits for a key, because it was
+    /// opened without the key of its encryption. Its connections read and
+    /// write nothing in that state.
+    pub fn is_locked(&self) -> bool {
+        !matches!(*self.open_lock.lock(), OpenLock::Open)
+    }
+
+    /// The page size in the header of a locked database. No key
+    /// authenticated it yet. `None` when the database is not locked.
+    pub(crate) fn locked_page_size(&self) -> Option<PageSize> {
+        match *self.open_lock.lock() {
+            OpenLock::Open => None,
+            OpenLock::Locked { page_size } => Some(page_size),
         }
     }
 
