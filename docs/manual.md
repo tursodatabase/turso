@@ -652,7 +652,7 @@ PRAGMA hexkey = '2d7a30108d3eb3e45c90a732041fe54778bdcf707c76749fab7da335d1b39c1
 
 The PRAGMAs encrypt only a new, empty database that no other connection uses, outside a transaction, and without MVCC. In other cases they return an error and change nothing. After the first of the two PRAGMAs, the connection refuses other statements until the second one is set. See [PRAGMA hexkey](sql-reference/pragmas.mdx#hexkey) for all the conditions.
 
-Alternatively, supply both the cipher and key in a URI. This is the only way to open an existing encrypted database:
+Alternatively, supply both the cipher and key in a URI:
 
 ```shell
 $ cargo run -- --experimental-encryption \
@@ -661,7 +661,17 @@ $ cargo run -- --experimental-encryption \
 
 This URI can expose the key through process arguments, shell history, and command-line recording; it is not a protected secret-input channel.
 
-Encryption cannot be enabled or changed after a database has pages. The encrypted page size is selected in core `OpenOptions::page_size` or with `PRAGMA page_size` before the encryption PRAGMAs (4096 by default for new databases); page size and reserved bytes cannot change after that. Every open, connection, and attachment must authenticate its own credentials, including cached opens and empty databases before their first write. Existing encrypted files remain readable with their original cipher and key.
+An existing encrypted database also opens without a key. The database and the connection are then locked: every statement except `PRAGMA cipher` and `PRAGMA hexkey` fails with `file is not a database`, and nothing is read or written. Set the key to unlock the connection:
+
+```shell
+$ cargo run -- --experimental-encryption database.db
+
+PRAGMA hexkey = '2d7a30108d3eb3e45c90a732041fe54778bdcf707c76749fab7da335d1b39c1d';
+```
+
+The key is checked when the PRAGMA runs. A wrong key returns an error, and the connection stays locked until you set the right key. Each connection gives its own key. See [Unlock an encrypted database](sql-reference/pragmas.mdx#unlock-an-encrypted-database).
+
+Encryption cannot be enabled or changed after a database has pages. The encrypted page size is selected in core `OpenOptions::page_size` or with `PRAGMA page_size` before the encryption PRAGMAs (4096 by default for new databases); page size and reserved bytes cannot change after that. Every open, connection, and attachment must authenticate its own credentials, including cached opens and empty databases before their first write. A connection without a key is locked until `PRAGMA hexkey` gives the key. An `ATTACH` with the key in its URI can attach a locked database. Existing encrypted files remain readable with their original cipher and key.
 
 Use an attachment's own `cipher` and `hexkey` URI parameters. `ATTACH ... KEY` rejects non-NULL values before opening a target; use URI credentials instead. `KEY NULL` is accepted. Serialize concurrent opens of a fresh target until ATTACH completes. In-place VACUUM supports an encrypted main database, but rejects encrypted attached databases. VACUUM INTO produces plaintext unless its destination URI supplies `cipher` and `hexkey`. The encryption feature must be enabled to create an encrypted destination. Without it, only an attached database that was opened with its own `cipher` and `hexkey` can be copied to an encrypted destination. External restore hooks reject built-in encrypted databases. Sync encryption is not supported.
 
