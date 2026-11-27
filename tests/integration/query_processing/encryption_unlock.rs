@@ -412,3 +412,131 @@ fn a_locked_connection_does_not_stop_the_last_close_checkpoint() {
     let conn = connect(&db, Some(KEY)).unwrap();
     assert_eq!(values(&conn), expected(&["keyed", "unlocked"]));
 }
+
+/// The methods that read or write pages or the WAL without SQL refuse a
+/// locked connection, and so do statements that the engine prepares
+/// itself.
+#[test]
+fn a_locked_connection_refuses_io_without_sql() {
+    let env = Env::new();
+    create_encrypted(|| env.open_keyed(KEY), false);
+    let db = env.open().unwrap();
+    let conn = connect(&db, None).unwrap();
+    let refused = |result: turso_core::Result<()>| matches!(result, Err(LimboError::NotADB));
+    assert!(refused(
+        conn.checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None
+        })
+        .map(|_| ())
+    ));
+    assert!(refused(conn.cacheflush().map(|_| ())));
+    assert!(refused(conn.wal_state().map(|_| ())));
+    assert!(refused(conn.wal_insert_begin()));
+    assert!(refused(conn.read_schema_version().map(|_| ())));
+    assert!(refused(conn.prepare_internal("SELECT 1").map(|_| ())));
+    assert!(refused(conn.get_pager().begin_read_tx()));
+    assert!(refused(conn.storage_stats().read().map(|_| ())));
+    conn.execute(key_sql(KEY)).unwrap();
+    assert_eq!(values(&conn), expected(&[]));
+    conn.cacheflush().unwrap();
+}
+
+/// The methods of `Connection` give a locked connection neither the schema
+/// nor the MVCC store of the database, also when another connection unlocked
+/// the database and loaded them. The test checks a connection that opened
+/// before the unlock and one that opened after it.
+#[test]
+fn a_locked_connection_gets_no_schema_or_mvcc_store() {
+    for mvcc in [false, true] {
+        let env = Env::new();
+        {
+            let db = env.open_keyed(KEY).unwrap();
+            let conn = connect(&db, Some(KEY)).unwrap();
+            if mvcc {
+                conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+            }
+            conn.execute("CREATE TABLE t(v TEXT)").unwrap();
+            conn.close().unwrap();
+        }
+        let db = env.open().unwrap();
+        let before = connect(&db, None).unwrap();
+        let unlocked = connect(&db, None).unwrap();
+        unlocked.execute(key_sql(KEY)).unwrap();
+        assert_eq!(unlocked.mv_store_for_db(MAIN_DB_ID).is_some(), mvcc);
+        let after = connect(&db, None).unwrap();
+        for conn in [&before, &after] {
+            assert!(conn.mv_store_for_db(MAIN_DB_ID).is_none(), "mvcc={mvcc}");
+            let registered = conn.register_internal_vtab(UnreadTable("internal"));
+            assert!(
+                matches!(registered, Err(LimboError::NotADB)),
+                "mvcc={mvcc}: {registered:?}"
+            );
+            let registered = conn.register_virtual_table(unread_virtual_table("virtual"));
+            assert!(
+                matches!(registered, Err(LimboError::NotADB)),
+                "mvcc={mvcc}: {registered:?}"
+            );
+            assert!(!has_table(conn, "t"), "mvcc={mvcc}");
+            assert_locked(conn);
+        }
+
+        // With the key, the connection gets the schema and the store.
+        after.execute(key_sql(KEY)).unwrap();
+        assert!(has_table(&after, "t"));
+        assert_eq!(after.mv_store_for_db(MAIN_DB_ID).is_some(), mvcc);
+        let registered = after.register_internal_vtab(UnreadTable("internal"));
+        assert_eq!(registered.unwrap(), "internal");
+        assert!(has_table(&after, "internal"));
+        assert_locked(&before);
+    }
+}
+
+fn has_table(conn: &Arc<Connection>, name: &str) -> bool {
+    conn.current_schema()
+        .get_table(NamespaceId::ROOT, name)
+        .is_some()
+}
+
+fn unread_virtual_table(name: &'static str) -> Arc<VirtualTable> {
+    let table = UnreadTable(name);
+    let virtual_table = VirtualTable::new_internal(
+        name.to_string(),
+        &table.columns(),
+        turso_ext::VTabKind::VirtualTable,
+        Arc::new(RwLock::new(table)),
+    );
+    Arc::new(virtual_table.unwrap())
+}
+
+/// A virtual table that the tests register but do not read.
+#[derive(Debug)]
+struct UnreadTable(&'static str);
+
+impl InternalVirtualTable for UnreadTable {
+    fn name(&self) -> String {
+        self.0.to_string()
+    }
+
+    fn open(
+        &self,
+        _conn: Arc<Connection>,
+    ) -> turso_core::Result<Arc<RwLock<dyn InternalVirtualTableCursor>>> {
+        unreachable!("the tests do not read the table")
+    }
+
+    fn best_index(
+        &self,
+        _constraints: &[turso_ext::ConstraintInfo],
+        _order_by: &[turso_ext::OrderByInfo],
+    ) -> Result<turso_ext::IndexInfo, turso_ext::ResultCode> {
+        unreachable!("the tests do not read the table")
+    }
+
+    fn columns(&self) -> Vec<turso_core::ast::ColumnDefinition> {
+        vec![turso_core::vtab::column_definition("v", "TEXT")]
+    }
+
+    fn superuser_only(&self) -> bool {
+        false
+    }
+}
