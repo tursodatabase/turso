@@ -834,6 +834,20 @@ pub(crate) struct UnlockState {
     step: UnlockStep,
 }
 
+/// What [`Database::unlock_nonblock`] does while another caller runs the
+/// open steps of the database.
+#[derive(Clone, Copy)]
+pub(crate) enum OtherUnlock {
+    /// Waits until the other caller ends, as an open waits for another open
+    /// of the same path. Opens and connects use it.
+    Wait,
+    /// Returns `LimboError::Busy`, as a statement does when another
+    /// connection holds a lock. The other caller can be a statement that the
+    /// host keeps and does not step, and a statement that waits for it never
+    /// ends.
+    Busy,
+}
+
 #[derive(Default)]
 enum UnlockStep {
     /// Checks that the database is locked and that the key fits the cipher.
@@ -842,7 +856,8 @@ enum UnlockStep {
     /// Checks the key against page 1, before anything changes.
     VerifyKey(HeaderAuthenticationState),
     /// Takes the right to run the open steps that the locked open did not
-    /// run, or waits while another caller runs them.
+    /// run. While another caller runs them, it waits or returns busy (see
+    /// [OtherUnlock]).
     Claim,
     /// Runs those steps. `open` comes before `claim`, so that a drop
     /// releases the connections and the pager of the steps before the claim
@@ -1480,7 +1495,8 @@ impl Database {
         Self::check_registry_dialect(&db, options.dialect.as_ref())?;
         if let Some(key) = unlock_key {
             let mut unlock = UnlockState::default();
-            db.io.block(|| db.unlock_nonblock(&mut unlock, &key))?;
+            db.io
+                .block(|| db.unlock_nonblock(&mut unlock, &key, OtherUnlock::Wait))?;
         }
         db.validate_requested_page_size(options.page_size)?;
 
@@ -1841,10 +1857,10 @@ impl Database {
             .as_mut()
             .expect("an unlock is in progress");
         let result = if Arc::ptr_eq(io, &db.io) {
-            db.unlock_nonblock(unlock, key)
+            db.unlock_nonblock(unlock, key, OtherUnlock::Wait)
         } else {
             db.io
-                .block(|| db.unlock_nonblock(unlock, key))
+                .block(|| db.unlock_nonblock(unlock, key, OtherUnlock::Wait))
                 .map(IOResult::Done)
                 .map_err(Box::new)
         };
@@ -2323,14 +2339,16 @@ impl Database {
     /// verified before, or against page 1. Then one caller runs the open
     /// steps that the locked open did not run: the header checks, WAL
     /// recovery, the MVCC store and its log, the schema, and the load steps of
-    /// the dialect. Other callers wait until the steps end. If a step fails,
-    /// the database is locked again, and a later call can retry.
+    /// the dialect. While it runs them, another caller waits or gets
+    /// `LimboError::Busy`, as `other` says. If a step fails, the database is
+    /// locked again, and a later call can retry.
     pub(crate) fn unlock_nonblock(
         self: &Arc<Self>,
         st: &mut UnlockState,
         key: &EncryptionKey,
+        other: OtherUnlock,
     ) -> IOResultOr<()> {
-        let result = self.unlock_step(st, key);
+        let result = self.unlock_step(st, key, other);
         if result.is_err() {
             // This drops a claim, which undoes the steps that ran.
             *st = UnlockState::default();
@@ -2338,7 +2356,12 @@ impl Database {
         result
     }
 
-    fn unlock_step(self: &Arc<Self>, st: &mut UnlockState, key: &EncryptionKey) -> IOResultOr<()> {
+    fn unlock_step(
+        self: &Arc<Self>,
+        st: &mut UnlockState,
+        key: &EncryptionKey,
+        other: OtherUnlock,
+    ) -> IOResultOr<()> {
         loop {
             match &mut st.step {
                 UnlockStep::Start => {
@@ -2378,10 +2401,13 @@ impl Database {
                         st.step = UnlockStep::Start;
                         return Ok(IOResult::Done(()));
                     }
-                    UnlockClaimResult::Busy => {
+                    UnlockClaimResult::Busy => match other {
                         // Another caller runs the steps; retry when it ends.
-                        io_yield_one!(Completion::new_yield());
-                    }
+                        OtherUnlock::Wait => {
+                            io_yield_one!(Completion::new_yield());
+                        }
+                        OtherUnlock::Busy => return Err(LimboError::Busy.into()),
+                    },
                     UnlockClaimResult::Claimed(claim) => {
                         st.step = UnlockStep::RunOpenSteps {
                             open: Box::new(OpenDbAsyncState::for_unlock(self.clone(), key.clone())),
@@ -3322,7 +3348,11 @@ impl Database {
                         // A connection with a key unlocks a database that an
                         // open without a key left locked. `_init_nonblock`
                         // checks the key of a database that is open.
-                        return_if_io!(self.unlock_nonblock(&mut state.unlock, key));
+                        return_if_io!(self.unlock_nonblock(
+                            &mut state.unlock,
+                            key,
+                            OtherUnlock::Wait
+                        ));
                     }
                     let pager = return_if_io!(self._init_nonblock(
                         &mut state.init,
@@ -3395,7 +3425,8 @@ impl Database {
                 // without a key left locked. `_init` checks the key of a
                 // database that is open.
                 let mut unlock = UnlockState::default();
-                self.io.block(|| self.unlock_nonblock(&mut unlock, key))?;
+                self.io
+                    .block(|| self.unlock_nonblock(&mut unlock, key, OtherUnlock::Wait))?;
             }
             // Pass encryption key to _init so it can set up encryption context
             // before reading page 1. This is required for reopening encrypted databases.
@@ -5320,7 +5351,8 @@ pub(crate) mod database_tests {
         let unlock = |byte: u8| {
             let key = EncryptionKey::new_256([byte; 32]);
             let mut state = super::UnlockState::default();
-            db.io.block(|| db.unlock_nonblock(&mut state, &key))
+            db.io
+                .block(|| db.unlock_nonblock(&mut state, &key, super::OtherUnlock::Wait))
         };
         assert!(unlock(2).is_err());
         assert!(db.is_locked());
