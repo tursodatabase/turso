@@ -4907,7 +4907,7 @@ impl DatabaseCatalog {
 }
 
 #[cfg(test)]
-mod database_tests {
+pub(crate) mod database_tests {
     use std::sync::Arc;
 
     use super::{is_memory_like, Database, DatabaseKey, InitState, DATABASE_MANAGER};
@@ -5306,5 +5306,77 @@ mod database_tests {
                 IOResult::IO(completion) => completion.wait(&*io).unwrap(),
             }
         }
+    }
+
+    /// A keyed open that finds a locked database unlocks it with its key.
+    /// When another caller unlocks the database first, the unlock of the
+    /// open finds the database open, and must still check the key, against
+    /// the sample that the other unlock left. A wrong key must not get the
+    /// database.
+    #[test]
+    fn unlock_of_an_open_database_checks_the_key() {
+        use crate::util::IOExt;
+        let db = locked_database();
+        let unlock = |byte: u8| {
+            let key = EncryptionKey::new_256([byte; 32]);
+            let mut state = super::UnlockState::default();
+            db.io.block(|| db.unlock_nonblock(&mut state, &key))
+        };
+        assert!(unlock(2).is_err());
+        assert!(db.is_locked());
+        unlock(1).unwrap();
+        assert!(!db.is_locked());
+        let error = unlock(2).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                crate::LimboError::CompletionError(crate::CompletionError::DecryptionError {
+                    page_idx: 1
+                })
+            ),
+            "{error}"
+        );
+        unlock(1).unwrap();
+    }
+
+    /// An encrypted database whose page 1 has user version 7, opened again
+    /// without its key `[1; 32]`.
+    pub(crate) fn locked_database() -> Arc<Database> {
+        use crate::util::IOExt;
+        let io: Arc<dyn IO> = Arc::new(crate::MemoryIO::new());
+        let options = || {
+            OpenOptions::new(Arc::new(DialectThatCannotParse))
+                .db_opts(DatabaseOpts::new().with_encryption(true))
+        };
+        {
+            let db = Database::open(
+                io.clone(),
+                ":memory:",
+                options().encryption(EncryptionOpts {
+                    cipher: "aegis256".into(),
+                    hexkey: "01".repeat(32),
+                }),
+            )
+            .unwrap();
+            let owner = db
+                .connect(
+                    ConnectOpts::new(SessionRole::Superuser)
+                        .with_encryption_key(Some(EncryptionKey::new_256([1; 32]))),
+                )
+                .unwrap();
+            let pager = owner.get_pager();
+            io.block(|| pager.maybe_allocate_page1()).unwrap();
+            io.block(|| pager.with_header_mut(|header| header.user_version = 7.into()))
+                .unwrap();
+            // Page 1 is in the cache, so the read does no I/O.
+            let (page_1, _) = io.block(|| pager.read_page(1)).unwrap();
+            let completion =
+                crate::storage::sqlite3_ondisk::begin_write_btree_page(&pager, &page_1, None)
+                    .unwrap();
+            io.wait_for_completion(completion).unwrap();
+        }
+        let db = Database::open(io, ":memory:", options()).unwrap();
+        assert!(db.is_locked());
+        db
     }
 }
