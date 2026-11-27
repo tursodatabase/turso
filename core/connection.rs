@@ -2748,6 +2748,7 @@ impl Connection {
     /// monotonically, otherwise new connections can re-adopt stale metadata.
     #[cfg(feature = "conn_raw_api")]
     pub fn publish_schema_after_external_restore(&self) -> Result<()> {
+        self.check_unlocked()?;
         if self.get_tx_state() != TransactionState::None {
             return Err(LimboError::Busy);
         }
@@ -2856,6 +2857,7 @@ impl Connection {
 
     #[cfg(feature = "conn_raw_api")]
     pub fn reload_wal_after_external_restore(&self) -> Result<()> {
+        self.check_unlocked()?;
         // The restored frames come without SQL, so this API needs its own check.
         self.check_encryption_setup_complete()?;
         let encryption_key = self.encryption_key.get().map(Box::as_ref).cloned();
