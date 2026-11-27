@@ -689,6 +689,63 @@ fn a_kept_failed_sdk_kit_open_does_not_block_other_unlocks() {
     }
 }
 
+/// A `PRAGMA hexkey` that the host keeps, and does not step, while its
+/// unlock runs the open steps holds those steps. `PRAGMA hexkey` on another
+/// connection then returns busy, as a statement does when another
+/// connection holds a lock, and does not wait for the kept statement. When
+/// the kept statement ends or is dropped, the other connection unlocks.
+#[test]
+fn a_kept_paused_unlock_makes_other_unlocks_busy() {
+    let io = Arc::new(QueuedIo::new_with_io(Arc::new(turso_core::MemoryIO::new())));
+    let env = Env::with_io(io.clone());
+    create_encrypted(|| env.open_keyed(KEY), false);
+
+    let mut busy = 0;
+    for steps in 1.. {
+        assert!(steps < 500, "the unlock never finished");
+        let mut finished = false;
+        for drop_kept in [false, true] {
+            let case = format!("steps={steps} drop_kept={drop_kept}");
+            let db = env.open().unwrap();
+            let paused = connect(&db, None).unwrap();
+            let other = connect(&db, None).unwrap();
+            // The host steps the statement, runs one I/O request after each
+            // step, and then keeps it without a step, reset or finalize.
+            let mut kept = paused.prepare(key_sql(KEY)).unwrap();
+            for _ in 0..steps {
+                match kept.step().unwrap() {
+                    StepResult::Done => {
+                        finished = true;
+                        break;
+                    }
+                    StepResult::IO => kept._io().step().unwrap(),
+                    other => panic!("{case}: {other:?}"),
+                }
+            }
+            match execute_bounded(&other, &key_sql(KEY)) {
+                Ok(()) => {}
+                Err(LimboError::Busy) => {
+                    busy += 1;
+                    assert!(other.is_locked(), "{case}");
+                }
+                Err(err) => panic!("{case}: {err}"),
+            }
+            if drop_kept {
+                drop(kept);
+            } else {
+                kept.run_ignore_rows().unwrap();
+                assert_eq!(values(&paused), expected(&[]), "{case}");
+            }
+            execute_bounded(&other, &key_sql(KEY)).unwrap();
+            assert_eq!(values(&other), expected(&[]), "{case}");
+        }
+        if finished {
+            break;
+        }
+    }
+    assert!(busy > 0, "no kept statement held the open steps");
+}
+
 /// The most steps that a statement or a connect of these tests takes. An
 /// unlock that waits forever then fails the test, and does not hang it.
 const MAX_STEPS: usize = 100_000;
