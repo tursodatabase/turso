@@ -988,3 +988,36 @@ fn unlock_with_analyze_stats_in(mvcc: bool) {
         );
     }
 }
+
+/// A read-only open without a key unlocks, and stays read-only.
+#[test]
+fn read_only_open_unlocks_and_stays_read_only() {
+    let env = Env::new();
+    create_encrypted(|| env.open_keyed(KEY), true);
+    let db = Database::open(
+        env.io.clone(),
+        &env.path,
+        options().flags(OpenFlags::ReadOnly),
+    )
+    .unwrap();
+    let conn = connect(&db, None).unwrap();
+    assert_locked(&conn);
+    conn.execute(key_sql(KEY)).unwrap();
+    assert_eq!(values(&conn), expected(&[]));
+    assert!(conn.execute("INSERT INTO t VALUES ('refused')").is_err());
+}
+
+/// Without the encryption feature, an open without a key fails as before.
+#[test]
+fn keyless_open_without_the_encryption_feature_fails() {
+    let env = Env::new();
+    create_encrypted(|| env.open_keyed(KEY), true);
+    let error = Database::open(
+        env.io.clone(),
+        &env.path,
+        OpenOptions::new(Arc::new(SqliteDialect)),
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(error, LimboError::NotADB), "{error}");
+}
