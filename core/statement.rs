@@ -252,8 +252,9 @@ pub struct Statement {
     /// True once this root statement has started executing and incremented
     /// `Connection::n_active_root_statements`.
     counted_as_active_root: bool,
-    /// Post-ANALYZE stats refresh still in flight. `_step` drives it, handing
-    /// its waits to the caller, and reports `Done` only once it has finished.
+    /// Stats refresh still in flight after ANALYZE, or after a `PRAGMA hexkey`
+    /// that unlocked the connection. `_step` drives it, handing its waits to
+    /// the caller, and reports `Done` only once it has finished.
     analyze_refresh: Option<RefreshAnalyzeStatsState>,
     /// True for the parked statement backing an incremental blob handle.
     /// Counted separately in `Connection::n_active_blob_statements` so
@@ -606,7 +607,7 @@ impl Statement {
             ));
         }
         self.stepped = true;
-        // ANALYZE already ran to Done; only its stats refresh is outstanding.
+        // The statement already ran to Done; only its stats refresh is outstanding.
         // Checked first: the root-statement count was released at Done, so
         // `prepare_step` must not re-register this statement as a root.
         if self.analyze_refresh.is_some() {
@@ -648,9 +649,9 @@ impl Statement {
         self.finish_step(res, waker)
     }
 
-    /// Advance the post-ANALYZE stats refresh. Returns `IO`/`Yield` while the
-    /// `sqlite_stat1` scan waits and `Done` once it finished or gave up; the
-    /// refresh is best-effort, so its errors are logged, not surfaced.
+    /// Advance the stats refresh in `analyze_refresh`. Returns `IO`/`Yield`
+    /// while the `sqlite_stat1` scan waits and `Done` once it finished or gave
+    /// up; the refresh is best-effort, so its errors are logged, not surfaced.
     fn drive_analyze_refresh(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
         let Some(refresh) = self.analyze_refresh.as_mut() else {
             return Ok(StepResult::Done);
@@ -669,7 +670,7 @@ impl Statement {
             }
             Ok(crate::IOResult::Done(())) => {}
             Err(err) => {
-                tracing::warn!("Failed to refresh analyze stats after ANALYZE: {err}");
+                tracing::warn!("Failed to refresh analyze stats after the statement: {err}");
             }
         }
         self.analyze_refresh = None;
@@ -800,11 +801,16 @@ impl Statement {
             self.busy_handler_state = None; // Reset busy state on completion
             self.state.query_deadline = None;
 
-            // After ANALYZE completes, refresh in-memory stats so planners can use them.
-            if self.program.refreshes_analyze_stats {
+            // After ANALYZE completes, refresh in-memory stats so planners can
+            // use them. A connection that `PRAGMA hexkey` unlocked loads them
+            // here too, as a new connection does at connect.
+            let unlocked_connection = std::mem::take(&mut self.state.unlocked_connection);
+            if self.program.refreshes_analyze_stats || unlocked_connection {
                 // The stats refresh runs a SELECT on this same connection. At
-                // this point ANALYZE is already Done, so it must not count as a
-                // sibling root statement for that internal SELECT.
+                // this point the statement is already Done, so it must not
+                // count as a sibling root statement for that internal SELECT.
+                // In MVCC mode, a sibling would keep the SELECT from ending
+                // its transaction.
                 self.release_active_root_if_counted(false);
                 // Drive the refresh as a state machine instead of pumping
                 // `io.step()` here: its `sqlite_stat1` scan can have to wait
