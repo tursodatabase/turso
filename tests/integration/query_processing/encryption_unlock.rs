@@ -540,3 +540,36 @@ impl InternalVirtualTable for UnreadTable {
         false
     }
 }
+
+/// Two locked connections set the key at the same time. The open steps that
+/// need the key run once, and both connections work after. While one of
+/// them runs the open steps, `PRAGMA hexkey` on the other returns busy, so
+/// the busy timeout makes it wait.
+#[test]
+fn two_connections_unlock_at_the_same_time() {
+    for round in 0..8 {
+        let env = Env::new();
+        create_encrypted(|| env.open_keyed(KEY), round % 2 == 0);
+        let db = env.open().unwrap();
+        let first = connect(&db, None).unwrap();
+        let second = connect(&db, None).unwrap();
+        let wrong = connect(&db, None).unwrap();
+        first.set_busy_timeout(std::time::Duration::from_secs(60));
+        second.set_busy_timeout(std::time::Duration::from_secs(60));
+        let barrier = Barrier::new(3);
+        std::thread::scope(|scope| {
+            for (conn, hexkey) in [(&first, KEY), (&second, KEY), (&wrong, OTHER_KEY)] {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    let result = conn.execute(key_sql(hexkey));
+                    assert_eq!(result.is_ok(), hexkey == KEY, "{result:?}");
+                });
+            }
+        });
+        assert_eq!(values(&first), expected(&[]));
+        second.execute("INSERT INTO t VALUES ('second')").unwrap();
+        assert_eq!(values(&first), expected(&["second"]));
+        assert_locked(&wrong);
+    }
+}
