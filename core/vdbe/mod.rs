@@ -994,6 +994,14 @@ impl ActiveOpStateSlot {
         }
     }
 
+    /// Drop the SetEncryption op state if it is the active one, without
+    /// touching any other live op state. Used by abort cleanup.
+    fn clear_set_encryption_if_active(&mut self) {
+        if matches!(self.state, ActiveOpState::SetEncryption(_)) {
+            self.state = ActiveOpState::None;
+        }
+    }
+
     fn program_ref(&self) -> Option<&OpProgramState> {
         match &self.state {
             ActiveOpState::Program(state) => Some(state),
@@ -3970,6 +3978,13 @@ impl Program {
                 "Failed to clean up VACUUM state during abort",
             );
         }
+
+        // `PRAGMA hexkey` keeps the unlock of a locked database in its op
+        // state, and other connections wait until that unlock ends. When the
+        // I/O that the op waits for fails, the op does not run again, and the
+        // host can keep the failed statement for a long time. The drop of the
+        // state ends the unlock and locks the database again.
+        state.active_op_state.clear_set_encryption_if_active();
 
         // Virtual table cursors (pragma table-valued functions) also own
         // nested helper statements whose drop releases nested guards. Drop
