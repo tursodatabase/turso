@@ -814,6 +814,31 @@ impl LoadingSchema {
     }
 }
 
+/// Resumable state of [`Database::unlock_nonblock`].
+#[derive(Default)]
+pub(crate) struct UnlockState {
+    step: UnlockStep,
+}
+
+#[derive(Default)]
+enum UnlockStep {
+    /// Checks that the database is locked and that the key fits the cipher.
+    #[default]
+    Start,
+    /// Checks the key against page 1, before anything changes.
+    VerifyKey(HeaderAuthenticationState),
+    /// Takes the right to run the open steps that the locked open did not
+    /// run, or waits while another caller runs them.
+    Claim,
+    /// Runs those steps. `open` comes before `claim`, so that a drop
+    /// releases the connections and the pager of the steps before the claim
+    /// undoes what they changed.
+    RunOpenSteps {
+        open: Box<OpenDbAsyncState>,
+        claim: UnlockClaim,
+    },
+}
+
 /// The right of one caller to run the open steps of a locked database.
 /// Dropping it before [`UnlockClaim::finish`] undoes what the steps changed
 /// in memory and makes the database locked again, so that a retry can run
@@ -2231,6 +2256,92 @@ impl Database {
         match *self.open_lock.lock() {
             OpenLock::Open => None,
             OpenLock::Locked { page_size } | OpenLock::Unlocking { page_size } => Some(page_size),
+        }
+    }
+
+    /// Unlocks a database that an open without a key left locked, with
+    /// `key`. Returns when the database is open. When it is not locked, it
+    /// only checks the key against the sample of the database, if the
+    /// database has one. A wrong key returns the error of a keyed open with
+    /// that key, and nothing changes.
+    ///
+    /// The key is checked first: against the sample of a key that page 1
+    /// verified before, or against page 1. Then one caller runs the open
+    /// steps that the locked open did not run: the header checks, WAL
+    /// recovery, the MVCC store and its log, the schema, and the load steps of
+    /// the dialect. Other callers wait until the steps end. If a step fails,
+    /// the database is locked again, and a later call can retry.
+    pub(crate) fn unlock_nonblock(
+        self: &Arc<Self>,
+        st: &mut UnlockState,
+        key: &EncryptionKey,
+    ) -> IOResultOr<()> {
+        let result = self.unlock_step(st, key);
+        if result.is_err() {
+            // This drops a claim, which undoes the steps that ran.
+            *st = UnlockState::default();
+        }
+        result
+    }
+
+    fn unlock_step(self: &Arc<Self>, st: &mut UnlockState, key: &EncryptionKey) -> IOResultOr<()> {
+        loop {
+            match &mut st.step {
+                UnlockStep::Start => {
+                    if !self.is_locked() {
+                        // Another caller can unlock the database after this
+                        // caller found it locked, for example a keyed open
+                        // that found it in the registry and returns the
+                        // database without a connection. That unlock left a
+                        // sample, so the key is checked here without I/O. A
+                        // database without a sample was never locked: a
+                        // connection checks its key against page 1.
+                        if self.pager_state.has_verifier() {
+                            self.pager_state.verify_encryption_key(key)?;
+                        }
+                        return Ok(IOResult::Done(()));
+                    }
+                    self.encryption_cipher().check_key_size(key)?;
+                    st.step = UnlockStep::VerifyKey(HeaderAuthenticationState::default());
+                }
+                UnlockStep::VerifyKey(header_st) => {
+                    if self.pager_state.has_verifier() {
+                        self.pager_state.verify_encryption_key(key)?;
+                    } else {
+                        // A key that decrypts page 1 leaves a sample, so later
+                        // keys are checked without I/O.
+                        return_if_io!(self.read_authenticated_header(
+                            header_st,
+                            Some(key),
+                            None,
+                            true
+                        ));
+                    }
+                    st.step = UnlockStep::Claim;
+                }
+                UnlockStep::Claim => match self.claim_unlock() {
+                    UnlockClaimResult::Open => {
+                        st.step = UnlockStep::Start;
+                        return Ok(IOResult::Done(()));
+                    }
+                    UnlockClaimResult::Busy => {
+                        // Another caller runs the steps; retry when it ends.
+                        io_yield_one!(Completion::new_yield());
+                    }
+                    UnlockClaimResult::Claimed(claim) => {
+                        st.step = UnlockStep::RunOpenSteps {
+                            open: Box::new(OpenDbAsyncState::for_unlock(self.clone(), key.clone())),
+                            claim,
+                        };
+                    }
+                },
+                UnlockStep::RunOpenSteps { open, claim } => {
+                    return_if_io!(Self::run_open_steps(open, None));
+                    claim.finish();
+                    st.step = UnlockStep::Start;
+                    return Ok(IOResult::Done(()));
+                }
+            }
         }
     }
 
