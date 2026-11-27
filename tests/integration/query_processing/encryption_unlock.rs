@@ -267,3 +267,40 @@ fn each_connection_gives_its_own_key() {
     assert!(error.contains("already encrypted"), "{error}");
     assert_eq!(values(&late), expected(&["shared"]));
 }
+
+/// An open or a connection with the key unlocks a database that an open
+/// without a key left locked, and gets the same database.
+#[test]
+fn open_or_connect_with_the_key_unlocks_a_locked_database() {
+    for open in [true, false] {
+        let env = Env::new();
+        create_encrypted(|| env.open_keyed(KEY), false);
+        let locked = env.open().unwrap();
+        let waiting = connect(&locked, None).unwrap();
+
+        let error = if open {
+            env.open_keyed(OTHER_KEY).unwrap_err()
+        } else {
+            connect(&locked, Some(OTHER_KEY)).err().unwrap()
+        };
+        assert!(
+            error.to_string().contains("Decryption failed for page=1"),
+            "{error}"
+        );
+        assert_locked(&waiting);
+
+        let conn = if open {
+            let db = env.open_keyed(KEY).unwrap();
+            assert!(Arc::ptr_eq(&db, &locked));
+            connect(&db, Some(KEY)).unwrap()
+        } else {
+            connect(&locked, Some(KEY)).unwrap()
+        };
+        assert_eq!(values(&conn), expected(&[]));
+        conn.execute("INSERT INTO t VALUES ('keyed')").unwrap();
+        // The other connection still needs its key.
+        assert_locked(&waiting);
+        waiting.execute(key_sql(KEY)).unwrap();
+        assert_eq!(values(&waiting), expected(&["keyed"]));
+    }
+}
