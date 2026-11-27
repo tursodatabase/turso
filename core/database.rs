@@ -1833,6 +1833,25 @@ impl Database {
                     return Ok(IOResult::Done(Arc::new(db)));
                 }
 
+                _ => return Self::run_open_steps(state, options.page_codec.as_ref()),
+            }
+        }
+    }
+
+    /// Runs the open from `ValidatingHeader` to the end. An open runs it on
+    /// the database that it builds. An unlock runs it on a database that an
+    /// open without a key left locked (see [`OpenDbAsyncState::for_unlock`]).
+    fn run_open_steps(
+        state: &mut OpenDbAsyncState,
+        page_codec: Option<&Arc<dyn PageCodec>>,
+    ) -> IOResultOr<Arc<Database>> {
+        loop {
+            tracing::debug!("run_open_steps: state.phase={:?}", state.phase);
+            match &state.phase {
+                OpenDbAsyncPhase::Init | OpenDbAsyncPhase::CheckingEncryption => {
+                    unreachable!("the open steps start at ValidatingHeader")
+                }
+
                 OpenDbAsyncPhase::ValidatingHeader => {
                     let db = state
                         .building_db
@@ -1842,7 +1861,7 @@ impl Database {
                     let result = db.header_validation(
                         &mut hv_state,
                         state.encryption_key.as_ref(),
-                        options.page_codec.as_ref(),
+                        page_codec,
                     );
                     state.header_validation_state = hv_state;
                     let pager = return_if_io!(result);
@@ -1871,7 +1890,7 @@ impl Database {
                         ConnectOpts {
                             role: SessionRole::Superuser,
                             encryption_key: state.encryption_key.clone(),
-                            page_codec: options.page_codec.clone(),
+                            page_codec: page_codec.cloned(),
                         },
                         ConnectionContext::default(),
                         false,
@@ -2000,7 +2019,7 @@ impl Database {
                                 ConnectOpts {
                                     role: SessionRole::Superuser,
                                     encryption_key: state.encryption_key.clone(),
-                                    page_codec: options.page_codec.clone(),
+                                    page_codec: page_codec.cloned(),
                                 },
                                 ConnectionContext::default(),
                                 true,
