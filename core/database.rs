@@ -2000,6 +2000,44 @@ impl Database {
         }
     }
 
+    /// Makes an open without a key stop at the header of an encrypted
+    /// database: records the cipher of the header, makes the database
+    /// locked, and returns true. Returns false for any other header, which
+    /// the next steps of the open judge.
+    ///
+    /// No key authenticated the header yet, so the database keeps nothing
+    /// that depends on it except the cipher and the page size, which a key
+    /// checks when it decrypts page 1.
+    fn lock_if_encrypted(&self, header: &DbHeaderRead) -> Result<bool> {
+        let Some(cipher) = crate::storage::encryption::cipher_of_turso_header(header.bytes())
+        else {
+            return Ok(false);
+        };
+        let cipher = cipher?;
+        let (reserved_space, page_size) = Self::plain_header_page_info(header, true)?;
+        if reserved_space as usize != cipher.metadata_size()
+            || !page_size.has_valid_reserved_space(reserved_space)
+        {
+            return Err(LimboError::NotADB);
+        }
+        // The open of another process can start between this open and the
+        // unlock, which would join the multiprocess WAL only then.
+        if self.opts.enable_multiprocess_wal {
+            return Err(LimboError::InvalidArgument(
+                "an encrypted database with experimental multiprocess WAL must be opened with its encryption key".into(),
+            ));
+        }
+        // A custom DurableStorage encrypts the MVCC log with its own key.
+        if self.durable_storage.is_some() {
+            return Err(LimboError::InvalidArgument(
+                "an encrypted database with a custom DurableStorage must be opened with its encryption key".into(),
+            ));
+        }
+        self.pager_state.set_locked_cipher(cipher);
+        *self.open_lock.lock() = OpenLock::Locked { page_size };
+        Ok(true)
+    }
+
     /// Returns true while the database waits for a key, because it was
     /// opened without the key of its encryption. Its connections read and
     /// write nothing in that state.
