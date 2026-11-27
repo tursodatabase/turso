@@ -1441,14 +1441,7 @@ impl Database {
     /// Returns the cached Database if found, with encryption validation.
     /// This avoids opening a file (and acquiring a file lock) when the
     /// database is already open in this process.
-    fn lookup_in_registry(
-        path: &str,
-        encryption_opts: &Option<EncryptionOpts>,
-        enable_encryption: bool,
-        dialect: &dyn Dialect,
-        page_codec: Option<&dyn PageCodec>,
-        requested_page_size: Option<PageSize>,
-    ) -> Result<Option<Arc<Database>>> {
+    fn lookup_in_registry(path: &str, options: &OpenOptions) -> Result<Option<Arc<Database>>> {
         if is_memory_like(path) {
             return Ok(None);
         }
@@ -1467,26 +1460,29 @@ impl Database {
         };
         drop(registry);
 
-        db.validate_encryption_options(encryption_opts.as_ref(), enable_encryption)?;
-        db.validate_page_codec(page_codec)?;
+        let unlock_key = db.validate_encryption_options(options)?;
+        db.validate_page_codec(options.page_codec.as_deref())?;
 
-        Self::check_registry_dialect(&db, dialect)?;
-        db.validate_requested_page_size(requested_page_size)?;
+        Self::check_registry_dialect(&db, options.dialect.as_ref())?;
+        if let Some(key) = unlock_key {
+            let mut unlock = UnlockState::default();
+            db.io.block(|| db.unlock_nonblock(&mut unlock, &key))?;
+        }
+        db.validate_requested_page_size(options.page_size)?;
 
         Ok(Some(db))
     }
 
     /// Checks the encryption options of an open that found this database in
-    /// the registry. `enable_encryption` is the encryption feature of that
-    /// open: only an open that turns it on gets an encrypted database without
-    /// a key, and its connections are locked until they give the key.
-    fn validate_encryption_options(
-        &self,
-        options: Option<&EncryptionOpts>,
-        enable_encryption: bool,
-    ) -> Result<()> {
-        match options {
-            Some(options) => {
+    /// the registry. Only an open that turns on the encryption feature gets an
+    /// encrypted database without a key, and its connections are locked until
+    /// they give the key.
+    ///
+    /// Returns the key of the options when the database is locked: the open
+    /// must unlock the database with it (see [`Database::unlock_nonblock`]).
+    fn validate_encryption_options(&self, options: &OpenOptions) -> Result<Option<EncryptionKey>> {
+        match options.encryption.as_ref() {
+            Some(encryption) => {
                 if self.page_codec_id.is_some() {
                     return Err(LimboError::InvalidArgument(
                         "built-in encryption cannot be combined with an external page codec"
@@ -1507,27 +1503,27 @@ impl Database {
                         "encryption is an opt in feature".to_string(),
                     ));
                 }
-                let cipher = CipherMode::try_from(options.cipher.as_str())?;
-                let key = EncryptionKey::from_hex_string(&options.hexkey)?;
+                let cipher = CipherMode::try_from(encryption.cipher.as_str())?;
+                let key = EncryptionKey::from_hex_string(&encryption.hexkey)?;
                 if current != cipher {
                     return Err(LimboError::InvalidArgument(
                         "encryption cipher does not match the database".into(),
                     ));
                 }
                 if self.is_locked() {
-                    return Err(locked_database_refuses_keyed_open());
+                    return Ok(Some(key));
                 }
                 self.pager_state.verify_encryption_key(&key)?;
-                Ok(())
+                Ok(None)
             }
             None if self.pager_state.encryption_cipher() != CipherMode::None
-                && !enable_encryption =>
+                && !options.db_opts.enable_encryption =>
             {
                 Err(LimboError::InvalidArgument(
                     "encrypted database requires an encryption key".to_string(),
                 ))
             }
-            None => Ok(()),
+            None => Ok(None),
         }
     }
 
@@ -1588,14 +1584,7 @@ impl Database {
         // Check the registry before opening the file to avoid acquiring a file
         // lock that would conflict with an already-open Database in this process.
         if use_registry {
-            if let Some(db) = Self::lookup_in_registry(
-                path,
-                &options.encryption,
-                options.db_opts.enable_encryption,
-                options.dialect.as_ref(),
-                options.page_codec.as_deref(),
-                options.page_size,
-            )? {
+            if let Some(db) = Self::lookup_in_registry(path, options)? {
                 if options.durable_storage.is_some() && db.durable_storage.is_none() {
                     return Err(LimboError::InvalidArgument(
                         "database already open without custom durable storage; \
