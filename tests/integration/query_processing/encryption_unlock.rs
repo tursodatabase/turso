@@ -357,3 +357,58 @@ fn mvcc_database_unlocks_and_replays_its_log() {
     let conn = connect(&db, Some(KEY)).unwrap();
     assert_eq!(values(&conn), expected(&["after unlock"]));
 }
+
+/// A locked connection reads and writes nothing: statements, a wrong key,
+/// the read forms of the PRAGMAs and `close` leave each file as it was,
+/// also when the WAL holds frames that are not checkpointed.
+#[test]
+fn a_locked_connection_changes_no_file() {
+    let env = Env::new();
+    create_encrypted(|| env.open_keyed(KEY), false);
+    let files = env.files();
+    {
+        let db = env.open().unwrap();
+        let conn = connect(&db, None).unwrap();
+        assert_locked(&conn);
+        assert!(conn.execute(key_sql(OTHER_KEY)).is_err());
+        let _: Vec<(String,)> = conn.exec_rows("PRAGMA cipher");
+        conn.close().unwrap();
+        let dropped = connect(&db, None).unwrap();
+        assert_locked(&dropped);
+    }
+    assert_eq!(env.files(), files);
+}
+
+/// The close of the last connection that has the key checkpoints the WAL,
+/// also while a locked connection stays open: the locked connection cannot
+/// checkpoint when it closes. A connection that `PRAGMA hexkey` unlocks
+/// counts as a connection with the key.
+#[test]
+fn a_locked_connection_does_not_stop_the_last_close_checkpoint() {
+    let env = Env::new();
+    create_encrypted(|| env.open_keyed(KEY), false);
+    let wal = env.path_of("test.db-wal");
+    let wal_size = || std::fs::metadata(&wal).map_or(0, |metadata| metadata.len());
+    assert!(wal_size() > 0);
+
+    let db = env.open().unwrap();
+    let locked = connect(&db, None).unwrap();
+    let conn = connect(&db, Some(KEY)).unwrap();
+    conn.execute("INSERT INTO t VALUES ('keyed')").unwrap();
+    conn.close().unwrap();
+    assert_eq!(wal_size(), 0, "the close of the keyed connection");
+
+    locked.execute(key_sql(KEY)).unwrap();
+    let still_locked = connect(&db, None).unwrap();
+    locked.execute("INSERT INTO t VALUES ('unlocked')").unwrap();
+    assert!(wal_size() > 0);
+    locked.close().unwrap();
+    assert_eq!(wal_size(), 0, "the close of the unlocked connection");
+    assert_locked(&still_locked);
+    still_locked.close().unwrap();
+    drop(db);
+
+    let db = env.open_keyed(KEY).unwrap();
+    let conn = connect(&db, Some(KEY)).unwrap();
+    assert_eq!(values(&conn), expected(&["keyed", "unlocked"]));
+}
