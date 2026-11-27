@@ -783,3 +783,53 @@ fn connect_bounded(db: &Arc<Database>, hexkey: &str) -> Arc<Connection> {
     }
     panic!("the connect did not finish in {MAX_STEPS} steps");
 }
+
+/// A keyed open that finds the locked database in the registry unlocks it
+/// through the IO of the open that registered it. An open with another IO
+/// object, as each handle of the SDK kit has, cannot run that I/O, so the
+/// unlock waits on the IO of the database, and the open does not wait
+/// forever.
+#[test]
+fn keyed_open_with_another_io_unlocks_the_database() {
+    let platform: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    let env = Env::with_io(Arc::new(QueuedIo::new_with_io(platform)));
+    create_encrypted(|| env.open_keyed(KEY), true);
+    let db = env.open().unwrap();
+    assert!(db.is_locked());
+
+    let platform: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    let io: Arc<dyn IO> = Arc::new(QueuedIo::new_with_io(platform));
+    let file = io.open_file(&env.path, OpenFlags::default(), true).unwrap();
+    let options = options()
+        .encryption(encryption(KEY))
+        .storage(Arc::new(DatabaseFile::new(file)));
+    let mut state = OpenDbAsyncState::new();
+    let mut opened = None;
+    for _ in 0..MAX_STEPS {
+        match Database::open_async(&mut state, io.clone(), &env.path, &options).unwrap() {
+            IOResult::Done(db) => {
+                opened = Some(db);
+                break;
+            }
+            IOResult::IO(completion) => {
+                // Wait as `Database::open` does, with the IO of this open,
+                // but for a bounded number of steps.
+                for _ in 0..MAX_STEPS {
+                    if completion.finished() {
+                        break;
+                    }
+                    io.step().unwrap();
+                }
+                assert!(
+                    completion.finished(),
+                    "the open waits for I/O that its IO does not run"
+                );
+            }
+        }
+    }
+    let opened = opened.expect("the open did not finish");
+    assert!(Arc::ptr_eq(&opened, &db));
+    assert!(!db.is_locked());
+    let conn = connect(&db, Some(KEY)).unwrap();
+    assert_eq!(values(&conn), expected(&[]));
+}
