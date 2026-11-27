@@ -696,6 +696,9 @@ pub struct OpenDbAsyncState {
     make_from_btree_state: schema::MakeFromBtreeState,
     /// The schema that the ReadingHeader and LoadingSchema phases load.
     loading_schema: Option<LoadingSchema>,
+    /// An open with a key that found a locked database in the registry, and
+    /// unlocks it before it returns it.
+    registry_unlock: Option<RegistryUnlock>,
     /// Registry key for insertion (computed once at start)
     pub(crate) registry_key: Option<DatabaseKey>,
     /// The database being built, held across the ValidatingHeader phase yields
@@ -736,6 +739,7 @@ impl OpenDbAsyncState {
             encryption_key: None,
             make_from_btree_state: schema::MakeFromBtreeState::new(),
             loading_schema: None,
+            registry_unlock: None,
             registry_key: None,
             building_db: None,
             encryption_header: DbHeaderReadState::default(),
@@ -764,6 +768,7 @@ impl Drop for OpenDbAsyncState {
 impl OpenDbAsyncState {
     fn clear_open_resources(&mut self) {
         self.loading_schema = None;
+        self.registry_unlock = None;
         self.make_from_btree_state = schema::MakeFromBtreeState::new();
         self.mvcc_convert_stmt = None;
         self.mvcc_bootstrap_state = mvcc::database::BootstrapState::default();
@@ -812,6 +817,13 @@ impl LoadingSchema {
         };
         Ok(Schema::try_make_mut(schema)?)
     }
+}
+
+/// An open with a key that found a locked database in the registry.
+struct RegistryUnlock {
+    db: Arc<Database>,
+    key: EncryptionKey,
+    unlock: UnlockState,
 }
 
 /// Resumable state of [`Database::unlock_nonblock`].
@@ -1725,6 +1737,10 @@ impl Database {
         #[cfg(not(feature = "fs"))]
         let flags = options.flags;
 
+        if state.registry_unlock.is_some() {
+            return Self::continue_registry_unlock(state, &io, options);
+        }
+
         // turso-sync-engine creates 2 databases with different names in the same IO if MemoryIO is used
         // in this case we need to bypass registry (as this is MemoryIO DB) but also preserve original distinction in names (e.g. :memory:-draft and :memory:-synced)
         // so, we bypass registry for all in memory dbs (i.e. db paths which starts with ":memory:")
@@ -1742,12 +1758,17 @@ impl Database {
                             drop(registry);
                             tracing::debug!("took database {path:?} from the registry");
 
-                            db.validate_encryption_options(
-                                options.encryption.as_ref(),
-                                options.db_opts.enable_encryption,
-                            )?;
+                            let unlock_key = db.validate_encryption_options(options)?;
                             db.validate_page_codec(options.page_codec.as_deref())?;
                             Self::check_registry_dialect(&db, options.dialect.as_ref())?;
+                            if let Some(key) = unlock_key {
+                                state.registry_unlock = Some(RegistryUnlock {
+                                    db,
+                                    key,
+                                    unlock: UnlockState::default(),
+                                });
+                                return Self::continue_registry_unlock(state, &io, options);
+                            }
                             db.validate_requested_page_size(options.page_size)?;
                             return Ok(IOResult::Done(db));
                         }
@@ -1798,6 +1819,48 @@ impl Database {
             Ok(IOResult::IO(_)) => {}
         }
         result
+    }
+
+    /// Drives the unlock of a locked database that a keyed open found in the
+    /// registry, and returns the database when it is open.
+    ///
+    /// The I/O of the unlock goes through the IO of the database, which the
+    /// open that registered it gave. When `io`, the IO of this open, is
+    /// another object, the caller waits on `io` and does not run that I/O.
+    /// So the unlock then waits on the IO of the database here, as
+    /// `lookup_in_registry` does.
+    fn continue_registry_unlock(
+        state: &mut OpenDbAsyncState,
+        io: &Arc<dyn IO>,
+        options: &OpenOptions,
+    ) -> IOResultOr<Arc<Database>> {
+        let RegistryUnlock { db, key, unlock } = state
+            .registry_unlock
+            .as_mut()
+            .expect("an unlock is in progress");
+        let result = if Arc::ptr_eq(io, &db.io) {
+            db.unlock_nonblock(unlock, key)
+        } else {
+            db.io
+                .block(|| db.unlock_nonblock(unlock, key))
+                .map(IOResult::Done)
+                .map_err(Box::new)
+        };
+        match result {
+            Ok(IOResult::IO(completion)) => Ok(IOResult::IO(completion)),
+            Ok(IOResult::Done(())) => {
+                let unlock = state
+                    .registry_unlock
+                    .take()
+                    .expect("an unlock is in progress");
+                unlock.db.validate_requested_page_size(options.page_size)?;
+                Ok(IOResult::Done(unlock.db))
+            }
+            Err(err) => {
+                state.registry_unlock = None;
+                Err(err)
+            }
+        }
     }
 
     /// Synchronous [`Database::do_open_async`] that drives the IO loop.
