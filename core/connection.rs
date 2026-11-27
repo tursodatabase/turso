@@ -572,6 +572,9 @@ pub struct Connection {
     /// True when the connection refuses `PRAGMA cipher = ...` and
     /// `PRAGMA hexkey = ...`. See [Connection::disable_encryption_pragmas].
     pub(super) encryption_pragmas_disabled: AtomicBool,
+    /// True while the connection has no key for its encrypted database. See
+    /// [Connection::is_locked].
+    pub(super) locked: AtomicBool,
     pub(super) sync_mode: AtomicSyncMode,
     pub(super) temp_store: AtomicTempStore,
     pub(super) data_sync_retry: AtomicBool,
@@ -4482,6 +4485,24 @@ impl Connection {
         Err(LimboError::InvalidArgument(
             "encryption must be configured when opening the database".into(),
         ))
+    }
+
+    /// Returns true while the connection has no key for its encrypted
+    /// database. A connection without a key to an encrypted database starts
+    /// locked. It refuses every statement except `PRAGMA cipher` and
+    /// `PRAGMA hexkey` with "file is not a database", and so do the methods
+    /// that read or write the database. Its pager refuses all I/O.
+    pub fn is_locked(&self) -> bool {
+        self.locked.load(Ordering::Acquire)
+    }
+
+    /// Refuses an operation that reads or writes the database while the
+    /// connection is locked. See [Connection::is_locked].
+    pub(crate) fn check_unlocked(&self) -> Result<()> {
+        if self.is_locked() {
+            return Err(LimboError::NotADB);
+        }
+        Ok(())
     }
 
     /// Makes the connection refuse `PRAGMA cipher = ...` and
