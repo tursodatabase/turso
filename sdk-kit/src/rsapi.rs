@@ -2917,7 +2917,7 @@ mod tests {
             }
 
             // 5. Verify opening without encryption gives a locked connection,
-            //    which reads nothing
+            //    which reads nothing until PRAGMA hexkey gives the key
             {
                 let db = TursoDatabase::new(TursoDatabaseConfig {
                     path: db_path.to_string(),
@@ -2938,6 +2938,15 @@ mod tests {
                     .err()
                     .unwrap();
                 assert!(matches!(error, TursoError::NotAdb(_)), "{error:?}");
+                conn.prepare_single(format!("PRAGMA hexkey = '{TEST_HEXKEY}'"))
+                    .unwrap()
+                    .execute(None)
+                    .unwrap();
+                let mut stmt = conn
+                    .prepare_single("SELECT value FROM test WHERE id = 1")
+                    .unwrap();
+                assert_eq!(stmt.step(None).unwrap(), TursoStatusCode::Row);
+                assert_eq!(stmt.row_value(0).unwrap().to_text(), Some("secret_data"));
             }
         }
     }
