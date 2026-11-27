@@ -87,6 +87,21 @@ fn connect(
     )
 }
 
+/// A missing key does not fail an open or a connection: the connection is
+/// locked. It reads nothing and refuses statements with "file is not a
+/// database".
+#[track_caller]
+fn assert_locked(result: turso_core::Result<Arc<Connection>>, context: &str) {
+    let connection = result
+        .unwrap_or_else(|error| panic!("{context}: expected a locked connection, got {error}"));
+    assert!(
+        connection.is_locked(),
+        "{context}: the connection is not locked"
+    );
+    let error = connection.execute("SELECT 1").unwrap_err();
+    assert!(matches!(error, LimboError::NotADB), "{context}: {error}");
+}
+
 fn assert_refused<T>(result: turso_core::Result<T>, context: &str) -> Category {
     match result {
         Ok(_) => panic!("{context}: expected a credential refusal, got success"),
@@ -172,7 +187,10 @@ fn s01_public_uri_access_to_a_cached_database() {
         );
         coverage.see("public_from_uri_wrong_key_refused");
         let missing = Connection::from_uri(&uri(None), opts(), Arc::new(SqliteDialect));
-        assert_refused(missing, "public from_uri without a key");
+        assert_locked(
+            missing.map(|(_, connection)| connection),
+            "public from_uri without a key",
+        );
         coverage.see("public_from_uri_missing_key_refused");
         let (_io, peer) =
             Connection::from_uri(&uri(Some(KEY_A)), opts(), Arc::new(SqliteDialect)).unwrap();
@@ -218,7 +236,7 @@ fn s01_filesystem_aliases_cannot_bypass_cached_database_credentials() {
     std::fs::hard_link(&path, &hardlink_path).unwrap();
 
     for (alias, label) in [(&symlink_path, "symlink"), (&hardlink_path, "hard link")] {
-        assert_refused(
+        assert_locked(
             Connection::from_uri(&uri(alias, None), options(), Arc::new(SqliteDialect))
                 .map(|(_, connection)| connection),
             &format!("{label} without a key"),
@@ -300,7 +318,7 @@ fn s08_refused_handles_leave_mvcc_data_unchanged_after_reopen() {
     owner
         .execute("INSERT INTO secrets VALUES (0, 'protected value')")
         .unwrap();
-    assert_refused(
+    assert_locked(
         connect(&database, CipherMode::Aegis256, None),
         "missing-key connection capability",
     );
@@ -308,8 +326,9 @@ fn s08_refused_handles_leave_mvcc_data_unchanged_after_reopen() {
         connect(&database, CipherMode::Aegis256, Some(KEY_B)),
         "wrong-key connection capability",
     );
-    assert_refused(
-        Database::open(env.io.clone(), &env.path, env.base()),
+    assert_locked(
+        Database::open(env.io.clone(), &env.path, env.base())
+            .and_then(|db| db.connect(ConnectOpts::new(turso_core::SessionRole::Superuser))),
         "missing-key database capability",
     );
     assert_refused(
@@ -378,10 +397,7 @@ fn s02_wrong_key_before_the_first_database_write() {
         let mut coverage = Coverage::default();
         let env = Env::new("s02");
         let db = env.open(env.encrypted(cipher, KEY_A));
-        assert_eq!(
-            assert_refused(connect(&db, cipher, None), "missing key on a new database"),
-            Category::CredentialMissing
-        );
+        assert_locked(connect(&db, cipher, None), "missing key on a new database");
         assert_eq!(
             assert_refused(
                 connect(&db, cipher, Some(KEY_B)),
@@ -824,7 +840,7 @@ fn s15_schema_refresh_and_transaction_entry_authorization() {
             owner.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
         }
         let peer = connect(&db, cipher, Some(KEY_A)).unwrap();
-        assert_refused(connect(&db, cipher, None), "keyless transaction entry");
+        assert_locked(connect(&db, cipher, None), "keyless transaction entry");
         assert_refused(
             connect(&db, cipher, Some(KEY_B)),
             "wrong-key transaction entry",
