@@ -782,6 +782,40 @@ impl OpenDbAsyncState {
     }
 }
 
+/// The right of one caller to run the open steps of a locked database.
+/// Dropping it before [`UnlockClaim::finish`] undoes what the steps changed
+/// in memory and makes the database locked again, so that a retry can run
+/// them. Changes on disk stay: the steps make only the changes that an open
+/// with the key makes, after the key decrypted page 1.
+struct UnlockClaim {
+    db: Arc<Database>,
+    /// The schema of the database before the steps ran.
+    schema: Arc<Schema>,
+    finished: bool,
+}
+
+impl UnlockClaim {
+    /// Marks the database open. The claim then undoes nothing when it drops.
+    fn finish(&mut self) {
+        let mut lock = self.db.open_lock.lock();
+        turso_assert!(
+            matches!(*lock, OpenLock::Unlocking { .. }),
+            "only the claim of an unlock opens a locked database"
+        );
+        *lock = OpenLock::Open;
+        self.finished = true;
+    }
+}
+
+/// The result of [`Database::claim_unlock`].
+enum UnlockClaimResult {
+    /// The database is open: no step is left.
+    Open,
+    /// Another caller runs the steps now.
+    Busy,
+    Claimed(UnlockClaim),
+}
+
 /// How far the open of a database went. An open without a key stops after
 /// it reads the header of an encrypted database: no key can check that
 /// header yet. The open runs its other steps when a key unlocks the database.
@@ -792,6 +826,8 @@ enum OpenLock {
     /// The open stopped at the header of an encrypted database.
     /// `page_size` comes from that header, which is not authenticated.
     Locked { page_size: PageSize },
+    /// A connection runs the steps that the open did not run.
+    Unlocking { page_size: PageSize },
 }
 
 /// Per-path entry in the database registry.
@@ -2130,7 +2166,36 @@ impl Database {
     pub(crate) fn locked_page_size(&self) -> Option<PageSize> {
         match *self.open_lock.lock() {
             OpenLock::Open => None,
-            OpenLock::Locked { page_size } => Some(page_size),
+            OpenLock::Locked { page_size } | OpenLock::Unlocking { page_size } => Some(page_size),
+        }
+    }
+
+    /// Takes the right to run the open steps of a locked database. The
+    /// lock is held only to change the state, never across I/O.
+    fn claim_unlock(self: &Arc<Self>) -> UnlockClaimResult {
+        #[cfg(all(test, shuttle))]
+        crate::sync::encryption_schedule_point(true);
+        let found = {
+            let mut lock = self.open_lock.lock();
+            let found = *lock;
+            if let OpenLock::Locked { page_size } = found {
+                *lock = OpenLock::Unlocking { page_size };
+            }
+            found
+        };
+        #[cfg(all(test, shuttle))]
+        {
+            crate::thread::yield_now();
+            crate::sync::encryption_schedule_point(false);
+        }
+        match found {
+            OpenLock::Open => UnlockClaimResult::Open,
+            OpenLock::Unlocking { .. } => UnlockClaimResult::Busy,
+            OpenLock::Locked { .. } => UnlockClaimResult::Claimed(UnlockClaim {
+                db: self.clone(),
+                schema: self.schema.lock().clone(),
+                finished: false,
+            }),
         }
     }
 
