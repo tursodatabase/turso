@@ -833,3 +833,54 @@ fn keyed_open_with_another_io_unlocks_the_database() {
     let conn = connect(&db, Some(KEY)).unwrap();
     assert_eq!(values(&conn), expected(&[]));
 }
+
+/// ATTACH with the key in its URI unlocks a database that an open without a
+/// key left locked, as an open with the key does, and the other connections
+/// stay locked. ATTACH with a wrong key or without a key returns an error,
+/// leaves no attachment, changes no file and keeps the database locked.
+#[test]
+fn attach_with_the_key_unlocks_a_locked_database() {
+    for checkpoint in [true, false] {
+        let env = Env::new();
+        create_encrypted(|| env.open_keyed(KEY), checkpoint);
+        let main = Database::open(env.io.clone(), &env.path_of("main.db"), options()).unwrap();
+        let main = connect(&main, None).unwrap();
+        let locked = env.open().unwrap();
+        let waiting = connect(&locked, None).unwrap();
+        let attach = |hexkey: &str| {
+            format!(
+                "ATTACH 'file:{}?cipher={CIPHER}&hexkey={hexkey}' AS enc",
+                env.path
+            )
+        };
+        let files = env.files();
+
+        for (sql, message) in [
+            (attach(OTHER_KEY), "Decryption failed for page=1"),
+            (
+                format!("ATTACH '{}' AS enc", env.path),
+                "requires an encryption key",
+            ),
+        ] {
+            let error = main.execute(&sql).unwrap_err().to_string();
+            assert!(error.contains(message), "{sql}: {error}");
+            assert!(locked.is_locked());
+        }
+        let databases: Vec<(i64, String, String)> = main.exec_rows("PRAGMA database_list");
+        assert_eq!(databases.len(), 1, "{databases:?}");
+        assert_eq!(env.files(), files);
+
+        main.execute(attach(KEY)).unwrap();
+        assert!(!locked.is_locked());
+        let rows: Vec<(String,)> = main.exec_rows("SELECT v FROM enc.t ORDER BY rowid");
+        let rows: Vec<String> = rows.into_iter().map(|(value,)| value).collect();
+        assert_eq!(rows, expected(&[]));
+        main.execute("INSERT INTO enc.t VALUES ('attached')")
+            .unwrap();
+        // The other connections still need their key.
+        assert_locked(&waiting);
+        assert_locked(&connect(&locked, None).unwrap());
+        waiting.execute(key_sql(KEY)).unwrap();
+        assert_eq!(values(&waiting), expected(&["attached"]));
+    }
+}
