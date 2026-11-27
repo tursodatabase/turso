@@ -824,6 +824,7 @@ enum ActiveOpState {
     HashBuild(Option<OpHashBuildState>),
     HashProbe(Option<OpHashProbeState>),
     InitCdcVersion(OpInitCdcVersionState),
+    SetEncryption(execute::OpSetEncryptionState),
 }
 
 impl std::fmt::Debug for ActiveOpState {
@@ -849,6 +850,7 @@ impl std::fmt::Debug for ActiveOpState {
             ActiveOpState::HashBuild(_) => "HashBuild",
             ActiveOpState::HashProbe(_) => "HashProbe",
             ActiveOpState::InitCdcVersion(_) => "InitCdcVersion",
+            ActiveOpState::SetEncryption(_) => "SetEncryption",
         };
         f.write_str(name)
     }
@@ -1000,6 +1002,12 @@ impl ActiveOpStateSlot {
         init_cdc_version,
         InitCdcVersion,
         OpInitCdcVersionState,
+        None
+    );
+    active_state_accessor!(
+        set_encryption,
+        SetEncryption,
+        execute::OpSetEncryptionState,
         None
     );
 
@@ -1337,6 +1345,11 @@ pub struct ProgramState {
     ///
     /// Boxed because only the statement of a CDC pragma sets it.
     pending_cdc_info: Option<Box<Option<CaptureDataChangesInfo>>>,
+    /// `PRAGMA hexkey` unlocked the connection. The statement then loads the
+    /// ANALYZE stats after it is done, as ANALYZE does, and not inside the
+    /// PRAGMA: in MVCC mode, a read inside the PRAGMA would leave its
+    /// transaction open.
+    pub(crate) unlocked_connection: bool,
     /// Cached subprogram Statements keyed by the PC of the Program instruction.
     /// Avoids re-allocating ProgramState on each trigger/FK-action fire.
     /// None until the first subprogram runs, because most programs have
@@ -1511,6 +1524,7 @@ impl ProgramState {
             pending_fail_error: None,
             halt_in_progress: false,
             pending_cdc_info: None,
+            unlocked_connection: false,
             subprogram_stmt_cache: None,
             subprogram_depth: 0,
             mv_store_cache: None,
@@ -1766,6 +1780,7 @@ impl ProgramState {
         self.pending_fail_error = None;
         self.halt_in_progress = false;
         self.pending_cdc_info = None;
+        self.unlocked_connection = false;
         if let Some(subprogram_stmt_cache) = self.subprogram_stmt_cache.as_deref_mut() {
             subprogram_stmt_cache.clear();
         }
