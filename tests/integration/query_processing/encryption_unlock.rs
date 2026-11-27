@@ -1,0 +1,171 @@
+//! Tests for an existing encrypted database that is opened without a key.
+//! The database and its connections are locked: they read and write nothing
+//! until `PRAGMA hexkey`, or an open or a connection with the key, unlocks
+//! them. See the "Unlock an encrypted database" section of the PRAGMA
+//! documentation.
+
+use super::encryption_pragma::{connect, key_sql, CIPHER, KEY, KEY_128, OTHER_KEY};
+use crate::common::ExecRows;
+use crate::queued_io::{QueuedIo, QueuedIoOpKind};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Barrier};
+use turso_core::connection::TransactionState;
+use turso_core::storage::database::DatabaseFile;
+use turso_core::sync::RwLock;
+use turso_core::{
+    CheckpointMode, ConnectAsyncState, ConnectOpts, Connection, Database, DatabaseOpts,
+    EncryptionKey, EncryptionOpts, IOResult, InternalVirtualTable, InternalVirtualTableCursor,
+    LimboError, NamespaceId, OpenDbAsyncState, OpenFlags, OpenOptions, PlatformIO, SessionRole,
+    StepResult, VirtualTable, IO, MAIN_DB_ID,
+};
+use turso_sqlite::SqliteDialect;
+
+const ROWS: [&str; 3] = ["first secret", "second secret", "third secret"];
+
+struct Env {
+    directory: tempfile::TempDir,
+    io: Arc<dyn IO>,
+    path: String,
+}
+
+impl Env {
+    fn new() -> Self {
+        Self::with_io(Arc::new(PlatformIO::new().unwrap()))
+    }
+
+    /// An empty directory whose files are read and written through `io`.
+    fn with_io(io: Arc<dyn IO>) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("test.db");
+        Self {
+            path: path.to_str().unwrap().to_string(),
+            directory,
+            io,
+        }
+    }
+
+    fn path_of(&self, name: &str) -> String {
+        self.directory
+            .path()
+            .join(name)
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// Opens the database without a key, like `tursodb test.db`.
+    fn open(&self) -> turso_core::Result<Arc<Database>> {
+        Database::open(self.io.clone(), &self.path, options())
+    }
+
+    fn open_keyed(&self, hexkey: &str) -> turso_core::Result<Arc<Database>> {
+        Database::open(
+            self.io.clone(),
+            &self.path,
+            options().encryption(encryption(hexkey)),
+        )
+    }
+
+    /// The content of each file of the database directory.
+    fn files(&self) -> BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(self.directory.path())
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect()
+    }
+}
+
+fn options() -> OpenOptions {
+    OpenOptions::new(Arc::new(SqliteDialect))
+        .db_opts(DatabaseOpts::new().with_encryption(true).with_attach(true))
+}
+
+fn encryption(hexkey: &str) -> EncryptionOpts {
+    EncryptionOpts {
+        cipher: CIPHER.into(),
+        hexkey: hexkey.into(),
+    }
+}
+
+/// Creates the encrypted database with the rows of `ROWS` in table `t`.
+/// With `checkpoint`, the rows are in the database file and the WAL is
+/// empty. Without it, the rows stay in WAL frames.
+fn create_encrypted(open: impl Fn() -> turso_core::Result<Arc<Database>>, checkpoint: bool) {
+    let db = open().unwrap();
+    let conn = connect(&db, Some(KEY)).unwrap();
+    conn.execute("CREATE TABLE t(v TEXT)").unwrap();
+    for row in ROWS {
+        conn.execute(format!("INSERT INTO t VALUES ('{row}')"))
+            .unwrap();
+    }
+    if checkpoint {
+        conn.close().unwrap();
+    }
+    // A connection that is dropped without `close` does not checkpoint.
+}
+
+fn values(conn: &Arc<Connection>) -> Vec<String> {
+    let rows: Vec<(String,)> = conn.exec_rows("SELECT v FROM t ORDER BY rowid");
+    rows.into_iter().map(|(value,)| value).collect()
+}
+
+fn expected(extra: &[&str]) -> Vec<String> {
+    ROWS.iter()
+        .chain(extra)
+        .map(|value| value.to_string())
+        .collect()
+}
+
+/// A locked connection refuses statements of each kind with "file is not
+/// a database", the error of SQLCipher for a missing key.
+#[track_caller]
+fn assert_locked(conn: &Arc<Connection>) {
+    for sql in [
+        "SELECT v FROM t",
+        "SELECT 1",
+        "INSERT INTO t VALUES ('plaintext')",
+        "CREATE TABLE other(v TEXT)",
+        "PRAGMA user_version",
+        "PRAGMA journal_mode = 'wal'",
+        "BEGIN",
+        "VACUUM",
+    ] {
+        let error = conn.execute(sql).unwrap_err();
+        assert!(matches!(error, LimboError::NotADB), "{sql}: {error}");
+    }
+}
+
+#[test]
+fn keyless_open_is_locked_until_pragma_hexkey() {
+    let env = Env::new();
+    create_encrypted(|| env.open_keyed(KEY), true);
+
+    let db = env.open().unwrap();
+    let conn = connect(&db, None).unwrap();
+    assert_locked(&conn);
+    // The read forms work: the cipher comes from the header.
+    let cipher: Vec<(String,)> = conn.exec_rows("PRAGMA cipher");
+    assert_eq!(cipher, [(CIPHER.to_string(),)]);
+    let key_state: Vec<(String,)> = conn.exec_rows("PRAGMA hexkey");
+    assert_eq!(key_state[0].0, "encryption key is not set for this session");
+
+    conn.execute(key_sql(KEY)).unwrap();
+    let key_state: Vec<(String,)> = conn.exec_rows("PRAGMA hexkey");
+    assert_eq!(key_state[0].0, "encryption key is set for this session");
+    assert_eq!(values(&conn), expected(&[]));
+    conn.execute("INSERT INTO t VALUES ('after unlock')")
+        .unwrap();
+    assert_eq!(values(&conn), expected(&["after unlock"]));
+    conn.close().unwrap();
+    drop(db);
+
+    let db = env.open_keyed(KEY).unwrap();
+    let conn = connect(&db, Some(KEY)).unwrap();
+    assert_eq!(values(&conn), expected(&["after unlock"]));
+}

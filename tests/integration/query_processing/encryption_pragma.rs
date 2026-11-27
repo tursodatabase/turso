@@ -13,10 +13,11 @@ use turso_core::{
 };
 use turso_sqlite::SqliteDialect;
 
-const CIPHER: &str = "aegis256";
-const KEY: &str = "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327";
-const OTHER_KEY: &str = "a2ccfeb5f690ed0ebf01a843f22222f11ed11d9348213f6d8113b677ae84ad38";
-const KEY_128: &str = "b1bbfda4f589dc9daaf004fe21111e00";
+pub(super) const CIPHER: &str = "aegis256";
+pub(super) const KEY: &str = "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327";
+pub(super) const OTHER_KEY: &str =
+    "a2ccfeb5f690ed0ebf01a843f22222f11ed11d9348213f6d8113b677ae84ad38";
+pub(super) const KEY_128: &str = "b1bbfda4f589dc9daaf004fe21111e00";
 const MARKER: &str = "pragma-encryption-marker";
 const REFUSED: &str = "encryption must be configured when opening the database";
 const KEY_SET: &str = "encryption key is set for this session";
@@ -95,7 +96,10 @@ impl Env {
     }
 }
 
-fn connect(db: &Arc<Database>, hexkey: Option<&str>) -> turso_core::Result<Arc<Connection>> {
+pub(super) fn connect(
+    db: &Arc<Database>,
+    hexkey: Option<&str>,
+) -> turso_core::Result<Arc<Connection>> {
     db.connect(
         ConnectOpts::new(SessionRole::Superuser).with_encryption_key(
             hexkey.map(|hexkey| EncryptionKey::from_hex_string(hexkey).unwrap()),
@@ -107,7 +111,7 @@ fn cipher_sql(cipher: &str) -> String {
     format!("PRAGMA cipher = '{cipher}'")
 }
 
-fn key_sql(hexkey: &str) -> String {
+pub(super) fn key_sql(hexkey: &str) -> String {
     format!("PRAGMA hexkey = '{hexkey}'")
 }
 
