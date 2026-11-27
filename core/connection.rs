@@ -2266,6 +2266,13 @@ impl Connection {
             ));
         }
         self.closed.store(true, Ordering::SeqCst);
+        if self.is_locked() {
+            // A locked connection read and wrote nothing, so it has nothing
+            // to roll back. It does not checkpoint either: its pager has no
+            // key, and checkpoint pages are encrypted. It is not in
+            // `n_connections` (see `Database::n_connections`).
+            return Ok(());
+        }
         let pager = self.pager.load();
 
         match self.get_tx_state() {
