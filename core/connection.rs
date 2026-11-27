@@ -4641,6 +4641,26 @@ impl Connection {
         }
     }
 
+    /// Gives a locked connection its key, a pager with the key, and the
+    /// schema of the database, and unlocks it.
+    fn install_key(&self, pager: Pager, key: EncryptionKey, cache_size: i32) {
+        turso_assert!(
+            pager.is_authenticated(),
+            "an unlocked connection has a pager with its key"
+        );
+        let stored = self.encryption_key.set(key);
+        turso_assert!(stored.is_ok(), "a locked connection has no key");
+        self.pager.store(Arc::new(pager));
+        self.cache_size.store(cache_size, Ordering::SeqCst);
+        *self.schema.write() = self.db.clone_schema();
+        // Statements prepared while the connection was locked must be
+        // prepared again, for the pager with the key.
+        self.bump_prepare_context_generation();
+        // A connection with its key counts (see `Database::n_connections`).
+        self.db.n_connections.fetch_add(1, Ordering::SeqCst);
+        self.locked.store(false, Ordering::Release);
+    }
+
     /// Runs `PRAGMA cipher = ...` or `PRAGMA hexkey = ...` on the main
     /// database. The value waits until the other value is known. Then the
     /// new, empty database becomes encrypted and the connection gets the key.
