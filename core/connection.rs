@@ -3049,7 +3049,8 @@ impl Connection {
         }
 
         // Never use MV store for bootstrapping - we read state directly from sqlite_schema in the DB file.
-        if !self.is_mvcc_bootstrap_connection() {
+        // A locked connection must not see the rows that another connection loaded.
+        if !self.is_mvcc_bootstrap_connection() && !self.is_locked() {
             either::Left(self.db.get_mv_store())
         } else {
             either::Right(TransparentWrapper(None))
@@ -5305,9 +5306,12 @@ impl Connection {
     }
 
     /// Get the MvStore for a specific database.
-    /// Returns None for databases without MVCC or for bootstrap connections.
+    /// Returns None for databases without MVCC, for bootstrap connections,
+    /// and for a locked connection (see [Connection::is_locked]).
     pub fn mv_store_for_db(&self, db: usize) -> Option<Arc<MvStore>> {
-        if self.is_mvcc_bootstrap_connection() {
+        // A locked connection must not see the rows that another connection
+        // loaded, as in `Connection::mv_store`.
+        if self.is_mvcc_bootstrap_connection() || self.is_locked() {
             return None;
         }
         match db {
@@ -5330,6 +5334,8 @@ impl Connection {
     /// Explicit checkpoints still run. Fails when the database does not use
     /// MVCC.
     pub fn disable_mvcc_auto_checkpoint(&self) -> Result<()> {
+        // The threshold belongs to the MVCC store of the database.
+        self.check_unlocked()?;
         self.set_mvcc_checkpoint_threshold(-1)
     }
 
