@@ -896,6 +896,9 @@ pub struct Database<
     /// shared per database.
     dialect: Arc<dyn Dialect>,
     pub(crate) opts: DatabaseOpts,
+    /// The number of open connections that are not locked. The close of the
+    /// last one checkpoints the WAL. A locked connection cannot checkpoint,
+    /// so it does not count until it gets its key.
     pub(crate) n_connections: AtomicUsize,
     /// Process-unique id minted at construction. Unlike the `Arc`'s heap
     /// address, this can never repeat within a process, so detach/reattach
@@ -3342,8 +3345,11 @@ impl Database {
             current_role: RwLock::new(role),
             sequence_currvals: RwLock::new(HashMap::default()),
         });
-        self.n_connections
-            .fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
+        // A locked connection counts when it gets its key.
+        if !locked {
+            self.n_connections
+                .fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
+        }
         let builtin_syms = self.builtin_syms.read();
         // add built-in extensions symbols to the connection to prevent having to load each time
         conn.syms.write().extend(&builtin_syms);

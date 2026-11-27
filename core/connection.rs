@@ -734,10 +734,13 @@ impl Drop for Connection {
                 }
             });
 
-            // if connection wasn't properly closed, decrement the connection counter
-            self.db
-                .n_connections
-                .fetch_sub(1, crate::sync::atomic::Ordering::SeqCst);
+            // A connection that was not closed is still in `n_connections`,
+            // unless it is locked (see `Database::n_connections`).
+            if !self.is_locked() {
+                self.db
+                    .n_connections
+                    .fetch_sub(1, crate::sync::atomic::Ordering::SeqCst);
+            }
         }
     }
 }
