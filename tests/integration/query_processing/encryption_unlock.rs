@@ -169,3 +169,37 @@ fn keyless_open_is_locked_until_pragma_hexkey() {
     let conn = connect(&db, Some(KEY)).unwrap();
     assert_eq!(values(&conn), expected(&["after unlock"]));
 }
+
+/// A wrong key gives the error of an open with that key and changes
+/// nothing, and the right key then unlocks the connection for reads and
+/// writes. SQLCipher keeps such a connection read-only.
+#[test]
+fn wrong_key_then_right_key() {
+    let env = Env::new();
+    create_encrypted(|| env.open_keyed(KEY), true);
+    let open_error = env.open_keyed(OTHER_KEY).unwrap_err().to_string();
+    assert!(
+        open_error.contains("Decryption failed for page=1"),
+        "{open_error}"
+    );
+
+    let db = env.open().unwrap();
+    let conn = connect(&db, None).unwrap();
+    let files = env.files();
+    let error = conn.execute(key_sql(OTHER_KEY)).unwrap_err();
+    assert_eq!(error.to_string(), open_error);
+    // A key of another size than the cipher needs is refused before any I/O.
+    let error = conn.execute(key_sql(KEY_128)).unwrap_err().to_string();
+    assert!(error.contains("Invalid key size"), "{error}");
+    assert_locked(&conn);
+    assert_eq!(env.files(), files);
+
+    conn.execute(key_sql(KEY)).unwrap();
+    assert_eq!(values(&conn), expected(&[]));
+    conn.execute("INSERT INTO t VALUES ('written')").unwrap();
+    conn.execute("UPDATE t SET v = 'updated' WHERE v = 'first secret'")
+        .unwrap();
+    let rows: Vec<(String,)> = conn.exec_rows("SELECT v FROM t WHERE v = 'updated'");
+    assert_eq!(rows.len(), 1);
+    conn.close().unwrap();
+}
