@@ -686,8 +686,8 @@ pub struct OpenDbAsyncState {
     pager: Option<Arc<Pager>>,
     encryption_key: Option<EncryptionKey>,
     make_from_btree_state: schema::MakeFromBtreeState,
-    /// Schema lock held during LoadingSchema phase to ensure atomicity across IO yields
-    schema_guard: Option<sync::ArcMutexGuard<Arc<Schema>>>,
+    /// The schema that the ReadingHeader and LoadingSchema phases load.
+    loading_schema: Option<LoadingSchema>,
     /// Registry key for insertion (computed once at start)
     pub(crate) registry_key: Option<DatabaseKey>,
     /// The database being built, held across the ValidatingHeader phase yields
@@ -727,7 +727,7 @@ impl OpenDbAsyncState {
             conn: None,
             encryption_key: None,
             make_from_btree_state: schema::MakeFromBtreeState::new(),
-            schema_guard: None,
+            loading_schema: None,
             registry_key: None,
             building_db: None,
             encryption_header: DbHeaderReadState::default(),
@@ -764,7 +764,7 @@ impl OpenDbAsyncState {
             pager,
             encryption_key,
             make_from_btree_state,
-            schema_guard,
+            loading_schema,
             // `open_async` registers or removes the entry after this call.
             registry_key: _,
             building_db,
@@ -778,7 +778,7 @@ impl OpenDbAsyncState {
             schema_loader,
             conn,
         } = self;
-        *schema_guard = None;
+        *loading_schema = None;
         *make_from_btree_state = schema::MakeFromBtreeState::new();
         *mvcc_convert_stmt = None;
         *mvcc_bootstrap_state = mvcc::database::BootstrapState::default();
@@ -804,6 +804,28 @@ impl OpenDbAsyncState {
         state.db = Some(db);
         state.encryption_key = Some(key);
         state
+    }
+}
+
+/// The schema that the open steps load, from the ReadingHeader phase to the
+/// end of the LoadingSchema phase.
+enum LoadingSchema {
+    /// An open holds the schema lock across I/O, so that the schema version
+    /// and `make_from_btree` are atomic.
+    Locked(sync::ArcMutexGuard<Arc<Schema>>),
+    /// Other connections of the database exist while an unlock runs, so it
+    /// does not hold the schema lock across I/O: it loads a copy and
+    /// installs it at the end of the LoadingSchema phase.
+    Copied(Arc<Schema>),
+}
+
+impl LoadingSchema {
+    fn make_mut(&mut self) -> Result<&mut Schema> {
+        let schema: &mut Arc<Schema> = match self {
+            Self::Locked(guard) => guard,
+            Self::Copied(schema) => schema,
+        };
+        Ok(Schema::try_make_mut(schema)?)
     }
 }
 
@@ -1973,14 +1995,17 @@ impl Database {
                         StatsRefresh::Blocking,
                     )?;
 
-                    // Acquire schema lock and hold it through ReadingHeader and LoadingSchema phases
-                    // to ensure schema_version and make_from_btree are atomic
-                    let guard = db.schema.lock_arc();
+                    state.loading_schema = Some(if unlocking {
+                        LoadingSchema::Copied(db.schema.lock().clone())
+                    } else {
+                        // Acquire schema lock and hold it through ReadingHeader and LoadingSchema phases
+                        // to ensure schema_version and make_from_btree are atomic
+                        LoadingSchema::Locked(db.schema.lock_arc())
+                    });
 
                     state.db = Some(db);
                     state.pager = Some(pager);
                     state.conn = Some(conn);
-                    state.schema_guard = Some(guard);
 
                     state.phase = OpenDbAsyncPhase::ReadingHeader;
                 }
@@ -1992,17 +2017,17 @@ impl Database {
                         .expect("pager must be initialized in Init phase");
                     let header_schema_cookie =
                         return_if_io!(pager.with_header(|header| header.schema_cookie.get()));
-                    let guard = state
-                        .schema_guard
-                        .as_mut()
-                        .expect("schema_guard must be acquired in Init phase");
                     // We logically exclusively own schema via the Opening sentinel in the
                     // registry which prevents concurrent opens of the same path.
                     // At this point we already created a connection which cloned the schema
                     // internally, so we can't use get_mut here.
                     //
                     // it's not ideal but correctness is OK - before prepare connection call maybe_update_schema and in case of divergence update schema ref from the db + we always check connection cookie in the VDBE program itself
-                    let schema = Schema::try_make_mut(guard)?;
+                    let schema = state
+                        .loading_schema
+                        .as_mut()
+                        .expect("the schema to load must be set in Init phase")
+                        .make_mut()?;
                     schema.schema_version = header_schema_cookie;
 
                     state.phase = OpenDbAsyncPhase::LoadingSchema;
@@ -2019,16 +2044,16 @@ impl Database {
                         .expect("conn must be initialized in Init phase");
                     let syms = conn.syms.read();
 
-                    let guard = state
-                        .schema_guard
-                        .as_mut()
-                        .expect("schema_guard must be acquired in Init phase");
                     // while we logically exclusively own schema as we hold DATABASE_MANAGER lock in the top level `open_async` function
                     // at the moment we already created connection which cloned the schema internally
                     // so, we can't use get_mut here for now
                     //
                     // it's not ideal but correctness is OK - before prepare connection call maybe_update_schema and in case of divergence update schema ref from the db + we always check connection cookie in the VDBE program itself
-                    let schema = Schema::try_make_mut(guard)?;
+                    let schema = state
+                        .loading_schema
+                        .as_mut()
+                        .expect("the schema to load must be set in Init phase")
+                        .make_mut()?;
 
                     let dialect = conn.dialect();
                     let result = schema.make_from_btree(
@@ -2041,8 +2066,16 @@ impl Database {
                     match result {
                         Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
                         Ok(IOResult::Done(())) => {
-                            // Release the schema lock
-                            state.schema_guard = None;
+                            // Release the schema lock, or install the schema
+                            // that an unlock loaded.
+                            if let Some(LoadingSchema::Copied(schema)) = state.loading_schema.take()
+                            {
+                                state
+                                    .db
+                                    .as_ref()
+                                    .expect("db must be initialized in Init phase")
+                                    .replace_schema(schema);
+                            }
                         }
                         Err(e) => return Err(e),
                     }
