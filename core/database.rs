@@ -1329,6 +1329,7 @@ impl Database {
     fn lookup_in_registry(
         path: &str,
         encryption_opts: &Option<EncryptionOpts>,
+        enable_encryption: bool,
         dialect: &dyn Dialect,
         page_codec: Option<&dyn PageCodec>,
         requested_page_size: Option<PageSize>,
@@ -1351,7 +1352,7 @@ impl Database {
         };
         drop(registry);
 
-        db.validate_encryption_options(encryption_opts.as_ref())?;
+        db.validate_encryption_options(encryption_opts.as_ref(), enable_encryption)?;
         db.validate_page_codec(page_codec)?;
 
         Self::check_registry_dialect(&db, dialect)?;
@@ -1360,7 +1361,15 @@ impl Database {
         Ok(Some(db))
     }
 
-    fn validate_encryption_options(&self, options: Option<&EncryptionOpts>) -> Result<()> {
+    /// Checks the encryption options of an open that found this database in
+    /// the registry. `enable_encryption` is the encryption feature of that
+    /// open: only an open that turns it on gets an encrypted database without
+    /// a key, and its connections are locked until they give the key.
+    fn validate_encryption_options(
+        &self,
+        options: Option<&EncryptionOpts>,
+        enable_encryption: bool,
+    ) -> Result<()> {
         match options {
             Some(options) => {
                 if self.page_codec_id.is_some() {
@@ -1390,10 +1399,15 @@ impl Database {
                         "encryption cipher does not match the database".into(),
                     ));
                 }
+                if self.is_locked() {
+                    return Err(locked_database_refuses_keyed_open());
+                }
                 self.pager_state.verify_encryption_key(&key)?;
                 Ok(())
             }
-            None if self.pager_state.encryption_cipher() != CipherMode::None => {
+            None if self.pager_state.encryption_cipher() != CipherMode::None
+                && !enable_encryption =>
+            {
                 Err(LimboError::InvalidArgument(
                     "encrypted database requires an encryption key".to_string(),
                 ))
@@ -1462,6 +1476,7 @@ impl Database {
             if let Some(db) = Self::lookup_in_registry(
                 path,
                 &options.encryption,
+                options.db_opts.enable_encryption,
                 options.dialect.as_ref(),
                 options.page_codec.as_deref(),
                 options.page_size,
@@ -1623,7 +1638,10 @@ impl Database {
                             drop(registry);
                             tracing::debug!("took database {path:?} from the registry");
 
-                            db.validate_encryption_options(options.encryption.as_ref())?;
+                            db.validate_encryption_options(
+                                options.encryption.as_ref(),
+                                options.db_opts.enable_encryption,
+                            )?;
                             db.validate_page_codec(options.page_codec.as_deref())?;
                             Self::check_registry_dialect(&db, options.dialect.as_ref())?;
                             db.validate_requested_page_size(options.page_size)?;
@@ -4338,6 +4356,14 @@ fn journal_mode_mvcc_pragma() -> ast::Stmt {
             ast::Name::from_string("'mvcc'"),
         )))),
     }
+}
+
+/// The error of an open or a connection with a key for a database that a
+/// key did not unlock yet.
+fn locked_database_refuses_keyed_open() -> LimboError {
+    LimboError::InvalidArgument(
+        "the database was opened without its encryption key and is locked".into(),
+    )
 }
 
 pub(crate) struct AttachedDatabase {
