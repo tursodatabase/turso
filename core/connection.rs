@@ -4596,6 +4596,51 @@ impl Connection {
         self.check_new_database_encryption(false)
     }
 
+    /// Checks the value of `PRAGMA cipher = ...` or `PRAGMA hexkey = ...` on
+    /// an encrypted database. The statement checks it when it is prepared, so
+    /// that a value that it would refuse fails before it runs, and again when
+    /// it runs. Only a key for a locked connection needs I/O to be checked:
+    /// the unlock checks it.
+    pub(crate) fn check_encryption_setting(&self, setting: &EncryptionSetting) -> Result<()> {
+        let cipher = self.db.encryption_cipher();
+        if cipher == CipherMode::None {
+            return Ok(());
+        }
+        match setting {
+            EncryptionSetting::Cipher(other) => self.check_database_cipher(*other),
+            EncryptionSetting::Key(key) if self.is_locked() => cipher.check_key_size(key),
+            EncryptionSetting::Key(key) => self.check_connection_key(key),
+        }
+    }
+
+    /// Checks that `cipher` is the cipher of the encrypted database. A locked
+    /// connection takes the cipher from the header, so `PRAGMA cipher` is not
+    /// needed there, but a cipher that it names must match.
+    fn check_database_cipher(&self, cipher: CipherMode) -> Result<()> {
+        if cipher == self.db.encryption_cipher() {
+            return Ok(());
+        }
+        if self.is_locked() {
+            return Err(LimboError::InvalidArgument(
+                "encryption cipher does not match the database".into(),
+            ));
+        }
+        Err(encryption_pragma_refused(
+            "the database is already encrypted with another cipher",
+        ))
+    }
+
+    /// Checks that `key` is the key of a connection that has its key. The
+    /// key of a connection does not change.
+    fn check_connection_key(&self, key: &EncryptionKey) -> Result<()> {
+        match self.encryption_key.get() {
+            Some(current) if current.as_slice() == key.as_slice() => Ok(()),
+            _ => Err(encryption_pragma_refused(
+                "the database is already encrypted with another key",
+            )),
+        }
+    }
+
     /// Runs `PRAGMA cipher = ...` or `PRAGMA hexkey = ...` on the main
     /// database. The value waits until the other value is known. Then the
     /// new, empty database becomes encrypted and the connection gets the key.
