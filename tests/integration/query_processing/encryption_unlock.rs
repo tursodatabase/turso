@@ -573,3 +573,34 @@ fn two_connections_unlock_at_the_same_time() {
         assert_locked(&wrong);
     }
 }
+
+/// An I/O error at any read of the unlock fails the PRAGMA and leaves the
+/// database and the connection locked, and the next `PRAGMA hexkey` with the
+/// right key unlocks them.
+#[test]
+fn io_error_during_the_unlock_keeps_the_database_locked() {
+    let io = Arc::new(QueuedIo::new_with_io(Arc::new(turso_core::MemoryIO::new())));
+    let env = Env::with_io(io.clone());
+    create_encrypted(|| env.open_keyed(KEY), false);
+
+    let mut failures = 0;
+    for allowed_reads in 0.. {
+        assert!(allowed_reads < 500, "the unlock never finished");
+        let db = env.open().unwrap();
+        let conn = connect(&db, None).unwrap();
+        io.fault_after("", QueuedIoOpKind::Pread, allowed_reads);
+        let result = conn.execute(key_sql(KEY));
+        io.clear_fault();
+        if result.is_ok() {
+            assert_eq!(values(&conn), expected(&[]));
+            break;
+        }
+        failures += 1;
+        assert_locked(&conn);
+        assert_locked(&connect(&db, None).unwrap());
+        conn.execute(key_sql(KEY)).unwrap();
+        assert_eq!(values(&conn), expected(&[]));
+    }
+    // The faults hit the key check, the WAL recovery and the schema load.
+    assert!(failures >= 3, "{failures}");
+}
