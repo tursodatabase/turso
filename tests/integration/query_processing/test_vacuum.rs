@@ -7503,9 +7503,16 @@ fn test_vacuum_into_encrypted_destination_rejects_wrong_key(
         "a wrong hexkey must fail to decrypt page 1: {err}"
     );
 
-    // no encryption params at all
+    // No encryption params at all: the open reads only the plaintext header,
+    // and the connection is locked. It reads nothing, and a statement fails.
     let bare_uri = format!("file:{dest_path_str}");
-    let err = open_error(&bare_uri);
+    let (_, locked) = Connection::from_uri(
+        &bare_uri,
+        turso_core::DatabaseOpts::new().with_encryption(true),
+        Arc::new(SqliteDialect),
+    )?;
+    assert!(locked.is_locked());
+    let err = locked.execute("SELECT value FROM secrets").unwrap_err();
     assert!(
         matches!(err, LimboError::NotADB),
         "without a key the encrypted file is not a database: {err}"
