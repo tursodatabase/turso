@@ -203,3 +203,28 @@ fn wrong_key_then_right_key() {
     assert_eq!(rows.len(), 1);
     conn.close().unwrap();
 }
+
+#[test]
+fn pragma_cipher_must_name_the_cipher_of_the_header() {
+    let env = Env::new();
+    create_encrypted(|| env.open_keyed(KEY), true);
+    let db = env.open().unwrap();
+    let conn = connect(&db, None).unwrap();
+
+    let error = conn
+        .execute("PRAGMA cipher = 'aes256gcm'")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("cipher does not match"), "{error}");
+    assert_locked(&conn);
+    // The right cipher changes nothing either: only the key unlocks.
+    conn.execute(format!("PRAGMA cipher = '{CIPHER}'")).unwrap();
+    assert_locked(&conn);
+    conn.execute(key_sql(KEY)).unwrap();
+    assert_eq!(values(&conn), expected(&[]));
+    // After the unlock, the cipher of the database is accepted, and another
+    // cipher is refused.
+    conn.execute(format!("PRAGMA cipher = '{CIPHER}'")).unwrap();
+    assert!(conn.execute("PRAGMA cipher = 'aes256gcm'").is_err());
+    assert_eq!(values(&conn), expected(&[]));
+}
