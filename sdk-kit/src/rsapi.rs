@@ -1061,26 +1061,38 @@ impl TursoDatabase {
                     let open_db_state = state
                         .open_db_state
                         .get_or_insert_with(|| Box::new(OpenDbAsyncState::new()));
-                    match Database::open_async(
+                    let opened = Database::open_async(
                         open_db_state,
                         io.clone(),
                         &self.config.path,
                         &options,
-                    )? {
-                        IOResult::Done(db) => {
+                    );
+                    let io_completion = match opened {
+                        Ok(IOResult::Done(db)) => {
                             let mut inner_db = self.db.lock().unwrap();
                             *inner_db = Some(db);
                             state.open_db_state = None;
                             state.phase = TursoDatabaseOpenPhase::Done;
                             return Ok(IOResult::Done(()));
                         }
-                        IOResult::IO(io_completion) => {
-                            if self.config.async_io {
-                                return Ok(IOResult::IO(io_completion));
-                            } else {
-                                io_completion.wait(io.deref())?;
-                            }
+                        Ok(IOResult::IO(io_completion)) => io_completion,
+                        Err(err) => {
+                            // The open state can hold the unlock of a locked
+                            // database, which other opens and connections wait
+                            // for. Drop it, as the blocking `Database::open`
+                            // does, so that a host that keeps this handle does
+                            // not keep them waiting. A later `open` starts again.
+                            state.open_db_state = None;
+                            return Err(err.into());
                         }
+                    };
+                    if self.config.async_io {
+                        return Ok(IOResult::IO(io_completion));
+                    }
+                    if let Err(err) = io_completion.wait(io.deref()) {
+                        // Drop the open state, as for an error of the open.
+                        state.open_db_state = None;
+                        return Err(err.into());
                     }
                 }
 
