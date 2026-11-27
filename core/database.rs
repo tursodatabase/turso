@@ -3151,6 +3151,8 @@ impl Database {
             encryption_key,
             default_cache_size,
             context,
+            self.schema.lock().clone(),
+            false,
         );
         Ok(conn)
     }
