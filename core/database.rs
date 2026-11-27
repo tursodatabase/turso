@@ -2862,6 +2862,11 @@ impl Database {
         &self,
         key: Option<&EncryptionKey>,
     ) -> Result<Option<EncryptionContext>> {
+        // No key checked the header of a locked database yet, and its WAL is
+        // not open: a restore would replace state that the open did not load.
+        if self.is_locked() {
+            return Err(LimboError::NotADB);
+        }
         let cipher = self.encryption_cipher();
         if cipher == CipherMode::None {
             if key.is_some() {
