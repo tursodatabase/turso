@@ -2904,7 +2904,8 @@ mod tests {
                 assert!(db.open().is_err(), "Opening with wrong key should fail");
             }
 
-            // 5. Verify opening without encryption fails
+            // 5. Verify opening without encryption gives a locked connection,
+            //    which reads nothing
             {
                 let db = TursoDatabase::new(TursoDatabaseConfig {
                     path: db_path.to_string(),
@@ -2917,12 +2918,14 @@ mod tests {
                     page_codec: None,
                     open_flags: OpenFlags::default(),
                 });
-                let result = db.open();
-                println!("result: {result:?}");
-                assert!(
-                    result.is_err(),
-                    "Opening encrypted database without key should fail"
-                );
+                let result = db.open().unwrap();
+                assert!(!result.is_io());
+                let conn = db.connect().unwrap();
+                let error = conn
+                    .prepare_single("SELECT value FROM test WHERE id = 1")
+                    .err()
+                    .unwrap();
+                assert!(matches!(error, TursoError::NotAdb(_)), "{error:?}");
             }
         }
     }
