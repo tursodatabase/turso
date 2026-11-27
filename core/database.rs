@@ -671,6 +671,8 @@ pub struct ConnectAsyncState {
     /// The in-flight `sqlite_stat1` scan.
     refresh: RefreshAnalyzeStatsState,
     opts: Option<ConnectOpts>,
+    /// The unlock of a locked database by a connection with a key.
+    unlock: UnlockState,
     init: InitState,
     database: Option<Arc<Database>>,
 }
@@ -3316,8 +3318,11 @@ impl Database {
                         *state = ConnectAsyncState::default();
                         return Ok(IOResult::Done(conn));
                     }
-                    if opts.encryption_key.is_some() && self.is_locked() {
-                        return Err(locked_database_refuses_keyed_open().into());
+                    if let Some(key) = opts.encryption_key.as_ref().filter(|_| self.is_locked()) {
+                        // A connection with a key unlocks a database that an
+                        // open without a key left locked. `_init_nonblock`
+                        // checks the key of a database that is open.
+                        return_if_io!(self.unlock_nonblock(&mut state.unlock, key));
                     }
                     let pager = return_if_io!(self._init_nonblock(
                         &mut state.init,
@@ -3385,8 +3390,12 @@ impl Database {
             if self.connects_locked(encryption_key.as_ref(), page_codec.as_ref()) {
                 return self.connect_locked(&opts.role, context);
             }
-            if encryption_key.is_some() && self.is_locked() {
-                return Err(locked_database_refuses_keyed_open());
+            if let Some(key) = encryption_key.as_ref().filter(|_| self.is_locked()) {
+                // A connection with a key unlocks a database that an open
+                // without a key left locked. `_init` checks the key of a
+                // database that is open.
+                let mut unlock = UnlockState::default();
+                self.io.block(|| self.unlock_nonblock(&mut unlock, key))?;
             }
             // Pass encryption key to _init so it can set up encryption context
             // before reading page 1. This is required for reopening encrypted databases.
@@ -4804,14 +4813,6 @@ fn journal_mode_mvcc_pragma() -> ast::Stmt {
             ast::Name::from_string("'mvcc'"),
         )))),
     }
-}
-
-/// The error of an open or a connection with a key for a database that a
-/// key did not unlock yet.
-fn locked_database_refuses_keyed_open() -> LimboError {
-    LimboError::InvalidArgument(
-        "the database was opened without its encryption key and is locked".into(),
-    )
 }
 
 pub(crate) struct AttachedDatabase {
