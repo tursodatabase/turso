@@ -908,6 +908,9 @@ pub struct Database<
     /// shared per database.
     dialect: Arc<dyn Dialect>,
     pub(crate) opts: DatabaseOpts,
+    /// The number of open connections that are not locked. The close of the
+    /// last one checkpoints the WAL. A locked connection cannot checkpoint,
+    /// so it does not count until it gets its key.
     pub(crate) n_connections: AtomicUsize,
     /// Process-unique id minted at construction. Unlike the `Arc`'s heap
     /// address, this can never repeat within a process, so detach/reattach

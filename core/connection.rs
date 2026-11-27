@@ -894,10 +894,13 @@ impl Drop for Connection {
                 }
             });
 
-            // if connection wasn't properly closed, decrement the connection counter
-            self.db
-                .n_connections
-                .fetch_sub(1, crate::sync::atomic::Ordering::SeqCst);
+            // A connection that was not closed is still in `n_connections`,
+            // unless it is locked (see `Database::n_connections`).
+            if !self.is_locked() {
+                self.db
+                    .n_connections
+                    .fetch_sub(1, crate::sync::atomic::Ordering::SeqCst);
+            }
         }
         // No cursor or statement reaches the injectors of this connection after
         // the drop, so they no longer count as installed. This runs last, so
@@ -916,10 +919,10 @@ impl Drop for Connection {
 
 impl Connection {
     /// Builds a connection to `db` that uses `pager` and `schema`, and counts
-    /// it in the connections of `db`. The connection starts in autocommit
-    /// mode, with the default settings and the built-in symbols of the
-    /// database. `locked` is true for a connection without the key of an
-    /// encrypted database.
+    /// it in the connections of `db` when it is not locked. The connection
+    /// starts in autocommit mode, with the default settings and the built-in
+    /// symbols of the database. `locked` is true for a connection without the
+    /// key of an encrypted database.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         db: &Arc<Database>,
@@ -1041,8 +1044,11 @@ impl Connection {
             current_role: RwLock::new(role),
             sequence_currvals: RwLock::new(None),
         });
-        // Close and drop of the connection lower this count.
-        db.n_connections.fetch_add(1, Ordering::SeqCst);
+        // A locked connection counts when it gets its key. Close and drop of
+        // the connection lower this count.
+        if !locked {
+            db.n_connections.fetch_add(1, Ordering::SeqCst);
+        }
         conn
     }
 
