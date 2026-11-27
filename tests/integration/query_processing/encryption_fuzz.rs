@@ -1730,13 +1730,41 @@ fn late_setting(world: &World, actor: usize, setting: Setting) -> String {
     let connection = world.actors[actor].connection.as_ref().unwrap();
     let before = connection.get_encryption_cipher_mode();
     let actual = connection.execute(setting_sql(world, setting));
-    check_setting_refused(&actual, setting);
+    let unchanged = setting_matches_binding(world, setting);
+    if unchanged {
+        assert!(
+            actual.is_ok(),
+            "{setting:?} returned {actual:?}, expected Ok with no change"
+        );
+    } else {
+        check_setting_refused(&actual, setting);
+    }
     assert!(
         connection.get_encryption_cipher_mode() == before,
-        "a refused setting changed the connection cipher"
+        "a late setting changed the connection cipher"
     );
 
-    format!("refused: {:?}", Category::SettingsRejected)
+    if unchanged {
+        "unchanged".to_string()
+    } else {
+        format!("refused: {:?}", Category::SettingsRejected)
+    }
+}
+
+/// Returns true when `setting` names the cipher or the key of an encrypted
+/// database. On a connection that has the key, such a setting succeeds and
+/// changes nothing. Every other late setting is refused.
+fn setting_matches_binding(world: &World, setting: Setting) -> bool {
+    let Binding::Bound(cipher, key) = world.binding else {
+        return false;
+    };
+    match setting {
+        Setting::Cipher(choice) => world.cipher_of(choice) == cipher,
+        Setting::Key(byte) => {
+            encryption_options(world.spec.cipher, byte).hexkey
+                == encryption_options(cipher, key).hexkey
+        }
+    }
 }
 
 /// Final checks: invalid handles stay refused, sharing works for valid ones,
