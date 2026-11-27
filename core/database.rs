@@ -4362,6 +4362,14 @@ impl Database {
     }
 
     /// The schema that new connections start with.
+    ///
+    /// The lock of an encrypted database does not apply to this method. A
+    /// caller without the key, for example one with a locked connection (see
+    /// [crate::Connection::is_locked]), gets the schema after another
+    /// connection unlocks the database. The lock keeps a caller without the
+    /// key from reading the files, not from reading the memory of the
+    /// process. While the database is locked, the schema has none of the
+    /// tables of the database file.
     pub fn clone_schema(&self) -> Arc<Schema> {
         let schema = self.schema.lock();
         schema.clone()
@@ -4385,6 +4393,17 @@ impl Database {
         }
     }
 
+    /// The MVCC store of the database, or `None` when the database does not
+    /// use MVCC.
+    ///
+    /// The lock of an encrypted database does not apply to this method. A
+    /// caller without the key, for example one with a locked connection (see
+    /// [crate::Connection::is_locked]), gets the store and its rows after
+    /// another connection unlocks the database. The lock keeps a caller
+    /// without the key from reading the files, not from reading the memory
+    /// of the process. While the database is locked, it has no store.
+    /// [crate::Connection::mv_store] does not give the store to a locked
+    /// connection.
     pub fn get_mv_store(&self) -> impl Deref<Target = Option<Arc<MvStore>>> {
         self.mv_store.load()
     }
