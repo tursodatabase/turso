@@ -2972,17 +2972,28 @@ impl Connection {
         self.db.dialect_ref()
     }
 
+    /// Registers `table` in the schema of the database, as
+    /// [Database::register_internal_vtab] does, and copies that schema into
+    /// this connection. A locked connection refuses this with "file is not a
+    /// database", because the schema shows the tables of the database after
+    /// another connection unlocks it (see [Connection::is_locked]).
     pub fn register_internal_vtab<T>(&self, table: T) -> Result<String>
     where
         T: crate::vtab::InternalVirtualTable + 'static,
     {
+        self.check_unlocked()?;
         let name = self.db.register_internal_vtab(table)?;
         *self.schema.write() = self.db.clone_schema();
         self.bump_prepare_context_generation();
         Ok(name)
     }
 
+    /// Registers `table` in the schema of the database, as
+    /// [Database::register_virtual_table] does, and copies that schema into
+    /// this connection. A locked connection refuses this, as
+    /// [Connection::register_internal_vtab] does.
     pub fn register_virtual_table(&self, table: Arc<crate::VirtualTable>) -> Result<String> {
+        self.check_unlocked()?;
         let name = self.db.register_virtual_table(table)?;
         *self.schema.write() = self.db.clone_schema();
         self.bump_prepare_context_generation();
