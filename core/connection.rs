@@ -2211,6 +2211,7 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
+        self.check_unlocked()?;
         let pager = self.pager.load();
         pager.io.block(|| pager.cacheflush())
     }
@@ -2221,6 +2222,7 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
+        self.check_unlocked()?;
         // Checkpointing invalidates this connection's cursors and page cache,
         // which breaks any statement suspended mid-execution, so refuse to run
         // while statements are active — same rule as PRAGMA wal_checkpoint.
@@ -2569,6 +2571,7 @@ impl Connection {
 
     #[cfg(feature = "simulator")]
     pub fn checkpoint_for_testing(&self, mode: CheckpointMode) -> Result<CheckpointResult> {
+        self.check_unlocked()?;
         let pager = self.pager.load();
         pager
             .io
@@ -2580,6 +2583,7 @@ impl Connection {
         &self,
         upper_bound_inclusive: u64,
     ) -> Result<()> {
+        self.check_unlocked()?;
         let pager = self.pager.load();
         let proof_nbackfills =
             pager.run_checkpoint_until_post_sync_gap_for_testing(CheckpointMode::Passive {
