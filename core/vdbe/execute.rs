@@ -18987,6 +18987,9 @@ pub(super) fn op_max_pgcnt(
     Ok(InsnFunctionStepResult::Step)
 }
 
+/// The state of `PRAGMA hexkey = ...` while it unlocks a locked connection.
+pub(super) type OpSetEncryptionState = Option<Box<crate::connection::UnlockConnectionState>>;
+
 pub(super) fn op_set_encryption(
     _program: &Program,
     state: &mut ProgramState,
@@ -18995,9 +18998,22 @@ pub(super) fn op_set_encryption(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(SetEncryption { setting }, insn);
-    connection.set_encryption_pragma(setting.clone())?;
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
+    // The connection gives the statement no pager to use: an unlock replaces
+    // the pager of the connection.
+    match connection.run_encryption_pragma(setting, state.active_op_state.set_encryption()) {
+        Ok(IOResult::Done(unlocked)) => {
+            state.active_op_state.clear();
+            state.unlocked_connection = unlocked;
+            state.pc += 1;
+            Ok(InsnFunctionStepResult::Step)
+        }
+        Ok(IOResult::IO(io)) => Ok(state.suspend_on_io(io)),
+        Err(err) => {
+            // This drops an unlock in progress, which undoes it.
+            state.active_op_state.clear();
+            Err(err)
+        }
+    }
 }
 
 /// State machine for PRAGMA journal_mode changes
