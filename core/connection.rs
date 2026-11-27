@@ -4643,11 +4643,7 @@ impl Connection {
     /// active statements checked: the running PRAGMA is one of them, and a
     /// PRAGMA that is prepared again when it starts to run is one as well.
     fn check_new_database_encryption(&self, running: bool) -> Result<()> {
-        if self.encryption_pragmas_disabled.load(Ordering::Acquire) {
-            return Err(encryption_pragma_refused(
-                "this connection does not accept them",
-            ));
-        }
+        self.check_encryption_pragmas_enabled()?;
         let pager = self.pager.load();
         if !pager.is_encryption_enabled() {
             return Err(LimboError::InvalidArgument(
@@ -4681,6 +4677,18 @@ impl Connection {
             return Err(encryption_pragma_refused("another statement is running"));
         }
         pager.check_can_encrypt_new_database()
+    }
+
+    /// Refuses `PRAGMA cipher = ...` and `PRAGMA hexkey = ...` on a
+    /// connection that [Connection::disable_encryption_pragmas] disabled them
+    /// on.
+    fn check_encryption_pragmas_enabled(&self) -> Result<()> {
+        if self.encryption_pragmas_disabled.load(Ordering::Acquire) {
+            return Err(encryption_pragma_refused(
+                "this connection does not accept them",
+            ));
+        }
+        Ok(())
     }
 
     /// Refuses a statement while `PRAGMA cipher` or `PRAGMA hexkey` waits for
