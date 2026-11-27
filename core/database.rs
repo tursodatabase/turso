@@ -780,6 +780,16 @@ impl OpenDbAsyncState {
         }
         self.header_validation_state = HeaderValidationState::default();
     }
+
+    /// The state of the open steps that unlock `db`, a database that an open
+    /// without a key left locked. `key` decrypted page 1 of `db`.
+    fn for_unlock(db: Arc<Database>, key: EncryptionKey) -> Self {
+        let mut state = Self::new();
+        state.phase = OpenDbAsyncPhase::ValidatingHeader;
+        state.db = Some(db);
+        state.encryption_key = Some(key);
+        state
+    }
 }
 
 /// The right of one caller to run the open steps of a locked database.
@@ -1908,10 +1918,13 @@ impl Database {
                 }
 
                 OpenDbAsyncPhase::ValidatingHeader => {
-                    let db = state
-                        .building_db
-                        .as_ref()
-                        .expect("building_db must be set in Init phase");
+                    // An unlock validates the locked database, which is in an
+                    // `Arc` already.
+                    let db: &Database = match (&state.building_db, &state.db) {
+                        (Some(db), _) => db,
+                        (None, Some(db)) => db,
+                        (None, None) => unreachable!("an open has a database to validate"),
+                    };
                     let mut hv_state = std::mem::take(&mut state.header_validation_state);
                     let result = db.header_validation(
                         &mut hv_state,
@@ -1922,10 +1935,11 @@ impl Database {
                     let pager = return_if_io!(result);
                     db.validate_requested_page_size(state.requested_page_size)?;
 
-                    let db = state
-                        .building_db
-                        .take()
-                        .expect("building_db must be set in Init phase");
+                    let unlocking = state.building_db.is_none();
+                    let db = match state.building_db.take() {
+                        Some(db) => Arc::new(db),
+                        None => state.db.take().expect("an unlock runs on a database"),
+                    };
 
                     #[cfg(debug_assertions)]
                     {
@@ -1937,8 +1951,6 @@ impl Database {
                             "Either WAL or MVStore must be enabled"
                         );
                     }
-                    // Wrap db in Arc before connecting
-                    let db = Arc::new(db);
 
                     // Check: https://github.com/tursodatabase/turso/pull/1761#discussion_r2154013123
                     let conn = db._connect(
