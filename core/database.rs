@@ -2982,6 +2982,24 @@ impl Database {
                         .opts
                         .as_ref()
                         .expect("initial connect options are set");
+                    if self.connects_locked(opts.encryption_key.as_ref(), opts.page_codec.as_ref())
+                    {
+                        // A locked connection reads nothing, so it has no
+                        // stats to load.
+                        let opts = state.opts.take().expect("initial connect options are set");
+                        let conn = self._connect(
+                            opts,
+                            ConnectionContext::default(),
+                            false,
+                            None,
+                            StatsRefresh::Deferred,
+                        )?;
+                        *state = ConnectAsyncState::default();
+                        return Ok(IOResult::Done(conn));
+                    }
+                    if opts.encryption_key.is_some() && self.is_locked() {
+                        return Err(locked_database_refuses_keyed_open().into());
+                    }
                     let pager = return_if_io!(self._init_nonblock(
                         &mut state.init,
                         opts.encryption_key.as_ref(),
@@ -3045,6 +3063,12 @@ impl Database {
         let pager = if let Some(pager) = pager {
             pager
         } else {
+            if self.connects_locked(encryption_key.as_ref(), page_codec.as_ref()) {
+                return self.connect_locked(&opts.role, context);
+            }
+            if encryption_key.is_some() && self.is_locked() {
+                return Err(locked_database_refuses_keyed_open());
+            }
             // Pass encryption key to _init so it can set up encryption context
             // before reading page 1. This is required for reopening encrypted databases.
             Arc::new(self._init(encryption_key.as_ref(), page_codec.clone())?)
@@ -3086,6 +3110,60 @@ impl Database {
                 "role \"{name}\" does not exist"
             ))),
         }
+    }
+
+    /// Returns true when a connection with `encryption_key` and `page_codec`
+    /// is locked: it has no key for this encrypted database.
+    fn connects_locked(
+        &self,
+        encryption_key: Option<&EncryptionKey>,
+        page_codec: Option<&Arc<dyn PageCodec>>,
+    ) -> bool {
+        encryption_key.is_none()
+            && page_codec.is_none()
+            && self.encryption_cipher() != CipherMode::None
+    }
+
+    /// Creates a connection without a key to this encrypted database. The
+    /// connection is locked: it refuses every statement except
+    /// `PRAGMA cipher` and `PRAGMA hexkey`, and its pager refuses all I/O.
+    /// It does not see the schema that another connection loaded.
+    fn connect_locked(
+        self: &Arc<Database>,
+        role: &SessionRole,
+        context: ConnectionContext,
+    ) -> Result<Arc<Connection>> {
+        // The roles are stored in the encrypted database.
+        if !matches!(role, SessionRole::Superuser) {
+            return Err(LimboError::InvalidArgument(
+                "a connection without the encryption key of the database cannot use a named role"
+                    .into(),
+            ));
+        }
+        let pager = Pager::new(
+            self.db_file.clone(),
+            None,
+            self.io.clone(),
+            PageCache::default(),
+            self.buffer_pool.clone(),
+            self.pager_state.clone(),
+        )?;
+        pager.enable_encryption(self.opts.enable_encryption);
+        turso_assert!(
+            !pager.is_authenticated(),
+            "a pager without a key cannot read an encrypted database"
+        );
+        let schema = Arc::new(self.new_schema()?);
+        self.build_connection(
+            RoleId::SUPERUSER,
+            false,
+            Arc::new(pager),
+            None,
+            storage::sqlite3_ondisk::CacheSize::DEFAULT,
+            context,
+            schema,
+            true,
+        )
     }
 
     /// Create a connection and run the blocking connect-time stats refresh.
