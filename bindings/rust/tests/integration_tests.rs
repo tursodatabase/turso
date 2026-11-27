@@ -812,13 +812,18 @@ async fn test_encryption() {
         assert!(result.is_err(), "Opening with wrong key should fail");
     }
 
-    // 5. Verify opening without encryption fails
+    // 5. Verify opening without encryption gives a locked connection, which
+    //    reads nothing until it gives the key
     {
-        let builder = Builder::new_local(db_file).experimental_encryption(true);
-        let result = builder.build().await;
+        let db = Builder::new_local(db_file)
+            .experimental_encryption(true)
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
         assert!(
-            result.is_err(),
-            "Opening encrypted database without key should fail"
+            conn.query("SELECT * FROM test", ()).await.is_err(),
+            "a connection without a key read the encrypted database"
         );
     }
 }
@@ -850,9 +855,11 @@ async fn test_encryption_with_pragmas() {
         conn.execute("INSERT INTO test VALUES ('secret_data')", ())
             .await
             .unwrap();
-        // The database object has no key, so it cannot make another
-        // connection to the encrypted database.
-        assert!(db.connect().is_err());
+        // The database object has no key for a new connection, so a second
+        // connection is locked.
+        let locked = db.connect().unwrap();
+        assert!(locked.query("SELECT value FROM test", ()).await.is_err());
+        drop(locked);
         let mut rows = conn
             .query("PRAGMA wal_checkpoint(TRUNCATE)", ())
             .await
@@ -865,12 +872,17 @@ async fn test_encryption_with_pragmas() {
     assert!(content.starts_with(b"Turso"));
     assert!(!content.windows(11).any(|w| w == b"secret_data"));
 
-    // 3. An open without the cipher and key fails, and an open with them reads
+    // 3. An open without the cipher and key gives locked connections, which
+    // read nothing. An open with them reads.
     let keyless = Builder::new_local(db_file)
         .experimental_encryption(true)
         .build()
-        .await;
-    assert!(keyless.is_err());
+        .await
+        .unwrap();
+    let locked = keyless.connect().unwrap();
+    assert!(locked.query("SELECT value FROM test", ()).await.is_err());
+    drop(locked);
+    drop(keyless);
     let db = Builder::new_local(db_file)
         .experimental_encryption(true)
         .with_encryption(EncryptionOpts {
