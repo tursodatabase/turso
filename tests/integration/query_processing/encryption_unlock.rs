@@ -304,3 +304,56 @@ fn open_or_connect_with_the_key_unlocks_a_locked_database() {
         assert_eq!(values(&waiting), expected(&["keyed"]));
     }
 }
+
+/// The open without a key does not recover the WAL: the frames are read
+/// after the unlock, and the WAL is not changed while the database is
+/// locked.
+#[test]
+fn wal_frames_are_read_after_the_unlock() {
+    let env = Env::new();
+    create_encrypted(|| env.open_keyed(KEY), false);
+    let wal = std::fs::read(env.path_of("test.db-wal")).unwrap();
+    assert!(wal.len() > 32, "the rows must be in WAL frames");
+
+    let db = env.open().unwrap();
+    let conn = connect(&db, None).unwrap();
+    assert_locked(&conn);
+    assert_eq!(std::fs::read(env.path_of("test.db-wal")).unwrap(), wal);
+    conn.execute(key_sql(KEY)).unwrap();
+    assert_eq!(values(&conn), expected(&[]));
+}
+
+#[test]
+fn mvcc_database_unlocks_and_replays_its_log() {
+    let env = Env::new();
+    {
+        let db = env.open_keyed(KEY).unwrap();
+        let conn = connect(&db, Some(KEY)).unwrap();
+        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        conn.execute("CREATE TABLE t(v TEXT)").unwrap();
+        for row in ROWS {
+            conn.execute(format!("INSERT INTO t VALUES ('{row}')"))
+                .unwrap();
+        }
+        // Dropped without `close`: the rows stay in the logical log.
+    }
+    let log = std::fs::read(env.path_of("test.db-log")).unwrap();
+    assert!(!log.is_empty(), "the rows must be in the logical log");
+
+    let db = env.open().unwrap();
+    let conn = connect(&db, None).unwrap();
+    assert_locked(&conn);
+    assert_eq!(std::fs::read(env.path_of("test.db-log")).unwrap(), log);
+    conn.execute(key_sql(KEY)).unwrap();
+    assert_eq!(values(&conn), expected(&[]));
+    let mode: Vec<(String,)> = conn.exec_rows("PRAGMA journal_mode");
+    assert_eq!(mode, [("mvcc".to_string(),)]);
+    conn.execute("INSERT INTO t VALUES ('after unlock')")
+        .unwrap();
+    conn.close().unwrap();
+    drop(db);
+
+    let db = env.open_keyed(KEY).unwrap();
+    let conn = connect(&db, Some(KEY)).unwrap();
+    assert_eq!(values(&conn), expected(&["after unlock"]));
+}
