@@ -3131,12 +3131,40 @@ impl Database {
                 "connection pager has not completed authentication".into(),
             ));
         }
+        let schema = self.schema.lock().clone();
+        self.build_connection(
+            role,
+            is_mvcc_bootstrap_connection,
+            pager,
+            encryption_key,
+            default_cache_size,
+            context,
+            schema,
+            false,
+        )
+    }
+
+    /// Builds the `Connection` object for [Self::new_connection] and
+    /// [Self::connect_locked]. `locked` is true for a connection without the
+    /// key of an encrypted database.
+    #[allow(clippy::too_many_arguments)]
+    fn build_connection(
+        self: &Arc<Database>,
+        role: RoleId,
+        is_mvcc_bootstrap_connection: bool,
+        pager: Arc<Pager>,
+        encryption_key: Option<EncryptionKey>,
+        default_cache_size: i32,
+        context: ConnectionContext,
+        schema: Arc<Schema>,
+        locked: bool,
+    ) -> Result<Arc<Connection>> {
         let conn = Arc::new(Connection {
             db: self.clone(),
             context: context.value,
             hooks: context.hooks,
             pager: ArcSwap::new(pager),
-            schema: RwLock::new(self.schema.lock().clone()),
+            schema: RwLock::new(schema),
             database_schemas: RwLock::new(HashMap::default()),
             auto_commit: AtomicBool::new(true),
             explicit_transaction_start: RwLock::new(None),
@@ -3193,6 +3221,7 @@ impl Database {
             pending_encryption: Mutex::new(None),
             encryption_setup_pending: AtomicBool::new(false),
             encryption_pragmas_disabled: AtomicBool::new(false),
+            locked: AtomicBool::new(locked),
             sync_mode: AtomicSyncMode::new(SyncMode::Full),
             temp_store: AtomicTempStore::new(TempStore::Default),
             data_sync_retry: AtomicBool::new(false),
