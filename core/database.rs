@@ -410,6 +410,11 @@ fn new_header_read_completion(buf: Arc<Buffer>) -> Completion {
 pub enum OpenDbAsyncPhase {
     #[default]
     Init,
+    /// Reads the header of an existing database that is opened without a key
+    /// while the encryption feature is on. The header of an encrypted
+    /// database stops the open here: the database is locked, and the other
+    /// phases run when a key unlocks it.
+    CheckingEncryption,
     /// Drives `Database::header_validation` (header validation + WAL recovery)
     /// as a sub state machine so WAL recovery on open does not block.
     ValidatingHeader,
@@ -696,6 +701,8 @@ pub struct OpenDbAsyncState {
     /// The database being built, held across the ValidatingHeader phase yields
     /// before it is wrapped in an `Arc`.
     building_db: Option<Database>,
+    /// The header read of `CheckingEncryption`, held across its yield.
+    encryption_header: DbHeaderReadState,
     requested_page_size: Option<PageSize>,
     /// Sub state machine for `header_validation`, driven in ValidatingHeader.
     header_validation_state: HeaderValidationState,
@@ -731,6 +738,7 @@ impl OpenDbAsyncState {
             schema_guard: None,
             registry_key: None,
             building_db: None,
+            encryption_header: DbHeaderReadState::default(),
             requested_page_size: None,
             header_validation_state: HeaderValidationState::default(),
             mvcc_bootstrap_conn: None,
@@ -765,6 +773,7 @@ impl OpenDbAsyncState {
         self.pager = None;
         self.db = None;
         self.building_db = None;
+        self.encryption_header = DbHeaderReadState::default();
         self.encryption_key = None;
         if let HeaderValidationState::Start { init, .. } = &mut self.header_validation_state {
             init.cancel();
@@ -1766,10 +1775,41 @@ impl Database {
                     // machine in the ValidatingHeader phase so it can yield
                     // through IO instead of blocking. Stash the owned db and
                     // the parsed key for that phase.
+                    // Without a key, an existing database can be encrypted. Read
+                    // its header before any step that needs the key.
+                    let may_be_locked = encryption_key.is_none()
+                        && options.page_codec.is_none()
+                        && options.db_opts.enable_encryption
+                        && db.initialized();
                     state.building_db = Some(db);
                     state.encryption_key = encryption_key;
                     state.header_validation_state = HeaderValidationState::default();
-                    state.phase = OpenDbAsyncPhase::ValidatingHeader;
+                    state.phase = if may_be_locked {
+                        state.encryption_header = DbHeaderReadState::default();
+                        OpenDbAsyncPhase::CheckingEncryption
+                    } else {
+                        OpenDbAsyncPhase::ValidatingHeader
+                    };
+                }
+
+                OpenDbAsyncPhase::CheckingEncryption => {
+                    let db = state
+                        .building_db
+                        .as_ref()
+                        .expect("building_db must be set in Init phase");
+                    let header = return_if_io!(db.read_db_header_buf(&mut state.encryption_header));
+                    if !db.lock_if_encrypted(&header)? {
+                        state.phase = OpenDbAsyncPhase::ValidatingHeader;
+                        continue;
+                    }
+                    let db = state
+                        .building_db
+                        .take()
+                        .expect("building_db must be set in Init phase");
+                    db.validate_requested_page_size(state.requested_page_size)?;
+                    state.phase = OpenDbAsyncPhase::Done;
+                    state.clear_open_resources();
+                    return Ok(IOResult::Done(Arc::new(db)));
                 }
 
                 OpenDbAsyncPhase::ValidatingHeader => {
