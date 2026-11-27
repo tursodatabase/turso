@@ -906,3 +906,85 @@ fn only_a_pragma_hexkey_that_runs_unlocks() {
     prepared.run_ignore_rows().unwrap();
     assert_eq!(values(&conn), expected(&[]));
 }
+
+/// The unlock loads the ANALYZE stats, as a connection with the key does,
+/// and leaves no transaction open, so a write after it is committed.
+#[test]
+fn unlock_with_analyze_stats() {
+    unlock_with_analyze_stats_in(false);
+}
+
+/// In MVCC mode, a stats read that ran inside `PRAGMA hexkey` left its
+/// transaction open: the writes after the unlock returned Ok and were lost
+/// at close.
+#[test]
+fn mvcc_unlock_with_analyze_stats() {
+    unlock_with_analyze_stats_in(true);
+}
+
+/// Unlocks a database that has ANALYZE stats, once with an I/O that
+/// completes each request when it is submitted, and once with an I/O that
+/// completes it later. The stats are read after `PRAGMA hexkey` ends, as
+/// after ANALYZE.
+fn unlock_with_analyze_stats_in(mvcc: bool) {
+    for late_io in [false, true] {
+        let platform: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+        let env = if late_io {
+            Env::with_io(Arc::new(QueuedIo::new_with_io(platform)))
+        } else {
+            Env::with_io(platform)
+        };
+        {
+            let db = env.open_keyed(KEY).unwrap();
+            let conn = connect(&db, Some(KEY)).unwrap();
+            if mvcc {
+                conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+            }
+            conn.execute("CREATE TABLE t(v TEXT)").unwrap();
+            conn.execute("CREATE INDEX t_v ON t(v)").unwrap();
+            for row in ROWS {
+                conn.execute(format!("INSERT INTO t VALUES ('{row}')"))
+                    .unwrap();
+            }
+            conn.execute("ANALYZE").unwrap();
+            conn.close().unwrap();
+        }
+        let db = env.open().unwrap();
+        let conn = connect(&db, None).unwrap();
+        assert_locked(&conn);
+        conn.execute(key_sql(KEY)).unwrap();
+        let row_count = conn
+            .current_schema()
+            .analyze_stats
+            .table_stats(NamespaceId::ROOT, "t")
+            .and_then(|stats| stats.row_count);
+        assert_eq!(row_count, Some(ROWS.len() as u64), "late_io={late_io}");
+
+        conn.execute("INSERT INTO t VALUES ('after unlock')")
+            .unwrap();
+        let other = connect(&db, Some(KEY)).unwrap();
+        assert_eq!(
+            values(&other),
+            expected(&["after unlock"]),
+            "late_io={late_io}"
+        );
+        assert_eq!(
+            conn.get_tx_state(),
+            TransactionState::None,
+            "late_io={late_io}"
+        );
+        let rows: Vec<(String,)> = conn.exec_rows("SELECT v FROM t WHERE v = 'second secret'");
+        assert_eq!(rows, [("second secret".to_string(),)]);
+        other.close().unwrap();
+        conn.close().unwrap();
+        drop(db);
+
+        let db = env.open_keyed(KEY).unwrap();
+        let conn = connect(&db, Some(KEY)).unwrap();
+        assert_eq!(
+            values(&conn),
+            expected(&["after unlock"]),
+            "late_io={late_io}"
+        );
+    }
+}
