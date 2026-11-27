@@ -1223,6 +1223,9 @@ impl Statement {
     fn reprepare(&mut self) -> Result<()> {
         tracing::trace!("repreparing statement");
         let conn = self.connection.clone();
+        // `PRAGMA hexkey` replaces the pager of a locked connection, so a
+        // statement prepared before it takes the new pager.
+        self.pager = conn.pager.load().clone();
         if conn.get_auto_commit() && !conn.schema_reparse_in_progress() {
             conn.maybe_reparse_schema()?;
         }
