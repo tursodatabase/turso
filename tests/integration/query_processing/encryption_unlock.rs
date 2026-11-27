@@ -228,3 +228,42 @@ fn pragma_cipher_must_name_the_cipher_of_the_header() {
     assert!(conn.execute("PRAGMA cipher = 'aes256gcm'").is_err());
     assert_eq!(values(&conn), expected(&[]));
 }
+
+/// The key is per connection, as in SQLCipher without shared cache: a
+/// connection without a key is locked, also after another connection
+/// unlocked the database.
+#[test]
+fn each_connection_gives_its_own_key() {
+    let env = Env::new();
+    create_encrypted(|| env.open_keyed(KEY), true);
+    let db = env.open().unwrap();
+    let early = connect(&db, None).unwrap();
+    let first = connect(&db, None).unwrap();
+    first.execute(key_sql(KEY)).unwrap();
+    assert_eq!(values(&first), expected(&[]));
+
+    assert_locked(&early);
+    let late = connect(&db, None).unwrap();
+    assert_locked(&late);
+    // A locked connection does not see the schema that another connection
+    // loaded.
+    assert!(late
+        .current_schema()
+        .get_table(turso_core::NamespaceId::ROOT, "t")
+        .is_none());
+
+    let error = late.execute(key_sql(OTHER_KEY)).unwrap_err().to_string();
+    assert!(error.contains("Decryption failed for page=1"), "{error}");
+    assert_locked(&late);
+    late.execute(key_sql(KEY)).unwrap();
+    early.execute(key_sql(KEY)).unwrap();
+    first.execute("INSERT INTO t VALUES ('shared')").unwrap();
+    assert_eq!(values(&late), expected(&["shared"]));
+    assert_eq!(values(&early), expected(&["shared"]));
+
+    // The same key again changes nothing; another key is refused.
+    late.execute(key_sql(KEY)).unwrap();
+    let error = late.execute(key_sql(OTHER_KEY)).unwrap_err().to_string();
+    assert!(error.contains("already encrypted"), "{error}");
+    assert_eq!(values(&late), expected(&["shared"]));
+}
