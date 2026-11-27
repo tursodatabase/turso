@@ -834,6 +834,11 @@ async fn test_encryption_with_pragmas() {
     let db_file = temp_dir.path().join("test-pragma-encrypted.db");
     let db_file = db_file.to_str().unwrap();
     let hexkey = "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327";
+    let set_key = format!("PRAGMA hexkey = '{hexkey}'");
+    let encryption = EncryptionOpts {
+        hexkey: hexkey.to_string(),
+        cipher: "aegis256".to_string(),
+    };
 
     // 1. Encrypt a new database with the PRAGMAs and insert data
     {
@@ -846,9 +851,7 @@ async fn test_encryption_with_pragmas() {
         conn.execute("PRAGMA cipher = 'aegis256'", ())
             .await
             .unwrap();
-        conn.execute(&format!("PRAGMA hexkey = '{hexkey}'"), ())
-            .await
-            .unwrap();
+        conn.execute(&set_key, ()).await.unwrap();
         conn.execute("CREATE TABLE test (value TEXT)", ())
             .await
             .unwrap();
@@ -856,10 +859,27 @@ async fn test_encryption_with_pragmas() {
             .await
             .unwrap();
         // The database object has no key for a new connection, so a second
-        // connection is locked.
+        // connection is locked until PRAGMA hexkey gives the key. A wrong key
+        // keeps it locked.
         let locked = db.connect().unwrap();
         assert!(locked.query("SELECT value FROM test", ()).await.is_err());
-        drop(locked);
+        let wrong_key = format!("PRAGMA hexkey = '{}'", "ff".repeat(32));
+        assert!(locked.execute(&wrong_key, ()).await.is_err());
+        assert!(locked.query("SELECT value FROM test", ()).await.is_err());
+        locked.execute(&set_key, ()).await.unwrap();
+        // A second database object opened with the cipher and key gives
+        // connections that have the key.
+        let keyed = Builder::new_local(db_file)
+            .experimental_encryption(true)
+            .with_encryption(encryption.clone())
+            .build()
+            .await
+            .unwrap();
+        for other in [locked, keyed.connect().unwrap()] {
+            let mut rows = other.query("SELECT value FROM test", ()).await.unwrap();
+            let row = rows.next().await.unwrap().unwrap();
+            assert_eq!(row.get::<String>(0).unwrap(), "secret_data");
+        }
         let mut rows = conn
             .query("PRAGMA wal_checkpoint(TRUNCATE)", ())
             .await
@@ -873,7 +893,7 @@ async fn test_encryption_with_pragmas() {
     assert!(!content.windows(11).any(|w| w == b"secret_data"));
 
     // 3. An open without the cipher and key gives locked connections, which
-    // read nothing. An open with them reads.
+    // read nothing until PRAGMA hexkey. An open with them reads.
     let keyless = Builder::new_local(db_file)
         .experimental_encryption(true)
         .build()
@@ -881,14 +901,16 @@ async fn test_encryption_with_pragmas() {
         .unwrap();
     let locked = keyless.connect().unwrap();
     assert!(locked.query("SELECT value FROM test", ()).await.is_err());
+    locked.execute(&set_key, ()).await.unwrap();
+    let mut rows = locked.query("SELECT value FROM test", ()).await.unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(row.get::<String>(0).unwrap(), "secret_data");
+    drop(rows);
     drop(locked);
     drop(keyless);
     let db = Builder::new_local(db_file)
         .experimental_encryption(true)
-        .with_encryption(EncryptionOpts {
-            hexkey: hexkey.to_string(),
-            cipher: "aegis256".to_string(),
-        })
+        .with_encryption(encryption)
         .build()
         .await
         .unwrap();
