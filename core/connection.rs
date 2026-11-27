@@ -412,6 +412,34 @@ impl TriggerStack {
     }
 }
 
+/// Resumable state of `PRAGMA hexkey = ...` on a locked connection. See
+/// [Connection::unlock_nonblock].
+#[derive(Default)]
+pub(crate) struct UnlockConnectionState {
+    database: crate::database::UnlockState,
+    step: UnlockConnectionStep,
+}
+
+#[derive(Default)]
+enum UnlockConnectionStep {
+    /// Unlocks the database when it is still locked.
+    #[default]
+    Database,
+    /// Builds a pager with the key, which the sample of the database checks.
+    Pager(crate::database::InitState),
+    /// Reads the default cache size from page 1, as a new connection does,
+    /// and then unlocks the connection.
+    CacheSize(Box<Pager>),
+}
+
+impl Drop for UnlockConnectionState {
+    fn drop(&mut self) {
+        if let UnlockConnectionStep::Pager(init) = &mut self.step {
+            init.cancel();
+        }
+    }
+}
+
 /// Database connection handle.
 ///
 /// If you add a setting that affects SQL compilation or execution, call
@@ -4638,6 +4666,58 @@ impl Connection {
             _ => Err(encryption_pragma_refused(
                 "the database is already encrypted with another key",
             )),
+        }
+    }
+
+    /// Unlocks a locked connection with `key`: unlocks the database when it
+    /// is still locked, checks the key, and gives the connection a pager with
+    /// the key and the schema of the database. A wrong key returns the error
+    /// of a keyed open with that key, and the connection stays locked. While
+    /// another caller unlocks the database, it returns `LimboError::Busy`, so
+    /// that the statement does not wait for a statement that the host keeps
+    /// and does not step.
+    fn unlock_nonblock(
+        self: &Arc<Self>,
+        key: &EncryptionKey,
+        st: &mut UnlockConnectionState,
+    ) -> crate::types::IOResultOr<()> {
+        loop {
+            match &mut st.step {
+                UnlockConnectionStep::Database => {
+                    // The next step checks the key of a database that is open.
+                    if self.db.is_locked() {
+                        crate::return_if_io!(self.db.unlock_nonblock(
+                            &mut st.database,
+                            key,
+                            crate::database::OtherUnlock::Busy
+                        ));
+                    }
+                    st.step = UnlockConnectionStep::Pager(crate::database::InitState::default());
+                }
+                UnlockConnectionStep::Pager(init) => {
+                    // A key that unlocked the database left a sample, so this
+                    // checks the key without I/O, and then reads page 1.
+                    let pager = crate::return_if_io!(self.db._init_nonblock(init, Some(key), None));
+                    st.step = UnlockConnectionStep::CacheSize(Box::new(pager));
+                }
+                UnlockConnectionStep::CacheSize(pager) => {
+                    // As in `Database::_connect`, a failed read keeps the default.
+                    let cache_size =
+                        match pager.with_header(|header| header.default_page_cache_size) {
+                            Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
+                            Ok(IOResult::Done(cache_size)) => cache_size.get(),
+                            Err(_) => crate::storage::sqlite3_ondisk::CacheSize::DEFAULT,
+                        };
+                    let UnlockConnectionStep::CacheSize(pager) = std::mem::take(&mut st.step)
+                    else {
+                        unreachable!("step is CacheSize");
+                    };
+                    self.install_key(*pager, key.clone(), cache_size);
+                    // The ANALYZE stats are loaded after the statement is
+                    // done (see `ProgramState::unlocked_connection`).
+                    return Ok(IOResult::Done(()));
+                }
+            }
         }
     }
 
