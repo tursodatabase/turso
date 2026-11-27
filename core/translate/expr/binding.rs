@@ -215,14 +215,16 @@ impl SelfReference {
     /// How a message names the expression when it cannot call an SQL
     /// function, or None when it can. An index and a generated column keep
     /// the values that the function computed, which would not match a later
-    /// definition of it. A policy is checked as it is stored, not as the
-    /// expression that takes the place of a call. A CHECK constraint
-    /// computes the function again for each row that it checks.
+    /// definition of it. A CHECK constraint and a policy compute the
+    /// function again for each row that they check.
     fn place_without_sql_functions(self) -> Option<&'static str> {
-        if self == SelfReference::Check {
-            return None;
-        }
-        Some(self.schema_expr_kind().map_or("a policy", pure_call_place))
+        let kind = match self {
+            SelfReference::Check | SelfReference::RowSecurityPolicy => return None,
+            SelfReference::PartialIndexWhere => ast::SchemaExprKind::PartialIndexWhere,
+            SelfReference::IndexExpression => ast::SchemaExprKind::IndexExpression,
+            SelfReference::GeneratedColumn => ast::SchemaExprKind::GeneratedColumn,
+        };
+        Some(pure_call_place(kind))
     }
 }
 

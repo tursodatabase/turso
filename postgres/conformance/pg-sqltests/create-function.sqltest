@@ -2122,7 +2122,6 @@ expect @tursopg {
     8
 }
 
-@compat-gap "syntax:create-policy"
 test policy-that-calls-a-sql-function {
     CREATE TABLE docs (id int PRIMARY KEY, owner int);
     CREATE FUNCTION me() RETURNS int LANGUAGE sql STABLE AS $$ SELECT 2 $$;
@@ -2133,16 +2132,42 @@ test policy-that-calls-a-sql-function {
 expect {
     p
 }
-@sqlstate 0A000
-expect @tursopg error {
-    function public.me is not supported in a policy
+
+# A policy keeps its call, so replacing the function changes the policy, also
+# when the policy calls the function in a subquery.
+test policy-whose-function-is-replaced {
+    CREATE FUNCTION me() RETURNS int LANGUAGE sql STABLE AS $$ SELECT 2 $$;
+    CREATE TABLE docs (id int PRIMARY KEY, owner int);
+    INSERT INTO docs VALUES (1, 1), (2, 2);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON docs USING (owner = (SELECT me()));
+    CREATE ROLE replaced_function_reader;
+    GRANT SELECT ON docs TO replaced_function_reader;
+    CREATE OR REPLACE FUNCTION me() RETURNS int LANGUAGE sql STABLE AS $$ SELECT 1 $$;
+    SET ROLE replaced_function_reader;
+    SELECT id FROM docs;
+}
+expect {
+    1
+}
+
+test drop-function-that-a-policy-calls-errors {
+    CREATE TABLE docs (id int PRIMARY KEY, owner int);
+    CREATE FUNCTION me() RETURNS int LANGUAGE sql STABLE AS $$ SELECT 2 $$;
+    CREATE POLICY p ON docs USING (owner = me());
+    DROP FUNCTION me();
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop function me\(\) because other objects depend on it
 }
 
 # CREATE POLICY accepts auth.uid() while it is tursopg's built-in function.
-# A function created later with that name is not compiled into the policy.
+# A function created later with that name takes its place in the policy.
 @skip-if postgres "PostgreSQL has no built-in auth.uid()"
-test policy-whose-built-in-function-a-sql-function-replaces-errors {
+test policy-whose-built-in-function-a-sql-function-replaces {
     CREATE TABLE p (a uuid);
+    INSERT INTO p VALUES ('00000000-0000-0000-0000-000000000001'), ('00000000-0000-0000-0000-000000000002');
     ALTER TABLE p ENABLE ROW LEVEL SECURITY;
     CREATE POLICY p0 ON p USING (a = auth.uid());
     CREATE ROLE r;
@@ -2153,9 +2178,8 @@ test policy-whose-built-in-function-a-sql-function-replaces-errors {
     SET ROLE r;
     SELECT * FROM p;
 }
-@sqlstate 0A000
-expect error {
-    function auth.uid is not supported in a policy
+expect {
+    00000000-0000-0000-0000-000000000002
 }
 
 # tursopg compiles a call as the body with the arguments in place of the

@@ -158,9 +158,12 @@ NULL` constraint.
 
 Policies cannot use subqueries with `FROM`, parameters, aggregate or window
 functions, or generated columns that are computed when they are read. A
-column that a policy uses cannot be renamed, dropped or changed, unlike in
-PostgreSQL, which renames it in the policy too. Renaming the table keeps its
-policies, and dropping the table drops them.
+policy can call a function made with `CREATE FUNCTION`. The policy keeps
+the call, so `CREATE OR REPLACE FUNCTION` changes what the policy lets
+through, as in PostgreSQL, and `DROP FUNCTION` fails while a policy calls
+the function. A column that a policy uses cannot be renamed, dropped or
+changed, unlike in PostgreSQL, which renames it in the policy too. Renaming
+the table keeps its policies, and dropping the table drops them.
 
 A policy whose expression is nested too deeply, such as a hundred conditions
 joined with `OR`, is rejected; write it with `IN` instead.
@@ -301,10 +304,8 @@ SQLSTATE `0A000`:
   `left(a, b)`, in any schema. PostgreSQL creates the function, and a call
   chooses between the two functions by the types of the arguments.
 - A call of a function in an index expression, in the `WHERE` clause of a
-  partial index, in a generated column, in a policy, or in the `CHECK` or
-  `DEFAULT` of a domain. A policy that calls a built-in function, such as
-  `auth.uid()`, before a function of that name is created fails when a
-  statement uses it.
+  partial index, in a generated column, or in the `CHECK` or `DEFAULT` of a
+  domain.
 - `RETURNS SETOF`, `RETURNS TABLE`, `RETURNS void`, and `OUT`, `INOUT`,
   `VARIADIC` and polymorphic (`anyelement`) parameters, and defaults for
   parameters.

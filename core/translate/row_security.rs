@@ -14,6 +14,7 @@
 use std::sync::Arc;
 
 use crate::ast::{self, TableInternalId};
+use crate::translate::catalog::AggregateClauses;
 
 use crate::{
     bail_parse_error,
@@ -839,27 +840,33 @@ fn prepare_policy_expr(
             ast::Expr::FunctionCall {
                 name,
                 args,
-                distinctness: _distinctness,
+                distinctness,
                 order_by,
-                within_group: _within_group,
+                within_group,
                 filter_over,
                 schema_expr: _schema_expr,
             } => {
-                // The checks here are of the condition as it is stored. The
-                // expression that takes the place of a call is not checked.
-                resolver
+                let clauses =
+                    AggregateClauses::new(distinctness, order_by, within_group, filter_over);
+                // The policy keeps a call of an SQL function: a statement
+                // that applies the policy inlines it with the function's
+                // definition at that time.
+                let inlines = resolver
                     .catalog
-                    .refuse_sql_function_call(name.as_str(), args.len(), "a policy")?;
-                check_policy_function(name.as_str(), args.len(), resolver)?;
-                // Reject FILTER, OVER and ORDER BY on a scalar function now. Otherwise
-                // CREATE POLICY succeeds and every later statement on the table fails.
-                validate_function_tail(
-                    name.as_str(),
-                    args.len(),
-                    filter_over,
-                    !order_by.is_empty(),
-                    &resolver.catalog,
-                )?;
+                    .inline_function_call(name.as_str(), args, clauses)?
+                    .is_some();
+                if !inlines {
+                    check_policy_function(name.as_str(), args.len(), resolver)?;
+                    // Reject FILTER, OVER and ORDER BY on a scalar function now. Otherwise
+                    // CREATE POLICY succeeds and every later statement on the table fails.
+                    validate_function_tail(
+                        name.as_str(),
+                        args.len(),
+                        filter_over,
+                        !order_by.is_empty(),
+                        &resolver.catalog,
+                    )?;
+                }
             }
             ast::Expr::FunctionCallStar {
                 name,
