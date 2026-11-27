@@ -884,3 +884,25 @@ fn attach_with_the_key_unlocks_a_locked_database() {
         assert_eq!(values(&waiting), expected(&["attached"]));
     }
 }
+
+/// `EXPLAIN PRAGMA hexkey` and a prepared `PRAGMA hexkey` that does not run
+/// do not unlock the connection. A statement prepared while the connection
+/// was locked runs with the key after the unlock.
+#[test]
+fn only_a_pragma_hexkey_that_runs_unlocks() {
+    let env = Env::new();
+    create_encrypted(|| env.open_keyed(KEY), true);
+    let db = env.open().unwrap();
+    let conn = connect(&db, None).unwrap();
+    conn.prepare(format!("EXPLAIN {}", key_sql(KEY)))
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    drop(conn.prepare(key_sql(KEY)).unwrap());
+    assert_locked(&conn);
+
+    let mut prepared = conn.prepare(key_sql(KEY)).unwrap();
+    conn.execute(key_sql(KEY)).unwrap();
+    prepared.run_ignore_rows().unwrap();
+    assert_eq!(values(&conn), expected(&[]));
+}
