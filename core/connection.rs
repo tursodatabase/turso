@@ -4621,7 +4621,55 @@ impl Connection {
                 "an attached database takes its key from the ATTACH URI",
             ));
         }
+        if self.db.encryption_cipher() != CipherMode::None {
+            return self.check_encryption_pragmas_enabled();
+        }
         self.check_new_database_encryption(false)
+    }
+
+    /// Runs `PRAGMA cipher = ...` or `PRAGMA hexkey = ...` on the main
+    /// database.
+    ///
+    /// On a plaintext database, the values can make a new, empty database
+    /// encrypted (see [Connection::set_encryption_pragma]). On an encrypted
+    /// database, `PRAGMA cipher` must name its cipher, and `PRAGMA hexkey`
+    /// unlocks a locked connection (see [Connection::unlock_nonblock]). On a
+    /// connection that has its key, the same key changes nothing, and
+    /// another key is an error. `st` keeps an unlock across its I/O.
+    ///
+    /// Returns true when the PRAGMA unlocked the connection. The statement
+    /// then loads the ANALYZE stats after it is done.
+    pub(crate) fn run_encryption_pragma(
+        self: &Arc<Self>,
+        setting: &EncryptionSetting,
+        st: &mut Option<Box<UnlockConnectionState>>,
+    ) -> crate::types::IOResultOr<bool> {
+        if self.db.encryption_cipher() == CipherMode::None {
+            self.set_encryption_pragma(setting.clone())?;
+            return Ok(IOResult::Done(false));
+        }
+        if st.is_none() {
+            self.check_encryption_pragmas_enabled()?;
+            self.check_encryption_setting(setting)?;
+        }
+        // A cipher, and the key of a connection that has its key, need only
+        // the checks.
+        let EncryptionSetting::Key(key) = setting else {
+            return Ok(IOResult::Done(false));
+        };
+        if !self.is_locked() {
+            return Ok(IOResult::Done(false));
+        }
+        // The unlock gives the connection another pager.
+        if st.is_none() && self.n_active_root_statements.load(Ordering::SeqCst) > 1 {
+            return Err(LimboError::InvalidArgument(
+                "PRAGMA hexkey cannot unlock the connection while another statement runs".into(),
+            )
+            .into());
+        }
+        let st = st.get_or_insert_with(Default::default);
+        crate::return_if_io!(self.unlock_nonblock(key, st));
+        Ok(IOResult::Done(true))
     }
 
     /// Checks the value of `PRAGMA cipher = ...` or `PRAGMA hexkey = ...` on

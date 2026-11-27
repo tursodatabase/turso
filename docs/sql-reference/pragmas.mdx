@@ -822,7 +822,7 @@ CDC respects transaction boundaries. Changes are only recorded when a transactio
 
 ### cipher
 
-Sets the cipher of a new, empty database, or reports the cipher of an encrypted database:
+Sets the cipher of a new, empty database, checks the cipher of an encrypted database, or reports the cipher of an encrypted database:
 
 ```sql
 PRAGMA cipher = 'aegis256';
@@ -831,7 +831,7 @@ PRAGMA cipher;
 -- aegis256
 ```
 
-The read form returns no row until the database is encrypted. An assignment works only on a new, empty database, together with [`PRAGMA hexkey`](#hexkey). To encrypt a database when you open it, give the cipher and key in the open options or the database URI. A database that has pages in plaintext cannot become encrypted.
+The read form returns no row for a plaintext database. On an encrypted database it returns the cipher, also on a [locked connection](#unlock-an-encrypted-database), which reads the cipher from the header of the database. On a new, empty database, an assignment sets the cipher together with [`PRAGMA hexkey`](#hexkey). On an encrypted database, an assignment only checks the value: a cipher that is not the cipher of the database returns an error and changes nothing. To encrypt a database when you open it, give the cipher and key in the open options or the database URI. A database that has pages in plaintext cannot become encrypted.
 
 Supported ciphers:
 
@@ -848,7 +848,7 @@ Supported ciphers:
 
 ### hexkey
 
-Sets the encryption key of a new, empty database as a hexadecimal string, or reports whether the current connection has a key. The read form never returns key material:
+Sets the encryption key of a new, empty database as a hexadecimal string, [unlocks](#unlock-an-encrypted-database) a connection to an encrypted database that has no key, or reports whether the current connection has a key. The read form never returns key material:
 
 ```sql
 PRAGMA hexkey = '2d7a30108d3eb3e45c90a732041fe54778bdcf707c76749fab7da335d1b39c1d';
@@ -856,6 +856,28 @@ PRAGMA hexkey = '2d7a30108d3eb3e45c90a732041fe54778bdcf707c76749fab7da335d1b39c1
 PRAGMA hexkey;
 -- encryption key is set for this session
 ```
+
+#### Unlock an encrypted database
+
+With the encryption feature on, an open of an existing encrypted database without a key succeeds. The open reads only the plaintext header of the file, which names the cipher, and the database is locked. A connection without a key is locked too. It refuses every statement except `PRAGMA cipher` and `PRAGMA hexkey` with the error `file is not a database`, and it reads and writes nothing. Set the key to unlock the connection:
+
+```sql
+PRAGMA hexkey = '2d7a30108d3eb3e45c90a732041fe54778bdcf707c76749fab7da335d1b39c1d';
+
+SELECT * FROM secrets;
+```
+
+`PRAGMA hexkey` checks the key when it runs. The first key that unlocks the database is checked against page 1, and then the open steps that need the key run: WAL recovery, the schema load and, for an MVCC database, the replay of its log. When another connection unlocked the database before, the key is checked without I/O. The cipher comes from the header, so `PRAGMA cipher` is not necessary. If you set it, it must be the cipher of the database.
+
+A wrong key, or a key that does not have the size of the cipher, returns an error, and the connection stays locked. You can then set the right key. The error of a wrong key is the error of an open with that key. If a step after the key check fails, for example with an I/O error, the database stays locked and a later `PRAGMA hexkey` tries again.
+
+While another connection runs these open steps, `PRAGMA hexkey` returns SQLITE_BUSY (`database is locked`) and does not wait, because the application can keep the statement of the other connection paused and not finish it. With a busy timeout, `PRAGMA hexkey` tries again until the timeout ends. A locked connection refuses `PRAGMA busy_timeout`, so set the timeout through the API of the connection, or run `PRAGMA hexkey` again. An open or a connection with the key in its options waits until the open steps end.
+
+Each connection gives its own key. A new connection without a key is locked, also after another connection unlocked the database. On a connection that has its key, `PRAGMA hexkey` with the same key does nothing, and another key returns an error. An open or a connection with the key in its options unlocks a locked database too. An `ATTACH` with the key in its URI also unlocks it. Closing a locked connection does not change the database files. A locked connection does not count as the last connection to the database: closing the last connection that has the key checkpoints the WAL, also when a locked connection is still open.
+
+With the experimental multiprocess WAL, or with a custom MVCC `DurableStorage`, an open without the key of an encrypted database returns an error: give the key in the open options.
+
+Unlike SQLCipher, `PRAGMA hexkey` takes the raw key in hexadecimal, not a passphrase, and it checks the key when it runs, not at the first read. `PRAGMA rekey` is not supported.
 
 #### Encrypt a new database with PRAGMAs
 
@@ -887,7 +909,7 @@ After the first of the two values is set, the connection refuses all other state
 
 Run `PRAGMA page_size` before the encryption PRAGMAs. After the database is encrypted, its page size and reserved bytes cannot change.
 
-After the PRAGMAs, the encryption applies to the whole database. Every other connection and every open must give the same cipher and key; an open or connection without a key is refused. The language bindings give each new connection the key of their open options, so after the PRAGMAs a binding's database object cannot make another connection: to get more connections, open the database again with the cipher and key. With a connection pool, for example Go's `database/sql`, give the cipher and key in the open options instead of the PRAGMAs. To open an existing encrypted database, give the cipher and key when you open it, for example:
+After the PRAGMAs, the encryption applies to the whole database. Every other connection and every open must give the same cipher and key; an open or connection without a key is [locked](#unlock-an-encrypted-database). The language bindings give each new connection the key of their open options, so after the PRAGMAs a binding's database object makes locked connections with `connect()`. Run `PRAGMA hexkey` on such a connection. With a connection pool, for example Go's `database/sql`, give the cipher and key in the open options instead of the PRAGMAs. To open an existing encrypted database, give the cipher and key when you open it, or open it without them and run `PRAGMA hexkey`, for example:
 
 ```shell
 tursodb --experimental-encryption "file:database.db?cipher=aegis256&hexkey=YOUR_HEX_KEY"
@@ -895,7 +917,7 @@ tursodb --experimental-encryption "file:database.db?cipher=aegis256&hexkey=YOUR_
 
 A key in a URI or a SQL statement can be seen in process arguments, application logs, and shell history. Neither is a protected secret-input channel.
 
-Every open and connection independently authenticates its credentials before shared schema or MVCC state is accessible. Missing keys, wrong keys, and cipher mismatches are rejected. An unknown cipher, or a key that is not valid hex or does not have the size that the cipher needs, is rejected before the database file is created. Existing encrypted files retain their format and credentials. Choose an encrypted database's page size in core `OpenOptions::page_size` before opening it, or with `PRAGMA page_size` before the encryption PRAGMAs; the default for a new database is 4096. Page size and reserved bytes are immutable afterward.
+Every open and connection independently authenticates its credentials before shared schema or MVCC state is accessible. Wrong keys and cipher mismatches are rejected. A missing key gives a locked database or connection. An unknown cipher, or a key that is not valid hex or does not have the size that the cipher needs, is rejected before the database file is created. Existing encrypted files retain their format and credentials. Choose an encrypted database's page size in core `OpenOptions::page_size` before opening it, or with `PRAGMA page_size` before the encryption PRAGMAs; the default for a new database is 4096. Page size and reserved bytes are immutable afterward.
 
 Each encrypted attachment requires its own cipher/key URI. Non-NULL `ATTACH ... KEY` values are rejected before opening or creating the target. `KEY NULL` uses the URI credentials. Serialize other opens of a fresh target until ATTACH completes. In-place VACUUM preserves encryption for the main database and rejects encrypted attached databases. VACUUM INTO produces a plaintext destination unless its destination URI supplies `cipher` and `hexkey`. Creating an encrypted destination requires encryption to be enabled. Without it, only an attached database that was opened with its own `cipher` and `hexkey` can be copied to an encrypted destination.
 
