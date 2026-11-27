@@ -3789,6 +3789,13 @@ impl Database {
     }
 
     fn init_pager(&self, header: AuthenticatedHeader) -> Result<Pager> {
+        // The WAL of a locked database is not open yet, so a pager would read
+        // old pages and write past the WAL. Only the steps that unlock the
+        // database build a pager before it is open.
+        turso_assert!(
+            !matches!(*self.open_lock.lock(), OpenLock::Locked { .. }),
+            "a locked database gives no pager before a key unlocks it"
+        );
         let shared_wal = self.shared_wal.read();
         let wal_enabled = shared_wal.metadata.enabled.load(Ordering::SeqCst);
         let last_checksum_and_max_frame = shared_wal.last_checksum_and_max_frame();
