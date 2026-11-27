@@ -807,6 +807,25 @@ impl UnlockClaim {
     }
 }
 
+impl Drop for UnlockClaim {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        // The pagers of the steps are gone, so no pager uses the WAL state
+        // or the MVCC store that the steps installed.
+        self.db.mv_store.store(None);
+        self.db.install_shared_wal(WalFileShared::new_noop());
+        self.db.forced_read_only.store(false, Ordering::Release);
+        self.db.replace_schema(self.schema.clone());
+        let mut lock = self.db.open_lock.lock();
+        let OpenLock::Unlocking { page_size } = *lock else {
+            unreachable!("an unlock claim is released one time");
+        };
+        *lock = OpenLock::Locked { page_size };
+    }
+}
+
 /// The result of [`Database::claim_unlock`].
 enum UnlockClaimResult {
     /// The database is open: no step is left.
