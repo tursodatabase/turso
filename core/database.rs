@@ -2096,9 +2096,11 @@ impl Database {
 
     fn validate_requested_page_size(&self, requested: Option<PageSize>) -> Result<()> {
         if let Some(requested) = requested {
+            // A locked database has only the page size of its header.
             let actual = self
                 .pager_state
                 .page_size()
+                .or_else(|| self.locked_page_size())
                 .expect("opened database page size must be initialized");
             if requested != actual {
                 return Err(LimboError::InvalidArgument(format!(
