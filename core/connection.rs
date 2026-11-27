@@ -5738,8 +5738,10 @@ mod shuttle_encryption_tests {
     }
 
     /// A keyless connect that races `PRAGMA cipher` and `PRAGMA hexkey` on
-    /// the only connection of a new database: exactly one of them succeeds,
-    /// so no plaintext pager exists next to the encrypted database.
+    /// the only connection of a new database: no plaintext pager exists next
+    /// to the encrypted database. Either the PRAGMAs fail because the peer
+    /// has a plaintext connection, or the database becomes encrypted and the
+    /// peer has no connection or a locked one.
     #[test]
     fn seeded_encryption_pragma_races_keyless_connect() {
         seeded("encryption PRAGMA races a keyless connect", || {
@@ -5773,12 +5775,14 @@ mod shuttle_encryption_tests {
             });
             let (_owner, encrypted) = owner.join().unwrap();
             let peer = peer.join().unwrap();
-            assert_ne!(encrypted, peer.is_some());
-            if let Some(peer) = peer {
+            if encrypted {
+                assert!(peer.as_ref().is_none_or(|peer| peer.is_locked()));
+                assert_single_binding(&db, CipherMode::Aegis256, 1);
+            } else {
+                let peer = peer.expect("only a plaintext peer makes the PRAGMAs fail");
+                assert!(!peer.is_locked());
                 assert_eq!(peer.get_encryption_cipher_mode(), None);
                 assert_eq!(db.encryption_cipher(), CipherMode::None);
-            } else {
-                assert_single_binding(&db, CipherMode::Aegis256, 1);
             }
         });
     }
@@ -5831,9 +5835,11 @@ mod shuttle_encryption_tests {
             )
             .unwrap();
         assert_eq!(valid.get_encryption_cipher_mode(), Some(cipher));
+        // A connection without a key is locked.
         assert!(db
             .connect(ConnectOpts::new(crate::SessionRole::Superuser))
-            .is_err());
+            .unwrap()
+            .is_locked());
         assert!(db
             .connect(
                 ConnectOpts::new(crate::SessionRole::Superuser)
