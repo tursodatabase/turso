@@ -448,6 +448,7 @@ impl Connection {
                             LimboError::InternalError("Connection closed".to_string()).into()
                         );
                     }
+                    self.check_unlocked()?;
 
                     if self.is_attached(alias) {
                         return Err(LimboError::InvalidArgument(format!(
