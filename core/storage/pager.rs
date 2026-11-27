@@ -1653,6 +1653,16 @@ impl SharedPagerState {
         self.cipher.get().copied().unwrap_or(CipherMode::None)
     }
 
+    /// Records the cipher of an encrypted database that is opened without a
+    /// key. The cipher comes from the header, which is not authenticated
+    /// before a key decrypts page 1, so no sample to check keys exists yet.
+    pub(crate) fn set_locked_cipher(&self, cipher: CipherMode) {
+        turso_assert!(cipher != CipherMode::None, "a locked database is encrypted");
+        let _lock = self.init_lock.lock();
+        let result = self.cipher.set(cipher);
+        turso_assert!(result.is_ok(), "database encryption is set only one time");
+    }
+
     /// Returns true when keys can be checked without I/O, because the
     /// database was opened with its key or a key decrypted its page 1.
     pub(crate) fn has_verifier(&self) -> bool {
