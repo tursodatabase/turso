@@ -604,3 +604,125 @@ fn io_error_during_the_unlock_keeps_the_database_locked() {
     // The faults hit the key check, the WAL recovery and the schema load.
     assert!(failures >= 3, "{failures}");
 }
+
+/// A `PRAGMA hexkey` that fails on a read error ends its unlock when it
+/// fails, also when the host keeps the failed statement. Another
+/// connection then unlocks the database, with `PRAGMA hexkey` or with a
+/// keyed connect, and does not wait until the failed statement is dropped.
+#[test]
+fn a_kept_failed_unlock_does_not_block_other_unlocks() {
+    let io = Arc::new(QueuedIo::new_with_io(Arc::new(turso_core::MemoryIO::new())));
+    let env = Env::with_io(io.clone());
+    create_encrypted(|| env.open_keyed(KEY), false);
+
+    for by_connect in [false, true] {
+        for allowed_reads in 0.. {
+            assert!(allowed_reads < 500, "the unlock never finished");
+            let case = format!("by_connect={by_connect} allowed_reads={allowed_reads}");
+            let db = env.open().unwrap();
+            let failed = connect(&db, None).unwrap();
+            // A host keeps a failed statement until its next run, reset or
+            // finalize. The read fails in its completion, not when it is
+            // submitted.
+            let mut kept = failed.prepare(key_sql(KEY)).unwrap();
+            io.fault_after("", QueuedIoOpKind::Pread, allowed_reads);
+            let result = kept.run_ignore_rows();
+            io.clear_fault();
+            if result.is_ok() {
+                break;
+            }
+            // A fault after the unlock of the database leaves only the
+            // connection locked.
+            assert!(failed.is_locked(), "{case}");
+
+            let conn = if by_connect {
+                connect_bounded(&db, KEY)
+            } else {
+                let other = connect(&db, None).unwrap();
+                execute_bounded(&other, &key_sql(KEY)).unwrap();
+                other
+            };
+            assert_eq!(values(&conn), expected(&[]), "{case}");
+            drop(kept);
+            failed.execute(key_sql(KEY)).unwrap();
+            assert_eq!(values(&failed), expected(&[]), "{case}");
+        }
+    }
+}
+
+/// A keyed open of the SDK kit that unlocks a locked database, and fails
+/// on a read error, ends its unlock when it fails, also when the host keeps
+/// the failed database handle. Another connection then unlocks the database.
+#[test]
+fn a_kept_failed_sdk_kit_open_does_not_block_other_unlocks() {
+    let io = Arc::new(QueuedIo::new_with_io(Arc::new(turso_core::MemoryIO::new())));
+    let env = Env::with_io(io.clone());
+    create_encrypted(|| env.open_keyed(KEY), false);
+
+    for allowed_reads in 0.. {
+        assert!(allowed_reads < 500, "the unlock never finished");
+        let case = format!("allowed_reads={allowed_reads}");
+        let db = env.open().unwrap();
+        let kept =
+            turso_sdk_kit::rsapi::TursoDatabase::new(turso_sdk_kit::rsapi::TursoDatabaseConfig {
+                path: env.path.clone(),
+                experimental_features: Some("encryption".to_string()),
+                async_io: false,
+                encryption: Some(encryption(KEY)),
+                vfs: turso_sdk_kit::IoBackend::Default,
+                io: Some(io.clone()),
+                db_file: None,
+                page_codec: None,
+                open_flags: OpenFlags::default(),
+            });
+        io.fault_after("", QueuedIoOpKind::Pread, allowed_reads);
+        let result = kept.open();
+        io.clear_fault();
+        if result.is_ok() {
+            break;
+        }
+
+        let other = connect(&db, None).unwrap();
+        execute_bounded(&other, &key_sql(KEY)).unwrap();
+        assert_eq!(values(&other), expected(&[]), "{case}");
+        drop(kept);
+    }
+}
+
+/// The most steps that a statement or a connect of these tests takes. An
+/// unlock that waits forever then fails the test, and does not hang it.
+const MAX_STEPS: usize = 100_000;
+
+/// Runs `sql` on `conn` to its end, as `Statement::run_ignore_rows` does,
+/// in at most `MAX_STEPS` steps.
+#[track_caller]
+fn execute_bounded(conn: &Arc<Connection>, sql: &str) -> turso_core::Result<()> {
+    let mut statement = conn.prepare(sql)?;
+    for _ in 0..MAX_STEPS {
+        match statement.step()? {
+            StepResult::Done => return Ok(()),
+            StepResult::Row => {}
+            StepResult::IO | StepResult::Yield | StepResult::Sleep { .. } => {
+                statement._io().step()?
+            }
+            StepResult::Interrupt | StepResult::Busy => return Err(LimboError::Busy),
+        }
+    }
+    panic!("{sql} did not finish in {MAX_STEPS} steps");
+}
+
+/// Connects to `db` with `hexkey`, as `connect` does, in at most
+/// `MAX_STEPS` steps.
+#[track_caller]
+fn connect_bounded(db: &Arc<Database>, hexkey: &str) -> Arc<Connection> {
+    let mut state = ConnectAsyncState::new();
+    for _ in 0..MAX_STEPS {
+        let opts = ConnectOpts::new(SessionRole::Superuser)
+            .with_encryption_key(Some(EncryptionKey::from_hex_string(hexkey).unwrap()));
+        match db.connect_async(opts, &mut state).unwrap() {
+            IOResult::Done(conn) => return conn,
+            IOResult::IO(io) => io.wait(db.io.as_ref()).unwrap(),
+        }
+    }
+    panic!("the connect did not finish in {MAX_STEPS} steps");
+}
