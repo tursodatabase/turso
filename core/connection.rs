@@ -5879,6 +5879,7 @@ mod tests {
 #[cfg(all(test, shuttle))]
 mod shuttle_encryption_tests {
     use super::*;
+    use crate::database::database_tests::locked_database;
     use crate::thread;
 
     #[test]
@@ -5985,6 +5986,77 @@ mod shuttle_encryption_tests {
                 assert_eq!(peer.get_encryption_cipher_mode(), None);
                 assert_eq!(db.encryption_cipher(), CipherMode::None);
             }
+        });
+    }
+
+    /// `PRAGMA hexkey` on a locked connection races a connect with the key
+    /// and `PRAGMA hexkey` with a wrong key on another locked connection.
+    /// The open steps that need the key run once, both right keys unlock, and
+    /// the wrong key leaves its connection locked. While the connect runs the
+    /// open steps, `PRAGMA hexkey` returns busy and tries again, as with a
+    /// busy timeout.
+    #[test]
+    fn seeded_unlock_races_keyed_connect() {
+        seeded("unlock races a keyed connect", || {
+            let db = locked_database();
+            let io = db.io.clone();
+            let unlocking = db
+                .connect(ConnectOpts::new(crate::SessionRole::Superuser))
+                .unwrap();
+            let wrong = db
+                .connect(ConnectOpts::new(crate::SessionRole::Superuser))
+                .unwrap();
+            let connecting = db.clone();
+            let pragma = |conn: Arc<Connection>, byte: u8| {
+                let io = io.clone();
+                thread::spawn(move || {
+                    let result = loop {
+                        let mut state = None;
+                        match io.block(|| {
+                            conn.run_encryption_pragma(
+                                &EncryptionSetting::Key(key(byte)),
+                                &mut state,
+                            )
+                        }) {
+                            Err(LimboError::Busy) => thread::yield_now(),
+                            result => break result,
+                        }
+                    };
+                    (conn, result.is_ok())
+                })
+            };
+            let unlocking = pragma(unlocking, 1);
+            let wrong = pragma(wrong, 2);
+            let keyed = thread::spawn(move || {
+                connecting
+                    .connect(
+                        ConnectOpts::new(crate::SessionRole::Superuser)
+                            .with_encryption_key(Some(key(1))),
+                    )
+                    .unwrap()
+            });
+            let (unlocked, unlocked_ok) = unlocking.join().unwrap();
+            let (wrong, wrong_ok) = wrong.join().unwrap();
+            let keyed = keyed.join().unwrap();
+            assert!(unlocked_ok && !unlocked.is_locked());
+            assert!(!wrong_ok && wrong.is_locked());
+            assert!(!keyed.is_locked());
+            assert!(!db.is_locked());
+            for conn in [&unlocked, &keyed] {
+                let pager = conn.get_pager();
+                assert_eq!(
+                    io.block(|| pager.with_header(|header| header.user_version.get()))
+                        .unwrap(),
+                    7
+                );
+            }
+            // The internal connections of the open steps are gone, and the
+            // connection that is still locked does not count.
+            assert_eq!(db.n_connections.load(Ordering::SeqCst), 2);
+            assert!(matches!(
+                wrong.get_pager().begin_read_tx(),
+                Err(LimboError::NotADB)
+            ));
         });
     }
 
