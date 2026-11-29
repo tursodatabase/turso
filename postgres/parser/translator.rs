@@ -2171,12 +2171,13 @@ impl PostgreSQLTranslator {
             )));
         }
 
-        // A built-in type belongs to the system: PostgreSQL refuses to drop
-        // it, with IF EXISTS or CASCADE too, and DROP DOMAIN says it is not a
-        // domain. The custom type registry does not list these types, so the
-        // engine would find nothing to drop. An array of a type is dropped
-        // only with its element type, which tursopg does not check, so it is
-        // refused rather than dropping the element type.
+        // A built-in type belongs to the system: PostgreSQL refuses to drop it,
+        // with IF EXISTS or CASCADE too, and DROP DOMAIN says it is not a domain,
+        // each with its own SQLSTATE. Any built-in name left for the engine is one
+        // PostgreSQL has no type by, such as `bigint`
+        // (`Dialect::drop_type_finds_builtin_types`). An array of a type is
+        // dropped only with its element type, which tursopg does not check, so it
+        // is refused rather than dropping the element type.
         if let (ObjectType::ObjectType | ObjectType::ObjectDomain, [object]) =
             (remove_type, drop.objects.as_slice())
         {

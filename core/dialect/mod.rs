@@ -370,6 +370,14 @@ pub trait Dialect: Send + Sync + 'static {
         argument_count: usize,
     ) -> Result<Option<SqlFunction>>;
 
+    /// Whether the name that `DROP TYPE` or `DROP DOMAIN` looks up can name
+    /// a built-in type, which the engine then refuses to drop. When it cannot,
+    /// a built-in name is looked up as a missing type. The PostgreSQL
+    /// frontend refuses each built-in type of PostgreSQL before the engine
+    /// sees the statement, so a built-in name that still reaches the engine,
+    /// such as `bigint` or `public.int4`, does not name a type in PostgreSQL.
+    fn drop_type_finds_builtin_types(&self) -> bool;
+
     /// Whether this dialect needs the custom-type machinery (ENCODE,
     /// affinity metadata) regardless of the experimental database flag.
     /// A dialect whose type system leans on custom types (e.g. PostgreSQL)

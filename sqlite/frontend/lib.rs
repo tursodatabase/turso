@@ -32,6 +32,12 @@ pub use typing::type_of as sqlite_type_of;
 pub struct SqliteDialect;
 
 impl Dialect for SqliteDialect {
+    fn drop_type_finds_builtin_types(&self) -> bool {
+        // SQLite registers no built-in types; the answer matters only to a
+        // dialect that does.
+        true
+    }
+
     fn fires_triggers_in_name_order(&self) -> bool {
         false
     }

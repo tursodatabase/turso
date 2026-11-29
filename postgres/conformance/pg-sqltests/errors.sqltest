@@ -401,6 +401,36 @@ test error-drop-builtin-type-name-in-public {
 @sqlstate 42704
 expect error {}
 
+test drop-if-exists-builtin-type-name-in-public {
+    DROP TYPE IF EXISTS public.int4;
+    SELECT 1;
+}
+expect {
+    1
+}
+
+# The engine also knows these names, but PostgreSQL has no type by them.
+test error-drop-type-name-postgresql-does-not-have {
+    DROP TYPE pg_catalog.bigint;
+}
+@sqlstate 42704
+expect error {}
+
+test error-drop-builtin-type-name-of-another-spelling-in-public {
+    DROP TYPE public.boolean;
+}
+@sqlstate 42704
+expect error {}
+
+test drop-if-exists-quoted-uppercase-builtin-type-name {
+    DROP TYPE IF EXISTS "INT4";
+    DROP DOMAIN IF EXISTS "smallint";
+    SELECT 1;
+}
+expect {
+    1
+}
+
 # PostgreSQL refuses with 2BP01 because the element type requires the array
 # type; tursopg refuses dropping an array type instead of dropping mood.
 @skip-if postgres "PostgreSQL reports that mood requires mood[] (2BP01)"
@@ -446,6 +476,7 @@ expect error {}
 
 # PostgreSQL skips it; tursopg refuses it, as it refuses every array type,
 # rather than drop a custom type named "void[]".
+@compat-gap "syntax:drop-type"
 test drop-if-exists-bracketed-array-of-type-without-arrays {
     DROP TYPE IF EXISTS void[];
 }

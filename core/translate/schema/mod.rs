@@ -3710,7 +3710,10 @@ pub fn translate_drop_type(
     let kind = if is_domain_drop { "domain" } else { "type" };
 
     // Check if type exists
-    let type_def = resolver.schema().get_type_def_unchecked(&normalized_name);
+    let type_def = resolver
+        .schema()
+        .get_type_def_unchecked(&normalized_name)
+        .filter(|def| !def.is_builtin || resolver.catalog.dialect.drop_type_finds_builtin_types());
     if type_def.is_none() {
         if if_exists {
             return Ok(());

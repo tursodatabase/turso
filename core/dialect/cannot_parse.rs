@@ -24,6 +24,10 @@ use crate::{Connection, Func, LimboError, OpenOptions, Result, Value};
 pub(crate) struct DialectThatCannotParse;
 
 impl Dialect for DialectThatCannotParse {
+    fn drop_type_finds_builtin_types(&self) -> bool {
+        true
+    }
+
     fn fires_triggers_in_name_order(&self) -> bool {
         false
     }

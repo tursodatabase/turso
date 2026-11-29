@@ -485,6 +485,16 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    /// The translator refuses each built-in type of PostgreSQL; a built-in name
+    /// that reaches the engine names no type, as in PostgreSQL.
+    // FIXME(pg-catalog): the engine's type registry also lists names that
+    // PostgreSQL has no type by, such as `bigint`, so the translator's own list
+    // decides which built-in names DROP TYPE refuses. A lookup of the name in
+    // pg_type replaces both.
+    fn drop_type_finds_builtin_types(&self) -> bool {
+        false
+    }
+
     fn qualified_column_uses_nearest_table_only(&self) -> bool {
         true
     }
