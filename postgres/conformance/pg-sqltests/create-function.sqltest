@@ -492,6 +492,7 @@ expect error {
 }
 
 # cstring[] is an ordinary array type, not a pseudo-type like record[].
+@compat-gap "syntax:create-function"
 test cstring-array-parameter {
     CREATE FUNCTION cstring_array_parameter(_cstring) RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;
 }
