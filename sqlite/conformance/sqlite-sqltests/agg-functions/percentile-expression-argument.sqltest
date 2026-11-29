@@ -91,6 +91,36 @@ expect error {
     input to percentile\(\) is not numeric
 }
 
+# Infinite float inputs fail with SQLite's "Inf input to <name>()" error.
+
+test percentile-cont-inf-value {
+    SELECT percentile_cont(1e999, 0.5);
+}
+expect error {
+    Inf input to percentile_cont\(\)
+}
+
+test percentile-disc-inf-value {
+    SELECT percentile_disc(1e999, 0.5);
+}
+expect error {
+    Inf input to percentile_disc\(\)
+}
+
+test percentile-inf-value {
+    SELECT percentile(1e999, 50);
+}
+expect error {
+    Inf input to percentile\(\)
+}
+
+test median-inf-value {
+    SELECT median(1e999);
+}
+expect error {
+    Inf input to median\(\)
+}
+
 test percentile-disc-null-value {
     SELECT percentile_disc(NULL, 1) IS NULL;
 }

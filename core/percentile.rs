@@ -10,12 +10,21 @@ pub fn register_extension(ext_api: &mut ExtensionApi) {
     }
 }
 
-/// The value of an aggregated argument: `None` for NULL, an error for TEXT or BLOB
-/// (as in SQLite's ext/misc/percentile.c), the number otherwise.
-fn numeric_input(value: Option<&Value>) -> Result<Option<f64>, ()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NumericInputError {
+    NotNumeric,
+    Infinite,
+}
+
+/// The value of an aggregated argument: `None` for NULL, an error for TEXT, BLOB,
+/// or an infinite float (as in SQLite's ext/misc/percentile.c), the number otherwise.
+fn numeric_input(value: Option<&Value>) -> Result<Option<f64>, NumericInputError> {
     match value.map(Value::value_type) {
-        Some(ValueType::Text | ValueType::Blob) => Err(()),
-        _ => Ok(value.and_then(Value::to_float)),
+        Some(ValueType::Text | ValueType::Blob) => Err(NumericInputError::NotNumeric),
+        _ => match value.and_then(Value::to_float) {
+            Some(f) if !f.is_finite() => Err(NumericInputError::Infinite),
+            other => Ok(other),
+        },
     }
 }
 
@@ -61,7 +70,12 @@ fn fraction_step(state: &mut PercentileState, args: &[Value], name: &str, max_fr
     match numeric_input(args.first()) {
         Ok(Some(y)) => values.push(y),
         Ok(None) => {}
-        Err(()) => *error = Some(format!("input to {name}() is not numeric")),
+        Err(NumericInputError::NotNumeric) => {
+            *error = Some(format!("input to {name}() is not numeric"));
+        }
+        Err(NumericInputError::Infinite) => {
+            *error = Some(format!("Inf input to {name}()"));
+        }
     }
 }
 
@@ -79,8 +93,11 @@ impl AggFunc for Median {
         match numeric_input(args.first()) {
             Ok(Some(val)) => values.push(val),
             Ok(None) => {}
-            Err(()) => {
+            Err(NumericInputError::NotNumeric) => {
                 input_err.get_or_insert("input to median() is not numeric");
+            }
+            Err(NumericInputError::Infinite) => {
+                input_err.get_or_insert("Inf input to median()");
             }
         }
     }
@@ -350,6 +367,33 @@ mod tests {
                 .err()
                 .as_deref(),
             Some("the fraction argument to percentile() is not between 0.0 and 100.0")
+        );
+    }
+
+    #[test]
+    fn percentile_rejects_infinite_input() {
+        assert_eq!(
+            run::<Percentile>(&[f64::INFINITY], 50.0).err().as_deref(),
+            Some("Inf input to percentile()")
+        );
+        assert_eq!(
+            run::<PercentileCont>(&[f64::NEG_INFINITY], 0.5)
+                .err()
+                .as_deref(),
+            Some("Inf input to percentile_cont()")
+        );
+        assert_eq!(
+            run::<PercentileDisc>(&[f64::INFINITY], 0.5)
+                .err()
+                .as_deref(),
+            Some("Inf input to percentile_disc()")
+        );
+
+        let mut median_state = <Median as AggFunc>::State::default();
+        Median::step(&mut median_state, &[Value::from_float(f64::INFINITY)]);
+        assert_eq!(
+            Median::finalize(median_state).err(),
+            Some("Inf input to median()")
         );
     }
 }
