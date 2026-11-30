@@ -5607,8 +5607,7 @@ impl WalFile {
     ) -> IOResultOr<()> {
         let file = self.coordination.prepare_truncate()?;
 
-        // An already-empty log has nothing to truncate or sync. Skipping keeps TRUNCATE
-        // a no-op on a read-only connection, as in SQLite.
+        // An already-empty log has nothing to truncate or sync, so skip both.
         if !result.wal_truncate_sent && wal_file_is_empty(file.as_ref()) {
             result.wal_truncate_sent = true;
             result.wal_sync_sent = true;
