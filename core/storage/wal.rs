@@ -5788,6 +5788,7 @@ fn wal_file_is_empty(file: &dyn File) -> bool {
     matches!(file.size(), Ok(0))
 }
 
+#[cfg(host_shared_wal)]
 fn read_exact_bytes_from_file(
     io: &Arc<dyn IO>,
     file: &Arc<dyn File>,
