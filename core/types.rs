@@ -2191,6 +2191,14 @@ mod immutable_record {
             }
         }
 
+        /// The shared buffer of a record made by [Self::from_shared_record].
+        pub(crate) fn shared_payload(&self) -> Option<&crate::alloc::ArcSlice<u8>> {
+            match &self.payload {
+                ImmutableRecordRefPayload::Shared(payload) => Some(payload),
+                _ => None,
+            }
+        }
+
         #[inline]
         pub fn get_payload(&self) -> &[u8] {
             match &self.payload {

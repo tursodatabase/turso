@@ -658,7 +658,8 @@ impl RowID {
 
 pub struct Row {
     pub id: RowID,
-    /// Data is None for index rows because the key holds all the data.
+    /// The record of a table row. For an index row it is `None` when the record is the
+    /// key, and `Some` when the row has other bytes that compare equal to the key.
     pub data: Option<crate::alloc::ArcSlice<u8>>,
 }
 
@@ -683,13 +684,16 @@ impl Row {
     }
 
     pub fn is_index_row(&self) -> bool {
-        self.data.is_none()
+        matches!(self.id.row_id, RowKey::Record(_))
     }
 
     pub fn payload(&self) -> &[u8] {
         match self.id.row_id {
             RowKey::Int(_) => self.data.as_deref().expect("table rows should have data"),
-            RowKey::Record(ref sortable_key) => sortable_key.key.get_payload(),
+            RowKey::Record(ref sortable_key) => self
+                .data
+                .as_deref()
+                .unwrap_or_else(|| sortable_key.key.get_payload()),
         }
     }
 }
@@ -762,8 +766,9 @@ pub struct RowVersion {
     /// `PackedTs::pack`).
     pub(crate) begin: PackedTs,
     pub(crate) end: PackedTs,
-    /// The record of a table row. `None` for an index row, because the key of
-    /// its chain is the record. A version does not store its `RowID`: every
+    /// The record of a table row. For an index row it is `None` when the record is
+    /// the key of its chain, and `Some` when the version has other bytes that compare
+    /// equal to that key. A version does not store its `RowID`: every
     /// version in a chain has the `RowID` of the chain.
     pub data: Option<crate::alloc::ArcSlice<u8>>,
     /// Indicates this version was created for a row that existed in B-tree before
@@ -4206,7 +4211,11 @@ impl StateTransition for WriteRowStateMachine {
                 // Insert the record into the B-tree
                 let key = match &self.row.id.row_id {
                     RowKey::Int(row_id) => BTreeKey::new_table_rowid(*row_id, self.record.as_ref()),
-                    RowKey::Record(record) => BTreeKey::new_index_key(record.key.reborrow()),
+                    // The seek used the chain key. The payload can have other bytes
+                    // that compare equal to it, and the insert replaces the equal cell.
+                    RowKey::Record(_) => BTreeKey::new_index_key(
+                        ImmutableRecordRef::from_bin_record(self.row.payload()),
+                    ),
                 };
 
                 match self.cursor.write().insert(&key)? {
@@ -5999,6 +6008,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                         drop(locked_row_versions);
                         self.bump_index_rows_epoch();
                         if !chain_in_write_set {
+                            let id = RowID::new(id.table_id, RowKey::Record(arc_key.clone()));
                             tx.add_to_write_set(id, row_versions);
                         }
                         tx.record_deleted_index_version((index_id, arc_key), version_id);
@@ -6182,14 +6192,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     panic!("Index reads must have a record row_id");
                 };
                 let row_versions_opt = rows.get(&IndexKeyProbe::new(&**sortable_key));
-                if let Some(ref row_versions) = row_versions_opt {
-                    let row_versions = row_versions.value().read();
+                if let Some(ref entry) = row_versions_opt {
+                    let row_versions = entry.value().read();
                     if let Some(rv) = row_versions
                         .iter()
                         .rev()
                         .find(|rv| rv.is_visible_to(tx, &self.txs, &self.finalized_tx_states))
                     {
-                        return Ok(Some(rv.row(id)));
+                        let chain_id = RowID::new(id.table_id, RowKey::Record(entry.key().clone()));
+                        return Ok(Some(rv.row(&chain_id)));
                     }
                 }
                 Ok(None)
@@ -9062,7 +9073,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         &self,
         index_id: MVTableId,
         key: Arc<SortableIndexKey>,
-        row_version: RowVersion,
+        mut row_version: RowVersion,
     ) -> Result<(Arc<SortableIndexKey>, RowVersions<A>, bool)> {
         let index = self.get_or_create_index_rows(index_id)?;
         let index = index.value();
@@ -9078,6 +9089,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             // holds the write lock of the chain.
             if entry.is_removed() {
                 continue;
+            }
+            // The map keeps the key of the first writer of the chain. Another key can
+            // compare equal to it and still have other bytes, and each snapshot must
+            // read the bytes of the version it sees.
+            if row_version.data.is_none()
+                && !Arc::ptr_eq(&canonical_key, &key)
+                && canonical_key.key.get_payload() != key.key.get_payload()
+            {
+                let bytes = key.key.shared_payload();
+                row_version.data = Some(bytes.expect("index keys share their bytes").clone());
             }
             let chain_in_write_set = chain_in_write_set_of_creator(&versions, &row_version);
             self.insert_version_raw(&mut versions, row_version)?;
@@ -11180,11 +11201,14 @@ impl RowVersion {
     }
 
     /// The record of this version. `id` is the `RowID` of its chain, because the
-    /// key of an index row is its record.
+    /// key of an index row is its record unless the version has its own bytes.
     pub fn payload<'a>(&'a self, id: &'a RowID) -> &'a [u8] {
         match &id.row_id {
             RowKey::Int(_) => self.data.as_deref().expect("table rows should have data"),
-            RowKey::Record(sortable_key) => sortable_key.key.get_payload(),
+            RowKey::Record(sortable_key) => self
+                .data
+                .as_deref()
+                .unwrap_or_else(|| sortable_key.key.get_payload()),
         }
     }
 
