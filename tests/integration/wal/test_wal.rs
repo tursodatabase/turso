@@ -656,10 +656,10 @@ fn test_full_checkpoint_not_busy_for_reader_after_truncate(tmp_db: TempDatabase)
     assert_full_checkpoint_with_reader_and_nothing_to_backfill(&tmp_db, "TRUNCATE", vec![0, 0, 0])
 }
 
-/// A read-only connection on a database with an empty WAL has nothing to truncate:
-/// TRUNCATE returns 0|0|0 instead of failing on the read-only WAL file (SQLite: 0|0|0).
+/// A read-only connection on a database with an empty WAL has nothing to backfill or truncate:
+/// every mode returns 0|0|0 instead of failing on the read-only WAL file (SQLite: 0|0|0).
 #[test]
-fn test_truncate_checkpoint_on_readonly_connection_with_clean_wal() -> Result<()> {
+fn test_checkpoint_on_readonly_connection_with_clean_wal() -> Result<()> {
     maybe_setup_tracing();
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("ro_clean_truncate.db");
@@ -688,9 +688,11 @@ fn test_truncate_checkpoint_on_readonly_connection_with_clean_wal() -> Result<()
     );
     let conn = db.connect_limbo();
     assert_that!(execute_and_get_ints(&conn, "SELECT count(*) FROM t")?).is_equal_to(vec![1]);
-    let sql = "PRAGMA wal_checkpoint(TRUNCATE);";
-    assert_that!(execute_and_get_ints(&conn, sql)?).is_equal_to(vec![0, 0, 0]);
-    assert_that!(execute_and_get_ints(&conn, sql)?).is_equal_to(vec![0, 0, 0]);
+    for mode in ["PASSIVE", "FULL", "RESTART", "TRUNCATE"] {
+        let sql = format!("PRAGMA wal_checkpoint({mode});");
+        assert_that!(execute_and_get_ints(&conn, &sql)?).is_equal_to(vec![0, 0, 0]);
+        assert_that!(execute_and_get_ints(&conn, &sql)?).is_equal_to(vec![0, 0, 0]);
+    }
     Ok(())
 }
 
@@ -753,13 +755,12 @@ fn copy_backfilled_db_with_wal(dir: &std::path::Path) -> std::path::PathBuf {
     dst
 }
 
-/// A checkpoint on a read-only connection never writes, and takes the same locks as a
-/// read-write one. The copy's frames are not backfilled (the backfill count is not
-/// persisted), so PASSIVE reports them without copying them and is never busy because of
-/// them, with or without another reader pinning the snapshot; FULL, RESTART and TRUNCATE
-/// would have to backfill into the read-only DB file, so they report busy.
+/// A checkpoint on a read-only connection that has frames to backfill fails in every mode,
+/// with or without another reader pinning the snapshot, and writes nothing (`sqlite3
+/// -readonly`: "disk I/O error" for PASSIVE, FULL, RESTART and TRUNCATE). The copy's frames
+/// are not backfilled: the backfill count is not persisted.
 #[test]
-fn test_checkpoint_on_readonly_connection_never_writes() -> Result<()> {
+fn test_checkpoint_on_readonly_connection_with_frames_to_backfill_fails() -> Result<()> {
     maybe_setup_tracing();
     let dir = tempfile::TempDir::new().unwrap();
     let path = copy_backfilled_db_with_wal(dir.path());
@@ -780,66 +781,23 @@ fn test_checkpoint_on_readonly_connection_never_writes() -> Result<()> {
             assert_that!(execute_and_get_ints(&reader, "SELECT count(*) FROM t")?)
                 .is_equal_to(vec![1]);
         }
-        for pragma in ["PRAGMA wal_checkpoint;", "PRAGMA wal_checkpoint(PASSIVE);"] {
-            let res = execute_and_get_ints(&conn, pragma)?;
-            assert_eq!(res.len(), 3, "{pragma} pinned={pinned}: {res:?}");
-            assert_eq!(
-                res[0], 0,
-                "{pragma} pinned={pinned} must not be busy: {res:?}"
-            );
+        for pragma in [
+            "PRAGMA wal_checkpoint;",
+            "PRAGMA wal_checkpoint(PASSIVE);",
+            "PRAGMA wal_checkpoint(FULL);",
+            "PRAGMA wal_checkpoint(RESTART);",
+            "PRAGMA wal_checkpoint(TRUNCATE);",
+        ] {
+            let err = execute_and_get_ints(&conn, pragma).unwrap_err();
             assert!(
-                res[1] > 0,
-                "{pragma} pinned={pinned} must report the WAL frames: {res:?}"
-            );
-            assert_eq!(
-                res[2], 0,
-                "{pragma} pinned={pinned} must not backfill: {res:?}"
+                matches!(err, LimboError::ReadOnly),
+                "{pragma} pinned={pinned} must fail: {err:?}"
             );
         }
-        for mode in ["FULL", "RESTART", "TRUNCATE"] {
-            let res = execute_and_get_ints(&conn, &format!("PRAGMA wal_checkpoint({mode});"))?;
-            assert_eq!(res.len(), 3, "{mode} pinned={pinned}");
-            assert_eq!(
-                res[0], 1,
-                "{mode} pinned={pinned} must report busy: {res:?}"
-            );
-        }
+        assert_that!(execute_and_get_ints(&conn, "SELECT count(*) FROM t")?).is_equal_to(vec![1]);
     }
     reader.execute("ROLLBACK;")?;
     assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), wal_len);
     assert_eq!(std::fs::read(&path).unwrap(), db_bytes);
-    Ok(())
-}
-
-/// A checkpoint on a read-only connection leaves its page cache alone. Without the
-/// multiprocess WAL, another process that restarts the WAL is invisible to the connection:
-/// its cached pages are then the only valid copy of the snapshot it reads, and the WAL
-/// frames it maps pages to no longer exist. Emptying the WAL file stands in for that
-/// restart.
-#[test]
-fn test_checkpoint_on_readonly_connection_keeps_page_cache() -> Result<()> {
-    maybe_setup_tracing();
-    let dir = tempfile::TempDir::new().unwrap();
-    let path = copy_backfilled_db_with_wal(dir.path());
-    let wal_path = dir.path().join("copy.db-wal");
-
-    let db = TempDatabase::new_with_existent_with_flags(
-        &path,
-        turso_core::OpenFlags::default() | turso_core::OpenFlags::ReadOnly,
-    );
-    let conn = db.connect_limbo();
-    assert_that!(execute_and_get_ints(&conn, "SELECT count(*) FROM t")?).is_equal_to(vec![1]);
-
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&wal_path)
-        .unwrap()
-        .set_len(0)
-        .unwrap();
-    for pragma in ["PRAGMA wal_checkpoint;", "PRAGMA wal_checkpoint(PASSIVE);"] {
-        let res = execute_and_get_ints(&conn, pragma)?;
-        assert_eq!(res[0], 0, "{pragma} must not be busy: {res:?}");
-    }
-    assert_that!(execute_and_get_ints(&conn, "SELECT count(*) FROM t")?).is_equal_to(vec![1]);
     Ok(())
 }

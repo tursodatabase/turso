@@ -5224,12 +5224,10 @@ impl WalFile {
                     if let Some(cap) = self.checkpoint_frame_cap() {
                         max_frame = max_frame.min(cap).max(nbackfills);
                     }
-                    if pager.is_read_only() {
-                        // A read-only connection takes the same locks as a read-write one,
-                        // so it is busy in the same cases, but it never backfills: the DB
-                        // file is not written. With frames left, FULL/RESTART/TRUNCATE
-                        // end up busy in `DetermineResult`, PASSIVE reports them as is.
-                        max_frame = nbackfills;
+                    if pager.is_read_only() && max_frame > nbackfills {
+                        // Backfilling writes the DB file. SQLite takes the same locks and
+                        // then fails the checkpoint on that write, in every mode.
+                        return Err(LimboError::ReadOnly.into());
                     }
 
                     {
@@ -5428,10 +5426,10 @@ impl WalFile {
                         // A read-only connection cannot restart the log: begin_restart
                         // resets the shared WAL index, but the WAL file keeps its frames
                         // and nobody can write a new header. RESTART leaves the index
-                        // alone. TRUNCATE must empty the file, so it is busy while
-                        // the WAL holds frames.
+                        // alone. TRUNCATE must empty the file, so it fails while the WAL
+                        // holds frames.
                         if matches!(mode, CheckpointMode::Truncate { .. }) && wal_max_frame > 0 {
-                            return Err(LimboError::Busy.into());
+                            return Err(LimboError::ReadOnly.into());
                         }
                     } else if mode.should_restart_log() {
                         turso_assert!(

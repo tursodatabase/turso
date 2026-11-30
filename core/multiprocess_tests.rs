@@ -923,7 +923,7 @@ fn multiprocess_backfilled_writer_child_process() {
 /// process, so the parent opens a genuinely separate read-only `Database`; the WAL holds
 /// frames that are all backfilled. PASSIVE, FULL and RESTART may neither fail nor report
 /// busy, and none of them changes the WAL file, the DB file or the shared WAL frame count.
-/// TRUNCATE is covered by `subprocess_readonly_checkpoint_truncate_is_busy_with_frames`.
+/// TRUNCATE is covered by `subprocess_readonly_checkpoint_truncate_fails_with_frames`.
 #[test]
 fn subprocess_readonly_checkpoint_never_writes_backfilled_wal() {
     let dir = tempfile::tempdir().unwrap();
@@ -1005,12 +1005,12 @@ fn subprocess_readonly_checkpoint_never_writes_backfilled_wal() {
     );
 }
 
-/// A read-only connection cannot truncate the WAL file, so TRUNCATE is busy while the WAL
-/// holds frames, also when every frame is backfilled. The busy checkpoint must leave the
-/// shared WAL index alone: a repeated call stays busy and still sees the frames the file
+/// A read-only connection cannot truncate the WAL file, so TRUNCATE fails while the WAL
+/// holds frames, also when every frame is backfilled. The failed checkpoint must leave the
+/// shared WAL index alone: a repeated call fails again and still sees the frames the file
 /// holds. Nothing is written.
 #[test]
-fn subprocess_readonly_checkpoint_truncate_is_busy_with_frames() {
+fn subprocess_readonly_checkpoint_truncate_fails_with_frames() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("readonly-truncate-busy.db");
     let wal_path = dir.path().join("readonly-truncate-busy.db-wal");
@@ -1055,13 +1055,13 @@ fn subprocess_readonly_checkpoint_truncate_is_busy_with_frames() {
             })
             .unwrap_err();
         assert!(
-            matches!(err, LimboError::Busy),
-            "call {call}: TRUNCATE cannot empty the WAL and must be busy: {err:?}"
+            matches!(err, LimboError::ReadOnly),
+            "call {call}: TRUNCATE cannot empty the WAL and must fail: {err:?}"
         );
         assert_eq!(
             wal_max_frame(&conn),
             max_frame,
-            "call {call}: a busy TRUNCATE must keep the shared WAL frame count"
+            "call {call}: a failed TRUNCATE must keep the shared WAL frame count"
         );
         assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), wal_len);
         assert_eq!(std::fs::read(&db_path).unwrap(), db_bytes);
@@ -1187,30 +1187,25 @@ fn release_and_wait(mut child: std::process::Child, release_file: &std::path::Pa
     );
 }
 
-/// A PASSIVE checkpoint on a read-only connection is never busy because of frames it
-/// cannot backfill, also while another process pins a snapshot below the last frame:
-/// it reports the WAL frames and the backfill count unchanged. FULL, RESTART and TRUNCATE
-/// would have to backfill into the read-only DB file, so they are busy. Nothing is written.
+/// A checkpoint on a read-only connection fails in every mode when it has frames to
+/// backfill, also while another process pins a snapshot below the last frame: the frames up
+/// to the pinned one are still copyable, and copying them would write the DB file. Nothing
+/// is written and the shared WAL frame count stays.
 #[test]
-fn subprocess_readonly_checkpoint_pinned_reader_passive_not_busy() {
+fn subprocess_readonly_checkpoint_with_frames_to_backfill_fails() {
     let (_dir, child, release_file, db_path, wal_path, _db, conn) =
         open_readonly_beside_blocker("reader");
     let max_frame = wal_max_frame(&conn);
     let wal_len = std::fs::metadata(&wal_path).unwrap().len();
     let db_bytes = std::fs::read(&db_path).unwrap();
 
-    let result = conn
-        .checkpoint(CheckpointMode::Passive {
-            upper_bound_inclusive: None,
-        })
-        .unwrap_or_else(|err| {
-            panic!("PASSIVE must not be busy on a read-only connection: {err:?}")
-        });
-    assert_eq!(result.wal_max_frame, max_frame, "{result:?}");
-    assert_eq!(result.wal_total_backfilled, 0, "{result:?}");
-    assert_eq!(result.wal_checkpoint_backfilled, 0, "{result:?}");
-
     for (name, mode) in [
+        (
+            "PASSIVE",
+            CheckpointMode::Passive {
+                upper_bound_inclusive: None,
+            },
+        ),
         ("FULL", CheckpointMode::Full),
         ("RESTART", CheckpointMode::Restart),
         (
@@ -1222,9 +1217,10 @@ fn subprocess_readonly_checkpoint_pinned_reader_passive_not_busy() {
     ] {
         let err = conn.checkpoint(mode).unwrap_err();
         assert!(
-            matches!(err, LimboError::Busy),
-            "{name} has frames to backfill and must be busy: {err:?}"
+            matches!(err, LimboError::ReadOnly),
+            "{name} has frames to backfill and must fail: {err:?}"
         );
+        assert_eq!(wal_max_frame(&conn), max_frame, "{name}");
     }
     assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), wal_len);
     assert_eq!(std::fs::read(&db_path).unwrap(), db_bytes);
