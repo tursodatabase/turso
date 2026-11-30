@@ -1073,6 +1073,8 @@ fn subprocess_readonly_checkpoint_truncate_fails_with_frames() {
 /// database open with `TURSO_MULTIPROCESS_BLOCKER`:
 /// - `reader`: frames exist, a read transaction pinned before the last of them is open.
 /// - `writer`: every frame is backfilled, and a write transaction without writes is open.
+/// - `backfilled_reader`: every frame is backfilled, and a read transaction that started
+///   before the backfill is open.
 #[test]
 fn multiprocess_checkpoint_blocker_child_process() {
     let Some(db_path) = std::env::var_os("TURSO_MULTIPROCESS_DB_PATH") else {
@@ -1102,6 +1104,25 @@ fn multiprocess_checkpoint_blocker_child_process() {
             let wal = reader_pager.wal.as_ref().unwrap();
             wal.begin_read_tx().unwrap();
             commit_new_pages(&conn, 4);
+            std::fs::write(&ready_file, b"ready").unwrap();
+            wait_for_file(&release_file);
+            wal.end_read_tx();
+        }
+        "backfilled_reader" => {
+            commit_new_pages(&conn, 8);
+            let reader = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            let reader_pager = reader.pager.load();
+            let wal = reader_pager.wal.as_ref().unwrap();
+            wal.begin_read_tx().unwrap();
+            let checkpoint = run_checkpoint(
+                &conn,
+                CheckpointMode::Passive {
+                    upper_bound_inclusive: None,
+                },
+            );
+            assert!(checkpoint.everything_backfilled());
             std::fs::write(&ready_file, b"ready").unwrap();
             wait_for_file(&release_file);
             wal.end_read_tx();
@@ -1261,6 +1282,54 @@ fn subprocess_readonly_checkpoint_live_writer_blocks_restart_and_truncate() {
         })
         .unwrap_or_else(|err| panic!("PASSIVE must not need the writer lock: {err:?}"));
     assert!(result.everything_backfilled(), "{result:?}");
+    assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), wal_len);
+    assert_eq!(std::fs::read(&db_path).unwrap(), db_bytes);
+    release_and_wait(child, &release_file);
+}
+
+/// RESTART and TRUNCATE on a read-only connection wait for readers like a read-write
+/// restart does, even though nothing is restarted: with every frame backfilled and another
+/// process holding a read snapshot they are busy (SQLite: 1|3|3 for both), before TRUNCATE
+/// gets to its read-only failure. PASSIVE and FULL are not blocked. Nothing is written
+/// and the shared WAL frame count stays.
+#[test]
+fn subprocess_readonly_restart_and_truncate_checkpoints_are_busy_with_reader() {
+    let (_dir, child, release_file, db_path, wal_path, _db, conn) =
+        open_readonly_beside_blocker("backfilled_reader");
+    let max_frame = wal_max_frame(&conn);
+    let wal_len = std::fs::metadata(&wal_path).unwrap().len();
+    let db_bytes = std::fs::read(&db_path).unwrap();
+
+    for (name, mode) in [
+        (
+            "PASSIVE",
+            CheckpointMode::Passive {
+                upper_bound_inclusive: None,
+            },
+        ),
+        ("FULL", CheckpointMode::Full),
+    ] {
+        let result = conn
+            .checkpoint(mode)
+            .unwrap_or_else(|err| panic!("{name} must not wait for readers: {err:?}"));
+        assert!(result.everything_backfilled(), "{name}: {result:?}");
+    }
+    for (name, mode) in [
+        ("RESTART", CheckpointMode::Restart),
+        (
+            "TRUNCATE",
+            CheckpointMode::Truncate {
+                upper_bound_inclusive: None,
+            },
+        ),
+    ] {
+        let err = conn.checkpoint(mode).unwrap_err();
+        assert!(
+            matches!(err, LimboError::Busy),
+            "{name} must be busy while another process holds a read snapshot: {err:?}"
+        );
+        assert_eq!(wal_max_frame(&conn), max_frame, "{name}");
+    }
     assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), wal_len);
     assert_eq!(std::fs::read(&db_path).unwrap(), db_bytes);
     release_and_wait(child, &release_file);

@@ -593,6 +593,10 @@ trait WalCoordination: Debug + Send + Sync {
     /// Lowest read-mark frame any reader is currently pinned at, or `None` if none. Read-only.
     fn min_pinned_read_frame(&self) -> Option<u64>;
 
+    /// Take the exclusive read marks 1..4 that a restart needs, or fail with `Busy` while a
+    /// reader holds one (in any process). Changes nothing else; `end_restart` releases them.
+    fn lock_restart_readers(&self) -> Result<()>;
+
     /// Begin a restart while the caller holds the required external checkpoint/write guards.
     fn begin_restart(&self, io: &dyn IO) -> Result<WalSnapshot>;
 
@@ -1250,7 +1254,7 @@ impl WalCoordination for InProcessWalCoordination {
         self.min_pinned_read_frame_inner()
     }
 
-    fn begin_restart(&self, io: &dyn IO) -> Result<WalSnapshot> {
+    fn lock_restart_readers(&self) -> Result<()> {
         for idx in 1..5 {
             if !self.try_read_mark_exclusive(idx) {
                 for j in 1..idx {
@@ -1258,6 +1262,13 @@ impl WalCoordination for InProcessWalCoordination {
                 }
                 return Err(LimboError::Busy);
             }
+        }
+        Ok(())
+    }
+
+    fn begin_restart(&self, io: &dyn IO) -> Result<WalSnapshot> {
+        self.lock_restart_readers()?;
+        for idx in 1..5 {
             self.set_read_mark_value_exclusive(idx, READMARK_NOT_USED);
         }
         let mut shared = self.shared.write();
@@ -2426,26 +2437,22 @@ impl WalCoordination for ShmWalCoordination {
         id = "restart_ignores_db_file_readers",
         parent = "wal_protocol_correctness"
     )]
-    fn begin_restart(&self, io: &dyn IO) -> Result<WalSnapshot> {
-        for idx in 1..5 {
-            if !self.fallback.try_read_mark_exclusive(idx) {
-                for held_idx in 1..idx {
-                    self.fallback.unlock_read_mark(held_idx);
-                }
-                return Err(LimboError::Busy);
-            }
-        }
+    fn lock_restart_readers(&self) -> Result<()> {
+        self.fallback.lock_restart_readers()?;
         // In multi-process mode, readers register with the authority (tshm shared
         // memory), not with fallback OFD byte-range locks. We must also check for
         // active cross-process readers before proceeding with the WAL restart,
         // otherwise we reset the shared WAL state while another process still has
         // an active read transaction that reads from the WAL, leading to data loss.
         if self.authority.min_active_reader_frame().is_some() {
-            for idx in 1..5 {
-                self.fallback.unlock_read_mark(idx);
-            }
+            self.fallback.end_restart();
             return Err(LimboError::Busy);
         }
+        Ok(())
+    }
+
+    fn begin_restart(&self, io: &dyn IO) -> Result<WalSnapshot> {
+        self.lock_restart_readers()?;
         Ok(self.restart_snapshot_from_authority(self.authority.snapshot(), io))
     }
 
@@ -5428,6 +5435,12 @@ impl WalFile {
                         // and nobody can write a new header. RESTART leaves the index
                         // alone. TRUNCATE must empty the file, so it fails while the WAL
                         // holds frames.
+                        if mode.should_restart_log() {
+                            // Readers make it busy like they do a read-write restart,
+                            // but nothing is reset here.
+                            self.coordination.lock_restart_readers()?;
+                            self.coordination.end_restart();
+                        }
                         if matches!(mode, CheckpointMode::Truncate { .. }) && wal_max_frame > 0 {
                             return Err(LimboError::ReadOnly.into());
                         }
