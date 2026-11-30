@@ -485,6 +485,9 @@ struct WalCommitState {
 enum CoordinationCheckpointGuardKind {
     Read0,
     Writer,
+    /// Checkpoint and writer locks without read mark 0, for a FULL checkpoint with nothing to
+    /// backfill: readers on the database file are not in its way.
+    WriterOnly,
 }
 
 /// Coordination operations that back the WAL's authoritative state.
@@ -566,6 +569,10 @@ trait WalCoordination: Debug + Send + Sync {
         &self,
         mode: CheckpointMode,
     ) -> Result<CoordinationCheckpointGuardKind>;
+
+    /// Take the checkpoint and writer locks without read mark 0, like SQLite does for a FULL
+    /// checkpoint with no frames to backfill.
+    fn acquire_writer_only_checkpoint_guard(&self) -> Result<CoordinationCheckpointGuardKind>;
 
     /// Acquire the remaining checkpoint-related locks for VACUUM when the
     /// caller already owns the raw process-local checkpoint lock.
@@ -1166,6 +1173,18 @@ impl WalCoordination for InProcessWalCoordination {
         }
     }
 
+    fn acquire_writer_only_checkpoint_guard(&self) -> Result<CoordinationCheckpointGuardKind> {
+        if !self.try_checkpoint_lock() {
+            return Err(LimboError::Busy);
+        }
+        if !self.try_write_lock() {
+            self.unlock_checkpoint_lock();
+            tracing::trace!("CheckpointGuard: write lock failed (writer only), Busy");
+            return Err(LimboError::Busy);
+        }
+        Ok(CoordinationCheckpointGuardKind::WriterOnly)
+    }
+
     fn acquire_vacuum_checkpoint_guard_from_held_lock(
         &self,
     ) -> Result<CoordinationCheckpointGuardKind> {
@@ -1192,6 +1211,10 @@ impl WalCoordination for InProcessWalCoordination {
             }
             CoordinationCheckpointGuardKind::Read0 => {
                 self.unlock_read_mark(0);
+                self.unlock_checkpoint_lock();
+            }
+            CoordinationCheckpointGuardKind::WriterOnly => {
+                self.unlock_write_lock();
                 self.unlock_checkpoint_lock();
             }
         }
@@ -2265,6 +2288,28 @@ impl WalCoordination for ShmWalCoordination {
         }
     }
 
+    fn acquire_writer_only_checkpoint_guard(&self) -> Result<CoordinationCheckpointGuardKind> {
+        if !self.authority.try_acquire_checkpoint(self.owner) {
+            return Err(LimboError::Busy);
+        }
+        if !self.authority.try_acquire_writer(self.owner) {
+            self.authority.release_checkpoint(self.owner);
+            return Err(LimboError::Busy);
+        }
+        if !self.fallback.try_checkpoint_lock() {
+            self.authority.release_writer(self.owner);
+            self.authority.release_checkpoint(self.owner);
+            return Err(LimboError::Busy);
+        }
+        if !self.fallback.try_write_lock() {
+            self.fallback.unlock_checkpoint_lock();
+            self.authority.release_writer(self.owner);
+            self.authority.release_checkpoint(self.owner);
+            return Err(LimboError::Busy);
+        }
+        Ok(CoordinationCheckpointGuardKind::WriterOnly)
+    }
+
     fn acquire_vacuum_checkpoint_guard_from_held_lock(
         &self,
     ) -> Result<CoordinationCheckpointGuardKind> {
@@ -2305,6 +2350,12 @@ impl WalCoordination for ShmWalCoordination {
             CoordinationCheckpointGuardKind::Read0 => {
                 self.fallback.unlock_read_mark(0);
                 self.fallback.unlock_checkpoint_lock();
+                self.authority.release_checkpoint(self.owner);
+            }
+            CoordinationCheckpointGuardKind::WriterOnly => {
+                self.fallback.unlock_write_lock();
+                self.fallback.unlock_checkpoint_lock();
+                self.authority.release_writer(self.owner);
                 self.authority.release_checkpoint(self.owner);
             }
         }
@@ -3211,6 +3262,10 @@ enum CheckpointLocks {
     Read0 {
         coordination: Arc<dyn WalCoordination>,
     },
+    /// Writer lock without read mark 0, see [CoordinationCheckpointGuardKind::WriterOnly].
+    WriterOnly {
+        coordination: Arc<dyn WalCoordination>,
+    },
 }
 
 /// CheckpointLockSource says whether the checkpoint state machine should acquire checkpoint_lock
@@ -3227,16 +3282,29 @@ pub(crate) enum CheckpointLockSource {
 /// The exclusive CHECKPOINTER lock.
 /// The exclusive WRITER lock (FULL, RESTART and TRUNCATE only).
 /// Exclusive lock on read-mark slots 1-N. These are immediately released after being taken.
-/// Exclusive lock on read-mark 0.
+/// Exclusive lock on read-mark 0 (not for a FULL checkpoint with nothing to backfill).
 /// Exclusive lock on read-mark slots 1-N again. These are immediately released after being taken (RESTART and TRUNCATE only).
 /// All of the above use blocking locks.
 impl CheckpointLocks {
     fn new(coordination: Arc<dyn WalCoordination>, mode: CheckpointMode) -> Result<Self> {
         let guard = coordination.acquire_checkpoint_guard(mode)?;
-        Ok(match guard {
+        Ok(Self::from_kind(coordination, guard))
+    }
+
+    fn new_writer_only(coordination: Arc<dyn WalCoordination>) -> Result<Self> {
+        let guard = coordination.acquire_writer_only_checkpoint_guard()?;
+        Ok(Self::from_kind(coordination, guard))
+    }
+
+    fn from_kind(
+        coordination: Arc<dyn WalCoordination>,
+        guard: CoordinationCheckpointGuardKind,
+    ) -> Self {
+        match guard {
             CoordinationCheckpointGuardKind::Read0 => Self::Read0 { coordination },
             CoordinationCheckpointGuardKind::Writer => Self::Writer { coordination },
-        })
+            CoordinationCheckpointGuardKind::WriterOnly => Self::WriterOnly { coordination },
+        }
     }
 
     /// Build checkpoint ownership from a checkpoint_lock that VACUUM already
@@ -3246,10 +3314,7 @@ impl CheckpointLocks {
     /// returning.
     fn from_held_vacuum_checkpoint_lock(coordination: Arc<dyn WalCoordination>) -> Result<Self> {
         let guard = coordination.acquire_vacuum_checkpoint_guard_from_held_lock()?;
-        Ok(match guard {
-            CoordinationCheckpointGuardKind::Read0 => Self::Read0 { coordination },
-            CoordinationCheckpointGuardKind::Writer => Self::Writer { coordination },
-        })
+        Ok(Self::from_kind(coordination, guard))
     }
 }
 
@@ -3261,6 +3326,9 @@ impl Drop for CheckpointLocks {
             }
             CheckpointLocks::Read0 { coordination } => {
                 coordination.release_checkpoint_guard(CoordinationCheckpointGuardKind::Read0);
+            }
+            CheckpointLocks::WriterOnly { coordination } => {
+                coordination.release_checkpoint_guard(CoordinationCheckpointGuardKind::WriterOnly);
             }
         }
     }
@@ -5117,8 +5185,19 @@ impl WalFile {
                             max_frame, nbackfills, 0,
                         )));
                     }
-                    // acquire the appropriate exclusive locks depending on the checkpoint mode
-                    self.acquire_proper_checkpoint_guard(mode, lock_source)?;
+                    // acquire the appropriate exclusive locks depending on the checkpoint mode.
+                    // Like SQLite, FULL with nothing to backfill needs the writer lock only:
+                    // read mark 0 is for readers of the database file, which a checkpoint
+                    // that copies no frame cannot disturb.
+                    let writer_only = !needs_backfill && matches!(mode, CheckpointMode::Full);
+                    self.acquire_proper_checkpoint_guard(mode, lock_source, writer_only)?;
+                    if writer_only {
+                        // A commit may have landed between the snapshot and the lock.
+                        let snapshot = self.load_coordination_snapshot();
+                        if snapshot.max_frame > snapshot.nbackfills {
+                            self.acquire_proper_checkpoint_guard(mode, lock_source, false)?;
+                        }
+                    }
                     let mut max_frame = self.determine_max_safe_checkpoint_frame();
                     let nbackfills = self.load_coordination_snapshot().nbackfills;
 
@@ -5596,6 +5675,7 @@ impl WalFile {
         &self,
         mode: CheckpointMode,
         lock_source: CheckpointLockSource,
+        writer_only: bool,
     ) -> Result<()> {
         let needs_new_guard = {
             let guard = self.checkpoint_guard.read();
@@ -5616,6 +5696,9 @@ impl WalFile {
                 let _ = self.checkpoint_guard.write().take();
             }
             let guard = match lock_source {
+                CheckpointLockSource::Acquire if writer_only => {
+                    CheckpointLocks::new_writer_only(self.coordination.clone())?
+                }
                 CheckpointLockSource::Acquire => {
                     CheckpointLocks::new(self.coordination.clone(), mode)?
                 }

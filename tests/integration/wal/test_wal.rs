@@ -607,6 +607,55 @@ fn test_truncate_checkpoint_busy_while_writer_holds_lock(tmp_db: TempDatabase) -
     assert_checkpoint_busy_while_writer_holds_lock(&tmp_db, "TRUNCATE")
 }
 
+/// FULL with nothing left to backfill takes the writer lock but not read mark 0, so a reader
+/// whose transaction started on the fully backfilled WAL does not make it busy (SQLite: 0|3|3
+/// on both calls, and 0|0|0 once TRUNCATE has emptied the WAL).
+fn assert_full_checkpoint_with_reader_and_nothing_to_backfill(
+    tmp_db: &TempDatabase,
+    first_mode: &str,
+    expected: Vec<i64>,
+) -> Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA wal_autocheckpoint=0;")?;
+    conn.execute("CREATE TABLE t(x);")?;
+    conn.execute("INSERT INTO t VALUES (1);")?;
+    assert_that!(execute_and_get_ints(
+        &conn,
+        &format!("PRAGMA wal_checkpoint({first_mode});")
+    )?)
+    .is_equal_to(expected.clone());
+
+    let reader = tmp_db.connect_limbo();
+    reader.execute("BEGIN;")?;
+    assert_eq!(
+        execute_and_get_ints(&reader, "SELECT count(*) FROM t")?,
+        vec![1]
+    );
+
+    let sql = "PRAGMA wal_checkpoint(FULL);";
+    assert_that!(execute_and_get_ints(&conn, sql)?).is_equal_to(expected.clone());
+    assert_that!(execute_and_get_ints(&conn, sql)?).is_equal_to(expected.clone());
+    let result = conn.checkpoint(turso_core::CheckpointMode::Full)?;
+    assert_that!((result.wal_max_frame, result.wal_total_backfilled))
+        .is_equal_to((expected[1] as u64, expected[2] as u64));
+    reader.execute("COMMIT;")?;
+    Ok(())
+}
+
+#[allow(clippy::arc_with_non_send_sync)]
+#[turso_macros::test]
+fn test_full_checkpoint_not_busy_for_reader_after_passive(tmp_db: TempDatabase) -> Result<()> {
+    maybe_setup_tracing();
+    assert_full_checkpoint_with_reader_and_nothing_to_backfill(&tmp_db, "PASSIVE", vec![0, 3, 3])
+}
+
+#[allow(clippy::arc_with_non_send_sync)]
+#[turso_macros::test]
+fn test_full_checkpoint_not_busy_for_reader_after_truncate(tmp_db: TempDatabase) -> Result<()> {
+    maybe_setup_tracing();
+    assert_full_checkpoint_with_reader_and_nothing_to_backfill(&tmp_db, "TRUNCATE", vec![0, 0, 0])
+}
+
 /// A read-only connection on a database with an empty WAL has nothing to truncate:
 /// TRUNCATE returns 0|0|0 instead of failing on the read-only WAL file (SQLite: 0|0|0).
 #[test]
