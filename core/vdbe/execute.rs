@@ -671,11 +671,7 @@ pub fn op_checkpoint(
             ..
         })) => {
             if state.checkpoint_busy_fallback {
-                set_checkpoint_busy_result(
-                    state,
-                    *dest,
-                    Some((wal_max_frame, wal_total_backfilled)),
-                );
+                set_checkpoint_busy_result(state, *dest, (wal_max_frame, wal_total_backfilled));
             } else {
                 // https://sqlite.org/pragma.html#pragma_wal_checkpoint
                 // 1st col: 1 (checkpoint SQLITE_BUSY) or 0 (not busy).
@@ -703,10 +699,14 @@ pub fn op_checkpoint(
                 // Re-run this opcode as a Passive checkpoint.
                 return Ok(InsnFunctionStepResult::Step);
             }
-            // Passive was busy too: even the checkpoint lock was unavailable.
+            // Passive was busy too: even the checkpoint lock was unavailable. SQLite
+            // still reports the WAL frame and backfill counts it sees.
             state.checkpoint_busy_fallback = false;
             state.explicit_checkpoint_guard = None;
-            set_checkpoint_busy_result(state, *dest, None);
+            let counts = pager.wal.as_ref().map_or((0, 0), |wal| {
+                (wal.get_max_frame_in_wal(), wal.backfill_frame())
+            });
+            set_checkpoint_busy_result(state, *dest, counts);
             state.pc += 1;
             Ok(InsnFunctionStepResult::Step)
         }
@@ -720,13 +720,11 @@ pub fn op_checkpoint(
     }
 }
 
-/// Writes the busy row. `counts` is (WAL max frame, frames backfilled); `None` means
-/// SQLite's "no count" value of -1 for both.
-fn set_checkpoint_busy_result(state: &mut ProgramState, dest: usize, counts: Option<(u64, u64)>) {
-    let (log, checkpointed) = counts.map_or((-1, -1), |(log, done)| (log as i64, done as i64));
+/// Writes the busy row. `counts` is (WAL max frame, frames backfilled).
+fn set_checkpoint_busy_result(state: &mut ProgramState, dest: usize, counts: (u64, u64)) {
     state.registers.set_int(dest, 1);
-    state.registers.set_int(dest + 1, log);
-    state.registers.set_int(dest + 2, checkpointed);
+    state.registers.set_int(dest + 1, counts.0 as i64);
+    state.registers.set_int(dest + 2, counts.1 as i64);
 }
 
 pub fn op_null(

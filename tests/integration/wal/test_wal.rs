@@ -656,6 +656,64 @@ fn test_full_checkpoint_not_busy_for_reader_after_truncate(tmp_db: TempDatabase)
     assert_full_checkpoint_with_reader_and_nothing_to_backfill(&tmp_db, "TRUNCATE", vec![0, 0, 0])
 }
 
+/// A reader that started on the emptied WAL pins read mark 0 while another connection commits
+/// a frame. FULL, RESTART and TRUNCATE are busy and still report the WAL frame count and the
+/// backfill count, never -1 (SQLite: 1|1|0 for all three).
+fn assert_busy_row_has_counts_with_mark_zero_reader(
+    tmp_db: &TempDatabase,
+    mode: &str,
+) -> Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA wal_autocheckpoint=0;")?;
+    conn.execute("CREATE TABLE t(x);")?;
+    conn.execute("INSERT INTO t VALUES (1);")?;
+    assert_that!(execute_and_get_ints(
+        &conn,
+        "PRAGMA wal_checkpoint(TRUNCATE);"
+    )?)
+    .is_equal_to(vec![0, 0, 0]);
+
+    let reader = tmp_db.connect_limbo();
+    reader.execute("BEGIN;")?;
+    assert_eq!(
+        execute_and_get_ints(&reader, "SELECT count(*) FROM t")?,
+        vec![1]
+    );
+    conn.execute("INSERT INTO t VALUES (2);")?;
+
+    let sql = format!("PRAGMA wal_checkpoint({mode});");
+    assert_that!(execute_and_get_ints(&conn, &sql)?).is_equal_to(vec![1, 1, 0]);
+    reader.execute("COMMIT;")?;
+    Ok(())
+}
+
+#[allow(clippy::arc_with_non_send_sync)]
+#[turso_macros::test]
+fn test_full_checkpoint_busy_row_has_counts_with_mark_zero_reader(
+    tmp_db: TempDatabase,
+) -> Result<()> {
+    maybe_setup_tracing();
+    assert_busy_row_has_counts_with_mark_zero_reader(&tmp_db, "FULL")
+}
+
+#[allow(clippy::arc_with_non_send_sync)]
+#[turso_macros::test]
+fn test_restart_checkpoint_busy_row_has_counts_with_mark_zero_reader(
+    tmp_db: TempDatabase,
+) -> Result<()> {
+    maybe_setup_tracing();
+    assert_busy_row_has_counts_with_mark_zero_reader(&tmp_db, "RESTART")
+}
+
+#[allow(clippy::arc_with_non_send_sync)]
+#[turso_macros::test]
+fn test_truncate_checkpoint_busy_row_has_counts_with_mark_zero_reader(
+    tmp_db: TempDatabase,
+) -> Result<()> {
+    maybe_setup_tracing();
+    assert_busy_row_has_counts_with_mark_zero_reader(&tmp_db, "TRUNCATE")
+}
+
 /// A read-only connection on a database with an empty WAL has nothing to backfill or truncate:
 /// every mode returns 0|0|0 instead of failing on the read-only WAL file (SQLite: 0|0|0).
 #[test]
