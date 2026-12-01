@@ -1014,3 +1014,46 @@ fn run_wal_checkpoint_until_done(
         }
     }
 }
+
+/// A TRUNCATE checkpoint must size the DB file from the checkpointed WAL, not
+/// from an old snapshot of the connection that runs the checkpoint.
+#[test]
+#[cfg_attr(
+    all(target_os = "windows", not(feature = "win_iocp")),
+    ignore = "shared WAL coordination requires the experimental Windows IOCP backend"
+)]
+fn test_truncate_checkpoint_from_stale_connection_keeps_new_pages() {
+    let (db, _dir) = get_database();
+    let conn1 = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let conn2 = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn1
+        .execute("create table test (id integer primary key, value blob)")
+        .unwrap();
+    conn1
+        .execute("insert into test(value) values (randomblob(100))")
+        .unwrap();
+    // conn1 keeps the WAL snapshot of its last read transaction.
+    assert_eq!(count_test_table(&conn1), 1);
+    // conn2 grows the database after that snapshot.
+    for _ in 0..10 {
+        conn2
+            .execute("insert into test(value) values (randomblob(3000))")
+            .unwrap();
+    }
+    let mut stmt = conn1.prepare("pragma wal_checkpoint(truncate)").unwrap();
+    stmt.run_with_row_callback(|_| Ok(())).unwrap();
+    drop(stmt);
+    let mut stmt = conn2.prepare("pragma integrity_check").unwrap();
+    let mut rows = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        rows.push(row.get::<String>(0).unwrap());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rows, vec!["ok".to_string()]);
+    assert_eq!(count_test_table(&conn2), 11);
+}
