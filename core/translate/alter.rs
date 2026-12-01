@@ -2560,6 +2560,13 @@ fn emit_rewrite_table_rows(
         source_column_by_schema_idx.len(),
         rewritten_table.columns().len()
     );
+    // The loop below reads and replaces rows by rowid. Replacing a row of a
+    // WITHOUT ROWID table needs the same support as UPDATE of such a table.
+    if !original_btree.has_rowid {
+        return Err(LimboError::ParseError(
+            "ALTER TABLE that rewrites the rows of WITHOUT ROWID tables is not supported".into(),
+        ));
+    }
 
     let non_virtual_column_count = layout.num_non_virtual_cols();
     let root_page = rewritten_table.root_page;
