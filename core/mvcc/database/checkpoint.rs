@@ -2675,10 +2675,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     // `on_checkpoint_start`. A reader that holds a read mark, for example
                     // a connection that reads page 1 while it opens, then makes the
                     // checkpoint fail with Busy before it changes durable state.
+                    // The guard also blocks new WAL readers until the WAL restart,
+                    // so no read mark can make the restart fail after the hook.
                     if let Some(wal) = self.pager.wal.as_ref() {
-                        if !wal.holds_read_lock() {
-                            wal.acquire_checkpoint_guard_before_write()?;
+                        // A read tx of the caller (auto-checkpoint after commit) holds a
+                        // read mark. CommitPagerTxn ends it anyway, so end it here.
+                        if wal.holds_read_lock() {
+                            self.pager.end_read_tx();
                         }
+                        wal.acquire_checkpoint_guard_before_write()?;
                     }
                 }
                 self.mvstore.storage.on_checkpoint_start()?;
