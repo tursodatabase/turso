@@ -14,7 +14,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use strum::EnumString;
 use tracing::{instrument, Level};
 
-use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use crate::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::RwLock;
 use bitflags::bitflags;
 use std::fmt::{Debug, Formatter};
@@ -3791,7 +3791,7 @@ impl WalFile {
         };
         // Pairs with the fence in acquire_checkpoint_guard_before_write: either
         // this reader sees the barrier, or the checkpointer sees this read mark.
-        std::sync::atomic::fence(Ordering::SeqCst);
+        fence(Ordering::SeqCst);
         if self.coordination.reader_barrier_active() && !self.owns_reader_barrier() {
             self.coordination.end_read_tx(read_guard);
             tracing::debug!(
@@ -4730,7 +4730,7 @@ impl Wal for WalFile {
         // New readers must not take a read mark until the WAL restart is done,
         // otherwise the restart returns Busy after on_checkpoint_start.
         guard.set_reader_barrier();
-        std::sync::atomic::fence(Ordering::SeqCst);
+        fence(Ordering::SeqCst);
         if self.coordination.min_pinned_read_frame().is_some() {
             tracing::trace!("CheckpointGuard: a reader holds a read mark, returning Busy");
             return Err(LimboError::Busy);
