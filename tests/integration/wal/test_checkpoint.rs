@@ -512,7 +512,9 @@ fn test_wal_restart_blocks_readers() {
             .execute(format!("insert into test(value) values ('value{i}')"))
             .unwrap();
     }
-    // now that we have some frames to checkpoint, try again
+    // now that we have some frames to checkpoint, try again. The backfill can
+    // complete, but the restart that the caller does after the DB file sync
+    // must return Busy while the reader holds a read mark.
     conn2.get_pager().begin_read_tx().unwrap();
     let p = conn1.get_pager();
     let w = p.wal().unwrap();
@@ -521,8 +523,15 @@ fn test_wal_restart_blocks_readers() {
             Ok(IOResult::IO(io)) => {
                 io.wait(db.io.as_ref()).unwrap();
             }
-            Ok(IOResult::Done(_)) => {
-                panic!("Checkpoint should not have succeeded");
+            Ok(IOResult::Done(result)) => {
+                let err = w
+                    .restart_log_after_checkpoint(&result)
+                    .expect_err("restart should not have succeeded");
+                assert!(
+                    matches!(err, LimboError::Busy),
+                    "should return busy if we have readers"
+                );
+                break;
             }
             Err(e) => {
                 assert!(
