@@ -115,6 +115,23 @@ fn failed_mid_batch_leader_does_not_cover_retry_hole() {
     );
 }
 
+#[test]
+fn retry_after_write_keeps_durable_below_the_hole() {
+    let coordinator = CommitCoordinator::new();
+    let claimed = coordinator.enqueue(1, empty_record(10), SyncMode::Full);
+    let GroupWork::Lead { writing, .. } = coordinator.take_work() else {
+        panic!("expected the first commit to lead");
+    };
+    assert_eq!(writing.ticket, claimed);
+    coordinator.note_written(claimed);
+    coordinator.request_retry(claimed);
+    coordinator.mark_durable(claimed);
+
+    assert_eq!(coordinator.written_through(), 0);
+    assert_eq!(coordinator.durable_through(), 0);
+    assert!(coordinator.take_retry(claimed));
+}
+
 /// The owner drops after `take_work` and before `request_retry`. The retry
 /// set must stay empty, or every later ticket parks.
 #[test]
