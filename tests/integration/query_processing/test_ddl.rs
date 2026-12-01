@@ -1,5 +1,6 @@
 use crate::common::{rusqlite_integrity_check, ExecRows, TempDatabase};
 use crate::queued_io::QueuedIo;
+use anyhow::Context;
 use asserting::prelude::*;
 use std::sync::Arc;
 use turso_core::{ConnectOpts, Database, LimboError, SessionRole, StepResult, IO};
@@ -822,4 +823,141 @@ fn create_database_with_sqlite(
     let db_path = tmp_dir.path().join("test.db");
     rusqlite::Connection::open(&db_path)?.execute_batch(sql)?;
     Ok((tmp_dir, db_path))
+}
+
+/// DDL on the temp database must not write the main database. In SQLite the
+/// file of a new main database stays empty.
+#[test]
+fn test_temp_ddl_leaves_a_new_main_database_unwritten() -> anyhow::Result<()> {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TEMP TABLE t(x)")?;
+    assert_eq!(std::fs::metadata(&db.path)?.len(), 0);
+    Ok(())
+}
+
+/// DDL on the temp database or on an attached database must not need the
+/// write lock of the main database. Each statement runs while another
+/// connection has a write transaction on main, as SQLite allows.
+#[test]
+fn test_ddl_on_temp_and_attached_databases_while_another_connection_writes_main(
+) -> anyhow::Result<()> {
+    let db = TempDatabase::builder()
+        .with_opts(turso_core::DatabaseOpts::new().with_attach(true))
+        .build();
+    let aux_dir = tempfile::TempDir::new()?;
+    let aux_path = aux_dir.path().join("aux.db");
+    let writer = db.connect_limbo();
+    let conn = db.connect_limbo();
+    writer.execute("CREATE TABLE m(x)")?;
+    conn.execute(format!("ATTACH '{}' AS aux", aux_path.display()))?;
+
+    writer.execute("BEGIN IMMEDIATE")?;
+    writer.execute("INSERT INTO m VALUES (1)")?;
+    for sql in [
+        "CREATE TEMP TABLE tt(x)",
+        "CREATE INDEX temp.tti ON tt(x)",
+        "CREATE TEMP VIEW tv AS SELECT x FROM tt",
+        "CREATE TEMP TRIGGER ttr AFTER INSERT ON tt BEGIN SELECT 1; END",
+        "ALTER TABLE temp.tt ADD COLUMN y",
+        "ALTER TABLE temp.tt RENAME TO tt2",
+        "DROP TRIGGER temp.ttr",
+        "DROP VIEW temp.tv",
+        "DROP INDEX temp.tti",
+        "DROP TABLE temp.tt2",
+        "CREATE TABLE aux.at(x)",
+        "CREATE INDEX aux.ati ON at(x)",
+        "CREATE VIEW aux.av AS SELECT x FROM at",
+        "CREATE TRIGGER aux.atr AFTER INSERT ON at BEGIN SELECT 1; END",
+        "INSERT INTO aux.at VALUES (1)",
+        "ALTER TABLE aux.at ADD COLUMN y",
+        "ALTER TABLE aux.at RENAME TO at2",
+        "ANALYZE aux",
+        "DROP TRIGGER aux.atr",
+        "DROP VIEW aux.av",
+        "DROP INDEX aux.ati",
+    ] {
+        conn.execute(sql).with_context(|| sql.to_string())?;
+    }
+    writer.execute("COMMIT")?;
+
+    let aux_tables: Vec<(String,)> = conn.exec_rows("SELECT name FROM aux.sqlite_schema");
+    assert_eq!(
+        aux_tables,
+        vec![("at2".to_string(),), ("sqlite_stat1".to_string(),)]
+    );
+    let rows: Vec<(i64, i64)> = conn.exec_rows("SELECT x, y IS NULL FROM aux.at2");
+    assert_eq!(rows, vec![(1, 1)]);
+    let main_rows: Vec<(i64,)> = writer.exec_rows("SELECT x FROM m");
+    assert_eq!(main_rows, vec![(1,)]);
+    Ok(())
+}
+
+/// With change capture on, DDL on an attached database writes its CDC rows to
+/// the main database, and `DROP TABLE` also deletes the row of the table from
+/// `turso_cdc_version` there. These statements must still write main, so
+/// another connection sees their CDC rows.
+#[test]
+fn test_cdc_of_ddl_on_an_attached_database_commits_on_main() -> anyhow::Result<()> {
+    let db = TempDatabase::builder()
+        .with_opts(turso_core::DatabaseOpts::new().with_attach(true))
+        .build();
+    let aux_dir = tempfile::TempDir::new()?;
+    let aux_path = aux_dir.path().join("aux.db");
+    let conn = db.connect_limbo();
+    conn.execute("PRAGMA capture_data_changes_conn('full')")?;
+    conn.execute(format!("ATTACH '{}' AS aux", aux_path.display()))?;
+    conn.execute("CREATE TABLE aux.t(x)")?;
+    conn.execute("CREATE INDEX aux.ti ON t(x)")?;
+    conn.execute("DROP TABLE aux.t")?;
+
+    let other = db.connect_limbo();
+    let changes: Vec<(i64, String)> =
+        other.exec_rows("SELECT change_type, coalesce(table_name, '') FROM turso_cdc");
+    let schema_change = |change_type| (change_type, "sqlite_schema".to_string());
+    let commit = (2, String::new());
+    assert_eq!(
+        changes,
+        vec![
+            schema_change(1),
+            commit.clone(),
+            schema_change(1),
+            commit.clone(),
+            schema_change(-1),
+            commit,
+        ]
+    );
+    Ok(())
+}
+
+/// `turso_cdc_version` in the main database has a row for each CDC table, and
+/// CDC tables are always in main. Dropping a table of another database with
+/// the name of a CDC table must keep that row and must not write main.
+#[test]
+fn test_drop_of_an_attached_table_named_like_the_cdc_table_keeps_its_version() -> anyhow::Result<()>
+{
+    let db = TempDatabase::builder()
+        .with_opts(turso_core::DatabaseOpts::new().with_attach(true))
+        .build();
+    let aux_dir = tempfile::TempDir::new()?;
+    let aux_path = aux_dir.path().join("aux.db");
+    let conn = db.connect_limbo();
+    conn.execute("PRAGMA capture_data_changes_conn('full')")?;
+    conn.execute("PRAGMA capture_data_changes_conn('off')")?;
+    conn.execute(format!("ATTACH '{}' AS aux", aux_path.display()))?;
+    for sql in [
+        "CREATE TABLE aux.turso_cdc(x)",
+        "DROP TABLE aux.turso_cdc",
+        "CREATE TEMP TABLE turso_cdc(x)",
+        "DROP TABLE temp.turso_cdc",
+    ] {
+        conn.execute(sql).with_context(|| sql.to_string())?;
+    }
+
+    let other = db.connect_limbo();
+    for conn in [&conn, &other] {
+        let versions: Vec<(String,)> = conn.exec_rows("SELECT table_name FROM turso_cdc_version");
+        assert_eq!(versions, vec![("turso_cdc".to_string(),)]);
+    }
+    Ok(())
 }
