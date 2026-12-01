@@ -1,0 +1,69 @@
+@database :memory:
+
+# The record of a WITHOUT ROWID table stores the PRIMARY KEY columns first.
+# INSERT must give each value the type of its own column, not the type of the
+# column at the same position in the CREATE TABLE.
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test insert-without-rowid-strict-column-types {
+    CREATE TABLE s(a INT, b TEXT, d REAL, PRIMARY KEY(b)) WITHOUT ROWID, STRICT;
+    INSERT INTO s VALUES(1, 'a', 3);
+    SELECT typeof(a), typeof(b), typeof(d) FROM s;
+    PRAGMA integrity_check;
+}
+expect {
+    integer|text|real
+    ok
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test insert-without-rowid-column-affinity {
+    CREATE TABLE s(a INT, b TEXT, d REAL, PRIMARY KEY(b)) WITHOUT ROWID;
+    INSERT INTO s VALUES('1', '5', 3);
+    SELECT typeof(a), typeof(b), typeof(d) FROM s;
+}
+expect {
+    integer|text|real
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test insert-without-rowid-composite-key-column-affinity {
+    CREATE TABLE s(a INT, b TEXT, c NUMERIC, d REAL, PRIMARY KEY(d, b)) WITHOUT ROWID;
+    INSERT INTO s VALUES('1', '5', '7', '3'), ('2', '6', 'x', '4');
+    INSERT INTO s SELECT '3', '7', '8.0', '5';
+    SELECT a, typeof(a), b, typeof(b), c, typeof(c), quote(d), typeof(d) FROM s ORDER BY a;
+}
+expect {
+    1|integer|5|text|7|integer|3.0|real
+    2|integer|6|text|x|text|4.0|real
+    3|integer|7|text|8|integer|5.0|real
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test insert-without-rowid-column-affinity-with-virtual-column {
+    CREATE TABLE s(a INT, g AS (a + 1), b TEXT, d REAL, PRIMARY KEY(b)) WITHOUT ROWID;
+    INSERT INTO s(a, b, d) VALUES('1', '5', '3');
+    SELECT typeof(a), g, typeof(b), typeof(d) FROM s;
+}
+expect {
+    integer|2|text|real
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test insert-without-rowid-before-trigger-new-affinity {
+    CREATE TABLE s(a INT, b TEXT, d REAL, PRIMARY KEY(b)) WITHOUT ROWID;
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr BEFORE INSERT ON s BEGIN
+        INSERT INTO log VALUES(typeof(NEW.a) || ',' || typeof(NEW.b) || ',' || typeof(NEW.d));
+    END;
+    INSERT INTO s VALUES('1', '5', '3');
+    SELECT x FROM log;
+}
+expect {
+    integer,text,real
+}
