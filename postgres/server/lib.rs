@@ -869,6 +869,17 @@ fn execute_query(
     let mut encode_failed = false;
 
     let on_row = |row: &turso_core::Row| {
+        // A schema change committed after prepare re-prepares the statement
+        // on its first step, and the rows no longer match the description.
+        if row.len() != text_types.len() {
+            encode_failed = true;
+            return Err(turso_pg::sqlstate_error(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                "cached plan must not change result type",
+                None,
+            )
+            .into());
+        }
         let mut encoder = DataRowEncoder::new(header_clone.clone());
         for (i, val) in row.get_values().enumerate() {
             let (pg_type, format) = header_clone
@@ -1362,6 +1373,29 @@ mod tests {
     };
 
     use turso_pg_client::{BackendEvent, ConnParams, PgConn};
+
+    /// Another connection adds a column between prepare and the first step.
+    #[test]
+    fn column_added_between_prepare_and_run() {
+        let (_io, db) = turso_pg::open_database(
+            ":memory:",
+            None,
+            turso_pg::OpenFlags::default(),
+            turso_pg::DatabaseOpts::new(),
+        )
+        .unwrap();
+        let a = PgConnection::connect(&db).unwrap();
+        let b = PgConnection::connect(&db).unwrap();
+        a.execute("CREATE TABLE t(x int, y int)").unwrap();
+        a.execute("INSERT INTO t VALUES (1, 2)").unwrap();
+        let mut stmt = a.prepare("SELECT * FROM t").unwrap();
+        let header = Arc::new(build_field_info(&stmt, &Format::UnifiedText).unwrap());
+        b.execute("ALTER TABLE t ADD COLUMN z int").unwrap();
+        let Err(error) = execute_query(&mut stmt, header) else {
+            panic!("rows of the old shape after ADD COLUMN");
+        };
+        assert_eq!(sqlstate(error), SQLSTATE_FEATURE_NOT_SUPPORTED);
+    }
 
     #[test]
     fn error_response_fields_end_at_nul() {
