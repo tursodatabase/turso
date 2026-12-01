@@ -39,7 +39,7 @@ use crate::{
     },
     sync::{
         self,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, LazyLock, Mutex, RwLock, Weak,
     },
     turso_assert, turso_assert_greater_than_or_equal,
@@ -824,6 +824,10 @@ pub struct Database<
     F: alloc::ConcurrentAllocator = alloc::DynAllocator,
 > {
     pub(crate) mv_store: ArcSwapOption<mvcc::MvStore<mvcc::MvccClock, A>>,
+    /// True after a reload after an external restore published the restored
+    /// state and then failed, until a reload succeeds. While it is true,
+    /// statements and checkpoints fail.
+    pub(crate) reload_after_external_restore_failed: AtomicBool,
     pub(crate) allocators: DatabaseAllocators<A, F>,
     pub(crate) schema: Arc<Mutex<Arc<Schema>>>,
     pub db_file: Arc<dyn DatabaseStorage>,
@@ -1002,6 +1006,7 @@ impl Database {
 
         let db = Database {
             mv_store,
+            reload_after_external_restore_failed: AtomicBool::new(false),
             allocators: options.allocators.clone(),
             path,
             wal_path,
@@ -2615,22 +2620,45 @@ impl Database {
         drop(new_shared_wal);
         self.mv_store.store(new_mv_store.clone());
         if let Some(mv_store) = new_mv_store {
-            let mvcc_bootstrap_conn = self._connect(
-                ConnectOpts::new(SessionRole::Superuser).with_encryption_key(encryption_key),
-                ConnectionContext::default(),
-                true,
-                None,
-                StatsRefresh::Blocking,
-            )?;
-            match mv_store.bootstrap(mvcc_bootstrap_conn.clone()) {
-                Ok(()) => {}
-                Err(LimboError::SchemaUpdated) => {
-                    mvcc_bootstrap_conn.force_reparse_schema()?;
-                    mv_store.bootstrap(mvcc_bootstrap_conn)?;
-                }
-                Err(error) => return Err(error),
+            let bootstrap = || -> Result<()> {
+                let mvcc_bootstrap_conn = self._connect(
+                    ConnectOpts::new(SessionRole::Superuser).with_encryption_key(encryption_key),
+                    ConnectionContext::default(),
+                    true,
+                    None,
+                    StatsRefresh::Blocking,
+                )?;
+                // The bootstrap promotes this connection to a regular
+                // connection before it reads sqlite_sequence for the
+                // AUTOINCREMENT tables. Keep it exempt from the check of a
+                // failed reload for the whole bootstrap, so that a reload
+                // after a failed reload can run.
+                mvcc_bootstrap_conn.set_runs_reload_bootstrap(true);
+                let result = match mv_store.bootstrap(mvcc_bootstrap_conn.clone()) {
+                    Ok(()) => Ok(()),
+                    Err(LimboError::SchemaUpdated) => mvcc_bootstrap_conn
+                        .force_reparse_schema()
+                        .and_then(|()| mv_store.bootstrap(mvcc_bootstrap_conn.clone())),
+                    Err(error) => Err(error),
+                };
+                mvcc_bootstrap_conn.set_runs_reload_bootstrap(false);
+                result
+            };
+            // The bootstrap connection reads through the published state, so
+            // the bootstrap runs after the publication. If it fails, the new
+            // MV store is not bootstrapped, and a query on it panics. The
+            // state of before the reload does not match the restored files,
+            // so putting it back would serve rows that the restore removed,
+            // and a checkpoint would write them over the restored files.
+            // Thus statements and checkpoints fail until a reload succeeds.
+            if let Err(error) = bootstrap() {
+                self.reload_after_external_restore_failed
+                    .store(true, Ordering::SeqCst);
+                return Err(error);
             }
         }
+        self.reload_after_external_restore_failed
+            .store(false, Ordering::SeqCst);
         Ok(())
     }
 
