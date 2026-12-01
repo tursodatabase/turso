@@ -868,18 +868,7 @@ fn execute_query(
     let connection = stmt.connection().clone();
     let mut encode_failed = false;
 
-    let on_row = |row: &turso_core::Row| {
-        // A schema change committed after prepare re-prepares the statement
-        // on its first step, and the rows no longer match the description.
-        if row.len() != text_types.len() {
-            encode_failed = true;
-            return Err(turso_pg::sqlstate_error(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
-                "cached plan must not change result type",
-                None,
-            )
-            .into());
-        }
+    let mut encode_row = |row: &turso_core::Row| -> turso_pg::Result<()> {
         let mut encoder = DataRowEncoder::new(header_clone.clone());
         for (i, val) in row.get_values().enumerate() {
             let (pg_type, format) = header_clone
@@ -901,7 +890,23 @@ fn execute_query(
         rows.push(encoder.finish());
         Ok(())
     };
-    let result = run_statement(stmt, on_row);
+
+    // A schema change committed after prepare re-prepares the statement on
+    // its first step. If its result columns changed, the rows no longer match
+    // the description, so fail as PostgreSQL does before sending any of them.
+    let first_row = step_statement(stmt).map_err(pg_error)?;
+    let result = if !first_row {
+        Ok(())
+    } else if !same_result_columns(stmt, &header, &text_types) {
+        stop_statement(stmt)?;
+        return Err(wire_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "cached plan must not change result type".to_string(),
+        ));
+    } else {
+        encode_row(stmt.row().expect("row should be present"))
+            .and_then(|()| run_statement(stmt, &mut encode_row))
+    };
     if encode_failed {
         stop_statement(stmt)?;
     }
@@ -909,6 +914,20 @@ fn execute_query(
 
     let data_stream = stream::iter(rows);
     Ok(Response::Query(QueryResponse::new(header, data_stream)))
+}
+
+/// Whether `stmt`, re-prepared or not, still has the result columns that
+/// `header` and `text_types` describe.
+fn same_result_columns(
+    stmt: &turso_pg::Statement,
+    header: &[FieldInfo],
+    text_types: &[turso_pg::TextType],
+) -> bool {
+    stmt.num_columns() == header.len()
+        && (0..stmt.num_columns()).all(|i| {
+            resolve_pg_type_for_column(stmt, i) == *header[i].datatype()
+                && turso_pg::TextType::of_column(stmt, i) == text_types[i]
+        })
 }
 
 /// Stops `stmt` after a row it returned could not be sent, and rolls back the
@@ -1374,9 +1393,9 @@ mod tests {
 
     use turso_pg_client::{BackendEvent, ConnParams, PgConn};
 
-    /// Another connection adds a column between prepare and the first step.
-    #[test]
-    fn column_added_between_prepare_and_run() {
+    /// Runs `SELECT * FROM t` prepared on t(x int, y int) after another
+    /// connection runs `ddl`.
+    fn select_after_schema_change(ddl: &[&str]) -> PgWireResult<Response> {
         let (_io, db) = turso_pg::open_database(
             ":memory:",
             None,
@@ -1390,11 +1409,38 @@ mod tests {
         a.execute("INSERT INTO t VALUES (1, 2)").unwrap();
         let mut stmt = a.prepare("SELECT * FROM t").unwrap();
         let header = Arc::new(build_field_info(&stmt, &Format::UnifiedText).unwrap());
-        b.execute("ALTER TABLE t ADD COLUMN z int").unwrap();
-        let Err(error) = execute_query(&mut stmt, header) else {
+        for sql in ddl {
+            b.execute(sql).unwrap();
+        }
+        execute_query(&mut stmt, header)
+    }
+
+    /// Another connection adds a column between prepare and the first step.
+    #[test]
+    fn column_added_between_prepare_and_run() {
+        let Err(error) = select_after_schema_change(&["ALTER TABLE t ADD COLUMN z int"]) else {
             panic!("rows of the old shape after ADD COLUMN");
         };
         assert_eq!(sqlstate(error), SQLSTATE_FEATURE_NOT_SUPPORTED);
+    }
+
+    /// The column count stays the same, but a column changes type.
+    #[test]
+    fn column_type_changed_between_prepare_and_run() {
+        let Err(error) = select_after_schema_change(&[
+            "ALTER TABLE t DROP COLUMN y",
+            "ALTER TABLE t ADD COLUMN y text",
+            "UPDATE t SET y = 'abc'",
+        ]) else {
+            panic!("text rows under an int4 description");
+        };
+        assert_eq!(sqlstate(error), SQLSTATE_FEATURE_NOT_SUPPORTED);
+    }
+
+    /// A schema change that leaves the result columns alone still runs.
+    #[test]
+    fn unrelated_schema_change_between_prepare_and_run() {
+        assert!(select_after_schema_change(&["CREATE TABLE u(a int)"]).is_ok());
     }
 
     #[test]
