@@ -67,3 +67,43 @@ test insert-without-rowid-before-trigger-new-affinity {
 expect {
     integer,text,real
 }
+
+# ALTER TABLE reads and replaces each row by rowid when it rewrites the rows.
+# A WITHOUT ROWID table has no rowid, so the statement is rejected and
+# leaves the rows unchanged.
+
+@skip-if sqlite "SQLite rewrites the rows of a WITHOUT ROWID table for DROP COLUMN"
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test alter-drop-column-without-rowid-error {
+    CREATE TABLE t(a, b, d PRIMARY KEY) WITHOUT ROWID;
+    INSERT INTO t VALUES(1, 2, 3);
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    ALTER TABLE that rewrites the rows of WITHOUT ROWID tables is not supported
+}
+
+@skip-if sqlite "ALTER COLUMN is a Turso extension"
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test alter-column-type-without-rowid-error {
+    CREATE TABLE s(a INT, b TEXT, PRIMARY KEY(b)) WITHOUT ROWID, STRICT;
+    INSERT INTO s VALUES(1, '2');
+    ALTER TABLE s ALTER COLUMN a TO a TEXT;
+}
+expect error {
+    ALTER TABLE that rewrites the rows of WITHOUT ROWID tables is not supported
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test alter-drop-virtual-column-without-rowid {
+    CREATE TABLE t(a, b PRIMARY KEY, c AS (a + 1)) WITHOUT ROWID;
+    INSERT INTO t VALUES(1, 2);
+    ALTER TABLE t DROP COLUMN c;
+    SELECT * FROM t;
+}
+expect {
+    1|2
+}
