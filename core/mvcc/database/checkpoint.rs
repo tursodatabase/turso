@@ -2670,6 +2670,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 self.durable_txid_max_new = durable_old.max(self.snapshot_ts);
                 self.maybe_stage_mvcc_metadata_write()?;
 
+                if !passive && self.mode.should_restart_log() {
+                    // Take the WAL locks of the RESTART/TRUNCATE step before
+                    // `on_checkpoint_start`. A reader that holds a read mark, for example
+                    // a connection that reads page 1 while it opens, then makes the
+                    // checkpoint fail with Busy before it changes durable state.
+                    if let Some(wal) = self.pager.wal.as_ref() {
+                        if !wal.holds_read_lock() {
+                            wal.acquire_checkpoint_guard_before_write()?;
+                        }
+                    }
+                }
                 self.mvstore.storage.on_checkpoint_start()?;
 
                 if self.write_set.is_empty() && self.index_write_set.is_empty() {

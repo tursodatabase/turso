@@ -817,6 +817,11 @@ pub trait Wal: Debug + Send + Sync {
     fn backfill_frame(&self) -> u64;
     fn rollback(&self, rollback_to: Option<RollbackTo>);
     fn abort_checkpoint(&self);
+    /// Take the checkpoint lock and read mark 0 exclusively before a RESTART or
+    /// TRUNCATE checkpoint writes anything, and return `Busy` if a reader holds a
+    /// read mark. The next RESTART or TRUNCATE `checkpoint` on this connection keeps
+    /// these locks and adds the write lock. `abort_checkpoint` releases them.
+    fn acquire_checkpoint_guard_before_write(&self) -> Result<()>;
     fn get_last_checksum(&self) -> (u32, u32);
 
     /// Return unique set of pages changed **after** frame_watermark position and until current WAL session max_frame_no
@@ -3381,13 +3386,9 @@ impl Drop for VacuumLockGuard {
 /// To manage and ensure that no locks are leaked during checkpointing in
 /// the case of errors. It is held by the WalFile while checkpoint is ongoing
 /// then transferred to the CheckpointResult if necessary.
-enum CheckpointLocks {
-    Writer {
-        coordination: Arc<dyn WalCoordination>,
-    },
-    Read0 {
-        coordination: Arc<dyn WalCoordination>,
-    },
+struct CheckpointLocks {
+    coordination: Arc<dyn WalCoordination>,
+    kind: CoordinationCheckpointGuardKind,
 }
 
 /// CheckpointLockSource says whether the checkpoint state machine should acquire checkpoint_lock
@@ -3409,11 +3410,24 @@ pub(super) enum CheckpointLockSource {
 /// All of the above use blocking locks.
 impl CheckpointLocks {
     fn new(coordination: Arc<dyn WalCoordination>, mode: CheckpointMode) -> Result<Self> {
-        let guard = coordination.acquire_checkpoint_guard(mode)?;
-        Ok(match guard {
-            CoordinationCheckpointGuardKind::Read0 => Self::Read0 { coordination },
-            CoordinationCheckpointGuardKind::Writer => Self::Writer { coordination },
-        })
+        let kind = coordination.acquire_checkpoint_guard(mode)?;
+        Ok(Self { coordination, kind })
+    }
+
+    fn is_writer(&self) -> bool {
+        self.kind == CoordinationCheckpointGuardKind::Writer
+    }
+
+    /// Add the write lock to a read-mark-0 guard without releasing the locks it holds.
+    fn upgrade_to_writer(&mut self) -> Result<()> {
+        if self.kind == CoordinationCheckpointGuardKind::Read0 {
+            if !self.coordination.try_begin_write_tx() {
+                tracing::trace!("CheckpointGuard: write lock upgrade failed, returning Busy");
+                return Err(LimboError::Busy);
+            }
+            self.kind = CoordinationCheckpointGuardKind::Writer;
+        }
+        Ok(())
     }
 
     /// Build checkpoint ownership from a checkpoint_lock that VACUUM already
@@ -3422,24 +3436,14 @@ impl CheckpointLocks {
     /// the coordination backend releases the held checkpoint lock before
     /// returning.
     fn from_held_vacuum_checkpoint_lock(coordination: Arc<dyn WalCoordination>) -> Result<Self> {
-        let guard = coordination.acquire_vacuum_checkpoint_guard_from_held_lock()?;
-        Ok(match guard {
-            CoordinationCheckpointGuardKind::Read0 => Self::Read0 { coordination },
-            CoordinationCheckpointGuardKind::Writer => Self::Writer { coordination },
-        })
+        let kind = coordination.acquire_vacuum_checkpoint_guard_from_held_lock()?;
+        Ok(Self { coordination, kind })
     }
 }
 
 impl Drop for CheckpointLocks {
     fn drop(&mut self) {
-        match self {
-            CheckpointLocks::Writer { coordination } => {
-                coordination.release_checkpoint_guard(CoordinationCheckpointGuardKind::Writer);
-            }
-            CheckpointLocks::Read0 { coordination } => {
-                coordination.release_checkpoint_guard(CoordinationCheckpointGuardKind::Read0);
-            }
-        }
+        self.coordination.release_checkpoint_guard(self.kind);
     }
 }
 
@@ -4639,6 +4643,25 @@ impl Wal for WalFile {
     fn abort_checkpoint(&self) {
         let _ = self.checkpoint_guard.write().take();
         self.reset_internal_states();
+    }
+
+    fn acquire_checkpoint_guard_before_write(&self) -> Result<()> {
+        turso_assert!(
+            self.checkpoint_guard.read().is_none(),
+            "checkpoint guard already held"
+        );
+        let guard = CheckpointLocks::new(
+            self.coordination.clone(),
+            CheckpointMode::Passive {
+                upper_bound_inclusive: None,
+            },
+        )?;
+        if self.coordination.min_pinned_read_frame().is_some() {
+            tracing::trace!("CheckpointGuard: a reader holds a read mark, returning Busy");
+            return Err(LimboError::Busy);
+        }
+        *self.checkpoint_guard.write() = Some(guard);
+        Ok(())
     }
 
     fn try_begin_vacuum_checkpoint_lock(&self) -> Result<()> {
@@ -5849,10 +5872,10 @@ impl WalFile {
                     }
                     if mode.should_restart_log() {
                         turso_assert!(
-                            matches!(
-                                *self.checkpoint_guard.read(),
-                                Some(CheckpointLocks::Writer { .. })
-                            ),
+                            self.checkpoint_guard
+                                .read()
+                                .as_ref()
+                                .is_some_and(CheckpointLocks::is_writer),
                             "We must hold writer and checkpoint locks to restart the log",
                             { "checkpoint_guard": *self.checkpoint_guard.read() }
                         );
@@ -6092,17 +6115,20 @@ impl WalFile {
         lock_source: CheckpointLockSource,
     ) -> Result<()> {
         let needs_new_guard = {
-            let guard = self.checkpoint_guard.read();
-            !matches!(
-                (&*guard, mode),
-                (
-                    Some(CheckpointLocks::Read0 { .. }),
-                    CheckpointMode::Passive { .. },
-                ) | (
-                    Some(CheckpointLocks::Writer { .. }),
-                    CheckpointMode::Restart | CheckpointMode::Truncate { .. },
-                ),
-            )
+            let mut guard = self.checkpoint_guard.write();
+            match (guard.as_mut(), mode) {
+                (Some(g), CheckpointMode::Passive { .. }) => g.is_writer(),
+                (Some(g), CheckpointMode::Restart | CheckpointMode::Truncate { .. }) => {
+                    // A read-mark-0 guard from `acquire_checkpoint_guard_before_write`
+                    // keeps its locks and only adds the write lock.
+                    if g.upgrade_to_writer().is_err() {
+                        let _ = guard.take();
+                        return Err(LimboError::Busy);
+                    }
+                    false
+                }
+                _ => true,
+            }
         };
         if needs_new_guard {
             // Drop any existing guard
