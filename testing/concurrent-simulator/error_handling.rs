@@ -28,7 +28,7 @@ pub(crate) enum ErrorAction {
     Fatal,
 }
 
-fn recoverable_error_action(in_tx: bool) -> ErrorAction {
+pub(crate) fn recoverable_error_action(in_tx: bool) -> ErrorAction {
     if in_tx {
         ErrorAction::Rollback
     } else {

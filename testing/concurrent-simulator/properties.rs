@@ -61,6 +61,17 @@ pub trait Property: Send + Sync {
         Ok(())
     }
 
+    /// Called after a power loss and the reopen, before `on_restart`.
+    /// `query` runs SQL on a new connection and returns the rows.
+    /// Properties check here that the data of each transaction whose COMMIT
+    /// returned Ok survived. Default implementation does nothing.
+    fn check_after_power_loss(
+        &mut self,
+        _query: &mut dyn FnMut(&str) -> anyhow::Result<Vec<Vec<Value>>>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Called when the simulation finishes.
     /// Default implementation does nothing.
     fn finalize(&mut self) -> anyhow::Result<()> {
@@ -107,6 +118,25 @@ impl Property for SimpleKeysDoNotDisappear {
         op: &Operation,
         result: &OpResult,
     ) -> anyhow::Result<()> {
+        // Arbitrary-SQL operations (Delete/Update/Insert from sql_generation)
+        // can target *any* committed table, including the simple_kv_* ones
+        // this property tracks. They may mutate or remove rows the
+        // tracker has marked as inserted-and-not-yet-deleted. Without
+        // parsing the generated SQL we don't know which keys survive, so
+        // conservatively forget the committed keys of each table that the
+        // SQL names. A failed statement counts too: with fsync faults, a
+        // COMMIT that fails can still be durable.
+        // The "tx" buckets (Some(txn_id)) are left alone — only
+        // committed keys are forgotten — because in-tx statements only
+        // affect the issuing tx's own view.
+        if let Operation::Delete { sql } | Operation::Update { sql } | Operation::Insert { sql } =
+            &op
+        {
+            if let Some(global) = self.simple_keys_added_at.get_mut(&None) {
+                global.retain(|(table_name, _), _| !sql.contains(table_name.as_str()));
+            }
+        }
+
         let Ok(rows) = result else {
             // ignore failed operations
             return Ok(());
@@ -154,34 +184,6 @@ impl Property for SimpleKeysDoNotDisappear {
                 });
         }
 
-        // `DeleteWorkload` generates arbitrary `DELETE FROM <tbl> WHERE ...`
-        // SQL via sql_generation, and its target table can be any
-        // committed table — including the `simple_kv_*` ones tracked by
-        // this property. We don't know which keys the DELETE removed, so
-        // a subsequent SELECT that misses a previously-inserted key
-        // would falsely trip "row disappeared". Conservatively forget
-        // every committed key on any successful Delete; we lose the
-        // ability to catch real disappearances on seeds with intervening
-        // DELETEs, but the property still flags the simpler
-        // INSERT-then-SELECT pattern which is its primary value.
-        // The "tx" buckets (Some(txn_id)) are left alone — only
-        // committed keys are forgotten — because in-tx DELETEs only
-        // affect the issuing tx's own view.
-        // Arbitrary-SQL operations (Delete/Update/Insert from sql_generation)
-        // can target *any* committed table, including the simple_kv_* ones
-        // this property tracks. They may mutate or remove rows the
-        // tracker has marked as inserted-and-not-yet-deleted. Without
-        // parsing the generated SQL we don't know which keys survive, so
-        // conservatively forget every committed key after any of them.
-        // We still catch the canonical INSERT-then-SELECT pattern on
-        // seeds without intervening arbitrary mutators.
-        if let Operation::Delete { .. } | Operation::Update { .. } | Operation::Insert { .. } = &op
-        {
-            if let Some(global) = self.simple_keys_added_at.get_mut(&None) {
-                global.clear();
-            }
-        }
-
         // on successful SELECT get information about the key AdditionMoment from the "commited" state: key_exec_id
         // calculate our current ViewMoment as start_exec_id (in auto-commit mode) or start moment of the current transaction: view_exec_id
         // if we have information about key in the "commited" state and key_exec_id < view_exec_id -> then key MUST be visible
@@ -219,11 +221,30 @@ impl Property for SimpleKeysDoNotDisappear {
         }
         Ok(())
     }
+
+    fn check_after_power_loss(
+        &mut self,
+        query: &mut dyn FnMut(&str) -> anyhow::Result<Vec<Vec<Value>>>,
+    ) -> anyhow::Result<()> {
+        let mut keys: Vec<_> = self.simple_keys_added_at[&None].keys().cloned().collect();
+        keys.sort();
+        for (table_name, key) in keys {
+            let rows = query(&format!("SELECT key FROM {table_name} WHERE key = '{key}'"))
+                .map_err(|e| anyhow!("after power loss: table={table_name}, key={key}: {e}"))?;
+            if rows.is_empty() {
+                bail!(
+                    "row disappeared after power loss: table={table_name}, key={key}, \
+                     its COMMIT returned Ok"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Validate a `PRAGMA integrity_check` result. Shared by the inline property and
 /// the post-run final-only check.
-fn validate_integrity_check_result(
+pub(crate) fn validate_integrity_check_result(
     step: usize,
     fiber_id: usize,
     result: &OpResult,
@@ -1312,6 +1333,8 @@ impl Property for SequenceCorrectnessProperty {
                     || err_msg.contains("Commit dependency aborted")
                     || err_msg.contains("Database schema conflict")
                     || err_msg.contains("setval requires an exclusive transaction")
+                    // The write may or may not be durable.
+                    || err_msg.contains(crate::INJECTED_FSYNC_FAILURE)
                 {
                     self.fiber_last_nextval
                         .remove(&(fiber_id, seq_name.clone()));
