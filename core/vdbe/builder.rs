@@ -446,6 +446,7 @@ impl ProgramBuilderFlags {
     const HIDES_CONSTRAINT_VALUES: u16 = 1 << 11;
     const READS_DATABASE_FILE: u16 = 1 << 12;
     const CHECKS_EXISTING_ROWS: u16 = 1 << 13;
+    const DELETES_ROWS_OF_DROPPED_TABLE: u16 = 1 << 14;
 
     const fn new(is_subprogram: bool) -> Self {
         let mut new = Self(0);
@@ -528,6 +529,19 @@ impl ProgramBuilderFlags {
     #[inline]
     pub const fn set_reads_database_file(&mut self, v: bool) {
         self.set(Self::READS_DATABASE_FILE, v)
+    }
+
+    #[inline]
+    /// Whether the builder is emitting the DELETE of the rows of a table that
+    /// DROP TABLE runs when foreign keys are on, like SQLite's
+    /// `Parse.disableTriggers`. Trigger and foreign key action programs have
+    /// their own builders, so their statements do not see the flag.
+    pub const fn deletes_rows_of_dropped_table(self) -> bool {
+        self.get(Self::DELETES_ROWS_OF_DROPPED_TABLE)
+    }
+    #[inline]
+    const fn set_deletes_rows_of_dropped_table(&mut self, v: bool) {
+        self.set(Self::DELETES_ROWS_OF_DROPPED_TABLE, v)
     }
 
     #[inline]
@@ -2422,6 +2436,19 @@ impl ProgramBuilder {
         self.incr_nesting();
         let res = body(self);
         self.decr_nesting();
+        res
+    }
+
+    /// Runs `body` with [ProgramBuilderFlags::deletes_rows_of_dropped_table]
+    /// set, restoring its previous value afterward.
+    pub fn with_deletes_rows_of_dropped_table<T>(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let prev = self.flags.deletes_rows_of_dropped_table();
+        self.flags.set_deletes_rows_of_dropped_table(true);
+        let res = body(self);
+        self.flags.set_deletes_rows_of_dropped_table(prev);
         res
     }
 

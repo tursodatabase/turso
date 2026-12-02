@@ -34,6 +34,7 @@ use crate::stats::STATS_TABLE;
 use crate::storage::pager::CreateBTreeFlags;
 use crate::translate::catalog::CatalogContext;
 use crate::translate::collate::CollationSeq;
+use crate::translate::delete::emit_delete_of_dropped_table;
 use crate::translate::emitter::{prepare_cdc_if_necessary, Resolver};
 use crate::translate::expr::expr_type::{
     dialect_cast_source, first_and_third_arguments, iif_values, query_column_type,
@@ -42,7 +43,6 @@ use crate::translate::expr::expr_type::{
 use crate::translate::expr::{
     bind_self_reference, takes_input_of_type, walk_expr, SelfReference, WalkControl,
 };
-use crate::translate::fkeys::{emit_fk_drop_child_table_check, emit_fk_drop_table_check};
 use crate::translate::index::check_index_key_column_type;
 use crate::translate::plan::{compound_column_affinity, Plan, QueryDestination};
 use crate::translate::select::{emit_select_plan, prepare_select_plan};
@@ -2397,20 +2397,7 @@ pub fn translate_drop_table(
             dependents,
         ));
     }
-    // Check if foreign keys are enabled and if this table is referenced by foreign keys
-    // Fire FK actions (CASCADE, SET NULL, SET DEFAULT) or check for violations (RESTRICT, NO ACTION)
-    if connection.foreign_keys_enabled()
-        && resolver.with_schema(database_id, |s| {
-            s.any_resolved_fks_referencing(namespace.id, name)
-        })
-    {
-        emit_fk_drop_table_check(program, resolver, name, connection, namespace)?;
-    }
-    if connection.foreign_keys_enabled()
-        && resolver.with_schema(database_id, |s| s.has_child_fks(namespace.id, name))
-    {
-        emit_fk_drop_child_table_check(program, resolver, name, namespace)?;
-    }
+    emit_delete_of_dropped_table(program, resolver, connection, &tbl_name, &table, namespace)?;
     // r1 and r2. The catalog may overwrite both while it deletes its rows.
     // r2 then gets the root page that `Destroy` moved, as in SQLite's
     // bytecode.
