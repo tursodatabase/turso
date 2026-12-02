@@ -6653,3 +6653,33 @@ test fk-self-reference-update-or-replace-deletes-row-missing-its-parent {
 expect error {
     FOREIGN KEY constraint failed
 }
+
+test fk-add-column-references-keeps-declaration-order {
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE q (id INTEGER PRIMARY KEY);
+    CREATE TABLE r (id INTEGER PRIMARY KEY);
+    CREATE TABLE c (a REFERENCES p, b, FOREIGN KEY (b) REFERENCES q);
+    ALTER TABLE c ADD COLUMN d REFERENCES r;
+    SELECT id, "table", "from" FROM pragma_foreign_key_list('c');
+}
+expect {
+    0|q|b
+    1|r|d
+    2|p|a
+}
+
+test fk-table-constraint-action-runs-before-column-reference {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE log(s);
+    CREATE TABLE c(x REFERENCES p ON DELETE SET NULL, y, FOREIGN KEY(y) REFERENCES p ON DELETE SET NULL);
+    CREATE TRIGGER tr AFTER UPDATE ON c BEGIN INSERT INTO log VALUES (quote(new.x)||','||quote(new.y)); END;
+    INSERT INTO p VALUES(1);
+    INSERT INTO c VALUES(1,1);
+    DELETE FROM p;
+    SELECT s FROM log;
+}
+expect {
+    1,NULL
+    NULL,NULL
+}
