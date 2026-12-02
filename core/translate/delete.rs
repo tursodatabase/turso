@@ -174,40 +174,7 @@ pub fn plan_delete(
         )?;
     }
 
-    optimize_plan(program, &mut delete_plan, resolver, connection)?;
-    if let Plan::Delete(delete_plan_inner) = &mut delete_plan {
-        // Re-check after optimization: chosen access paths can make "delete while scanning"
-        // unsafe, so we may need to collect rowids first.
-        record_delete_optimizer_safety(delete_plan_inner, resolver, connection)?;
-        if delete_plan_inner.safety.requires_stable_write_set() {
-            ensure_delete_uses_rowset(program, delete_plan_inner);
-        }
-
-        // Rewrite the Delete plan after optimization whenever a RowSet is used (trigger/subquery
-        // safety or optimizer-induced safety), so the joined table is treated as a plain table
-        // scan again.
-        //
-        // RowSets re-seek the base table cursor for every delete, so expressions that reference
-        // columns during index maintenance must bind to the table cursor again (not the index we
-        // originally used to find the rowids).
-        //
-        // e.g. DELETE using idx_x gathers rowids, but BEFORE DELETE trigger causes re-seek on
-        // table, so expression indexes must read from that table cursor.
-        if delete_plan_inner.rowset_plan.is_some() {
-            if let Some(joined_table) = delete_plan_inner
-                .table_references
-                .joined_tables_mut()
-                .first_mut()
-            {
-                if matches!(joined_table.table, Table::BTree(_)) {
-                    joined_table.op = Operation::Scan(Scan::BTreeTable {
-                        iter_dir: IterationDirection::Forwards,
-                        index: None,
-                    });
-                }
-            }
-        }
-    }
+    optimize_delete_plan(program, &mut delete_plan, resolver, connection)?;
     let Plan::Delete(ref delete) = delete_plan else {
         panic!("delete_plan is not a DeletePlan");
     };
@@ -451,6 +418,52 @@ fn estimate_num_instructions(plan: &DeletePlan) -> usize {
     let base = 20;
 
     base + plan.table_references.joined_tables().len() * 10
+}
+
+/// Optimizes a DELETE plan, and makes it collect the rowids first when it is
+/// not safe to delete the rows while it scans them.
+fn optimize_delete_plan(
+    program: &mut ProgramBuilder,
+    delete_plan: &mut Plan,
+    resolver: &Resolver,
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    optimize_plan(program, delete_plan, resolver, connection)?;
+    let Plan::Delete(delete_plan_inner) = delete_plan else {
+        panic!("delete_plan is not a DeletePlan");
+    };
+    // Re-check after optimization: chosen access paths can make "delete while scanning"
+    // unsafe, so we may need to collect rowids first.
+    record_delete_optimizer_safety(delete_plan_inner, resolver, connection)?;
+    if delete_plan_inner.safety.requires_stable_write_set() {
+        ensure_delete_uses_rowset(program, delete_plan_inner);
+    }
+
+    // Rewrite the Delete plan after optimization whenever a RowSet is used (trigger/subquery
+    // safety or optimizer-induced safety), so the joined table is treated as a plain table
+    // scan again.
+    //
+    // RowSets re-seek the base table cursor for every delete, so expressions that reference
+    // columns during index maintenance must bind to the table cursor again (not the index we
+    // originally used to find the rowids).
+    //
+    // e.g. DELETE using idx_x gathers rowids, but BEFORE DELETE trigger causes re-seek on
+    // table, so expression indexes must read from that table cursor.
+    if delete_plan_inner.rowset_plan.is_some() {
+        if let Some(joined_table) = delete_plan_inner
+            .table_references
+            .joined_tables_mut()
+            .first_mut()
+        {
+            if matches!(joined_table.table, Table::BTree(_)) {
+                joined_table.op = Operation::Scan(Scan::BTreeTable {
+                    iter_dir: IterationDirection::Forwards,
+                    index: None,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Add post-optimizer reasons that force "collect rowids first, then delete".
