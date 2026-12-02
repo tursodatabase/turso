@@ -343,6 +343,45 @@ fn delete_by_rowid_with_fk(tmp_db: TempDatabase) -> anyhow::Result<()> {
 }
 
 // ──────────────────────────────────────────────────────────
+// DROP TABLE
+// ──────────────────────────────────────────────────────────
+
+#[turso_macros::test]
+fn drop_table_fk_violation_in_tx_restores_deleted_rows(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    // GIVEN parent row 1 with a CASCADE child, and parent row 2 with a NO ACTION child
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY, v TEXT UNIQUE)")?;
+    conn.execute("CREATE TABLE cascaded (pid REFERENCES parent(id) ON DELETE CASCADE)")?;
+    conn.execute("CREATE TABLE blocking (pid REFERENCES parent(id))")?;
+    conn.execute("INSERT INTO parent VALUES (1, 'a'), (2, 'b')")?;
+    conn.execute("INSERT INTO cascaded VALUES (1)")?;
+    conn.execute("INSERT INTO blocking VALUES (2)")?;
+
+    // WHEN DROP TABLE in a transaction deletes both rows, cascades, then fails on `blocking`
+    conn.execute("BEGIN")?;
+    conn.execute("INSERT INTO parent VALUES (3, 'c')")?;
+    let err = conn
+        .execute("DROP TABLE parent")
+        .expect_err("DROP TABLE must fail on the row that `blocking` references");
+    assert!(
+        format!("{err}").contains("FOREIGN KEY constraint failed"),
+        "unexpected error: {err}"
+    );
+    conn.execute("COMMIT")?;
+
+    // THEN the statement rollback restores the deleted and cascaded rows and keeps the INSERT
+    assert_eq!(
+        query_rows(&conn, "SELECT id, v FROM parent ORDER BY id"),
+        vec!["1|a", "2|b", "3|c"]
+    );
+    assert_eq!(query_rows(&conn, "SELECT pid FROM cascaded"), vec!["1"]);
+    assert_eq!(query_rows(&conn, "SELECT pid FROM blocking"), vec!["2"]);
+    assert_eq!(query_rows(&conn, "PRAGMA integrity_check"), vec!["ok"]);
+    Ok(())
+}
+
+// ──────────────────────────────────────────────────────────
 // SELECT (read-only) — never needs stmt journal
 // ──────────────────────────────────────────────────────────
 
