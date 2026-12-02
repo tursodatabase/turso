@@ -116,6 +116,20 @@ expect error {
     foreign keys on WITHOUT ROWID tables are not supported
 }
 
+# GIVEN a WITHOUT ROWID table with rows that a foreign key references
+# WHEN DROP TABLE runs with foreign keys on and would have to delete the rows
+# THEN it fails, because DELETE does not support WITHOUT ROWID tables
+test without-rowid-drop-referenced-table-with-rows-rejected {
+    CREATE TABLE parent(id INTEGER PRIMARY KEY, v TEXT) WITHOUT ROWID;
+    CREATE TABLE child(parent_id REFERENCES parent(id));
+    INSERT INTO parent VALUES (1, 'a');
+    PRAGMA foreign_keys = ON;
+    DROP TABLE parent;
+}
+expect error {
+    foreign keys on WITHOUT ROWID tables are not supported
+}
+
 test without-rowid-add-column-check-reads-columns-in-declared-order {
     CREATE TABLE t(c, d, a, PRIMARY KEY(a, d)) WITHOUT ROWID;
     INSERT INTO t VALUES (1, 2, 3);
