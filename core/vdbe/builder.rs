@@ -445,6 +445,7 @@ impl ProgramBuilderFlags {
     const WRITES_STORED_VALUES: u16 = 1 << 10;
     const HIDES_CONSTRAINT_VALUES: u16 = 1 << 11;
     const READS_DATABASE_FILE: u16 = 1 << 12;
+    const DELETES_ROWS_OF_DROPPED_TABLE: u16 = 1 << 13;
 
     const fn new(is_subprogram: bool) -> Self {
         let mut new = Self(0);
@@ -527,6 +528,19 @@ impl ProgramBuilderFlags {
     #[inline]
     pub const fn set_reads_database_file(&mut self, v: bool) {
         self.set(Self::READS_DATABASE_FILE, v)
+    }
+
+    #[inline]
+    /// Whether the builder is emitting the DELETE of the rows of a table that
+    /// DROP TABLE runs when foreign keys are on, like SQLite's
+    /// `Parse.disableTriggers`. Trigger and foreign key action programs have
+    /// their own builders, so their statements do not see the flag.
+    pub const fn deletes_rows_of_dropped_table(self) -> bool {
+        self.get(Self::DELETES_ROWS_OF_DROPPED_TABLE)
+    }
+    #[inline]
+    pub const fn set_deletes_rows_of_dropped_table(&mut self, v: bool) {
+        self.set(Self::DELETES_ROWS_OF_DROPPED_TABLE, v)
     }
 
     #[inline]

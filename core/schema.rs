@@ -4865,6 +4865,89 @@ impl Schema {
         namespace: NamespaceId,
         table_name: &str,
     ) -> Result<Vec<ResolvedFkRef>> {
+        self.fks_referencing(
+            namespace,
+            table_name,
+            |child_namespace, fk, child, parent| {
+                self.resolve_fk(
+                    child_namespace,
+                    fk,
+                    child,
+                    parent,
+                    /*require_unique=*/ false,
+                )
+                .map(Some)
+            },
+        )
+    }
+
+    /// The foreign keys that reference `table_name`, for the DELETE of its
+    /// rows that DROP TABLE runs. Like SQLite, that DELETE ignores a key that
+    /// has a mismatch, which is a key that does not resolve or whose parent
+    /// key has no UNIQUE index. Other statements fail on such a key.
+    pub fn resolved_fks_referencing_dropped_table(
+        &self,
+        namespace: NamespaceId,
+        table_name: &str,
+    ) -> Result<Vec<ResolvedFkRef>> {
+        self.fks_referencing(
+            namespace,
+            table_name,
+            |child_namespace, fk, child, parent| {
+                match self.resolve_fk(
+                    child_namespace,
+                    fk,
+                    child,
+                    parent,
+                    /*require_unique=*/ true,
+                ) {
+                    Ok(fk_ref) => Ok(Some(fk_ref)),
+                    Err(LimboError::ForeignKeyConstraint(_)) => Ok(None),
+                    Err(err) => Err(err),
+                }
+            },
+        )
+    }
+
+    /// The foreign keys that `child_tbl` declares, for the DELETE of its rows
+    /// that DROP TABLE runs. Like SQLite, that DELETE ignores a key that has a
+    /// mismatch (for example, a parent without a matching UNIQUE index), while
+    /// a key whose parent table does not exist returns `None` so its deferred
+    /// violations can still be cancelled.
+    pub fn resolved_fks_for_dropped_child(
+        &self,
+        namespace: NamespaceId,
+        child_tbl: &Arc<BTreeTable>,
+    ) -> Result<Vec<(Arc<ForeignKey>, Option<ResolvedFkRef>)>> {
+        let mut out = Vec::try_with_capacity_ext(child_tbl.foreign_keys.len())?;
+        for fk in &child_tbl.foreign_keys {
+            match self.resolve_child_fk(namespace, fk, child_tbl) {
+                Ok(resolved) => {
+                    out.push_within_capacity((Arc::clone(fk), resolved.map(|(fk_ref, _)| fk_ref)))
+                        .expect("dropped child FK vector was preallocated");
+                }
+                Err(LimboError::ForeignKeyConstraint(_)) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Collects what `resolve` returns for each foreign key whose parent is
+    /// `table_name`. `resolve` gets the namespace of the child table, the
+    /// key, the child table and the parent table, and returns `None` to leave
+    /// the key out.
+    fn fks_referencing(
+        &self,
+        namespace: NamespaceId,
+        table_name: &str,
+        mut resolve: impl FnMut(
+            NamespaceId,
+            &Arc<ForeignKey>,
+            &Arc<BTreeTable>,
+            &Arc<BTreeTable>,
+        ) -> Result<Option<ResolvedFkRef>>,
+    ) -> Result<Vec<ResolvedFkRef>> {
         let target = normalize_ident(table_name);
         let parent_tbl = self
             .get_btree_table(namespace, &target)
@@ -4882,13 +4965,9 @@ impl Schema {
                     {
                         continue;
                     }
-                    out.try_push(self.resolve_fk(
-                        *child_namespace,
-                        fk,
-                        &child,
-                        &parent_tbl,
-                        /*require_unique=*/ false,
-                    )?)?;
+                    if let Some(fk_ref) = resolve(*child_namespace, fk, &child, &parent_tbl)? {
+                        out.try_push(fk_ref)?;
+                    }
                 }
             }
         }
