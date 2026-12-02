@@ -894,15 +894,20 @@ fn execute_query(
     // A schema change committed after prepare re-prepares the statement on
     // its first step. If its result columns changed, the rows no longer match
     // the description, so fail as PostgreSQL does before sending any of them.
+    // PostgreSQL fails also when the query returns no rows. A statement that
+    // returned no row has already run to its end, so it is not stopped.
     let first_row = step_statement(stmt).map_err(pg_error)?;
-    let result = if !first_row {
-        Ok(())
-    } else if !same_result_columns(stmt, &header, &text_types) {
-        stop_statement(stmt)?;
+    if !same_result_columns(stmt, &header, &text_types) {
+        if first_row {
+            stop_statement(stmt)?;
+        }
         return Err(wire_error(
             SQLSTATE_FEATURE_NOT_SUPPORTED,
             "cached plan must not change result type".to_string(),
         ));
+    }
+    let result = if !first_row {
+        Ok(())
     } else {
         encode_row(stmt.row().expect("row should be present"))
             .and_then(|()| run_statement(stmt, &mut encode_row))
@@ -925,7 +930,10 @@ fn same_result_columns(
 ) -> bool {
     stmt.num_columns() == header.len()
         && (0..stmt.num_columns()).all(|i| {
-            resolve_pg_type_for_column(stmt, i) == *header[i].datatype()
+            // PostgreSQL compares the column names too, so a renamed column
+            // also changes the result.
+            stmt.get_column_name(i) == header[i].name()
+                && resolve_pg_type_for_column(stmt, i) == *header[i].datatype()
                 && turso_pg::TextType::of_column(stmt, i) == text_types[i]
         })
 }
@@ -1396,6 +1404,12 @@ mod tests {
     /// Runs `SELECT * FROM t` prepared on t(x int, y int) after another
     /// connection runs `ddl`.
     fn select_after_schema_change(ddl: &[&str]) -> PgWireResult<Response> {
+        query_after_schema_change("SELECT * FROM t", ddl)
+    }
+
+    /// Runs `query` prepared on t(x int, y int) with one row after another
+    /// connection runs `ddl`.
+    fn query_after_schema_change(query: &str, ddl: &[&str]) -> PgWireResult<Response> {
         let (_io, db) = turso_pg::open_database(
             ":memory:",
             None,
@@ -1407,7 +1421,7 @@ mod tests {
         let b = PgConnection::connect(&db).unwrap();
         a.execute("CREATE TABLE t(x int, y int)").unwrap();
         a.execute("INSERT INTO t VALUES (1, 2)").unwrap();
-        let mut stmt = a.prepare("SELECT * FROM t").unwrap();
+        let mut stmt = a.prepare(query).unwrap();
         let header = Arc::new(build_field_info(&stmt, &Format::UnifiedText).unwrap());
         for sql in ddl {
             b.execute(sql).unwrap();
@@ -1441,6 +1455,46 @@ mod tests {
     #[test]
     fn unrelated_schema_change_between_prepare_and_run() {
         assert!(select_after_schema_change(&["CREATE TABLE u(a int)"]).is_ok());
+    }
+
+    /// A rename keeps the column count and types, but PostgreSQL compares
+    /// the names too.
+    #[test]
+    fn column_renamed_between_prepare_and_run() {
+        let Err(error) = select_after_schema_change(&["ALTER TABLE t RENAME COLUMN y TO yy"])
+        else {
+            panic!("rows under the old column name after RENAME COLUMN");
+        };
+        assert_eq!(sqlstate(error), SQLSTATE_FEATURE_NOT_SUPPORTED);
+    }
+
+    /// PostgreSQL fails also when the query returns no rows.
+    #[test]
+    fn column_added_between_prepare_and_run_without_rows() {
+        let Err(error) =
+            select_after_schema_change(&["DELETE FROM t", "ALTER TABLE t ADD COLUMN z int"])
+        else {
+            panic!("no rows under the old description after ADD COLUMN");
+        };
+        assert_eq!(sqlstate(error), SQLSTATE_FEATURE_NOT_SUPPORTED);
+    }
+
+    /// Re-preparing after a schema change that leaves the result columns
+    /// alone gives the same column names, also when the names come from
+    /// expressions, aliases or a join.
+    #[test]
+    fn unrelated_schema_change_keeps_column_names() {
+        for query in [
+            "SELECT x + 1, y AS b, x::text, 'lit', NULL FROM t",
+            "SELECT t.x, t2.y FROM t JOIN t t2 ON t.x = t2.x",
+            "SELECT x, x, upper('a') FROM t WHERE false",
+        ] {
+            let result = query_after_schema_change(
+                query,
+                &["CREATE TABLE u(a int)", "ALTER TABLE t ADD COLUMN z int"],
+            );
+            assert!(result.is_ok(), "{query}: {:?}", result.err().map(sqlstate));
+        }
     }
 
     #[test]
