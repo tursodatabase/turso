@@ -2424,13 +2424,36 @@ impl PostgreSQLTranslator {
         let mut select = self.translate_select(select_stmt)?;
 
         // WITH NO DATA: create the table from the SELECT's shape without
-        // copying rows. LIMIT 0 keeps schema derivation intact while
-        // guaranteeing an empty result.
+        // copying rows. The query goes into a subquery under an outer
+        // LIMIT 0, so it keeps its own LIMIT and OFFSET, and a $N there still
+        // counts as a parameter of the statement, as in PostgreSQL.
         if into_clause.skip_data {
-            select.limit = Some(ast::Limit {
-                expr: Box::new(ast::Expr::Literal(ast::Literal::Numeric("0".into()))),
-                offset: None,
-            });
+            select = ast::Select {
+                with: None,
+                body: ast::SelectBody {
+                    select: ast::OneSelect::Select {
+                        distinctness: None,
+                        columns: vec![ast::ResultColumn::Star],
+                        from: Some(ast::FromClause {
+                            select: Box::new(ast::SelectTable::Select {
+                                select,
+                                alias: None,
+                                lateral: false,
+                            }),
+                            joins: vec![],
+                        }),
+                        where_clause: None,
+                        group_by: None,
+                        window_clause: vec![],
+                    },
+                    compounds: vec![],
+                },
+                order_by: vec![],
+                limit: Some(ast::Limit {
+                    expr: Box::new(integer_literal(0)),
+                    offset: None,
+                }),
+            };
         }
 
         Ok(ast::Stmt::CreateTable {
