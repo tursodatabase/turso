@@ -1205,3 +1205,111 @@ test fail-alter-column-makes-table-level-integer-primary-key-generated {
 expect error {
     generated column "a2" cannot be part of the PRIMARY KEY
 }
+
+# The new definition replaces the REFERENCES of the old one, both in the
+# stored SQL and in the schema that the connection uses.
+test alter-column-without-references-drops-foreign-key {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE c (a REFERENCES p(id), b);
+    ALTER TABLE c ALTER COLUMN a TO a2 INTEGER;
+    SELECT count(*) FROM pragma_foreign_key_list('c');
+    INSERT INTO c VALUES (7, 1);
+    SELECT a2, b FROM c;
+}
+expect {
+    0
+    7|1
+}
+
+test fail-alter-column-with-references-enforces-foreign-key {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE c (a INTEGER, b);
+    ALTER TABLE c ALTER COLUMN a TO a INTEGER REFERENCES p(id);
+    INSERT INTO c VALUES (7, 1);
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# DROP COLUMN writes the stored SQL from the schema of the connection, so a
+# REFERENCES that ALTER COLUMN removed must not come back.
+test alter-column-removed-references-stays-out-of-stored-sql {
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE c (a REFERENCES p(id), b, z);
+    ALTER TABLE c ALTER COLUMN a TO a2 INTEGER;
+    ALTER TABLE c DROP COLUMN z;
+    SELECT sql FROM sqlite_schema WHERE name = 'c';
+}
+expect {
+    CREATE TABLE c (a2 INTEGER, b)
+}
+
+test alter-column-keeps-table-foreign-key {
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE c (a, b, FOREIGN KEY (a) REFERENCES p(id));
+    ALTER TABLE c ALTER COLUMN a TO a2 INTEGER;
+    SELECT "from", "table", "to" FROM pragma_foreign_key_list('c');
+}
+expect {
+    a2|p|id
+}
+
+# The stored SQL renames the parent column of a new REFERENCES clause that
+# names the altered column of its own table.
+test alter-column-self-references-renamed-column {
+    CREATE TABLE c (a, b);
+    ALTER TABLE c ALTER COLUMN a TO a2 REFERENCES c(a);
+    SELECT sql FROM sqlite_schema WHERE name = 'c';
+    SELECT "from", "table", "to" FROM pragma_foreign_key_list('c');
+}
+expect {
+    CREATE TABLE c (a2 REFERENCES c (a2), b)
+    a2|c|a2
+}
+
+# A reopened database numbers the REFERENCES clauses in column order and then
+# the FOREIGN KEY table constraints. PRAGMA foreign_key_list lists them in
+# reverse.
+test alter-column-references-keeps-declaration-order {
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE q (id INTEGER PRIMARY KEY);
+    CREATE TABLE r (id INTEGER PRIMARY KEY);
+    CREATE TABLE s (id INTEGER PRIMARY KEY);
+    CREATE TABLE c (a REFERENCES p, b REFERENCES q, FOREIGN KEY (b) REFERENCES r);
+    ALTER TABLE c ALTER COLUMN a TO a REFERENCES s;
+    SELECT id, "table", "from" FROM pragma_foreign_key_list('c');
+}
+expect {
+    0|r|b
+    1|q|b
+    2|s|a
+}
+
+# ALTER COLUMN on an earlier column keeps column REFERENCES in column order
+# (after table constraints), matching the action order after a reopen.
+test alter-column-foreign-key-action-order {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE log (s);
+    CREATE TABLE c (
+        x REFERENCES p ON DELETE SET NULL,
+        y REFERENCES p ON DELETE SET NULL,
+        z,
+        FOREIGN KEY (z) REFERENCES p ON DELETE SET NULL
+    );
+    CREATE TRIGGER tr AFTER UPDATE ON c BEGIN
+        INSERT INTO log VALUES (quote(new.x) || ',' || quote(new.y) || ',' || quote(new.z));
+    END;
+    ALTER TABLE c ALTER COLUMN x TO x INTEGER REFERENCES p ON DELETE SET NULL;
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1, 1, 1);
+    DELETE FROM p;
+    SELECT s FROM log;
+}
+expect {
+    1,1,NULL
+    NULL,1,NULL
+    NULL,NULL,NULL
+}
