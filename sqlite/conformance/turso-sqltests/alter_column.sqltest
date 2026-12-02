@@ -1205,3 +1205,120 @@ test fail-alter-column-makes-table-level-integer-primary-key-generated {
 expect error {
     generated column "a2" cannot be part of the PRIMARY KEY
 }
+
+# The new definition replaces the REFERENCES of the old one, both in the
+# stored SQL and in the schema that the connection uses.
+test alter-column-without-references-drops-foreign-key {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE c (a REFERENCES p(id), b);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1, 1);
+    ALTER TABLE c ALTER COLUMN a TO a2 INTEGER;
+    SELECT count(*) FROM pragma_foreign_key_list('c');
+    DELETE FROM p;
+    INSERT INTO c VALUES (7, 1);
+    SELECT a2, b FROM c;
+}
+expect {
+    0
+    1|1
+    7|1
+}
+
+test fail-alter-column-with-references-enforces-foreign-key {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE c (a INTEGER, b);
+    ALTER TABLE c ALTER COLUMN a TO a INTEGER REFERENCES p(id);
+    INSERT INTO c VALUES (7, 1);
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# DROP COLUMN writes the stored SQL from the schema of the connection, so a
+# REFERENCES that ALTER COLUMN removed must not come back.
+test alter-column-removed-references-stays-out-of-stored-sql {
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE c (a REFERENCES p(id), b, z);
+    ALTER TABLE c ALTER COLUMN a TO a2 INTEGER;
+    ALTER TABLE c DROP COLUMN z;
+    SELECT sql FROM sqlite_schema WHERE name = 'c';
+}
+expect {
+    CREATE TABLE c (a2 INTEGER, b)
+}
+
+test alter-column-keeps-table-foreign-key {
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE c (a, b, FOREIGN KEY (a) REFERENCES p(id));
+    ALTER TABLE c ALTER COLUMN a TO a2 INTEGER;
+    SELECT "from", "table", "to" FROM pragma_foreign_key_list('c');
+}
+expect {
+    a2|p|id
+}
+
+# When a new REFERENCES clause names the altered column of its own table by
+# its old name, ALTER COLUMN renames it to the new name, in the stored SQL and
+# in the schema.
+test alter-column-self-references-renamed-column {
+    CREATE TABLE c (a, b);
+    ALTER TABLE c ALTER COLUMN a TO a2 REFERENCES c(a);
+    SELECT sql FROM sqlite_schema WHERE name = 'c';
+    SELECT "from", "table", "to" FROM pragma_foreign_key_list('c');
+}
+expect {
+    CREATE TABLE c (a2 REFERENCES c (a2), b)
+    a2|c|a2
+}
+
+# ALTER COLUMN numbers the keys as a reopen does: the REFERENCES clauses in
+# column order, then the FOREIGN KEY table constraints. PRAGMA foreign_key_list
+# gives id 0 to the key declared last.
+test alter-column-references-keeps-declaration-order {
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE q (id INTEGER PRIMARY KEY);
+    CREATE TABLE r (id INTEGER PRIMARY KEY);
+    CREATE TABLE s (id INTEGER PRIMARY KEY);
+    CREATE TABLE t (id INTEGER PRIMARY KEY);
+    CREATE TABLE c (a REFERENCES p, b REFERENCES q, FOREIGN KEY (b) REFERENCES r);
+    ALTER TABLE c ALTER COLUMN a TO a REFERENCES s REFERENCES t;
+    SELECT id, "table", "from" FROM pragma_foreign_key_list('c');
+}
+expect {
+    0|r|b
+    1|q|b
+    2|t|a
+    3|s|a
+}
+
+# ALTER COLUMN adds a REFERENCES clause to x, the first column, so the new key
+# comes before the key of y in declaration order, as after a reopen. The ON
+# DELETE actions then run as SQLite runs them for the table created with the
+# new definition: the key declared last runs first (z, then y, then x).
+test alter-column-references-keeps-action-order {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE log (s);
+    CREATE TABLE c (
+        x,
+        y REFERENCES p ON DELETE SET NULL,
+        z,
+        FOREIGN KEY (z) REFERENCES p ON DELETE SET NULL
+    );
+    CREATE TRIGGER tr AFTER UPDATE ON c BEGIN
+        INSERT INTO log VALUES (quote(new.x) || ',' || quote(new.y) || ',' || quote(new.z));
+    END;
+    ALTER TABLE c ALTER COLUMN x TO x INTEGER REFERENCES p ON DELETE SET NULL;
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1, 1, 1);
+    DELETE FROM p;
+    SELECT s FROM log;
+}
+expect {
+    1,1,NULL
+    1,NULL,NULL
+    NULL,NULL,NULL
+}

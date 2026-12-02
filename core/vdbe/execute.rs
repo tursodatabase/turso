@@ -17972,6 +17972,18 @@ pub fn op_alter_column(
                     if domain_not_null {
                         btree.columns_mut()[*column_index].set_notnull(true);
                     }
+
+                    // The REFERENCES clauses of the new definition replace
+                    // those of the old one, as in the stored SQL. Do this before
+                    // the loop below: a new clause can name the old column of
+                    // this table, as in `a TO a2 REFERENCES c(a)`, and the loop
+                    // renames it to the new name, as ALTER COLUMN does in the
+                    // stored SQL.
+                    btree.replace_column_foreign_keys(
+                        &new_name,
+                        &definition.constraints,
+                        conn.dialect().supports_namespaces(),
+                    )?;
                 }
 
                 // Update this table's OWN foreign keys: if self-referencing, rename the
