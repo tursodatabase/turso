@@ -1209,3 +1209,35 @@ test fts-on-fk-child-column-insert-parent-fixes-deferred-violation {
 expect {
     7
 }
+
+# GIVEN an FTS-indexed table whose rows 2 and 3 reference row 1 through an ON DELETE CASCADE key
+# WHEN DROP TABLE deletes row 1 and the CASCADE deletes rows 2 and 3 of the same table
+# THEN the CASCADE is the only writer of the FTS index, and the table is dropped
+@backend cli
+test fts-drop-table-with-self-referencing-cascade {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT, par REFERENCES docs(id) ON DELETE CASCADE);
+    CREATE INDEX docs_fts ON docs USING fts (body);
+    INSERT INTO docs VALUES (1, 'a', NULL), (2, 'b', 1), (3, 'c', 1);
+    DROP TABLE docs;
+    SELECT count(*) FROM sqlite_schema;
+}
+expect {
+    0
+}
+
+# GIVEN an FTS-indexed table whose self-referencing SET NULL key is an indexed column
+# WHEN DROP TABLE deletes its rows and SET NULL updates rows of the same table
+# THEN the action is the only writer of the FTS index, and the table is dropped
+@backend cli
+test fts-drop-table-with-self-referencing-set-null-on-indexed-column {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE docs(id INTEGER PRIMARY KEY, par TEXT REFERENCES docs(id) ON DELETE SET NULL);
+    CREATE INDEX docs_fts ON docs USING fts (par);
+    INSERT INTO docs VALUES (1, NULL), (2, '1'), (3, '2');
+    DROP TABLE docs;
+    SELECT count(*) FROM sqlite_schema;
+}
+expect {
+    0
+}
