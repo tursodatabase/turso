@@ -649,6 +649,56 @@ fn test_delete_collects_rowids_first_only_when_foreign_keys_are_on(
     Ok(())
 }
 
+/// The foreign keys that reference a table apply in the reverse of the order
+/// of the child tables in `sqlite_schema`, as in SQLite. The order must be the
+/// same after the schema is read from the file again. Here `c1` was created
+/// again, so it is the newest table, and the renamed `c9` keeps its place as
+/// the oldest one.
+#[turso_macros::test(mvcc)]
+fn test_fk_actions_keep_their_order_after_reopen(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    for sql in [
+        "CREATE TABLE log(x)",
+        "CREATE TABLE p(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE c0(a REFERENCES p(id) ON DELETE CASCADE)",
+        "CREATE TABLE c1(a REFERENCES p(id) ON DELETE CASCADE)",
+        "CREATE TABLE c2(a REFERENCES p(id) ON DELETE CASCADE)",
+        "DROP TABLE c1",
+        "CREATE TABLE c1(a REFERENCES p(id) ON DELETE CASCADE)",
+        "ALTER TABLE c0 RENAME TO c9",
+        "CREATE TRIGGER t9 AFTER DELETE ON c9 BEGIN INSERT INTO log VALUES ('c9'); END",
+        "CREATE TRIGGER t1 AFTER DELETE ON c1 BEGIN INSERT INTO log VALUES ('c1'); END",
+        "CREATE TRIGGER t2 AFTER DELETE ON c2 BEGIN INSERT INTO log VALUES ('c2'); END",
+        "INSERT INTO p VALUES (1), (2)",
+        "INSERT INTO c9 VALUES (1), (2)",
+        "INSERT INTO c1 VALUES (1), (2)",
+        "INSERT INTO c2 VALUES (1), (2)",
+    ] {
+        conn.execute(sql)?;
+    }
+    let order_of_actions = |conn: &Arc<Connection>, parent_id: i64| -> Vec<(String,)> {
+        conn.execute("DELETE FROM log").unwrap();
+        conn.execute(format!("DELETE FROM p WHERE id = {parent_id}"))
+            .unwrap();
+        conn.exec_rows("SELECT x FROM log ORDER BY rowid")
+    };
+    let sqlite_order = vec![
+        ("c1".to_string(),),
+        ("c2".to_string(),),
+        ("c9".to_string(),),
+    ];
+
+    assert_eq!(order_of_actions(&conn, 1), sqlite_order);
+    drop(conn);
+
+    let reopened = TempDatabase::new_with_existent_with_opts(&tmp_db.path, tmp_db.db_opts);
+    let conn = reopened.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    assert_eq!(order_of_actions(&conn, 2), sqlite_order);
+    Ok(())
+}
+
 #[turso_macros::test(init_sql = "CREATE TABLE t (x)")]
 fn test_multiple_statements(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let _ = env_logger::try_init();
