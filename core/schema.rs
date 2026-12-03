@@ -1265,6 +1265,9 @@ pub struct Schema {
     /// namespaces table, which is read after the schema rows.
     namespace_names_loaded: bool,
 
+    /// The largest [BTreeTable::schema_order] that a table of this schema got.
+    last_table_schema_order: u64,
+
     /// The views met before the names of the namespaces were
     /// loaded, built once they are. A view body names tables by their
     /// namespace, so a view cannot be built until the names are known.
@@ -1389,6 +1392,7 @@ impl SchemaBuilder {
                 supports_namespaces: false,
                 default_namespaces: &[],
                 namespace_names_loaded: true,
+                last_table_schema_order: 0,
                 pending_views: None,
                 dialect_schema: None,
                 enum_ranks: Arc::default(),
@@ -3963,6 +3967,7 @@ impl Schema {
                 unique_sets: vec![],
                 has_virtual_columns: false,
                 logical_to_physical_map,
+                schema_order: 0,
                 column_dependencies: Default::default(),
             })));
 
@@ -4615,6 +4620,11 @@ impl Schema {
                     table.resolve_types_and_domains(self)?;
                     let has_autoinc = table.has_autoincrement;
                     let tbl_name = name.to_string();
+                    // The rows of `sqlite_schema` come in the order in which
+                    // the tables were created, when the schema is loaded and
+                    // when a statement creates a table.
+                    self.last_table_schema_order += 1;
+                    table.schema_order = self.last_table_schema_order;
                     self.add_btree_table(namespace, Arc::new(table))?;
 
                     // Create the hidden sequence object owned by this
@@ -5383,6 +5393,7 @@ impl TryClone for BTreeTable {
             primary_key_constraint_name: self.primary_key_constraint_name.clone(),
             has_virtual_columns: self.has_virtual_columns,
             logical_to_physical_map: self.logical_to_physical_map.try_clone()?,
+            schema_order: self.schema_order,
             column_dependencies: Default::default(),
         })
     }
@@ -5478,6 +5489,7 @@ impl TryClone for Schema {
             supports_namespaces: self.supports_namespaces,
             default_namespaces: self.default_namespaces,
             namespace_names_loaded: self.namespace_names_loaded,
+            last_table_schema_order: self.last_table_schema_order,
             pending_views: self.pending_views.clone(),
             dialect_schema: self.dialect_schema.clone(),
             dropped_root_pages: self.dropped_root_pages.try_clone()?,
@@ -6068,6 +6080,13 @@ pub struct BTreeTable {
     pub primary_key_constraint_name: Option<String>,
     pub has_virtual_columns: bool,
     pub logical_to_physical_map: Vec<usize>,
+    /// The place of the table among the tables of its database, in the order
+    /// of their rows in `sqlite_schema`, which is the order in which the
+    /// tables were created. Like SQLite, the foreign keys that reference a
+    /// table apply in the reverse of this order (see
+    /// [Schema::resolved_fks_referencing]). 0 for a table that has no row in
+    /// `sqlite_schema`.
+    pub schema_order: u64,
     column_dependencies: ResetOnClone<OnceLock<GeneratedColGraph>>,
 }
 
@@ -6153,6 +6172,7 @@ impl BTreeTable {
             primary_key_constraint_name,
             has_virtual_columns,
             logical_to_physical_map,
+            schema_order: 0,
             column_dependencies: Default::default(),
         }
     }
@@ -8025,6 +8045,7 @@ pub fn create_table(
         primary_key_constraint_name,
         has_virtual_columns: false,
         logical_to_physical_map: vec![],
+        schema_order: 0,
         column_dependencies: Default::default(),
     };
     table.prepare_generated_columns()?;
@@ -9032,6 +9053,7 @@ pub fn sqlite_schema_table() -> Result<BTreeTable> {
         unique_sets: try_vec![]?,
         has_virtual_columns: false,
         logical_to_physical_map,
+        schema_order: 0,
         column_dependencies: Default::default(),
     })
 }
@@ -9898,6 +9920,7 @@ mod tests {
             primary_key_constraint_name: None,
             has_virtual_columns: false,
             logical_to_physical_map,
+            schema_order: 0,
             column_dependencies: Default::default(),
         };
 
