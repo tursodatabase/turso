@@ -1024,11 +1024,24 @@ fn join_lhs_and_rhs(
                                 lhs_mask,
                             )?;
 
+                        // The materialization runs once, but the rows of the recursive
+                        // CTE input change at each step of the recursion. A build input
+                        // that reads them would keep the rows of the first step only.
+                        let materialization_reads_the_recursive_input = needs_materialization
+                            && join_order.iter().any(|member| {
+                                lhs_mask.get(member.original_idx)
+                                    && matches!(
+                                        joined_tables[member.original_idx].table,
+                                        Table::RecursiveCteInput(_)
+                                    )
+                            });
+
                         hash_join_allowed = build_is_eligible
                             && (!needs_materialization || build_has_rowid)
                             && (!materialization_too_large
                                 || *join_type == HashJoinType::FullOuter)
-                            && !materialization_reads_an_outer_query;
+                            && !materialization_reads_an_outer_query
+                            && !materialization_reads_the_recursive_input;
 
                         if hash_join_allowed {
                             let should_materialize = needs_materialization && build_has_rowid;

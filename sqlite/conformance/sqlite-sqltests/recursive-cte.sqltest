@@ -524,6 +524,63 @@ expect {
     5
 }
 
+# The rows of the recursive input change at each step, so a hash join must not
+# build from a materialized input that reads them: the materialization runs once.
+# The filter on walk makes the estimate of the materialized rows small.
+@setup edge-node
+test recursive-cte-step-hash-build-does-not-materialize-recursive-input {
+    WITH RECURSIVE walk(n) AS (
+        VALUES(5)
+        UNION ALL
+        SELECT edge.src
+          FROM walk JOIN node ON node.next = walk.n
+          JOIN edge ON edge.dst = node.id
+         WHERE walk.n = 5 OR walk.n = 3
+    )
+    SELECT n FROM walk LIMIT 10;
+}
+expect {
+    5
+    3
+    1
+}
+
+@setup edge-node
+test recursive-cte-step-hash-build-does-not-materialize-recursive-input-no-filter {
+    WITH RECURSIVE walk(n) AS (
+        VALUES(5)
+        UNION ALL
+        SELECT edge.src
+          FROM walk JOIN node ON node.next = walk.n
+          JOIN edge ON edge.dst = node.id
+    )
+    SELECT n FROM walk LIMIT 10;
+}
+expect {
+    5
+    3
+    1
+}
+
+@setup edge-node
+test recursive-cte-step-hash-build-does-not-materialize-recursive-input-no-autoindex {
+    PRAGMA automatic_index = OFF;
+    WITH RECURSIVE walk(n) AS (
+        VALUES(5)
+        UNION ALL
+        SELECT edge.src
+          FROM walk JOIN node ON node.next = walk.n
+          JOIN edge ON edge.dst = node.id
+         WHERE walk.n = 5 OR walk.n = 3
+    )
+    SELECT n FROM walk LIMIT 10;
+}
+expect {
+    5
+    3
+    1
+}
+
 setup org-tree-filtered {
     CREATE TABLE org(name TEXT, boss TEXT, k INTEGER);
     CREATE TABLE indexed_org(name TEXT, boss TEXT, k INTEGER);
