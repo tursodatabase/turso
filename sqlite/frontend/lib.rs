@@ -19,6 +19,10 @@ pub use typing::type_of as sqlite_type_of;
 pub struct SqliteDialect;
 
 impl Dialect for SqliteDialect {
+    fn fires_triggers_in_name_order(&self) -> bool {
+        false
+    }
+
     fn trigger_assign_function(&self) -> Option<&'static str> {
         None
     }

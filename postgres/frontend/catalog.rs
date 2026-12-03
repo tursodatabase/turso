@@ -660,6 +660,15 @@ impl Dialect for PostgresDialect {
         false
     }
 
+    // FIXME(pg-identifiers): PostgreSQL fires the triggers of an event in the
+    // byte order of their names: `tgname` has the collation C, so `"B"` and
+    // `"Z_"` run before `a`. The schema keeps a quoted name of tursopg in
+    // lowercase, so `"B"` runs after `a`. A schema that keeps the case of a
+    // quoted name, as PostgreSQL does, makes this order the same.
+    fn fires_triggers_in_name_order(&self) -> bool {
+        true
+    }
+
     /// FIXME(registered-types): Core types the columns of the new table with the storage types of the engine. A column of a type that converts values is refused here. A copy of a smallint, integer, bigint or varchar(n) column is accepted, because its values stay what they are, but it is a plain column: it loses the range or length check, and a copied key is not described as its type. A CREATE TABLE AS that gives each column the registered type of its expression replaces this.
     fn ctas_declares_registered_types(&self) -> bool {
         true

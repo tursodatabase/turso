@@ -55,6 +55,10 @@ struct TestDialect {
 }
 
 impl Dialect for TestDialect {
+    fn fires_triggers_in_name_order(&self) -> bool {
+        false
+    }
+
     fn trigger_assign_function(&self) -> Option<&'static str> {
         None
     }
@@ -186,6 +190,10 @@ impl StrictTestDialect {
 }
 
 impl Dialect for StrictTestDialect {
+    fn fires_triggers_in_name_order(&self) -> bool {
+        false
+    }
+
     fn trigger_assign_function(&self) -> Option<&'static str> {
         None
     }
@@ -600,6 +608,10 @@ fn create_table_stores_dialect_formatted_sql() {
 struct NoFunctionsDialect;
 
 impl Dialect for NoFunctionsDialect {
+    fn fires_triggers_in_name_order(&self) -> bool {
+        false
+    }
+
     fn trigger_assign_function(&self) -> Option<&'static str> {
         None
     }
@@ -693,6 +705,10 @@ impl Dialect for NoFunctionsDialect {
 struct ShoutingUpperDialect;
 
 impl Dialect for ShoutingUpperDialect {
+    fn fires_triggers_in_name_order(&self) -> bool {
+        false
+    }
+
     fn trigger_assign_function(&self) -> Option<&'static str> {
         None
     }
@@ -820,6 +836,10 @@ fn dialect_owns_builtin_scalar_function_behavior() {
 struct NoMinusForTextDialect;
 
 impl Dialect for NoMinusForTextDialect {
+    fn fires_triggers_in_name_order(&self) -> bool {
+        false
+    }
+
     fn trigger_assign_function(&self) -> Option<&'static str> {
         None
     }
@@ -1654,6 +1674,10 @@ fn schema_of_a_dialect_that_adds_to_the_builder_keeps_its_namespace_support() {
 struct NamespacesAndOwnBuilderDialect;
 
 impl Dialect for NamespacesAndOwnBuilderDialect {
+    fn fires_triggers_in_name_order(&self) -> bool {
+        false
+    }
+
     fn trigger_assign_function(&self) -> Option<&'static str> {
         None
     }
@@ -1861,6 +1885,10 @@ struct DialectWithCatalog<C> {
 }
 
 impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
+    fn fires_triggers_in_name_order(&self) -> bool {
+        false
+    }
+
     fn trigger_assign_function(&self) -> Option<&'static str> {
         None
     }
@@ -2196,6 +2224,10 @@ fn the_catalog_gets_a_new_schema_and_a_dropped_schema() {
 struct DialectThatKeepsNan;
 
 impl Dialect for DialectThatKeepsNan {
+    fn fires_triggers_in_name_order(&self) -> bool {
+        false
+    }
+
     fn trigger_assign_function(&self) -> Option<&'static str> {
         None
     }
@@ -2405,6 +2437,10 @@ impl Type for Labelled {
 struct LabelledDialect(TypeOrdering);
 
 impl Dialect for LabelledDialect {
+    fn fires_triggers_in_name_order(&self) -> bool {
+        false
+    }
+
     fn trigger_assign_function(&self) -> Option<&'static str> {
         None
     }

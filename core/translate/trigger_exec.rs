@@ -936,6 +936,9 @@ pub fn get_triggers_including_temp(
         }
         triggers = list.into();
     }
+    if resolver.catalog.dialect.fires_triggers_in_name_order() {
+        triggers.sort_by(|a, b| a.name.cmp(&b.name));
+    }
     triggers
 }
 

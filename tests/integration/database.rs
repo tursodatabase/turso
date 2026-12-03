@@ -1034,6 +1034,10 @@ fn test_errors_on_zero_divisor_dialect() {
 
     struct DivisionRaisesErrorDialect;
     impl Dialect for DivisionRaisesErrorDialect {
+        fn fires_triggers_in_name_order(&self) -> bool {
+            false
+        }
+
         fn trigger_assign_function(&self) -> Option<&'static str> {
             None
         }
