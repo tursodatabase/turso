@@ -1,4 +1,4 @@
-# BEFORE INSERT triggers that assign to NEW.
+# BEFORE INSERT and BEFORE UPDATE triggers that assign to NEW.
 #
 # tursopg has no trigger functions yet. A test build of tursopg creates a
 # trigger that executes test_assign('column', 'expression', ...): for each
@@ -208,9 +208,10 @@ test assignment-to-missing-column-fails {
 expect error {
 }
 
-# tursopg can make a test_assign trigger only BEFORE INSERT. PostgreSQL also
-# runs it AFTER INSERT, AFTER UPDATE and BEFORE DELETE. The assignment of an
-# AFTER trigger changes nothing, and BEFORE DELETE deletes the row.
+# tursopg can make a test_assign trigger only BEFORE INSERT and BEFORE
+# UPDATE. PostgreSQL also runs it AFTER INSERT, AFTER UPDATE and BEFORE
+# DELETE. The assignment of an AFTER trigger changes nothing, and BEFORE
+# DELETE deletes the row.
 @setup test_assign
 @compat-gap "syntax:create-trigger"
 test after-insert-trigger-with-assignment {
@@ -256,6 +257,244 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
+}
+
+@setup test_assign
+test update-trigger-sets-column {
+    CREATE TABLE t (a int, b int, c text);
+    INSERT INTO t VALUES (1, 0, 'x'), (2, 0, 'y');
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a * 10');
+    UPDATE t SET a = a + 1;
+    SELECT a, b, c FROM t ORDER BY a;
+}
+expect {
+    2|20|x
+    3|30|y
+}
+
+# The trigger changes the value of a SET column. The SET value is a
+# constant, and the assignment for a row does not change it for the next
+# rows.
+@setup test_assign
+test update-trigger-changes-set-value {
+    CREATE TABLE t (a int, c text);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y');
+    CREATE TRIGGER t_mark_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', 'new.c || ''!''');
+    UPDATE t SET c = 'z';
+    SELECT a, c FROM t ORDER BY a;
+}
+expect {
+    1|z!
+    2|z!
+}
+
+@setup test_assign
+test update-index-reads-assignment {
+    CREATE TABLE t (a int, b int);
+    CREATE INDEX t_b ON t (b);
+    INSERT INTO t VALUES (1, 0), (2, 0);
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a * 10');
+    UPDATE t SET a = a + 1;
+    SELECT a FROM t WHERE b = 20;
+    SELECT count(*) FROM t WHERE b = 0;
+}
+expect {
+    2
+    0
+}
+
+# UPDATE OF picks the triggers from the SET columns.
+@setup test_assign
+test update-of-reads-set-columns {
+    CREATE TABLE t (a int, b int, c text);
+    INSERT INTO t VALUES (1, 0, 'x');
+    CREATE TRIGGER t_set_b BEFORE UPDATE OF a ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a * 10');
+    UPDATE t SET c = 'y';
+    SELECT a, b, c FROM t;
+    UPDATE t SET a = 5;
+    SELECT a, b, c FROM t;
+}
+expect {
+    1|0|y
+    5|50|y
+}
+
+# UPDATE OF picks the triggers from the SET columns, not from the columns
+# that a BEFORE trigger sets: t_b_mark_c does not fire.
+@setup test_assign
+test update-of-ignores-assigned-columns {
+    CREATE TABLE t (a int, b int, c text);
+    INSERT INTO t VALUES (1, 0, 'x');
+    CREATE TRIGGER t_a_set_b BEFORE UPDATE OF a ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a * 10');
+    CREATE TRIGGER t_b_mark_c BEFORE UPDATE OF b ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', '''fired''');
+    UPDATE t SET a = 2;
+    SELECT a, b, c FROM t;
+}
+expect {
+    2|20|x
+}
+
+# NOT NULL reads the row after the BEFORE triggers, so a trigger can replace
+# a NULL that SET gives.
+@setup test_assign
+test update-not-null-reads-assignment {
+    CREATE TABLE t (a int, b int NOT NULL);
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER t_fix_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'coalesce(new.b, 5)');
+    UPDATE t SET a = 3, b = NULL;
+    SELECT a, b FROM t;
+}
+expect {
+    3|5
+}
+
+# CHECK reads the row after the BEFORE triggers.
+@setup test_assign
+test update-check-reads-assignment {
+    CREATE TABLE t (a int, c int CHECK (c > 0));
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER t_set_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', 'new.a');
+    UPDATE t SET a = 3;
+    SELECT a, c FROM t;
+}
+expect {
+    3|3
+}
+
+@setup test_assign
+test update-check-refuses-assignment {
+    CREATE TABLE t (a int, c int CHECK (c > 0));
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER t_set_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', 'new.a');
+    UPDATE t SET a = -1;
+}
+@sqlstate 23514
+expect error {
+}
+
+# A stored generated column reads the value that a trigger sets.
+@setup test_assign
+test update-generated-column-reads-assignment {
+    CREATE TABLE t (a int, b int, s int GENERATED ALWAYS AS (b + 1) STORED);
+    INSERT INTO t (a, b) VALUES (1, 1);
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a * 10');
+    UPDATE t SET a = 2;
+    SELECT a, b, s FROM t;
+}
+expect {
+    2|20|21
+}
+
+# tursopg stores a date as a number, and the trigger reads that stored
+# value. The statement converts the value that a trigger sets to the stored
+# form. When the trigger sets the value that it read, the value does not
+# change.
+@setup test_assign
+test update-trigger-sets-date-column {
+    CREATE TABLE t (a int, d date);
+    INSERT INTO t VALUES (1, '2026-01-01');
+    CREATE TRIGGER t_set_d BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('d', 'CASE WHEN new.a < 3 THEN ''2026-01-02''::date ELSE new.d END');
+    UPDATE t SET a = 2;
+    SELECT a, d FROM t;
+    UPDATE t SET a = 3;
+    SELECT a, d FROM t;
+}
+expect {
+    2|2026-01-02
+    3|2026-01-02
+}
+
+@setup test_assign
+test update-returning-reads-assignment {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 0);
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a * 10');
+    UPDATE t SET a = 2 RETURNING a, b;
+}
+expect {
+    2|20
+}
+
+@setup test_assign
+test update-not-null-refuses-assignment {
+    CREATE TABLE t (a int, b int NOT NULL);
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER t_clear_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'NULL');
+    UPDATE t SET a = 2;
+}
+@sqlstate 23502
+expect error {
+}
+
+@setup test_assign
+test update-unique-refuses-assignment {
+    CREATE TABLE t (a int, b int UNIQUE);
+    INSERT INTO t VALUES (1, 1), (2, 2);
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '7');
+    UPDATE t SET a = a + 1;
+}
+@sqlstate 23505
+expect error {
+}
+
+# The trigger reads and sets a numeric value, which the table stores as a
+# blob.
+@setup test_assign
+test update-trigger-sets-numeric-column {
+    CREATE TABLE t (a int, n numeric(10, 2));
+    INSERT INTO t VALUES (1, 1.50);
+    CREATE TRIGGER t_add_a BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('n', 'new.n + new.a');
+    UPDATE t SET a = 2;
+    SELECT a, n FROM t;
+}
+expect {
+    2|3.50
+}
+
+@setup test_assign
+test update-triggers-run-in-name-order {
+    CREATE TABLE t (a int, b text);
+    INSERT INTO t VALUES (1, '');
+    CREATE TRIGGER t_a BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.b || ''a''');
+    CREATE TRIGGER t_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.b || ''b''');
+    UPDATE t SET a = 2;
+    SELECT b FROM t;
+}
+expect {
+    ab
+}
+
+# ON CONFLICT DO UPDATE cannot run a BEFORE UPDATE trigger that sets a
+# column of NEW yet, so tursopg refuses the statement, also when no row
+# conflicts.
+@setup test_assign
+@compat-gap "syntax:on-conflict"
+test upsert-runs-update-trigger-that-sets-column {
+    CREATE TABLE t (a int PRIMARY KEY, b int);
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '5');
+    INSERT INTO t VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET b = 9;
+    INSERT INTO t VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = 9;
+    SELECT a, b FROM t;
+}
+expect {
+    1|5
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# The SET value is rounded to the scale of its numeric column before the
+# BEFORE triggers run, so the trigger reads 1.56 and not 1.555.
+@setup test_assign
+test update-trigger-reads-rounded-numeric {
+    CREATE TABLE t (a int, n numeric(10, 2));
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER t_double_n BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('n', 'new.n * 2');
+    UPDATE t SET n = 1.555;
+    SELECT n FROM t;
+}
+expect {
+    3.12
 }
 
 # tursopg cannot set the rowid of a row in a trigger. PostgreSQL sets the key.
