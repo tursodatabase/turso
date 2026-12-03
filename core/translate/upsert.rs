@@ -31,7 +31,8 @@ use crate::translate::insert::{
 use crate::translate::plan::ColumnMask;
 use crate::translate::row_security::{emit_row_checks, UpsertRowChecks};
 use crate::translate::trigger_exec::{
-    fire_trigger, get_triggers_including_temp, has_triggers_including_temp, TriggerContext,
+    columns_modified_by_triggers, fire_trigger, get_triggers_including_temp,
+    has_triggers_including_temp, TriggerContext,
 };
 use crate::translate::update::{bind_set_expr, rowid_name_column_index, split_update_set_values};
 use crate::vdbe::insn::{to_u32, CmpInsFlags, ConstraintInfo};
@@ -869,6 +870,19 @@ pub fn emit_upsert(
             &btree_table,
             connection,
         );
+        // The DO UPDATE code does not yet write the columns that a trigger
+        // sets: it reads them from the table again after the triggers.
+        if !columns_modified_by_triggers(
+            &relevant_before_update_triggers,
+            &btree_table,
+            resolver.catalog.dialect.as_ref(),
+        )?
+        .is_empty()
+        {
+            bail_parse_error!(
+                "ON CONFLICT DO UPDATE cannot run a BEFORE UPDATE trigger that sets a column of NEW"
+            );
+        }
         // OLD row values are in current_start registers
         let old_registers: Vec<usize> = (0..num_cols)
             .map(|i| layout.to_register(current_start, i))
