@@ -298,8 +298,8 @@ pub fn translate_create_trigger(
 }
 
 /// Checks the assignments to NEW in the commands of a trigger. Only a BEFORE
-/// INSERT trigger can set a column of NEW, and only a column that is not the
-/// rowid and not a generated column.
+/// INSERT or BEFORE UPDATE trigger can set a column of NEW, and only a column
+/// that is not the rowid and not a generated column.
 fn validate_trigger_assignments(
     time: Option<ast::TriggerTime>,
     event: &ast::TriggerEvent,
@@ -312,9 +312,13 @@ fn validate_trigger_assignments(
             continue;
         };
         let is_before = matches!(time, None | Some(ast::TriggerTime::Before));
-        if !is_before || *event != ast::TriggerEvent::Insert {
+        let has_new = matches!(
+            event,
+            ast::TriggerEvent::Insert | ast::TriggerEvent::Update | ast::TriggerEvent::UpdateOf(_)
+        );
+        if !is_before || !has_new {
             bail_parse_error!(
-                "only a BEFORE INSERT trigger can set NEW.{}",
+                "only a BEFORE INSERT or UPDATE trigger can set NEW.{}",
                 column.as_str()
             );
         }
