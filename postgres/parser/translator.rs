@@ -365,7 +365,8 @@ impl PostgreSQLTranslator {
     }
 
     /// Translates `CREATE TRIGGER name BEFORE INSERT ON table FOR EACH ROW
-    /// EXECUTE FUNCTION test_assign('column', 'expression', ...)`. For each
+    /// EXECUTE FUNCTION test_assign('column', 'expression', ...)`, or the same
+    /// trigger BEFORE UPDATE or BEFORE UPDATE OF columns. For each
     /// pair of arguments, the trigger sets the column of NEW to the value of the
     /// expression, as the PL/pgSQL function test_assign of the conformance tests
     /// does in PostgreSQL. tursopg has no trigger functions, so this is the only
@@ -378,6 +379,7 @@ impl PostgreSQLTranslator {
         // The bits of a trigger type in PostgreSQL (catalog/pg_trigger.h).
         const TRIGGER_TYPE_BEFORE: i32 = 1 << 1;
         const TRIGGER_TYPE_INSERT: i32 = 1 << 2;
+        const TRIGGER_TYPE_UPDATE: i32 = 1 << 4;
 
         // FIXME(pg-plpgsql): tursopg cannot call a trigger function, so it
         // does what the PL/pgSQL function test_assign does. PostgreSQL gives a
@@ -390,7 +392,6 @@ impl PostgreSQLTranslator {
             || stmt.isconstraint
             || !stmt.row
             || stmt.timing != TRIGGER_TYPE_BEFORE
-            || stmt.events != TRIGGER_TYPE_INSERT
             || stmt.when_clause.is_some()
             || !stmt.transition_rels.is_empty()
             || arguments.is_empty()
@@ -398,6 +399,17 @@ impl PostgreSQLTranslator {
         {
             return Err(ParseError::not_supported("CREATE TRIGGER"));
         }
+        let event = match stmt.events {
+            TRIGGER_TYPE_INSERT if stmt.columns.is_empty() => ast::TriggerEvent::Insert,
+            TRIGGER_TYPE_UPDATE if stmt.columns.is_empty() => ast::TriggerEvent::Update,
+            TRIGGER_TYPE_UPDATE => ast::TriggerEvent::UpdateOf(
+                extract_key_columns(&stmt.columns)?
+                    .into_iter()
+                    .map(exact_name)
+                    .collect(),
+            ),
+            _ => return Err(ParseError::not_supported("CREATE TRIGGER")),
+        };
         let relation = stmt
             .relation
             .as_ref()
@@ -446,7 +458,7 @@ impl PostgreSQLTranslator {
             if_not_exists: false,
             trigger_name: ast::QualifiedName::single(exact_name(&stmt.trigname)),
             time: Some(ast::TriggerTime::Before),
-            event: ast::TriggerEvent::Insert,
+            event,
             tbl_name: self.qualified_name_from_range_var(relation)?,
             for_each_row: true,
             when_clause: None,
@@ -16232,10 +16244,38 @@ mod tests {
 
     #[cfg(feature = "test_assign")]
     #[test]
+    fn create_trigger_with_test_assign_takes_the_update_event() {
+        let event = |sql: &str| {
+            let stmt = PostgreSQLTranslator::new()
+                .translate(&crate::parse(sql).unwrap())
+                .unwrap();
+            let ast::Stmt::CreateTrigger { event, .. } = stmt else {
+                panic!("expected CREATE TRIGGER, got {stmt:?}");
+            };
+            event
+        };
+        assert_eq!(
+            event(
+                "CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW \
+                 EXECUTE FUNCTION test_assign('b', '1')"
+            ),
+            ast::TriggerEvent::Update
+        );
+        assert_eq!(
+            event(
+                "CREATE TRIGGER tr BEFORE UPDATE OF a, c ON t FOR EACH ROW \
+                 EXECUTE FUNCTION test_assign('b', '1')"
+            ),
+            ast::TriggerEvent::UpdateOf(vec![exact_name("a"), exact_name("c")])
+        );
+    }
+
+    #[cfg(feature = "test_assign")]
+    #[test]
     fn create_trigger_refuses_what_test_assign_does_not_do() {
         for sql in [
             "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '1')",
-            "CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '1')",
+            "CREATE TRIGGER tr BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '1')",
             "CREATE TRIGGER tr BEFORE INSERT OR UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '1')",
             "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH STATEMENT EXECUTE FUNCTION test_assign('b', '1')",
             "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW WHEN (new.a > 0) EXECUTE FUNCTION test_assign('b', '1')",
