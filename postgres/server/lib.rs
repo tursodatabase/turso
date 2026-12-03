@@ -24,8 +24,8 @@ use turso_pg_parser::ParseResult;
 use pgwire::api::auth::StartupHandler;
 use pgwire::api::portal::{Format, Portal};
 use pgwire::api::query::{
-    send_execution_response, send_query_response, send_ready_for_query, ExtendedQueryHandler,
-    SimpleQueryHandler,
+    send_describe_response, send_execution_response, send_query_response, send_ready_for_query,
+    ExtendedQueryHandler, SimpleQueryHandler,
 };
 use pgwire::api::results::{
     DataRowEncoder, DescribePortalResponse, DescribeStatementResponse, FieldFormat, FieldInfo,
@@ -39,8 +39,10 @@ use pgwire::api::{
 };
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::copy::{CopyData, CopyDone, CopyOutResponse};
-use pgwire::messages::data::DataRow;
-use pgwire::messages::extendedquery::{Bind, BindComplete, Describe, Execute, Sync as PgSync};
+use pgwire::messages::data::{DataRow, NoData, ParameterDescription};
+use pgwire::messages::extendedquery::{
+    Bind, BindComplete, Describe, Execute, Sync as PgSync, TARGET_TYPE_BYTE_STATEMENT,
+};
 use pgwire::messages::response::{
     EmptyQueryResponse, ErrorResponse, ReadyForQuery, TransactionStatus,
 };
@@ -402,6 +404,38 @@ where
     send_execution_response(client, Tag::new("COPY").with_rows(row_count)).await
 }
 
+impl TursoPgHandler {
+    /// Answers Describe of a statement. pgwire sends NoData only for a
+    /// statement without parameters, but PostgreSQL sends NoData for any
+    /// statement that returns no rows, such as `INSERT ... VALUES ($1)`.
+    async fn describe_statement<C>(&self, client: &mut C, message: Describe) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = String>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let name = message.name.as_deref().unwrap_or(DEFAULT_NAME);
+        let Some(statement) = client.portal_store().get_statement(name) else {
+            return Err(PgWireError::StatementNotFound(name.to_owned()));
+        };
+        let response = self.do_describe_statement(client, &statement).await?;
+        if !response.fields.is_empty() {
+            return send_describe_response(client, &response).await;
+        }
+        let oids = response.parameters.iter().map(Type::oid).collect();
+        client
+            .send(PgWireBackendMessage::ParameterDescription(
+                ParameterDescription::new(oids),
+            ))
+            .await?;
+        client
+            .send(PgWireBackendMessage::NoData(NoData::new()))
+            .await?;
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl ExtendedQueryHandler for TursoPgHandler {
     type Statement = String;
@@ -467,7 +501,11 @@ impl ExtendedQueryHandler for TursoPgHandler {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let _times = self.message_times.extended_message_received();
-        let result = self._on_describe(client, message).await;
+        let result = if message.target_type == TARGET_TYPE_BYTE_STATEMENT {
+            self.describe_statement(client, message).await
+        } else {
+            self._on_describe(client, message).await
+        };
         finish_query(client, result, true, &self.conn).await
     }
 
@@ -2325,6 +2363,41 @@ mod tests {
                 want.extend_from_slice(&oid.to_be_bytes());
             }
             assert_eq!(description, Some(want), "{query}: {messages:?}");
+        }
+    }
+
+    /// PostgreSQL answers Describe of a statement that returns no rows with
+    /// NoData, also when the statement has parameters.
+    #[test]
+    fn describe_of_a_statement_without_rows_sends_no_data() {
+        let (mut client, _conn) = copy_test_client();
+        client.simple_query("CREATE TABLE d (i int)").unwrap();
+        let cases: [(&str, &[Type]); 5] = [
+            ("INSERT INTO d VALUES ($1)", &[]),
+            ("UPDATE d SET i = $1", &[]),
+            ("INSERT INTO d VALUES ($1)", &[Type::INT4]),
+            (
+                "CREATE TABLE d2 AS SELECT 1 AS a LIMIT $1 WITH NO DATA",
+                &[],
+            ),
+            ("", &[Type::INT4]),
+        ];
+        for (query, types) in cases {
+            let mut parse = vec![0];
+            parse.extend_from_slice(query.as_bytes());
+            parse.push(0);
+            parse.extend_from_slice(&(types.len() as u16).to_be_bytes());
+            for t in types {
+                parse.extend_from_slice(&t.oid().to_be_bytes());
+            }
+            client.write_message(b'P', &parse).unwrap();
+            client.write_message(b'D', b"S\0").unwrap();
+            client.write_message(b'S', b"").unwrap();
+            let mut tags = Vec::new();
+            while tags.last() != Some(&b'Z') {
+                tags.push(client.read_message().unwrap().0);
+            }
+            assert_eq!(tags, b"1tnZ", "{query:?}");
         }
     }
 
