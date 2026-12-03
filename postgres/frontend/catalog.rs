@@ -70,10 +70,6 @@ const CONSTRAINT_OID_START: i64 = 1 << 30;
 pub struct PostgresDialect;
 
 impl Dialect for PostgresDialect {
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
-    }
-
     fn type_of(
         &self,
         expr: &turso_core::ast::Expr,
@@ -129,6 +125,18 @@ impl Dialect for PostgresDialect {
         let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
         let cmd = parser.next_cmd()?;
         Ok((cmd, parser.offset()))
+    }
+
+    // See the feature test_assign of turso_pg_parser.
+    #[cfg(feature = "test_assign")]
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        Some(turso_pg_parser::translator::TEST_ASSIGN_FUNCTION)
+    }
+
+    // Only a test build has the marker function.
+    #[cfg(not(feature = "test_assign"))]
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        None
     }
 
     fn parse_internal_column_definition(
