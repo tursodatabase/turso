@@ -1134,6 +1134,7 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
             })
         }
         ExprType::Custom { type_def, .. } => registered(type_def.stored_name()),
+        ExprType::Record { .. } if dimensions == 0 => OperandType::Record,
         ExprType::Builtin(BuiltinType::Boolean) => match schema.type_of_conditions() {
             Some(type_def) => registered(type_def.stored_name()),
             None => engine(EngineType::Integer),

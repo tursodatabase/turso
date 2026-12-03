@@ -185,7 +185,7 @@ fn check_enum_operands(op: &str, operands: &[OperandType]) -> Result<()> {
     let fits = |operand: &OperandType| match operand {
         OperandType::Enum(ty) => ty.name.eq_ignore_ascii_case(&enum_type.name),
         OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed => true,
-        OperandType::Registered(_) | OperandType::Engine { .. } => false,
+        OperandType::Registered(_) | OperandType::Engine { .. } | OperandType::Record => false,
     };
     if COMPARISONS.contains(&op) && operands.iter().all(fits) {
         return Ok(());
@@ -434,6 +434,7 @@ pub(crate) fn operand_type_name(operand: &OperandType) -> String {
             ),
             ty.array_dimensions,
         ),
+        OperandType::Record => return "record".to_string(),
         OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed => {
             return "unknown".to_string()
         }
@@ -1637,7 +1638,7 @@ fn checked_operand_types(operands: &[OperandType]) -> Option<Vec<Option<Checked>
                 ty,
                 array_dimensions,
             } => checked_engine_type(*ty, *array_dimensions).map(Some),
-            OperandType::Enum(_) | OperandType::Unnamed => None,
+            OperandType::Enum(_) | OperandType::Record | OperandType::Unnamed => None,
         })
         .collect()
 }

@@ -1073,6 +1073,8 @@ pub enum OperandType {
         ty: EngineType,
         array_dimensions: u32,
     },
+    /// A record, such as the row of a table.
+    Record,
     /// FIXME(registered-types): Every value has a registered type, so this variant goes away.
     /// A value that nothing declares a type for: NULL, a subquery, or a value
     /// read from a column of a table that is not STRICT.

@@ -77,11 +77,17 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
             )
             .receiving_argument_types(),
         )
+        // FIXME(pg-catalog): `taking_records` on to_json, to_jsonb and
+        // row_to_json hand-codes that a row matches their proargtypes in
+        // pg_proc: (anyelement) for to_json and to_jsonb, and (record) and
+        // (record, boolean) for row_to_json. Function resolution in pg_proc
+        // replaces it.
         .extension_function(
             pg_scalar_function("to_json", FunctionArity::Exact(1), true, |context, args| {
                 exec_to_json(context.connection, args)
             })
-            .receiving_argument_types(),
+            .receiving_argument_types()
+            .taking_records(),
         )
         .extension_function(
             pg_scalar_function(
@@ -90,7 +96,18 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
                 true,
                 |context, args| exec_to_jsonb(context.connection, args),
             )
-            .receiving_argument_types(),
+            .receiving_argument_types()
+            .taking_records(),
+        )
+        .extension_function(
+            pg_scalar_function(
+                "row_to_json",
+                FunctionArity::OneOf(&[1, 2]),
+                true,
+                |context, args| exec_row_to_json(context.connection, args),
+            )
+            .receiving_argument_types()
+            .taking_records(),
         )
         // `->`, `#>` and jsonb_extract_path() give a value of the type of the
         // document, json or jsonb, so that to_json() and the casts of jsonb
@@ -1818,7 +1835,37 @@ fn json_contains(json: &JsonNode, template: &JsonNode) -> bool {
 fn exec_array_to_json(connection: &Connection, args: &[Register]) -> Result<Option<Json>> {
     let (args, types) = args.split_at(args.len() / 2);
     let array = args[0].get_value();
-    let pretty = match args.get(1).map(Register::get_value) {
+    let Some(pretty) = pretty_argument(args.get(1).map(Register::get_value))? else {
+        return Ok(None);
+    };
+    if matches!(array, Value::Null) {
+        return Ok(None);
+    }
+    let array_type = types[0].get_value().to_string();
+    // A record is stored as an array, but it is not one.
+    if record_fields(&array_type).is_some() {
+        return Err(undefined_function("array_to_json", &["record"]));
+    }
+    let (element, dimensions, output) = json_array_layout(connection, &array_type);
+    let mut json = String::new();
+    write_json_array(
+        connection,
+        array,
+        &JsonArrayLayout {
+            element,
+            dimensions,
+            output,
+            separator: if pretty { ",\n " } else { "," },
+        },
+        &mut json,
+    )?;
+    Ok(Some(Json(json)))
+}
+
+/// The `pretty` argument of array_to_json() and row_to_json(): false when it
+/// is not given, and None when it is NULL, which makes the result NULL.
+fn pretty_argument(pretty: Option<&Value>) -> Result<Option<bool>> {
+    Ok(Some(match pretty {
         None => false,
         Some(Value::Null) => return Ok(None),
         Some(Value::Text(text)) => parse_pg_bool(text.as_str()).ok_or_else(|| {
@@ -1832,24 +1879,33 @@ fn exec_array_to_json(connection: &Connection, args: &[Register]) -> Result<Opti
             )
         })?,
         Some(pretty) => !matches!(pretty, Value::Numeric(Numeric::Integer(0))),
+    }))
+}
+
+/// `row_to_json(record [, pretty])`: the record as a JSON object with a field
+/// for each field of the record, as to_json() writes it: `{"id":1,"s":"a"}`.
+/// There is a line feed and a space after each comma when `pretty` is true.
+/// After the arguments come their types.
+fn exec_row_to_json(connection: &Connection, args: &[Register]) -> Result<Option<Json>> {
+    let (args, types) = args.split_at(args.len() / 2);
+    let Some(pretty) = pretty_argument(args.get(1).map(Register::get_value))? else {
+        return Ok(None);
     };
-    if matches!(array, Value::Null) {
+    let record = args[0].get_value();
+    if matches!(record, Value::Null) {
         return Ok(None);
     }
-    let (element, dimensions, output) =
-        json_array_layout(connection, &types[0].get_value().to_string());
+    let record_type = types[0].get_value().to_string();
+    let Some(fields) = record_fields(&record_type) else {
+        // choose_function leaves a value whose type is not known where the
+        // call is written, such as a column of a function in FROM.
+        let types: Vec<String> = types.iter().map(|ty| ty.get_value().to_string()).collect();
+        let types: Vec<&str> = types.iter().map(String::as_str).collect();
+        return Err(undefined_function("row_to_json", &types));
+    };
     let mut json = String::new();
-    write_json_array(
-        connection,
-        array,
-        &JsonArrayLayout {
-            element,
-            dimensions,
-            output,
-            separator: if pretty { ",\n " } else { "," },
-        },
-        &mut json,
-    )?;
+    let separator = if pretty { ",\n " } else { "," };
+    write_json_record(connection, record, &fields, separator, &mut json)?;
     Ok(Some(Json(json)))
 }
 
@@ -1885,14 +1941,17 @@ fn exec_to_jsonb(connection: &Connection, args: &[Register]) -> Result<Option<Js
 }
 
 /// Writes `value`, whose type is `type_name`, as JSON. An array type such as
-/// `integer[]` gives a JSON array. When the type is not known, a blob that
-/// holds an array is written as an array too.
+/// `integer[]` gives a JSON array, and a record gives a JSON object. When the
+/// type is not known, a blob that holds an array is written as an array too.
 fn write_json_of_type(
     connection: &Connection,
     value: &Value,
     type_name: &str,
     json: &mut String,
 ) -> Result<()> {
+    if let Some(fields) = record_fields(type_name) {
+        return write_json_record(connection, value, &fields, ",", json);
+    }
     let (element, dimensions, output) = json_array_layout(connection, type_name);
     if dimensions > 0 || (matches!(element, JsonElement::Unknown) && holds_array(value)) {
         let layout = JsonArrayLayout {
@@ -1904,6 +1963,75 @@ fn write_json_of_type(
         return write_json_array(connection, value, &layout, json);
     }
     write_json_element(connection, value, element, output.as_ref(), json)
+}
+
+/// The fields of the record type `type_name`, each with its name and its type,
+/// or None when the type is not a record. The engine gives the type of a
+/// record argument with its fields, as `record("id" integer, "s" text[])`.
+fn record_fields(type_name: &str) -> Option<Vec<(String, &str)>> {
+    let mut rest = type_name.strip_prefix("record(")?.strip_suffix(')')?;
+    let mut fields = Vec::new();
+    while !rest.is_empty() {
+        // The name is in double quotes, and a double quote in it is doubled.
+        let quoted = rest.strip_prefix('"')?;
+        let mut name = String::new();
+        let mut chars = quoted.char_indices().peekable();
+        let name_end = loop {
+            match chars.next()? {
+                (_, '"') if chars.next_if(|(_, c)| *c == '"').is_some() => name.push('"'),
+                (i, '"') => break i,
+                (_, c) => name.push(c),
+            }
+        };
+        let after_name = quoted[name_end + 1..].strip_prefix(' ')?;
+        // The type ends at the comma before the next field. A record type
+        // has commas of its own, inside its parentheses.
+        let (mut depth, mut in_quotes) = (0, false);
+        let type_end = after_name
+            .char_indices()
+            .find(|(_, c)| {
+                match c {
+                    '"' => in_quotes = !in_quotes,
+                    '(' if !in_quotes => depth += 1,
+                    ')' if !in_quotes => depth -= 1,
+                    _ => {}
+                }
+                *c == ',' && !in_quotes && depth == 0
+            })
+            .map_or(after_name.len(), |(i, _)| i);
+        fields.push((name, &after_name[..type_end]));
+        rest = after_name[type_end..].strip_prefix(", ").unwrap_or("");
+    }
+    Some(fields)
+}
+
+/// Writes `record`, which has the `fields`, as a JSON object with a field for
+/// each of them, in their order. Each value is written by its type.
+fn write_json_record(
+    connection: &Connection,
+    record: &Value,
+    fields: &[(String, &str)],
+    separator: &str,
+    json: &mut String,
+) -> Result<()> {
+    // A record is stored as an array of the values of its fields.
+    let values = turso_core::array_values_from_any(record)
+        .filter(|values| values.len() == fields.len())
+        .ok_or_else(|| LimboError::InternalError("a record does not have its fields".into()))?;
+    json.push('{');
+    for (i, ((name, field_type), value)) in fields.iter().zip(&values).enumerate() {
+        if i > 0 {
+            json.push_str(separator);
+        }
+        push_json_string(name, json);
+        json.push(':');
+        match value {
+            Value::Null => json.push_str("null"),
+            value => write_json_of_type(connection, value, field_type, json)?,
+        }
+    }
+    json.push('}');
+    Ok(())
 }
 
 /// How the elements of a value of the type `type_name` are written as JSON,
