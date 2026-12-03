@@ -521,7 +521,7 @@ impl ExtendedQueryHandler for TursoPgHandler {
     {
         let conn = &self.conn;
         // FIXME(pg-catalog): This describes a parameter with no declared type as text, where PostgreSQL gives the type its context requires. A typed expression tree replaces this.
-        let param_types: Vec<Type> = target
+        let mut param_types: Vec<Type> = target
             .parameter_types
             .iter()
             .map(|t| t.clone().unwrap_or(Type::TEXT))
@@ -531,6 +531,11 @@ impl ExtendedQueryHandler for TursoPgHandler {
             return Ok(DescribeStatementResponse::new(param_types, vec![]));
         }
         let stmt = conn.prepare(&target.statement).map_err(pg_error)?;
+        // List as many parameters as a Bind must supply (see
+        // `check_parameter_count`): a $N past the declared types is text.
+        if stmt.parameters_count() > param_types.len() {
+            param_types.resize(stmt.parameters_count(), Type::TEXT);
+        }
 
         let fields = describe_fields(&stmt, &Format::UnifiedText)?;
         Ok(DescribeStatementResponse::new(param_types, fields))
@@ -2231,6 +2236,46 @@ mod tests {
             .find(|(tag, _)| *tag == b't')
             .map(|(_, body)| body.as_slice());
         assert_eq!(description, Some(&[0, 1, 0, 0, 0, 23][..]), "{messages:?}");
+    }
+
+    /// Describe lists as many parameters as a Bind must supply, so a client
+    /// that builds its Bind from the description is not refused.
+    #[test]
+    fn describe_lists_the_parameters_that_a_bind_must_supply() {
+        let (mut client, _conn) = copy_test_client();
+        // (query, declared types, ParameterDescription OIDs). PostgreSQL gives
+        // int8 for the undeclared $1 of the first query; tursopg gives text.
+        let cases: [(&str, &[Type], &[u32]); 4] = [
+            ("SELECT $1::int8", &[], &[25]),
+            ("SELECT $2::int8", &[Type::INT4], &[23, 25]),
+            ("SELECT $1::int", &[Type::INT4, Type::INT4], &[23, 23]),
+            ("SELECT 1", &[], &[]),
+        ];
+        for (query, types, expected) in cases {
+            let mut parse = vec![0];
+            parse.extend_from_slice(query.as_bytes());
+            parse.push(0);
+            parse.extend_from_slice(&(types.len() as u16).to_be_bytes());
+            for t in types {
+                parse.extend_from_slice(&t.oid().to_be_bytes());
+            }
+            client.write_message(b'P', &parse).unwrap();
+            client.write_message(b'D', b"S\0").unwrap();
+            client.write_message(b'S', b"").unwrap();
+            let mut messages = Vec::new();
+            while messages.last().map(|(tag, _)| *tag) != Some(b'Z') {
+                messages.push(client.read_message().unwrap());
+            }
+            let description = messages
+                .iter()
+                .find(|(tag, _)| *tag == b't')
+                .map(|(_, body)| body.clone());
+            let mut want = (expected.len() as u16).to_be_bytes().to_vec();
+            for oid in expected {
+                want.extend_from_slice(&oid.to_be_bytes());
+            }
+            assert_eq!(description, Some(want), "{query}: {messages:?}");
+        }
     }
 
     /// As in PostgreSQL, a Bind of an empty statement must have one format
