@@ -490,11 +490,9 @@ expect {
     ab
 }
 
-# ON CONFLICT DO UPDATE cannot run a BEFORE UPDATE trigger that sets a
-# column of NEW yet, so tursopg refuses the statement, also when no row
-# conflicts.
+# The DO UPDATE of an upsert runs the BEFORE UPDATE triggers, and writes the
+# value that a trigger sets in place of the SET value.
 @setup test_assign
-@compat-gap "syntax:on-conflict"
 test upsert-runs-update-trigger-that-sets-column {
     CREATE TABLE t (a int PRIMARY KEY, b int);
     CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '5');
@@ -505,8 +503,219 @@ test upsert-runs-update-trigger-that-sets-column {
 expect {
     1|5
 }
-@sqlstate 0A000
-expect @tursopg error {
+
+# The trigger reads and sets a numeric column that the DO UPDATE does not
+# change, which tursopg stores in another form than the trigger reads.
+@setup test_assign
+test upsert-trigger-sets-numeric-column {
+    CREATE TABLE t (a int PRIMARY KEY, n numeric(10, 2));
+    INSERT INTO t VALUES (1, 1.50);
+    CREATE TRIGGER t_add_one BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('n', 'new.n + 1');
+    INSERT INTO t VALUES (1, 9) ON CONFLICT (a) DO UPDATE SET a = excluded.a;
+    SELECT a, n FROM t;
+}
+expect {
+    1|2.50
+}
+
+# The DO UPDATE applies the type modifier to a SET value before the BEFORE
+# triggers run, as UPDATE does: the trigger reads 1.56, not 1.555.
+@setup test_assign
+test upsert-trigger-reads-rounded-numeric {
+    CREATE TABLE t (a int PRIMARY KEY, n numeric(10, 2));
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER t_double_n BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('n', 'new.n * 2');
+    INSERT INTO t VALUES (1, 9) ON CONFLICT (a) DO UPDATE SET n = 1.555;
+    SELECT n FROM t;
+}
+expect {
+    3.12
+}
+
+# The checks of the DO UPDATE read the value that the trigger sets, not the
+# SET value.
+@setup test_assign
+test upsert-not-null-reads-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b int NOT NULL);
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '5');
+    INSERT INTO t VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = NULL;
+    SELECT a, b FROM t;
+}
+expect {
+    1|5
+}
+
+@setup test_assign
+test upsert-check-refuses-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b int CHECK (b < 10));
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '50');
+    INSERT INTO t VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = 5;
+}
+@sqlstate 23514
+expect error {
+}
+
+# NOT NULL refuses a NULL that the trigger sets in a column that the DO
+# UPDATE does not change.
+@setup test_assign
+test upsert-not-null-refuses-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b text, c int NOT NULL);
+    INSERT INTO t VALUES (1, 'x', 0);
+    CREATE TRIGGER t_clear_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', 'NULL');
+    INSERT INTO t VALUES (1, 'y', 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b;
+}
+@sqlstate 23502
+expect error {
+}
+
+# A unique index reads the value that the trigger sets, also a partial one,
+# so a duplicate of another row fails.
+@setup test_assign
+test upsert-unique-index-refuses-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b text, u int UNIQUE);
+    INSERT INTO t VALUES (1, 'x', 1), (2, 'y', 2);
+    CREATE TRIGGER t_set_u BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('u', '2');
+    INSERT INTO t VALUES (1, 'z', 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b;
+}
+@sqlstate 23505
+expect error {
+}
+
+@setup test_assign
+test upsert-partial-unique-index-refuses-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b text, c int);
+    CREATE UNIQUE INDEX t_c_pos ON t (c) WHERE c > 0;
+    INSERT INTO t VALUES (1, 'x', 0), (2, 'y', 5);
+    CREATE TRIGGER t_set_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', '5');
+    INSERT INTO t VALUES (1, 'z', 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b;
+}
+@sqlstate 23505
+expect error {
+}
+
+# The row enters a partial index when the value that the trigger sets meets
+# the condition of the index. An expression index reads that value too.
+@setup test_assign
+test upsert-partial-index-reads-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b text, c int);
+    CREATE INDEX t_c_pos ON t (c) WHERE c > 0;
+    INSERT INTO t VALUES (1, 'x', 0);
+    CREATE TRIGGER t_set_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', '5');
+    INSERT INTO t VALUES (1, 'y', 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b;
+    SELECT a, b, c FROM t WHERE c > 0;
+    SELECT count(*) FROM t WHERE c = 5;
+}
+expect {
+    1|y|5
+    1
+}
+
+@setup test_assign
+test upsert-expression-index-reads-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b text, c int);
+    CREATE INDEX t_c2 ON t ((c * 2));
+    INSERT INTO t VALUES (1, 'x', 0);
+    CREATE TRIGGER t_set_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', '7');
+    INSERT INTO t VALUES (1, 'y', 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b;
+    SELECT a, b, c FROM t WHERE c * 2 = 14;
+    SELECT count(*) FROM t WHERE c * 2 = 0;
+}
+expect {
+    1|y|7
+    0
+}
+
+# A stored generated column, RETURNING and a later trigger read the value
+# that the trigger sets.
+@setup test_assign
+test upsert-generated-column-reads-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b text, c int, g int GENERATED ALWAYS AS (c * 2) STORED);
+    INSERT INTO t (a, b, c) VALUES (1, 'x', 0);
+    CREATE TRIGGER t_set_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', '7');
+    INSERT INTO t (a, b, c) VALUES (1, 'y', 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b;
+    SELECT a, b, c, g FROM t;
+}
+expect {
+    1|y|7|14
+}
+
+@setup test_assign
+test upsert-returning-reads-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b text, c int);
+    INSERT INTO t VALUES (1, 'x', 0);
+    CREATE TRIGGER t_set_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', '7');
+    INSERT INTO t VALUES (1, 'y', 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b RETURNING a, b, c;
+}
+expect {
+    1|y|7
+}
+
+@setup test_assign
+test upsert-later-trigger-reads-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b text, c int, d int);
+    INSERT INTO t VALUES (1, 'x', 0, 0);
+    CREATE TRIGGER t1 BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', '7');
+    CREATE TRIGGER t2 BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('d', 'new.c + 1');
+    INSERT INTO t VALUES (1, 'y', 0, 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b;
+    SELECT a, b, c, d FROM t;
+}
+expect {
+    1|y|7|8
+}
+
+# The DO UPDATE fires the trigger once for each row that conflicts. A row
+# that does not conflict is inserted without the UPDATE trigger.
+@setup test_assign
+test upsert-trigger-runs-for-each-conflicting-row {
+    CREATE TABLE t (a int PRIMARY KEY, b text, c int);
+    INSERT INTO t VALUES (1, 'x', 0), (2, 'y', 0);
+    CREATE TRIGGER t_set_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', 'new.a * 10');
+    INSERT INTO t VALUES (1, 'p', 0), (2, 'q', 0), (3, 'r', 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b;
+    SELECT a, b, c FROM t ORDER BY a;
+}
+expect {
+    1|p|10
+    2|q|20
+    3|r|0
+}
+
+# The WHERE of the DO UPDATE reads the row in the table, before the trigger
+# runs. When it is false, the trigger does not run.
+@setup test_assign
+test upsert-where-reads-row-before-trigger {
+    CREATE TABLE t (a int PRIMARY KEY, b text, c int);
+    INSERT INTO t VALUES (1, 'x', 0);
+    CREATE TRIGGER t_add_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', 'new.c + 7');
+    INSERT INTO t VALUES (1, 'y', 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b WHERE t.c = 0;
+    INSERT INTO t VALUES (1, 'z', 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b WHERE t.c = 0;
+    SELECT a, b, c FROM t;
+}
+expect {
+    1|y|7
+}
+
+# Row-level security checks the row with the value that the trigger sets.
+# PostgreSQL roles belong to the whole server, so the role and the table
+# have names of their own.
+@setup test_assign
+test upsert-row-security-reads-assignment {
+    CREATE ROLE ta_alice_1;
+    CREATE TABLE ta_docs_1 (id int PRIMARY KEY, n int);
+    INSERT INTO ta_docs_1 VALUES (1, 1);
+    CREATE TRIGGER ta_docs_1_set_n BEFORE UPDATE ON ta_docs_1 FOR EACH ROW EXECUTE FUNCTION test_assign('n', '50');
+    ALTER TABLE ta_docs_1 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY read ON ta_docs_1 FOR SELECT USING (true);
+    CREATE POLICY anything ON ta_docs_1 FOR INSERT WITH CHECK (true);
+    CREATE POLICY small ON ta_docs_1 FOR UPDATE USING (true) WITH CHECK (n < 10);
+    GRANT SELECT, INSERT, UPDATE ON ta_docs_1 TO ta_alice_1;
+    SET ROLE ta_alice_1;
+    INSERT INTO ta_docs_1 VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = 5;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy for table "ta_docs_1"
 }
 
 # The SET value is rounded to the scale of its numeric column before the

@@ -923,3 +923,191 @@ fn upsert_trigger_reads_encoded_generated_columns() {
         ["1|20|'V20'|'W20'"]
     );
 }
+
+/// The DO UPDATE of an upsert runs the BEFORE UPDATE triggers. A trigger
+/// sets a SET column and a column that SET does not change, and the statement
+/// changes the index and checks the constraints of the row after the
+/// triggers.
+#[test]
+fn upsert_update_trigger_sets_columns() {
+    for mvcc in [false, true] {
+        let db = open(mvcc);
+        let conn = db.connect_limbo();
+        conn.execute(
+            "CREATE TABLE t(a PRIMARY KEY, b, c NOT NULL, d CHECK (d >= 0));
+             CREATE INDEX t_c ON t(c);
+             INSERT INTO t VALUES (1, 'x', 0, 0);
+             CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN
+               SELECT test_assign('b', NEW.b || '!');
+               SELECT test_assign('c', NEW.a * 10);
+             END;
+             INSERT INTO t VALUES (1, 'y', 5, 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b;",
+        )
+        .unwrap();
+        assert_eq!(
+            rows(&conn, "SELECT a, b, c FROM t"),
+            ["1|'y!'|10"],
+            "mvcc: {mvcc}"
+        );
+        assert_eq!(
+            rows(&conn, "SELECT a FROM t WHERE c = 10"),
+            ["1"],
+            "mvcc: {mvcc}"
+        );
+        assert_eq!(
+            rows(&conn, "PRAGMA integrity_check"),
+            ["'ok'"],
+            "mvcc: {mvcc}"
+        );
+
+        conn.execute(
+            "DROP TRIGGER tr;
+             CREATE TRIGGER clear_c BEFORE UPDATE ON t BEGIN
+               SELECT test_assign('c', NULL);
+             END;",
+        )
+        .unwrap();
+        assert!(
+            error(
+                &conn,
+                "INSERT INTO t VALUES (1, 'z', 5, 0) ON CONFLICT (a) DO UPDATE SET b = 'z'"
+            )
+            .contains("NOT NULL constraint failed: t.c"),
+            "mvcc: {mvcc}"
+        );
+        conn.execute(
+            "DROP TRIGGER clear_c;
+             CREATE TRIGGER negative_d BEFORE UPDATE ON t BEGIN
+               SELECT test_assign('d', -1);
+             END;",
+        )
+        .unwrap();
+        assert!(
+            error(
+                &conn,
+                "INSERT INTO t VALUES (1, 'z', 5, 0) ON CONFLICT (a) DO UPDATE SET b = 'z'"
+            )
+            .contains("CHECK constraint failed"),
+            "mvcc: {mvcc}"
+        );
+        assert_eq!(
+            rows(&conn, "SELECT a, b, c, d FROM t"),
+            ["1|'y!'|10|0"],
+            "mvcc: {mvcc}"
+        );
+
+        // The checks read the values that the trigger sets, not the SET
+        // values that fail them.
+        conn.execute(
+            "DROP TRIGGER negative_d;
+             CREATE TRIGGER repair BEFORE UPDATE ON t BEGIN
+               SELECT test_assign('c', 20);
+               SELECT test_assign('d', 3);
+             END;
+             INSERT INTO t VALUES (1, 'z', 5, 0)
+               ON CONFLICT (a) DO UPDATE SET c = NULL, d = -1;",
+        )
+        .unwrap();
+        assert_eq!(
+            rows(&conn, "SELECT a, b, c, d FROM t"),
+            ["1|'y!'|20|3"],
+            "mvcc: {mvcc}"
+        );
+        assert_eq!(
+            rows(&conn, "SELECT a FROM t WHERE c = 20"),
+            ["1"],
+            "mvcc: {mvcc}"
+        );
+    }
+}
+
+/// The foreign keys of the DO UPDATE check a child key that a trigger sets,
+/// and act on a parent key that a trigger changes.
+#[test]
+fn upsert_foreign_keys_read_set_column() {
+    let db = open(false);
+    let conn = db.connect_limbo();
+    conn.execute(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE parent(k UNIQUE);
+         CREATE TABLE child(id INTEGER PRIMARY KEY, k REFERENCES parent(k), n);
+         INSERT INTO parent VALUES (10), (20);
+         INSERT INTO child VALUES (1, 10, 0);
+         CREATE TRIGGER child_k BEFORE UPDATE ON child BEGIN
+           SELECT test_assign('k', NEW.n);
+         END;",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO child VALUES (1, 10, 20) ON CONFLICT (id) DO UPDATE SET n = excluded.n",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT k FROM child"), ["20"]);
+    assert!(error(
+        &conn,
+        "INSERT INTO child VALUES (1, 10, 30) ON CONFLICT (id) DO UPDATE SET n = excluded.n"
+    )
+    .contains("FOREIGN KEY constraint failed"));
+    assert_eq!(rows(&conn, "SELECT k, n FROM child"), ["20|20"]);
+
+    conn.execute(
+        "CREATE TABLE cascade_parent(id INTEGER PRIMARY KEY, k UNIQUE, n);
+         CREATE TABLE cascade_child(k REFERENCES cascade_parent(k) ON UPDATE CASCADE);
+         INSERT INTO cascade_parent VALUES (1, 10, 0);
+         INSERT INTO cascade_child VALUES (10);
+         CREATE TRIGGER cascade_parent_k BEFORE UPDATE ON cascade_parent BEGIN
+           SELECT test_assign('k', NEW.n);
+         END;
+         INSERT INTO cascade_parent VALUES (1, 99, 100)
+           ON CONFLICT (id) DO UPDATE SET n = excluded.n;",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT k FROM cascade_parent"), ["100"]);
+    assert_eq!(rows(&conn, "SELECT k FROM cascade_child"), ["100"]);
+}
+
+/// When a trigger sets a column that has a custom type, the DO UPDATE
+/// computes the generated columns from the column as a read of the row gives
+/// it: after ENCODE.
+#[test]
+fn upsert_generated_column_reads_custom_type_column_that_trigger_sets() {
+    let db = TempDatabase::builder()
+        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
+        .build();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, name shout, n INTEGER,
+           g TEXT AS (name || '!') STORED) STRICT;
+         INSERT INTO t(a, name, n) VALUES (1, 'x', 0);
+         CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN
+           SELECT test_assign('name', 'y');
+         END;
+         INSERT INTO t(a, name, n) VALUES (1, 'z', 2) ON CONFLICT (a) DO UPDATE SET n = excluded.n;",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT name, n, g FROM t"), ["'Y'|2|'Y!'"]);
+}
+
+/// A column with a custom type holds its stored value in the row of the DO
+/// UPDATE, and the trigger reads that value. The DO UPDATE ENCODEs the value
+/// that the trigger sets.
+#[test]
+fn upsert_update_trigger_sets_custom_type_column() {
+    let db = TempDatabase::builder()
+        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
+        .build();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, name shout, n INTEGER) STRICT;
+         CREATE TABLE log(name);
+         INSERT INTO t VALUES (1, 'x', 0);
+         CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN
+           INSERT INTO log VALUES (NEW.name);
+           SELECT test_assign('name', 'y' || NEW.n);
+         END;
+         INSERT INTO t VALUES (1, 'z', 2) ON CONFLICT (a) DO UPDATE SET n = excluded.n;",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT name FROM log"), ["'X'"]);
+    assert_eq!(rows(&conn, "SELECT a, name, n FROM t"), ["1|'Y2'|2"]);
+}

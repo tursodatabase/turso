@@ -738,23 +738,22 @@ pub fn emit_upsert(
         .iter()
         .map(|(col_idx, _)| *col_idx)
         .try_collect()?;
+    // The columns that the BEFORE triggers set in NEW. The row changes them as
+    // it changes the SET columns.
+    let modified_by_triggers = match table_btree.as_deref() {
+        Some(btree_table) => columns_modified_by_triggers(
+            &relevant_before_update_triggers,
+            btree_table,
+            resolver.catalog.dialect.as_ref(),
+        )?,
+        None => ColumnMask::default(),
+    };
+    let mut changed_positions = updated_positions.clone();
+    changed_positions.union_with(&modified_by_triggers)?;
 
     // Fire BEFORE UPDATE triggers. They read and change the row before its
     // checks, as in SQLite and PostgreSQL.
     let preserved_old_registers: Option<Vec<usize>> = if let Some(btree_table) = &table_btree {
-        // TODO (temporary): The DO UPDATE code does not yet write the columns that a trigger
-        // sets: it reads them from the table again after the triggers.
-        if !columns_modified_by_triggers(
-            &relevant_before_update_triggers,
-            btree_table,
-            resolver.catalog.dialect.as_ref(),
-        )?
-        .is_empty()
-        {
-            bail_parse_error!(
-                "ON CONFLICT DO UPDATE cannot run a BEFORE UPDATE trigger that sets a column of NEW"
-            );
-        }
         // OLD row values are in current_start registers
         let old_registers: Vec<usize> = (0..num_cols)
             .map(|i| layout.to_register(current_start, i))
@@ -833,9 +832,10 @@ pub fn emit_upsert(
             // Same for the NEW image: like SQLite, columns not in the SET list
             // must keep the values the triggers wrote, while SET columns keep
             // their values computed from the pre-trigger row. Virtual columns
-            // are recomputed from the refreshed base columns, below.
+            // are recomputed from the refreshed base columns, below. A column
+            // that a trigger sets keeps the value that the trigger gave it.
             for (i, column) in table.columns().iter().enumerate() {
-                if updated_positions.get(i) || column.is_virtual_generated() {
+                if changed_positions.get(i) || column.is_virtual_generated() {
                     continue;
                 }
                 emit_table_column(
@@ -911,6 +911,20 @@ pub fn emit_upsert(
                 constraint_on_error,
             );
         }
+        // The values that the triggers set in the columns that SET does not
+        // change. A trigger cannot set the rowid.
+        for index in modified_by_triggers.iter() {
+            if !updated_positions.get(index) {
+                emit_set_value_notnull_check(
+                    program,
+                    table,
+                    &table.columns()[index],
+                    layout.to_register(new_start, index),
+                    key_may_be_generated,
+                    constraint_on_error,
+                );
+            }
+        }
     }
 
     // Compute the generated columns of the new row from the SET values and from the
@@ -925,10 +939,11 @@ pub fn emit_upsert(
         DmlRowForm::UserFacing,
         resolver,
     )?;
-    // When a SET column has a custom type, the generated columns are computed again
-    // after ENCODE, below, and their NOT NULL checks wait for these values.
+    // When the row changes a column that has a custom type, the generated columns
+    // are computed again after ENCODE, below, and their NOT NULL checks wait for
+    // these values.
     let computes_generated_columns_after_encode = table.btree().is_some_and(|bt| {
-        bt.is_strict && sets_custom_type_column(&bt, &updated_positions, resolver)
+        bt.is_strict && sets_custom_type_column(&bt, &changed_positions, resolver)
     });
     emit_generated_column_notnull_checks(
         program,
@@ -1025,11 +1040,12 @@ pub fn emit_upsert(
         )?;
     }
 
-    let (directly_changed_cols, rowid_changed) = collect_changed_cols(table, set_pairs);
+    let (mut directly_changed_cols, rowid_changed) = collect_changed_cols(table, set_pairs);
+    directly_changed_cols.union_with(&modified_by_triggers)?;
 
     let affected_parent_fks = match (connection.foreign_keys_enabled(), table_btree.as_deref()) {
         (true, Some(table)) => {
-            affected_parent_fks_for_update(resolver, table, &updated_positions, upsert_namespace)?
+            affected_parent_fks_for_update(resolver, table, &changed_positions, upsert_namespace)?
         }
         _ => crate::alloc::vec![],
     };

@@ -619,12 +619,11 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
 }
 
 /// Whether a parse error refuses an assignment to NEW that PostgreSQL runs:
-/// in a trigger that is not a BEFORE INSERT or UPDATE trigger, to the rowid
-/// or a generated column, or in a trigger that ON CONFLICT DO UPDATE fires.
+/// in a trigger that is not a BEFORE INSERT or UPDATE trigger, or to the
+/// rowid or a generated column.
 fn is_refused_trigger_assignment(msg: &str) -> bool {
     (msg.starts_with("only a BEFORE INSERT") && msg.contains(" trigger can set NEW."))
         || msg.starts_with("a trigger cannot set the ")
-        || msg.starts_with("ON CONFLICT DO UPDATE cannot run a BEFORE UPDATE trigger")
 }
 
 /// Whether a parse error reports that an object already exists, for example
