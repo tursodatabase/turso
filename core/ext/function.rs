@@ -31,6 +31,7 @@ impl ExternalFunc {
                 deterministic,
                 return_type: <<F::Call as ScalarCall>::Output as ScalarReturn>::TYPE,
                 receives_argument_types: false,
+                takes_records: false,
                 returns_argument_type: None,
                 function: Arc::new(function),
             },
@@ -50,6 +51,27 @@ impl ExternalFunc {
             panic!("only a native scalar function can receive its argument types");
         };
         *receives_argument_types = true;
+        self
+    }
+
+    /// Makes an argument of a call that names the row of a table of the
+    /// query, as `t` or `t.*`, a record of the columns of the row. Needs
+    /// `receiving_argument_types`: a record value does not say what its
+    /// fields are, and the type of the argument does.
+    pub fn taking_records(mut self) -> Self {
+        let ExtFunc::NativeScalar {
+            receives_argument_types,
+            takes_records,
+            ..
+        } = &mut self.func
+        else {
+            panic!("only a native scalar function can take records");
+        };
+        assert!(
+            *receives_argument_types,
+            "a function that takes records needs receiving_argument_types"
+        );
+        *takes_records = true;
         self
     }
 

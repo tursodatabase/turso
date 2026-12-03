@@ -129,6 +129,9 @@ pub enum ExtFunc {
         /// The type of a record argument has its fields:
         /// `record("id" integer, "s" text)`.
         receives_argument_types: bool,
+        /// Whether an argument of a call can name the row of a table of the
+        /// query. The argument is then a record of the columns of the row.
+        takes_records: bool,
         /// FIXME(pg-catalog): HACK. Set only by
         /// `ExternalFunc::returning_argument_type`, for
         /// date_trunc. The index of the argument
@@ -197,6 +200,16 @@ impl ExtFunc {
             self,
             Self::NativeScalar {
                 receives_argument_types: true,
+                ..
+            }
+        )
+    }
+
+    pub fn takes_records(&self) -> bool {
+        matches!(
+            self,
+            Self::NativeScalar {
+                takes_records: true,
                 ..
             }
         )

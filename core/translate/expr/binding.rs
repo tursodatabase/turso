@@ -6,11 +6,11 @@ use crate::schema::{
     SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME, TEMP_SCHEMA_TABLE_NAME_ALT,
 };
 use crate::translate::catalog::CatalogContext;
-use crate::translate::expand::{expand_star, CteScope};
+use crate::translate::expand::{append_table_star, expand_star, CteScope};
 use crate::translate::plan::{
-    is_schema_table, merge_columns, resolve_unqualified_column_except, unqualified_column_sources,
-    ColumnLookup, ColumnUsedMask, NonFromClauseSubquery, OuterQueryReference, ResolvedColumn,
-    SubqueryOrigin,
+    alias_or_stored_name, is_schema_table, merge_columns, resolve_unqualified_column_except,
+    unqualified_column_sources, ColumnLookup, ColumnUsedMask, NonFromClauseSubquery,
+    OuterQueryReference, ResolvedColumn, SubqueryOrigin,
 };
 use crate::translate::planner::{add_aggregate, link_window_function};
 use crate::translate::select::aggregate_call_name;
@@ -680,6 +680,8 @@ fn bind_call(
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
+    // The arguments are not bound yet, so a table name is still an Id.
+    bind_row_arguments(expr, binding.tables.as_deref_mut(), scope, resolver)?;
     let mut error = function_call_error(expr, scope.stored_schema, resolver);
     if let (None, Some(kind)) = (&error, scope.self_reference) {
         error = check_schema_expr_node(expr, kind, scope.stored_schema, resolver).err();
@@ -2255,6 +2257,185 @@ pub(crate) fn for_each_outer_read(
         }
     }
     Ok(())
+}
+
+/// Replaces each argument of the function call `expr` that names the row of
+/// a table with a record of the columns of the row. Only a function that
+/// takes records has such arguments. For any other function the name of a
+/// table is not a value, as in SQLite.
+fn bind_row_arguments(
+    expr: &mut ast::Expr,
+    tables: Option<&mut TableReferences>,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let ast::Expr::FunctionCall { name, args, .. } = expr else {
+        return Ok(());
+    };
+    let Some(tables) = tables else {
+        return Ok(());
+    };
+    // The number of arguments does not count: a call with a wrong number
+    // fails as a call of the function, not as a name that is not a column.
+    let takes_records = resolver
+        .catalog
+        .symbol_table
+        .function_named(name.as_str())
+        .is_some_and(|function| function.func.takes_records());
+    if !takes_records {
+        return Ok(());
+    }
+    for arg in args.iter_mut() {
+        if let Some(record) = record_of_named_row(arg, tables, scope)? {
+            **arg = record;
+        }
+    }
+    Ok(())
+}
+
+/// A record of the row that `arg` names: the row of table `t` for `t.*`, and
+/// for `t` when no column of the query has that name. A table of the query is
+/// found as `SELECT t.*` finds it, so a name that two tables have is
+/// ambiguous. The tables of the queries around it come after. The record is
+/// NULL when an outer join left the row out.
+fn record_of_named_row(
+    arg: &ast::Expr,
+    tables: &mut TableReferences,
+    scope: &BindScope<'_>,
+) -> Result<Option<ast::Expr>> {
+    let (identifier, is_star) = match arg {
+        Expr::Qualified(table, column) if column.as_str() == "*" => (table, true),
+        Expr::Id(table) => (table, false),
+        _ => return Ok(None),
+    };
+    let identifier = normalize_ident(identifier.as_str());
+    let excluded = scope.hidden_tables;
+    if !is_star
+        && (resolve_unqualified_column_except(tables.joined_tables(), &identifier, excluded)?
+            .is_some()
+            || resolve_unqualified_outer_name(tables, scope, &identifier)?.is_some())
+    {
+        return Ok(None);
+    }
+    let excluded_has_name = tables
+        .joined_tables()
+        .iter()
+        .any(|table| excluded.contains(&table.internal_id) && table.identifier == identifier);
+    let mut star = Vec::new();
+    if !excluded_has_name && append_table_star(tables, &mut star, &identifier, false)? {
+        let Some(table) = tables
+            .joined_tables()
+            .iter()
+            .find(|table| alias_or_stored_name(table) == identifier)
+        else {
+            crate::bail_parse_error!(
+                "the row of a table inside a parenthesized join is not supported"
+            );
+        };
+        let missing_row_marker = if tables.outer_join_may_null_extend(table.internal_id) {
+            Some(missing_row_marker(&table.table, table.internal_id)?)
+        } else {
+            None
+        };
+        let fields = star.into_iter().map(|column| {
+            let ast::ResultColumn::Expr(expr, Some(ast::As::As(name))) = column else {
+                unreachable!("a column of a qualified star has a name");
+            };
+            (name.as_str().to_string(), expr)
+        });
+        return Ok(Some(record_of_row(fields, missing_row_marker)));
+    }
+    let Some(outer) = tables
+        .outer_query_refs()
+        .iter()
+        .find(|table| table.identifier == identifier)
+    else {
+        if is_star {
+            crate::bail_parse_error!("no such table: {}", identifier);
+        }
+        return Ok(None);
+    };
+    let (internal_id, table) = (outer.internal_id, outer.table.clone());
+    let missing_row_marker = if outer.outer_join_may_null_extend {
+        tables.mark_rowid_referenced(internal_id);
+        Some(missing_row_marker(&table, internal_id)?)
+    } else {
+        None
+    };
+    let mut fields = Vec::new();
+    for (index, column) in table.columns().iter().enumerate() {
+        if column.hidden() {
+            continue;
+        }
+        let name = column
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("column{}", index + 1));
+        fields.push((
+            name,
+            Box::new(Expr::Column {
+                database: None,
+                table: internal_id,
+                column: index,
+                is_rowid_alias: column.is_rowid_alias(),
+            }),
+        ));
+        tables.mark_column_used(internal_id, index);
+    }
+    Ok(Some(record_of_row(fields, missing_row_marker)))
+}
+
+/// An expression that is NULL exactly when an outer join left out the row of
+/// `table`: its rowid. A subquery, a view and a table without a rowid have
+/// nothing that tells a missing row from a row of NULLs.
+fn missing_row_marker(table: &Table, internal_id: TableInternalId) -> Result<ast::Expr> {
+    match table {
+        Table::BTree(btree) if btree.has_rowid => Ok(Expr::RowId {
+            database: None,
+            table: internal_id,
+        }),
+        _ => crate::bail_parse_error!(
+            "the row of a subquery, a view or a table without a rowid that an outer join can \
+             leave out is not supported"
+        ),
+    }
+}
+
+/// A record with a field for each name and value of `fields`, which are the
+/// columns of a row. With a `missing_row_marker`, the record is NULL when the
+/// marker is NULL.
+pub(crate) fn record_of_row(
+    fields: impl IntoIterator<Item = (String, Box<ast::Expr>)>,
+    missing_row_marker: Option<ast::Expr>,
+) -> ast::Expr {
+    let args = fields
+        .into_iter()
+        .flat_map(|(name, value)| {
+            let name = format!("'{}'", name.replace('\'', "''"));
+            [Box::new(Expr::Literal(ast::Literal::String(name))), value]
+        })
+        .collect();
+    let record = Expr::FunctionCall {
+        name: ast::Name::exact("record".to_string()),
+        distinctness: None,
+        args,
+        order_by: vec![],
+        within_group: vec![],
+        filter_over: ast::FunctionTail {
+            filter_clause: None,
+            over_clause: None,
+        },
+        // bind_call records the kind when it binds this call.
+        schema_expr: Default::default(),
+    };
+    match missing_row_marker {
+        Some(marker) => Expr::Case {
+            base: None,
+            when_then_pairs: vec![(Box::new(Expr::NotNull(Box::new(marker))), Box::new(record))],
+            else_expr: None,
+        },
+        None => record,
+    }
 }
 
 /// Fails when `expr` uses an operator that no function of its operands' types
