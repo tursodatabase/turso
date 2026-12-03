@@ -515,11 +515,9 @@ expect {
     ab
 }
 
-# ON CONFLICT DO UPDATE cannot run a BEFORE UPDATE trigger that sets a
-# column of NEW yet, so tursopg refuses the statement, also when no row
-# conflicts.
+# The DO UPDATE of an upsert runs the BEFORE UPDATE triggers, and writes the
+# value that a trigger sets in place of the SET value.
 @setup test_assign
-@compat-gap "syntax:on-conflict"
 test upsert-runs-update-trigger-that-sets-column {
     CREATE TABLE t (a int PRIMARY KEY, b int);
     CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '5');
@@ -530,8 +528,80 @@ test upsert-runs-update-trigger-that-sets-column {
 expect {
     1|5
 }
-@sqlstate 0A000
-expect @tursopg error {
+
+# The trigger reads and sets a numeric column that the DO UPDATE does not
+# change, which tursopg stores in another form than the trigger reads.
+@setup test_assign
+test upsert-trigger-sets-numeric-column {
+    CREATE TABLE t (a int PRIMARY KEY, n numeric(10, 2));
+    INSERT INTO t VALUES (1, 1.50);
+    CREATE TRIGGER t_add_one BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('n', 'new.n + 1');
+    INSERT INTO t VALUES (1, 9) ON CONFLICT (a) DO UPDATE SET a = excluded.a;
+    SELECT a, n FROM t;
+}
+expect {
+    1|2.50
+}
+
+# The DO UPDATE applies the type modifier to a SET value before the BEFORE
+# triggers run, as UPDATE does: the trigger reads 1.56, not 1.555.
+@setup test_assign
+test upsert-trigger-reads-rounded-numeric {
+    CREATE TABLE t (a int PRIMARY KEY, n numeric(10, 2));
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER t_double_n BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('n', 'new.n * 2');
+    INSERT INTO t VALUES (1, 9) ON CONFLICT (a) DO UPDATE SET n = 1.555;
+    SELECT n FROM t;
+}
+expect {
+    3.12
+}
+
+# The checks of the DO UPDATE read the value that the trigger sets, not the
+# SET value.
+@setup test_assign
+test upsert-not-null-reads-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b int NOT NULL);
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '5');
+    INSERT INTO t VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = NULL;
+    SELECT a, b FROM t;
+}
+expect {
+    1|5
+}
+
+@setup test_assign
+test upsert-check-refuses-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b int CHECK (b < 10));
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '50');
+    INSERT INTO t VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = 5;
+}
+@sqlstate 23514
+expect error {
+}
+
+# Row-level security checks the row with the value that the trigger sets.
+# PostgreSQL roles belong to the whole server, so the role and the table
+# have names of their own.
+@setup test_assign
+test upsert-row-security-reads-assignment {
+    CREATE ROLE ta_alice_1;
+    CREATE TABLE ta_docs_1 (id int PRIMARY KEY, n int);
+    INSERT INTO ta_docs_1 VALUES (1, 1);
+    CREATE TRIGGER ta_docs_1_set_n BEFORE UPDATE ON ta_docs_1 FOR EACH ROW EXECUTE FUNCTION test_assign('n', '50');
+    ALTER TABLE ta_docs_1 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY read ON ta_docs_1 FOR SELECT USING (true);
+    CREATE POLICY anything ON ta_docs_1 FOR INSERT WITH CHECK (true);
+    CREATE POLICY small ON ta_docs_1 FOR UPDATE USING (true) WITH CHECK (n < 10);
+    GRANT SELECT, INSERT, UPDATE ON ta_docs_1 TO ta_alice_1;
+    SET ROLE ta_alice_1;
+    INSERT INTO ta_docs_1 VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = 5;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy for table "ta_docs_1"
 }
 
 # The SET value is rounded to the scale of its numeric column before the
