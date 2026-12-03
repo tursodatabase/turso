@@ -16230,6 +16230,24 @@ pub fn op_param(
     Ok(InsnFunctionStepResult::Step)
 }
 
+pub fn op_set_param(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(SetParam { index, src }, insn);
+    let value = state.registers.take_value(*src);
+    state
+        .caller
+        .as_mut()
+        .expect("only a subprogram has a SetParam opcode, and its caller lends its registers")
+        .set_parameter(*index, value);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
 pub fn op_zero_or_null(
     _program: &Program,
     state: &mut ProgramState,
