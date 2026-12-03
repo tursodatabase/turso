@@ -531,11 +531,10 @@ impl ExtendedQueryHandler for TursoPgHandler {
             return Ok(DescribeStatementResponse::new(param_types, vec![]));
         }
         let stmt = conn.prepare(&target.statement).map_err(pg_error)?;
-        // List as many parameters as a Bind must supply (see
-        // `check_parameter_count`): a $N past the declared types is text.
-        if stmt.parameters_count() > param_types.len() {
-            param_types.resize(stmt.parameters_count(), Type::TEXT);
-        }
+        // List as many parameters as a Bind must supply: a $N past the
+        // declared types is text.
+        let required = required_parameter_count(param_types.len(), stmt.parameters_count());
+        param_types.resize(required, Type::TEXT);
 
         let fields = describe_fields(&stmt, &Format::UnifiedText)?;
         Ok(DescribeStatementResponse::new(param_types, fields))
@@ -1043,13 +1042,21 @@ fn bind_portal_parameters(
     Ok(())
 }
 
+/// The number of values that a Bind must supply, and that Describe lists:
+/// the declared types or the highest `$N`, whichever is more, as PostgreSQL
+/// counts them.
+fn required_parameter_count(declared_types: usize, query_parameters: usize) -> usize {
+    declared_types.max(query_parameters)
+}
+
 /// Refuses a Bind whose number of values is not the number of parameters of
 /// the statement, as PostgreSQL does. As in PostgreSQL, the statement has
 /// one parameter for each type that Parse declared, or up to its highest $N
 /// if that is more. `query_parameters` is the number of parameters that the
 /// prepared statement reads (its highest $N), or 0 for an empty query.
 fn check_parameter_count(portal: &Portal<String>, query_parameters: usize) -> PgWireResult<()> {
-    let required = query_parameters.max(portal.statement.parameter_types.len());
+    let required =
+        required_parameter_count(portal.statement.parameter_types.len(), query_parameters);
     let supplied = portal.parameter_len();
     if supplied == required {
         return Ok(());
@@ -2213,6 +2220,49 @@ mod tests {
             );
             assert_row_count(&mut client, table, "0");
         }
+    }
+
+    /// PostgreSQL does not run the query of WITH NO DATA, so an error in its
+    /// LIMIT or OFFSET does not stop the table from being created, and a $N
+    /// there still has to be bound.
+    #[test]
+    fn create_table_as_with_no_data_does_not_run_its_limit() {
+        let (mut client, _conn) = copy_test_client();
+        for (table, query, values) in [
+            ("n1", "SELECT 1 AS a LIMIT (SELECT 1/0)", 0),
+            ("n2", "SELECT 1 AS a OFFSET (SELECT 1/0)", 0),
+            ("n3", "SELECT 1 AS a LIMIT (SELECT $1::int / 0)", 1),
+            ("n4", "SELECT 1 AS a LIMIT $1 OFFSET (SELECT 1/0)", 1),
+        ] {
+            let sql = format!("CREATE TABLE {table} AS {query} WITH NO DATA");
+            let events = parse_bind_execute(&mut client, &sql, 0, values);
+            assert!(
+                matches!(
+                    &events[..],
+                    [
+                        BackendEvent::Other(b'1'),
+                        BackendEvent::Other(b'2'),
+                        BackendEvent::CommandComplete(_),
+                        BackendEvent::ReadyForQuery(b'I')
+                    ]
+                ),
+                "{sql}: {events:?}"
+            );
+            assert_row_count(&mut client, table, "0");
+        }
+
+        let sql = "CREATE TABLE n5 AS SELECT 1 AS a LIMIT $1 WITH NO DATA";
+        let events = parse_bind_execute(&mut client, sql, 0, 0);
+        let [BackendEvent::Other(b'1'), BackendEvent::Other(b'2'), BackendEvent::ErrorResponse(fields), BackendEvent::ReadyForQuery(b'I')] =
+            &events[..]
+        else {
+            panic!("{events:?}");
+        };
+        assert_eq!(fields[&b'C'], SQLSTATE_PROTOCOL_VIOLATION);
+        assert_eq!(
+            fields[&b'M'],
+            "bind message supplies 0 parameters, but prepared statement \"\" requires 1"
+        );
     }
 
     /// PostgreSQL describes the parameter types that Parse declared, also

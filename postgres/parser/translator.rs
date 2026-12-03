@@ -2425,9 +2425,42 @@ impl PostgreSQLTranslator {
 
         // WITH NO DATA: create the table from the SELECT's shape without
         // copying rows. The query goes into a subquery under an outer
-        // LIMIT 0, so it keeps its own LIMIT and OFFSET, and a $N there still
-        // counts as a parameter of the statement, as in PostgreSQL.
+        // LIMIT 0. Its own LIMIT and OFFSET are dropped, because the engine
+        // evaluates a subquery there even under LIMIT 0, and PostgreSQL
+        // never runs the query. A $N they held stays a parameter of the
+        // statement, as in PostgreSQL, through a CASE branch that never runs.
         if into_clause.skip_data {
+            select.limit = None;
+            let mut limit_params: Vec<u32> = [&select_stmt.limit_count, &select_stmt.limit_offset]
+                .into_iter()
+                .flatten()
+                .filter_map(|node| node.node.as_ref())
+                .flat_map(|node| node.nodes())
+                .filter_map(|(node, ..)| match node {
+                    NodeRef::ParamRef(param) => u32::try_from(param.number).ok(),
+                    _ => None,
+                })
+                .collect();
+            limit_params.sort_unstable();
+            limit_params.dedup();
+            let outer_limit = if limit_params.is_empty() {
+                integer_literal(0)
+            } else {
+                ast::Expr::Case {
+                    base: None,
+                    when_then_pairs: limit_params
+                        .into_iter()
+                        .filter_map(std::num::NonZeroU32::new)
+                        .map(|index| {
+                            (
+                                Box::new(integer_literal(0)),
+                                Box::new(ast::Expr::Parameter(ast::Parameter::indexed(index))),
+                            )
+                        })
+                        .collect(),
+                    else_expr: Some(Box::new(integer_literal(0))),
+                }
+            };
             select = ast::Select {
                 with: None,
                 body: ast::SelectBody {
@@ -2450,7 +2483,7 @@ impl PostgreSQLTranslator {
                 },
                 order_by: vec![],
                 limit: Some(ast::Limit {
-                    expr: Box::new(integer_literal(0)),
+                    expr: Box::new(outer_limit),
                     offset: None,
                 }),
             };
