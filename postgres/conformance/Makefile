@@ -47,9 +47,10 @@ all: build
 # Build both tursopg and the sqltest runner
 build: build-tursopg build-runner
 
-# Build the tursopg server binary
+# Build the tursopg server binary, with the test_assign trigger function that
+# the tests use
 build-tursopg:
-	cd $(ROOT_DIR) && cargo build $(CARGO_PROFILE) --package tursopg
+	cd $(ROOT_DIR) && cargo build $(CARGO_PROFILE) --package tursopg --features test_assign
 
 # Build the sqltest runner
 build-runner:

@@ -1,0 +1,295 @@
+# BEFORE INSERT triggers that assign to NEW.
+#
+# tursopg has no trigger functions yet. A test build of tursopg creates a
+# trigger that executes test_assign('column', 'expression', ...): for each
+# pair of arguments, the trigger sets the column of NEW to the value of the
+# expression, which reads the row as `new`. The setup below defines the same
+# function in PL/pgSQL for the PostgreSQL run. As `NEW.column := value` in
+# PL/pgSQL, it fails with 42703 for a column that the table does not have.
+
+@database :memory:
+
+@backend postgres
+setup test_assign {
+    CREATE FUNCTION test_assign() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+        i int := 0;
+        value jsonb;
+    BEGIN
+        WHILE i < TG_NARGS LOOP
+            IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = TG_RELID AND attname = TG_ARGV[i] AND attnum > 0 AND NOT attisdropped) THEN
+                RAISE EXCEPTION 'record "new" has no field "%"', TG_ARGV[i] USING ERRCODE = 'undefined_column';
+            END IF;
+            EXECUTE format('SELECT to_jsonb(v) FROM (SELECT %s AS v FROM (SELECT ($1).*) AS new) AS s', TG_ARGV[i + 1])
+                USING NEW INTO value;
+            NEW := jsonb_populate_record(NEW, jsonb_build_object(TG_ARGV[i], value));
+            i := i + 2;
+        END LOOP;
+        RETURN NEW;
+    END
+    $$;
+}
+
+@setup test_assign
+test trigger-sets-column {
+    CREATE TABLE t (a int, b int);
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a * 10');
+    INSERT INTO t VALUES (1, 2), (3, 4);
+    INSERT INTO t (a) VALUES (5);
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    1|10
+    3|30
+    5|50
+}
+
+# Each assignment reads the row that the assignments before it made.
+@setup test_assign
+test assignments-run-in-order {
+    CREATE TABLE t (a int, b int);
+    CREATE TRIGGER t_set BEFORE INSERT ON t FOR EACH ROW
+        EXECUTE FUNCTION test_assign('a', 'new.a + 1', 'b', 'new.a * 100', 'a', 'new.a + 1');
+    INSERT INTO t VALUES (1, 0);
+    SELECT a, b FROM t;
+}
+expect {
+    3|200
+}
+
+# A trigger reads the assignments of the triggers that ran before it. The two
+# assignments add, so the result does not depend on the order of the
+# triggers.
+@setup test_assign
+test later-trigger-reads-assignment {
+    CREATE TABLE t (a int, b int);
+    CREATE TRIGGER t_add_one BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.b + 1');
+    CREATE TRIGGER t_add_ten BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.b + 10');
+    INSERT INTO t VALUES (1, 100);
+    SELECT a, b FROM t;
+}
+expect {
+    1|111
+}
+
+@setup test_assign
+test value-with-subquery {
+    CREATE TABLE names (k int, v text);
+    INSERT INTO names VALUES (1, 'one'), (2, 'two');
+    CREATE TABLE t (a int, b text);
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW
+        EXECUTE FUNCTION test_assign('b', '(SELECT v FROM names WHERE k = new.a)');
+    INSERT INTO t (a) VALUES (1), (2), (3);
+    SELECT a, coalesce(b, 'none') FROM t ORDER BY a;
+}
+expect {
+    1|one
+    2|two
+    3|none
+}
+
+# The DEFAULT is in NEW before the trigger runs, and the assignment for a
+# row does not change the DEFAULT of the next rows.
+@setup test_assign
+test default-for-each-row {
+    CREATE TABLE t (a int, b int DEFAULT 5);
+    CREATE TRIGGER t_add_a BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.b + new.a');
+    INSERT INTO t (a) VALUES (1), (2), (3);
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    1|6
+    2|7
+    3|8
+}
+
+@setup test_assign
+test returning-reads-assignment {
+    CREATE TABLE t (a int, b int);
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a * 10');
+    INSERT INTO t VALUES (1, 2) RETURNING a, b;
+}
+expect {
+    1|10
+}
+
+# PostgreSQL computes a generated column after the BEFORE triggers.
+@setup test_assign
+test generated-column-reads-assignment {
+    CREATE TABLE t (a int, b int, g int GENERATED ALWAYS AS (b * 2) STORED);
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '21');
+    INSERT INTO t (a, b) VALUES (1, 0);
+    SELECT a, b, g FROM t;
+}
+expect {
+    1|21|42
+}
+
+# NOT NULL applies to the row after the BEFORE triggers.
+@setup test_assign
+test not-null-reads-assignment {
+    CREATE TABLE t (a int, b int NOT NULL);
+    CREATE TRIGGER t_fill_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'coalesce(new.b, 0)');
+    INSERT INTO t VALUES (1, NULL);
+    SELECT a, b FROM t;
+}
+expect {
+    1|0
+}
+
+@setup test_assign
+test not-null-refuses-assignment {
+    CREATE TABLE t (a int, b int NOT NULL);
+    CREATE TRIGGER t_clear_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'NULL');
+    INSERT INTO t VALUES (1, 2);
+}
+@sqlstate 23502
+expect error {
+}
+
+@setup test_assign
+test check-refuses-assignment {
+    CREATE TABLE t (a int, b int CHECK (b > 0));
+    CREATE TRIGGER t_negate_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '-new.b');
+    INSERT INTO t VALUES (1, 2);
+}
+@sqlstate 23514
+expect error {
+}
+
+@setup test_assign
+test unique-refuses-assignment {
+    CREATE TABLE t (a int, b text UNIQUE);
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '''key''');
+    INSERT INTO t VALUES (1, 'x');
+    INSERT INTO t VALUES (2, 'y');
+}
+@sqlstate 23505
+expect error {
+}
+
+# The conflict check reads the row after the BEFORE INSERT triggers, and
+# `excluded` is that row.
+@setup test_assign
+test upsert-reads-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b text);
+    CREATE TRIGGER t_mark_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.b || ''!''');
+    INSERT INTO t VALUES (1, 'x');
+    INSERT INTO t VALUES (1, 'y') ON CONFLICT (a) DO UPDATE SET b = excluded.b;
+    SELECT a, b FROM t;
+}
+expect {
+    1|y!
+}
+
+# An assignment to a column that the table does not have fails. tursopg
+# refuses the trigger. PostgreSQL fails when the trigger runs.
+@setup test_assign
+test assignment-to-missing-column-fails {
+    CREATE TABLE t (a int, b int);
+    CREATE TRIGGER t_set_nope BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('nope', '1');
+    INSERT INTO t VALUES (1, 2);
+}
+@sqlstate 42703
+expect error {
+}
+
+# tursopg can make a test_assign trigger only BEFORE INSERT. PostgreSQL also
+# runs it AFTER INSERT, AFTER UPDATE and BEFORE DELETE. The assignment of an
+# AFTER trigger changes nothing, and BEFORE DELETE deletes the row.
+@setup test_assign
+@compat-gap "syntax:create-trigger"
+test after-insert-trigger-with-assignment {
+    CREATE TABLE t (a int, b int);
+    CREATE TRIGGER t_set_b AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '1');
+    INSERT INTO t VALUES (1, 2);
+    SELECT a, b FROM t;
+}
+expect {
+    1|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@setup test_assign
+@compat-gap "syntax:create-trigger"
+test after-update-trigger-with-assignment {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TRIGGER t_set_b AFTER UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '1');
+    UPDATE t SET a = 3;
+    SELECT a, b FROM t;
+}
+expect {
+    3|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@setup test_assign
+@compat-gap "syntax:create-trigger"
+test before-delete-trigger-with-assignment {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TRIGGER t_set_b BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '1');
+    DELETE FROM t;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# tursopg cannot set the rowid of a row in a trigger. PostgreSQL sets the key.
+@setup test_assign
+@compat-gap "syntax:create-trigger"
+test trigger-sets-primary-key {
+    CREATE TABLE t (id serial PRIMARY KEY, b int);
+    CREATE TRIGGER t_set_id BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('id', 'new.id + 100');
+    INSERT INTO t (b) VALUES (0);
+    SELECT id, b FROM t;
+}
+expect {
+    101|0
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# PostgreSQL ignores an assignment to a generated column. tursopg refuses it.
+@setup test_assign
+@compat-gap "syntax:create-trigger"
+test trigger-sets-generated-column {
+    CREATE TABLE t (a int, g int GENERATED ALWAYS AS (a * 2) STORED);
+    CREATE TRIGGER t_set_g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('g', '1');
+    INSERT INTO t (a) VALUES (5);
+    SELECT a, g FROM t;
+}
+expect {
+    5|10
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# RENAME COLUMN looks for the table of a trigger by a name that has the
+# prefix of its schema, and does not find it.
+@setup test_assign
+@compat-gap "syntax:alter-table"
+test rename-column-of-table-with-trigger {
+    CREATE TABLE t (a int, b int, z int);
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '1');
+    ALTER TABLE t RENAME COLUMN z TO y;
+    INSERT INTO t (a) VALUES (0);
+    SELECT a, b, y FROM t;
+}
+expect {
+    0|1|
+}
+@sqlstate 42P01
+expect @tursopg error {
+}
