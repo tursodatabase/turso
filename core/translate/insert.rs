@@ -35,10 +35,9 @@ use crate::{
             NoConstantOptReason, ReturningBufferCtx, WalkControl,
         },
         fkeys::{
-            build_index_affinity_string, child_index_for_fk, emit_fk_restrict_halt,
-            emit_fk_violation, emit_guarded_fk_decrement, emit_skip_if_any_null,
-            fk_constraint_info, index_probe, index_scan_match_any, open_read_index,
-            open_read_table, table_scan_match_any,
+            build_index_affinity_string, emit_fk_restrict_halt, emit_fk_violation,
+            emit_guarded_fk_decrement, emit_scan_fk_children, fk_constraint_info, index_probe,
+            open_read_index, open_read_table,
         },
         plan::{
             ColumnMask, ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
@@ -4348,10 +4347,7 @@ pub fn emit_fk_child_insert_checks(
     for fk_ref in resolver.with_schema(database_id, |s| {
         s.resolved_fks_for_child(namespace.id, child_tbl.name.as_str(), None)
     })? {
-        let is_self_ref = fk_ref.fk.parent_namespace == namespace.id
-            && child_tbl
-                .name
-                .eq_ignore_ascii_case(fk_ref.fk.parent_table.as_str());
+        let is_self_ref = fk_ref.is_self_referencing();
         let is_deferred = resolver.fk_is_deferred(&fk_ref.fk);
         let emit_missing_parent = |p: &mut ProgramBuilder| -> crate::Result<()> {
             if is_deferred || inserting_multiple_rows {
@@ -4631,56 +4627,25 @@ pub fn emit_parent_side_fk_decrement_on_insert(
             target_pc: skip_fk,
         });
 
-        let (new_pk_start, n_cols) =
+        let (new_pk_start, _) =
             build_parent_key_image_for_insert(program, parent_table, &pref, insertion)?;
 
-        // Nothing to do if the key contains NULLs, because a NULL parent key
-        // never matches any child row (SQL NULL semantics)
-        emit_skip_if_any_null(program, new_pk_start, n_cols, skip_fk);
-
-        let child_tbl = &pref.child_table;
-        if let Some(ix) = child_index_for_fk(resolver, database_id, &pref) {
-            let icur = open_read_index(program, &ix, database_id);
-            // Copy key into probe regs and apply child-index affinities
-            let probe_start = program.alloc_registers(n_cols);
-            for i in 0..n_cols {
-                program.emit_insn(Insn::Copy {
-                    src_reg: new_pk_start + i,
-                    dst_reg: probe_start + i,
-                    extra_amount: 0,
-                });
-            }
-            if let Some(count) = NonZeroUsize::new(n_cols) {
-                program.emit_insn(Insn::Affinity {
-                    start_reg: probe_start,
-                    count,
-                    affinities: build_index_affinity_string(&ix, child_tbl),
-                });
-            }
-
-            // Decrement once per matching child row
-            index_scan_match_any(program, icur, probe_start, n_cols, None, |p| {
+        // Decrement once per matching child row.
+        emit_scan_fk_children(
+            program,
+            &pref,
+            new_pk_start,
+            None,
+            database_id,
+            resolver,
+            |p| {
                 let next = p.allocate_label();
                 emit_guarded_fk_decrement(p, next, is_deferred);
                 p.preassign_label_to_next_insn(next);
                 Ok(())
-            })?;
-        } else {
-            table_scan_match_any(
-                program,
-                &pref,
-                new_pk_start,
-                None,
-                database_id,
-                resolver,
-                |p| {
-                    let next = p.allocate_label();
-                    emit_guarded_fk_decrement(p, next, is_deferred);
-                    p.preassign_label_to_next_insn(next);
-                    Ok(())
-                },
-            )?;
-        }
+            },
+        )?;
+
         program.preassign_label_to_next_insn(skip_fk);
     }
     Ok(())

@@ -529,6 +529,7 @@ impl PostgreSQLTranslator {
             self.is_scalar_function.as_deref(),
         )?;
 
+        reject_column_reference_after_table_foreign_key(&create.table_elts)?;
         for elt in &create.table_elts {
             let Some(ref inner) = elt.node else { continue };
             match inner {
@@ -8940,6 +8941,122 @@ fn reject_foreign_key_actions_on_generated_column(
     Ok(())
 }
 
+/// Refuses a CREATE TABLE that writes a `FOREIGN KEY` table constraint before
+/// a column whose `REFERENCES` clause names the same table, when the order of
+/// the two keys can change the result of a DELETE or UPDATE on that table.
+///
+/// FIXME(pg-catalog): PostgreSQL creates the foreign keys of a CREATE TABLE
+/// in the order of the text, and applies the keys to a parent row in the
+/// order of their creation. PostgreSQL 18.6 gives
+/// `FOREIGN KEY (x) REFERENCES p ON DELETE SET DEFAULT` of
+/// `CREATE TABLE a(id int, FOREIGN KEY (x) REFERENCES p ON DELETE SET DEFAULT,
+/// x int DEFAULT 2 REFERENCES p ON DELETE SET NULL)` the lower pg_constraint
+/// OID, and a DELETE of the parent row leaves x = 2. Turso stores the table
+/// as SQLite text, where the keys of the columns come before the table
+/// constraints, so the key of the column would apply first. The creation
+/// order of each key in pg_constraint would replace this.
+fn reject_column_reference_after_table_foreign_key(
+    table_elts: &[pg_query::protobuf::Node],
+) -> Result<(), ParseError> {
+    use pg_query::protobuf::node::Node;
+
+    let mut table_constraints: Vec<TableForeignKeyRef<'_>> = Vec::new();
+
+    for elt in table_elts {
+        match &elt.node {
+            Some(Node::Constraint(_)) => {
+                if let Some(fk) = extract_table_fk_ref(elt)? {
+                    table_constraints.push(fk);
+                }
+            }
+            Some(Node::ColumnDef(col)) => {
+                for constraint in &col.constraints {
+                    let Some(col_fk) = extract_table_fk_ref(constraint)? else {
+                        continue;
+                    };
+
+                    let conflicts = table_constraints
+                        .iter()
+                        .any(|table_fk| table_fk.conflicts_before(&col_fk));
+                    if !conflicts {
+                        continue;
+                    }
+
+                    let table_name = bare_table_name(col_fk.parent_table);
+                    let parent = if col_fk.parent_schema.is_empty() {
+                        table_name.to_string()
+                    } else {
+                        format!("{}.{table_name}", col_fk.parent_schema)
+                    };
+
+                    return Err(ParseError::not_supported(format!(
+                        "a REFERENCES clause of column \"{}\" to table \"{parent}\" after a FOREIGN KEY constraint to the same table with conflicting actions",
+                        col.colname
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+/// Foreign key target and actions extracted from a `CREATE TABLE` element, for
+/// checking whether reordering a column `REFERENCES` before a table
+/// `FOREIGN KEY` changes the outcome.
+struct TableForeignKeyRef<'a> {
+    parent_schema: &'a str,
+    parent_table: &'a str,
+    on_delete: PgFkAction,
+    on_update: PgFkAction,
+}
+
+impl TableForeignKeyRef<'_> {
+    /// Whether placing `self` (a table constraint) after `col_fk` (a column
+    /// constraint) changes the result on DELETE or UPDATE.
+    fn conflicts_before(&self, col_fk: &TableForeignKeyRef<'_>) -> bool {
+        self.parent_schema == col_fk.parent_schema
+            && self.parent_table == col_fk.parent_table
+            && (fk_event_order_matters(self.on_delete, col_fk.on_delete)
+                || fk_event_order_matters(self.on_update, col_fk.on_update))
+    }
+}
+
+fn extract_table_fk_ref(
+    node: &pg_query::protobuf::Node,
+) -> Result<Option<TableForeignKeyRef<'_>>, ParseError> {
+    use pg_query::protobuf::node::Node;
+    use pg_query::protobuf::ConstrType;
+
+    let Some(Node::Constraint(c)) = &node.node else {
+        return Ok(None);
+    };
+    if c.contype != ConstrType::ConstrForeign as i32 {
+        return Ok(None);
+    }
+    let Some(pktable) = &c.pktable else {
+        return Ok(None);
+    };
+
+    Ok(Some(TableForeignKeyRef {
+        parent_schema: pktable.schemaname.as_str(),
+        parent_table: pktable.relname.as_str(),
+        on_delete: PgFkAction::parse(&c.fk_del_action)?,
+        on_update: PgFkAction::parse(&c.fk_upd_action)?,
+    }))
+}
+
+/// Reordering a table constraint (`first`) after a column constraint (`second`)
+/// changes the result on an event only when `first` mutates child rows
+/// (CASCADE, SET NULL, SET DEFAULT) and `second` also mutates child rows or
+/// checks RESTRICT. NO ACTION runs at statement end, and PostgresDialect checks
+/// RESTRICT before all actions anyway, so a table RESTRICT before a column
+/// action already runs RESTRICT first as in PostgreSQL.
+fn fk_event_order_matters(first: PgFkAction, second: PgFkAction) -> bool {
+    first.mutates_child_rows() && (second.mutates_child_rows() || second == PgFkAction::Restrict)
+}
+
 /// Extract a foreign key constraint from a PG Constraint node.
 fn extract_foreign_key(
     constraint: &pg_query::protobuf::Constraint,
@@ -8955,8 +9072,8 @@ fn extract_foreign_key(
     }
     let ref_table = pktable.relname.clone();
     let ref_columns = extract_key_columns(&constraint.pk_attrs)?;
-    let on_delete = pg_fk_action_to_string(&constraint.fk_del_action)?;
-    let on_update = pg_fk_action_to_string(&constraint.fk_upd_action)?;
+    let on_delete = PgFkAction::parse(&constraint.fk_del_action)?.to_sql();
+    let on_update = PgFkAction::parse(&constraint.fk_upd_action)?.to_sql();
 
     Ok(PgForeignKey {
         name: (!constraint.conname.is_empty()).then(|| constraint.conname.clone()),
@@ -8967,21 +9084,45 @@ fn extract_foreign_key(
     })
 }
 
-/// Convert a PG FK action character to a SQL string.
-/// PG uses: 'a' = NO ACTION, 'r' = RESTRICT, 'c' = CASCADE, 'n' = SET NULL, 'd' = SET DEFAULT
-fn pg_fk_action_to_string(action: &str) -> Result<Option<String>, ParseError> {
-    Ok(match action {
-        "c" => Some("CASCADE".into()),
-        "n" => Some("SET NULL".into()),
-        "d" => Some("SET DEFAULT".into()),
-        "r" => Some("RESTRICT".into()),
-        "" | "a" => None,
-        other => {
-            return Err(ParseError::internal_error(format!(
+/// Referential action of a PostgreSQL foreign key constraint.
+/// PG protobuf codes: `""` / `"a"` = NO ACTION, `"r"` = RESTRICT,
+/// `"c"` = CASCADE, `"n"` = SET NULL, `"d"` = SET DEFAULT.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PgFkAction {
+    NoAction,
+    Restrict,
+    Cascade,
+    SetNull,
+    SetDefault,
+}
+
+impl PgFkAction {
+    fn parse(action: &str) -> Result<Self, ParseError> {
+        match action {
+            "" | "a" => Ok(Self::NoAction),
+            "r" => Ok(Self::Restrict),
+            "c" => Ok(Self::Cascade),
+            "n" => Ok(Self::SetNull),
+            "d" => Ok(Self::SetDefault),
+            other => Err(ParseError::internal_error(format!(
                 "unknown foreign key action: {other}"
-            )))
+            ))),
         }
-    })
+    }
+
+    fn mutates_child_rows(self) -> bool {
+        matches!(self, Self::Cascade | Self::SetNull | Self::SetDefault)
+    }
+
+    fn to_sql(self) -> Option<String> {
+        match self {
+            Self::NoAction => None,
+            Self::Restrict => Some("RESTRICT".into()),
+            Self::Cascade => Some("CASCADE".into()),
+            Self::SetNull => Some("SET NULL".into()),
+            Self::SetDefault => Some("SET DEFAULT".into()),
+        }
+    }
 }
 
 /// Represents a parsed SET statement from the PostgreSQL protocol.
