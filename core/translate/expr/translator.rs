@@ -1251,7 +1251,7 @@ fn translate_function_call_expr(
                         args.iter().map(|arg| type_of(arg, &env)).collect();
                     written_types
                         .into_iter()
-                        .map(|ty| name_without_domains(ty, resolver.schema()))
+                        .map(|ty| argument_type_text(ty, resolver.schema()))
                         .collect()
                 }
                 _ => Vec::new(),
@@ -1933,6 +1933,28 @@ fn translate_function_call_expr(
                         target_register,
                     )?;
                     Ok(target_register)
+                }
+                ScalarFunc::Record => {
+                    // A record is stored as an array of the values of its
+                    // fields. The names of the fields are in its type.
+                    if args.len() % 2 != 0
+                        || args
+                            .chunks_exact(2)
+                            .any(|field| extract_string_literal(&field[0]).is_err())
+                    {
+                        crate::bail_parse_error!(
+                            "record() takes a name and a value for each field"
+                        );
+                    }
+                    let values: Vec<&Box<ast::Expr>> = args.iter().skip(1).step_by(2).collect();
+                    translate_variadic_insn!(
+                        program,
+                        referenced_tables,
+                        resolver,
+                        values,
+                        target_register,
+                        MakeArray
+                    )
                 }
                 ScalarFunc::StructPack => {
                     translate_variadic_insn!(

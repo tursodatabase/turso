@@ -751,6 +751,12 @@ test select-internal-int8-out-of-range-function-is-not-callable {
 @sqlstate 42883
 expect error {}
 
+test select-internal-record-function-is-not-callable {
+    SELECT record('a', 1);
+}
+@sqlstate 42883
+expect error {}
+
 test select-cast-int8-rejects-signed-literal-above-its-range {
     SELECT CAST(+9223372036854775808 AS int8);
 }

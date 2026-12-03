@@ -3166,6 +3166,10 @@ pub(super) fn validate_custom_type_function_call(
         | "array_overlap" | "array_contains_all" => {
             resolver.require_custom_types("Array features")?;
         }
+        // Records
+        "record" => {
+            resolver.require_custom_types("Record features")?;
+        }
         // Structs
         "struct_pack" => {
             resolver.require_custom_types("Struct features")?;

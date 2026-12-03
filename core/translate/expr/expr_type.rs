@@ -53,6 +53,12 @@ pub enum ExprType {
     NotKnownYet,
     /// Several values, as in `(a, b)` or `(SELECT x, y ...)`.
     RowValue,
+    /// A record: one value that has a field for each column of a row, such as
+    /// the row of a table. `fields` has the name and the type of each field.
+    /// A record is stored as an array of the values of its fields.
+    Record {
+        fields: Vec<(String, ExprType)>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,7 +245,7 @@ impl ExprType {
             Self::Untyped => f.write_str("text"),
             Self::Null => f.write_str("null"),
             Self::Unknown | Self::NotKnownYet => f.write_str("unknown"),
-            Self::RowValue => f.write_str("record"),
+            Self::RowValue | Self::Record { .. } => f.write_str("record"),
         }
     }
 }
@@ -441,6 +447,20 @@ impl ExprTyper<'_, '_> {
             type_def: Arc::clone(type_def),
             params: Vec::new(),
         })
+    }
+
+    /// The type of the call `record(name1, value1, name2, value2, ...)`: a
+    /// record with the names that the call gives and the types of its values.
+    pub fn record_type(&self, args: &[Box<ast::Expr>]) -> ExprType {
+        ExprType::Record {
+            fields: args
+                .chunks_exact(2)
+                .map(|field| {
+                    let name = super::extract_string_literal(&field[0]).unwrap_or_default();
+                    (name, self.type_of(&field[1]))
+                })
+                .collect(),
+        }
     }
 
     /// The type of a name that is not bound to a column.
@@ -824,7 +844,8 @@ pub(crate) fn type_ordering(ty: &ExprType, schema: &Schema) -> Option<TypeOrderi
         | ExprType::Null
         | ExprType::Unknown
         | ExprType::NotKnownYet
-        | ExprType::RowValue => None,
+        | ExprType::RowValue
+        | ExprType::Record { .. } => None,
     }
 }
 
@@ -933,7 +954,8 @@ fn operand_type(ty: ExprType, custom_type: impl FnOnce(&TypeDef) -> ExprType) ->
         | ExprType::Null
         | ExprType::Unknown
         | ExprType::NotKnownYet
-        | ExprType::RowValue => ty,
+        | ExprType::RowValue
+        | ExprType::Record { .. } => ty,
     }
 }
 
@@ -984,7 +1006,10 @@ fn arithmetic_type(lhs: &ExprType, rhs: &ExprType) -> ExprType {
     let has_no_number_type = |ty: &ExprType| {
         matches!(
             ty,
-            ExprType::Array { .. } | ExprType::RowValue | ExprType::Unknown
+            ExprType::Array { .. }
+                | ExprType::RowValue
+                | ExprType::Record { .. }
+                | ExprType::Unknown
         )
     };
     if has_no_number_type(lhs) || has_no_number_type(rhs) {
@@ -1281,8 +1306,10 @@ fn common_element_type(a: ExprType, b: ExprType, schema: &Schema) -> ExprType {
 fn common_scalar_type(a: ExprType, b: ExprType, schema: &Schema) -> ExprType {
     use BuiltinType::{Decimal, Integer, Numeric, Real, Text};
     match (a, b) {
-        (ExprType::Unknown | ExprType::RowValue, _)
-        | (_, ExprType::Unknown | ExprType::RowValue) => ExprType::Unknown,
+        (ExprType::Unknown | ExprType::RowValue | ExprType::Record { .. }, _)
+        | (_, ExprType::Unknown | ExprType::RowValue | ExprType::Record { .. }) => {
+            ExprType::Unknown
+        }
         (ExprType::NotKnownYet, _) | (_, ExprType::NotKnownYet) => ExprType::NotKnownYet,
         (ExprType::Untyped, ExprType::Untyped) => ExprType::Untyped,
         (
@@ -1384,7 +1411,8 @@ fn read_type_unless_exact_numbers(ty: ExprType) -> ExprType {
         | ExprType::Null
         | ExprType::Unknown
         | ExprType::NotKnownYet
-        | ExprType::RowValue => ty,
+        | ExprType::RowValue
+        | ExprType::Record { .. } => ty,
     }
 }
 
@@ -1409,6 +1437,26 @@ pub(crate) fn name_without_domains(ty: ExprType, schema: &Schema) -> String {
             dimensions,
         } => ExprType::array(scalar(*element), dimensions).stored_name_text(),
         ty => scalar(ty).stored_name_text(),
+    }
+}
+
+/// The type as a function that receives the types of its arguments gets it:
+/// the name that [name_without_domains] gives, and for a record also its
+/// fields, as `record("id" integer, "s" text)`. The name `record` alone does
+/// not say what a record value holds.
+pub(crate) fn argument_type_text(ty: ExprType, schema: &Schema) -> String {
+    match ty {
+        ExprType::Record { fields } => {
+            let fields: Vec<String> = fields
+                .into_iter()
+                .map(|(name, ty)| {
+                    let name = name.replace('"', "\"\"");
+                    format!("\"{name}\" {}", argument_type_text(ty, schema))
+                })
+                .collect();
+            format!("record({})", fields.join(", "))
+        }
+        ty => name_without_domains(ty, schema),
     }
 }
 

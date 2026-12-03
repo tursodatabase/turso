@@ -1,0 +1,27 @@
+@database :memory:
+@requires-file custom_types "record() requires custom types support"
+
+# A record is one value that has a field for each column of a row. The binder
+# writes record(name1, value1, ...) for the row of a table, in an argument of
+# a function that takes records.
+
+test record-is-stored-as-an-array-of-the-values-of-its-fields {
+    SELECT typeof(record('id', 1, 's', 'a')), array_to_string(record('id', 1, 's', 'a'), ',');
+}
+expect {
+    blob|1,a
+}
+
+test record-takes-a-name-and-a-value-for-each-field {
+    SELECT record('id', 1, 's');
+}
+expect error {
+    takes a name and a value for each field
+}
+
+test record-takes-a-string-literal-as-the-name-of-a-field {
+    SELECT record(1, 2);
+}
+expect error {
+    takes a name and a value for each field
+}
