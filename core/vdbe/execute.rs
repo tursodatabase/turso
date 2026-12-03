@@ -20130,11 +20130,18 @@ fn op_vacuum_into_inner(
                 // plain BEGIN to BEGIN CONCURRENT) cannot reinterpret it.
                 connection.execute("BEGIN DEFERRED")?;
                 state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
+                let source_pager = connection.get_pager_from_database_index(&source_db_id)?;
+                // BEGIN DEFERRED starts no read transaction, and the nested copy statements
+                // do not start one. Start it now, as SQLite does after BEGIN in vacuum.c, so
+                // that the copy reads one snapshot. MVCC takes its snapshot in its own layer.
+                if !source_db.mvcc_enabled() && !source_pager.holds_read_lock() {
+                    source_pager.begin_read_tx()?;
+                    connection.set_tx_state(TransactionState::Read);
+                }
                 let page_size: u32 = extract_pragma_int(
                     &connection.pragma_query(&format!("\"{escaped_schema_name}\".page_size"))?,
                     "page_size",
                 )?;
-                let source_pager = connection.get_pager_from_database_index(&source_db_id)?;
                 let source_auto_vacuum_mode = source_pager.get_auto_vacuum_mode();
                 reject_unsupported_vacuum_auto_vacuum_mode(source_auto_vacuum_mode)?;
                 let header_meta = if let Some(mv_store) = connection.mv_store_for_db(source_db_id) {
