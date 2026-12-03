@@ -808,6 +808,18 @@ pub trait Dialect: Send + Sync + 'static {
         true
     }
 
+    /// Whether the triggers that a statement fires at the same time run in
+    /// the order of their names.
+    ///
+    /// PostgreSQL runs them in the byte order of their names. SQLite runs the
+    /// triggers of a table from the newest to the oldest. The schema keeps a
+    /// quoted name of tursopg in lower case, so the order is the order of
+    /// PostgreSQL only for names in lower case: PostgreSQL runs `"B"` before
+    /// `a`.
+    fn fires_triggers_in_name_order(&self) -> bool {
+        false
+    }
+
     /// Whether CREATE TABLE AS declares a column of a registered type that
     /// keeps its stored value, such as a float, with the name of the type, as
     /// PostgreSQL keeps the type of each result column. By default it declares
