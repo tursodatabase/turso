@@ -127,6 +127,12 @@ impl Dialect for PostgresDialect {
         Ok((cmd, parser.offset()))
     }
 
+    // See the feature test_assign of turso_pg_parser.
+    #[cfg(feature = "test_assign")]
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        Some(turso_pg_parser::translator::TEST_ASSIGN_FUNCTION)
+    }
+
     fn parse_internal_column_definition(
         &self,
         sql: &str,
