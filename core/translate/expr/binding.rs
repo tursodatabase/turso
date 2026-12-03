@@ -2341,7 +2341,11 @@ fn record_of_named_row(
             let ast::ResultColumn::Expr(expr, Some(ast::As::As(name))) = column else {
                 unreachable!("a column of a qualified star has a name");
             };
-            (name.as_str().to_string(), expr)
+            // A subquery renames the later of two columns with the same
+            // name. The field has the name that the query gave the column.
+            let name = name_in_query(&table.table, name.as_str())
+                .unwrap_or_else(|| name.as_str().to_string());
+            (name, expr)
         });
         return Ok(Some(record_of_row(fields, missing_row_marker)));
     }
@@ -2367,9 +2371,9 @@ fn record_of_named_row(
         if column.hidden() {
             continue;
         }
-        let name = column
-            .name
-            .clone()
+        let name = table
+            .column_name_in_query(index)
+            .map(str::to_string)
             .unwrap_or_else(|| format!("column{}", index + 1));
         fields.push((
             name,
@@ -2383,6 +2387,16 @@ fn record_of_named_row(
         tables.mark_column_used(internal_id, index);
     }
     Ok(Some(record_of_row(fields, missing_row_marker)))
+}
+
+/// The name that the query gave the column of `table` that has the name
+/// `name`. None when `table` has no column of that name.
+fn name_in_query(table: &Table, name: &str) -> Option<String> {
+    let index = table
+        .columns()
+        .iter()
+        .position(|column| column.name.as_deref() == Some(name))?;
+    table.column_name_in_query(index).map(str::to_string)
 }
 
 /// An expression that is NULL exactly when an outer join left out the row of

@@ -7,8 +7,8 @@ use crate::{
     function::{AccumulatorFunc, AggFunc},
     schema::{
         BTreeTable, ColDef, Column, FromClauseSubquery, Index, ParenthesizedJoinColumnVisibility,
-        PseudoCursorType, RecursiveCteInput, Table, ROWID_SENTINEL, SCHEMA_TABLE_NAME_ALT,
-        TEMP_SCHEMA_TABLE_NAME_ALT,
+        PseudoCursorType, RecursiveCteInput, RenamedColumn, Table, ROWID_SENTINEL,
+        SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME_ALT,
     },
     translate::{
         collate::{expr_text_collation, CollationSeq},
@@ -3184,22 +3184,7 @@ pub(super) fn query_output_columns(
     names: OutputColumnNames,
     resolver: &Resolver,
 ) -> Result<(alloc::Vec<Column>, alloc::Vec<ExprType>)> {
-    let (result_columns, table_references): (&[ResultSetColumn], &TableReferences) = match plan {
-        Plan::Select(select_plan) => (&select_plan.result_columns, &select_plan.table_references),
-        Plan::CompoundSelect {
-            left, right_most, ..
-        } => left
-            .first()
-            .map(|(select, _)| (&select.result_columns[..], &select.table_references))
-            .unwrap_or((&right_most.result_columns, &right_most.table_references)),
-        Plan::RecursiveCte(recursive_cte) => (
-            recursive_cte.initial_query.select_result_columns(),
-            recursive_cte.initial_query.select_table_references(),
-        ),
-        Plan::Delete(_) | Plan::Update(_) => {
-            unreachable!("DELETE/UPDATE plans cannot define query output columns")
-        }
-    };
+    let (result_columns, table_references) = naming_select(plan);
 
     let compound_arms = match plan {
         Plan::CompoundSelect {
@@ -3284,16 +3269,95 @@ pub(super) fn query_output_columns(
     Ok((columns, column_types))
 }
 
+/// The columns of a subquery in FROM, with their types and the columns whose
+/// name is not the name that the query gave them.
 fn subquery_output_columns(
     plan: &Plan,
     explicit_columns: Option<&[String]>,
     names: OutputColumnNames,
     resolver: &Resolver,
-) -> Result<(alloc::Vec<Column>, alloc::Vec<ExprType>)> {
+) -> Result<(
+    alloc::Vec<Column>,
+    alloc::Vec<ExprType>,
+    alloc::Vec<RenamedColumn>,
+)> {
     let (mut columns, column_types) =
         query_output_columns(plan, explicit_columns, names, resolver)?;
+    let names_in_query = output_column_names_in_query(plan, explicit_columns, &columns);
     make_column_names_unique(columns.iter_mut().filter_map(|column| column.name.as_mut()));
-    Ok((columns, column_types))
+    let renamed_columns = names_in_query
+        .into_iter()
+        .zip(&columns)
+        .enumerate()
+        .filter(|(_, (name_in_query, column))| *name_in_query != column.name)
+        .filter_map(|(index, (name_in_query, _))| {
+            Some(RenamedColumn {
+                index,
+                name_in_query: name_in_query?,
+            })
+        })
+        .try_collect::<alloc::Vec<_>>()?;
+    Ok((columns, column_types, renamed_columns))
+}
+
+/// The name that the query `plan` gave each of its output columns, which
+/// `columns` are before their names are made unique. A column that reads a
+/// renamed column of a subquery under its new name, as `SELECT *` does, has
+/// the name that the subquery gave it: the new name is not a name of the
+/// query.
+fn output_column_names_in_query(
+    plan: &Plan,
+    explicit_columns: Option<&[String]>,
+    columns: &[Column],
+) -> Vec<Option<String>> {
+    let (result_columns, table_references) = naming_select(plan);
+    columns
+        .iter()
+        .zip(result_columns)
+        .enumerate()
+        .map(|(index, (column, result_column))| {
+            if explicit_columns.is_some_and(|names| index < names.len()) {
+                return column.name.clone();
+            }
+            let Expr::Column {
+                table,
+                column: source_index,
+                ..
+            } = &result_column.expr
+            else {
+                return column.name.clone();
+            };
+            let Some((_, source)) = table_references.find_table_by_internal_id(*table) else {
+                return column.name.clone();
+            };
+            if source.columns()[*source_index].name == column.name {
+                source.column_name_in_query(*source_index).map(String::from)
+            } else {
+                column.name.clone()
+            }
+        })
+        .collect()
+}
+
+/// The result columns that give the output columns of `plan` their names,
+/// and the tables that the result columns read: those of the first SELECT.
+fn naming_select(plan: &Plan) -> (&[ResultSetColumn], &TableReferences) {
+    match plan {
+        Plan::Select(select_plan) => (&select_plan.result_columns, &select_plan.table_references),
+        Plan::CompoundSelect {
+            left, right_most, ..
+        } => left
+            .first()
+            .map(|(select, _)| (&select.result_columns[..], &select.table_references))
+            .unwrap_or((&right_most.result_columns, &right_most.table_references)),
+        Plan::RecursiveCte(recursive_cte) => (
+            recursive_cte.initial_query.select_result_columns(),
+            recursive_cte.initial_query.select_table_references(),
+        ),
+        Plan::Delete(_) | Plan::Update(_) => {
+            unreachable!("DELETE/UPDATE plans cannot define query output columns")
+        }
+    }
 }
 
 /// Make column names unique as SQLite's sqlite3ColumnsFromExprList() does.
@@ -3350,7 +3414,7 @@ impl JoinedTable {
         resolver: &Resolver,
     ) -> Result<Self> {
         let plan = Plan::Select(Box::new(plan));
-        let (columns, column_types) =
+        let (columns, column_types, renamed_columns) =
             subquery_output_columns(&plan, None, OutputColumnNames::AsWritten, resolver)?;
 
         let table = Table::FromClauseSubquery(Arc::new(FromClauseSubquery {
@@ -3358,6 +3422,7 @@ impl JoinedTable {
             plan: Box::new(plan),
             columns,
             column_types,
+            renamed_columns,
             parenthesized_join_columns: None,
             result_columns_start_reg: None,
             materialized_cursor_id: None,
@@ -3399,7 +3464,7 @@ impl JoinedTable {
         materialize_hint: bool,
         resolver: &Resolver,
     ) -> Result<Self> {
-        let (columns, column_types) =
+        let (columns, column_types, renamed_columns) =
             subquery_output_columns(&plan, explicit_columns, names, resolver)?;
         // Get result columns and table references from the plan
         // materialize_hint is set true for explicit WITH ... AS MATERIALIZED hint.
@@ -3419,6 +3484,7 @@ impl JoinedTable {
                 plan: Box::new(plan),
                 columns,
                 column_types,
+                renamed_columns,
                 parenthesized_join_columns: None,
                 result_columns_start_reg: None,
                 materialized_cursor_id: None,
@@ -3459,7 +3525,7 @@ impl JoinedTable {
         explicit_columns: Option<&[String]>,
         resolver: &Resolver,
     ) -> Result<Self> {
-        let (mut columns, column_types) = subquery_output_columns(
+        let (mut columns, column_types, renamed_columns) = subquery_output_columns(
             query,
             explicit_columns,
             OutputColumnNames::AsWritten,
@@ -3476,6 +3542,7 @@ impl JoinedTable {
             name: identifier.clone(),
             columns,
             column_types,
+            renamed_columns,
         }));
         Ok(Self {
             op: Operation::default_scan_for(&table),
