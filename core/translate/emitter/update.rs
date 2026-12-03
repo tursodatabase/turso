@@ -2,7 +2,7 @@ use super::gencol::{compute_generated_columns, emit_row_from_cursor, sets_custom
 use super::new_values::{emit_input_conversion, StatementValues};
 use super::TranslateCtx;
 use crate::alloc::{TryClone, TursoIteratorExt};
-use crate::ast::{RefAct, ResolveType, TriggerEvent, TriggerTime};
+use crate::ast::{ResolveType, TriggerEvent, TriggerTime};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{Column, ColumnLayout, GeneratedType, Table};
 use crate::translate::collate::CollationSeq;
@@ -34,7 +34,7 @@ use crate::{
         },
         fkeys::{
             affected_parent_fks_for_update, emit_fk_child_update_counters,
-            emit_fk_update_parent_actions, fire_fk_update_actions,
+            emit_fk_update_parent_actions, fire_fk_update_actions, has_fk_update_actions,
         },
         insert::format_unique_violation_desc,
         main_loop::{CloseLoop, InitLoop, OpenLoop},
@@ -1305,12 +1305,7 @@ fn emit_update_insns<'a>(
         _ => crate::alloc::vec![],
     };
     let has_parent_fk_checks = !affected_parent_fks.is_empty();
-    let has_parent_fk_actions = affected_parent_fks.iter().any(|fk| {
-        matches!(
-            fk.fk.on_update,
-            RefAct::Cascade | RefAct::SetNull | RefAct::SetDefault
-        )
-    });
+    let has_parent_fk_actions = has_fk_update_actions(&t_ctx.resolver, &affected_parent_fks);
     let column_ctx = UpdateColumnCtx {
         cdc_update_alter_statement,
         target_table: &target_table,
@@ -2123,7 +2118,7 @@ fn emit_update_insns<'a>(
                 )?;
             }
 
-            // Fire FK CASCADE/SET NULL actions AFTER the parent row is updated
+            // Fire FK actions and per-turn RESTRICT checks AFTER the parent row is updated
             // This ensures the new parent key exists when cascade actions update child rows
             if has_parent_fk_actions {
                 let old_values_start = preserved_old_registers

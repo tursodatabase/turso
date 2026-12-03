@@ -524,6 +524,7 @@ impl PostgreSQLTranslator {
             self.is_scalar_function.as_deref(),
         )?;
 
+        reject_column_reference_after_table_foreign_key(&create.table_elts)?;
         for elt in &create.table_elts {
             let Some(ref inner) = elt.node else { continue };
             match inner {
@@ -9048,6 +9049,92 @@ fn reject_foreign_key_actions_on_generated_column(
     }
     if matches!(constraint.fk_del_action.as_str(), "n" | "d") {
         return Err(error("ON DELETE"));
+    }
+    Ok(())
+}
+
+/// Refuses a CREATE TABLE that writes a `FOREIGN KEY` table constraint before
+/// a column whose `REFERENCES` clause names the same table, when the order of
+/// the two keys can change the result of a DELETE or UPDATE on that table.
+///
+/// FIXME(pg-catalog): PostgreSQL creates the foreign keys of a CREATE TABLE
+/// in the order of the text, and applies the keys to a parent row in the
+/// order of their creation. PostgreSQL 18.6 gives
+/// `FOREIGN KEY (x) REFERENCES p ON DELETE SET DEFAULT` of
+/// `CREATE TABLE a(id int, FOREIGN KEY (x) REFERENCES p ON DELETE SET DEFAULT,
+/// x int DEFAULT 2 REFERENCES p ON DELETE SET NULL)` the lower pg_constraint
+/// OID, and a DELETE of the parent row leaves x = 2. Turso stores the table
+/// as SQLite text, where the keys of the columns come before the table
+/// constraints, so the key of the column would apply first. The creation
+/// order of each key in pg_constraint would replace this.
+fn reject_column_reference_after_table_foreign_key(
+    table_elts: &[pg_query::protobuf::Node],
+) -> Result<(), ParseError> {
+    use pg_query::protobuf::node::Node;
+    use pg_query::protobuf::ConstrType;
+
+    struct ForeignKeyRef<'a> {
+        parent_schema: &'a str,
+        parent_table: &'a str,
+        on_delete: &'a str,
+        on_update: &'a str,
+    }
+
+    fn foreign_key_ref(node: &pg_query::protobuf::Node) -> Option<ForeignKeyRef<'_>> {
+        match &node.node {
+            Some(Node::Constraint(c)) if c.contype == ConstrType::ConstrForeign as i32 => {
+                c.pktable.as_ref().map(|t| ForeignKeyRef {
+                    parent_schema: t.schemaname.as_str(),
+                    parent_table: t.relname.as_str(),
+                    on_delete: c.fk_del_action.as_str(),
+                    on_update: c.fk_upd_action.as_str(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    // Reordering a table constraint (`first`) after a column constraint
+    // (`second`) changes the result on an event only when `first` mutates
+    // child rows (CASCADE, SET NULL, SET DEFAULT) and `second` also mutates
+    // child rows or checks RESTRICT. NO ACTION runs at statement end, and
+    // PostgresDialect checks RESTRICT before all actions anyway, so a table
+    // RESTRICT before a column action already runs RESTRICT first as in
+    // PostgreSQL.
+    fn event_order_matters(first: &str, second: &str) -> bool {
+        let is_action = |action: &str| matches!(action, "c" | "n" | "d");
+        let is_restrict = |action: &str| action == "r";
+        is_action(first) && (is_action(second) || is_restrict(second))
+    }
+
+    let mut table_constraints: Vec<ForeignKeyRef<'_>> = Vec::new();
+    for elt in table_elts {
+        match &elt.node {
+            Some(Node::Constraint(_)) => table_constraints.extend(foreign_key_ref(elt)),
+            Some(Node::ColumnDef(col)) => {
+                for col_fk in col.constraints.iter().filter_map(foreign_key_ref) {
+                    let conflicts = table_constraints.iter().any(|table_fk| {
+                        table_fk.parent_schema == col_fk.parent_schema
+                            && table_fk.parent_table == col_fk.parent_table
+                            && (event_order_matters(table_fk.on_delete, col_fk.on_delete)
+                                || event_order_matters(table_fk.on_update, col_fk.on_update))
+                    });
+                    if conflicts {
+                        let table_name = bare_table_name(col_fk.parent_table);
+                        let parent = if col_fk.parent_schema.is_empty() {
+                            table_name.to_string()
+                        } else {
+                            format!("{}.{table_name}", col_fk.parent_schema)
+                        };
+                        return Err(ParseError::not_supported(format!(
+                            "a REFERENCES clause of column \"{}\" to table \"{parent}\" after a FOREIGN KEY constraint to the same table with conflicting actions",
+                            col.colname
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
