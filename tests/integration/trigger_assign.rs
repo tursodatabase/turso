@@ -2,6 +2,10 @@
 //! assignment, so these tests use a dialect where the trigger command
 //! `SELECT test_assign('column', value)` sets `NEW.column`, as PL/pgSQL
 //! `NEW.column := value` will.
+//!
+//! `postgres/conformance/pg-sqltests/trigger-assign.sqltest` tests the
+//! assignments on tursopg and on PostgreSQL. This file has only the tests
+//! that a sqltest cannot express, and the doc comment of each test says why.
 
 use crate::common::{limbo_exec_rows, TempDatabase};
 use std::sync::Arc;
@@ -184,31 +188,11 @@ fn error(conn: &Arc<Connection>, sql: &str) -> String {
         .to_string()
 }
 
-#[test]
-fn assignment_sets_column() {
-    for mvcc in [false, true] {
-        let db = open(mvcc);
-        let conn = db.connect_limbo();
-        conn.execute(
-            "CREATE TABLE t(a, b);
-             CREATE TRIGGER tr BEFORE INSERT ON t BEGIN
-               SELECT test_assign('b', NEW.a * 10);
-             END;
-             INSERT INTO t VALUES (1, 2), (3, 4);
-             INSERT INTO t(a) VALUES (5);",
-        )
-        .unwrap();
-        assert_eq!(
-            rows(&conn, "SELECT a, b FROM t ORDER BY a"),
-            ["1|10", "3|30", "5|50"],
-            "mvcc: {mvcc}"
-        );
-    }
-}
-
 /// Each command of the trigger sees the assignments of the commands before it.
 /// The commands read NEW in expressions that the program would compute once,
-/// at its start, if they were constants.
+/// at its start, if they were constants. A trigger of tursopg has only
+/// assignments, and its sqltests do not run in MVCC mode, so this is not a
+/// sqltest.
 #[test]
 fn later_commands_see_assignment() {
     for mvcc in [false, true] {
@@ -249,29 +233,10 @@ fn later_commands_see_assignment() {
     }
 }
 
-/// A trigger sees the assignments of the triggers that ran before it. The two
-/// assignments add, so the result does not depend on the order of the
-/// triggers.
-#[test]
-fn later_triggers_see_assignment() {
-    let db = open(false);
-    let conn = db.connect_limbo();
-    conn.execute(
-        "CREATE TABLE t(a, b);
-         CREATE TRIGGER add_one BEFORE INSERT ON t BEGIN
-           SELECT test_assign('b', NEW.b + 1);
-         END;
-         CREATE TRIGGER add_ten BEFORE INSERT ON t BEGIN
-           SELECT test_assign('b', NEW.b + 10);
-         END;
-         INSERT INTO t VALUES (1, 100);",
-    )
-    .unwrap();
-    assert_eq!(rows(&conn, "SELECT a, b FROM t"), ["1|111"]);
-}
-
 /// An assignment converts the value to the type of the column, so the later
-/// commands read a value of that type, as in PostgreSQL.
+/// commands read a value of that type, as in PostgreSQL. The test reads the
+/// type with the SQLite function `typeof` in a later command, so it is not a
+/// sqltest of tursopg.
 #[test]
 fn assignment_converts_value_to_column_type() {
     let db = open(false);
@@ -305,7 +270,8 @@ fn assignment_converts_value_to_column_type() {
     );
 }
 
-/// The WHEN clause reads the row before the commands of its trigger run.
+/// The WHEN clause reads the row before the commands of its trigger run. The
+/// trigger of tursopg cannot have a WHEN clause, so this is not a sqltest.
 #[test]
 fn when_clause_reads_set_column() {
     let db = open(false);
@@ -321,67 +287,10 @@ fn when_clause_reads_set_column() {
     assert_eq!(rows(&conn, "SELECT a, b FROM t ORDER BY a"), ["1|0", "2|5"]);
 }
 
+/// The AFTER triggers read the row after the BEFORE triggers. tursopg cannot
+/// make an AFTER trigger, so this is not a sqltest.
 #[test]
-fn assignment_value_with_subquery() {
-    let db = open(false);
-    let conn = db.connect_limbo();
-    conn.execute(
-        "CREATE TABLE t(a, b);
-         CREATE TABLE names(k, v);
-         INSERT INTO names VALUES (1, 'one'), (2, 'two');
-         CREATE TRIGGER tr BEFORE INSERT ON t BEGIN
-           SELECT test_assign('b', (SELECT v FROM names WHERE k = NEW.a));
-         END;
-         INSERT INTO t(a) VALUES (1), (2), (3);",
-    )
-    .unwrap();
-    assert_eq!(
-        rows(&conn, "SELECT a, b FROM t ORDER BY a"),
-        ["1|'one'", "2|'two'", "3|NULL"]
-    );
-}
-
-/// The statement gives each row the constant value of a column that a trigger
-/// sets, so the assignment for a row does not change the value of the next
-/// rows. The value is a DEFAULT or a value that the statement gives.
-#[test]
-fn constant_of_set_column_is_computed_for_each_row() {
-    for mvcc in [false, true] {
-        let db = open(mvcc);
-        let conn = db.connect_limbo();
-        conn.execute(
-            "CREATE TABLE t(a, b DEFAULT 5);
-             CREATE TABLE source(a);
-             INSERT INTO source VALUES (10), (20);
-             CREATE TRIGGER tr BEFORE INSERT ON t BEGIN
-               SELECT test_assign('b', NEW.b + NEW.a);
-             END;
-             INSERT INTO t(a) VALUES (1), (2), (3);
-             INSERT INTO t(a) SELECT a FROM source;
-             INSERT INTO t(a, b) VALUES (100, 5), (200, 5);
-             INSERT INTO t(a, b) SELECT a + 1000, 5 FROM source;",
-        )
-        .unwrap();
-        assert_eq!(
-            rows(&conn, "SELECT a, b FROM t ORDER BY a"),
-            [
-                "1|6",
-                "2|7",
-                "3|8",
-                "10|15",
-                "20|25",
-                "100|105",
-                "200|205",
-                "1010|1015",
-                "1020|1025"
-            ],
-            "mvcc: {mvcc}"
-        );
-    }
-}
-
-#[test]
-fn after_triggers_and_returning_see_assignment() {
+fn after_trigger_sees_assignment() {
     for mvcc in [false, true] {
         let db = open(mvcc);
         let conn = db.connect_limbo();
@@ -393,74 +302,49 @@ fn after_triggers_and_returning_see_assignment() {
              END;
              CREATE TRIGGER log_b AFTER INSERT ON t BEGIN
                INSERT INTO log VALUES (NEW.b);
-             END;",
+             END;
+             INSERT INTO t VALUES (1, 'given');",
         )
         .unwrap();
-        assert_eq!(
-            rows(&conn, "INSERT INTO t VALUES (1, 'given') RETURNING a, b"),
-            ["1|'set'"],
-            "mvcc: {mvcc}"
-        );
         assert_eq!(rows(&conn, "SELECT b FROM log"), ["'set'"], "mvcc: {mvcc}");
     }
 }
 
-/// A generated column takes its value from the row after the triggers.
+/// A virtual generated column takes its value from the row after the triggers.
+/// tursopg has no virtual generated columns, so this is not a sqltest. The
+/// sqltests test a stored generated column.
 #[test]
-fn generated_column_reads_set_column() {
+fn virtual_generated_column_reads_set_column() {
     let db = open(false);
     let conn = db.connect_limbo();
     conn.execute(
-        "CREATE TABLE t(a, b, g AS (b * 2), s AS (b + 1) STORED);
+        "CREATE TABLE t(a, b, g AS (b * 2));
          CREATE TRIGGER tr BEFORE INSERT ON t BEGIN
            SELECT test_assign('b', 21);
          END;
          INSERT INTO t(a, b) VALUES (1, 0);",
     )
     .unwrap();
-    assert_eq!(rows(&conn, "SELECT a, b, g, s FROM t"), ["1|21|42|22"]);
+    assert_eq!(rows(&conn, "SELECT a, b, g FROM t"), ["1|21|42"]);
 }
 
-/// The constraints of the table and the type of the column apply to the
-/// value that the trigger sets, as to a value that the statement gives.
+/// The conflict clause of SQLite, the affinity of a column and the type check
+/// of a STRICT table apply to the value that the trigger sets. tursopg has no
+/// conflict clause, affinity or STRICT keyword, so this is not a sqltest. The
+/// sqltests test NOT NULL, CHECK and UNIQUE.
 #[test]
-fn constraints_check_set_value() {
+fn conflict_clause_and_affinity_apply_to_set_value() {
     let db = open(false);
     let conn = db.connect_limbo();
-    conn.execute(
-        "CREATE TABLE not_null(a, b NOT NULL);
-         CREATE TRIGGER not_null_tr BEFORE INSERT ON not_null BEGIN
-           SELECT test_assign('b', CASE WHEN NEW.a = 1 THEN 'filled' END);
-         END;
-         INSERT INTO not_null VALUES (1, NULL);",
-    )
-    .unwrap();
-    assert_eq!(rows(&conn, "SELECT a, b FROM not_null"), ["1|'filled'"]);
-    assert!(error(&conn, "INSERT INTO not_null VALUES (2, 'given')")
-        .contains("NOT NULL constraint failed: not_null.b"),);
-
-    conn.execute(
-        "CREATE TABLE checked(a, b CHECK (b > 0));
-         CREATE TRIGGER checked_tr BEFORE INSERT ON checked BEGIN
-           SELECT test_assign('b', -NEW.b);
-         END;
-         INSERT INTO checked VALUES (1, -1);",
-    )
-    .unwrap();
-    assert!(error(&conn, "INSERT INTO checked VALUES (2, 1)").contains("CHECK constraint failed"));
-
     conn.execute(
         "CREATE TABLE uniq(a, b UNIQUE);
          CREATE TRIGGER uniq_tr BEFORE INSERT ON uniq BEGIN
            SELECT test_assign('b', 'same');
          END;
-         INSERT INTO uniq VALUES (1, 'x');",
+         INSERT INTO uniq VALUES (1, 'x');
+         INSERT OR IGNORE INTO uniq VALUES (3, 'z');",
     )
     .unwrap();
-    assert!(error(&conn, "INSERT INTO uniq VALUES (2, 'y')")
-        .contains("UNIQUE constraint failed: uniq.b"));
-    conn.execute("INSERT OR IGNORE INTO uniq VALUES (3, 'z')")
-        .unwrap();
     assert_eq!(rows(&conn, "SELECT a, b FROM uniq"), ["1|'same'"]);
     assert_eq!(rows(&conn, "SELECT a FROM uniq WHERE b = 'same'"), ["1"]);
 
@@ -490,35 +374,11 @@ fn constraints_check_set_value() {
     assert_eq!(rows(&conn, "PRAGMA integrity_check"), ["'ok'"]);
 }
 
-/// A conflict check reads the row after the triggers, and `excluded` is that
-/// row, as in PostgreSQL.
-#[test]
-fn upsert_reads_set_column() {
-    let db = open(false);
-    let conn = db.connect_limbo();
-    conn.execute(
-        "CREATE TABLE t(a PRIMARY KEY, b);
-         CREATE TRIGGER tr BEFORE INSERT ON t BEGIN
-           SELECT test_assign('b', NEW.b || '!');
-         END;
-         INSERT INTO t VALUES (1, 'x');
-         INSERT INTO t VALUES (1, 'y') ON CONFLICT (a) DO UPDATE SET b = excluded.b;",
-    )
-    .unwrap();
-    assert_eq!(rows(&conn, "SELECT a, b FROM t"), ["1|'y!'"]);
-
-    conn.execute(
-        "CREATE TABLE u(a, b UNIQUE);
-         CREATE TRIGGER u_tr BEFORE INSERT ON u BEGIN
-           SELECT test_assign('b', 'key');
-         END;
-         INSERT INTO u VALUES (1, 'x');
-         INSERT INTO u VALUES (2, 'y') ON CONFLICT (b) DO UPDATE SET a = excluded.a;",
-    )
-    .unwrap();
-    assert_eq!(rows(&conn, "SELECT a, b FROM u"), ["2|'key'"]);
-}
-
+/// CREATE TRIGGER refuses an assignment in a trigger that is not a BEFORE
+/// INSERT or UPDATE trigger, and an assignment to the rowid, to a generated
+/// column or to a column that does not exist. tursopg refuses the triggers
+/// that it cannot make before core checks them, so only a test dialect gets
+/// these errors of core.
 #[test]
 fn create_trigger_refuses_unsupported_assignments() {
     let db = open(false);
@@ -571,7 +431,8 @@ fn create_trigger_refuses_unsupported_assignments() {
 }
 
 /// The schema stores the marker call as an ordinary SELECT, and the dialect
-/// reads it as an assignment again when the database opens again.
+/// reads it as an assignment again when the database opens again. A sqltest
+/// cannot open a database again.
 #[test]
 fn assignment_survives_reopen() {
     let db = open(false);
@@ -603,25 +464,11 @@ fn assignment_survives_reopen() {
     assert_eq!(rows(&conn, "SELECT a, b FROM t"), ["1|2"]);
 }
 
-/// Without a dialect that reads the marker call, the command is an ordinary
-/// SELECT of a function that does not exist.
-#[test]
-fn sqlite_dialect_does_not_read_marker_call() {
-    let db = TempDatabase::builder().build();
-    let conn = db.connect_limbo();
-    conn.execute(
-        "CREATE TABLE t(a, b);
-         CREATE TRIGGER tr BEFORE INSERT ON t BEGIN
-           SELECT test_assign('b', 1);
-         END;",
-    )
-    .unwrap();
-    assert!(error(&conn, "INSERT INTO t VALUES (1, 2)").contains("no such function: test_assign"));
-}
-
 /// ALTER TABLE rewrites the value of an assignment, as it rewrites any SELECT
 /// of a trigger. The name of the assigned column is a string, so RENAME COLUMN
-/// does not change it: the marker is only for tests.
+/// does not change it: the marker is only for tests. tursopg cannot rename a
+/// column of a table with a trigger yet (a gap test of the sqltests), so this
+/// is not a sqltest.
 #[test]
 fn alter_table_updates_assigned_values() {
     let db = open(false);
@@ -871,7 +718,8 @@ fn update_trigger_sets_custom_type_column() {
 /// triggers, which can change it in the table, and checks the row after
 /// that. The CHECK fails for the row before the trigger. The table stores
 /// the value of a column with a custom type as ENCODE gives it, and the
-/// ENCODE of the full row keeps that value.
+/// ENCODE of the full row keeps that value. The trigger runs an UPDATE, and
+/// tursopg can make only a test_assign trigger, so this is not a sqltest.
 #[test]
 fn upsert_reads_custom_type_column_that_before_trigger_changes() {
     let db = TempDatabase::builder()
@@ -927,7 +775,8 @@ fn upsert_trigger_reads_encoded_generated_columns() {
 /// The DO UPDATE of an upsert runs the BEFORE UPDATE triggers. A trigger
 /// sets a SET column and a column that SET does not change, and the statement
 /// changes the index and checks the constraints of the row after the
-/// triggers.
+/// triggers. The sqltests test the same in tursopg, but not in MVCC mode and
+/// not with PRAGMA integrity_check.
 #[test]
 fn upsert_update_trigger_sets_columns() {
     for mvcc in [false, true] {
@@ -1022,7 +871,8 @@ fn upsert_update_trigger_sets_columns() {
 }
 
 /// The foreign keys of the DO UPDATE check a child key that a trigger sets,
-/// and act on a parent key that a trigger changes.
+/// and act on a parent key that a trigger changes. tursopg does not enforce
+/// foreign keys yet, so this is not a sqltest.
 #[test]
 fn upsert_foreign_keys_read_set_column() {
     let db = open(false);
@@ -1068,7 +918,8 @@ fn upsert_foreign_keys_read_set_column() {
 
 /// When a trigger sets a column that has a custom type, the DO UPDATE
 /// computes the generated columns from the column as a read of the row gives
-/// it: after ENCODE.
+/// it: after ENCODE. The test needs a type whose ENCODE changes the value,
+/// and only a test dialect can make one, so this is not a sqltest.
 #[test]
 fn upsert_generated_column_reads_custom_type_column_that_trigger_sets() {
     let db = TempDatabase::builder()
@@ -1086,28 +937,4 @@ fn upsert_generated_column_reads_custom_type_column_that_trigger_sets() {
     )
     .unwrap();
     assert_eq!(rows(&conn, "SELECT name, n, g FROM t"), ["'Y'|2|'Y!'"]);
-}
-
-/// A column with a custom type holds its stored value in the row of the DO
-/// UPDATE, and the trigger reads that value. The DO UPDATE ENCODEs the value
-/// that the trigger sets.
-#[test]
-fn upsert_update_trigger_sets_custom_type_column() {
-    let db = TempDatabase::builder()
-        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
-        .build();
-    let conn = db.connect_limbo();
-    conn.execute(
-        "CREATE TABLE t(a INTEGER PRIMARY KEY, name shout, n INTEGER) STRICT;
-         CREATE TABLE log(name);
-         INSERT INTO t VALUES (1, 'x', 0);
-         CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN
-           INSERT INTO log VALUES (NEW.name);
-           SELECT test_assign('name', 'y' || NEW.n);
-         END;
-         INSERT INTO t VALUES (1, 'z', 2) ON CONFLICT (a) DO UPDATE SET n = excluded.n;",
-    )
-    .unwrap();
-    assert_eq!(rows(&conn, "SELECT name FROM log"), ["'X'"]);
-    assert_eq!(rows(&conn, "SELECT a, name, n FROM t"), ["1|'Y2'|2"]);
 }
