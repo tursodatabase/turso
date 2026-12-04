@@ -110,7 +110,7 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
-    fn check_unique_column_type(&self, _column_type: &TypeRef, _base_type: &TypeRef) -> Result<()> {
+    fn check_index_key_type(&self, _column_type: &TypeRef, _base_type: &TypeRef) -> Result<()> {
         Ok(())
     }
 }

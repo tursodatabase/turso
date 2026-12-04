@@ -99,10 +99,11 @@ pub trait DialectChecks {
         condition_type: &TypeRef,
     ) -> Result<()>;
 
-    /// Fails when a UNIQUE constraint cannot have a column of the type
-    /// `column_type`. `base_type` is the type of the values of the column:
-    /// `column_type` without its domains.
+    /// Fails when an index key cannot have a column of the type `column_type`.
+    /// `base_type` is the type of the values of the column: `column_type`
+    /// without its domains. CREATE INDEX makes an index. The UNIQUE and PRIMARY
+    /// KEY constraints of CREATE TABLE and ALTER TABLE also make an index.
     ///
     /// SQLite indexes values of any type.
-    fn check_unique_column_type(&self, column_type: &TypeRef, base_type: &TypeRef) -> Result<()>;
+    fn check_index_key_type(&self, column_type: &TypeRef, base_type: &TypeRef) -> Result<()>;
 }

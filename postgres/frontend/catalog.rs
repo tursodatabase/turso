@@ -822,10 +822,9 @@ impl DialectChecks for PostgresDialect {
         crate::cast_planning::check_condition_type(construct, condition, source, condition_type)
     }
 
-    /// PostgreSQL makes the index of a UNIQUE constraint with the default btree
-    /// operator class of the type of each column. It fails for a type that has
-    /// no such class.
-    fn check_unique_column_type(
+    /// PostgreSQL makes an index with the default btree operator class of the
+    /// type of each key column. It fails for a type that has no such class.
+    fn check_index_key_type(
         &self,
         column_type: &turso_core::dialect::TypeRef,
         base_type: &turso_core::dialect::TypeRef,
