@@ -628,7 +628,8 @@ fn translate_statement<'a>(
         .with_existing_generated_columns(existing_generated)
         .with_constraint_name_check(move |schema, table, name| {
             constraint_name_use(&conn_for_constraints, &constraint_rows, schema, table, name)
-        });
+        })
+        .with_repeated_unique_column_check();
     let translated = translator
         .translate_with_prereqs(&parse_result)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;
