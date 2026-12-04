@@ -1294,15 +1294,11 @@ pub struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     /// statement driving it: later records are chained after its record
     /// and recovery replays it.
     log_appended: AtomicBool,
-    /// Number of unresolved commit dependencies (must reach 0 before commit).
-    /// i.e the number of transactions this transaction is dependent on and waiting for
-    /// commit or abort.
-    /// Hekaton Section 2.7: "A transaction cannot commit until this counter is zero."
-    commit_dep_counter: AtomicU64,
-    /// Transaction IDs that depend on this transaction (notified on commit/abort).
+    /// Transactions that depend on this transaction (notified on commit/abort).
     /// Hekaton Section 2.7: "CommitDepSet, that stores transaction IDs of the
-    /// transactions that depend on T."
-    commit_dep_set: Mutex<HashSet<TxID>>,
+    /// transactions that depend on T." It also keeps the shared state of each, so that
+    /// the notification reaches a dependent that already left `txs`.
+    commit_dep_set: Mutex<HashMap<TxID, Arc<TxSharedState>>>,
     /// True when this transaction holds `blocking_checkpoint_lock` in read mode
     /// (truncate / flag-off path only). Passive `begin_tx` does not pin the lock.
     holds_blocking_checkpoint_read: AtomicBool,
@@ -1335,6 +1331,11 @@ pub(crate) struct TxSharedState {
     /// Hekaton Section 2.7: "AbortNow that other transactions can set to tell T to abort."
     /// It only goes from false to true.
     pub(crate) abort_now: AtomicBool,
+    /// Number of unresolved commit dependencies (must reach 0 before commit).
+    /// i.e the number of transactions this transaction is dependent on and waiting for
+    /// commit or abort.
+    /// Hekaton Section 2.7: "A transaction cannot commit until this counter is zero."
+    pub(crate) commit_dep_counter: AtomicU64,
 }
 
 impl TxSharedState {
@@ -1342,7 +1343,34 @@ impl TxSharedState {
         Self {
             writes: AtomicU64::new(0),
             abort_now: AtomicBool::new(false),
+            commit_dep_counter: AtomicU64::new(0),
         }
+    }
+
+    /// Whether a transaction that this transaction read from has not finished its commit.
+    /// Fails when one of them aborted.
+    #[inline]
+    pub(crate) fn waits_for_commit_dependencies(&self) -> Result<bool> {
+        if self.abort_now.load(Ordering::Acquire) {
+            return Err(LimboError::CommitDependencyAborted);
+        }
+        // Hekaton Section 2.7: "A transaction cannot commit until this
+        // counter is zero." Deadlock impossible: edges always go from higher
+        // end_ts to lower end_ts, so the wait graph is acyclic.
+        if self.commit_dep_counter.load(Ordering::Acquire) > 0 {
+            return Ok(true);
+        }
+        // Check abort_now AFTER counter reaches 0. Memory ordering:
+        // rollback_tx does abort_now.store(true, Release) BEFORE
+        // counter.fetch_sub(1, AcqRel). Our Acquire load of counter==0
+        // synchronizes-with that fetch_sub, making the abort_now store
+        // visible. Checking in the opposite order (abort_now first) has a
+        // TOCTOU race: an aborting dep can set abort_now and decrement
+        // between our two reads, letting us see (false, 0) and commit.
+        if self.abort_now.load(Ordering::Acquire) {
+            return Err(LimboError::CommitDependencyAborted);
+        }
+        Ok(false)
     }
 }
 
@@ -1366,8 +1394,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
             savepoint_stack: RwLock::new(Vec::new()),
             pager_commit_lock_held: AtomicBool::new(false),
             log_appended: AtomicBool::new(false),
-            commit_dep_counter: AtomicU64::new(0),
-            commit_dep_set: Mutex::new(HashSet::default()),
+            commit_dep_set: Mutex::new(HashMap::default()),
             holds_blocking_checkpoint_read: AtomicBool::new(false),
             shared: Arc::new(TxSharedState::new()),
             created_table_ids: Mutex::new(Vec::new()),
@@ -3616,7 +3643,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     // A SELECT during normal processing may have speculatively read
                     // from a Preparing transaction (Hekaton §2.7), incrementing our
                     // CommitDepCounter. We must wait for those to resolve.
-                    if tx.commit_dep_counter.load(Ordering::Acquire) > 0 {
+                    if tx.shared.commit_dep_counter.load(Ordering::Acquire) > 0 {
                         // Unresolved dependencies — skip validation (no writes)
                         // and go straight to WaitForDependencies.
                         self.state = CommitState::WaitForDependencies { end_ts };
@@ -3671,26 +3698,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     .committing_tx(mvcc_store)
                     .ok_or(LimboError::TxTerminated)?;
 
-                // Eagarly check for abort_now
-                if tx.shared.abort_now.load(Ordering::Acquire) {
-                    return Err(LimboError::CommitDependencyAborted);
-                }
-                // Hekaton Section 2.7: "A transaction cannot commit until this
-                // counter is zero." Deadlock impossible: edges always go from higher
-                // end_ts to lower end_ts, so the wait graph is acyclic.
-                if tx.commit_dep_counter.load(Ordering::Acquire) > 0 {
+                if tx.shared.waits_for_commit_dependencies()? {
                     return Ok(TransitionResult::Io(IOCompletions(Completion::new_yield())));
-                }
-
-                // Check abort_now AFTER counter reaches 0. Memory ordering:
-                // rollback_tx does abort_now.store(true, Release) BEFORE
-                // counter.fetch_sub(1, AcqRel). Our Acquire load of counter==0
-                // synchronizes-with that fetch_sub, making the abort_now store
-                // visible. Checking in the opposite order (abort_now first) has a
-                // TOCTOU race: an aborting dep can set abort_now and decrement
-                // between our two reads, letting us see (false, 0) and commit.
-                if tx.shared.abort_now.load(Ordering::Acquire) {
-                    return Err(LimboError::CommitDependencyAborted);
                 }
 
                 // Read-only fast path: if write_set is empty and header was not mutated, commit without
@@ -7389,25 +7398,19 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let dependents = std::mem::take(&mut *dep_set);
         // a txn cannot depend on itself
         turso_assert!(
-            !dependents.contains(&tx_id),
+            !dependents.contains_key(&tx_id),
             "rollback_tx: transaction has itself in its own commit_dep_set"
         );
-        for dep_tx_id in &dependents {
-            if let Some(dep_tx_entry) = self.txs.get(dep_tx_id) {
-                let dep_tx = dep_tx_entry.value();
-                dep_tx.shared.abort_now.store(true, Ordering::Release);
-            }
+        for dependent in dependents.values() {
+            dependent.abort_now.store(true, Ordering::Release);
         }
         tx.state.store(TransactionState::Aborted);
         drop(dep_set);
         tracing::trace!("abort(tx_id={})", tx_id);
         self.unlock_commit_lock_if_held(tx);
 
-        for dep_tx_id in dependents {
-            if let Some(dep_tx_entry) = self.txs.get(&dep_tx_id) {
-                let dep_tx = dep_tx_entry.value();
-                dep_tx.commit_dep_counter.fetch_sub(1, Ordering::AcqRel);
-            }
+        for dependent in dependents.values() {
+            dependent.commit_dep_counter.fetch_sub(1, Ordering::AcqRel);
         }
 
         if self.is_exclusive_tx(&tx_id) {
@@ -7596,13 +7599,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     fn notify_committed_dependents(&self, tx: &Transaction<A>) {
         let dependents = std::mem::take(&mut *tx.commit_dep_set.lock());
-        for dep_tx_id in dependents {
-            if let Some(dep_tx_entry) = self.txs.get(&dep_tx_id) {
-                dep_tx_entry
-                    .value()
-                    .commit_dep_counter
-                    .fetch_sub(1, Ordering::AcqRel);
-            }
+        for dependent in dependents.values() {
+            dependent.commit_dep_counter.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -7701,7 +7699,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         Some(TxSnapshot {
             state: tx.state.load(),
             begin_ts: tx.begin_ts,
-            commit_dep_count: tx.commit_dep_counter.load(Ordering::Acquire),
+            commit_dep_count: tx.shared.commit_dep_counter.load(Ordering::Acquire),
             abort_now: tx.shared.abort_now.load(Ordering::Acquire),
             log_appended: tx.log_appended.load(Ordering::Acquire),
         })
@@ -11410,10 +11408,14 @@ fn register_commit_dependency<A: ConcurrentAllocator>(
             // released the lock, the depended-on tx could drain the dep_set
             // and call fetch_sub before we increment, wrapping the counter
             // from 0 to u64::MAX. Only increment on first insertion (dedup).
-            if dep_set.insert(dependent_tx.tx_id) {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                dep_set.entry(dependent_tx.tx_id)
+            {
                 dependent_tx
+                    .shared
                     .commit_dep_counter
                     .fetch_add(1, Ordering::AcqRel);
+                entry.insert(Arc::clone(&dependent_tx.shared));
             }
             drop(dep_set);
             tracing::trace!(
