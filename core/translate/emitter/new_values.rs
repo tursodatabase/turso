@@ -3,7 +3,9 @@ use std::num::NonZeroUsize;
 use crate::ast;
 use crate::dialect::{CastContext, CastDecision, CastSource};
 use crate::schema::{BTreeTable, Column, ColumnLayout};
-use crate::translate::expr::{translate_expr_no_constant_opt, NoConstantOptReason};
+use crate::translate::expr::{
+    emit_custom_type_encode_columns, translate_expr_no_constant_opt, NoConstantOptReason,
+};
 use crate::translate::plan::ColumnMask;
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::insn::Insn;
@@ -123,10 +125,11 @@ pub(crate) fn emit_input_conversion(
 }
 
 /// Emits a value for column `column_index` of `table` with `emit_value`, which
-/// writes the register that it gets and returns the source of the value, and
+/// writes the register that it gets and returns the source of the value,
 /// converts the value from the type of that source to the input type of the
-/// column, as [emit_input_conversion] converts an assigned value. Returns the
-/// register of the converted value.
+/// column, as [emit_input_conversion] converts an assigned value, and makes it
+/// the stored value of the column (see [emit_stored_values]). Returns the
+/// register of the value.
 pub(crate) fn emit_converted_value(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -167,7 +170,76 @@ pub(crate) fn emit_converted_value(
         StatementValues::Assigned(&column),
         &sources,
     )?;
+    emit_stored_values(
+        program,
+        resolver,
+        table,
+        row_start,
+        &layout,
+        StatementValues::Assigned(&column),
+    )?;
     Ok(value_reg)
+}
+
+/// Runs the ENCODE of the columns of `table` that `values` names on the row
+/// of registers at `start_reg`, so that the registers hold the stored values
+/// of the columns, the values that a read of the row gives.
+///
+/// A statement calls this before its BEFORE triggers run. NEW then holds
+/// stored values, as OLD does, and a trigger reads a column of NEW as a query
+/// reads a column: an enum is the id of its label. PostgreSQL also converts
+/// the values to the types of their columns before the triggers run, so a
+/// value that its type refuses fails before them. The ENCODE of the
+/// statement after the triggers keeps a stored value as it is, as
+/// `UPDATE t SET c = c` needs.
+///
+/// An array keeps the value that the statement gives (see the FIXME below).
+pub(crate) fn emit_stored_values(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    table: &BTreeTable,
+    start_reg: usize,
+    layout: &ColumnLayout,
+    values: StatementValues,
+) -> Result<()> {
+    // Only a STRICT table has custom types.
+    if !table.is_strict {
+        return Ok(());
+    }
+    let mut given_columns = ColumnMask::default();
+    for (index, column) in table.columns().iter().enumerate() {
+        let statement_gave_value = match values {
+            StatementValues::All => !column.is_generated(),
+            StatementValues::Only(columns) | StatementValues::Assigned(columns) => {
+                columns.get(index)
+            }
+            StatementValues::Stored => false,
+        };
+        // FIXME: A cast of a stored array to text gives the bytes of the
+        // stored record, also in a query, and a comparison of a stored array
+        // of NEW with a text literal is false. NEW kept the text of an array
+        // that the statement gave, which these reads handle, so an array
+        // keeps it. So the type modifiers of its elements, such as the length
+        // of varchar(3)[], apply only in the ENCODE after the triggers, where
+        // PostgreSQL applies them before, and a subscript of the array in NEW
+        // reads NULL. When the reads of a stored array work, an array can be
+        // stored here too.
+        if statement_gave_value && !column.is_array() {
+            given_columns.set(index)?;
+        }
+    }
+    if given_columns.is_empty() {
+        return Ok(());
+    }
+    emit_custom_type_encode_columns(
+        program,
+        resolver,
+        table.columns(),
+        start_reg,
+        Some(&given_columns),
+        table.name.as_str(),
+        layout,
+    )
 }
 
 /// Converts the value in `reg` to the type of `column` as the dialect does a
