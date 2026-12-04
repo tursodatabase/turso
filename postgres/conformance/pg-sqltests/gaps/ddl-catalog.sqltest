@@ -251,6 +251,20 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
+# E-131: a string constant that is a boolean as the condition of CHECK
+@setup t_id_s_with_rows
+@compat-gap "syntax:check"
+test add-constraint-check-of-a-boolean-string-constant {
+    ALTER TABLE t ADD CHECK ('t');
+    INSERT INTO t VALUES (2, 'b');
+    SELECT count(*) FROM t;
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
 # E-13: ALTER TABLE RENAME TO
 @setup t_id_s_with_rows
 test alter-table-rename-to {

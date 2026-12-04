@@ -288,6 +288,37 @@ test add-check-of-an-integer-value {
 @sqlstate 42804
 expect error {argument of CHECK must be type boolean, not type integer}
 
+@setup items
+test add-check-of-a-case-of-string-constants {
+    ALTER TABLE items ADD CHECK (CASE WHEN qty > 0 THEN 'yes' ELSE 'no' END);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type text}
+
+@setup items
+test add-check-of-a-coalesce-of-nulls {
+    ALTER TABLE items ADD CHECK (coalesce(NULL, NULL));
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type text}
+
+@setup items
+test add-check-of-a-string-constant-that-is-not-a-boolean {
+    ALTER TABLE items ADD CHECK ('abc');
+}
+@sqlstate 22P02
+expect error {invalid input syntax for type boolean: "abc"}
+
+@setup items
+test add-check-of-null {
+    ALTER TABLE items ADD CHECK (NULL);
+    INSERT INTO items VALUES (3, 'c', 1);
+    SELECT count(*) FROM items;
+}
+expect {
+    3
+}
+
 @setup owners_and_pets
 test add-foreign-key-without-a-name {
     ALTER TABLE pets ADD FOREIGN KEY (owner_id) REFERENCES owners;
