@@ -2068,6 +2068,7 @@ fn translate_add_constraint(
                         .core_checks_check_constraint_types()),
                 "ADD CHECK does not compare the types in a CHECK of a STRICT table"
             );
+            schema::check_check_constraint_type(expr, &bound_expr, &btree, &resolver.catalog)?;
             let mut check =
                 CheckConstraint::new(constraint.name.as_ref(), expr, source.as_deref(), None);
             // The constraint is not in the schema yet, so the check of the

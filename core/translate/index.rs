@@ -1230,8 +1230,9 @@ pub(crate) fn expression_type_ordering(
     type_ordering(&expression_type(expr, table, schema, syms, dialect), schema)
 }
 
-/// The type of an index expression over `table`'s columns.
-fn expression_type(
+/// The type of `expr`, an expression over `table`'s columns such as an
+/// index expression or a CHECK constraint.
+pub(crate) fn expression_type(
     expr: &Expr,
     table: &BTreeTable,
     schema: &Schema,
