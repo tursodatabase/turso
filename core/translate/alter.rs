@@ -2213,22 +2213,27 @@ fn add_column_foreign_key(
     constraint: &ast::NamedColumnConstraint,
     supports_namespaces: bool,
 ) -> Result<()> {
-    let decl_order = table
-        .foreign_keys
-        .iter()
-        .map(|fk| fk.decl_order)
-        .max()
-        .map_or(0, |order| order + 1);
     let fk = ForeignKey::from_column_constraint(
         column_name,
         constraint,
-        decl_order,
+        next_foreign_key_decl_order(table),
         supports_namespaces,
         // ALTER TABLE does not check the referenced table and columns.
         ForeignKeyColumnCountCheck::WhenParsed,
     )?;
     table.foreign_keys.push(Arc::new(fk));
     Ok(())
+}
+
+/// The declaration order of a foreign key that ALTER TABLE adds to `table`.
+/// The new foreign key comes after the ones that the table has.
+fn next_foreign_key_decl_order(table: &BTreeTable) -> usize {
+    table
+        .foreign_keys
+        .iter()
+        .map(|fk| fk.decl_order)
+        .max()
+        .map_or(0, |order| order + 1)
 }
 
 /// Reject ALTER TABLE on a plain or materialized view with SQLite's messages
