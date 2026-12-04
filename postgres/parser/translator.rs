@@ -14989,6 +14989,139 @@ mod tests {
     }
 
     #[test]
+    fn fail_closed_alter_table_add_constraint() {
+        assert_not_supported("ALTER TABLE t ADD PRIMARY KEY (a)", "PRIMARY KEY");
+        assert_not_supported(
+            "ALTER TABLE t ADD CONSTRAINT c EXCLUDE USING btree (a WITH =)",
+            "EXCLUDE",
+        );
+        assert_not_supported("ALTER TABLE t ADD CONSTRAINT c NOT NULL a", "NOT NULL");
+        assert_not_supported("ALTER TABLE t ADD CHECK (a > 0) NOT VALID", "NOT VALID");
+        assert_not_supported(
+            "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES p (id) NOT VALID",
+            "NOT VALID",
+        );
+        assert_not_supported(
+            "ALTER TABLE t ADD CONSTRAINT c UNIQUE USING INDEX i",
+            "USING INDEX",
+        );
+        assert_translates("ALTER TABLE ONLY t ADD CONSTRAINT c UNIQUE (a)");
+        assert_translates("ALTER TABLE t ADD CHECK (a > 0)");
+        assert_translates("ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES p (id)");
+    }
+
+    #[test]
+    fn alter_table_add_constraint_without_a_name_gets_the_postgresql_name() {
+        let unused = |_: &str| NameUse::default();
+        assert_eq!(
+            name_of_added_constraint("ALTER TABLE t ADD UNIQUE (a, b)", unused),
+            Ok("t_a_b_key".to_owned())
+        );
+        assert_eq!(
+            name_of_added_constraint("ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES p", unused),
+            Ok("t_a_fkey".to_owned())
+        );
+        assert_eq!(
+            name_of_added_constraint("ALTER TABLE t ADD CHECK (a > 0)", unused),
+            Ok("t_a_check".to_owned())
+        );
+        assert_eq!(
+            name_of_added_constraint("ALTER TABLE t ADD CHECK (a > b)", unused),
+            Ok("t_check".to_owned())
+        );
+        // The index of a UNIQUE constraint gets the name of the constraint,
+        // so the name of a relation is not available for a UNIQUE
+        // constraint. It is available for a CHECK constraint.
+        let relations = |name: &str| NameUse {
+            relation: name == "t_a_key" || name == "t_a_check",
+            ..NameUse::default()
+        };
+        assert_eq!(
+            name_of_added_constraint("ALTER TABLE t ADD UNIQUE (a)", relations),
+            Ok("t_a_key1".to_owned())
+        );
+        assert_eq!(
+            name_of_added_constraint("ALTER TABLE t ADD CHECK (a > 0)", relations),
+            Ok("t_a_check".to_owned())
+        );
+        let constraints = |name: &str| NameUse {
+            constraint: name == "t_a_check" || name == "t_a_check1",
+            ..NameUse::default()
+        };
+        assert_eq!(
+            name_of_added_constraint("ALTER TABLE t ADD CHECK (a > 0)", constraints),
+            Ok("t_a_check2".to_owned())
+        );
+    }
+
+    #[test]
+    fn alter_table_add_constraint_refuses_a_foreign_key_name_in_use() {
+        let foreign_key = "ALTER TABLE t ADD CONSTRAINT x FOREIGN KEY (a) REFERENCES p";
+        // A constraint of another table can have the name of a foreign key,
+        // but a constraint of the table itself cannot.
+        let other_table = |_: &str| NameUse {
+            constraint: true,
+            ..NameUse::default()
+        };
+        assert_eq!(
+            name_of_added_constraint(foreign_key, other_table),
+            Ok("x".to_owned())
+        );
+        let same_table = |_: &str| NameUse {
+            relation: true,
+            constraint: true,
+            constraint_of_table: true,
+        };
+        assert_eq!(
+            name_of_added_constraint(foreign_key, same_table),
+            Err(format!(
+                "{SQLSTATE_DUPLICATE_OBJECT}: constraint \"x\" for relation \"t\" already exists"
+            ))
+        );
+        // PostgreSQL checks the name of a UNIQUE or CHECK constraint after
+        // its columns and expression, which the engine checks. So the
+        // translator keeps that name, and the catalog checks it.
+        assert_eq!(
+            name_of_added_constraint("ALTER TABLE t ADD CONSTRAINT x UNIQUE (a)", same_table),
+            Ok("x".to_owned())
+        );
+        assert_eq!(
+            name_of_added_constraint("ALTER TABLE t ADD CONSTRAINT x CHECK (a > 0)", same_table),
+            Ok("x".to_owned())
+        );
+    }
+
+    /// The name of the constraint that `sql`, an ALTER TABLE ADD CONSTRAINT
+    /// statement, adds when the schema uses each name as `name_use` says, or
+    /// the SQLSTATE and the message of the error.
+    fn name_of_added_constraint(
+        sql: &str,
+        name_use: impl Fn(&str) -> NameUse + 'static,
+    ) -> Result<String, String> {
+        let parsed = crate::parse(sql).unwrap();
+        let translated = PostgreSQLTranslator::new()
+            .with_constraint_name_check(move |_, _, name| name_use(name))
+            .translate_with_prereqs(&parsed)
+            .map_err(|err| match err {
+                ParseError::Sqlstate {
+                    sqlstate, message, ..
+                } => format!("{sqlstate}: {message}"),
+                other => panic!("{sql}: an error without a SQLSTATE: {other}"),
+            })?;
+        match translated.cmd {
+            ast::Cmd::Stmt(ast::Stmt::AlterTable(ast::AlterTable {
+                body: ast::AlterTableBody::AddConstraint(constraint),
+                ..
+            })) => Ok(constraint
+                .name
+                .expect("the translator names each constraint that it adds")
+                .as_str()
+                .to_owned()),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+
+    #[test]
     fn fail_closed_alter_non_table() {
         assert_not_supported("ALTER VIEW v ALTER COLUMN a SET DEFAULT 1", "ALTER VIEW");
         assert_not_supported(
