@@ -2065,42 +2065,9 @@ mod immutable_record {
             buf: RecordBuf,
         ) -> Result<Self> {
             let RecordBuf(mut buf) = buf;
-            let mut size_header = 0;
-            let mut size_values = 0;
-
-            // Sizing pass: the cloneable iterator is walked again below to
-            // write the serial types and the values.
-            for value in values.clone() {
-                let serial_type = SerialType::from(value.as_value_ref());
-                size_header += varint_len(serial_type.into());
-                size_values += serial_type.size();
-            }
-
-            let header_size = Record::calc_header_size(size_header);
-            let total_size = header_size + size_values;
-            if total_size > Value::MAX_BLOB_LENGTH as usize {
-                return Err(LimboError::TooBig);
-            }
-            buf.try_reserve_exact(total_size)?;
-            // Only the header is zeroed before the writing pass. The values
-            // are appended after it, so the bytes of a large text or blob are
-            // written once.
-            buf.resize(header_size, 0);
-
-            // Writing pass: each serial type goes into the header and each
-            // value after it, the varints straight into their place.
-            let mut header_pos = write_short_varint(&mut buf[..header_size], header_size as u64);
-            for value in values {
-                let value = value.as_value_ref();
-                let serial_type = SerialType::from(value);
-                header_pos +=
-                    write_short_varint(&mut buf[header_pos..header_size], serial_type.into());
-                append_value(&mut buf, value, serial_type);
-            }
-            crate::turso_assert!(
-                header_pos == header_size && buf.len() == total_size,
-                "record sizing pass and writing pass disagree"
-            );
+            let size = record_size(values.clone())?;
+            buf.try_reserve_exact(size.total)?;
+            append_record(values, size, &mut buf)?;
             Ok(Self {
                 payload: Value::Blob(buf),
             })
@@ -2210,9 +2177,80 @@ mod immutable_record {
             }
         }
     }
+
+    /// The size of the record of some values, from [record_size].
+    #[derive(Debug, Clone, Copy)]
+    pub struct RecordSize {
+        header: usize,
+        total: usize,
+    }
+
+    impl RecordSize {
+        /// The number of bytes of the record.
+        pub fn total(&self) -> usize {
+            self.total
+        }
+    }
+
+    /// Returns the size of the record of `values`, or `TooBig` if the record is
+    /// larger than a blob can be.
+    #[inline]
+    pub fn record_size<'a>(
+        values: impl IntoIterator<Item = impl AsValueRef + 'a>,
+    ) -> Result<RecordSize> {
+        let mut size_header = 0;
+        let mut size_values = 0;
+        for value in values {
+            let serial_type = SerialType::from(value.as_value_ref());
+            size_header += varint_len(serial_type.into());
+            size_values += serial_type.size();
+        }
+        let header = Record::calc_header_size(size_header);
+        let total = header + size_values;
+        if total > Value::MAX_BLOB_LENGTH as usize {
+            return Err(LimboError::TooBig);
+        }
+        Ok(RecordSize { header, total })
+    }
+
+    /// Appends the record of `values` to `out`. `size` is what [record_size]
+    /// returned for the same values.
+    #[inline]
+    pub fn append_record<'a>(
+        values: impl IntoIterator<Item = impl AsValueRef + 'a>,
+        size: RecordSize,
+        out: &mut ValueBlob,
+    ) -> Result<()> {
+        out.try_reserve(size.total)?;
+        let start = out.len();
+        let header_end = start + size.header;
+        // Only the header is zeroed before the writing pass. The values are
+        // appended after it, so the bytes of a large text or blob are written
+        // once.
+        out.resize(header_end, 0);
+
+        // Each serial type goes into the header and each value after it, the
+        // varints straight into their place.
+        let mut header_pos =
+            start + write_short_varint(&mut out[start..header_end], size.header as u64);
+        for value in values {
+            let value = value.as_value_ref();
+            let serial_type = SerialType::from(value);
+            header_pos += write_short_varint(&mut out[header_pos..header_end], serial_type.into());
+            append_value(out, value, serial_type);
+        }
+        crate::turso_assert!(
+            header_pos == header_end && out.len() == start + size.total,
+            "record sizing pass and writing pass disagree"
+        );
+        Ok(())
+    }
 }
 
-pub use immutable_record::{ImmutableRecord, ImmutableRecordRef, InlineValues, RecordBuf};
+pub use immutable_record::{
+    append_record, record_size, ImmutableRecord, ImmutableRecordRef, InlineValues, RecordBuf,
+    RecordSize,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Record {
