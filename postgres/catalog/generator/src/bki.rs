@@ -2,6 +2,13 @@
 //!
 //! [`crate::grammar`] reads the commands of the file. This module puts the
 //! rows of each catalog together.
+//!
+//! `postgres.bki` has the rows that the bootstrap of `initdb` inserts.
+//! `initdb` then runs SQL that adds and changes rows: it creates the system
+//! views and `information_schema`, grants privileges and imports the
+//! collations. `initdb.bki` has the rows of each catalog after all of that,
+//! as `insert` lines between an `open` and a `close` line.
+//! [`replace_rows`] gives each catalog those rows.
 
 use chumsky::Parser;
 
@@ -14,6 +21,8 @@ pub(crate) struct Catalog {
     pub(crate) oid: u32,
     pub(crate) columns: Vec<Column>,
     pub(crate) rows: Vec<Vec<Token>>,
+    /// Whether `initdb.bki` has the rows of the catalog.
+    pub(crate) dumped: bool,
     /// The indexes of the catalog, in the order of the file.
     pub(crate) indexes: Vec<Index>,
 }
@@ -94,6 +103,7 @@ pub(crate) fn parse(bki: &str) -> Result<Vec<Catalog>, String> {
                     oid,
                     columns,
                     rows: Vec::new(),
+                    dumped: false,
                     indexes: Vec::new(),
                 });
                 // A bootstrap catalog has no `open` line.
@@ -132,6 +142,60 @@ pub(crate) fn parse(bki: &str) -> Result<Vec<Catalog>, String> {
         }
     }
     Ok(catalogs)
+}
+
+/// Gives each catalog its rows in `initdb`, the text of `initdb.bki`, in
+/// place of its rows in `postgres.bki`. A catalog that `initdb` does not
+/// open has no rows and is not `dumped`.
+pub(crate) fn replace_rows(catalogs: &mut [Catalog], initdb: &str) -> Result<(), String> {
+    let line_of = |offset: usize| initdb[..offset].matches('\n').count() + 1;
+    let statements = file_parser()
+        .parse(initdb)
+        .into_result()
+        .map_err(|errors| {
+            let error = errors.first().expect("a failed parse has an error");
+            format!("line {}: {error}", line_of(error.span().start))
+        })?;
+    for catalog in catalogs.iter_mut() {
+        catalog.rows.clear();
+    }
+    let mut open: Option<usize> = None;
+    for (statement, span) in statements {
+        let at = |message: String| format!("line {}: {message}", line_of(span.start));
+        match statement {
+            Statement::Open(name) => {
+                let position = catalogs
+                    .iter()
+                    .position(|catalog| catalog.name == name)
+                    .ok_or_else(|| {
+                        at(format!("open of {name}, which postgres.bki does not have"))
+                    })?;
+                if catalogs[position].dumped {
+                    return Err(at(format!("{name} is opened twice")));
+                }
+                catalogs[position].dumped = true;
+                open = Some(position);
+            }
+            Statement::Close => open = None,
+            Statement::Insert(row) => {
+                let position = open.ok_or_else(|| at("insert outside of a catalog".to_string()))?;
+                let catalog = &mut catalogs[position];
+                if row.len() != catalog.columns.len() {
+                    return Err(at(format!(
+                        "{} has {} columns and the row has {} values",
+                        catalog.name,
+                        catalog.columns.len(),
+                        row.len()
+                    )));
+                }
+                catalog.rows.push(row);
+            }
+            Statement::Create { .. } | Statement::Index { .. } | Statement::Other => {
+                return Err(at("a command that is not open, insert or close".to_string()));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

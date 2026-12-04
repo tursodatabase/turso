@@ -60,6 +60,12 @@ Some rows depend on the image and not only on the release:
   collations depend on the number of collations. `information_schema` is
   one of them.
 
+Some columns hold expression trees of PostgreSQL as text, such as
+`prosqlbody` of `pg_proc`, `adbin` of `pg_attrdef`, `conbin` of
+`pg_constraint`, `indexprs` of `pg_index` and `typdefaultbin` of `pg_type`.
+Nothing reads them, and code that shows these columns to a user must not
+show the trees as if they were SQL.
+
 Two runs with the same image give the same file. The file leaves out
 `pg_statistic` and `pg_rewrite`. The generator says why in `ROWS_LEFT_OUT`.
 

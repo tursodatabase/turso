@@ -120,8 +120,11 @@ built-in comments. One of them is the `standard public schema` comment of
 0A000, so a built-in comment cannot be changed or removed. A built-in comment names its object by the
 oid of PostgreSQL, and `pg_proc` has other oids, so `obj_description(oid)`
 without a catalog name can return the built-in comment of another object.
-The catalog does not have the comments that PostgreSQL's `initdb` adds after
-`postgres.bki`, such as those of the system views. Dropping a relation, a
+The catalog also has the comments that PostgreSQL's `initdb` adds after the
+bootstrap, such as those of the functions that implement an operator. It
+has the comments of the collations of the image that made the rows, and
+`pg_collation` has no rows, so those comments name no object that a catalog
+lists. Dropping a relation, a
 column or a schema deletes its comments. The public schema reports
 `pg_database_owner` as its owner, with CREATE and USAGE for that role and USAGE
 for PUBLIC. These are catalog defaults; role management is not implemented.

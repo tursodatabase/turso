@@ -1,9 +1,15 @@
-//! Generates the Rust tables of `turso_pg_catalog` from `postgres.bki`.
+//! Generates the Rust tables of `turso_pg_catalog` from `postgres.bki` and
+//! `initdb.bki`.
 //!
 //! `postgres.bki` is what PostgreSQL's `genbki.pl` writes from the catalog
 //! data files of its source tree: every built-in row of every system
 //! catalog, with each reference to another row already an oid and each
 //! default filled in. `initdb` reads it to fill a new cluster.
+//!
+//! `initdb` then adds and changes rows with SQL. `initdb.bki` has the rows
+//! of each catalog of a cluster after `initdb` has finished, as `insert`
+//! lines of the same syntax. The generator takes the columns and the
+//! indexes of a catalog from `postgres.bki` and its rows from `initdb.bki`.
 //!
 //! The file has one block per catalog:
 //!
@@ -93,7 +99,7 @@
 //! | `oid`, `regproc`, `xid`, `int2`, `int4`, `int8` | integer                       |
 //! | `bool`                                      | integer 1 or 0                    |
 //! | `float4`                                    | real: the `f64` of the shortest text of the `f32`, so `0.01` and not `0.009999999776482582` |
-//! | `char`                                      | text of one ASCII character       |
+//! | `char`                                      | text of one ASCII character, and an empty text for the zero byte |
 //! | `name`, `text`, `pg_node_tree`              | text, as in the file              |
 //! | `oidvector`, `int2vector`                   | text: the elements separated by spaces, such as `23 25`, and an empty text for no elements |
 //! | `_oid`, `_int2`, `_float4`, `_char`, `_text`, `_aclitem` | text: the elements in braces, separated by commas, such as `{i,o}`, with the quotes of `array_out` |
@@ -132,13 +138,13 @@ pub enum SqlValue {
 }
 
 /// The Rust source of a struct, a table and a built-in catalog for each
-/// catalog of the file, from the text of `postgres.bki` and the argument
-/// defaults of `system_functions.sql`. Fails when the
+/// catalog of the file, from the text of `postgres.bki`, the argument
+/// defaults of `system_functions.sql` and the rows of `initdb.bki`. Fails when the
 /// file has something this generator does not know: a command, a column
 /// type, a symbol or a quoting form. A new PostgreSQL release then stops
 /// the generation instead of producing wrong rows.
-pub fn generate(bki: &str, system_functions: &str) -> Result<String, String> {
-    let catalogs = catalogs(bki, system_functions)?;
+pub fn generate(bki: &str, system_functions: &str, initdb: &str) -> Result<String, String> {
+    let catalogs = catalogs(bki, system_functions, initdb)?;
     let mut code = String::from(emit::HEADER);
     let mut tables = Vec::with_capacity(catalogs.len());
     for catalog in &catalogs {
@@ -150,8 +156,32 @@ pub fn generate(bki: &str, system_functions: &str) -> Result<String, String> {
     Ok(code)
 }
 
-fn catalogs(bki: &str, system_functions: &str) -> Result<Vec<bki::Catalog>, String> {
-    let mut catalogs = bki::parse(bki)?;
+/// The catalogs of `bki`, the text of `postgres.bki`, with their rows in
+/// `initdb`, the text of `initdb.bki`, and the argument defaults of
+/// `system_functions`.
+fn catalogs(bki: &str, system_functions: &str, initdb: &str) -> Result<Vec<bki::Catalog>, String> {
+    let mut catalogs = bki::parse(bki).map_err(|error| format!("postgres.bki: {error}"))?;
+    bki::replace_rows(&mut catalogs, initdb).map_err(|error| format!("initdb.bki: {error}"))?;
+    // `initdb.bki` has the rows of each catalog but those that the
+    // generated file leaves out. A catalog that is new in a release is
+    // then not empty without a reason.
+    for catalog in &catalogs {
+        match (catalog.dumped, table::rows_are_left_out(&catalog.name)) {
+            (false, false) => {
+                return Err(format!(
+                    "initdb.bki does not have the rows of {}",
+                    catalog.name
+                ))
+            }
+            (true, true) => {
+                return Err(format!(
+                    "initdb.bki has the rows of {}, which the generator leaves out",
+                    catalog.name
+                ))
+            }
+            _ => {}
+        }
+    }
     defaults::apply(&mut catalogs, system_functions)?;
     Ok(catalogs)
 }
@@ -165,8 +195,9 @@ pub type BuiltinValues = Vec<Vec<SqlValue>>;
 pub fn builtin_values(
     bki: &str,
     system_functions: &str,
+    initdb: &str,
 ) -> Result<Vec<(String, BuiltinValues)>, String> {
-    let catalogs = catalogs(bki, system_functions)?;
+    let catalogs = catalogs(bki, system_functions, initdb)?;
     let mut values = Vec::with_capacity(catalogs.len());
     for catalog in &catalogs {
         let table = Table::of_catalog(catalog)?;
@@ -181,20 +212,23 @@ mod tests {
 
     const BKI: &str = include_str!("../../upstream/postgres.bki");
     const SYSTEM_FUNCTIONS: &str = include_str!("../../upstream/system_functions.sql");
+    const INITDB: &str = include_str!("../../upstream/initdb.bki");
 
     #[test]
     fn the_file_of_postgresql_has_a_table_for_each_catalog() {
-        let code = generate(BKI, SYSTEM_FUNCTIONS).unwrap();
-        // PostgreSQL 18 has 64 catalogs and 3,397 built-in functions.
+        let code = generate(BKI, SYSTEM_FUNCTIONS, INITDB).unwrap();
+        // PostgreSQL 18 has 64 catalogs. The bootstrap gives it 3,397
+        // functions, and `initdb` adds 16: those of `information_schema`,
+        // of the Snowball dictionaries and of PL/pgSQL.
         assert_eq!(code.matches("\npub static PG_").count(), 64);
-        assert!(code.contains("pub static PG_PROC: [PgProc; 3397] = ["));
+        assert!(code.contains("pub static PG_PROC: [PgProc; 3413] = ["));
         // A catalog without built-in rows has an empty table.
         assert!(code.contains("pub static PG_TRIGGER: [PgTrigger; 0] = ["));
     }
 
     #[test]
     fn the_defaults_of_system_functions_are_set_in_pg_proc() {
-        let catalogs = catalogs(BKI, SYSTEM_FUNCTIONS).unwrap();
+        let catalogs = catalogs(BKI, SYSTEM_FUNCTIONS, INITDB).unwrap();
         let proc = catalogs.iter().find(|c| c.name == "pg_proc").unwrap();
         let column = |name: &str| proc.columns.iter().position(|c| c.name == name).unwrap();
         let with_defaults = proc
@@ -217,19 +251,18 @@ mod tests {
 
     #[test]
     fn a_catalog_whose_rows_are_left_out_says_why() {
-        let code = generate(BKI, SYSTEM_FUNCTIONS).unwrap();
+        let code = generate(BKI, SYSTEM_FUNCTIONS, INITDB).unwrap();
         assert!(code.contains(
-            "/// `pg_database` without rows: its row has the encoding and the locale of the \
-             cluster, which only `initdb` knows.\n\
-             pub static PG_DATABASE: [PgDatabase; 0] = ["
+            "/// `pg_statistic` without rows: its rows are the statistics that `initdb` collects \
+             about the catalogs of the cluster that it makes.\n\
+             pub static PG_STATISTIC: [PgStatistic; 0] = ["
         ));
-        assert!(code.contains("pub static PG_CLASS: [PgClass; 0] = ["));
-        assert!(code.contains("pub static PG_ATTRIBUTE: [PgAttribute; 0] = ["));
+        assert!(code.contains("pub static PG_REWRITE: [PgRewrite; 0] = ["));
     }
 
     #[test]
     fn each_catalog_is_a_builtin_catalog() {
-        let code = generate(BKI, SYSTEM_FUNCTIONS).unwrap();
+        let code = generate(BKI, SYSTEM_FUNCTIONS, INITDB).unwrap();
         assert!(code.contains("pub static BUILTIN_CATALOGS: [BuiltinCatalog; 64] = ["));
         assert_eq!(code.matches("\npub const PG_").count(), 64);
         assert!(code.contains("    PG_PROC_CATALOG,\n"));
@@ -237,7 +270,7 @@ mod tests {
 
     #[test]
     fn the_builtin_values_are_in_the_order_of_the_table() {
-        let values = builtin_values(BKI, SYSTEM_FUNCTIONS).unwrap();
+        let values = builtin_values(BKI, SYSTEM_FUNCTIONS, INITDB).unwrap();
         assert_eq!(values.len(), 64);
         let (_, pg_cast) = values.iter().find(|(name, _)| name == "pg_cast").unwrap();
         // pg_cast is in the order of its oid.
@@ -252,7 +285,10 @@ mod tests {
                 SqlValue::Text("f".to_string()),
             ]
         );
-        let (_, pg_class) = values.iter().find(|(name, _)| name == "pg_class").unwrap();
-        assert!(pg_class.is_empty());
+        let (_, pg_rewrite) = values
+            .iter()
+            .find(|(name, _)| name == "pg_rewrite")
+            .unwrap();
+        assert!(pg_rewrite.is_empty());
     }
 }
