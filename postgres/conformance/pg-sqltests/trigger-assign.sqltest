@@ -103,6 +103,28 @@ expect {
     3|8
 }
 
+# A constant that the statement gives for a column that a trigger sets is
+# new for each row too, also in INSERT ... SELECT.
+@setup test_assign
+test constant-for-each-row {
+    CREATE TABLE source (a int);
+    INSERT INTO source VALUES (10), (20);
+    CREATE TABLE t (a int, b int DEFAULT 5);
+    CREATE TRIGGER t_add_a BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.b + new.a');
+    INSERT INTO t (a) SELECT a FROM source;
+    INSERT INTO t (a, b) VALUES (100, 5), (200, 5);
+    INSERT INTO t (a, b) SELECT a + 1000, 5 FROM source;
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    10|15
+    20|25
+    100|105
+    200|205
+    1010|1015
+    1020|1025
+}
+
 @setup test_assign
 test returning-reads-assignment {
     CREATE TABLE t (a int, b int);
@@ -180,6 +202,19 @@ test upsert-reads-assignment {
 }
 expect {
     1|y!
+}
+
+# The conflict target is a column that the trigger sets.
+@setup test_assign
+test upsert-conflict-on-assigned-column {
+    CREATE TABLE t (a int, b text UNIQUE);
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '''key''');
+    INSERT INTO t VALUES (1, 'x');
+    INSERT INTO t VALUES (2, 'y') ON CONFLICT (b) DO UPDATE SET a = excluded.a;
+    SELECT a, b FROM t;
+}
+expect {
+    2|key
 }
 
 # The BEFORE triggers of an event run in the order of their names, not in
@@ -602,6 +637,40 @@ test upsert-row-security-reads-assignment {
 @sqlstate 42501
 expect error {
     new row violates row-level security policy for table "ta_docs_1"
+}
+
+# The DO UPDATE changes the index of a column that only a trigger sets.
+@setup test_assign
+test upsert-index-reads-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b text, c int);
+    CREATE INDEX t_c ON t (c);
+    INSERT INTO t VALUES (1, 'x', 0);
+    CREATE TRIGGER t_set_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', 'new.a * 10');
+    INSERT INTO t VALUES (1, 'y', 5) ON CONFLICT (a) DO UPDATE SET b = excluded.b;
+    SELECT a, b FROM t WHERE c = 10;
+    SELECT count(*) FROM t WHERE c = 0;
+}
+expect {
+    1|y
+    0
+}
+
+# The DO UPDATE converts the value that a trigger sets in a date column to
+# the stored form. When the trigger sets the value that it read, the value
+# does not change.
+@setup test_assign
+test upsert-trigger-sets-date-column {
+    CREATE TABLE t (a int PRIMARY KEY, d date, n int);
+    INSERT INTO t VALUES (1, '2026-01-01', 0);
+    CREATE TRIGGER t_set_d BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('d', 'CASE WHEN new.n < 3 THEN ''2026-01-02''::date ELSE new.d END');
+    INSERT INTO t VALUES (1, '2000-01-01', 2) ON CONFLICT (a) DO UPDATE SET n = excluded.n;
+    SELECT a, d, n FROM t;
+    INSERT INTO t VALUES (1, '2000-01-01', 3) ON CONFLICT (a) DO UPDATE SET n = excluded.n;
+    SELECT a, d, n FROM t;
+}
+expect {
+    1|2026-01-02|2
+    1|2026-01-02|3
 }
 
 # The SET value is rounded to the scale of its numeric column before the
