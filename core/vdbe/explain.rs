@@ -2617,6 +2617,15 @@ pub fn insn_to_row(
                 0,
                 format!("add_column({}, {:?})", data.table, data.column),
             ),
+            Insn::AddConstraint { data } => (
+                "AddConstraint",
+                0,
+                0,
+                0,
+                Value::build_text(""),
+                0,
+                format!("add_constraint({})", data.table),
+            ),
             Insn::AlterColumn { data } => (
                 "AlterColumn",
                 0,
