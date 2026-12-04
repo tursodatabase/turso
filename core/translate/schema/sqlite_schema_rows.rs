@@ -2,9 +2,9 @@
 
 use crate::ast;
 use crate::dialect::{
-    Catalog, CatalogCmd, CmdContext, CreateIndex, CreateMaterializedView, CreateSequence,
-    CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable, DropIndex,
-    DropSequence, DropTable, DropTrigger, DropType, DropView, TableText,
+    AutomaticIndex, Catalog, CatalogCmd, CmdContext, CreateIndex, CreateMaterializedView,
+    CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable,
+    DropIndex, DropSequence, DropTable, DropTrigger, DropType, DropView, TableText,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{BTreeTable, Index, TURSO_TYPES_TABLE_NAME};
@@ -120,10 +120,31 @@ fn emit_create_table_rows(
         table.root_reg,
         Some(sql),
     )?;
-    let normalized_stored_name = resolver.mangle_name(namespace, table.name);
-    for index in table.automatic_indexes {
+    emit_automatic_index_rows(
+        program,
+        resolver,
+        sqlite_schema_cursor_id,
+        &stored_name,
+        &resolver.mangle_name(namespace, table.name),
+        table.automatic_indexes,
+    )
+}
+
+/// Writes the sqlite_schema row of each automatic index in `indexes`. Each row
+/// names the table `stored_name`, with the letter case of its CREATE statement.
+/// The index names in `indexes` contain `normalized_stored_name`, and the rows
+/// have `stored_name` in its place.
+pub(super) fn emit_automatic_index_rows(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    sqlite_schema_cursor_id: usize,
+    stored_name: &str,
+    normalized_stored_name: &str,
+    indexes: &[AutomaticIndex],
+) -> Result<()> {
+    for index in indexes {
         let index_name =
-            renamed_automatic_index_name(&index.name, &normalized_stored_name, &stored_name)
+            renamed_automatic_index_name(&index.name, normalized_stored_name, stored_name)
                 .expect("an automatic index name starts with the name of its table");
         emit_schema_entry(
             program,
@@ -132,12 +153,11 @@ fn emit_create_table_rows(
             None,
             SchemaEntryType::Index,
             &index_name,
-            &stored_name,
+            stored_name,
             index.root_reg,
             None,
         )?;
     }
-
     Ok(())
 }
 
