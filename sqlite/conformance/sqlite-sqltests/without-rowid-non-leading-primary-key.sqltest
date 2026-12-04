@@ -65,3 +65,88 @@ expect {
     text|1|integer|2|3|integer|3
     1
 }
+
+# ALTER TABLE DROP COLUMN writes each row again without the dropped column.
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-drop-column-before-non-leading-primary-key {
+    CREATE TABLE t(x, v TEXT, k INTEGER PRIMARY KEY, w INTEGER) WITHOUT ROWID;
+    INSERT INTO t VALUES ('X', 'V', 2, 3), ('Y', 'W', 1, 4);
+    ALTER TABLE t DROP COLUMN x;
+    SELECT * FROM t ORDER BY k;
+    SELECT v FROM t WHERE k = 2;
+}
+expect {
+    W|1|4
+    V|2|3
+    V
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-drop-column-leading-primary-key {
+    CREATE TABLE t(k TEXT PRIMARY KEY, x, v INTEGER) WITHOUT ROWID;
+    INSERT INTO t VALUES ('b', 'X', 1), ('a', 'Y', 2);
+    ALTER TABLE t DROP COLUMN x;
+    SELECT * FROM t ORDER BY k;
+}
+expect {
+    a|2
+    b|1
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-drop-column-primary-key-declared-after-columns {
+    CREATE TABLE t(a INTEGER, x, b TEXT, c INTEGER, PRIMARY KEY(b, a)) WITHOUT ROWID;
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+    INSERT INTO t SELECT i % 7, printf('%0200d', i), 'k' || i, i FROM n;
+    ALTER TABLE t DROP COLUMN x;
+    SELECT count(*), sum(a), sum(c) FROM t;
+    SELECT a, c FROM t WHERE b = 'k250' AND a = 5;
+}
+expect {
+    500|1497|125250
+    5|250
+}
+
+# ALTER COLUMN writes each row again with the new type of the column.
+@skip-if sqlite "SQLite has no ALTER COLUMN"
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-alter-column-changes-type {
+    CREATE TABLE t(w INTEGER, k INTEGER PRIMARY KEY, v) WITHOUT ROWID;
+    INSERT INTO t VALUES (10, 2, 'b'), (20, 1, 'a');
+    ALTER TABLE t ALTER COLUMN w TO w TEXT;
+    SELECT typeof(w), w, k, v FROM t ORDER BY k;
+}
+expect {
+    text|20|1|a
+    text|10|2|b
+}
+
+# The rows of a WITHOUT ROWID table are written again in place, which cannot
+# change a PRIMARY KEY value.
+@skip-if sqlite "SQLite has no ALTER COLUMN"
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-alter-column-primary-key-type-error {
+    CREATE TABLE t(a TEXT, b, PRIMARY KEY(a)) WITHOUT ROWID;
+    INSERT INTO t VALUES ('10', 1), ('9', 2);
+    ALTER TABLE t ALTER COLUMN a TO a INTEGER;
+}
+expect error {
+    cannot ALTER COLUMN "a": changing the values or the order of a PRIMARY KEY column of a WITHOUT ROWID table is not supported
+}
+
+# The table B-tree is sorted by the PRIMARY KEY, so a new collation of a key
+# column would leave the rows in the wrong order.
+@skip-if sqlite "SQLite has no ALTER COLUMN"
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test without-rowid-alter-column-primary-key-collation-error {
+    CREATE TABLE t(v, c TEXT, PRIMARY KEY(c)) WITHOUT ROWID;
+    INSERT INTO t VALUES (1, 'B'), (2, 'a'), (3, 'c');
+    ALTER TABLE t ALTER COLUMN c TO c TEXT COLLATE NOCASE;
+}
+expect error {
+    cannot ALTER COLUMN "c": changing the values or the order of a PRIMARY KEY column of a WITHOUT ROWID table is not supported
+}
