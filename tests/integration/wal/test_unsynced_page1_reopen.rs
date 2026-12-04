@@ -273,6 +273,27 @@ fn test_commits_survive_power_loss_after_a_new_attach() {
     assert_rows_survive_power_loss(&unreliable, aux_path);
 }
 
+/// In-place VACUUM makes page 1 durable before it fsyncs the WAL, also when
+/// it is the first write of a process.
+#[test]
+fn test_vacuum_makes_page1_durable_before_it_fsyncs_the_wal() {
+    let path = "page1-vacuum.db";
+    let unreliable = Arc::new(UnreliableIo::new());
+    let (db, conn) = open(unreliable.clone(), path);
+    unreliable.fail_next_sync(path);
+    assert!(conn.execute("CREATE TABLE t(x)").is_err());
+    kill(db, conn);
+
+    let (db, conn) = open(unreliable.clone(), path);
+    unreliable.arm_crash_on_sync(&format!("{path}-wal"));
+    limbo_exec_rows(&conn, "VACUUM");
+    kill(db, conn);
+    let snapshot = unreliable
+        .take_crash_snapshot()
+        .expect("VACUUM fsyncs the WAL");
+    assert_that!(snapshot.files.get(path).map_or(0, Vec::len)).is_at_least(4096);
+}
+
 /// A new process commits 3 rows and stops. Then the power fails, and the next
 /// open must find the 3 rows.
 fn assert_new_process_commits_survive_power_loss(unreliable: &Arc<UnreliableIo>, path: &str) {
@@ -299,10 +320,11 @@ fn assert_rows_survive_power_loss(unreliable: &Arc<UnreliableIo>, path: &str) {
     ]);
 }
 
-/// Opens the database as a new process does. ATTACH is on for the ATTACH test.
+/// Opens the database as a new process does. VACUUM and ATTACH are on for the
+/// tests that use them.
 fn open(io: Arc<dyn IO>, path: &str) -> (Arc<Database>, Arc<Connection>) {
-    let options =
-        OpenOptions::new(Arc::new(SqliteDialect)).db_opts(DatabaseOpts::new().with_attach(true));
+    let options = OpenOptions::new(Arc::new(SqliteDialect))
+        .db_opts(DatabaseOpts::new().with_vacuum(true).with_attach(true));
     let db = Database::do_open(io, path, options).unwrap();
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))

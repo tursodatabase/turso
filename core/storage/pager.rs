@@ -3555,9 +3555,10 @@ impl Pager {
     /// Writes page 1 to the database file again, with the bytes that the file
     /// has now, and fsyncs the file. This runs once for each `Database` object,
     /// so once in each process that opens the file, before its first write
-    /// transaction. It does not run if [`Pager::allocate_page1`] of the same
-    /// `Database` object wrote and fsynced page 1. A write that finds a
-    /// checkpoint in progress can leave the step to a later write.
+    /// transaction or in-place VACUUM. It does not run if
+    /// [`Pager::allocate_page1`] of the same `Database` object wrote and
+    /// fsynced page 1. A write that finds a checkpoint in progress can leave
+    /// the step to a later write.
     ///
     /// Page 1 can be in the OS page cache but not on the disk: an earlier
     /// process can stop before its fsync of page 1, or that fsync can fail.
@@ -3566,11 +3567,13 @@ impl Pager {
     /// because after a failed fsync Linux marks the pages clean and the next
     /// fsync does not write them. The new write makes page 1 dirty again.
     #[instrument(skip_all, level = Level::DEBUG)]
-    fn maybe_sync_page1(&self) -> IOResultOr<()> {
+    pub(crate) fn maybe_sync_page1(&self) -> IOResultOr<()> {
         let Some(wal) = self.wal.as_ref() else {
             return Ok(IOResult::Done(()));
         };
+        // Before page 1 exists, `allocate_page1` writes and fsyncs it.
         if self.ephemeral.load(Ordering::Relaxed)
+            || !self.db_initialized()
             || self.shared.page1_synced.load(Ordering::Acquire)
         {
             return Ok(IOResult::Done(()));
