@@ -82,4 +82,11 @@ pub trait DialectChecks {
         source: &dyn Fn() -> CastSource,
         condition_type: &TypeRef,
     ) -> Result<()>;
+
+    /// Fails when a UNIQUE constraint cannot have a column of the type
+    /// `column_type`. `base_type` is the type of the values of the column:
+    /// `column_type` without its domains.
+    ///
+    /// SQLite indexes values of any type.
+    fn check_unique_column_type(&self, column_type: &TypeRef, base_type: &TypeRef) -> Result<()>;
 }
