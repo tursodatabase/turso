@@ -152,3 +152,128 @@ test add-unique-with-the-name-of-an-index-of-another-table {
 }
 @sqlstate 42P07
 expect error {relation "a_n_key" already exists}
+
+@setup items
+test add-check-with-a-name {
+    ALTER TABLE items ADD CONSTRAINT qty_positive CHECK (qty > 0);
+    SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 'items'::regclass AND contype = 'c';
+}
+expect {
+    qty_positive|c|CHECK ((qty > 0))
+}
+
+@setup items
+test add-check-without-a-name {
+    ALTER TABLE items ADD CHECK (qty > 0);
+    ALTER TABLE items ADD CHECK (qty < 100);
+    ALTER TABLE items ADD CHECK (id > 0 AND code <> '');
+    ALTER TABLE items ADD CHECK (true);
+    SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 'items'::regclass AND contype = 'c' ORDER BY conname;
+}
+expect {
+    items_check|CHECK (((id > 0) AND (code <> ''::text)))
+    items_check1|CHECK (true)
+    items_qty_check|CHECK ((qty > 0))
+    items_qty_check1|CHECK ((qty < 100))
+}
+
+test add-check-without-a-name-skips-a-name-of-another-table-of-the-schema {
+    CREATE TABLE a (n int CONSTRAINT b_n_check CHECK (n > 0));
+    CREATE TABLE b (n int);
+    ALTER TABLE b ADD CHECK (n > 0);
+    SELECT c.relname, k.conname FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid
+    WHERE k.contype = 'c' AND c.relname IN ('a', 'b') ORDER BY c.relname;
+}
+expect {
+    a|b_n_check
+    b|b_n_check1
+}
+
+test add-check-with-the-name-of-a-constraint-of-another-table {
+    CREATE TABLE a (n int CONSTRAINT n_positive CHECK (n > 0));
+    CREATE TABLE b (n int);
+    ALTER TABLE b ADD CONSTRAINT n_positive CHECK (n > 0);
+    SELECT c.relname, k.conname FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid
+    WHERE k.conname = 'n_positive' ORDER BY c.relname;
+}
+expect {
+    a|n_positive
+    b|n_positive
+}
+
+@setup items
+test add-check-rejects-an-insert {
+    ALTER TABLE items ADD CONSTRAINT qty_positive CHECK (qty > 0);
+    INSERT INTO items VALUES (3, 'c', 0);
+}
+@sqlstate 23514
+expect error {new row for relation "items" violates check constraint "qty_positive"}
+
+@setup items
+test add-check-rejects-an-update {
+    ALTER TABLE items ADD CHECK (qty > 0);
+    UPDATE items SET qty = -1 WHERE id = 2;
+}
+@sqlstate 23514
+expect error {new row for relation "items" violates check constraint "items_qty_check"}
+
+@setup items
+test add-check-accepts-null {
+    INSERT INTO items VALUES (3, 'c', NULL);
+    ALTER TABLE items ADD CHECK (qty > 0);
+    INSERT INTO items VALUES (4, 'd', NULL);
+    SELECT count(*) FROM items WHERE qty IS NULL;
+}
+expect {
+    2
+}
+
+@setup items
+test add-check-over-a-row-that-violates-it-fails {
+    ALTER TABLE items ADD CHECK (qty > 5);
+}
+@sqlstate 23514
+expect error {check constraint "items_qty_check" of relation "items" is violated by some row}
+
+# As in CREATE TABLE, the types of the operands of a comparison choose its
+# operator, so a CHECK can compare values of two types.
+test add-check-that-compares-a-numeric-with-an-integer {
+    CREATE TABLE prices (price numeric);
+    INSERT INTO prices VALUES (2.5);
+    ALTER TABLE prices ADD CHECK (price > 0);
+    INSERT INTO prices VALUES (-1);
+}
+@sqlstate 23514
+expect error {new row for relation "prices" violates check constraint "prices_price_check"}
+
+test add-check-that-compares-a-jsonb-with-a-string-constant {
+    CREATE TABLE docs (data jsonb);
+    INSERT INTO docs VALUES ('{"a":1,"b":2}');
+    ALTER TABLE docs ADD CHECK (data - 'a' <> '{}');
+    INSERT INTO docs VALUES ('{"a":1}');
+}
+@sqlstate 23514
+expect error {new row for relation "docs" violates check constraint "docs_data_check"}
+
+@setup items
+test add-check-with-a-missing-column {
+    ALTER TABLE items ADD CHECK (zz > 0);
+}
+@sqlstate 42703
+expect error {}
+
+@setup items
+test add-check-of-a-text-value {
+    ALTER TABLE items ADD CHECK (code);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type text}
+
+@setup items
+test add-check-of-an-integer-value {
+    ALTER TABLE items ADD CHECK (qty + 1);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type integer}
