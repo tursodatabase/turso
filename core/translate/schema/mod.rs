@@ -764,15 +764,7 @@ fn validate(
             // where older Turso versions stored such tables still open.
             for constraint in constraints {
                 if let ast::TableConstraint::ForeignKey { columns, .. } = &constraint.constraint {
-                    if let Some(unknown) = columns
-                        .iter()
-                        .find(|c| table.get_column(c.col_name.as_str()).is_none())
-                    {
-                        return Err(LimboError::UndefinedColumn(format!(
-                            "unknown column \"{}\" in foreign key definition",
-                            unknown.col_name.as_str()
-                        )));
-                    }
+                    check_foreign_key_columns_exist(&table, columns)?;
                 }
             }
             if !table.has_rowid {
@@ -831,6 +823,24 @@ fn check_foreign_key_targets(
             .check_foreign_key_target(&|| {
                 foreign_key_target_problem(fk, table, namespace, binder)
             })?;
+    }
+    Ok(())
+}
+
+/// Fails when `columns`, the child columns of a FOREIGN KEY table
+/// constraint, name a column that `table` does not have.
+pub(crate) fn check_foreign_key_columns_exist(
+    table: &BTreeTable,
+    columns: &[ast::IndexedColumn],
+) -> Result<()> {
+    if let Some(unknown) = columns
+        .iter()
+        .find(|c| table.get_column(c.col_name.as_str()).is_none())
+    {
+        return Err(LimboError::UndefinedColumn(format!(
+            "unknown column \"{}\" in foreign key definition",
+            unknown.col_name.as_str()
+        )));
     }
     Ok(())
 }
