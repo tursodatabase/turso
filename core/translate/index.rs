@@ -14,6 +14,7 @@ use crate::translate::{
     catalog::CatalogContext,
     collate::{key_collation, CollationSeq, TextCollation},
     emitter::Resolver,
+    expr::emit_constraint_values_output,
     expr::expr_type::{column_type, type_of, type_ordering, ExprType, TypeEnv},
     expr::{
         bind_self_reference, bound_to_table, emit_stored_column, emit_table_column,
@@ -26,7 +27,7 @@ use crate::translate::{
 use crate::type_ordering::TypeOrdering;
 use crate::util::escape_sql_string_literal;
 use crate::vdbe::builder::{CursorKey, ProgramBuilderOpts, SelfTableContext};
-use crate::vdbe::insn::{to_u32, ClearBtreeCount, Cookie};
+use crate::vdbe::insn::{to_u32, ClearBtreeCount, ConstraintInfo, Cookie};
 use crate::{bail_parse_error, LimboError, SymbolTable, MAIN_DB_ID, TEMP_DB_ID};
 use crate::{
     schema::{
@@ -746,8 +747,27 @@ pub(crate) fn emit_refill_index(
                 num_regs: columns.len(),
                 pc_when_nonequal: goto_label,
             });
+            // SQLite's message names only the columns, so the program reads the
+            // key only for a dialect that shows the values.
+            let constraint_info = if resolver.catalog.dialect.constraint_errors_show_values() {
+                // The pseudo cursor still reads the previous record, which has
+                // the same key as the current record.
+                let key_start = program.alloc_registers(columns.len());
+                for i in 0..columns.len() {
+                    program.emit_column_or_rowid(pseudo_cursor_id, i, key_start + i);
+                }
+                let mut info = ConstraintInfo::unique_index(
+                    tbl,
+                    idx,
+                    (key_start..key_start + columns.len()).collect(),
+                );
+                emit_constraint_values_output(program, resolver, tbl, &mut info)?;
+                Some(Box::new(info))
+            } else {
+                None
+            };
             program.emit_insn(Insn::Halt {
-                constraint_info: None,
+                constraint_info,
                 err_code: SQLITE_CONSTRAINT_UNIQUE,
                 description: format_unique_violation_desc(tbl, idx),
                 on_error: None,
