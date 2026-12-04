@@ -18,8 +18,8 @@ use crate::translate::emitter::{
 use crate::translate::index::canonical_create_index_sql;
 use crate::translate::insert::format_unique_violation_desc;
 use crate::translate::schema::sqlite_schema_alter_rows::{
-    emit_add_column_rows, emit_alter_column_rows, emit_drop_column_rows, emit_rename_column_rows,
-    emit_rename_table_rows,
+    emit_add_column_rows, emit_add_constraint_rows, emit_alter_column_rows, emit_drop_column_rows,
+    emit_rename_column_rows, emit_rename_table_rows,
 };
 use crate::translate::schema::{collect_autoindexes, emit_schema_cookie, SQLITE_TABLEID};
 use crate::translate::sequence::{sequence_backing_table_name, sequence_backing_table_sql};
@@ -63,6 +63,9 @@ impl Catalog for SqliteCatalog {
             CatalogCmd::AlterColumn(column) => emit_alter_column_rows(program, ctx, column),
             CatalogCmd::AddColumn(column) => emit_add_column_rows(program, ctx, column),
             CatalogCmd::DropColumn(column) => emit_drop_column_rows(program, ctx, column),
+            CatalogCmd::AddConstraint(constraint) => {
+                emit_add_constraint_rows(program, ctx, constraint)
+            }
             CatalogCmd::CreateTrigger(trigger) => emit_create_trigger_row(program, ctx, trigger),
             CatalogCmd::DropTrigger(trigger) => {
                 emit_delete_trigger_row(program, ctx, trigger);
