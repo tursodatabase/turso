@@ -7,8 +7,9 @@ use crate::dialect::{
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::RelationKind;
+use crate::security::permission::Object;
 use crate::sync::Arc;
-use crate::translate::row_security;
+use crate::translate::{roles, row_security};
 use crate::types::StrictType;
 use crate::{turso_assert, turso_assert_eq, turso_assert_ne, SymbolTable};
 
@@ -37,6 +38,8 @@ use crate::{
             SelfReference, WalkControl,
         },
         expression_index::single_table_column_usage,
+        fkeys::{emit_fk_restrict_halt, fk_constraint_info},
+        foreign_key_check::emit_check_of_child,
         index::{check_index_key_column, expression_type_ordering},
         plan::{ColumnMask, ColumnUsedMask, JoinedTable, Operation, TableReferences},
         trigger::create_trigger_to_sql,
@@ -1937,12 +1940,12 @@ pub fn translate_alter_table(
     Ok(())
 }
 
-/// Translates `ALTER TABLE ... ADD CONSTRAINT` of a UNIQUE or CHECK constraint.
-/// First, the statement checks the rows of the table. A row that breaks the
-/// constraint causes an error, and the table does not change. Then
-/// `Insn::AddConstraint` gives the table in the schema the constraints that a
-/// load of the new table SQL reads. For a UNIQUE constraint, it also adds the
-/// automatic index.
+/// Translates `ALTER TABLE ... ADD CONSTRAINT` of a UNIQUE, FOREIGN KEY or
+/// CHECK constraint. First, the statement checks the rows of the table. A row
+/// that breaks the constraint causes an error, and the table does not change.
+/// Then `Insn::AddConstraint` gives the table in the schema the constraints
+/// that a load of the new table SQL reads. For a UNIQUE constraint, it also
+/// adds the automatic index.
 ///
 /// ParseSchema of the new schema rows cannot do this last step. A load pairs
 /// the automatic indexes of a table with its UNIQUE constraints only when it
@@ -1978,8 +1981,66 @@ fn translate_add_constraint(
             automatic_index_data = Some((index, automatic.root_reg));
             automatic_index = Some(automatic);
         }
-        ast::TableConstraint::ForeignKey { .. } => {
-            crate::bail_parse_error!("ALTER TABLE ADD CONSTRAINT FOREIGN KEY is not supported")
+        ast::TableConstraint::ForeignKey { columns, .. } => {
+            schema::check_foreign_key_columns_exist(&btree, columns)?;
+            let dialect = &resolver.catalog.dialect;
+            let fk = Arc::new(ForeignKey::from_table_constraint(
+                btree.name.as_str(),
+                &constraint,
+                next_foreign_key_decl_order(&btree),
+                dialect.supports_namespaces(),
+                dialect.foreign_key_column_count_check(),
+            )?);
+            // As for CREATE TABLE, the dialect decides what to do with a
+            // foreign key if its parent table or columns cannot be its key.
+            dialect.checks().check_foreign_key_target(&|| {
+                schema::foreign_key_target_problem(&fk, &btree, false, namespace, resolver)
+            })?;
+            // The check of the rows reads the parent table, so the role needs
+            // the REFERENCES privilege on it, as in PostgreSQL.
+            let parent = resolver.with_schema(database_id, |s| {
+                s.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
+            });
+            if let Some(parent) = parent {
+                roles::check_privilege(
+                    resolver,
+                    connection,
+                    NamespaceRef {
+                        database_id,
+                        id: fk.parent_namespace,
+                    },
+                    parent.name.as_str(),
+                    ast::Privilege::References,
+                    Object::Table(parent.name.as_str().to_string()),
+                )?;
+            }
+            // The check uses a copy of the table with only the new foreign key,
+            // so that it finds the parent rows of that key only. The statement
+            // checks the rows also when writes do not check foreign keys. A row
+            // without a parent breaks the constraint that the statement adds.
+            let mut child = btree.clone();
+            child.foreign_keys = crate::alloc::try_vec![fk.clone()]?;
+            let child = Arc::new(child);
+            let items = resolver.with_schema(database_id, |s| {
+                s.resolved_fks_for_check(namespace.id, &child)
+            })?;
+            emit_check_of_child(
+                program,
+                resolver,
+                database_id,
+                &child,
+                &items,
+                |program, item, columns, _| {
+                    let regs = item
+                        .child_pos
+                        .iter()
+                        .map(|&pos| columns.to_column_reg(pos))
+                        .collect();
+                    let info = fk_constraint_info(program, resolver, &child, &fk, regs)?;
+                    emit_fk_restrict_halt(program, Some(Box::new(info)))
+                },
+            )?;
+            btree.foreign_keys.push(fk);
         }
         ast::TableConstraint::Check { expr, source } => {
             let mut resolved_table = btree.clone();
