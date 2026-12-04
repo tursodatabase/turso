@@ -9,7 +9,9 @@ use crate::security::permission::Object;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::delete::emit_replace_delete;
 use crate::translate::emitter::gencol;
-use crate::translate::emitter::new_values::{emit_input_conversion, StatementValues};
+use crate::translate::emitter::new_values::{
+    emit_input_conversion, emit_stored_values, StatementValues,
+};
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::{roles, row_security};
 use crate::turso_debug_assert;
@@ -662,6 +664,14 @@ pub fn translate_insert(
             &ctx.table.column_layout()?,
             StatementValues::of_insert(program),
             &value_sources,
+        )?;
+        emit_stored_values(
+            program,
+            resolver,
+            ctx.table,
+            insertion.first_col_register(),
+            &ctx.table.column_layout()?,
+            StatementValues::of_insert(program),
         )?;
         let new_registers =
             emit_row_for_before_triggers(program, resolver, &insertion, &btree_table, new_key_reg)?;
