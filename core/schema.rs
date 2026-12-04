@@ -8389,6 +8389,31 @@ impl ForeignKey {
                 clause.tbl_name.as_str()
             );
         }
+        Self::from_references(
+            constraint.name.as_ref(),
+            Box::from([child_column.to_string()]),
+            clause,
+            defer_clause.as_ref(),
+            decl_order,
+            ConstraintPlacement::Column,
+            supports_namespaces,
+            rules,
+        )
+    }
+
+    /// Builds the foreign key from `child_columns` to the parent that
+    /// `clause` names.
+    #[expect(clippy::too_many_arguments)]
+    fn from_references(
+        constraint_name: Option<&ast::Name>,
+        child_columns: Box<[String]>,
+        clause: &ast::ForeignKeyClause,
+        defer_clause: Option<&ast::DeferSubclause>,
+        decl_order: usize,
+        placement: ConstraintPlacement,
+        supports_namespaces: bool,
+        rules: &'static dyn IdentRules,
+    ) -> Result<Self> {
         let mangled_parent_table = normalize_ident(rules, clause.tbl_name.as_str());
         let (parent_namespace, _) = demangle_name(supports_namespaces, &mangled_parent_table);
         let find_action = |on_delete: bool| {
@@ -8403,7 +8428,7 @@ impl ForeignKey {
                 .unwrap_or(RefAct::NoAction)
         };
         Ok(ForeignKey {
-            constraint_name: constraint.name.as_ref().map(|n| n.as_str().to_owned()),
+            constraint_name: constraint_name.map(|n| n.as_str().to_owned()),
             // The foreign key keeps the name of the parent table as the
             // REFERENCES clause wrote it, as in SQLite.
             parent_table: Ident::with_rules(
@@ -8420,12 +8445,12 @@ impl ForeignKey {
                 .try_collect()?,
             on_delete: find_action(true),
             on_update: find_action(false),
-            child_columns: Box::from([child_column.to_string()]),
-            deferred: defer_clause.as_ref().is_some_and(|d| {
+            child_columns,
+            deferred: defer_clause.is_some_and(|d| {
                 d.deferrable && matches!(d.init_deferred, Some(InitDeferredPred::InitiallyDeferred))
             }),
             decl_order,
-            placement: ConstraintPlacement::Column,
+            placement,
         })
     }
 
