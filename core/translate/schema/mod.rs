@@ -9,9 +9,9 @@ pub(crate) use sqlite_schema_rows::{
 };
 
 use crate::dialect::{
-    AutomaticIndex, CatalogCmd, CmdContext, CreateSchema, CreateTable, CreateType,
+    AutomaticIndex, CastSource, CatalogCmd, CmdContext, CreateSchema, CreateTable, CreateType,
     CreateVirtualTable, DropSchema, DropTable, DropType, EnumLabelChange,
-    ForeignKeyColumnCountCheck, TableText,
+    ForeignKeyColumnCountCheck, TableText, TypeIdentity, TypeRef,
 };
 use std::collections::BTreeSet;
 
@@ -36,7 +36,8 @@ use crate::translate::catalog::CatalogContext;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::{prepare_cdc_if_necessary, Resolver};
 use crate::translate::expr::expr_type::{
-    first_and_third_arguments, iif_values, query_column_type, BuiltinType, ExprType,
+    dialect_cast_source, first_and_third_arguments, iif_values, query_column_type, BuiltinType,
+    ExprType,
 };
 use crate::translate::expr::{
     bind_self_reference, takes_input_of_type, walk_expr, SelfReference, WalkControl,
@@ -801,6 +802,10 @@ fn validate(
             }
             table.resolve_custom_types(resolver.schema())?;
             table.check_collates_are_allowed(resolver.schema())?;
+            for check in &table.check_constraints {
+                let bound = bind(&check.expr, SelfReference::Check)?;
+                check_check_constraint_type(&check.expr, &bound, &table, resolver)?;
+            }
             check_foreign_key_targets(&table, namespace, binder)?;
         }
         table.check_keys_are_not_lossy(resolver.schema())?;
@@ -1036,6 +1041,43 @@ fn key_column_positions<'a>(
     names
         .map(|name| table.get_column(name).map(|(position, _)| position))
         .collect()
+}
+
+/// Asks the dialect whether `expr`, the expression of a CHECK constraint of
+/// `table`, has a type that a condition can have. `bound` is `expr` bound to
+/// the table, so that each column it reads has the column's type.
+pub(crate) fn check_check_constraint_type(
+    expr: &ast::Expr,
+    bound: &ast::Expr,
+    table: &BTreeTable,
+    resolver: &CatalogContext,
+) -> Result<()> {
+    let schema = resolver.schema();
+    let Some(condition_type) = schema.type_of_conditions() else {
+        return Ok(());
+    };
+    let source = || {
+        match crate::translate::index::expression_type(
+            bound,
+            table,
+            schema,
+            resolver.symbol_table,
+            resolver.dialect.as_ref(),
+        ) {
+            // Like a string literal, a NULL gets its type from its context.
+            ExprType::Null => CastSource::Untyped,
+            ty => dialect_cast_source(ty, schema),
+        }
+    };
+    let condition_type = TypeRef {
+        identity: TypeIdentity::Registered(Arc::clone(condition_type)),
+        array_dimensions: 0,
+        modifiers: Vec::new(),
+    };
+    resolver
+        .dialect
+        .checks()
+        .check_condition_type("CHECK", expr, &source, &condition_type)
 }
 
 /// Refuses a column type that a table cannot have. CREATE TABLE, ADD COLUMN
