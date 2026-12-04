@@ -127,8 +127,10 @@ The PostgreSQL dump fuzzer uses comfy-table, distributed by its authors:
 * Homepage: https://github.com/nukesor/comfy-table
 
 postgres/catalog/upstream/postgres.bki is the file that PostgreSQL's genbki.pl
-generates from the catalog data files of the PostgreSQL source tree, and
-postgres/catalog/src/generated.rs is generated from that file:
+generates from the catalog data files of the PostgreSQL source tree.
+postgres/catalog/upstream/initdb.bki has the rows of the system catalogs of a
+cluster that PostgreSQL's initdb made. postgres/catalog/src/generated.rs is
+generated from those two files:
 
 * License: licenses/postgres-license.md (PostgreSQL License)
 * Homepage: https://www.postgresql.org/
