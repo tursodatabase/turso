@@ -371,6 +371,9 @@ pub(crate) fn cast_rows() -> impl Iterator<Item = CastRow> {
             CastContext::Implicit => "i",
             CastContext::Assignment => "a",
             CastContext::Explicit => "e",
+            CastContext::ProceduralAssignment => {
+                unreachable!("pg_cast has no context of a PL/pgSQL assignment")
+            }
         };
         let method = match (cast.source, cast.target) {
             (Json, Jsonb) | (Jsonb, Json) => "i",
@@ -403,6 +406,9 @@ pub(crate) fn wraps_negative_integers(source: Option<CastType>, target: CastType
 pub(crate) enum Resolution {
     Unchanged,
     Convert,
+    /// Through text, as PL/pgSQL converts an assigned value that has no
+    /// assignment cast (see `convert_through_text`).
+    ThroughText,
 }
 
 pub(crate) fn resolve(
@@ -417,9 +423,13 @@ pub(crate) fn resolve(
         .iter()
         .any(|cast| cast.source == source && cast.target == target && cast.context <= context);
     let through_text = (target.is_string() && context >= CastContext::Assignment)
-        || (source.is_string() && context == CastContext::Explicit);
+        || (source.is_string() && context >= CastContext::ProceduralAssignment);
     if listed || through_text {
         return Ok(Resolution::Convert);
+    }
+    // PL/pgSQL converts any other value through text (COERCION_PLPGSQL).
+    if context == CastContext::ProceduralAssignment {
+        return Ok(Resolution::ThroughText);
     }
     let (sqlstate, message) = match context {
         CastContext::Assignment => (
@@ -430,7 +440,10 @@ pub(crate) fn resolve(
                 target.name()
             ),
         ),
-        _ => (
+        CastContext::ProceduralAssignment => {
+            unreachable!("a PL/pgSQL assignment converts any value through text")
+        }
+        CastContext::Implicit | CastContext::Explicit => (
             SQLSTATE_CANNOT_COERCE,
             format!(
                 "cannot cast type {} to {}",
@@ -440,6 +453,25 @@ pub(crate) fn resolve(
         ),
     };
     Err(sqlstate_error(sqlstate, message, None))
+}
+
+/// `value`, a value of type `source`, converted to `target` through text, as
+/// PL/pgSQL converts an assigned value that has no assignment cast to the
+/// type (CoerceViaIO): the output function of `source` writes the value, and
+/// the input function of `target` reads the text. The output function can
+/// give another text than the cast to text, such as `t` for the boolean true,
+/// where the cast gives `true`.
+pub(crate) fn convert_through_text(
+    connection: &Arc<Connection>,
+    value: &Value,
+    source: CastType,
+    target: CastType,
+) -> Result<Value> {
+    let text = match crate::pg_type::type_output(source.oid()) {
+        Some(output) => Value::build_text(output.write(value)?),
+        None => to_text(connection, value, source)?,
+    };
+    convert(connection, &text, Text, target)
 }
 
 pub(crate) fn convert(

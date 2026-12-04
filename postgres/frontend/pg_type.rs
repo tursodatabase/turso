@@ -83,7 +83,7 @@ fn is_c_space(byte: u8) -> bool {
 use crate::error::sqlstate_error;
 use std::sync::Arc;
 use turso_core::schema::SchemaBuilder;
-use turso_core::types::{Order, TextInput, Type};
+use turso_core::types::{Order, TextInput, TextOutput, Type};
 use turso_core::{Connection, Result};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_SCHEMA_NAME, SQLSTATE_SYNTAX_ERROR,
@@ -378,6 +378,14 @@ pub(crate) fn register_builtin_types(builder: SchemaBuilder) -> Result<SchemaBui
 /// yet.
 pub fn type_input(oid: i64) -> Option<TextInput> {
     built_in_type(oid)?.support.input()
+}
+
+/// FIXME(pg-catalog): As `type_input` finds `typinput`, this finds the output function of a type (`typoutput`) in `BUILT_IN_TYPES`. A lookup of `typoutput` in a pg_type table replaces it.
+/// The OUTPUT of the built-in type whose pg_type row has `oid`: the function
+/// that writes a value of the type as text. None for a type that has no
+/// OUTPUT yet.
+pub fn type_output(oid: i64) -> Option<TextOutput> {
+    built_in_type(oid)?.support.output()
 }
 
 // FIXME(pg-catalog): `lookup_type_name` is the one place that says what a type name written as text is. The names written in a statement do not come here yet: the translator of turso_pg_parser maps them by its own lists (`map_pg_type`, `cast_target_type`, and `BASE_TYPES`, `PSEUDO_TYPES` and `POLYMORPHIC_TYPES` in create_function.rs) and passes a name it does not know on, so `1::nosuchtype` is not refused. `pg_type_oid` of catalog.rs is not a lookup of a written name: it reads the type of a stored column, and knows names of SQLite such as `tinyint`. When casts, column types and function signatures resolve their type names here, those lists go away.
