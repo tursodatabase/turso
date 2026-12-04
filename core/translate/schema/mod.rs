@@ -42,6 +42,7 @@ use crate::translate::expr::{
     bind_self_reference, takes_input_of_type, walk_expr, SelfReference, WalkControl,
 };
 use crate::translate::fkeys::{emit_fk_drop_child_table_check, emit_fk_drop_table_check};
+use crate::translate::index::check_index_key_column_type;
 use crate::translate::plan::{compound_column_affinity, Plan, QueryDestination};
 use crate::translate::select::{emit_select_plan, prepare_select_plan};
 use crate::translate::{ProgramBuilder, ProgramBuilderOpts};
@@ -804,6 +805,16 @@ fn validate(
             for check in &table.check_constraints {
                 let bound = bind(&check.expr, SelfReference::Check)?;
                 check_check_constraint_type(&check.expr, &bound, &table, resolver)?;
+            }
+            // Each UNIQUE and PRIMARY KEY constraint gets an index, so the
+            // dialect checks the types of its columns as in CREATE INDEX.
+            // PostgreSQL makes the indexes after it checks the CHECK
+            // constraints and before it checks the targets of the foreign
+            // keys, so its errors come in that order.
+            for key in table.unique_sets.iter().flat_map(|set| &set.columns) {
+                if let Some((_, column)) = table.get_column(&key.name) {
+                    check_index_key_column_type(column, &table, resolver)?;
+                }
             }
             check_foreign_key_targets(&table, namespace, binder)?;
         }

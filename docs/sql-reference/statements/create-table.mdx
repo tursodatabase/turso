@@ -145,6 +145,8 @@ CREATE TABLE accounts (
 );
 ```
 
+In the PostgreSQL frontend, a `UNIQUE` or `PRIMARY KEY` constraint, of a column or of the table, cannot have a `json` column or a column of a domain over `json`: the statement fails with SQLSTATE `42704`, as in PostgreSQL, because `json` has no default B-tree operator class.
+
 ### DEFAULT
 
 Specifies a default value for the column when an INSERT statement does not provide one.
