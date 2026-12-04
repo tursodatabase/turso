@@ -1,11 +1,10 @@
 //! DROP and ALTER statements on the tables and schemas of a foreign key
 //! between two schemas.
 //!
-//! tursopg refuses `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY` and
-//! `ALTER TABLE ... DROP CONSTRAINT`. Gaps E-10 and E-12 in
-//! `conformance/pg-sqltests/gaps/ddl-catalog.sqltest` are the tests of that.
-//! The one test of E-10 here adds a foreign key over a row without a parent,
-//! which the test there does not do.
+//! tursopg refuses `ALTER TABLE ... DROP CONSTRAINT`. Gap E-12 in
+//! `conformance/pg-sqltests/gaps/ddl-catalog.sqltest` is the test of that.
+//! The test of E-10 here adds a foreign key over a row without a parent,
+//! which the test of E-10 there does not do.
 
 use super::{connect_to_users_and_profiles, connect_with_foreign_keys, rows};
 use crate::common::TempDatabase;
@@ -331,15 +330,8 @@ fn foreign_key_follows_the_child_column_when_it_is_renamed(db: TempDatabase) {
 // E-10: ADD CONSTRAINT FOREIGN KEY
 // The test of E-10 in gaps/ddl-catalog.sqltest adds a foreign key to a table
 // without rows. This test adds it to a table with a row without a parent.
-// tursopg: SQLSTATE 0A000, ALTER TABLE ADD CONSTRAINT is not supported.
-// PostgreSQL: SQLSTATE 23503 with the message
-// insert or update on table "profiles" violates foreign key constraint "profiles_user_id_fkey"
-// and the DETAIL
-// Key (user_id)=(99) is not present in table "users".
 #[turso_macros::test]
-fn gap_e_10_tursopg_returns_wrong_result_add_constraint_foreign_key_over_a_row_without_a_parent(
-    db: TempDatabase,
-) {
+fn gap_e_10_add_constraint_foreign_key_over_a_row_without_a_parent(db: TempDatabase) {
     // GIVEN: users in `auth`, and a `profiles` table in `public` without a
     // foreign key. Profile 11 has user 99, who does not exist.
     let conn = connect_with_foreign_keys(&db);
@@ -360,9 +352,17 @@ fn gap_e_10_tursopg_returns_wrong_result_add_constraint_foreign_key_over_a_row_w
         )
         .unwrap_err();
 
-    // THEN: the statement fails and adds no foreign key. The SQLSTATE is the
-    // one of a statement that is not supported.
-    assert_eq!(error.sqlstate, "0A000");
+    // THEN: the statement fails on the row of user 99 and adds no foreign
+    // key. After that, `profiles` accepts another profile of user 99.
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(
+        error.message,
+        r#"insert or update on table "profiles" violates foreign key constraint "profiles_user_id_fkey""#
+    );
+    assert_eq!(
+        error.detail.as_deref(),
+        Some(r#"Key (user_id)=(99) is not present in table "users"."#)
+    );
     assert_eq!(
         rows(
             &conn,
@@ -370,6 +370,8 @@ fn gap_e_10_tursopg_returns_wrong_result_add_constraint_foreign_key_over_a_row_w
         ),
         "0"
     );
+    conn.execute("INSERT INTO profiles VALUES (12, 99)")
+        .unwrap();
 }
 
 // E-122: ADD COLUMN with REFERENCES
