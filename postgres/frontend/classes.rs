@@ -1031,6 +1031,30 @@ impl Catalog for PostgresCatalog {
                     column.definition.col_name.as_str(),
                 )?;
             }
+            // PostgreSQL names the index of a UNIQUE constraint after the
+            // constraint. A foreign key and a CHECK have no class row.
+            CatalogCmd::AddConstraint(constraint) => {
+                let Some(index) = constraint.automatic_index else {
+                    return Ok(());
+                };
+                let name = constraint
+                    .constraint_name
+                    .expect("the PostgreSQL translator names each constraint that it adds");
+                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
+                    let table_oid = rows.oid_of(constraint.namespace, constraint.name);
+                    rows.new_relation(
+                        program,
+                        NewRelation {
+                            namespace: constraint.namespace,
+                            name,
+                            engine_name: Some(&index.name),
+                            kind: RelationKind::Index,
+                            table: Some(constraint.name),
+                            indexed_table: IndexedTable::Oid(table_oid),
+                        },
+                    )?;
+                }
+            }
             // Column metadata is derived from the schema by the virtual catalog.
             CatalogCmd::AddColumn(column) => {
                 if ctx.database_id == MAIN_DB_ID {
