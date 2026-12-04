@@ -154,10 +154,10 @@ fn procedural_assignment_text(
 }
 
 /// The label of `operand`, a value of the enum type `enum_def`, as text:
-/// `CAST(CAST(operand AS e) AS text)`. NEW of a trigger holds the label of an
-/// enum when the statement gave the value, and the stored id of the label
-/// when it did not. The cast to the enum gives the id of both, and the cast
-/// to text gives the label of the id.
+/// `CAST(CAST(operand AS e) AS text)`. The operand can be a register, which
+/// does not carry its type, so the cast to the enum gives the value its type.
+/// The value is the id of a label, which that cast keeps, and the cast to
+/// text writes the label of the id.
 fn enum_label(operand: &ast::Expr, enum_def: &TypeDef) -> ast::Expr {
     let cast = |expr: ast::Expr, name: &str| ast::Expr::Cast {
         expr: Box::new(expr),
