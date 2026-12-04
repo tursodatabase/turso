@@ -1,9 +1,9 @@
-use crate::alloc::{TursoFromIterator, TursoIteratorExt};
+use crate::alloc::{TursoFromIterator, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
-    AccessStatement, AddColumn, AddConstraint, AlterColumn, CatalogCmd, CmdContext, Dialect,
-    DropColumn, DropColumnInTableForeignKey, ForeignKeyColumnCountCheck, NewOwner, RenameColumn,
-    RenameTable, RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
+    AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, CatalogCmd, CmdContext,
+    Dialect, DropColumn, DropColumnInTableForeignKey, ForeignKeyColumnCountCheck, NewOwner,
+    RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::RelationKind;
@@ -24,9 +24,10 @@ use crate::{
     },
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
-        ConstraintPlacement, ForeignKey, FromDefinitionFlags, Index, Schema, Table,
+        ConstraintPlacement, ForeignKey, FromDefinitionFlags, Index, Schema, Table, UniqueSet,
         EXPR_INDEX_SENTINEL,
     },
+    storage::pager::CreateBTreeFlags,
     translate::{
         collate::key_collation,
         emitter::{emit_check_constraints, gencol::compute_virtual_columns, Resolver},
@@ -36,11 +37,11 @@ use crate::{
             SelfReference, WalkControl,
         },
         expression_index::single_table_column_usage,
-        index::expression_type_ordering,
+        index::{check_index_key_column, expression_type_ordering},
         plan::{ColumnMask, ColumnUsedMask, JoinedTable, Operation, TableReferences},
         trigger::create_trigger_to_sql,
     },
-    util::{normalize_ident, parse_numeric_literal},
+    util::{normalize_ident, parse_numeric_literal, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX},
     vdbe::{
         affinity::Affinity,
         builder::{CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder},
@@ -613,6 +614,7 @@ pub fn translate_alter_table(
                 connection,
                 namespace,
                 btree,
+                &table_indexes,
                 constraint,
                 input,
                 schema_version,
@@ -1935,11 +1937,14 @@ pub fn translate_alter_table(
     Ok(())
 }
 
-/// Translates `ALTER TABLE ... ADD CONSTRAINT` of a CHECK constraint. The
-/// statement checks the rows of the table first: a row that breaks the
-/// constraint fails the statement, and the table does not change. Then
-/// `Insn::AddConstraint` gives the table in the schema the constraints that a
-/// load of the new table SQL reads.
+/// Translates `ALTER TABLE ... ADD CONSTRAINT` of a UNIQUE or
+/// CHECK constraint. The statement checks the rows of the table first: a row
+/// that breaks the constraint fails the statement, and the table does not
+/// change. Then `Insn::AddConstraint` gives the table in the schema the
+/// constraints that a load of the new table SQL reads, and adds the
+/// automatic index of a UNIQUE constraint. ParseSchema of the new schema rows
+/// cannot do this, because the load pairs the automatic indexes of a table
+/// with its UNIQUE constraints only when it reads all of them.
 #[allow(clippy::too_many_arguments)]
 fn translate_add_constraint(
     program: &mut ProgramBuilder,
@@ -1947,15 +1952,29 @@ fn translate_add_constraint(
     connection: &Arc<crate::Connection>,
     namespace: NamespaceRef,
     mut btree: BTreeTable,
+    table_indexes: &[Arc<Index>],
     constraint: ast::NamedTableConstraint,
     input: &str,
     schema_version: u32,
 ) -> Result<()> {
     program.flags.set_checks_existing_rows(true);
     let database_id = namespace.database_id;
+    let mut automatic_index = None;
+    let mut automatic_index_data = None;
     match &constraint.constraint {
         ast::TableConstraint::Unique { .. } => {
-            crate::bail_parse_error!("ALTER TABLE ADD CONSTRAINT UNIQUE is not supported")
+            let set = UniqueSet::from_table_constraint(&constraint)?;
+            let (index, automatic) = emit_unique_index_of_added_set(
+                program,
+                resolver,
+                namespace,
+                &btree,
+                &set,
+                table_indexes,
+            )?;
+            btree.unique_sets.push(set);
+            automatic_index_data = Some((index, automatic.root_reg));
+            automatic_index = Some(automatic);
         }
         ast::TableConstraint::ForeignKey { .. } => {
             crate::bail_parse_error!("ALTER TABLE ADD CONSTRAINT FOREIGN KEY is not supported")
@@ -2040,7 +2059,7 @@ fn translate_add_constraint(
             name: &normalize_ident(btree.name.as_str()),
             table: &btree,
             constraint_name: constraint.name.as_ref().map(|name| name.as_str()),
-            automatic_index: None,
+            automatic_index: automatic_index.as_ref(),
             statement: input,
         }),
     )?;
@@ -2059,10 +2078,120 @@ fn translate_add_constraint(
             unique_sets: loaded.unique_sets,
             foreign_keys: loaded.foreign_keys,
             check_constraints: loaded.check_constraints,
-            automatic_index: None,
+            automatic_index: automatic_index_data,
         }),
     });
     Ok(())
+}
+
+/// The error of ALTER TABLE ADD CONSTRAINT UNIQUE on the columns of another
+/// UNIQUE or PRIMARY KEY constraint of the table. The PostgreSQL frontend
+/// reports it as 0A000.
+pub const REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED: &str = "a UNIQUE constraint with the columns of another UNIQUE or PRIMARY KEY constraint of the table is not supported";
+
+/// Creates the automatic index of the UNIQUE constraint `set` that ALTER
+/// TABLE adds to `table`, and fills it from the rows of the table. Two rows
+/// with the same key fail the statement. Returns the index, without its
+/// root page, and the name and root page register of the index.
+fn emit_unique_index_of_added_set(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    table: &BTreeTable,
+    set: &UniqueSet,
+    table_indexes: &[Arc<Index>],
+) -> Result<(Arc<Index>, AutomaticIndex)> {
+    if !table.has_rowid {
+        crate::bail_parse_error!(
+            "ALTER TABLE ADD CONSTRAINT UNIQUE on a WITHOUT ROWID table is not supported"
+        );
+    }
+    let schema = resolver.schema();
+    let mut columns = crate::alloc::Vec::try_with_capacity_ext(set.columns.len())?;
+    for key in &set.columns {
+        let Some((position, column)) = table.get_column(&key.name) else {
+            crate::bail_parse_error!("no such column: {}", key.name);
+        };
+        let ty = column_type(column, table.is_strict, schema);
+        key_collation(key.collation, &ty, schema)?;
+        // The automatic index is an index like the one of CREATE INDEX, so
+        // it takes the same columns.
+        check_index_key_column(column, &key.name, table, schema)?;
+        columns.try_push((position, key.sort_order))?;
+    }
+    // A load of the table text keeps only the first of two UNIQUE or
+    // PRIMARY KEY constraints with the same columns, so the second one would
+    // lose its index at the next load. Compare with the constraints as the
+    // load reads them: there, a PRIMARY KEY that its type makes the rowid is
+    // still a constraint.
+    let stored_table_name = resolver.mangle_name(namespace, table.name.as_str());
+    let loaded = resolver
+        .catalog
+        .dialect
+        .parse_table_sql(&table.to_sql_as(&stored_table_name), table.root_page)?;
+    if loaded
+        .unique_sets
+        .iter()
+        .any(|other| other.has_same_columns(set))
+    {
+        crate::bail_parse_error!("{REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED}");
+    }
+
+    // SQLite numbers the automatic indexes of a table from 1, in the order
+    // of its UNIQUE and PRIMARY KEY constraints. The new constraint is the
+    // last one, so its index gets the next number.
+    let mangled_table_name = resolver.mangle_name(namespace, &normalize_ident(table.name.as_str()));
+    let mut number = table_indexes
+        .iter()
+        .filter(|index| {
+            index
+                .name
+                .as_str()
+                .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
+        })
+        .count()
+        + 1;
+    let row_name = |number: usize| {
+        format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{stored_table_name}_{number}")
+    };
+    while resolver.with_schema(namespace.database_id, |s| {
+        s.get_object_type(namespace.id, &row_name(number)).is_some()
+    }) {
+        number += 1;
+    }
+
+    let root_reg = program.alloc_register();
+    program.emit_insn(Insn::CreateBtree {
+        db: namespace.database_id,
+        root: root_reg,
+        flags: CreateBTreeFlags::new_index(),
+    });
+    let index = Arc::new(Index::automatic_from_unique(
+        table,
+        (row_name(number), 0),
+        columns,
+        set.conflict_clause,
+        &set.columns,
+        set.constraint_name.clone(),
+    )?);
+    let index_cursor_id = program.alloc_cursor_index(None, &index)?;
+    emit_refill_index(
+        program,
+        resolver,
+        namespace,
+        &Arc::new(table.clone()),
+        &index,
+        index_cursor_id,
+        RegisterOrLiteral::Register(root_reg),
+        None,
+    )?;
+    Ok((
+        index,
+        AutomaticIndex {
+            name: format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{mangled_table_name}_{number}"),
+            root_reg,
+        },
+    ))
 }
 
 /// The CHECK constraints in `constraints`, the definition of `column`.
