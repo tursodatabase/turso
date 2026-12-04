@@ -1,9 +1,9 @@
 use crate::alloc::{TursoFromIterator, TursoIteratorExt};
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
-    AccessStatement, AddColumn, AlterColumn, CatalogCmd, CmdContext, Dialect, DropColumn,
-    DropColumnInTableForeignKey, ForeignKeyColumnCountCheck, NewOwner, RenameColumn, RenameTable,
-    RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
+    AccessStatement, AddColumn, AddConstraint, AlterColumn, CatalogCmd, CmdContext, Dialect,
+    DropColumn, DropColumnInTableForeignKey, ForeignKeyColumnCountCheck, NewOwner, RenameColumn,
+    RenameTable, RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ident::IdentRules;
@@ -11,7 +11,7 @@ use crate::schema::RelationKind;
 use crate::sync::Arc;
 use crate::translate::row_security;
 use crate::types::StrictType;
-use crate::{turso_assert_eq, turso_assert_ne, SymbolTable};
+use crate::{turso_assert, turso_assert_eq, turso_assert_ne, SymbolTable};
 
 use super::{
     index::emit_refill_index,
@@ -45,7 +45,7 @@ use crate::{
     vdbe::{
         affinity::Affinity,
         builder::{CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder},
-        insn::{to_u32, AddColumnData, Cookie, Insn, RegisterOrLiteral},
+        insn::{to_u32, AddColumnData, AddConstraintData, Cookie, Insn, RegisterOrLiteral},
     },
     vtab::VirtualTable,
     LimboError, Numeric, Result, Value, ValueRef,
@@ -609,6 +609,18 @@ pub fn translate_alter_table(
             unreachable!(
                 "OWNER TO and row-level security are translated before the table is resolved"
             )
+        }
+        ast::AlterTableBody::AddConstraint(constraint) => {
+            translate_add_constraint(
+                program,
+                resolver,
+                connection,
+                namespace,
+                btree,
+                constraint,
+                input,
+                schema_version,
+            )?;
         }
         ast::AlterTableBody::DropColumn(column_name) => {
             let column_name = column_name.as_str();
@@ -1937,6 +1949,137 @@ pub fn translate_alter_table(
         }
     };
 
+    Ok(())
+}
+
+/// Translates `ALTER TABLE ... ADD CONSTRAINT` of a CHECK constraint. First,
+/// the statement checks the rows of the table. A row that breaks the constraint
+/// causes an error, and the table does not change. Then `Insn::AddConstraint`
+/// gives the table in the schema the constraints that a load of the new table
+/// SQL reads.
+#[expect(clippy::too_many_arguments)]
+fn translate_add_constraint(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    connection: &Arc<crate::Connection>,
+    namespace: NamespaceRef,
+    mut btree: BTreeTable,
+    constraint: ast::NamedTableConstraint,
+    input: &str,
+    schema_version: u32,
+) -> Result<()> {
+    program.flags.set_checks_existing_rows(true);
+    let database_id = namespace.database_id;
+    match &constraint.constraint {
+        ast::TableConstraint::Unique { .. } => {
+            crate::bail_parse_error!("ALTER TABLE ADD CONSTRAINT UNIQUE is not supported")
+        }
+        ast::TableConstraint::ForeignKey { .. } => {
+            crate::bail_parse_error!("ALTER TABLE ADD CONSTRAINT FOREIGN KEY is not supported")
+        }
+        ast::TableConstraint::Check { expr, source } => {
+            let mut resolved_table = btree.clone();
+            resolved_table.prepare_generated_columns()?;
+            let resolved_table = Arc::new(resolved_table);
+            // As in CREATE TABLE, `bind_self_reference` refuses what a CHECK
+            // cannot have, such as a name that is not a column of the table.
+            let mut bound_expr = expr.as_ref().clone();
+            bind_self_reference(
+                &mut bound_expr,
+                &Table::BTree(resolved_table.clone()),
+                TableInternalId::SELF_TABLE,
+                namespace,
+                SelfReference::Check,
+                resolver,
+            )?;
+            // CREATE TABLE can also compare the types of the two sides of each
+            // comparison in a CHECK of a STRICT table. It does this only if the
+            // dialect asks for it. Only the PostgreSQL translator makes ADD
+            // CONSTRAINT, and the PostgreSQL dialect does not ask for this
+            // check. A dialect that asks for it must add the check here.
+            turso_assert!(
+                !(btree.is_strict
+                    && resolver
+                        .catalog
+                        .dialect
+                        .core_checks_check_constraint_types()),
+                "ADD CHECK does not compare the types in a CHECK of a STRICT table"
+            );
+            let mut check =
+                CheckConstraint::new(constraint.name.as_ref(), expr, source.as_deref(), None);
+            // The constraint is not in the schema yet, so the check of the
+            // rows uses the expression that this statement bound.
+            check.bound = Some(bound_expr);
+            emit_loop_over_table_rows(
+                program,
+                &resolved_table,
+                resolver,
+                database_id,
+                |program, columns, rowid_reg| {
+                    emit_check_of_row(
+                        program,
+                        std::slice::from_ref(&check),
+                        &resolved_table,
+                        columns,
+                        rowid_reg,
+                        resolver,
+                        connection,
+                        namespace,
+                    )
+                },
+            )?;
+            btree.check_constraints.push(check);
+        }
+        // The frontend refuses ADD PRIMARY KEY before core gets the statement.
+        ast::TableConstraint::PrimaryKey { .. } => {
+            crate::bail_parse_error!("ALTER TABLE ADD PRIMARY KEY is not supported")
+        }
+    }
+    // The schema gets the constraints as a load of the new table SQL reads them
+    // (`Schema::handle_schema_row`). Then the schema does not change at the
+    // next load. The load parses the SQL and then resolves the types. When it
+    // resolves the types, it drops the UNIQUE set of a PRIMARY KEY that becomes
+    // the rowid.
+    let stored_table_name = resolver.mangle_name(namespace, btree.name.as_str());
+    let mut loaded = resolver
+        .catalog
+        .dialect
+        .parse_table_sql(&btree.to_sql_as(&stored_table_name), btree.root_page)?;
+    resolver.with_schema(database_id, |schema| {
+        loaded.resolve_types_and_domains(schema)
+    })?;
+
+    let cmd_context = CmdContext::new(connection, resolver, database_id);
+    resolver.catalog.dialect.catalog().emit(
+        program,
+        &cmd_context,
+        &CatalogCmd::AddConstraint(AddConstraint {
+            namespace: namespace.id,
+            name: &btree.name.key(),
+            table: &btree,
+            constraint_name: constraint.name.as_ref().map(|name| name.as_str()),
+            automatic_index: None,
+            statement: input,
+        }),
+    )?;
+    cmd_context.close_sqlite_schema_cursor(program);
+    program.emit_insn(Insn::SetCookie {
+        db: database_id,
+        cookie: Cookie::SchemaVersion,
+        value: schema_version as i32 + 1,
+        p5: 0,
+    });
+    program.emit_insn(Insn::AddConstraint {
+        data: Box::new(AddConstraintData {
+            db: database_id,
+            namespace: namespace.id,
+            table: btree.name.as_str().to_owned(),
+            unique_sets: loaded.unique_sets,
+            foreign_keys: loaded.foreign_keys,
+            check_constraints: loaded.check_constraints,
+            automatic_index: None,
+        }),
+    });
     Ok(())
 }
 
