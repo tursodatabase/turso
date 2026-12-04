@@ -7525,40 +7525,8 @@ pub fn create_table(
                         conflict_clause: *conflict_clause,
                         constraint_name: c.name.as_ref().map(|n| n.as_str().to_owned()),
                     })?;
-                } else if let ast::TableConstraint::Unique {
-                    columns,
-                    conflict_clause,
-                } = &c.constraint
-                {
-                    let mut unique_columns = Vec::try_with_capacity_ext(columns.len())?;
-                    for column in columns {
-                        let (expr, collation) = constraint_column_collation(column.expr.as_ref())?;
-                        let col_name = match expr {
-                            Expr::Id(id) => id.as_str().to_string(),
-                            Expr::Literal(Literal::True) => "true".to_owned(),
-                            Expr::Literal(Literal::False) => "false".to_owned(),
-                            Expr::Literal(Literal::String(value)) => {
-                                value.trim_matches('\'').to_owned()
-                            }
-                            expr => {
-                                bail_parse_error!("unsupported unique key expression: {}", expr)
-                            }
-                        };
-                        unique_columns.try_push(UniqueSetColumn {
-                            name: col_name,
-                            sort_order: column.order.unwrap_or(SortOrder::Asc),
-                            collation,
-                            nulls_order: column.nulls,
-                        })?;
-                    }
-                    let unique_set = UniqueSet {
-                        columns: unique_columns,
-                        is_primary_key: false,
-                        placement: ConstraintPlacement::Table,
-                        conflict_clause: *conflict_clause,
-                        constraint_name: c.name.as_ref().map(|n| n.as_str().to_owned()),
-                    };
-                    unique_sets_constraints.try_push(unique_set)?;
+                } else if let ast::TableConstraint::Unique { .. } = &c.constraint {
+                    unique_sets_constraints.try_push(UniqueSet::from_table_constraint(c)?)?;
                 } else if let ast::TableConstraint::ForeignKey {
                     columns,
                     clause,
@@ -8118,6 +8086,46 @@ fn fk_mismatch_err(child: &str, parent: &str) -> crate::LimboError {
     crate::LimboError::ForeignKeyConstraint(format!(
         "foreign key mismatch - \"{child}\" referencing \"{parent}\""
     ))
+}
+
+impl UniqueSet {
+    /// Builds the set of a table constraint such as `UNIQUE (a, b)`. Used by
+    /// CREATE TABLE and ADD CONSTRAINT.
+    pub fn from_table_constraint(constraint: &ast::NamedTableConstraint) -> Result<Self> {
+        let ast::TableConstraint::Unique {
+            columns,
+            conflict_clause,
+        } = &constraint.constraint
+        else {
+            unreachable!("from_table_constraint called with a constraint that is not UNIQUE");
+        };
+        let mut unique_columns = Vec::try_with_capacity_ext(columns.len())?;
+        for column in columns {
+            let (expr, collation) = constraint_column_collation(column.expr.as_ref())?;
+            let col_name = match expr {
+                Expr::Id(id) => id.as_str().to_string(),
+                Expr::Literal(Literal::True) => "true".to_owned(),
+                Expr::Literal(Literal::False) => "false".to_owned(),
+                Expr::Literal(Literal::String(value)) => value.trim_matches('\'').to_owned(),
+                expr => {
+                    bail_parse_error!("unsupported unique key expression: {}", expr)
+                }
+            };
+            unique_columns.try_push(UniqueSetColumn {
+                name: col_name,
+                sort_order: column.order.unwrap_or(SortOrder::Asc),
+                collation,
+                nulls_order: column.nulls,
+            })?;
+        }
+        Ok(UniqueSet {
+            columns: unique_columns,
+            is_primary_key: false,
+            placement: ConstraintPlacement::Table,
+            conflict_clause: *conflict_clause,
+            constraint_name: constraint.name.as_ref().map(|n| n.as_str().to_owned()),
+        })
+    }
 }
 
 impl ForeignKey {
