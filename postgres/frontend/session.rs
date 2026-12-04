@@ -1877,32 +1877,16 @@ fn create_table_schema_from_search_path(
 
 /// Whether the schema of table `table` already has a table, index, view or
 /// sequence named `name`, which makes PostgreSQL choose another name for a
-/// new index on the table. A table named with a schema is in that schema.
-/// Otherwise the table is looked up in the same order as core does: temp
-/// first, then the namespaces of the search path.
+/// new index on the table.
 fn relation_name_is_taken(
     conn: &Arc<Connection>,
     schema: Option<&str>,
     table: &str,
     name: &str,
 ) -> Result<bool> {
-    let namespaces = relation_lookup_namespaces(conn, schema);
-    let mut taken = false;
-    for namespace in namespaces {
-        let (table_exists, name_exists) = conn.with_schema(namespace.database_id(), |schema| {
-            let ns = namespace.target.id;
-            (
-                schema.get_table(ns, table).is_some() && !schema.is_materialized_view(ns, table),
-                crate::classes::class_catalog(schema)
-                    .is_some_and(|catalog| catalog.name_is_taken(ns, name)),
-            )
-        });
-        taken = name_exists;
-        if table_exists {
-            break;
-        }
-    }
-    Ok(taken)
+    // The statement fails later for a table that does not exist.
+    Ok(table_namespace(conn, schema, table)
+        .is_some_and(|namespace| class_name_is_taken(conn, &namespace, name)))
 }
 
 /// Whether schema `schema` has a table, index, view or sequence named
@@ -1915,6 +1899,28 @@ fn schema_has_relation(conn: &Arc<Connection>, schema: &str, name: &str) -> bool
                 s.relation_kind(namespace.target.id, name).is_some()
             })
         })
+}
+
+/// The namespace of the table `table`. If `schema` names a schema, the table is
+/// in that schema. If not, this function finds the table in the order that core
+/// uses: temp first, then the namespaces of the search path.
+fn table_namespace(conn: &Arc<Connection>, schema: Option<&str>, table: &str) -> Option<Qualifier> {
+    relation_lookup_namespaces(conn, schema)
+        .into_iter()
+        .find(|namespace| {
+            conn.with_schema(namespace.database_id(), |s| {
+                let ns = namespace.target.id;
+                s.get_table(ns, table).is_some() && !s.is_materialized_view(ns, table)
+            })
+        })
+}
+
+/// Whether `namespace` has a table, index, view or sequence named `name`.
+fn class_name_is_taken(conn: &Arc<Connection>, namespace: &Qualifier, name: &str) -> bool {
+    conn.with_schema(namespace.database_id(), |s| {
+        crate::classes::class_catalog(s)
+            .is_some_and(|catalog| catalog.name_is_taken(namespace.target.id, name))
+    })
 }
 
 /// Whether `name`, called with no arguments, resolves to a function that is
