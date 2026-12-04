@@ -447,3 +447,56 @@ test add-foreign-key-over-rows-with-a-parent-or-a-null-key {
 expect {
     2
 }
+
+test add-constraint-rows-match-create-table {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE a (id int, pid int, s text,
+        CONSTRAINT a_u UNIQUE (s),
+        CONSTRAINT a_f FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE,
+        CONSTRAINT a_c CHECK (s <> ''));
+    CREATE TABLE b (id int, pid int, s text);
+    ALTER TABLE b ADD CONSTRAINT b_u UNIQUE (s);
+    ALTER TABLE b ADD CONSTRAINT b_f FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE;
+    ALTER TABLE b ADD CONSTRAINT b_c CHECK (s <> '');
+    SELECT c.relname, k.contype, k.condeferrable, k.condeferred, k.convalidated,
+        k.conislocal, k.coninhcount, pg_get_constraintdef(k.oid)
+    FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid
+    WHERE c.relname IN ('a', 'b') AND k.contype <> 'n' ORDER BY k.contype, c.relname;
+}
+expect {
+    a|c|f|f|t|t|0|CHECK ((s <> ''::text))
+    b|c|f|f|t|t|0|CHECK ((s <> ''::text))
+    a|f|f|f|t|t|0|FOREIGN KEY (pid) REFERENCES p(id) ON DELETE CASCADE
+    b|f|f|f|t|t|0|FOREIGN KEY (pid) REFERENCES p(id) ON DELETE CASCADE
+    a|u|f|f|t|t|0|UNIQUE (s)
+    b|u|f|f|t|t|0|UNIQUE (s)
+}
+
+@setup items
+test add-constraint-is-undone-by-rollback {
+    BEGIN;
+    ALTER TABLE items ADD CHECK (qty > 0);
+    ALTER TABLE items ADD UNIQUE (code);
+    ROLLBACK;
+    INSERT INTO items VALUES (3, 'a', 0);
+    SELECT count(*) FROM pg_constraint WHERE conrelid = 'items'::regclass AND contype IN ('c', 'u');
+}
+expect {
+    0
+}
+
+test add-constraint-to-a-view {
+    CREATE TABLE t (id int);
+    CREATE VIEW v AS SELECT id FROM t;
+    ALTER TABLE v ADD CHECK (id > 0);
+}
+@sqlstate 42809
+expect error {ALTER action ADD CONSTRAINT cannot be performed on relation "v"}
+@sqlstate 42809
+expect @tursopg error {"v" is not a table}
+
+test add-constraint-to-a-missing-table {
+    ALTER TABLE nosuch ADD CHECK (id > 0);
+}
+@sqlstate 42P01
+expect error {}
