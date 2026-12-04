@@ -7145,7 +7145,12 @@ impl BTreeTable {
 /// Appends `parent(cols) [actions]`: the part after `REFERENCES` that a
 /// column constraint and a table constraint of a foreign key share.
 fn push_foreign_key_clause(sql: &mut String, fk: &ForeignKey) {
-    sql.push_str(&quote_ident(fk.parent_table.as_str()));
+    // The foreign key keeps the name of the parent without its namespace,
+    // and a load of the SQL finds the namespace in the name again.
+    sql.push_str(&quote_ident(&mangle_name(
+        fk.parent_namespace,
+        fk.parent_table.as_str(),
+    )));
     if !fk.parent_columns.is_empty() {
         sql.push('(');
         for (i, col) in fk.parent_columns.iter().enumerate() {
