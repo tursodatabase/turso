@@ -71,6 +71,23 @@ type ScalarFunctionCheck = Box<dyn Fn(&str) -> bool>;
 /// `pg_type` is 0.
 type TypeTakesNoModifierCheck = Box<dyn Fn(&str) -> bool>;
 
+/// What the schema of a table, by the schema's name if the statement gives
+/// one and the table's name, uses a name for.
+type ConstraintNameCheck = Box<dyn Fn(Option<&str>, &str, &str) -> NameUse>;
+
+/// What the schema of a table already uses a name for. ALTER TABLE ADD
+/// CONSTRAINT asks this to choose the name of a new constraint of the table,
+/// or to refuse the name that the statement gives.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NameUse {
+    /// A table, index, view or sequence of the schema has the name.
+    pub relation: bool,
+    /// A constraint of a table of the schema has the name.
+    pub constraint: bool,
+    /// A constraint of the table itself has the name.
+    pub constraint_of_table: bool,
+}
+
 /// Translates a PostgreSQL query into Turso's AST
 #[derive(Default)]
 pub struct PostgreSQLTranslator {
@@ -88,6 +105,8 @@ pub struct PostgreSQLTranslator {
     generation_expression_table: std::cell::RefCell<Option<String>>,
     /// Generated columns already present in the table, used for ADD COLUMN validation.
     existing_generated_columns: Vec<String>,
+    /// None when nothing is known about the schema, as in tests.
+    constraint_name_use: Option<ConstraintNameCheck>,
 }
 
 impl PostgreSQLTranslator {
@@ -173,6 +192,17 @@ impl PostgreSQLTranslator {
     /// Translate an `ALTER TABLE ... ADD COLUMN` of a table with these generated columns.
     pub fn with_existing_generated_columns(mut self, columns: Vec<String>) -> Self {
         self.existing_generated_columns = columns;
+        self
+    }
+
+    /// A translator that chooses and checks the name of a constraint that
+    /// ALTER TABLE ADD CONSTRAINT adds, asking `name_use(schema, table,
+    /// name)` what the schema of the table uses `name` for.
+    pub fn with_constraint_name_check(
+        mut self,
+        name_use: impl Fn(Option<&str>, &str, &str) -> NameUse + 'static,
+    ) -> Self {
+        self.constraint_name_use = Some(Box::new(name_use));
         self
     }
 
