@@ -410,6 +410,8 @@ fn emit_column_constraints_validation(
     })?;
 
     let resolved_table = Arc::new(resolved_table);
+    let check_constraints =
+        bind_column_checks(&resolved_table, check_constraints, namespace, resolver)?;
     emit_loop_over_table_rows(
         program,
         &resolved_table,
@@ -459,47 +461,15 @@ fn emit_column_constraints_validation(
             }
 
             if !check_constraints.is_empty() {
-                let table = Table::BTree(resolved_table.clone());
-                let table_references = TableReferences::new(
-                    vec![JoinedTable {
-                        op: Operation::default_scan_for(&table),
-                        unmatched_right_rows_plan: None,
-                        table,
-                        identifier: resolved_table.name.key(),
-                        has_alias: false,
-                        internal_id: program.table_reference_counter.next(),
-                        join_info: None,
-                        col_used_mask: ColumnUsedMask::default(),
-                        column_use_counts: Vec::new(),
-                        expression_index_usages: Vec::new(),
-                        namespace,
-                        indexed: None,
-                        plan_estimate: None,
-                        row_filter: None,
-                    }],
-                    vec![],
-                );
-                let check_constraints =
-                    bind_column_checks(&resolved_table, check_constraints, namespace, resolver)?;
-                let mut check_resolver = resolver.fork();
-                let skip_row_label = program.allocate_label();
-                let check_halt_on_error = program.constraint_halt_on_error(ast::ResolveType::Abort);
-                emit_check_constraints(
+                emit_check_of_row(
                     program,
                     &check_constraints,
-                    &mut check_resolver,
                     &resolved_table,
+                    dml_ctx,
                     rowid_reg,
-                    resolved_table
-                        .columns()
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, col)| (col, dml_ctx.to_column_reg(idx))),
+                    resolver,
                     connection,
-                    ast::ResolveType::Abort,
-                    check_halt_on_error,
-                    skip_row_label,
-                    &table_references,
+                    namespace,
                 )?;
             }
 
@@ -2092,6 +2062,62 @@ fn emit_loop_over_table_rows(
 
     program.preassign_label_to_next_insn(skip_label);
     Ok(())
+}
+
+/// Emits the CHECK constraints `checks` of `table` for one row. `columns` gives
+/// the registers of the columns of the row. A CHECK that fails stops the
+/// statement, as for an INSERT with ABORT.
+#[expect(clippy::too_many_arguments)]
+fn emit_check_of_row(
+    program: &mut ProgramBuilder,
+    checks: &[CheckConstraint],
+    table: &Arc<BTreeTable>,
+    columns: &DmlColumnContext,
+    rowid_reg: usize,
+    resolver: &Resolver,
+    connection: &Arc<crate::Connection>,
+    namespace: NamespaceRef,
+) -> Result<()> {
+    let joined_table = Table::BTree(table.clone());
+    let table_references = TableReferences::new(
+        vec![JoinedTable {
+            op: Operation::default_scan_for(&joined_table),
+            unmatched_right_rows_plan: None,
+            table: joined_table,
+            identifier: table.name.key(),
+            has_alias: false,
+            internal_id: program.table_reference_counter.next(),
+            join_info: None,
+            col_used_mask: ColumnUsedMask::default(),
+            column_use_counts: Vec::new(),
+            expression_index_usages: Vec::new(),
+            namespace,
+            indexed: None,
+            plan_estimate: None,
+            row_filter: None,
+        }],
+        vec![],
+    );
+    let mut check_resolver = resolver.fork();
+    let skip_row_label = program.allocate_label();
+    let check_halt_on_error = program.constraint_halt_on_error(ast::ResolveType::Abort);
+    emit_check_constraints(
+        program,
+        checks,
+        &mut check_resolver,
+        table,
+        rowid_reg,
+        table
+            .columns()
+            .iter()
+            .enumerate()
+            .map(|(idx, col)| (col, columns.to_column_reg(idx))),
+        connection,
+        ast::ResolveType::Abort,
+        check_halt_on_error,
+        skip_row_label,
+        &table_references,
+    )
 }
 
 /// Whether the dialect's cast on assignment changes the DEFAULT of `column`
