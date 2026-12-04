@@ -1370,9 +1370,14 @@ pub(crate) fn bind_sequence_names_in_stored_expressions(
             | ast::AlterTableBody::AlterColumn { new: column, .. } => {
                 bind_sequence_names_in_column_constraints(&mut column.constraints, resolver)
             }
+            ast::AlterTableBody::AddConstraint(ast::NamedTableConstraint {
+                constraint: ast::TableConstraint::Check { expr, .. },
+                ..
+            }) => bind_sequence_names(expr, resolver),
             ast::AlterTableBody::RenameTo(_)
             | ast::AlterTableBody::RenameColumn { .. }
             | ast::AlterTableBody::DropColumn(_)
+            | ast::AlterTableBody::AddConstraint(_)
             | ast::AlterTableBody::OwnerTo { .. }
             | ast::AlterTableBody::EnableRowSecurity
             | ast::AlterTableBody::DisableRowSecurity => Ok(false),
