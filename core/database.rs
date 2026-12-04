@@ -2441,9 +2441,10 @@ impl Database {
                     };
 
                     // A WAL never belongs to a database file with zero pages:
-                    // `Pager::allocate_page1` fsyncs page 1 to the main file
-                    // before any commit can fsync WAL frames, so no crash of
-                    // ours leaves frames next to an empty database file. When
+                    // `Pager::allocate_page1` and `Pager::maybe_sync_page1`
+                    // fsync page 1 to the main file before any commit can
+                    // fsync WAL frames, so no crash of ours leaves frames next
+                    // to an empty database file. When
                     // that pair shows up anyway, the database file was deleted
                     // (a common way to reset a database is to remove the `.db`
                     // and forget the `-wal`) or the image predates the page-1

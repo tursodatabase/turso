@@ -22,20 +22,23 @@
 //!   files keep only their durable bytes — also a legal outcome, because
 //!   the kernel may write back some dirty pages while others never reach
 //!   the platter.
+//! - Failed fsync: arm it with [`UnreliableIo::fail_next_sync`]. As on Linux,
+//!   the writes that the fsync covers never become durable, but reads still
+//!   see them.
 //!
 //! To reopen a database on a materialized post-crash image, write each
 //! file's bytes to disk and open with the regular platform IO.
 //! [`UnreliableIo::crash_now_and_recover`] does this for the strictest outcome.
 //!
-//! Other kinds of storage misbehavior tests need — injected write or fsync
-//! errors, reordered writeback — belong in this module too.
+//! Other kinds of storage misbehavior tests need — injected write errors,
+//! reordered writeback — belong in this module too.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use turso_core::{
-    io::FileSyncType, Buffer, Clock, Completion, ConnectOpts, Connection, Database, File,
-    MonotonicInstant, OpenFlags, PlatformIO, SessionRole, WallClockInstant, IO,
+    io::FileSyncType, Buffer, Clock, Completion, CompletionError, ConnectOpts, Connection,
+    Database, File, MonotonicInstant, OpenFlags, PlatformIO, SessionRole, WallClockInstant, IO,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -94,6 +97,8 @@ struct UnreliableIoState {
     /// simulated power-loss point.
     armed_path: Mutex<Option<String>>,
     snapshot: Mutex<Option<CrashSnapshot>>,
+    /// The file whose next fsync fails. See [`UnreliableIo::fail_next_sync`].
+    failing_sync_path: Mutex<Option<String>>,
 }
 
 impl UnreliableIoState {
@@ -151,8 +156,16 @@ impl UnreliableIo {
                 files: Mutex::new(HashMap::new()),
                 armed_path: Mutex::new(None),
                 snapshot: Mutex::new(None),
+                failing_sync_path: Mutex::new(None),
             }),
         }
+    }
+
+    /// Makes the next fsync of `path` fail, as it fails on Linux. Linux then
+    /// marks the dirty pages of the file clean. So the writes since the last
+    /// successful fsync never become durable, but reads still see them.
+    pub fn fail_next_sync(&self, path: &str) {
+        *self.state.failing_sync_path.lock().unwrap() = Some(path.to_string());
     }
 
     /// Settle: pretend everything written so far reached stable storage
@@ -349,6 +362,22 @@ impl File for UnreliableFile {
     }
 
     fn sync(&self, c: Completion, sync_type: FileSyncType) -> turso_core::Result<Completion> {
+        let fail_here = {
+            let mut failing = self.state.failing_sync_path.lock().unwrap();
+            let fail_here = failing.as_deref() == Some(self.path.as_str());
+            if fail_here {
+                *failing = None;
+            }
+            fail_here
+        };
+        if fail_here {
+            self.shadow.lock().unwrap().unsynced.clear();
+            c.error(CompletionError::IOError(
+                std::io::ErrorKind::Other,
+                "unreliable_io: injected fsync failure",
+            ));
+            return Ok(c);
+        }
         // Simulated power loss: crash while the armed file's fsync is in
         // flight, i.e. after its writes were submitted but before any of them
         // were made durable.

@@ -6,6 +6,8 @@ use turso_core::sync::Arc;
 use turso_core::*;
 use turso_sqlite::SqliteDialect;
 
+use crate::queued_io::{QueuedIo, QueuedIoOpKind};
+
 #[cfg(all(target_os = "windows", feature = "win_iocp"))]
 use turso_core::WindowsIOCP;
 
@@ -33,6 +35,10 @@ const MULTIPROCESS_SHM_SCHEMA_CHILD_TEST: &str =
     "multiprocess::multiprocess_shm_schema_child_process";
 const MULTIPROCESS_SHM_DB_FILE_READER_CHILD_TEST: &str =
     "multiprocess::multiprocess_shm_db_file_reader_child_process";
+const MULTIPROCESS_CREATE_TABLE_WITHOUT_CHECKPOINT_CHILD_TEST: &str =
+    "multiprocess::multiprocess_create_table_without_checkpoint_child_process";
+const MULTIPROCESS_PASSIVE_CHECKPOINT_CHILD_TEST: &str =
+    "multiprocess::multiprocess_passive_checkpoint_child_process";
 
 fn multiprocess_test_io() -> Arc<dyn IO> {
     #[cfg(all(target_os = "windows", feature = "win_iocp"))]
@@ -2156,6 +2162,108 @@ fn checkpoints_and_reads_stay_correct_while_a_reader_holds_a_late_wal_frame() {
     );
 }
 
+/// A checkpoint in another process does not run while a first write writes
+/// page 1 again. Otherwise the checkpoint can copy the newer page 1 from the
+/// WAL to the database file, and then the write puts the old page 1 back over
+/// it. `test_checkpoint_does_not_run_during_the_new_write_of_page1` tests the
+/// same case in one process.
+#[test]
+fn multiprocess_checkpoint_does_not_run_during_the_new_write_of_page1() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("page1-checkpoint.db");
+    let db_path_str = db_path.to_str().unwrap();
+    // Page 1 in the WAL has table test. Page 1 in the database file does not.
+    run_child_process(
+        MULTIPROCESS_CREATE_TABLE_WITHOUT_CHECKPOINT_CHILD_TEST,
+        db_path_str,
+        &[],
+    );
+
+    // QueuedIo runs a request only when the test steps it. This lets the test
+    // stop the write of page 1 before it reaches the file.
+    let queued = Arc::new(QueuedIo::new_with_io(multiprocess_test_io()));
+    let db = open_multiprocess_db(queued.clone(), db_path_str).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let mut insert = conn
+        .prepare("insert into test(value) values ('d')")
+        .unwrap();
+    // `step` runs the next request, or waits for the inner IO when no request
+    // is queued. Some inner IOs, such as IOCP on Windows, finish a request
+    // only when they are polled.
+    loop {
+        assert!(matches!(insert.step().unwrap(), StepResult::IO));
+        let next = queued.pending_events().into_iter().next();
+        if next.is_some_and(|next| next.kind == QueuedIoOpKind::Pwrite && next.path == db_path_str)
+        {
+            break;
+        }
+        queued.step().unwrap();
+    }
+    run_child_process(MULTIPROCESS_PASSIVE_CHECKPOINT_CHILD_TEST, db_path_str, &[]);
+    loop {
+        match insert.step().unwrap() {
+            StepResult::IO => {
+                queued.step().unwrap();
+            }
+            StepResult::Done => break,
+            result => panic!("unexpected insert result: {result:?}"),
+        }
+    }
+    drop(insert);
+    // After a truncate, the next process reads page 1 from the database file.
+    run_checkpoint(
+        &conn,
+        CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        },
+    );
+    run_child_process(
+        MULTIPROCESS_SHM_COUNT_CHILD_TEST,
+        db_path_str,
+        &[("TURSO_MULTIPROCESS_EXPECTED_COUNT", "4")],
+    );
+}
+
+/// Creates table `test` with 3 rows. The process ends without a close, so no
+/// checkpoint copies page 1 to the database file.
+#[test]
+fn multiprocess_create_table_without_checkpoint_child_process() {
+    let Some(db_path) = std::env::var_os("TURSO_MULTIPROCESS_DB_PATH") else {
+        return;
+    };
+
+    let db = open_multiprocess_db(multiprocess_test_io(), db_path.to_str().unwrap()).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("create table test(id integer primary key, value text)")
+        .unwrap();
+    conn.execute("insert into test(value) values ('a'), ('b'), ('c')")
+        .unwrap();
+}
+
+/// Runs a passive checkpoint. `Busy` is a valid result, because another
+/// process can hold the checkpoint lock.
+#[test]
+fn multiprocess_passive_checkpoint_child_process() {
+    let Some(db_path) = std::env::var_os("TURSO_MULTIPROCESS_DB_PATH") else {
+        return;
+    };
+
+    let db = open_multiprocess_db(multiprocess_test_io(), db_path.to_str().unwrap()).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    match conn.checkpoint(CheckpointMode::Passive {
+        upper_bound_inclusive: None,
+    }) {
+        Ok(_) | Err(LimboError::Busy) => {}
+        Err(err) => panic!("unexpected checkpoint error: {err:?}"),
+    }
+}
+
 fn coordination_open_mode(db: &Database) -> Option<SharedWalCoordinationOpenTelemetryMode> {
     db.shared_wal_open_telemetry()
         .unwrap()
@@ -2216,4 +2324,23 @@ fn wait_for_file(path: &std::path::Path) {
         std::thread::sleep(Duration::from_millis(10));
     }
     panic!("timed out waiting for {}", path.display());
+}
+
+/// Runs the child test `test_name` in a new process on the database at
+/// `db_path`, and asserts that it passes.
+fn run_child_process(test_name: &str, db_path: &str, envs: &[(&str, &str)]) {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .arg(test_name)
+        .arg("--exact")
+        .arg("--nocapture")
+        .env("TURSO_MULTIPROCESS_DB_PATH", db_path)
+        .envs(envs.iter().copied())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child process {test_name} failed: stdout={}; stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

@@ -310,6 +310,16 @@ impl IO for QueuedIo {
         self.inner.remove_file(path)
     }
 
+    fn supports_shared_wal_coordination(&self) -> bool {
+        self.inner.supports_shared_wal_coordination()
+    }
+
+    /// Opens the coordination file of a multiprocess WAL in the inner IO. Its
+    /// locks and its memory map do not go through the queue.
+    fn open_shared_wal_file(&self, path: &str) -> turso_core::Result<Arc<dyn File>> {
+        self.inner.open_shared_wal_file(path)
+    }
+
     fn step(&self) -> turso_core::Result<()> {
         if self.dispatch(0, false)?.is_none() && self.has_underlying_completions() {
             self.step_underlying()?;
