@@ -178,6 +178,79 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
+# E-126: ADD CONSTRAINT PRIMARY KEY
+@compat-gap "syntax:alter-table"
+test add-constraint-primary-key {
+    CREATE TABLE t (id int, s text);
+    ALTER TABLE t ADD CONSTRAINT t_pkey PRIMARY KEY (id);
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-127: ADD CONSTRAINT ... NOT VALID
+@setup t_id_s_with_rows
+@compat-gap "syntax:alter-table"
+test add-constraint-check-not-valid {
+    ALTER TABLE t ADD CONSTRAINT t_s_check CHECK (s <> 'a') NOT VALID;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-128: ADD CONSTRAINT EXCLUDE
+@setup t_id_s_with_rows
+@compat-gap "syntax:alter-table"
+test add-constraint-exclude {
+    ALTER TABLE t ADD CONSTRAINT t_s_excl EXCLUDE USING btree (s WITH =);
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-129: ADD CONSTRAINT UNIQUE USING INDEX
+@setup t_id_s_with_rows
+@compat-gap "syntax:alter-table"
+test add-constraint-unique-using-index {
+    CREATE UNIQUE INDEX t_s_idx ON t (s);
+    ALTER TABLE t ADD CONSTRAINT t_s_key UNIQUE USING INDEX t_s_idx;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-130: ADD CONSTRAINT UNIQUE on the columns of another UNIQUE constraint
+@setup t_id_s_with_rows
+@compat-gap "syntax:alter-table"
+test add-constraint-unique-on-the-columns-of-another-unique-constraint {
+    ALTER TABLE t ADD UNIQUE (s);
+    ALTER TABLE t ADD UNIQUE (s);
+    SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'u' ORDER BY conname;
+}
+expect {
+    t_s_key
+    t_s_key1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-130: ADD CONSTRAINT UNIQUE on the column of an int PRIMARY KEY
+@setup t_id_s_with_rows
+@compat-gap "syntax:alter-table"
+test add-constraint-unique-on-the-column-of-the-primary-key {
+    ALTER TABLE t ADD UNIQUE (id);
+    SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'u';
+}
+expect {
+    t_id_key
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
 # E-13: ALTER TABLE RENAME TO
 @setup t_id_s_with_rows
 test alter-table-rename-to {
