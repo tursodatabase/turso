@@ -960,7 +960,7 @@ pub(super) fn compile_insert(
     if let Some(type_check_table) = &maybe_type_check_table {
         if !program.flags.writes_stored_values() {
             // Encode values for columns with custom types.
-            emit_custom_type_encode(program, resolver, &insertion, &ctx.table.name.key())?;
+            emit_custom_type_encode(program, resolver, &insertion, ctx.table)?;
             if let BoundRowid::Alias {
                 column_index,
                 resolved_type: Some(ty),
@@ -4876,14 +4876,9 @@ fn emit_custom_type_encode(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     insertion: &Insertion,
-    table_name: &str,
+    table: &BTreeTable,
 ) -> Result<()> {
-    let columns: Vec<_> = insertion
-        .col_mappings
-        .iter()
-        .map(|m| m.column.clone())
-        .collect();
-    let layout = ColumnLayout::from_columns(resolver.schema().ident_rules(), &columns)?;
+    let columns = table.columns();
     let stored_columns = ColumnMask::try_from_iter(
         columns
             .iter()
@@ -4894,11 +4889,11 @@ fn emit_custom_type_encode(
     crate::translate::expr::emit_custom_type_encode_columns(
         program,
         resolver,
-        &columns,
+        columns,
         insertion.first_col_register(),
         Some(&stored_columns),
-        table_name,
-        &layout,
+        &table.name.key(),
+        &table.column_layout()?,
     )?;
     Ok(())
 }
