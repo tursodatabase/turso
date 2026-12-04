@@ -5,10 +5,10 @@ use super::members::{
     emit_member_key, member_columns_width, MemberTable,
 };
 use super::operator_table_and_index;
-use super::output::{DeltaSource, EmittedNodeOutput, NodeOutputContract};
-use super::plan::{tracks_distinct_values, uses_multiset, OperatorStateDef};
+use super::output::{DeltaSource, EmittedNodeOutput, MaintenanceNode};
+use super::plan::{tracks_distinct_values, uses_multiset};
 use super::stream::{
-    btree_arrangement, emit_operator_rowid_delta, open_ephemeral_delta, synthesized_view_table,
+    btree_arrangement, emit_operator_rowid_delta, synthesized_view_table,
     ArrangementIdentityColumn, DeltaIdentity, EphemeralDelta,
 };
 use super::MaintenanceInput;
@@ -36,8 +36,7 @@ use crate::{LimboError, Result};
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_group_aggregate(
     program: &mut ProgramBuilder,
-    view_name: &str,
-    node_id: dag::NodeId,
+    node: MaintenanceNode,
     channel: &EphemeralDelta,
     group_exprs: &[ast::Expr],
     group_keys: &[dag::KeyColumn],
@@ -45,26 +44,18 @@ pub(super) fn emit_group_aggregate(
     multiset_keys: &[Option<dag::KeyColumn>],
     scalar: bool,
     input: MaintenanceInput,
-    output_contract: &NodeOutputContract,
-    operator_state: &OperatorStateDef,
     schema: &Schema,
     resolver: &mut Resolver<'_>,
 ) -> Result<EmittedNodeOutput> {
-    let output = open_ephemeral_delta(
-        program,
-        &format!("{view_name}_aggregate_delta_{node_id}"),
-        output_contract.schema.as_ref().clone(),
-        output_contract.emitted_identity,
-        output_contract.binding_rowids.clone(),
-    )?;
+    let output = node.open_emitted_delta(program, "aggregate")?;
     let channel = consolidate_delta(
         program,
-        &format!("{view_name}_aggregate_input_{node_id}"),
+        &format!("{}_aggregate_input_{}", node.view_name, node.id()),
         channel,
     )?;
     emit_group_aggregate_rows(
         program,
-        view_name,
+        node,
         &channel,
         group_exprs,
         group_keys,
@@ -73,12 +64,11 @@ pub(super) fn emit_group_aggregate(
         scalar,
         &output,
         input,
-        operator_state,
         schema,
         resolver,
     )?;
 
-    let state_table_name = operator_state.state_table_name()?;
+    let state_table_name = node.state.state_table_name()?;
     let state_table = schema
         .get_btree_table(NamespaceId::ROOT, state_table_name)
         .ok_or_else(|| {
@@ -88,24 +78,24 @@ pub(super) fn emit_group_aggregate(
         })?;
     let value_columns = (0..group_exprs.len() + aggregates.len()).collect();
     EmittedNodeOutput::new(
-        node_id,
+        node.id(),
         DeltaSource::Ephemeral(output),
         Some(btree_arrangement(
             state_table,
             DeltaIdentity::OperatorRowid,
             vec![ArrangementIdentityColumn::RowId],
-            vec![None; output_contract.schema.bindings.len()],
+            vec![None; node.output().schema.bindings.len()],
             value_columns,
             None,
         )),
-        output_contract,
+        node.output(),
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_group_aggregate_rows(
     program: &mut ProgramBuilder,
-    view_name: &str,
+    node: MaintenanceNode,
     channel: &ConsolidatedDelta,
     group_exprs: &[ast::Expr],
     group_keys: &[dag::KeyColumn],
@@ -114,10 +104,11 @@ fn emit_group_aggregate_rows(
     scalar: bool,
     output: &EphemeralDelta,
     input: MaintenanceInput,
-    operator_state: &OperatorStateDef,
     schema: &Schema,
     resolver: &mut Resolver<'_>,
 ) -> Result<()> {
+    let view_name = node.view_name;
+    let operator_state = node.state;
     let num_view_columns = output.width;
     turso_assert!(
         num_view_columns == group_exprs.len() + aggregates.len()

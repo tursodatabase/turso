@@ -4,11 +4,8 @@ use super::members::{
     member_columns_width, MemberTable,
 };
 use super::operator_table_and_index;
-use super::output::{EmittedNodeOutput, NodeOutputContract};
-use super::plan::OperatorStateDef;
-use super::stream::{
-    emit_operator_rowid_delta, open_ephemeral_delta, DeltaIdentity, EphemeralDelta,
-};
+use super::output::{EmittedNodeOutput, MaintenanceNode};
+use super::stream::{emit_operator_rowid_delta, DeltaIdentity, EphemeralDelta};
 use crate::ast;
 use crate::incremental::dag;
 use crate::schema::Schema;
@@ -24,17 +21,13 @@ use crate::{LimboError, Result};
 ///
 /// Pure UNION ALL is a stateless identity-namespacing map. Any deduplicating
 /// prefix owns the content and append integrals declared for this node.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_set_op(
     program: &mut ProgramBuilder,
-    view_name: &str,
-    node_id: dag::NodeId,
+    node: MaintenanceNode,
     inputs: &[EphemeralDelta],
     operators: &[ast::CompoundOperator],
     prefix_len: usize,
     key_columns: &[dag::KeyColumn],
-    output_contract: &NodeOutputContract,
-    operator_state: &OperatorStateDef,
     schema: &Schema,
 ) -> Result<EmittedNodeOutput> {
     let output = if prefix_len == 0 {
@@ -46,56 +39,41 @@ pub(super) fn emit_set_op(
                 "stateless set-op has a deduplicating operator".to_string(),
             ));
         }
-        emit_union_all_delta(program, view_name, node_id, inputs, output_contract)?
+        emit_union_all_delta(program, node, inputs)?
     } else {
-        let output = open_ephemeral_delta(
-            program,
-            &format!("{view_name}_set_op_delta_{node_id}"),
-            output_contract.schema.as_ref().clone(),
-            output_contract.emitted_identity,
-            output_contract.binding_rowids.clone(),
-        )?;
+        let output = node.open_emitted_delta(program, "set_op")?;
         let inputs = inputs
             .iter()
             .enumerate()
             .map(|(branch, input)| {
                 consolidate_delta(
                     program,
-                    &format!("{view_name}_set_op_input_{node_id}_{branch}"),
+                    &format!("{}_set_op_input_{}_{branch}", node.view_name, node.id()),
                     input,
                 )
             })
             .collect::<Result<Vec<_>>>()?;
         emit_deduplicating_set_op(
             program,
-            view_name,
+            node,
             &inputs,
             operators,
             prefix_len,
             key_columns,
             &output,
-            operator_state,
             schema,
         )?;
         output
     };
-    EmittedNodeOutput::from_ephemeral(node_id, output, output_contract)
+    node.emitted(output)
 }
 
 fn emit_union_all_delta(
     program: &mut ProgramBuilder,
-    view_name: &str,
-    node_id: dag::NodeId,
+    node: MaintenanceNode,
     inputs: &[EphemeralDelta],
-    output_contract: &NodeOutputContract,
 ) -> Result<EphemeralDelta> {
-    let output = open_ephemeral_delta(
-        program,
-        &format!("{view_name}_union_all_delta_{node_id}"),
-        output_contract.schema.as_ref().clone(),
-        output_contract.emitted_identity,
-        output_contract.binding_rowids.clone(),
-    )?;
+    let output = node.open_emitted_delta(program, "union_all")?;
     for (branch, input) in inputs.iter().enumerate() {
         append_union_all_branch(program, branch, input, &output)?;
     }
@@ -289,15 +267,16 @@ fn emit_split_view_rowid(
 #[allow(clippy::too_many_arguments)]
 fn emit_deduplicating_set_op(
     program: &mut ProgramBuilder,
-    view_name: &str,
+    node: MaintenanceNode,
     branch_streams: &[ConsolidatedDelta],
     operators: &[ast::CompoundOperator],
     prefix_len: usize,
     key_columns: &[dag::KeyColumn],
     output: &EphemeralDelta,
-    operator_state: &OperatorStateDef,
     schema: &Schema,
 ) -> Result<()> {
+    let view_name = node.view_name;
+    let operator_state = node.state;
     let n_branches = branch_streams.len();
     let num_view_columns = output.width;
     turso_assert!(
