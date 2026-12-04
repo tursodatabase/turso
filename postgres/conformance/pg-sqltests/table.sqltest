@@ -306,6 +306,18 @@ expect {
     1|2|3
 }
 
+test table-check-of-a-text-value {
+    CREATE TABLE t (s text, CHECK (s));
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type text}
+
+test table-column-check-of-an-integer-value {
+    CREATE TABLE t (i int CHECK (i));
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type integer}
+
 test table-delete-row-with-numeric-expression-index {
     CREATE TABLE prices (id int PRIMARY KEY, val numeric(10,2));
     CREATE INDEX prices_doubled ON prices ((val * 2));
