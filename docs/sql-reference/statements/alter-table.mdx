@@ -290,7 +290,7 @@ Before the constraint is added, the rows of the table are checked. If a row viol
 
 A constraint without a name gets the name that PostgreSQL gives it: `<table>_<columns>_key` for `UNIQUE`, `<table>_<columns>_fkey` for `FOREIGN KEY`, and `<table>_<column>_check` for a `CHECK` constraint that uses one column (`<table>_check` for other `CHECK` constraints). If the schema already uses the name, a number is added to it, as in `t_s_key1`. The name is chosen when the statement is prepared, so a prepared statement that runs again keeps that name, and its second run fails with SQLSTATE `42710`, where PostgreSQL chooses the next free name. The index of a `UNIQUE` constraint gets the name of the constraint. `pg_constraint` and `pg_get_constraintdef` show the new constraint as they show a constraint of `CREATE TABLE`.
 
-A `UNIQUE` constraint takes the columns that `CREATE INDEX` takes, so a `jsonb` column fails with SQLSTATE `42601`, as in `CREATE INDEX`. PostgreSQL accepts a `jsonb` column.
+A `UNIQUE` constraint takes the columns that `CREATE INDEX` takes, so a `jsonb` column fails with SQLSTATE `42601`, as in `CREATE INDEX`. PostgreSQL accepts a `jsonb` column. The expression of a `CHECK` constraint follows the rules of `CREATE TABLE`.
 
 A `FOREIGN KEY` constraint must reference a table and columns that can be its key, as in `CREATE TABLE`: a foreign key to a table or column that does not exist, a view, a sequence, an index, a system catalog, the same column twice, columns without a `PRIMARY KEY` or `UNIQUE` constraint, or a different number of columns than the foreign key has, fails with the error that PostgreSQL gives. The types of the key columns are not checked: PostgreSQL refuses key columns that it cannot compare (SQLSTATE `42804`), but Turso adds the constraint. As in PostgreSQL, a role that is not a superuser needs the `REFERENCES` privilege on the table that the foreign key references, or the statement fails with SQLSTATE `42501`.
 
@@ -302,6 +302,7 @@ These forms fail with SQLSTATE `0A000` (feature not supported):
 - `NOT VALID`, `USING INDEX`, and the constraint options that `CREATE TABLE` does not support either, such as `DEFERRABLE`
 - A `UNIQUE` constraint on the columns of another `UNIQUE` or `PRIMARY KEY` constraint of the table
 - A `FOREIGN KEY` constraint that names the columns of a `UNIQUE` constraint in another order than the constraint, as in `CREATE TABLE`
+- A `CHECK` constraint whose expression is a string constant that is a boolean, such as `CHECK ('t')`. Write `true` or `false` instead.
 
 `DROP CONSTRAINT` is not supported.
 
