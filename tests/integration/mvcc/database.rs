@@ -8,6 +8,7 @@
 use super::checkpoint::{
     assert_integrity_ok, get_rows, wal_path_for_db, FixedFailureInjector, FixedYieldInjector,
 };
+use super::cost_scaling::passive_opts;
 use super::test_db::MvccTestDbNoConn;
 use super::transactions::{generate_simple_string_row, get_record_value, write_synthetic_row};
 use crate::unreliable_io::UnreliableIo;
@@ -12886,6 +12887,153 @@ fn test_power_loss_after_checkpoint_recovery_skips_checkpointed_log_frames() {
         ]]
     );
     assert_integrity_ok(&recovered);
+}
+
+/// What this test checks: Under synchronous=NORMAL, a passive checkpoint whose backfill copies no
+/// WAL frame makes its own WAL frame durable before it truncates the logical log.
+/// Why this matters: Without an fsync, files have no write-back order between them. A power loss
+/// can keep the log truncate and the record of a later commit, and lose the WAL frame that holds
+/// the earlier commit. Recovery then returns the later commit without the earlier one, which is
+/// not a prefix of the commit order.
+#[test]
+fn test_power_loss_after_zero_frame_passive_checkpoint_under_normal_keeps_commit_order() {
+    let db_path = "mvcc-power-loss-zero-frame-normal-checkpoint-order.db";
+    let io = Arc::new(UnreliableIo::new());
+    let (db, writer) = open_passive_db_with_checkpointed_table(&io, db_path);
+    writer.execute("PRAGMA synchronous = NORMAL").unwrap();
+    // A reader at the backfilled end of the WAL makes the backfill copy no frame.
+    let reader = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    reader.execute("BEGIN").unwrap();
+    assert!(get_rows(&reader, "SELECT x FROM t").is_empty());
+
+    writer.execute("INSERT INTO t VALUES (1)").unwrap();
+    let checkpoint = get_rows(&writer, "PRAGMA wal_checkpoint(PASSIVE)");
+    assert!(
+        checkpoint[0][2].as_int() < checkpoint[0][1].as_int(),
+        "the backfill copied the frame of the checkpoint: {checkpoint:?}"
+    );
+    writer.execute("INSERT INTO t VALUES (2)").unwrap();
+
+    let (_dir, recovered) = io
+        .crash_keeping_unsynced_and_recover(db_path, &["-log"], passive_opts())
+        .unwrap();
+    assert_eq!(
+        get_rows(&recovered, "SELECT x FROM t ORDER BY x"),
+        vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]]
+    );
+}
+
+/// What this test checks: A row that a synchronous=FULL commit made durable survives a power loss
+/// after a passive checkpoint under synchronous=NORMAL whose backfill copies no WAL frame.
+/// Why this matters: The checkpoint moves the row from the logical log to its WAL frame and then
+/// truncates the log. If the power loss keeps the truncate and loses the WAL frame, the row that
+/// the FULL commit acknowledged is gone.
+#[test]
+fn test_power_loss_after_zero_frame_passive_checkpoint_under_normal_keeps_fsynced_row() {
+    let db_path = "mvcc-power-loss-zero-frame-normal-checkpoint-fsynced.db";
+    let io = Arc::new(UnreliableIo::new());
+    let (db, writer) = open_passive_db_with_checkpointed_table(&io, db_path);
+    writer.execute("PRAGMA synchronous = NORMAL").unwrap();
+    let reader = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    reader.execute("BEGIN").unwrap();
+    assert!(get_rows(&reader, "SELECT x FROM t").is_empty());
+    let full_writer = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    full_writer.execute("PRAGMA synchronous = FULL").unwrap();
+    full_writer.execute("INSERT INTO t VALUES (42)").unwrap();
+    assert!(!io.has_unsynced_writes(&format!("{db_path}-log")));
+
+    writer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+
+    let (_dir, recovered) = io
+        .crash_keeping_unsynced_and_recover(db_path, &["-log"], passive_opts())
+        .unwrap();
+    assert_eq!(
+        get_rows(&recovered, "SELECT x FROM t"),
+        vec![vec![Value::from_i64(42)]]
+    );
+}
+
+/// What this test checks: A row that a synchronous=FULL commit made durable survives a power loss
+/// after a NORMAL checkpoint fails after its pager commit and a NORMAL checkpoint on another
+/// connection copies no WAL frame and truncates the logical log.
+/// Why this matters: The WAL frame of a checkpoint must be durable even when that checkpoint fails
+/// before its own log truncate, because a later checkpoint can truncate the log for it.
+#[test]
+fn test_power_loss_after_failed_checkpoint_under_normal_keeps_fsynced_row() {
+    let db_path = "mvcc-power-loss-failed-normal-checkpoint-fsynced.db";
+    let io = Arc::new(UnreliableIo::new());
+    let (db, writer) = open_passive_db_with_checkpointed_table(&io, db_path);
+    // A reader at the backfilled end of the WAL makes the backfill copy no frame.
+    let reader = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    reader.execute("BEGIN").unwrap();
+    assert!(get_rows(&reader, "SELECT x FROM t").is_empty());
+    writer.execute("PRAGMA synchronous = FULL").unwrap();
+    writer.execute("INSERT INTO t VALUES (42)").unwrap();
+    assert!(!io.has_unsynced_writes(&format!("{db_path}-log")));
+
+    let failed = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    failed.execute("PRAGMA synchronous = NORMAL").unwrap();
+    failed.set_failure_injector(Some(FixedFailureInjector::new([(
+        CheckpointYieldPoint::AfterDurableBoundaryAdvanced.point(),
+        LimboError::TxError("synthetic checkpoint failure after pager commit".to_string()),
+    )])));
+    assert!(matches!(
+        failed.execute("PRAGMA wal_checkpoint(PASSIVE)"),
+        Err(LimboError::TxError(_))
+    ));
+    let other = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    other.execute("PRAGMA synchronous = NORMAL").unwrap();
+    let checkpoint = get_rows(&other, "PRAGMA wal_checkpoint(PASSIVE)");
+    assert!(
+        checkpoint[0][2].as_int() < checkpoint[0][1].as_int(),
+        "the backfill copied the frame of the failed checkpoint: {checkpoint:?}"
+    );
+
+    let (_dir, recovered) = io
+        .crash_keeping_unsynced_and_recover(db_path, &["-log"], passive_opts())
+        .unwrap();
+    assert_eq!(
+        get_rows(&recovered, "SELECT x FROM t"),
+        vec![vec![Value::from_i64(42)]]
+    );
+}
+
+/// Opens a passive MVCC database on `io` with one empty table `t(x)` that a checkpoint wrote to
+/// the database file, with auto-checkpoint off, and marks every write durable.
+fn open_passive_db_with_checkpointed_table(
+    io: &Arc<UnreliableIo>,
+    db_path: &str,
+) -> (Arc<Database>, Arc<Connection>) {
+    let db = Database::open_file_with_flags(
+        io.clone(),
+        db_path,
+        OpenFlags::default(),
+        passive_opts(),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+    conn.disable_mvcc_auto_checkpoint().unwrap();
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    conn.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    io.mark_all_durable();
+    (db, conn)
 }
 
 /// What this test checks: A switch from MVCC to WAL mode makes the truncation of the logical log
