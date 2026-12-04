@@ -3,7 +3,8 @@
 //! FIXME(pg-catalog): This file is temporary. An expression does not carry its type, so this file reads the type of a cast operand from the type core gives it, which for a type that is not registered is only a name (`cast_rule`, `named_cast_type`), and it has no way to convert a value where the cast is but to rewrite the expression into a call of the function `pg_cast` (`conversion_call`). Once text is a registered type and the expression tree is typed, the engine asks the target type for the cast with the source type in hand, calls `resolve` and `convert` of casts.rs itself, and this file goes away.
 
 use crate::casts::{
-    convert, modifier_coercion_function, resolve, CastType, CastType::*, Resolution,
+    convert, convert_through_text, modifier_coercion_function, resolve, CastType, CastType::*,
+    Resolution,
 };
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::format_type;
@@ -24,10 +25,25 @@ pub(crate) fn apply_cast(
     target: &TypeRef,
     context: CastContext,
 ) -> Result<CastDecision> {
+    // PL/pgSQL converts a value that has no assignment cast through text
+    // (CoerceViaIO): the output function of its type writes the value, and
+    // the input function of the target type reads the text. `CASTS` has no
+    // row for an enum, so an enum gives its label here, and a value of
+    // another type gives its text to an enum here.
+    if context == CastContext::ProceduralAssignment {
+        if let Some(text) = procedural_assignment_text(operand, source(), target)? {
+            return Ok(
+                match apply_cast(&text, &|| CastSource::Untyped, target, context)? {
+                    CastDecision::Applied(converted) => CastDecision::Applied(converted),
+                    CastDecision::EngineRules => CastDecision::Applied(text),
+                },
+            );
+        }
+    }
     check_enum_cast(source, target, context)?;
     let Some(cast) = table_cast(source, target, context)? else {
         return Ok(match numeric_to_domain_base(source, target) {
-            Some(base) => CastDecision::Applied(conversion_call(operand, Numeric, base)),
+            Some(base) => CastDecision::Applied(conversion_call(operand, Numeric, base, None)),
             None => CastDecision::EngineRules,
         });
     };
@@ -46,8 +62,11 @@ pub(crate) fn apply_cast(
     }
     let operand = match resolution {
         Resolution::Convert if needs_conversion(cast.source, cast.target) => {
-            conversion_call(operand, cast.source, cast.target)
+            conversion_call(operand, cast.source, cast.target, None)
         }
+        // `i` is the method in pg_cast.castmethod of a cast with the output
+        // and input functions of the types.
+        Resolution::ThroughText => conversion_call(operand, cast.source, cast.target, Some("i")),
         _ => operand.clone(),
     };
     Ok(CastDecision::Applied(coerce_to_modifier(
@@ -108,10 +127,53 @@ fn coerce_to_modifier(
     }
 }
 
+/// The text through which a PL/pgSQL assignment converts `operand` to
+/// `target` when `CASTS` cannot convert it: the label of an enum, and the
+/// output of a value of a type of `CASTS` that is not a string type, when
+/// `target` is an enum. A string goes to an enum as it is.
+fn procedural_assignment_text(
+    operand: &ast::Expr,
+    source: CastSource,
+    target: &TypeRef,
+) -> Result<Option<ast::Expr>> {
+    let CastSource::Typed(source) = source else {
+        return Ok(None);
+    };
+    if let Some(enum_def) = enum_type(&source) {
+        return Ok(Some(enum_label(operand, enum_def)));
+    }
+    if enum_type(target).is_none() {
+        return Ok(None);
+    }
+    Ok(match cast_rule(&source, NamePlace::Value)? {
+        CastRule::Table(ty) if !ty.is_string() => {
+            Some(conversion_call(operand, ty, Text, Some("i")))
+        }
+        _ => None,
+    })
+}
+
+/// The label of `operand`, a value of the enum type `enum_def`, as text:
+/// `CAST(CAST(operand AS e) AS text)`. NEW of a trigger holds the label of an
+/// enum when the statement gave the value, and the stored id of the label
+/// when it did not. The cast to the enum gives the id of both, and the cast
+/// to text gives the label of the id.
+fn enum_label(operand: &ast::Expr, enum_def: &TypeDef) -> ast::Expr {
+    let cast = |expr: ast::Expr, name: &str| ast::Expr::Cast {
+        expr: Box::new(expr),
+        type_name: Some(ast::Type {
+            name: name.to_string(),
+            size: None,
+            array_dimensions: 0,
+        }),
+    };
+    cast(cast(operand.clone(), &enum_def.name), "text")
+}
+
 /// Fails for a cast of a typed value from or to an enum type, unless it is a cast to the same enum
 /// or through the text of the value: to a string type in an explicit or an assignment cast, and
-/// from a string type in an explicit cast. An implicit cast, and a cast of a value with no type of
-/// its own, is left to the engine.
+/// from a string type in an explicit cast or a PL/pgSQL assignment. An implicit cast, and a cast of
+/// a value with no type of its own, is left to the engine.
 fn check_enum_cast(
     source: &dyn Fn() -> CastSource,
     target: &TypeRef,
@@ -137,7 +199,8 @@ fn check_enum_cast(
         || match (source_enum, target_enum) {
             (Some(_), None) => is_string(target, NamePlace::CastTarget)?,
             (None, Some(_)) => {
-                context == CastContext::Explicit && is_string(&source, NamePlace::Value)?
+                context >= CastContext::ProceduralAssignment
+                    && is_string(&source, NamePlace::Value)?
             }
             _ => false,
         };
@@ -151,7 +214,16 @@ fn check_enum_cast(
             format!("a value of type {source} cannot be assigned to type {target}"),
             None,
         ),
-        _ => sqlstate_error(
+        // PL/pgSQL converts the value through text. tursopg writes the text
+        // of an enum and of a value of a type of `CASTS`
+        // (`procedural_assignment_text`), but not of a value that the engine
+        // casts by its own rules, such as an array.
+        CastContext::ProceduralAssignment => sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            format!("an assignment of a value of type {source} to type {target} is not supported"),
+            None,
+        ),
+        CastContext::Implicit | CastContext::Explicit => sqlstate_error(
             SQLSTATE_CANNOT_COERCE,
             format!("cannot cast type {source} to {target}"),
             None,
@@ -265,8 +337,8 @@ fn table_cast(
     context: CastContext,
 ) -> Result<Option<TableCast>> {
     let target_place = match context {
-        CastContext::Assignment => NamePlace::Column,
-        _ => NamePlace::CastTarget,
+        CastContext::Assignment | CastContext::ProceduralAssignment => NamePlace::Column,
+        CastContext::Implicit | CastContext::Explicit => NamePlace::CastTarget,
     };
     let target = match cast_rule(target, target_place)? {
         CastRule::Table(target) => target,
@@ -381,10 +453,18 @@ fn is_jsonb(source: CastSource) -> bool {
     }
 }
 
-fn conversion_call(operand: &ast::Expr, source: CastType, target: CastType) -> ast::Expr {
+/// `pg_cast(operand, source, target)`, or with a `method`
+/// `pg_cast(operand, source, target, method)` (see `exec_pg_cast`).
+fn conversion_call(
+    operand: &ast::Expr,
+    source: CastType,
+    target: CastType,
+    method: Option<&str>,
+) -> ast::Expr {
     let name = |name: &str| ast::Expr::Literal(ast::Literal::String(format!("'{name}'")));
     let args = [operand.clone(), name(source.name()), name(target.name())]
         .into_iter()
+        .chain(method.map(name))
         .map(Box::new)
         .collect();
     ast::Expr::FunctionCall {
@@ -402,7 +482,10 @@ fn conversion_call(operand: &ast::Expr, source: CastType, target: CastType) -> a
 }
 
 /// `pg_cast(value, source, target)`: the value converted from the type named
-/// `source` to the type named `target`.
+/// `source` to the type named `target`. `pg_cast(value, source, target, 'i')`
+/// converts it through text, with `convert_through_text`: `i` is the method in
+/// pg_cast.castmethod of a cast with the output and input functions of the
+/// types.
 pub(crate) fn exec_pg_cast(connection: &Arc<Connection>, args: &[Register]) -> Result<Value> {
     let value = args[0].get_value();
     let (Some(source), Some(target)) = (type_arg(&args[1]), type_arg(&args[2])) else {
@@ -413,7 +496,15 @@ pub(crate) fn exec_pg_cast(connection: &Arc<Connection>, args: &[Register]) -> R
     if matches!(value, Value::Null) {
         return Ok(Value::Null);
     }
-    convert(connection, value, source, target)
+    match args.get(3).map(Register::get_value) {
+        None => convert(connection, value, source, target),
+        Some(Value::Text(method)) if method.as_str() == "i" => {
+            convert_through_text(connection, value, source, target)
+        }
+        Some(_) => Err(LimboError::InternalError(
+            "the method of pg_cast is i".to_string(),
+        )),
+    }
 }
 
 fn type_arg(arg: &Register) -> Option<CastType> {
