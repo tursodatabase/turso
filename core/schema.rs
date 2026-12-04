@@ -7612,90 +7612,14 @@ pub fn create_table(
                     })?;
                 } else if let ast::TableConstraint::Unique { .. } = &c.constraint {
                     unique_sets_constraints.try_push(UniqueSet::from_table_constraint(c)?)?;
-                } else if let ast::TableConstraint::ForeignKey {
-                    columns,
-                    clause,
-                    defer_clause,
-                } = &c.constraint
-                {
-                    // As in SQLite, the names keep the spelling of the FOREIGN
-                    // KEY clause, which the stored SQL and errors show.
-                    let child_columns: Box<[String]> = columns
-                        .iter()
-                        .map(|ic| ic.col_name.as_str().to_owned())
-                        .try_collect()?;
-                    // derive parent columns: explicit or default to parent PK
-                    let mangled_parent_table = normalize_ident(clause.tbl_name.as_str());
-                    let (parent_namespace, _) =
-                        demangle_name(supports_namespaces, &mangled_parent_table);
-                    // The foreign key keeps the name of the parent table as
-                    // the REFERENCES clause wrote it, as in SQLite.
-                    let parent_table = Ident::new(
-                        demangle_name(supports_namespaces, clause.tbl_name.as_str())
-                            .1
-                            .to_string(),
-                    );
-                    let parent_columns: Box<[String]> = clause
-                        .columns
-                        .iter()
-                        .map(|ic| normalize_ident(ic.col_name.as_str()))
-                        .try_collect()?;
-
-                    // Only check arity if parent columns were explicitly listed
-                    if fk_column_count_check == ForeignKeyColumnCountCheck::WhenParsed
-                        && !parent_columns.is_empty()
-                        && child_columns.len() != parent_columns.len()
-                    {
-                        crate::bail_parse_error!(
-                            "foreign key on \"{}\" has {} child column(s) but {} parent column(s)",
-                            tbl_name,
-                            child_columns.len(),
-                            parent_columns.len()
-                        );
-                    }
-                    // deferrable semantics
-                    let deferred = match defer_clause {
-                        Some(d) => {
-                            d.deferrable
-                                && matches!(
-                                    d.init_deferred,
-                                    Some(InitDeferredPred::InitiallyDeferred)
-                                )
-                        }
-                        None => false, // NOT DEFERRABLE INITIALLY IMMEDIATE by default
-                    };
-                    let fk = ForeignKey {
-                        constraint_name: c.name.as_ref().map(|n| n.as_str().to_owned()),
-                        parent_table,
-                        parent_namespace,
-                        parent_columns,
-                        child_columns,
-                        on_delete: clause
-                            .args
-                            .iter()
-                            .find_map(|a| {
-                                if let ast::RefArg::OnDelete(x) = a {
-                                    Some(*x)
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(RefAct::NoAction),
-                        on_update: clause
-                            .args
-                            .iter()
-                            .find_map(|a| {
-                                if let ast::RefArg::OnUpdate(x) = a {
-                                    Some(*x)
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(RefAct::NoAction),
-                        deferred,
-                        decl_order: table_fk_order,
-                        placement: ConstraintPlacement::Table,
-                    };
+                } else if let ast::TableConstraint::ForeignKey { .. } = &c.constraint {
+                    let fk = ForeignKey::from_table_constraint(
+                        tbl_name,
+                        c,
+                        table_fk_order,
+                        supports_namespaces,
+                        fk_column_count_check,
+                    )?;
                     foreign_keys.try_push(Arc::new(fk))?;
                     table_fk_order += 1;
                 } else if let ast::TableConstraint::Check { expr, source } = &c.constraint {
@@ -8245,6 +8169,53 @@ impl ForeignKey {
             defer_clause.as_ref(),
             decl_order,
             ConstraintPlacement::Column,
+            supports_namespaces,
+        )
+    }
+
+    /// Builds the foreign key of `constraint`, a table constraint such as
+    /// `FOREIGN KEY (a) REFERENCES parent(p)`. `tbl_name` is the name of the
+    /// table of the constraint.
+    pub fn from_table_constraint(
+        tbl_name: &str,
+        constraint: &ast::NamedTableConstraint,
+        decl_order: usize,
+        supports_namespaces: bool,
+        column_count_check: ForeignKeyColumnCountCheck,
+    ) -> Result<Self> {
+        let ast::TableConstraint::ForeignKey {
+            columns,
+            clause,
+            defer_clause,
+        } = &constraint.constraint
+        else {
+            unreachable!("from_table_constraint called with a constraint that is not FOREIGN KEY");
+        };
+        // A REFERENCES clause without columns refers to the primary key of the
+        // parent table. This function does not know the columns of that key.
+        if column_count_check == ForeignKeyColumnCountCheck::WhenParsed
+            && !clause.columns.is_empty()
+            && columns.len() != clause.columns.len()
+        {
+            crate::bail_parse_error!(
+                "foreign key on \"{}\" has {} child column(s) but {} parent column(s)",
+                tbl_name,
+                columns.len(),
+                clause.columns.len()
+            );
+        }
+        Self::from_references(
+            constraint.name.as_ref(),
+            // As in SQLite, the names keep the spelling of the FOREIGN
+            // KEY clause, which the stored SQL and errors show.
+            columns
+                .iter()
+                .map(|ic| ic.col_name.as_str().to_owned())
+                .try_collect()?,
+            clause,
+            defer_clause.as_ref(),
+            decl_order,
+            ConstraintPlacement::Table,
             supports_namespaces,
         )
     }
