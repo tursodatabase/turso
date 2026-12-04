@@ -2,6 +2,7 @@
 //! constraint that a .sqltest file cannot express. These tests use:
 //! - a reopen of the database
 //! - MVCC
+//! - a query after a failed statement
 //!
 //! The other tests are in
 //! `conformance/pg-sqltests/alter-table-add-constraint.sqltest`.
@@ -28,6 +29,16 @@ fn added_constraints_are_kept_after_reopen(db: TempDatabase) {
 #[turso_macros::test]
 fn added_constraints_are_kept_after_reopen_in_mvcc(db: TempDatabase) {
     check_added_constraints_after_reopen(db, true);
+}
+
+#[turso_macros::test]
+fn failed_add_constraint_leaves_the_table_as_it_was(db: TempDatabase) {
+    check_failed_add_constraint(db, false);
+}
+
+#[turso_macros::test]
+fn failed_add_constraint_leaves_the_table_as_it_was_in_mvcc(db: TempDatabase) {
+    check_failed_add_constraint(db, true);
 }
 
 fn check_added_constraints_after_reopen(db: TempDatabase, mvcc: bool) {
@@ -103,6 +114,93 @@ fn check_added_constraints_after_reopen(db: TempDatabase, mvcc: bool) {
     conn.execute("INSERT INTO pets VALUES (12, 't3', 1, 'max', 5)")
         .unwrap();
     assert_eq!(rows(&conn, "SELECT count(*) FROM pets"), "3");
+    assert_eq!(integrity_check(&conn), ["ok"]);
+}
+
+fn check_failed_add_constraint(db: TempDatabase, mvcc: bool) {
+    // GIVEN: two rows of `items` with code 'a' and a quantity of 0. The row
+    // of item 2 has owner 99, who does not exist.
+    let conn = connect(&db, mvcc);
+    conn.execute(
+        "CREATE TABLE owners (id int PRIMARY KEY);
+         CREATE TABLE items (id int PRIMARY KEY, code text, qty int, owner_id int);
+         INSERT INTO owners VALUES (1);
+         INSERT INTO items VALUES (1, 'a', 0, 1), (2, 'a', 0, 99);",
+    )
+    .unwrap();
+
+    // WHEN: the test adds a UNIQUE constraint on `code`, a CHECK constraint
+    // that the quantity is positive, and a foreign key to `owners`.
+    let unique_error = conn
+        .execute("ALTER TABLE items ADD UNIQUE (code)")
+        .unwrap_err();
+    let check_error = conn
+        .execute("ALTER TABLE items ADD CHECK (qty > 0)")
+        .unwrap_err();
+    let foreign_key_error = conn
+        .execute("ALTER TABLE items ADD FOREIGN KEY (owner_id) REFERENCES owners")
+        .unwrap_err();
+
+    // THEN: the three statements fail as in PostgreSQL. The table has no
+    // new constraint and no new index, and it accepts more such rows.
+    assert_eq!(unique_error.sqlstate, "23505");
+    assert_eq!(
+        unique_error.message,
+        r#"could not create unique index "items_code_key""#
+    );
+    assert_eq!(
+        unique_error.detail.as_deref(),
+        Some("Key (code)=(a) is duplicated.")
+    );
+    assert_eq!(check_error.sqlstate, "23514");
+    assert_eq!(
+        check_error.message,
+        r#"check constraint "items_qty_check" of relation "items" is violated by some row"#
+    );
+    assert_eq!(check_error.detail, None);
+    assert_eq!(foreign_key_error.sqlstate, "23503");
+    assert_eq!(
+        foreign_key_error.message,
+        r#"insert or update on table "items" violates foreign key constraint "items_owner_id_fkey""#
+    );
+    assert_eq!(
+        foreign_key_error.detail.as_deref(),
+        Some(r#"Key (owner_id)=(99) is not present in table "owners"."#)
+    );
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT conname FROM pg_constraint WHERE conrelid = 'items'::regclass AND contype <> 'n'"
+        ),
+        "items_pkey"
+    );
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT indexname FROM pg_indexes WHERE tablename = 'items'"
+        ),
+        "items_pkey"
+    );
+    conn.execute("INSERT INTO items VALUES (3, 'a', 0, 98)")
+        .unwrap();
+    assert_eq!(integrity_check(&conn), ["ok"]);
+
+    // The names stay free for constraints that the rows do not violate.
+    conn.execute(
+        "UPDATE items SET code = 'c' || id, qty = 1, owner_id = 1;
+         ALTER TABLE items ADD UNIQUE (code);
+         ALTER TABLE items ADD CHECK (qty > 0);
+         ALTER TABLE items ADD FOREIGN KEY (owner_id) REFERENCES owners;",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT conname FROM pg_constraint
+             WHERE conrelid = 'items'::regclass AND contype IN ('u', 'c', 'f') ORDER BY conname"
+        ),
+        "items_code_key ; items_owner_id_fkey ; items_qty_check"
+    );
     assert_eq!(integrity_check(&conn), ["ok"]);
 }
 
