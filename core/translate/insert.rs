@@ -10,7 +10,7 @@ use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::delete::emit_replace_delete;
 use crate::translate::emitter::gencol;
 use crate::translate::emitter::new_values::{
-    emit_input_conversion, emit_stored_values, StatementValues,
+    emit_generated_column_type_check, emit_input_conversion, emit_stored_values, StatementValues,
 };
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::{roles, row_security};
@@ -660,6 +660,12 @@ pub fn translate_insert(
         )?;
         let new_registers =
             emit_row_for_before_triggers(program, resolver, &insertion, &btree_table, new_key_reg)?;
+        emit_generated_column_type_check(
+            program,
+            resolver,
+            ctx.table,
+            insertion.first_col_register(),
+        )?;
         // Determine the conflict resolution to propagate to triggers:
         // 1. If there's already an override from UPSERT DO UPDATE context, use it (forces ABORT)
         // 2. If the INSERT uses an explicit ON CONFLICT clause, propagate it to
