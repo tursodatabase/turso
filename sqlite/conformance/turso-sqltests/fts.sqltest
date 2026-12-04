@@ -1134,3 +1134,78 @@ test fts-distinct-on-score-keeps-one-row-per-score {
 expect {
     1
 }
+
+# GIVEN a child table whose foreign key column has only an FTS index
+# WHEN DELETE removes a parent row with a CASCADE child row
+# THEN the child rows are found by a scan, not through the FTS index
+@backend cli
+test fts-on-fk-child-column-delete-parent {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE docs(id INTEGER PRIMARY KEY);
+    CREATE TABLE notes(doc_id REFERENCES docs(id) ON DELETE CASCADE);
+    CREATE INDEX notes_fts ON notes USING fts (doc_id);
+    INSERT INTO docs VALUES (1), (2);
+    INSERT INTO notes VALUES (1), (2);
+    DELETE FROM docs WHERE id = 1;
+    SELECT doc_id FROM notes;
+}
+expect {
+    2
+}
+
+# GIVEN a child table whose foreign key column has only an FTS index
+# WHEN DROP TABLE deletes the parent rows
+# THEN the CASCADE deletes the child rows and the parent is dropped
+@backend cli
+test fts-on-fk-child-column-drop-parent {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE docs(id INTEGER PRIMARY KEY);
+    CREATE TABLE notes(doc_id REFERENCES docs(id) ON DELETE CASCADE);
+    CREATE INDEX notes_fts ON notes USING fts (doc_id);
+    INSERT INTO docs VALUES (1);
+    INSERT INTO notes VALUES (1);
+    DROP TABLE docs;
+    SELECT count(*) FROM notes;
+    SELECT count(*) FROM sqlite_schema WHERE name = 'docs';
+}
+expect {
+    0
+    0
+}
+
+# GIVEN a child table whose foreign key column has only an FTS index
+# WHEN UPDATE changes a parent key with an ON UPDATE CASCADE child row
+# THEN the child rows are found by a scan, and the CASCADE updates them
+@backend cli
+test fts-on-fk-child-column-update-parent-key {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE docs(id INTEGER PRIMARY KEY);
+    CREATE TABLE notes(doc_id REFERENCES docs(id) ON UPDATE CASCADE);
+    CREATE INDEX notes_fts ON notes USING fts (doc_id);
+    INSERT INTO docs VALUES (1);
+    INSERT INTO notes VALUES (1);
+    UPDATE docs SET id = 5;
+    SELECT doc_id FROM notes;
+}
+expect {
+    5
+}
+
+# GIVEN a deferred violation of a child key column that has only an FTS index
+# WHEN INSERT adds the missing parent row before COMMIT
+# THEN the child rows are found by a scan, the violation goes away, and COMMIT succeeds
+@backend cli
+test fts-on-fk-child-column-insert-parent-fixes-deferred-violation {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE docs(id INTEGER PRIMARY KEY);
+    CREATE TABLE notes(doc_id REFERENCES docs(id) DEFERRABLE INITIALLY DEFERRED);
+    CREATE INDEX notes_fts ON notes USING fts (doc_id);
+    BEGIN;
+    INSERT INTO notes VALUES (7);
+    INSERT INTO docs VALUES (7);
+    COMMIT;
+    SELECT doc_id FROM notes;
+}
+expect {
+    7
+}
