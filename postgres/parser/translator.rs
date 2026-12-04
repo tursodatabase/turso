@@ -570,24 +570,14 @@ impl PostgreSQLTranslator {
                             });
                         }
                         ConstrType::ConstrUnique => {
-                            let unique_cols = extract_key_columns(&constraint.keys)?;
                             table_constraints.push(ast::NamedTableConstraint {
                                 name: if constraint.conname.is_empty() {
                                     None
                                 } else {
                                     Some(exact_name(constraint.conname.clone()))
                                 },
-                                constraint: ast::TableConstraint::Unique {
-                                    columns: unique_cols
-                                        .into_iter()
-                                        .map(|c| ast::SortedColumn {
-                                            expr: Box::new(ast::Expr::Id(exact_name(c))),
-                                            order: None,
-                                            nulls: None,
-                                        })
-                                        .collect(),
-                                    conflict_clause: None,
-                                },
+                                constraint: self
+                                    .unique_constraint(&extract_key_columns(&constraint.keys)?),
                             });
                         }
                         ConstrType::ConstrForeign => {
@@ -1505,6 +1495,21 @@ impl PostgreSQLTranslator {
         };
 
         Ok(ast::Stmt::AlterTable(ast::AlterTable { name, body }))
+    }
+
+    /// The engine's UNIQUE table constraint on `columns`.
+    fn unique_constraint(&self, columns: &[String]) -> ast::TableConstraint {
+        ast::TableConstraint::Unique {
+            columns: columns
+                .iter()
+                .map(|column| ast::SortedColumn {
+                    expr: Box::new(ast::Expr::Id(exact_name(column.as_str()))),
+                    order: None,
+                    nulls: None,
+                })
+                .collect(),
+            conflict_clause: None,
+        }
     }
 
     /// Translates the `OWNER TO` subcommand of `ALTER TABLE`, `ALTER VIEW`,
