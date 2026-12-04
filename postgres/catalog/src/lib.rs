@@ -409,6 +409,25 @@ mod tests {
     }
 
     #[test]
+    fn the_rows_are_those_of_a_database_that_initdb_made() {
+        // The bootstrap has rows for only four catalogs in pg_class.
+        // `initdb` makes the rows of the other catalogs, of their indexes
+        // and of the system views.
+        assert_eq!(PgClass::by_oid(1259).unwrap().relname, "pg_class");
+        assert_eq!(PgClass::by_oid(2615).unwrap().relname, "pg_namespace");
+        assert!(PG_ATTRIBUTE
+            .iter()
+            .any(|column| column.attrelid == 2615 && column.attname == "nspname"));
+        // `initdb` grants the privileges on public and creates
+        // information_schema after the bootstrap.
+        assert!(PgNamespace::by_oid(2200).unwrap().nspacl.is_some());
+        assert!(PG_NAMESPACE
+            .iter()
+            .any(|schema| schema.nspname == "information_schema"));
+        assert_eq!(PG_DATABASE.len(), 3);
+    }
+
+    #[test]
     fn a_missing_key_finds_no_row() {
         assert_eq!(PgType::by_oid(0), None);
         assert_eq!(PgType::by_oid(16384), None);

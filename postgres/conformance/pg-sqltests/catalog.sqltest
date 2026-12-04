@@ -1949,6 +1949,15 @@ expect {
     system catalog schema
 }
 
+# initdb adds this comment after the bootstrap, so postgres.bki does not
+# have it.
+test pg-description-has-the-comments-that-initdb-adds {
+    SELECT description FROM pg_description WHERE objoid = 1048 AND classoid = 1255 AND objsubid = 0;
+}
+expect {
+    implementation of = operator
+}
+
 test pg-description-has-builtin-and-user-comments-together {
     CREATE TABLE described (a int, b int);
     COMMENT ON TABLE described IS 'a table of mine';

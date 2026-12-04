@@ -202,6 +202,46 @@ pub(crate) fn replace_rows(catalogs: &mut [Catalog], initdb: &str) -> Result<(),
 mod tests {
     use super::*;
 
+    const PG_AM: &str =
+        "create pg_am 2601\n (\n oid = oid\n )\nopen pg_am\ninsert ( 2 )\nclose pg_am\n";
+
+    #[test]
+    fn the_rows_of_initdb_replace_the_rows_of_the_bootstrap() {
+        let mut catalogs = parse(PG_AM).unwrap();
+        replace_rows(
+            &mut catalogs,
+            "open pg_am\ninsert ( '2' )\ninsert ( '403' )\nclose pg_am\n",
+        )
+        .unwrap();
+        let oids: Vec<&str> = catalogs[0].rows.iter().map(|row| row[0].text()).collect();
+        assert_eq!(oids, ["2", "403"]);
+        assert!(catalogs[0].dumped);
+    }
+
+    #[test]
+    fn a_catalog_that_initdb_does_not_open_has_no_rows() {
+        let mut catalogs = parse(PG_AM).unwrap();
+        replace_rows(&mut catalogs, "").unwrap();
+        assert!(catalogs[0].rows.is_empty());
+        assert!(!catalogs[0].dumped);
+    }
+
+    #[test]
+    fn initdb_has_only_rows_of_the_catalogs_of_the_bootstrap() {
+        let mut catalogs = parse(PG_AM).unwrap();
+        let error = replace_rows(&mut catalogs, "open pg_new\nclose pg_new\n")
+            .err()
+            .unwrap();
+        assert_eq!(
+            error,
+            "line 1: open of pg_new, which postgres.bki does not have"
+        );
+        let error = replace_rows(&mut catalogs, "create pg_am 2601\n (\n oid = oid\n )\n")
+            .err()
+            .unwrap();
+        assert_eq!(error, "line 1: a command that is not open, insert or close");
+    }
+
     #[test]
     fn a_bootstrap_catalog_has_rows_without_an_open_line() {
         let bki =

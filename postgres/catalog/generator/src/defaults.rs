@@ -303,6 +303,20 @@ mod tests {
     }
 
     #[test]
+    fn a_function_with_defaults_that_the_file_does_not_give_stops_the_generation() {
+        let bki = "create pg_type 1247\n (\n oid = oid ,\n typname = name\n )\n\
+                   open pg_type\ninsert ( 23 int4 )\nclose pg_type\n\
+                   create pg_proc 1255\n (\n oid = oid ,\n proname = name ,\n \
+                   pronargdefaults = int2 ,\n proargtypes = oidvector ,\n \
+                   proargdefaults = pg_node_tree\n )\n\
+                   open pg_proc\ninsert ( 1 f 0 23 _null_ )\n\
+                   insert ( 2 g 1 23 '({CONST})' )\nclose pg_proc\n";
+        let mut catalogs = crate::bki::parse(bki).unwrap();
+        let error = apply(&mut catalogs, "").err().unwrap();
+        assert_eq!(error, "g has defaults in pg_proc and none in the file");
+    }
+
+    #[test]
     fn a_function_without_a_default_is_left_alone() {
         assert!(read("CREATE OR REPLACE FUNCTION lpad(text, integer) RETURNS text").is_empty());
     }
