@@ -3529,6 +3529,32 @@ impl SnapshotRows for PgConstraintTable {
     }
 }
 
+/// What the rows of pg_constraint have under the name `name` in namespace
+/// `namespace`: whether a constraint of the namespace has the name, and
+/// whether one of those constraints belongs to the table `table` of the
+/// namespace. `rows` keeps the rows after the first read.
+pub(crate) fn pg_constraint_name_use(
+    conn: &Connection,
+    rows: &std::cell::OnceCell<Vec<Vec<Value>>>,
+    namespace: NamespaceId,
+    table: &str,
+    name: &str,
+) -> (bool, bool) {
+    let rows = rows.get_or_init(|| PgConstraintTable::load_rows(conn));
+    let schema = conn.current_schema();
+    let namespace_oid = namespace_oid(&schema, namespace);
+    let table_oid = stored_relation_oid(&schema, namespace, &table.to_ascii_lowercase());
+    let mut in_namespace = false;
+    let mut of_table = false;
+    for constraint in rows.iter().map(Vec::as_slice).map(ConstraintRow::from_row) {
+        if constraint.name == name && constraint.namespace_oid == namespace_oid {
+            in_namespace = true;
+            of_table |= table_oid == Some(constraint.table_oid);
+        }
+    }
+    (in_namespace, of_table)
+}
+
 // ──────────────────────────────────────────────────────────────────────
 // pg_attrdef
 // ──────────────────────────────────────────────────────────────────────
@@ -4224,6 +4250,8 @@ struct RelationRow {
 
 struct ConstraintRow<'a> {
     oid: i64,
+    name: &'a str,
+    namespace_oid: i64,
     kind: ConstraintKind,
     table_oid: i64,
     index_oid: i64,
@@ -4677,6 +4705,8 @@ impl RelationRow {
 impl<'a> ConstraintRow<'a> {
     // Zero-based positions in PgConstraintTable's SQL column order.
     const OID_COLUMN: usize = 0;
+    const NAME_COLUMN: usize = 1;
+    const NAMESPACE_OID_COLUMN: usize = 2;
     const KIND_COLUMN: usize = 3;
     const TABLE_OID_COLUMN: usize = 7;
     const INDEX_OID_COLUMN: usize = 9;
@@ -4687,6 +4717,12 @@ impl<'a> ConstraintRow<'a> {
     fn from_row(row: &'a [Value]) -> Self {
         Self {
             oid: row[Self::OID_COLUMN]
+                .as_int()
+                .expect("catalog OIDs are integers"),
+            name: row[Self::NAME_COLUMN]
+                .to_text()
+                .expect("catalog constraint names are text"),
+            namespace_oid: row[Self::NAMESPACE_OID_COLUMN]
                 .as_int()
                 .expect("catalog OIDs are integers"),
             kind: row[Self::KIND_COLUMN]
