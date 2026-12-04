@@ -374,6 +374,51 @@ fn gap_e_10_add_constraint_foreign_key_over_a_row_without_a_parent(db: TempDatab
         .unwrap();
 }
 
+#[turso_macros::test]
+fn foreign_key_added_by_alter_table_checks_later_writes(db: TempDatabase) {
+    // GIVEN: users 1 and 2 in `auth`, and a `profiles` table in `public`
+    // without a foreign key. Profile 10 has user 1, and profile 11 has no
+    // user.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE SCHEMA auth;
+         CREATE TABLE auth.users (id int PRIMARY KEY);
+         CREATE TABLE profiles (id int PRIMARY KEY, user_id int);
+         INSERT INTO auth.users VALUES (1), (2);
+         INSERT INTO profiles VALUES (10, 1), (11, NULL);",
+    )
+    .unwrap();
+
+    // WHEN: a foreign key without a name from `profiles` to `auth.users` is
+    // added. Then a profile of user 99, who does not exist, is inserted, and
+    // user 1 is deleted.
+    conn.execute(
+        "ALTER TABLE profiles ADD FOREIGN KEY (user_id) REFERENCES auth.users (id)
+         ON DELETE CASCADE",
+    )
+    .unwrap();
+    let error = conn
+        .execute("INSERT INTO profiles VALUES (12, 99)")
+        .unwrap_err();
+    conn.execute("DELETE FROM auth.users WHERE id = 1").unwrap();
+
+    // THEN: the foreign key has the name that PostgreSQL gives it. The insert
+    // fails, and the delete of user 1 deletes profile 10.
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f'"
+        ),
+        "profiles_user_id_fkey|FOREIGN KEY (user_id) REFERENCES auth.users(id) ON DELETE CASCADE"
+    );
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(
+        error.detail.as_deref(),
+        Some(r#"Key (user_id)=(99) is not present in table "users"."#)
+    );
+    assert_eq!(rows(&conn, "SELECT id FROM profiles ORDER BY id"), "11");
+}
+
 // E-122: ADD COLUMN with REFERENCES
 // tursopg: SQLSTATE 0A000, a REFERENCES clause in ALTER TABLE ADD COLUMN is
 // not supported.
