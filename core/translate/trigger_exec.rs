@@ -8,7 +8,7 @@ use crate::translate::emitter::new_values::emit_converted_value;
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::expr::WalkControl;
 use crate::translate::plan::{ColumnMask, QueryDestination};
-use crate::translate::select::translate_select;
+use crate::translate::select::translate_insert_source_select;
 use crate::translate::subquery::{
     emit_non_from_clause_subquery, plan_subqueries_in_expr_without_from_clause,
 };
@@ -545,50 +545,58 @@ fn execute_trigger_commands(
     // body cannot abort does not make the firing statement use a statement
     // journal.
     let mut body_may_abort = false;
-    resolver.with_trigger_scope(trigger_namespace, trigger.name.clone(), |resolver| {
-        for command in trigger.commands.iter() {
-            if let Some((column, value)) =
-                trigger_assignment(command, resolver.catalog.dialect.as_ref())
-            {
-                // As for a SELECT, the builder records the function calls and
-                // RAISE(ABORT) expressions of the value that may abort.
-                subprogram_builder.set_may_abort(false);
-                emit_trigger_assignment(
-                    &column,
-                    value,
-                    &subprogram_ctx,
+    // fire_trigger records the registers of the caller that hold NEW and OLD,
+    // for the WHEN clause. The subprogram reads NEW and OLD as parameters, and
+    // its own registers have other numbers, so a register of the subprogram
+    // must not get the type of a column of the caller.
+    let caller_register_columns = std::mem::take(&mut resolver.register_columns);
+    let compiled =
+        resolver.with_trigger_scope(trigger_namespace, trigger.name.clone(), |resolver| {
+            for command in trigger.commands.iter() {
+                if let Some((column, value)) =
+                    trigger_assignment(command, resolver.catalog.dialect.as_ref())
+                {
+                    // As for a SELECT, the builder records the function calls and
+                    // RAISE(ABORT) expressions of the value that may abort.
+                    subprogram_builder.set_may_abort(false);
+                    emit_trigger_assignment(
+                        &column,
+                        value,
+                        &subprogram_ctx,
+                        resolver,
+                        &mut subprogram_builder,
+                        connection,
+                    )?;
+                    body_may_abort |= subprogram_builder.may_abort();
+                    continue;
+                }
+                let stmt = trigger_cmd_to_stmt_for_subprogram(command, &subprogram_ctx)?;
+                // The translation of an INSERT, UPDATE or DELETE sets the flag from
+                // its own analysis, or keeps this conservative value. A SELECT
+                // does not set it: it may abort only through the function calls
+                // and RAISE(ABORT) expressions that the builder records itself.
+                subprogram_builder.set_may_abort(!matches!(command, ast::TriggerCmd::Select(_)));
+                translate_inner(
+                    stmt,
                     resolver,
                     &mut subprogram_builder,
                     connection,
+                    "trigger subprogram",
                 )?;
                 body_may_abort |= subprogram_builder.may_abort();
-                continue;
+                if matches!(
+                    command,
+                    ast::TriggerCmd::Insert { .. }
+                        | ast::TriggerCmd::Update { .. }
+                        | ast::TriggerCmd::Delete { .. }
+                ) {
+                    subprogram_builder.emit_insn(Insn::ResetCount);
+                }
             }
-            let stmt = trigger_cmd_to_stmt_for_subprogram(command, &subprogram_ctx)?;
-            // The translation of an INSERT, UPDATE or DELETE sets the flag from
-            // its own analysis, or keeps this conservative value. A SELECT
-            // does not set it: it may abort only through the function calls
-            // and RAISE(ABORT) expressions that the builder records itself.
-            subprogram_builder.set_may_abort(!matches!(command, ast::TriggerCmd::Select(_)));
-            translate_inner(
-                stmt,
-                resolver,
-                &mut subprogram_builder,
-                connection,
-                "trigger subprogram",
-            )?;
-            body_may_abort |= subprogram_builder.may_abort();
-            if matches!(
-                command,
-                ast::TriggerCmd::Insert { .. }
-                    | ast::TriggerCmd::Update { .. }
-                    | ast::TriggerCmd::Delete { .. }
-            ) {
-                subprogram_builder.emit_insn(Insn::ResetCount);
-            }
-        }
-        Ok(())
-    })?;
+            Ok(())
+        });
+    resolver.register_columns = caller_register_columns;
+    compiled?;
     subprogram_builder.epilogue(resolver.schema());
     if body_may_abort {
         program.mark_may_abort();
@@ -677,7 +685,7 @@ fn emit_trigger_assignment(
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    let (index, _) = assigned_column(&ctx.table, column)?;
+    let (index, assigned) = assigned_column(&ctx.table, column)?;
     let parameter = {
         let mut param_alloc = ctx.param_alloc.borrow_mut();
         if !param_alloc.has_row(TriggerRow::New) {
@@ -704,9 +712,16 @@ fn emit_trigger_assignment(
     rewrite_expressions_in_select_for_subprogram(&mut select, ctx)?;
     // The statement converts the row that NEW reads to the column types
     // before the triggers run. PostgreSQL converts an assigned value at the
-    // assignment, so NEW keeps values of the column types.
+    // assignment, from the type of its expression, so NEW keeps values of
+    // the column types. PL/pgSQL uses the assignment cast of the type, as
+    // UPDATE does for a SET value, and else converts the value through text
+    // (see CastContext::ProceduralAssignment). The cast of the dialect
+    // applies the type modifier of the column too, such as the scale of
+    // numeric(10, 2). The type of the expression comes from the planned
+    // SELECT, as for the rows of INSERT ... SELECT: only the plan knows the
+    // type of a scalar subquery, such as `(SELECT new.b)`.
     let value_reg = emit_converted_value(program, resolver, &ctx.table, index, |program, reg| {
-        translate_select(
+        let (_, sources) = translate_insert_source_select(
             select,
             resolver,
             program,
@@ -716,8 +731,12 @@ fn emit_trigger_assignment(
                 row_count_reg: None,
             },
             connection,
-        )
-        .map(|_| ())
+            &[Some(assigned)],
+        )?;
+        Ok(sources
+            .into_iter()
+            .next()
+            .expect("the SELECT of an assignment has one value"))
     })?;
     // A read of NEW is a parameter, and the compiler takes a parameter as a
     // constant. A later read sees the new value only because this program

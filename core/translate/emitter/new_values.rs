@@ -18,6 +18,10 @@ pub(crate) enum StatementValues<'a> {
     All,
     /// The columns of the mask, as the SET columns of an UPDATE.
     Only(&'a ColumnMask),
+    /// The columns of the mask, which an assignment to NEW in a trigger
+    /// gave. The dialect converts them as a procedural language converts an
+    /// assigned value (see [CastContext::ProceduralAssignment]).
+    Assigned(&'a ColumnMask),
     /// No column: the statement copies stored rows.
     Stored,
 }
@@ -37,7 +41,9 @@ impl StatementValues<'_> {
 /// Converts the values that a statement gave for a row of `table`, in the
 /// registers that start at `start_reg`, to the input types of their columns:
 /// affinity, or for a STRICT table the dialect's cast on assignment and then
-/// the type check, which needs the converted values. `sources` has the source
+/// the type check, which needs the converted values. For
+/// [StatementValues::Assigned], the cast is the one of an assignment in a
+/// procedural language. `sources` has the source
 /// of the value of each column of the table, and a column past its end has a
 /// value with no known source type.
 // INSERT, UPDATE, UPSERT and ALTER convert new values only here and in
@@ -59,10 +65,13 @@ pub(crate) fn emit_input_conversion(
     sources: &[CastSource],
 ) -> Result<()> {
     if table.is_strict {
-        let only_columns = match values {
+        let (only_columns, context) = match values {
             StatementValues::Stored => return Ok(()),
-            StatementValues::All => None,
-            StatementValues::Only(columns) => Some(columns),
+            StatementValues::All => (None, CastContext::Assignment),
+            StatementValues::Only(columns) => (Some(columns), CastContext::Assignment),
+            StatementValues::Assigned(columns) => {
+                (Some(columns), CastContext::ProceduralAssignment)
+            }
         };
         for (i, column) in table.columns().iter().enumerate() {
             let statement_gave_value = match only_columns {
@@ -72,7 +81,7 @@ pub(crate) fn emit_input_conversion(
             if statement_gave_value {
                 let source = || sources.get(i).cloned().unwrap_or(CastSource::Unnamed);
                 let reg = layout.to_register(start_reg, i);
-                emit_assignment_cast(program, resolver, column, reg, &source)?;
+                emit_cast(program, resolver, column, reg, &source, context)?;
             }
         }
         program.emit_insn(Insn::TypeCheck {
@@ -87,8 +96,9 @@ pub(crate) fn emit_input_conversion(
         });
         return Ok(());
     }
-    if let StatementValues::Only(_) = values {
-        // UPDATE gives the new values their affinity itself, earlier.
+    if let StatementValues::Only(_) | StatementValues::Assigned(_) = values {
+        // UPDATE and an assignment give the new values their affinity
+        // themselves, earlier.
         return Ok(());
     }
     let affinities = table
@@ -113,16 +123,16 @@ pub(crate) fn emit_input_conversion(
 }
 
 /// Emits a value for column `column_index` of `table` with `emit_value`, which
-/// writes the register that it gets, and converts the value to the input type
-/// of the column, as [emit_input_conversion] converts the values of a row. The
-/// value has no known source type. Returns the register of the converted
-/// value.
+/// writes the register that it gets and returns the source of the value, and
+/// converts the value from the type of that source to the input type of the
+/// column, as [emit_input_conversion] converts an assigned value. Returns the
+/// register of the converted value.
 pub(crate) fn emit_converted_value(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table: &Arc<BTreeTable>,
     column_index: usize,
-    emit_value: impl FnOnce(&mut ProgramBuilder, usize) -> Result<()>,
+    emit_value: impl FnOnce(&mut ProgramBuilder, usize) -> Result<CastSource>,
 ) -> Result<usize> {
     if !table.is_strict {
         let reg = program.alloc_register();
@@ -143,23 +153,26 @@ pub(crate) fn emit_converted_value(
     let layout = table.column_layout()?;
     let row_start = program.alloc_registers(table.columns().len());
     let value_reg = layout.to_register(row_start, column_index);
-    emit_value(program, value_reg)?;
+    let source = emit_value(program, value_reg)?;
     let mut column = ColumnMask::default();
     column.set(column_index)?;
+    let mut sources = vec![CastSource::Unnamed; table.columns().len()];
+    sources[column_index] = source;
     emit_input_conversion(
         program,
         resolver,
         table,
         row_start,
         &layout,
-        StatementValues::Only(&column),
-        &[],
+        StatementValues::Assigned(&column),
+        &sources,
     )?;
     Ok(value_reg)
 }
 
 /// Converts the value in `reg` to the type of `column` as the dialect does a
 /// cast on assignment. `source` gives the source of the value.
+#[turso_macros::funnel(id = "input-conversion")]
 pub(crate) fn emit_assignment_cast(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -167,8 +180,32 @@ pub(crate) fn emit_assignment_cast(
     reg: usize,
     source: &dyn Fn() -> CastSource,
 ) -> Result<()> {
-    let Some(converted) = assignment_cast(&ast::Expr::register(reg), source, column, resolver)?
-    else {
+    emit_cast(
+        program,
+        resolver,
+        column,
+        reg,
+        source,
+        CastContext::Assignment,
+    )
+}
+
+/// Converts the value in `reg` to the type of `column` as the dialect does a
+/// cast in `context`. `source` gives the source of the value.
+fn emit_cast(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    column: &Column,
+    reg: usize,
+    source: &dyn Fn() -> CastSource,
+    context: CastContext,
+) -> Result<()> {
+    let converted = if column.is_array() {
+        None
+    } else {
+        cast_on_assignment(&ast::Expr::register(reg), source, column, resolver, context)?
+    };
+    let Some(converted) = converted else {
         crate::translate::expr::emit_output_for_assignment(
             program,
             source(),
@@ -193,17 +230,25 @@ pub(crate) fn emit_assignment_cast(
 /// of its elements as the dialect does a cast on assignment, or None when the
 /// dialect leaves it to the rules of the engine. An element is a text that
 /// nothing has read yet.
+#[turso_macros::funnel(id = "input-conversion")]
 pub(crate) fn element_assignment_cast(
     value: &ast::Expr,
     column: &Column,
     resolver: &Resolver,
 ) -> Result<Option<ast::Expr>> {
-    cast_on_assignment(value, &|| CastSource::Untyped, column, resolver)
+    cast_on_assignment(
+        value,
+        &|| CastSource::Untyped,
+        column,
+        resolver,
+        CastContext::Assignment,
+    )
 }
 
 /// `value` converted to the type of `column` as the dialect does a cast on
 /// assignment, or None when the dialect leaves the value to the rules of the
 /// engine: the type check and the ENCODE of the column.
+#[turso_macros::funnel(id = "input-conversion")]
 pub(crate) fn assignment_cast(
     value: &ast::Expr,
     source: &dyn Fn() -> CastSource,
@@ -213,15 +258,19 @@ pub(crate) fn assignment_cast(
     if column.is_array() {
         return Ok(None);
     }
-    cast_on_assignment(value, source, column, resolver)
+    cast_on_assignment(value, source, column, resolver, CastContext::Assignment)
 }
 
+/// `value` converted to the type of `column` as the dialect does a cast in
+/// `context`, or None when the dialect leaves the value to the rules of the
+/// engine.
 #[turso_macros::funnel(id = "input-conversion")]
 fn cast_on_assignment(
     value: &ast::Expr,
     source: &dyn Fn() -> CastSource,
     column: &Column,
     resolver: &Resolver,
+    context: CastContext,
 ) -> Result<Option<ast::Expr>> {
     if column.ty_str.is_empty() {
         return Ok(None);
@@ -232,11 +281,10 @@ fn cast_on_assignment(
         crate::translate::expr::expr_type::column_modifiers(column),
         resolver.schema(),
     );
-    let applied =
-        resolver
-            .catalog
-            .dialect
-            .apply_cast(value, source, &target, CastContext::Assignment)?;
+    let applied = resolver
+        .catalog
+        .dialect
+        .apply_cast(value, source, &target, context)?;
     Ok(match applied {
         CastDecision::Applied(converted) => Some(converted),
         CastDecision::EngineRules => None,

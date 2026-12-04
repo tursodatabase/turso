@@ -79,7 +79,7 @@ use crate::error::sqlstate_error;
 use crate::session::relation_lookup_namespaces;
 use std::sync::Arc;
 use turso_core::schema::{RelationKind, SchemaBuilder};
-use turso_core::types::{Order, TextInput, Type};
+use turso_core::types::{Order, TextInput, TextOutput, Type};
 use turso_core::{Connection, Result};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_SCHEMA_NAME, SQLSTATE_SYNTAX_ERROR,
@@ -374,6 +374,17 @@ pub(crate) fn register_builtin_types(builder: SchemaBuilder) -> Result<SchemaBui
 pub fn type_input(oid: i64) -> Option<TextInput> {
     match built_in_type(oid)?.support {
         Support::Registered(registered) => registered.input(),
+        Support::Pseudo(_) => None,
+    }
+}
+
+/// FIXME(pg-catalog): As `type_input` finds `typinput`, this finds the output function of a type (`typoutput`) in `BUILT_IN_TYPES`. A lookup of `typoutput` in a pg_type table replaces it.
+/// The OUTPUT of the built-in type whose pg_type row has `oid`: the function
+/// that writes a value of the type as text. None for a type that has no
+/// OUTPUT yet.
+pub fn type_output(oid: i64) -> Option<TextOutput> {
+    match built_in_type(oid)?.support {
+        Support::Registered(registered) => registered.output(),
         Support::Pseudo(_) => None,
     }
 }
