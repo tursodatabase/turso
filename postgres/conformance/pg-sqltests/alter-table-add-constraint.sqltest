@@ -173,6 +173,43 @@ test add-unique-with-the-name-of-an-index-of-another-table {
 @sqlstate 42P07
 expect error {relation "a_n_key" already exists}
 
+test add-unique-of-a-json-column {
+    CREATE TABLE docs (id int, body json);
+    ALTER TABLE docs ADD UNIQUE (id, body);
+}
+@sqlstate 42704
+expect error {data type json has no default operator class for access method "btree"}
+
+test add-unique-of-a-column-of-a-domain-over-json {
+    CREATE DOMAIN document AS json;
+    CREATE TABLE docs (body document);
+    ALTER TABLE docs ADD UNIQUE (body);
+}
+@sqlstate 42704
+expect error {data type document has no default operator class for access method "btree"}
+
+# The message names a domain of another schema without its key. PostgreSQL
+# writes s.document, because s is not in the search path.
+test add-unique-of-a-column-of-a-domain-over-json-of-another-schema {
+    CREATE SCHEMA s;
+    CREATE DOMAIN s.document AS json;
+    CREATE TABLE docs (body s.document);
+    ALTER TABLE docs ADD UNIQUE (body);
+}
+@sqlstate 42704
+expect error {data type (s\.)?document has no default operator class for access method "btree"}
+
+# An array of json has a btree operator class. ADD UNIQUE on jsonb is a
+# known gap, in gaps/jsonb-order.sqltest.
+test add-unique-of-a-json-array-column {
+    CREATE TABLE docs (bodies json[]);
+    ALTER TABLE docs ADD UNIQUE (bodies);
+    SELECT conname FROM pg_constraint WHERE conrelid = 'docs'::regclass ORDER BY conname;
+}
+expect {
+    docs_bodies_key
+}
+
 @setup items
 test add-check-with-a-name {
     ALTER TABLE items ADD CONSTRAINT qty_positive CHECK (qty > 0);
