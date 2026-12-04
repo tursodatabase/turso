@@ -434,6 +434,7 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
     } else if msg.starts_with("cannot rename value ")
         || msg.starts_with("cannot index an expression of enum type ")
         || msg.contains(" cannot be a key: the elements of an array of an enum type")
+        || msg == turso_core::REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED
     {
         SQLSTATE_FEATURE_NOT_SUPPORTED
     } else if (msg.starts_with("cannot drop column") && msg.contains(": referenced in VIEW "))
