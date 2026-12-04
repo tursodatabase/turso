@@ -113,7 +113,7 @@ impl CastType {
 
     /// The name of the type as PostgreSQL's format_type() writes it in an
     /// error, such as `integer` for int4.
-    fn formatted_name(self) -> String {
+    pub(crate) fn formatted_name(self) -> String {
         format_type(self.oid(), None)
     }
 

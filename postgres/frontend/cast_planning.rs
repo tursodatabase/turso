@@ -247,6 +247,29 @@ pub(crate) fn check_column_default(
     })))
 }
 
+/// Fails as PostgreSQL does when the condition of `construct`, such as CHECK,
+/// has a type with no assignment cast to `boolean`, the type of conditions.
+pub(crate) fn check_condition_type(
+    construct: &str,
+    source: &dyn Fn() -> CastSource,
+    boolean: &TypeRef,
+) -> Result<()> {
+    let Some(cast) = table_cast(source, boolean, CastContext::Assignment)? else {
+        return Ok(());
+    };
+    if resolve(cast.source, cast.target, cast.context).is_ok() {
+        return Ok(());
+    }
+    Err(sqlstate_error(
+        SQLSTATE_DATATYPE_MISMATCH,
+        format!(
+            "argument of {construct} must be type boolean, not type {}",
+            cast.source.formatted_name()
+        ),
+        None,
+    ))
+}
+
 /// A cast between two types of `CASTS`, in the context it is resolved in.
 struct TableCast {
     source: CastType,
