@@ -2595,11 +2595,14 @@ impl ProgramBuilder {
         }
     }
 
+    /// Emits a loop over every row of `cursor_id` and calls `f` to emit the
+    /// body. `f` gets the register that holds the rowid of the row, or `None`
+    /// when the cursor reads a WITHOUT ROWID table, which has no rowid.
     #[inline]
     pub fn cursor_loop<R>(
         &mut self,
         cursor_id: CursorID,
-        f: impl FnOnce(&mut ProgramBuilder, usize) -> R,
+        f: impl FnOnce(&mut ProgramBuilder, Option<usize>) -> R,
     ) -> R {
         let loop_start = self.allocate_label();
         let loop_end = self.allocate_label();
@@ -2610,16 +2613,20 @@ impl ProgramBuilder {
         });
         self.preassign_label_to_next_insn(loop_start);
 
-        let rowid = self.alloc_register();
-
-        self.emit_insn(Insn::RowId {
-            cursor_id,
-            dest: rowid,
-        });
-
-        self.emit_insn(Insn::IsNull {
-            reg: rowid,
-            target_pc: loop_end,
+        let has_rowid = self
+            .btree_table_from_cursor(cursor_id)
+            .is_none_or(|table| table.has_rowid);
+        let rowid = has_rowid.then(|| {
+            let rowid = self.alloc_register();
+            self.emit_insn(Insn::RowId {
+                cursor_id,
+                dest: rowid,
+            });
+            self.emit_insn(Insn::IsNull {
+                reg: rowid,
+                target_pc: loop_end,
+            });
+            rowid
         });
 
         let result = f(self, rowid);

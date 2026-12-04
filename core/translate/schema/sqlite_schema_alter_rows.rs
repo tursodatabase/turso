@@ -290,7 +290,7 @@ fn emit_rewrite_of_every_row(
 
         program.emit_insn(Insn::Insert {
             cursor: cursor_id,
-            key_reg: rowid,
+            key_reg: rowid.expect("sqlite_schema has a rowid"),
             record_reg: record,
             flag: InsertFlags(0),
             table_name: written_table_name.to_string(),
@@ -399,7 +399,7 @@ fn emit_rename_autoincrement_backing_table_entry(
 
         program.emit_insn(Insn::Insert {
             cursor: cursor_id,
-            key_reg: rowid,
+            key_reg: rowid.expect("sqlite_schema has a rowid"),
             record_reg,
             flag: crate::vdbe::insn::InsertFlags(0),
             table_name: SQLITE_TABLEID.to_string(),
@@ -500,7 +500,7 @@ fn emit_rename_sqlite_sequence_entry(
 
         program.emit_insn(Insn::Insert {
             cursor: seq_cursor_id,
-            key_reg: rowid,
+            key_reg: rowid.expect("sqlite_sequence has a rowid"),
             record_reg,
             flag: crate::translate::insert::autoincrement_bookkeeping_insert_flags(),
             table_name: crate::schema::SQLITE_SEQUENCE_TABLE_NAME.to_string(),
