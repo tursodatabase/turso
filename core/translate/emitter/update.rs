@@ -1634,6 +1634,18 @@ fn emit_update_insns<'a>(
     let update_affects_virtual_columns = affected_columns.count() > changed_columns.count();
     let has_returning = returning.as_ref().is_some_and(|r| !r.is_empty());
     if let Table::BTree(ref btree) = target_table.table {
+        // With BEFORE triggers, the SET values were converted from their
+        // sources before the triggers ran, and an assignment of a trigger
+        // converts the value that it sets. A second conversion from the
+        // source would read a converted value as a value of the source type:
+        // a date that the first conversion made from a text would be read as
+        // a text. So here the values have no known source, and this only
+        // checks their types.
+        let sources = if has_before_triggers {
+            &[][..]
+        } else {
+            set_value_sources
+        };
         emit_input_conversion(
             program,
             &t_ctx.resolver,
@@ -1641,7 +1653,7 @@ fn emit_update_insns<'a>(
             start,
             &layout,
             StatementValues::Only(&user_value_columns),
-            set_value_sources,
+            sources,
         )?;
         if notnull_checks_follow_type_check {
             // Before the generated columns are computed again below, so that
