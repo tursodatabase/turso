@@ -404,6 +404,32 @@ expect {
     3|2026-01-02
 }
 
+# The statement converts a SET value from the type of its expression once,
+# before the BEFORE triggers run, also when a trigger sets the column.
+@setup test_assign
+test update-converts-set-date-once {
+    CREATE TABLE t (a int, d date, b text);
+    INSERT INTO t VALUES (1, NULL, NULL);
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '''z''');
+    UPDATE t SET d = '2026-1-2';
+    SELECT a, d, b FROM t;
+}
+expect {
+    1|2026-01-02|z
+}
+
+@setup test_assign
+test update-converts-set-date-that-trigger-sets-once {
+    CREATE TABLE t (a int, d date);
+    INSERT INTO t VALUES (1, NULL);
+    CREATE TRIGGER t_set_d BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('d', 'new.d + 1');
+    UPDATE t SET d = '2026-01-02';
+    SELECT a, d FROM t;
+}
+expect {
+    1|2026-01-03
+}
+
 @setup test_assign
 test update-returning-reads-assignment {
     CREATE TABLE t (a int, b int);
