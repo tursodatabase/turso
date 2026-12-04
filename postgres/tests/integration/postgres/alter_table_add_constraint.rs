@@ -76,6 +76,45 @@ fn second_run_of_a_prepared_add_constraint_adds_no_second_name_in_mvcc(db: TempD
     check_second_run_of_a_prepared_add_constraint(db, true);
 }
 
+#[turso_macros::test]
+fn foreign_keys_to_tables_with_long_names_are_kept_after_reopen(db: TempDatabase) {
+    // GIVEN: two parent tables whose names have 60 bytes, one name of ASCII
+    // characters and one of two-byte characters, and a child table with a
+    // foreign key to each that ALTER TABLE added. The engine stores each
+    // parent table under a name with its schema in front, which has more
+    // than the 63 bytes that PostgreSQL allows in a name.
+    let parents = ["a".repeat(60), "\u{e9}".repeat(30)];
+    let conn = connect(&db, false);
+    conn.execute("CREATE TABLE c (x text, y text)").unwrap();
+    for (parent, column) in parents.iter().zip(["x", "y"]) {
+        conn.execute(format!(
+            "CREATE TABLE \"{parent}\" (k text PRIMARY KEY);
+             INSERT INTO \"{parent}\" VALUES ('present');
+             ALTER TABLE c ADD FOREIGN KEY ({column}) REFERENCES \"{parent}\";"
+        ))
+        .unwrap();
+    }
+    conn.close().unwrap();
+    drop(conn);
+
+    // WHEN: the database is opened again.
+    let db = db.reopen();
+    let conn = connect(&db, false);
+
+    // THEN: each foreign key refuses a key that its parent table does not
+    // have, and the table accepts a row whose keys the parent tables have.
+    for row in ["('missing', 'present')", "('present', 'missing')"] {
+        let error = conn
+            .execute(format!("INSERT INTO c VALUES {row}"))
+            .unwrap_err();
+        assert_eq!(error.sqlstate, "23503", "{row}: {}", error.message);
+    }
+    conn.execute("INSERT INTO c VALUES ('present', 'present')")
+        .unwrap();
+    assert_eq!(rows(&conn, "SELECT x, y FROM c"), "present|present");
+    assert_eq!(integrity_check(&conn), ["ok"]);
+}
+
 fn check_added_constraints_after_reopen(db: TempDatabase, mvcc: bool) {
     // GIVEN: `pets` with a UNIQUE constraint from CREATE TABLE, and two
     // UNIQUE constraints, a foreign key and a CHECK constraint that ALTER
