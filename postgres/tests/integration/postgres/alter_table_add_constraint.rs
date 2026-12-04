@@ -32,6 +32,16 @@ fn added_constraints_are_kept_after_reopen_in_mvcc(db: TempDatabase) {
 }
 
 #[turso_macros::test]
+fn added_constraints_fail_in_the_same_order_after_reopen(db: TempDatabase) {
+    check_order_of_added_constraints(db, false);
+}
+
+#[turso_macros::test]
+fn added_constraints_fail_in_the_same_order_after_reopen_in_mvcc(db: TempDatabase) {
+    check_order_of_added_constraints(db, true);
+}
+
+#[turso_macros::test]
 fn failed_add_constraint_leaves_the_table_as_it_was(db: TempDatabase) {
     check_failed_add_constraint(db, false);
 }
@@ -202,6 +212,55 @@ fn check_failed_add_constraint(db: TempDatabase, mvcc: bool) {
         "items_code_key ; items_owner_id_fkey ; items_qty_check"
     );
     assert_eq!(integrity_check(&conn), ["ok"]);
+}
+
+fn check_order_of_added_constraints(db: TempDatabase, mvcc: bool) {
+    // GIVEN: a table with column-level and table-level CHECK and UNIQUE
+    // constraints from CREATE TABLE, and CHECK and UNIQUE constraints that
+    // ALTER TABLE added.
+    let conn = connect(&db, mvcc);
+    conn.execute(
+        "CREATE TABLE scores (
+             id int PRIMARY KEY,
+             a int CONSTRAINT a_positive CHECK (a > 0),
+             b int,
+             tag text UNIQUE,
+             CONSTRAINT b_positive CHECK (b > 0)
+         );
+         INSERT INTO scores VALUES (1, 1, 1, 't1');
+         ALTER TABLE scores ADD CONSTRAINT a_small CHECK (a < 100);
+         ALTER TABLE scores ADD CONSTRAINT b_small CHECK (b < 100);
+         ALTER TABLE scores ADD UNIQUE (b);",
+    )
+    .unwrap();
+    // Each row breaks two or more constraints.
+    let rows_that_fail = [
+        "INSERT INTO scores VALUES (2, -1, -1, 't2')",
+        "INSERT INTO scores VALUES (2, 200, 200, 't2')",
+        "INSERT INTO scores VALUES (2, -1, 200, 't2')",
+        "INSERT INTO scores VALUES (2, 200, 1, 't2')",
+        "INSERT INTO scores VALUES (2, 5, 1, 't1')",
+    ];
+    let failed_constraints = |conn: &Connection| -> Vec<String> {
+        rows_that_fail
+            .iter()
+            .map(|sql| {
+                let error = conn.execute(sql).unwrap_err();
+                format!("{} {:?}", error.sqlstate, error.constraint_name)
+            })
+            .collect()
+    };
+    let before = failed_constraints(&conn);
+    conn.close().unwrap();
+    drop(conn);
+
+    // WHEN: the test opens the database again.
+    let db = db.reopen();
+    let conn = connect(&db, mvcc);
+
+    // THEN: each row fails with the same constraint as before the reopen. The
+    // schema has the constraints in the order that a load gives them.
+    assert_eq!(failed_constraints(&conn), before);
 }
 
 /// A connection that checks foreign keys, in MVCC mode if `mvcc` is true.
