@@ -18,7 +18,7 @@ use crate::{
 };
 use branches::{mark_unlikely, unlikely};
 use rapidhash::fast::RapidHasher;
-use std::{cell::RefCell, hash::Hasher};
+use std::{cell::RefCell, hash::Hasher, ops::Range};
 use turso_macros::{turso_assert_eq, AtomicEnum};
 
 const DEFAULT_SEED: u64 = 1337;
@@ -31,7 +31,6 @@ pub const DEFAULT_MEM_BUDGET: usize = 32 * 1024;
 /// TODO: make configurable via PRAGMA
 #[cfg(not(debug_assertions))]
 pub const DEFAULT_MEM_BUDGET: usize = 64 * 1024 * 1024;
-const DEFAULT_BUCKETS: usize = 1024;
 /// Minimum number of partitions for grace hash join.
 pub const MIN_PARTITIONS: usize = 16;
 /// Maximum number of partitions for adaptive partitioning.
@@ -121,7 +120,7 @@ pub struct GraceProbeEntry {
     pub probe_rowid: i64,
 }
 
-/// A single entry in a hash table bucket.
+/// A single entry in a hash table.
 #[derive(Debug, Clone)]
 pub struct HashEntry {
     /// Hash value of the join keys.
@@ -436,28 +435,226 @@ impl Partitioning {
     }
 }
 
-/// A bucket in the hash table. Uses chaining for collision resolution.
-#[derive(Debug, Clone)]
-pub struct HashBucket {
-    entries: Vec<HashEntry>,
+/// Finds the entries with one hash in a list of entries that no longer
+/// changes. It has about one bucket per entry. The slots of bucket `b` are
+/// `slots[starts[b]..starts[b + 1]]`, in the order of their entries, so the
+/// rows that match one probe key come out in insertion order.
+#[derive(Default)]
+struct BucketIndex {
+    starts: Vec<u32>,
+    slots: Vec<BucketSlot>,
 }
 
-impl HashBucket {
-    fn new() -> Self {
-        Self { entries: vec![] }
+/// The hash of an entry and its position in the list of entries. A probe
+/// compares the hashes in the slots of a bucket and reads an entry only when
+/// its hash matches.
+#[derive(Clone, Copy)]
+struct BucketSlot {
+    hash: u64,
+    entry: u32,
+}
+
+impl BucketIndex {
+    fn build(entries: &EntryChunks) -> Result<Self> {
+        let num_entries = entry_position(entries.len())?;
+        let num_buckets = entries.len().next_power_of_two();
+        let mask = num_buckets - 1;
+        // `starts[b]` counts the entries of bucket `b`, then becomes the end of
+        // bucket `b`. The entries are placed from the last one backwards, so each
+        // bucket is filled from its end and `starts[b]` ends at its start.
+        let mut starts: Vec<u32> = (0..=num_buckets).map(|_| 0).try_collect()?;
+        for entry in entries.iter() {
+            starts[entry.hash as usize & mask] += 1;
+        }
+        let mut end = 0;
+        for start in &mut starts[..num_buckets] {
+            end += *start;
+            *start = end;
+        }
+        starts[num_buckets] = num_entries;
+        let mut slots: Vec<BucketSlot> = Vec::try_with_capacity_ext(entries.len())?;
+        slots.resize(entries.len(), BucketSlot { hash: 0, entry: 0 });
+        for position in (0..num_entries).rev() {
+            let hash = entries[position as usize].hash;
+            let start = &mut starts[hash as usize & mask];
+            *start -= 1;
+            slots[*start as usize] = BucketSlot {
+                hash,
+                entry: position,
+            };
+        }
+        Ok(Self { starts, slots })
     }
 
-    fn insert(&mut self, entry: HashEntry) -> Result<()> {
-        self.entries.try_push(entry)?;
+    /// The positions in `slots` of the bucket of `hash`. An index that was not
+    /// built, such as the index of a partition without chunks, has no entries.
+    fn bucket(&self, hash: u64) -> Range<usize> {
+        let Some(mask) = self.starts.len().checked_sub(2) else {
+            return 0..0;
+        };
+        let bucket = hash as usize & mask;
+        self.starts[bucket] as usize..self.starts[bucket + 1] as usize
+    }
+}
+
+/// Converts a number of entries or an entry position to the `u32` that the
+/// indexes store. `u32::MAX` is reserved for `NO_ENTRY`.
+fn entry_position(position: usize) -> Result<u32> {
+    match u32::try_from(position) {
+        Ok(position) if position != NO_ENTRY => Ok(position),
+        _ => Err(LimboError::InternalError(
+            "hash table holds too many entries".into(),
+        )),
+    }
+}
+
+const NO_ENTRY: u32 = u32::MAX;
+
+/// Finds the entry with a key while a DISTINCT adds entries. Different keys have
+/// the same hash only rarely, so each hash maps to its last entry, and each entry
+/// links to the entry before it with the same hash.
+#[derive(Default)]
+struct DistinctIndex {
+    last_with_hash: HashMap<u64, u32>,
+    /// For each entry, the entry added before it with the same hash, or `NO_ENTRY`.
+    previous_with_hash: Vec<u32>,
+}
+
+impl DistinctIndex {
+    fn contains(
+        &self,
+        entries: &EntryChunks,
+        hash: u64,
+        key_refs: &[ValueRef],
+        collations: &[CollationSeq],
+    ) -> bool {
+        let Some(&last) = self.last_with_hash.get(&hash) else {
+            return false;
+        };
+        let mut position = last;
+        while position != NO_ENTRY {
+            let entry = &entries[position as usize];
+            if keys_equal_distinct(&entry.key_values, key_refs, collations) {
+                return true;
+            }
+            position = self.previous_with_hash[position as usize];
+        }
+        false
+    }
+
+    fn add(&mut self, hash: u64, position: u32) -> Result<()> {
+        let previous = self
+            .last_with_hash
+            .try_insert(hash, position)?
+            .unwrap_or(NO_ENTRY);
+        self.previous_with_hash.try_push(previous)?;
         Ok(())
     }
 
-    const fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    /// Empties the index for the next run of a DISTINCT, for example in a
+    /// correlated subquery. Clearing the map costs time in proportion to its
+    /// capacity, so a map much larger than its last use is freed instead.
+    fn clear(&mut self) {
+        if self.last_with_hash.capacity() > 4 * self.last_with_hash.len().max(64) {
+            *self = Self::default();
+        } else {
+            self.last_with_hash.clear();
+            self.previous_with_hash.clear();
+        }
+    }
+}
+
+/// One bit per entry, set when a probe matched the entry. Outer joins use it to
+/// find the build rows that no probe matched.
+#[derive(Default)]
+struct MatchedBits(Vec<u64>);
+
+impl MatchedBits {
+    fn new(num_entries: usize) -> Result<Self> {
+        Ok(Self(
+            (0..num_entries.div_ceil(64)).map(|_| 0).try_collect()?,
+        ))
     }
 
-    fn size_bytes(&self) -> usize {
-        self.entries.iter().map(|e| e.size_bytes()).sum()
+    fn set(&mut self, position: usize) {
+        self.0[position / 64] |= 1 << (position % 64);
+    }
+
+    fn get(&self, position: usize) -> bool {
+        self.0[position / 64] & (1 << (position % 64)) != 0
+    }
+
+    fn clear(&mut self) {
+        self.0.fill(0);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Entries in chunks of a fixed size, so that adding an entry never moves the
+/// entries before it. A growing `Vec` copies all entries when it grows, and
+/// for a moment holds the old and the new copy.
+#[derive(Default)]
+struct EntryChunks {
+    chunks: Vec<Vec<HashEntry>>,
+    len: usize,
+}
+
+const ENTRY_CHUNK_BITS: u32 = 10;
+const ENTRY_CHUNK_LEN: usize = 1 << ENTRY_CHUNK_BITS;
+
+impl EntryChunks {
+    fn try_push(&mut self, entry: HashEntry) -> Result<()> {
+        if self.len == self.chunks.len() * ENTRY_CHUNK_LEN {
+            self.chunks
+                .try_push(Vec::try_with_capacity_ext(ENTRY_CHUNK_LEN)?)?;
+        }
+        let chunk = self.chunks.last_mut().expect("a chunk with room was added");
+        turso_assert!(
+            chunk.len() < chunk.capacity(),
+            "a chunk never grows past its capacity, so its entries never move"
+        );
+        chunk.push(entry);
+        self.len += 1;
+        Ok(())
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &HashEntry> {
+        self.chunks.iter().flatten()
+    }
+
+    #[cfg(test)]
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut HashEntry> {
+        self.chunks.iter_mut().flatten()
+    }
+
+    /// Removes all entries and returns them in order.
+    fn drain(&mut self) -> impl Iterator<Item = HashEntry> {
+        self.len = 0;
+        std::mem::take(&mut self.chunks).into_iter().flatten()
+    }
+
+    /// Removes all entries, and keeps the first chunk for the next entries.
+    fn clear(&mut self) {
+        self.chunks.truncate(1);
+        if let Some(chunk) = self.chunks.first_mut() {
+            chunk.clear();
+        }
+        self.len = 0;
+    }
+}
+
+impl std::ops::Index<usize> for EntryChunks {
+    type Output = HashEntry;
+
+    fn index(&self, position: usize) -> &HashEntry {
+        &self.chunks[position >> ENTRY_CHUNK_BITS][position & (ENTRY_CHUNK_LEN - 1)]
     }
 }
 
@@ -511,14 +708,17 @@ pub struct SpilledPartition {
     read_buffer: Arc<RwLock<Vec<u8>>>,
     /// Length of data in read buffer
     buffer_len: Arc<AtomicUsize>,
-    /// Hash buckets for this partition (populated after loading)
-    buckets: Vec<HashBucket>,
+    /// Entries of this partition in the order of its chunks (populated after loading)
+    entries: EntryChunks,
+    /// Finds the entries of a hash (built after loading)
+    index: BucketIndex,
     /// Current chunk being loaded (for multi-chunk reads)
     current_chunk_idx: usize,
-    /// Approximate memory used by the resident buckets for this partition
+    /// Approximate memory used by the resident entries of this partition
     resident_mem: usize,
-    /// Parallel to `buckets`: tracks which entries have been matched (for FULL OUTER JOIN).
-    matched_bits: Vec<Vec<bool>>,
+    /// Which entries have been matched (for FULL OUTER JOIN). Each load parses
+    /// the chunks in the same order, so the bits stay valid after a reload.
+    matched: MatchedBits,
     /// Partial entry bytes spanning chunk boundaries
     partial_entry: Vec<u8>,
     /// Parsed entries for validation
@@ -534,10 +734,11 @@ impl SpilledPartition {
             io_state: Arc::new(AtomicSpillIOState::new(SpillIOState::None)),
             read_buffer: Arc::new(RwLock::new(vec![])),
             buffer_len: Arc::new(atomic::AtomicUsize::new(0)),
-            buckets: vec![],
+            entries: EntryChunks::default(),
+            index: BucketIndex::default(),
             current_chunk_idx: 0,
             resident_mem: 0,
-            matched_bits: vec![],
+            matched: MatchedBits::default(),
             partial_entry: vec![],
             parsed_entries: 0,
         }
@@ -575,11 +776,12 @@ impl SpilledPartition {
         )
     }
 
-    /// Drop the loaded buckets so that the next load reads every chunk from disk.
+    /// Drop the loaded entries so that the next load reads every chunk from disk.
     /// Returns the resident memory that was freed.
     fn unload(&mut self) -> usize {
         let freed = self.resident_mem;
-        self.buckets.clear();
+        self.entries = EntryChunks::default();
+        self.index = BucketIndex::default();
         self.state = PartitionState::OnDisk;
         self.resident_mem = 0;
         self.current_chunk_idx = 0;
@@ -675,8 +877,6 @@ impl PartitionBuffer {
 /// Configuration for the hash table.
 #[derive(Debug, Clone)]
 pub struct HashTableConfig {
-    /// Initial number of buckets (must be power of 2).
-    pub initial_buckets: usize,
     /// Maximum memory budget in bytes.
     pub mem_budget: usize,
     /// Number of keys in the join condition.
@@ -694,7 +894,6 @@ pub struct HashTableConfig {
 impl Default for HashTableConfig {
     fn default() -> Self {
         Self {
-            initial_buckets: DEFAULT_BUCKETS,
             mem_budget: DEFAULT_MEM_BUDGET,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -997,14 +1196,17 @@ enum GracePartitionLoadState {
 /// - a owned copy of the join key values, and
 /// - the rowid of the build-side row, used later to SeekRowid into the build table.
 ///
-/// Collisions within a hash bucket are resolved using simple chaining (a `Vec<HashEntry>`),
-/// and equality is determined by comparing the stored key values against probe keys using
-/// the same collation-aware comparison logic that was used when hashing.
+/// The entries are kept in one list in insertion order. For a join, a bucket index built
+/// at the end of the build finds the entries of a hash; for DISTINCT, a hash map finds them
+/// while entries are added. Equality is determined by comparing the stored key values against
+/// probe keys using the same collation-aware comparison logic that was used when hashing.
 pub struct HashTable {
-    /// Initial bucket count used to reinitialize after spills.
-    initial_buckets: usize,
-    /// The hash buckets (used when not spilled).
-    buckets: Vec<HashBucket>,
+    /// Entries of the table while it has not spilled, in insertion order.
+    entries: EntryChunks,
+    /// Finds the entries of a hash for a join probe. `finalize_build` builds it.
+    index: BucketIndex,
+    /// Finds an entry by key for DISTINCT while entries are added.
+    distinct_index: DistinctIndex,
     /// Number of entries in the table.
     num_entries: usize,
     /// Current memory usage in bytes.
@@ -1019,10 +1221,11 @@ pub struct HashTable {
     state: HashTableState,
     /// IO object for disk operations.
     io: Arc<dyn IO>,
-    /// Current probe position bucket index.
-    probe_bucket_idx: usize,
-    /// Current probe entry index within bucket.
-    probe_entry_idx: usize,
+    /// Positions in the slots of the bucket index that the current probe has not
+    /// checked yet.
+    probe_slots: Range<usize>,
+    /// Position of the entry of the last match, for `mark_current_matched`.
+    probe_match: Option<usize>,
     /// Cached hash of current probe keys (to avoid recomputing)
     current_probe_hash: Option<u64>,
     /// Current probe key values being searched.
@@ -1030,8 +1233,6 @@ pub struct HashTable {
     spill_state: Option<SpillState>,
     /// Index of current spilled partition being probed
     current_spill_partition_idx: usize,
-    /// Track non-empty buckets for fast clear in distinct/group-by usage.
-    non_empty_buckets: Vec<usize>,
     /// LRU of resident spilled partitions to cap memory for DISTINCT, grace,
     /// and unmatched-scan partition loads.
     loaded_partitions_lru: RefCell<VecDeque<usize>>,
@@ -1039,11 +1240,9 @@ pub struct HashTable {
     temp_store: crate::TempStore,
     /// Whether to track matched entries (for FULL OUTER JOIN).
     track_matched: bool,
-    /// Parallel to `buckets`: one `Vec<bool>` per bucket tracking which entries were matched.
-    matched_bits: Vec<Vec<bool>>,
-    /// Bucket index for iterating unmatched entries.
-    unmatched_scan_bucket: usize,
-    /// Entry index within bucket for iterating unmatched entries.
+    /// Which entries of `entries` have been matched (for FULL OUTER JOIN).
+    matched: MatchedBits,
+    /// Position of the next entry to check when iterating unmatched entries.
     unmatched_scan_entry: usize,
     /// Partition index for iterating unmatched entries in spilled mode.
     unmatched_scan_partition: usize,
@@ -1098,16 +1297,10 @@ impl HashTable {
                 "custom collations are not supported by hash tables".to_string(),
             ));
         }
-        let num_buckets = config.initial_buckets;
-        let buckets = (0..num_buckets).map(|_| HashBucket::new()).try_collect()?;
-        let matched_bits = if config.track_matched {
-            (0..num_buckets).map(|_| vec![]).try_collect()?
-        } else {
-            vec![]
-        };
         Ok(Self {
-            initial_buckets: config.initial_buckets,
-            buckets,
+            entries: EntryChunks::default(),
+            index: BucketIndex::default(),
+            distinct_index: DistinctIndex::default(),
             num_entries: 0,
             mem_used: 0,
             mem_budget: config.mem_budget,
@@ -1115,18 +1308,16 @@ impl HashTable {
             collations: config.collations,
             state: HashTableState::Building,
             io,
-            probe_bucket_idx: 0,
-            probe_entry_idx: 0,
+            probe_slots: 0..0,
+            probe_match: None,
             current_probe_keys: None,
             current_probe_hash: None,
             spill_state: None,
             current_spill_partition_idx: 0,
             loaded_partitions_lru: VecDeque::new().into(),
-            non_empty_buckets: vec![],
             temp_store: config.temp_store,
             track_matched: config.track_matched,
-            matched_bits,
-            unmatched_scan_bucket: 0,
+            matched: MatchedBits::default(),
             unmatched_scan_entry: 0,
             unmatched_scan_partition: 0,
             partition_count_override: config.partition_count,
@@ -1273,15 +1464,9 @@ impl HashTable {
             // In spilled mode, insert into partition buffer
             spill_state.partition_buffers[partition_idx].insert(entry)?;
         } else {
-            // Normal mode, insert into hash bucket
-            let bucket_idx = (hash as usize) % self.buckets.len();
-            if self.buckets[bucket_idx].entries.is_empty() {
-                self.non_empty_buckets.try_push(bucket_idx)?;
-            }
-            self.buckets[bucket_idx].insert(entry)?;
-            if self.track_matched {
-                self.matched_bits[bucket_idx].try_push(false)?;
-            }
+            // Normal mode. `finalize_build` builds the index for probing,
+            // because a join does not probe before it.
+            self.entries.try_push(entry)?;
         }
 
         self.num_entries += 1;
@@ -1380,15 +1565,12 @@ impl HashTable {
             return Ok(IOResult::Done(true));
         }
 
-        // Non-spilled mode: check main buckets
-        let bucket_idx = (hash as usize) % self.buckets.len();
-        let bucket = &self.buckets[bucket_idx];
-        for entry in &bucket.entries {
-            if entry.hash == hash
-                && keys_equal_distinct(&entry.key_values, key_refs, &self.collations)
-            {
-                return Ok(IOResult::Done(false));
-            }
+        // Non-spilled mode: check the entries in memory
+        if self
+            .distinct_index
+            .contains(&self.entries, hash, key_refs, &self.collations)
+        {
+            return Ok(IOResult::Done(false));
         }
 
         let entry_size = HashEntry::size_from_values(key_values, &[]);
@@ -1404,14 +1586,13 @@ impl HashTable {
             return self.insert_distinct(key_values, key_refs, metrics);
         }
 
-        if self.buckets[bucket_idx].entries.is_empty() {
-            self.non_empty_buckets.try_push(bucket_idx)?;
-        }
-        self.buckets[bucket_idx].insert(HashEntry::new(
+        let position = entry_position(self.entries.len())?;
+        self.entries.try_push(HashEntry::new(
             hash,
             key_values.iter().cloned().try_collect()?,
             0,
         ))?;
+        self.distinct_index.add(hash, position)?;
         self.num_entries += 1;
         self.mem_used += entry_size;
         Ok(IOResult::Done(true))
@@ -1504,12 +1685,16 @@ impl HashTable {
         let Some(partition) = spill_state.find_partition(partition_idx) else {
             return Ok(IOResult::Done(false));
         };
-        if partition.buckets.is_empty() {
-            return Ok(IOResult::Done(false));
-        }
-        let bucket = &partition.buckets[(hash as usize) % partition.buckets.len()];
-        Ok(IOResult::Done(bucket.entries.iter().any(|entry| {
-            entry.hash == hash && keys_equal_distinct(&entry.key_values, key_refs, &self.collations)
+        let entries = &partition.entries;
+        let index = &partition.index;
+        Ok(IOResult::Done(index.bucket(hash).any(|position| {
+            let slot = index.slots[position];
+            slot.hash == hash
+                && keys_equal_distinct(
+                    &entries[slot.entry as usize].key_values,
+                    key_refs,
+                    &self.collations,
+                )
         })))
     }
 
@@ -1534,59 +1719,47 @@ impl HashTable {
             self.state = HashTableState::Building;
             self.current_probe_keys = None;
             self.current_probe_hash = None;
-            self.probe_bucket_idx = 0;
-            self.probe_entry_idx = 0;
+            self.probe_slots = 0..0;
+            self.probe_match = None;
             self.current_spill_partition_idx = 0;
             self.loaded_partitions_lru.borrow_mut().clear();
-            self.non_empty_buckets.clear();
             self.probe_spill_state = None;
             self.grace_state = None;
             return Ok(());
         }
 
-        if self.spill_state.is_some() {
-            // Drop spilled partitions and reset buckets.
-            self.spill_state = None;
-            let bucket_count = self.initial_buckets.max(1);
-            self.buckets = (0..bucket_count).map(|_| HashBucket::new()).try_collect()?;
-            self.non_empty_buckets.clear();
-        } else {
-            for &idx in &self.non_empty_buckets {
-                self.buckets[idx].entries.clear();
-            }
-            self.non_empty_buckets.clear();
-        }
+        // Spilled partitions go with the spill state. The entries in memory are
+        // cleared without freeing them, so that a DISTINCT that runs again, for
+        // example in a correlated subquery, does not allocate them again.
+        self.spill_state = None;
+        self.entries.clear();
+        self.index = BucketIndex::default();
+        self.distinct_index.clear();
 
         self.num_entries = 0;
         self.mem_used = 0;
         self.state = HashTableState::Building;
         self.current_probe_keys = None;
         self.current_probe_hash = None;
-        self.probe_bucket_idx = 0;
-        self.probe_entry_idx = 0;
+        self.probe_slots = 0..0;
+        self.probe_match = None;
         self.current_spill_partition_idx = 0;
         self.loaded_partitions_lru.borrow_mut().clear();
         Ok(())
     }
 
-    /// Redistribute existing bucket entries into partition buffers for grace hash join.
+    /// Redistribute the entries in memory into partition buffers for grace hash join.
     fn redistribute_to_partitions(&mut self) -> Result<()> {
-        let partitioning = {
-            let spill_state = self.spill_state.as_ref().expect("spill state must exist");
-            spill_state.partitioning
-        };
-        for bucket in self.buckets.drain(..) {
-            for entry in bucket.entries {
-                let partition_idx = partitioning.index(entry.hash);
-                self.spill_state
-                    .as_mut()
-                    .expect("spill state must exist")
-                    .partition_buffers[partition_idx]
-                    .insert(entry)?;
-            }
+        let spill_state = self.spill_state.as_mut().expect("spill state must exist");
+        let partitioning = spill_state.partitioning;
+        for entry in self.entries.drain() {
+            spill_state.partition_buffers[partitioning.index(entry.hash)].insert(entry)?;
         }
-        // Clear in-memory matched bits; spilled partitions will have their own.
-        self.matched_bits.clear();
+        // The indexes and matched bits of the entries in memory go; spilled
+        // partitions will have their own.
+        self.index = BucketIndex::default();
+        self.distinct_index = DistinctIndex::default();
+        self.matched = MatchedBits::default();
         Ok(())
     }
 
@@ -1666,7 +1839,7 @@ impl HashTable {
         self.spill_partitions(&partitions_to_spill, metrics)
     }
 
-    /// Convert a never-spilled partition buffer into in-memory buckets for probing.
+    /// Convert a never-spilled partition buffer into an in-memory partition for probing.
     fn materialize_partition_in_memory(&mut self, partition_idx: usize) -> Result<()> {
         let spill_state = self.spill_state.as_mut().expect("spill state must exist");
         if spill_state.find_partition(partition_idx).is_some() {
@@ -1678,30 +1851,22 @@ impl HashTable {
             return Ok(());
         }
 
-        let entries = std::mem::replace(&mut partition_buffer.entries, vec![]);
+        let buffered = std::mem::replace(&mut partition_buffer.entries, vec![]);
         // we don't change self.mem_used here, as these entries
         // were always in memory. we’re just changing their layout
         partition_buffer.mem_used = 0;
 
-        let bucket_count = entries.len().next_power_of_two().max(64);
-        let mut buckets: Vec<_> = (0..bucket_count).map(|_| HashBucket::new()).try_collect()?;
-        for entry in entries {
-            let bucket_idx = (entry.hash as usize) % bucket_count;
-            buckets[bucket_idx].insert(entry)?;
+        let mut entries = EntryChunks::default();
+        for entry in buffered {
+            entries.try_push(entry)?;
         }
-
-        let matched_bits = if self.track_matched {
-            buckets
-                .iter()
-                .map(|b| vec![false; b.entries.len()])
-                .try_collect()?
-        } else {
-            vec![]
-        };
         let mut partition = SpilledPartition::new(partition_idx);
+        partition.index = BucketIndex::build(&entries)?;
+        if self.track_matched {
+            partition.matched = MatchedBits::new(entries.len())?;
+        }
+        partition.entries = entries;
         partition.state = PartitionState::InMemory;
-        partition.buckets = buckets;
-        partition.matched_bits = matched_bits;
         partition.resident_mem = 0;
         spill_state.partitions.try_push(partition)?;
         Ok(())
@@ -1758,6 +1923,11 @@ impl HashTable {
             for partition_idx in materialize_targets {
                 self.materialize_partition_in_memory(partition_idx)?;
             }
+        } else {
+            self.index = BucketIndex::build(&self.entries)?;
+            if self.track_matched {
+                self.matched = MatchedBits::new(self.entries.len())?;
+            }
         }
         self.current_spill_partition_idx = 0;
         self.state = HashTableState::Probing;
@@ -1777,6 +1947,8 @@ impl HashTable {
             "Cannot probe hash table in unexpected state",
             { "state": format!("{:?}", self.state) }
         );
+        self.probe_slots = 0..0;
+        self.probe_match = None;
 
         // Skip probing if any key is NULL - NULL can never match anything in SQL
         if has_null_key(&probe_keys) {
@@ -1789,96 +1961,24 @@ impl HashTable {
         let hash = hash_join_key(&probe_keys, &self.collations);
         self.current_probe_keys = Some(probe_keys);
         self.current_probe_hash = Some(hash);
+        self.record_probe_call(metrics);
 
-        // Reset probe state
-        self.probe_entry_idx = 0;
-
-        if self.spill_state.is_some() {
-            // In spilled mode, search through loaded entries from spilled partitions
-            // that match this probe key's partition
-            let partitioning = {
-                let spill_state = self.spill_state.as_ref().expect("spill state must exist");
-                spill_state.partitioning
-            };
-            let target_partition = partitioning.index(hash);
-            self.record_probe_call(metrics);
+        if let Some(spill_state) = self.spill_state.as_ref() {
+            // In spilled mode, search the loaded partition of this probe key
+            let target_partition = spill_state.partitioning.index(hash);
             self.touch_partition_lru(target_partition);
-
-            let bucket_idx = {
-                let spill_state = self.spill_state.as_ref().expect("spill state must exist");
-                let Some(partition) = spill_state.find_partition(target_partition) else {
-                    return Ok(None);
-                };
-                if partition.buckets.is_empty() {
-                    return Ok(None);
-                }
-                (hash as usize) % partition.buckets.len()
+            let Some(partition) = spill_state.find_partition(target_partition) else {
+                return Ok(None);
             };
-
-            self.probe_bucket_idx = bucket_idx;
+            if !partition.is_loaded() {
+                return Ok(None);
+            }
+            self.probe_slots = partition.index.bucket(hash);
             self.current_spill_partition_idx = target_partition;
-
-            let match_idx = {
-                let probe_keys = self
-                    .current_probe_keys
-                    .as_ref()
-                    .expect("probe keys were set");
-                let spill_state = self.spill_state.as_ref().expect("spill state must exist");
-                let Some(partition) = spill_state.find_partition(target_partition) else {
-                    return Ok(None);
-                };
-                let bucket = &partition.buckets[bucket_idx];
-                let mut found = None;
-                for (idx, entry) in bucket.entries.iter().enumerate() {
-                    if entry.hash == hash
-                        && keys_equal(&entry.key_values, probe_keys, &self.collations)
-                    {
-                        found = Some(idx);
-                        break;
-                    }
-                }
-                found
-            };
-
-            if let Some(idx) = match_idx {
-                self.probe_entry_idx = idx + 1;
-                let spill_state = self.spill_state.as_ref().expect("spill state must exist");
-                let Some(partition) = spill_state.find_partition(target_partition) else {
-                    return Ok(None);
-                };
-                let bucket = &partition.buckets[bucket_idx];
-                return Ok(bucket.entries.get(idx));
-            }
-            Ok(None)
         } else {
-            // Normal mode - search in hash buckets
-            self.record_probe_call(metrics);
-            let bucket_idx = (hash as usize) % self.buckets.len();
-            self.probe_bucket_idx = bucket_idx;
-            let match_idx = {
-                let probe_keys = self
-                    .current_probe_keys
-                    .as_ref()
-                    .expect("probe keys were set");
-                let bucket = &self.buckets[bucket_idx];
-                let mut found = None;
-                for (idx, entry) in bucket.entries.iter().enumerate() {
-                    if entry.hash == hash
-                        && keys_equal(&entry.key_values, probe_keys, &self.collations)
-                    {
-                        found = Some(idx);
-                        break;
-                    }
-                }
-                found
-            };
-
-            if let Some(idx) = match_idx {
-                self.probe_entry_idx = idx + 1;
-                return Ok(self.buckets[bucket_idx].entries.get(idx));
-            }
-            Ok(None)
+            self.probe_slots = self.index.bucket(hash);
         }
+        self.next_match()
     }
 
     /// Get the next matching entry for the current probe keys.
@@ -1902,42 +2002,33 @@ impl HashTable {
             }
         };
 
-        if let Some(spill_state) = self.spill_state.as_ref() {
-            let partition_idx = self.current_spill_partition_idx;
-
-            turso_assert_eq!(partition_idx, self.partition_index(hash));
-            let Some(partition) = spill_state.find_partition(partition_idx) else {
-                return Ok(None);
-            };
-            if partition.buckets.is_empty() {
-                return Ok(None);
+        let (entries, index) = match self.spill_state.as_ref() {
+            Some(spill_state) => {
+                let partition_idx = self.current_spill_partition_idx;
+                turso_assert_eq!(partition_idx, spill_state.partitioning.index(hash));
+                let Some(partition) = spill_state.find_partition(partition_idx) else {
+                    return Ok(None);
+                };
+                (&partition.entries, &partition.index)
             }
-
-            let bucket = &partition.buckets[self.probe_bucket_idx];
-            // Continue from where we left off
-            for idx in self.probe_entry_idx..bucket.entries.len() {
-                let entry = &bucket.entries[idx];
-                if entry.hash == hash && keys_equal(&entry.key_values, probe_keys, &self.collations)
-                {
-                    self.probe_entry_idx = idx + 1;
-                    return Ok(Some(entry));
-                }
-            }
-            Ok(None)
-        } else {
-            // non-spilled case, seach in main buckets
-            let bucket = &self.buckets[self.probe_bucket_idx];
-            for idx in self.probe_entry_idx..bucket.entries.len() {
-                let entry = &bucket.entries[idx];
-                if entry.hash == hash && keys_equal(&entry.key_values, probe_keys, &self.collations)
-                {
-                    // update probe entry index for next call
-                    self.probe_entry_idx = idx + 1;
-                    return Ok(Some(entry));
-                }
-            }
-            Ok(None)
-        }
+            None => (&self.entries, &self.index),
+        };
+        // Continue from where the last match was found
+        let Some(position) = find_in_slots(
+            entries,
+            index,
+            self.probe_slots.clone(),
+            hash,
+            probe_keys,
+            &self.collations,
+        ) else {
+            self.probe_slots = 0..0;
+            return Ok(None);
+        };
+        self.probe_slots.start = position + 1;
+        let entry = index.slots[position].entry as usize;
+        self.probe_match = Some(entry);
+        Ok(Some(&entries[entry]))
     }
 
     /// Mark the current matched entry as "matched" for outer join tracking.
@@ -1946,36 +2037,30 @@ impl HashTable {
         if !self.track_matched {
             return;
         }
-        let entry_idx = self
-            .probe_entry_idx
-            .checked_sub(1)
+        let entry = self
+            .probe_match
             .expect("mark_current_matched called without prior probe match");
-        let bucket_idx = self.probe_bucket_idx;
         if let Some(spill_state) = &mut self.spill_state {
             let partition_idx = self.current_spill_partition_idx;
             let partition = spill_state
                 .find_partition_mut(partition_idx)
                 .expect("spilled partition missing during mark_current_matched");
-            partition.matched_bits[bucket_idx][entry_idx] = true;
+            partition.matched.set(entry);
         } else {
-            self.matched_bits[bucket_idx][entry_idx] = true;
+            self.matched.set(entry);
         }
     }
 
-    /// Reset all matched_bits to false. Called at the start of each outer-loop
+    /// Reset all matched bits to false. Called at the start of each outer-loop
     /// iteration so that marks from a previous iteration don't suppress NULL-fill
     /// rows in the current one.
     pub fn reset_matched_bits(&mut self) {
         if let Some(spill_state) = self.spill_state.as_mut() {
             for partition in &mut spill_state.partitions {
-                for bits in &mut partition.matched_bits {
-                    bits.fill(false);
-                }
+                partition.matched.clear();
             }
         }
-        for bits in &mut self.matched_bits {
-            bits.fill(false);
-        }
+        self.matched.clear();
     }
 
     /// Start a new probe pass over the same build side. The build is done once,
@@ -1999,8 +2084,8 @@ impl HashTable {
         self.grace_state = None;
         self.current_probe_keys = None;
         self.current_probe_hash = None;
-        self.probe_bucket_idx = 0;
-        self.probe_entry_idx = 0;
+        self.probe_slots = 0..0;
+        self.probe_match = None;
         self.current_spill_partition_idx = 0;
         self.reset_matched_bits();
         self.begin_unmatched_scan();
@@ -2009,7 +2094,6 @@ impl HashTable {
 
     /// Reset the unmatched scan state to the beginning.
     pub fn begin_unmatched_scan(&mut self) {
-        self.unmatched_scan_bucket = 0;
         self.unmatched_scan_entry = 0;
         self.unmatched_scan_partition = 0;
     }
@@ -2035,24 +2119,18 @@ impl HashTable {
             }
             return self.next_unmatched_spilled();
         }
-        self.next_unmatched_main_buckets()
+        self.next_unmatched_main_entries()
     }
 
-    fn next_unmatched_main_buckets(&mut self) -> Option<&HashEntry> {
-        while self.unmatched_scan_bucket < self.buckets.len() {
-            let bucket = &self.buckets[self.unmatched_scan_bucket];
-            let matched = &self.matched_bits[self.unmatched_scan_bucket];
-            while self.unmatched_scan_entry < bucket.entries.len() {
-                let idx = self.unmatched_scan_entry;
-                self.unmatched_scan_entry += 1;
-                if !matched[idx] {
-                    return Some(&bucket.entries[idx]);
-                }
-            }
-            self.unmatched_scan_bucket += 1;
-            self.unmatched_scan_entry = 0;
-        }
-        None
+    fn next_unmatched_main_entries(&mut self) -> Option<&HashEntry> {
+        let Some(position) =
+            first_unmatched(&self.matched, self.entries.len(), self.unmatched_scan_entry)
+        else {
+            self.unmatched_scan_entry = self.entries.len();
+            return None;
+        };
+        self.unmatched_scan_entry = position + 1;
+        Some(&self.entries[position])
     }
 
     /// Advance to the next unmatched entry across spilled partitions.
@@ -2066,21 +2144,15 @@ impl HashTable {
                 // Return None to signal we need I/O; caller will re-enter.
                 return None;
             }
-            while self.unmatched_scan_bucket < partition.buckets.len() {
-                let bucket = &partition.buckets[self.unmatched_scan_bucket];
-                let matched = &partition.matched_bits[self.unmatched_scan_bucket];
-                while self.unmatched_scan_entry < bucket.entries.len() {
-                    let idx = self.unmatched_scan_entry;
-                    self.unmatched_scan_entry += 1;
-                    if !matched[idx] {
-                        return Some(&bucket.entries[idx]);
-                    }
-                }
-                self.unmatched_scan_bucket += 1;
-                self.unmatched_scan_entry = 0;
+            if let Some(position) = first_unmatched(
+                &partition.matched,
+                partition.entries.len(),
+                self.unmatched_scan_entry,
+            ) {
+                self.unmatched_scan_entry = position + 1;
+                return Some(&partition.entries[position]);
             }
             self.unmatched_scan_partition += 1;
-            self.unmatched_scan_bucket = 0;
             self.unmatched_scan_entry = 0;
         }
         None
@@ -2094,7 +2166,6 @@ impl HashTable {
             let partition = &spill_state.partitions[self.unmatched_scan_partition];
             if !partition.chunks.is_empty() {
                 self.unmatched_scan_partition += 1;
-                self.unmatched_scan_bucket = 0;
                 self.unmatched_scan_entry = 0;
                 continue;
             }
@@ -2105,22 +2176,16 @@ impl HashTable {
                 { "partition_idx": partition.partition_idx }
             );
 
-            while self.unmatched_scan_bucket < partition.buckets.len() {
-                let bucket = &partition.buckets[self.unmatched_scan_bucket];
-                let matched = &partition.matched_bits[self.unmatched_scan_bucket];
-                while self.unmatched_scan_entry < bucket.entries.len() {
-                    let idx = self.unmatched_scan_entry;
-                    self.unmatched_scan_entry += 1;
-                    if !matched[idx] {
-                        return Some(&bucket.entries[idx]);
-                    }
-                }
-                self.unmatched_scan_bucket += 1;
-                self.unmatched_scan_entry = 0;
+            if let Some(position) = first_unmatched(
+                &partition.matched,
+                partition.entries.len(),
+                self.unmatched_scan_entry,
+            ) {
+                self.unmatched_scan_entry = position + 1;
+                return Some(&partition.entries[position]);
             }
 
             self.unmatched_scan_partition += 1;
-            self.unmatched_scan_bucket = 0;
             self.unmatched_scan_entry = 0;
         }
         None
@@ -2140,20 +2205,16 @@ impl HashTable {
             return None;
         }
 
-        while self.unmatched_scan_bucket < partition.buckets.len() {
-            let bucket = &partition.buckets[self.unmatched_scan_bucket];
-            let matched = &partition.matched_bits[self.unmatched_scan_bucket];
-            while self.unmatched_scan_entry < bucket.entries.len() {
-                let idx = self.unmatched_scan_entry;
-                self.unmatched_scan_entry += 1;
-                if !matched[idx] {
-                    return Some(&bucket.entries[idx]);
-                }
-            }
-            self.unmatched_scan_bucket += 1;
-            self.unmatched_scan_entry = 0;
-        }
-        None
+        let Some(position) = first_unmatched(
+            &partition.matched,
+            partition.entries.len(),
+            self.unmatched_scan_entry,
+        ) else {
+            self.unmatched_scan_entry = partition.entries.len();
+            return None;
+        };
+        self.unmatched_scan_entry = position + 1;
+        Some(&partition.entries[position])
     }
 
     /// Get the current partition index for unmatched scan (for spilled partition loading).
@@ -2229,10 +2290,8 @@ impl HashTable {
                             let is_first_load = matches!(spilled.state, PartitionState::OnDisk)
                                 && spilled.current_chunk_idx == 0;
                             if is_first_load {
-                                let total_entries = spilled.total_num_entries();
-                                let bucket_count = total_entries.next_power_of_two().max(64);
-                                spilled.buckets =
-                                    (0..bucket_count).map(|_| HashBucket::new()).try_collect()?;
+                                spilled.entries = EntryChunks::default();
+                                spilled.index = BucketIndex::default();
                                 spilled.parsed_entries = 0;
                                 spilled.partial_entry.clear();
                             }
@@ -2299,7 +2358,7 @@ impl HashTable {
         }
     }
 
-    /// Parse entries from the current chunk buffer into buckets for a partition.
+    /// Parse entries from the current chunk buffer into the entries of a partition.
     fn parse_partition_chunk(
         &mut self,
         partition_idx: usize,
@@ -2369,8 +2428,7 @@ impl HashTable {
                     "expected to consume entire entry"
                 );
 
-                let bucket_idx = (entry.hash as usize) % partition.buckets.len();
-                partition.buckets[bucket_idx].insert(entry)?;
+                partition.entries.try_push(entry)?;
                 partition.parsed_entries += 1;
                 offset += total_needed;
             }
@@ -2390,20 +2448,17 @@ impl HashTable {
                     partition.parsed_entries == total_num_entries,
                     "parsed entry count mismatch"
                 );
-                if self.track_matched && partition.matched_bits.is_empty() {
-                    // Only initialize matched_bits on the first load. On subsequent
+                partition.index = BucketIndex::build(&partition.entries)?;
+                if self.track_matched && partition.matched.is_empty() {
+                    // Only initialize the matched bits on the first load. On subsequent
                     // reloads (after eviction), the existing bits are preserved so that
                     // probe marks set during earlier passes are not lost.
-                    partition.matched_bits = partition
-                        .buckets
-                        .iter()
-                        .map(|b| vec![false; b.entries.len()])
-                        .try_collect()?;
+                    partition.matched = MatchedBits::new(partition.entries.len())?;
                 }
                 partition.state = PartitionState::Loaded;
                 // `record_partition_resident` is the only place that sets `resident_mem`.
-                let resident_mem = Self::partition_bucket_mem(&partition.buckets);
-                // Release staging buffer to free memory now that buckets are built.
+                let resident_mem = partition.entries.iter().map(HashEntry::size_bytes).sum();
+                // Release staging buffer to free memory now that the index is built.
                 partition.buffer_len.store(0, atomic::Ordering::SeqCst);
                 partition.read_buffer.write().clear();
                 (false, resident_mem)
@@ -2448,23 +2503,26 @@ impl HashTable {
             return Ok(None);
         };
 
-        if !partition.is_loaded() || partition.buckets.is_empty() {
+        if !partition.is_loaded() {
             return Ok(None);
         }
 
-        let bucket_idx = (hash as usize) % partition.buckets.len();
-        let bucket = &partition.buckets[bucket_idx];
-
-        self.probe_bucket_idx = bucket_idx;
+        let slots = partition.index.bucket(hash);
         self.current_spill_partition_idx = partition_idx;
-
-        for (idx, entry) in bucket.entries.iter().enumerate() {
-            if entry.hash == hash && keys_equal(&entry.key_values, probe_keys, &self.collations) {
-                self.probe_entry_idx = idx + 1;
-                return Ok(Some(entry));
-            }
-        }
-        Ok(None)
+        let Some(position) = find_in_slots(
+            &partition.entries,
+            &partition.index,
+            slots.clone(),
+            hash,
+            probe_keys,
+            &self.collations,
+        ) else {
+            return Ok(None);
+        };
+        self.probe_slots = position + 1..slots.end;
+        let entry = partition.index.slots[position].entry as usize;
+        self.probe_match = Some(entry);
+        Ok(Some(&partition.entries[entry]))
     }
 
     /// Get the partition index for a given probe key hash.
@@ -2480,11 +2538,6 @@ impl HashTable {
     /// Returns true if the hash table has spilled to disk.
     pub fn has_spilled(&self) -> bool {
         self.spill_state.is_some()
-    }
-
-    /// Approximate memory used by a partition's buckets.
-    fn partition_bucket_mem(buckets: &[HashBucket]) -> usize {
-        buckets.iter().map(|b| b.size_bytes()).sum()
     }
 
     /// Touch a resident spilled partition for LRU ordering without changing its
@@ -3024,7 +3077,9 @@ impl HashTable {
     /// Close the hash table and free resources.
     pub fn close(&mut self) {
         self.state = HashTableState::Closed;
-        self.buckets.clear();
+        self.entries = EntryChunks::default();
+        self.index = BucketIndex::default();
+        self.distinct_index = DistinctIndex::default();
         self.num_entries = 0;
         self.mem_used = 0;
         self.loaded_partitions_lru.borrow_mut().clear();
@@ -3032,6 +3087,33 @@ impl HashTable {
         self.probe_spill_state = None;
         self.grace_state = None;
     }
+}
+
+/// Returns the position in `slots` of the first entry in `slots` with `hash`
+/// and `probe_keys`.
+fn find_in_slots<V: AsValueRef>(
+    entries: &EntryChunks,
+    index: &BucketIndex,
+    slots: Range<usize>,
+    hash: u64,
+    probe_keys: &[V],
+    collations: &[CollationSeq],
+) -> Option<usize> {
+    slots.into_iter().find(|&position| {
+        let slot = index.slots[position];
+        slot.hash == hash
+            && keys_equal(
+                &entries[slot.entry as usize].key_values,
+                probe_keys,
+                collations,
+            )
+    })
+}
+
+/// Returns the position of the first entry at or after `from` that no probe
+/// matched.
+fn first_unmatched(matched: &MatchedBits, num_entries: usize, from: usize) -> Option<usize> {
+    (from..num_entries).find(|&position| !matched.get(position))
 }
 
 fn record_distinct_key_on_disk(
@@ -3204,7 +3286,6 @@ mod hashtests {
     fn test_hash_table_basic() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -3250,7 +3331,6 @@ mod hashtests {
     fn test_hash_table_collisions() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 2, // Small number to force collisions
             mem_budget: 1024 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -3282,7 +3362,6 @@ mod hashtests {
     fn test_hash_table_duplicate_keys() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -3457,7 +3536,6 @@ mod hashtests {
     fn test_partition_count_override() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -3478,7 +3556,6 @@ mod hashtests {
     fn test_adaptive_partition_count_bounds() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -3502,7 +3579,6 @@ mod hashtests {
     fn test_spill_streaming_parse_multiple_chunks() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -3555,7 +3631,6 @@ mod hashtests {
     fn test_load_partition_empty_chunk() {
         let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -3596,7 +3671,6 @@ mod hashtests {
     fn test_load_partition_truncated_chunk() {
         let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -3807,7 +3881,6 @@ mod hashtests {
     fn test_hash_table_spill_and_load_partition_round_trip() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             // very small budget to force spill
             mem_budget: 1024,
             num_keys: 1,
@@ -3849,7 +3922,6 @@ mod hashtests {
     fn test_insert_distinct_finds_keys_spilled_after_partition_load() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 4 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -3872,6 +3944,123 @@ mod hashtests {
         assert!(ht.has_spilled());
     }
 
+    /// The DISTINCT index grows many times while 2,000 keys are added. Every key
+    /// must still be found as a duplicate afterwards.
+    #[test]
+    fn test_insert_distinct_finds_duplicates_among_many_keys() {
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            mem_budget: usize::MAX,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Memory,
+            track_matched: false,
+            partition_count: None,
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+
+        for key in 0..2000 {
+            assert!(insert_distinct_i64(&mut ht, key), "key {key} not inserted");
+        }
+        for key in 0..2000 {
+            assert!(
+                !insert_distinct_i64(&mut ht, key),
+                "key {key} inserted twice"
+            );
+        }
+        assert!(!ht.has_spilled());
+    }
+
+    /// Different keys with the same hash are rare, so the DISTINCT index links
+    /// the entries of one hash. Every key must still be found when all keys
+    /// share a hash, and a new key must still be missing.
+    #[test]
+    fn test_distinct_index_finds_keys_that_share_a_hash() {
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            mem_budget: usize::MAX,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Memory,
+            track_matched: false,
+            partition_count: None,
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        for key in 0..10 {
+            assert!(insert_distinct_i64(&mut ht, key));
+        }
+
+        // Give every entry the same hash, as if all keys collided.
+        const HASH: u64 = 42;
+        ht.distinct_index = DistinctIndex::default();
+        for (position, entry) in ht.entries.iter_mut().enumerate() {
+            entry.hash = HASH;
+            ht.distinct_index.add(HASH, position as u32).unwrap();
+        }
+
+        let collations = [CollationSeq::BINARY];
+        for key in 0..11 {
+            let key_values = [Value::from_i64(key)];
+            let key_refs = [key_values[0].as_ref()];
+            assert_eq!(
+                ht.distinct_index
+                    .contains(&ht.entries, HASH, &key_refs, &collations),
+                key < 10,
+                "key {key}"
+            );
+        }
+    }
+
+    /// An outer join keeps the build rows that no probe matched. Each match must
+    /// mark its own row, also when several rows have the same key, and the rows
+    /// of one key must come out in insertion order.
+    #[test]
+    fn test_unmatched_scan_after_matching_half_of_the_keys() {
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            mem_budget: usize::MAX,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Memory,
+            track_matched: true,
+            partition_count: None,
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+
+        // Each even key has two build rows: rowid `key` and rowid `key + 10_000`.
+        for key in 0..2000 {
+            let _ = ht
+                .insert(vec![Value::from_i64(key)], key, vec![], None)
+                .unwrap();
+            if key % 2 == 0 {
+                let _ = ht
+                    .insert(vec![Value::from_i64(key)], key + 10_000, vec![], None)
+                    .unwrap();
+            }
+        }
+        let _ = ht.finalize_build(None).unwrap();
+        assert!(!ht.has_spilled());
+
+        for key in (0..2000).step_by(2) {
+            let first = ht.probe(vec![Value::from_i64(key)], None).unwrap();
+            assert_eq!(first.map(|entry| entry.rowid), Some(key));
+            ht.mark_current_matched();
+            let second = ht.next_match().unwrap();
+            assert_eq!(second.map(|entry| entry.rowid), Some(key + 10_000));
+            ht.mark_current_matched();
+            assert!(ht.next_match().unwrap().is_none());
+        }
+
+        ht.begin_unmatched_scan();
+        let mut unmatched = Vec::new();
+        while let Some(entry) = ht.next_unmatched() {
+            unmatched.push(entry.rowid);
+        }
+        unmatched.sort_unstable();
+        let odd_keys: Vec<i64> = (1..2000).step_by(2).collect();
+        assert_eq!(unmatched, odd_keys);
+    }
+
     fn insert_distinct_i64(ht: &mut HashTable, key: i64) -> bool {
         let key_values = [Value::from_i64(key)];
         let key_refs = [key_values[0].as_ref()];
@@ -3892,7 +4081,6 @@ mod hashtests {
     fn test_insert_distinct_new_keys_do_not_reload_spilled_partitions() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 4 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::NOCASE],
@@ -3940,7 +4128,6 @@ mod hashtests {
     fn test_insert_distinct_duplicate_reads_only_its_own_key_from_disk() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 4 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -3986,7 +4173,6 @@ mod hashtests {
     fn assert_duplicates_found_when_every_spilled_key_is(place: DistinctKeyPlace) {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 4 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -4083,7 +4269,6 @@ mod hashtests {
         let io = Arc::new(MemoryIO::new());
         // tiny mem_budget so only ~1 partition can stay resident
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 8 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -4127,7 +4312,6 @@ mod hashtests {
     fn test_loaded_partitions_mem_counts_every_reloaded_partition() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 8 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -4190,7 +4374,6 @@ mod hashtests {
     fn test_probe_partition_with_duplicate_keys() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 8 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -4240,7 +4423,6 @@ mod hashtests {
     fn test_hash_table_with_payload() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -4294,7 +4476,6 @@ mod hashtests {
     fn test_hash_table_payload_with_nulls() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -4326,7 +4507,6 @@ mod hashtests {
         // Hash joins should skip rows with NULL keys during both insert and probe.
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024 * 1024,
             num_keys: 2,
             collations: vec![CollationSeq::BINARY, CollationSeq::BINARY],
@@ -4371,7 +4551,6 @@ mod hashtests {
     fn test_hash_table_payload_with_blobs() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -4407,7 +4586,6 @@ mod hashtests {
     fn test_hash_table_payload_duplicate_keys() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -4561,7 +4739,6 @@ mod hashtests {
         payload: bool,
     ) -> HashTable {
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024, // tiny, forces spill
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -4687,7 +4864,6 @@ mod hashtests {
         let io = Arc::new(MemoryIO::new());
         // Use large budget so nothing spills
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -4893,7 +5069,6 @@ mod hashtests {
     fn test_grace_unmatched_scan_uses_current_partition() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 4096,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -5039,7 +5214,6 @@ mod hashtests {
     fn test_unmatched_scan_preserves_in_memory_partitions_before_grace() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -5125,12 +5299,7 @@ mod hashtests {
                 .partitions
                 .iter()
                 .filter(|partition| partition.chunks.is_empty())
-                .flat_map(|partition| {
-                    partition
-                        .buckets
-                        .iter()
-                        .flat_map(|bucket| bucket.entries.iter().map(|entry| entry.rowid))
-                })
+                .flat_map(|partition| partition.entries.iter().map(|entry| entry.rowid))
                 .try_collect()
                 .unwrap();
             (spilled_partition, expected_unmatched)
@@ -5224,7 +5393,6 @@ mod hashtests {
             let io = Arc::new(MemoryIO::new());
             let mut ht = HashTable::new(
                 HashTableConfig {
-                    initial_buckets: 64,
                     mem_budget: *mem_budget,
                     num_keys: collations.len(),
                     collations: collations.clone(),
@@ -5339,7 +5507,6 @@ mod hashtests {
             let io = Arc::new(MemoryIO::new());
             let mut ht = HashTable::new(
                 HashTableConfig {
-                    initial_buckets: 64,
                     mem_budget: *mem_budget,
                     num_keys: collations.len(),
                     collations: collations.clone(),
@@ -5424,7 +5591,6 @@ mod hashtests {
 
         // When running a full spilled Grace outer join (duplicate keys, NULLs, payloads, two probe passes)
         let config = HashTableConfig {
-            initial_buckets: 64,
             mem_budget: 1024,
             num_keys: 1,
             collations: vec![CollationSeq::NOCASE],

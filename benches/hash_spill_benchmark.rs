@@ -20,7 +20,6 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn create_hash_table(mem_budget: usize) -> HashTable {
     let io = Arc::new(MemoryIO::new());
     let config = HashTableConfig {
-        initial_buckets: 64,
         mem_budget,
         num_keys: 1,
         collations: turso_core::alloc::vec![CollationSeq::BINARY],
@@ -242,7 +241,6 @@ fn bench_text_key_hashing(c: &mut Criterion) {
                 b.iter(|| {
                     let io = Arc::new(MemoryIO::new());
                     let config = HashTableConfig {
-                        initial_buckets: 64,
                         mem_budget: 64 * 1024,
                         num_keys: 1,
                         collations: turso_core::alloc::vec![CollationSeq::BINARY],
@@ -266,7 +264,6 @@ fn bench_text_key_hashing(c: &mut Criterion) {
                 b.iter(|| {
                     let io = Arc::new(MemoryIO::new());
                     let config = HashTableConfig {
-                        initial_buckets: 64,
                         mem_budget: 64 * 1024,
                         num_keys: 1,
                         collations: turso_core::alloc::vec![CollationSeq::NOCASE],
@@ -454,7 +451,7 @@ fn bench_in_memory_key_shapes(c: &mut Criterion) {
     group.finish();
 }
 
-/// A hash table that never spills, with the bucket count that the VDBE uses
+/// A hash table that never spills
 fn create_in_memory_hash_table() -> HashTable {
     create_in_memory_hash_table_with_collation(CollationSeq::BINARY)
 }
@@ -462,7 +459,6 @@ fn create_in_memory_hash_table() -> HashTable {
 fn create_in_memory_hash_table_with_collation(collation: CollationSeq) -> HashTable {
     let io = Arc::new(MemoryIO::new());
     let config = HashTableConfig {
-        initial_buckets: 1024,
         mem_budget: usize::MAX,
         num_keys: 1,
         collations: turso_core::alloc::vec![collation],
