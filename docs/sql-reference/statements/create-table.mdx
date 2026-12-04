@@ -173,6 +173,8 @@ The default expression can be:
 
 Defines a boolean expression that must evaluate to true (or NULL) for every row in the table. The expression can reference any column in the same row.
 
+In the PostgreSQL frontend, the expression must be `boolean`, as in PostgreSQL: an expression such as a `text` or `integer` column fails with SQLSTATE `42804`. Some types, such as arrays and enums, are not checked yet.
+
 ```sql
 CREATE TABLE employees (
     id INTEGER PRIMARY KEY,
