@@ -783,6 +783,34 @@ impl DialectChecks for PostgresDialect {
     ) -> Result<()> {
         crate::cast_planning::check_condition_type(construct, condition, source, condition_type)
     }
+
+    /// PostgreSQL makes the index of a UNIQUE constraint with the default
+    /// btree operator class of the type of each column, and fails for a type
+    /// that has none.
+    fn check_unique_column_type(
+        &self,
+        column_type: &turso_core::dialect::TypeRef,
+        base_type: &turso_core::dialect::TypeRef,
+    ) -> Result<()> {
+        // FIXME(pg-catalog): Of the types that tursopg registers, json is the one that has no default btree operator class. An array of json has one. A lookup in pg_opclass replaces this.
+        let is_json = base_type.array_dimensions == 0
+            && matches!(
+                &base_type.identity,
+                turso_core::dialect::TypeIdentity::Registered(type_def)
+                    if type_def.is_builtin && type_def.name == "json"
+            );
+        if !is_json {
+            return Ok(());
+        }
+        Err(sqlstate_error(
+            SQLSTATE_UNDEFINED_OBJECT,
+            format!(
+                "data type {} has no default operator class for access method \"btree\"",
+                column_type.name()
+            ),
+            None,
+        ))
+    }
 }
 
 pub fn encode_pg_schema_sql(sql: &str) -> String {
