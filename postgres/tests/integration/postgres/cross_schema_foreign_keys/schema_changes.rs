@@ -278,6 +278,36 @@ fn gap_e_121_tursopg_returns_wrong_result_foreign_key_keeps_its_name_when_the_ch
 }
 
 #[turso_macros::test]
+fn foreign_key_checks_writes_after_add_column_and_reopen(db: TempDatabase) {
+    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
+    // ADD COLUMN wrote the SQL of `profiles` again, and the database was
+    // opened again.
+    let conn = connect_to_users_and_profiles(&db);
+    conn.execute("ALTER TABLE profiles ADD COLUMN bio text")
+        .unwrap();
+    conn.close().unwrap();
+    drop(conn);
+    let db = db.reopen();
+    let conn = connect_with_foreign_keys(&db);
+
+    // WHEN: a profile of user 2 and a profile of user 99, who does not
+    // exist, are inserted.
+    let inserted = conn.execute("INSERT INTO profiles (id, user_id) VALUES (11, 2)");
+    let error = conn
+        .execute("INSERT INTO profiles (id, user_id) VALUES (12, 99)")
+        .unwrap_err();
+
+    // THEN: the foreign key still references `auth.users`: it accepts the
+    // profile of user 2 and refuses the profile of user 99.
+    inserted.unwrap();
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(
+        error.detail.as_deref(),
+        Some(r#"Key (user_id)=(99) is not present in table "users"."#)
+    );
+}
+
+#[turso_macros::test]
 fn foreign_key_follows_the_child_column_when_it_is_renamed(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
     // The column `user_id` of `profiles` was renamed to `owner_id`.
