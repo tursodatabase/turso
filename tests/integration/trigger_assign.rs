@@ -1,0 +1,580 @@
+//! Assignments to NEW in BEFORE INSERT triggers. No SQL syntax makes an
+//! assignment, so these tests use a dialect where the trigger command
+//! `SELECT test_assign('column', value)` sets `NEW.column`, as PL/pgSQL
+//! `NEW.column := value` will.
+
+use crate::common::{limbo_exec_rows, TempDatabase};
+use std::sync::Arc;
+use turso_core::ast::{Cmd, ColumnDefinition, CreateTableBody, QualifiedName, Stmt};
+use turso_core::dialect::Dialect;
+use turso_core::schema::BTreeTable;
+use turso_core::{Connection, DialectChecks, Func, Result};
+use turso_sqlite::SqliteDialect;
+
+/// The SQLite dialect, with the trigger command
+/// `SELECT test_assign('column', value)` read as `NEW.column := value`.
+struct AssignDialect;
+
+impl Dialect for AssignDialect {
+    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
+        false
+    }
+
+    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
+        turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn name(&self) -> &'static str {
+        "test-assign"
+    }
+
+    fn type_of(
+        &self,
+        expr: &turso_core::ast::Expr,
+        typer: &turso_core::dialect::ExprTyper,
+    ) -> turso_core::dialect::ExprType {
+        turso_sqlite::sqlite_type_of(expr, typer)
+    }
+
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        Some("test_assign")
+    }
+
+    fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
+        SqliteDialect.parse(sql)
+    }
+
+    fn parse_internal(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
+        SqliteDialect.parse_internal(sql)
+    }
+
+    fn parse_internal_column_definition(&self, sql: &str) -> Result<ColumnDefinition> {
+        SqliteDialect.parse_internal_column_definition(sql)
+    }
+
+    fn parameter_marker_ranges(&self, sql: &str) -> Result<Vec<std::ops::Range<usize>>> {
+        SqliteDialect.parameter_marker_ranges(sql)
+    }
+
+    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
+        Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
+    fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable> {
+        SqliteDialect.parse_table_sql(sql, root_page)
+    }
+
+    fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt> {
+        SqliteDialect.parse_table_sql_ast(sql)
+    }
+
+    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
+        SqliteDialect.table_sql_for_replay(sql)
+    }
+
+    fn format_table_sql(
+        &self,
+        input: &str,
+        tbl_name: &QualifiedName,
+        body: &CreateTableBody,
+    ) -> Result<String> {
+        SqliteDialect.format_table_sql(input, tbl_name, body)
+    }
+
+    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
+        SqliteDialect.resolve_function(name, arg_count)
+    }
+}
+
+fn open(mvcc: bool) -> TempDatabase {
+    TempDatabase::builder()
+        .with_dialect(Arc::new(AssignDialect))
+        .with_mvcc(mvcc)
+        .build()
+}
+
+/// The rows of `query`, each as its values joined with `|`. A text value is
+/// in quotes.
+fn rows(conn: &Arc<Connection>, query: &str) -> Vec<String> {
+    limbo_exec_rows(conn, query)
+        .into_iter()
+        .map(|row| {
+            row.iter()
+                .map(|value| match value {
+                    rusqlite::types::Value::Null => "NULL".to_string(),
+                    rusqlite::types::Value::Integer(value) => value.to_string(),
+                    rusqlite::types::Value::Real(value) => value.to_string(),
+                    rusqlite::types::Value::Text(value) => format!("'{value}'"),
+                    rusqlite::types::Value::Blob(value) => format!("{value:?}"),
+                })
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect()
+}
+
+fn error(conn: &Arc<Connection>, sql: &str) -> String {
+    conn.execute(sql)
+        .expect_err(&format!("{sql} must fail"))
+        .to_string()
+}
+
+#[test]
+fn assignment_sets_column() {
+    for mvcc in [false, true] {
+        let db = open(mvcc);
+        let conn = db.connect_limbo();
+        conn.execute(
+            "CREATE TABLE t(a, b);
+             CREATE TRIGGER tr BEFORE INSERT ON t BEGIN
+               SELECT test_assign('b', NEW.a * 10);
+             END;
+             INSERT INTO t VALUES (1, 2), (3, 4);
+             INSERT INTO t(a) VALUES (5);",
+        )
+        .unwrap();
+        assert_eq!(
+            rows(&conn, "SELECT a, b FROM t ORDER BY a"),
+            ["1|10", "3|30", "5|50"],
+            "mvcc: {mvcc}"
+        );
+    }
+}
+
+/// Each command of the trigger sees the assignments of the commands before it.
+/// The commands read NEW in expressions that the program would compute once,
+/// at its start, if they were constants.
+#[test]
+fn later_commands_see_assignment() {
+    for mvcc in [false, true] {
+        let db = open(mvcc);
+        let conn = db.connect_limbo();
+        conn.execute(
+            "CREATE TABLE t(a, b);
+             CREATE TABLE log(step, a, b);
+             CREATE TABLE last(a, b);
+             INSERT INTO last VALUES (NULL, NULL);
+             CREATE TRIGGER tr BEFORE INSERT ON t BEGIN
+               INSERT INTO log SELECT 1, NEW.a, NEW.b;
+               SELECT test_assign('a', NEW.a + 1);
+               INSERT INTO log SELECT 2, NEW.a, NEW.b;
+               SELECT test_assign('b', NEW.a * 100);
+               SELECT test_assign('a', NEW.a + 1);
+               INSERT INTO log VALUES (3, NEW.a, NEW.b);
+               UPDATE last SET a = NEW.a, b = NEW.b;
+             END;
+             INSERT INTO t VALUES (1, 0), (10, 0);",
+        )
+        .unwrap();
+        assert_eq!(
+            rows(&conn, "SELECT step, a, b FROM log ORDER BY rowid"),
+            ["1|1|0", "2|2|0", "3|3|200", "1|10|0", "2|11|0", "3|12|1100"],
+            "mvcc: {mvcc}"
+        );
+        assert_eq!(
+            rows(&conn, "SELECT a, b FROM t ORDER BY a"),
+            ["3|200", "12|1100"],
+            "mvcc: {mvcc}"
+        );
+        assert_eq!(
+            rows(&conn, "SELECT a, b FROM last"),
+            ["12|1100"],
+            "mvcc: {mvcc}"
+        );
+    }
+}
+
+/// A trigger sees the assignments of the triggers that ran before it. The two
+/// assignments add, so the result does not depend on the order of the
+/// triggers.
+#[test]
+fn later_triggers_see_assignment() {
+    let db = open(false);
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a, b);
+         CREATE TRIGGER add_one BEFORE INSERT ON t BEGIN
+           SELECT test_assign('b', NEW.b + 1);
+         END;
+         CREATE TRIGGER add_ten BEFORE INSERT ON t BEGIN
+           SELECT test_assign('b', NEW.b + 10);
+         END;
+         INSERT INTO t VALUES (1, 100);",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT a, b FROM t"), ["1|111"]);
+}
+
+/// An assignment converts the value to the type of the column, so the later
+/// commands read a value of that type, as in PostgreSQL.
+#[test]
+fn assignment_converts_value_to_column_type() {
+    let db = open(false);
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a, b INTEGER);
+         CREATE TABLE s(a INTEGER, b INTEGER) STRICT;
+         CREATE TABLE log(x);
+         CREATE TRIGGER t_set_b BEFORE INSERT ON t BEGIN
+           SELECT test_assign('b', '42');
+           INSERT INTO log VALUES (typeof(NEW.b) || (NEW.b = 42));
+         END;
+         CREATE TRIGGER s_set_b BEFORE INSERT ON s BEGIN
+           SELECT test_assign('b', '43');
+           INSERT INTO log VALUES (typeof(NEW.b) || (NEW.b = 43));
+         END;
+         INSERT INTO t(a) VALUES (1);
+         INSERT INTO s(a) VALUES (1);",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&conn, "SELECT x FROM log ORDER BY rowid"),
+        ["'integer1'", "'integer1'"]
+    );
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT b, typeof(b) FROM t UNION ALL SELECT b, typeof(b) FROM s"
+        ),
+        ["42|'integer'", "43|'integer'"]
+    );
+}
+
+/// The WHEN clause reads the row before the commands of its trigger run.
+#[test]
+fn when_clause_reads_set_column() {
+    let db = open(false);
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a, b);
+         CREATE TRIGGER tr BEFORE INSERT ON t WHEN NEW.b IS NULL BEGIN
+           SELECT test_assign('b', 0);
+         END;
+         INSERT INTO t VALUES (1, NULL), (2, 5);",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT a, b FROM t ORDER BY a"), ["1|0", "2|5"]);
+}
+
+#[test]
+fn assignment_value_with_subquery() {
+    let db = open(false);
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a, b);
+         CREATE TABLE names(k, v);
+         INSERT INTO names VALUES (1, 'one'), (2, 'two');
+         CREATE TRIGGER tr BEFORE INSERT ON t BEGIN
+           SELECT test_assign('b', (SELECT v FROM names WHERE k = NEW.a));
+         END;
+         INSERT INTO t(a) VALUES (1), (2), (3);",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&conn, "SELECT a, b FROM t ORDER BY a"),
+        ["1|'one'", "2|'two'", "3|NULL"]
+    );
+}
+
+/// The statement gives each row the constant value of a column that a trigger
+/// sets, so the assignment for a row does not change the value of the next
+/// rows. The value is a DEFAULT or a value that the statement gives.
+#[test]
+fn constant_of_set_column_is_computed_for_each_row() {
+    for mvcc in [false, true] {
+        let db = open(mvcc);
+        let conn = db.connect_limbo();
+        conn.execute(
+            "CREATE TABLE t(a, b DEFAULT 5);
+             CREATE TABLE source(a);
+             INSERT INTO source VALUES (10), (20);
+             CREATE TRIGGER tr BEFORE INSERT ON t BEGIN
+               SELECT test_assign('b', NEW.b + NEW.a);
+             END;
+             INSERT INTO t(a) VALUES (1), (2), (3);
+             INSERT INTO t(a) SELECT a FROM source;
+             INSERT INTO t(a, b) VALUES (100, 5), (200, 5);
+             INSERT INTO t(a, b) SELECT a + 1000, 5 FROM source;",
+        )
+        .unwrap();
+        assert_eq!(
+            rows(&conn, "SELECT a, b FROM t ORDER BY a"),
+            [
+                "1|6",
+                "2|7",
+                "3|8",
+                "10|15",
+                "20|25",
+                "100|105",
+                "200|205",
+                "1010|1015",
+                "1020|1025"
+            ],
+            "mvcc: {mvcc}"
+        );
+    }
+}
+
+#[test]
+fn after_triggers_and_returning_see_assignment() {
+    for mvcc in [false, true] {
+        let db = open(mvcc);
+        let conn = db.connect_limbo();
+        conn.execute(
+            "CREATE TABLE t(a, b);
+             CREATE TABLE log(b);
+             CREATE TRIGGER set_b BEFORE INSERT ON t BEGIN
+               SELECT test_assign('b', 'set');
+             END;
+             CREATE TRIGGER log_b AFTER INSERT ON t BEGIN
+               INSERT INTO log VALUES (NEW.b);
+             END;",
+        )
+        .unwrap();
+        assert_eq!(
+            rows(&conn, "INSERT INTO t VALUES (1, 'given') RETURNING a, b"),
+            ["1|'set'"],
+            "mvcc: {mvcc}"
+        );
+        assert_eq!(rows(&conn, "SELECT b FROM log"), ["'set'"], "mvcc: {mvcc}");
+    }
+}
+
+/// A generated column takes its value from the row after the triggers.
+#[test]
+fn generated_column_reads_set_column() {
+    let db = open(false);
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a, b, g AS (b * 2), s AS (b + 1) STORED);
+         CREATE TRIGGER tr BEFORE INSERT ON t BEGIN
+           SELECT test_assign('b', 21);
+         END;
+         INSERT INTO t(a, b) VALUES (1, 0);",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT a, b, g, s FROM t"), ["1|21|42|22"]);
+}
+
+/// The constraints of the table and the type of the column apply to the
+/// value that the trigger sets, as to a value that the statement gives.
+#[test]
+fn constraints_check_set_value() {
+    let db = open(false);
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE not_null(a, b NOT NULL);
+         CREATE TRIGGER not_null_tr BEFORE INSERT ON not_null BEGIN
+           SELECT test_assign('b', CASE WHEN NEW.a = 1 THEN 'filled' END);
+         END;
+         INSERT INTO not_null VALUES (1, NULL);",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT a, b FROM not_null"), ["1|'filled'"]);
+    assert!(error(&conn, "INSERT INTO not_null VALUES (2, 'given')")
+        .contains("NOT NULL constraint failed: not_null.b"),);
+
+    conn.execute(
+        "CREATE TABLE checked(a, b CHECK (b > 0));
+         CREATE TRIGGER checked_tr BEFORE INSERT ON checked BEGIN
+           SELECT test_assign('b', -NEW.b);
+         END;
+         INSERT INTO checked VALUES (1, -1);",
+    )
+    .unwrap();
+    assert!(error(&conn, "INSERT INTO checked VALUES (2, 1)").contains("CHECK constraint failed"));
+
+    conn.execute(
+        "CREATE TABLE uniq(a, b UNIQUE);
+         CREATE TRIGGER uniq_tr BEFORE INSERT ON uniq BEGIN
+           SELECT test_assign('b', 'same');
+         END;
+         INSERT INTO uniq VALUES (1, 'x');",
+    )
+    .unwrap();
+    assert!(error(&conn, "INSERT INTO uniq VALUES (2, 'y')")
+        .contains("UNIQUE constraint failed: uniq.b"));
+    conn.execute("INSERT OR IGNORE INTO uniq VALUES (3, 'z')")
+        .unwrap();
+    assert_eq!(rows(&conn, "SELECT a, b FROM uniq"), ["1|'same'"]);
+    assert_eq!(rows(&conn, "SELECT a FROM uniq WHERE b = 'same'"), ["1"]);
+
+    conn.execute(
+        "CREATE TABLE typed(a, b INTEGER);
+         CREATE TRIGGER typed_tr BEFORE INSERT ON typed BEGIN
+           SELECT test_assign('b', '42');
+         END;
+         INSERT INTO typed VALUES (1, 0);",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&conn, "SELECT b, typeof(b) FROM typed"),
+        ["42|'integer'"]
+    );
+
+    conn.execute(
+        "CREATE TABLE strict_t(a INTEGER, b INTEGER) STRICT;
+         CREATE TRIGGER strict_tr BEFORE INSERT ON strict_t BEGIN
+           SELECT test_assign('b', 'text');
+         END;",
+    )
+    .unwrap();
+    assert!(error(&conn, "INSERT INTO strict_t VALUES (1, 2)")
+        .contains("cannot store TEXT value in INTEGER column strict_t.b"));
+
+    assert_eq!(rows(&conn, "PRAGMA integrity_check"), ["'ok'"]);
+}
+
+/// A conflict check reads the row after the triggers, and `excluded` is that
+/// row, as in PostgreSQL.
+#[test]
+fn upsert_reads_set_column() {
+    let db = open(false);
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a PRIMARY KEY, b);
+         CREATE TRIGGER tr BEFORE INSERT ON t BEGIN
+           SELECT test_assign('b', NEW.b || '!');
+         END;
+         INSERT INTO t VALUES (1, 'x');
+         INSERT INTO t VALUES (1, 'y') ON CONFLICT (a) DO UPDATE SET b = excluded.b;",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT a, b FROM t"), ["1|'y!'"]);
+
+    conn.execute(
+        "CREATE TABLE u(a, b UNIQUE);
+         CREATE TRIGGER u_tr BEFORE INSERT ON u BEGIN
+           SELECT test_assign('b', 'key');
+         END;
+         INSERT INTO u VALUES (1, 'x');
+         INSERT INTO u VALUES (2, 'y') ON CONFLICT (b) DO UPDATE SET a = excluded.a;",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT a, b FROM u"), ["2|'key'"]);
+}
+
+#[test]
+fn create_trigger_refuses_unsupported_assignments() {
+    let db = open(false);
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a, g AS (a * 2));
+         CREATE VIEW v AS SELECT a FROM t;",
+    )
+    .unwrap();
+    for (sql, message) in [
+        (
+            "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT test_assign('a', 1); END",
+            "only a BEFORE INSERT trigger can set NEW.a",
+        ),
+        (
+            "CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN SELECT test_assign('a', 1); END",
+            "only a BEFORE INSERT trigger can set NEW.a",
+        ),
+        (
+            "CREATE TRIGGER tr BEFORE DELETE ON t BEGIN SELECT test_assign('a', 1); END",
+            "only a BEFORE INSERT trigger can set NEW.a",
+        ),
+        (
+            "CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT test_assign('nope', 1); END",
+            "no such column: NEW.nope",
+        ),
+        (
+            "CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT test_assign('id', 1); END",
+            "a trigger cannot set the rowid NEW.id",
+        ),
+        (
+            "CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT test_assign('g', 1); END",
+            "a trigger cannot set the generated column NEW.g",
+        ),
+    ] {
+        let error = error(&conn, sql);
+        assert!(error.contains(message), "{sql}: {error}");
+    }
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger'"
+        ),
+        ["0"]
+    );
+}
+
+/// The schema stores the marker call as an ordinary SELECT, and the dialect
+/// reads it as an assignment again when the database opens again.
+#[test]
+fn assignment_survives_reopen() {
+    let db = open(false);
+    let path = db.path.clone();
+    {
+        let conn = db.connect_limbo();
+        conn.execute(
+            "CREATE TABLE t(a, b);
+             CREATE TRIGGER tr BEFORE INSERT ON t BEGIN
+               SELECT test_assign('b', NEW.a + 1);
+             END;",
+        )
+        .unwrap();
+        assert_eq!(
+            rows(&conn, "SELECT sql FROM sqlite_schema WHERE name = 'tr'"),
+            ["'CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT test_assign ('b', NEW.a + 1); END'"]
+        );
+        conn.close().unwrap();
+    }
+    drop(db);
+    let db = TempDatabase::builder()
+        .with_db_path(&path)
+        .with_dialect(Arc::new(AssignDialect))
+        .build();
+    let conn = db.connect_limbo();
+    conn.execute("INSERT INTO t(a) VALUES (1)").unwrap();
+    assert_eq!(rows(&conn, "SELECT a, b FROM t"), ["1|2"]);
+}
+
+/// Without a dialect that reads the marker call, the command is an ordinary
+/// SELECT of a function that does not exist.
+#[test]
+fn sqlite_dialect_does_not_read_marker_call() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a, b);
+         CREATE TRIGGER tr BEFORE INSERT ON t BEGIN
+           SELECT test_assign('b', 1);
+         END;",
+    )
+    .unwrap();
+    assert!(error(&conn, "INSERT INTO t VALUES (1, 2)").contains("no such function: test_assign"));
+}
+
+/// ALTER TABLE rewrites the value of an assignment, as it rewrites any SELECT
+/// of a trigger. The name of the assigned column is a string, so RENAME COLUMN
+/// does not change it: the marker is only for tests.
+#[test]
+fn alter_table_updates_assigned_values() {
+    let db = open(false);
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a, b);
+         CREATE TRIGGER tr BEFORE INSERT ON t BEGIN
+           SELECT test_assign('b', (SELECT count(*) FROM t) + NEW.a);
+         END;
+         ALTER TABLE t RENAME COLUMN a TO c;
+         ALTER TABLE t RENAME TO u;
+         INSERT INTO u(c) VALUES (10), (20);",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&conn, "SELECT sql FROM sqlite_schema WHERE name = 'tr'"),
+        ["'CREATE TRIGGER tr BEFORE INSERT ON u BEGIN\nSELECT test_assign ('b', (SELECT count (*) FROM u) + NEW.c);\nEND'"]
+    );
+    assert_eq!(
+        rows(&conn, "SELECT c, b FROM u ORDER BY c"),
+        ["10|10", "20|21"]
+    );
+}

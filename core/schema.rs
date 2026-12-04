@@ -9929,6 +9929,10 @@ mod tests {
     }
 
     impl crate::dialect::Dialect for StoredViewsDialect {
+        fn trigger_assign_function(&self) -> Option<&'static str> {
+            None
+        }
+
         fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
             crate::schema::ident::SqliteIdentRules::get()
         }

@@ -32,6 +32,11 @@ pub enum NoConstantOptReason {
     /// Each value reuses the same register, so hoisting would collapse
     /// all values into the last one.
     InListEphemeral,
+    /// A BEFORE trigger of the statement assigns to the column, so it writes
+    /// the register of the column for each row. A constant that the statement
+    /// loads into that register one time keeps the value that the trigger set
+    /// for an earlier row.
+    TriggerAssignment,
 }
 
 /// Controls how binary expressions are emitted.

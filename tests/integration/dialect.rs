@@ -55,6 +55,10 @@ struct TestDialect {
 }
 
 impl Dialect for TestDialect {
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        None
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
@@ -182,6 +186,10 @@ impl StrictTestDialect {
 }
 
 impl Dialect for StrictTestDialect {
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        None
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
@@ -592,6 +600,10 @@ fn create_table_stores_dialect_formatted_sql() {
 struct NoFunctionsDialect;
 
 impl Dialect for NoFunctionsDialect {
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        None
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
@@ -681,6 +693,10 @@ impl Dialect for NoFunctionsDialect {
 struct ShoutingUpperDialect;
 
 impl Dialect for ShoutingUpperDialect {
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        None
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
@@ -804,6 +820,10 @@ fn dialect_owns_builtin_scalar_function_behavior() {
 struct NoMinusForTextDialect;
 
 impl Dialect for NoMinusForTextDialect {
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        None
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
@@ -1634,6 +1654,10 @@ fn schema_of_a_dialect_that_adds_to_the_builder_keeps_its_namespace_support() {
 struct NamespacesAndOwnBuilderDialect;
 
 impl Dialect for NamespacesAndOwnBuilderDialect {
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        None
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
@@ -1837,6 +1861,10 @@ struct DialectWithCatalog<C> {
 }
 
 impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        None
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
@@ -2168,6 +2196,10 @@ fn the_catalog_gets_a_new_schema_and_a_dropped_schema() {
 struct DialectThatKeepsNan;
 
 impl Dialect for DialectThatKeepsNan {
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        None
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
@@ -2373,6 +2405,10 @@ impl Type for Labelled {
 struct LabelledDialect(TypeOrdering);
 
 impl Dialect for LabelledDialect {
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        None
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
