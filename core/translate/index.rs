@@ -272,29 +272,7 @@ pub fn translate_create_index(
         // holds a virtual generated column's expression, so it cannot tell.
         if col.expression().is_none() {
             if let Some(column) = tbl.columns().get(col.pos_in_table) {
-                if let Some(type_def) = resolver
-                    .schema()
-                    .get_type_def(&column.ty_str, tbl.is_strict)
-                {
-                    if type_def.is_struct() || type_def.is_union() {
-                        bail_parse_error!(
-                            "cannot create index on STRUCT/UNION column '{}'",
-                            col.name
-                        );
-                    }
-                    if column.type_ordering().is_none()
-                        && !resolver.schema().type_is_sortable(type_def)
-                    {
-                        bail_parse_error!(
-                            "cannot create index on column '{}' of type '{}': type has no order",
-                            col.name,
-                            type_def.name
-                        );
-                    }
-                }
-                resolver
-                    .schema()
-                    .check_column_can_be_key(column, tbl.is_strict)?;
+                check_index_key_column(column, &col.name, &tbl, resolver.schema())?;
             }
         }
     }
@@ -424,6 +402,32 @@ pub fn translate_create_index(
     cmd_context.close_sqlite_schema_cursor(program);
 
     Ok(())
+}
+
+/// Fails when the table column `column`, named `name`, cannot be a column of
+/// an index key: a STRUCT or UNION column, a column of a type that has no
+/// order, or a column that `Schema::check_column_can_be_key` refuses. CREATE
+/// INDEX and ALTER TABLE ADD CONSTRAINT UNIQUE call this, so that they accept
+/// the same columns.
+pub(crate) fn check_index_key_column(
+    column: &Column,
+    name: &str,
+    table: &BTreeTable,
+    schema: &Schema,
+) -> crate::Result<()> {
+    if let Some(type_def) = schema.get_type_def(&column.ty_str, table.is_strict) {
+        if type_def.is_struct() || type_def.is_union() {
+            bail_parse_error!("cannot create index on STRUCT/UNION column '{}'", name);
+        }
+        if column.type_ordering().is_none() && !schema.type_is_sortable(type_def) {
+            bail_parse_error!(
+                "cannot create index on column '{}' of type '{}': type has no order",
+                name,
+                type_def.name
+            );
+        }
+    }
+    schema.check_column_can_be_key(column, table.is_strict)
 }
 
 /// The namespace of the index that `idx_name` and `tbl_name` name by their
