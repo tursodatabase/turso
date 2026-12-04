@@ -662,6 +662,33 @@ expect {
     profiles_user_id_fkey|auth.users|FOREIGN KEY (user_id) REFERENCES auth.users(id)
 }
 
+# The engine stores a table under a name that has the schema in front of the
+# name of the table. So the stored name can have more than the 63 bytes that
+# PostgreSQL allows in a name. The foreign key keeps the whole stored name.
+test add-foreign-key-to-tables-with-long-names {
+    CREATE SCHEMA auth;
+    CREATE TABLE parent_table_whose_name_has_the_most_bytes_that_postgresql_xxxx (id int PRIMARY KEY);
+    CREATE TABLE auth.parent_table_whose_name_has_fifty_two_bytes_xxxxxxxx (id int PRIMARY KEY);
+    CREATE TABLE profiles (id int PRIMARY KEY, a int, b int);
+    ALTER TABLE profiles ADD FOREIGN KEY (a) REFERENCES parent_table_whose_name_has_the_most_bytes_that_postgresql_xxxx;
+    ALTER TABLE profiles ADD FOREIGN KEY (b) REFERENCES auth.parent_table_whose_name_has_fifty_two_bytes_xxxxxxxx;
+    SELECT conname, confrelid::regclass FROM pg_constraint
+    WHERE conrelid = 'profiles'::regclass AND contype = 'f' ORDER BY conname;
+}
+expect {
+    profiles_a_fkey|parent_table_whose_name_has_the_most_bytes_that_postgresql_xxxx
+    profiles_b_fkey|auth.parent_table_whose_name_has_fifty_two_bytes_xxxxxxxx
+}
+
+test add-foreign-key-to-a-table-with-a-long-name-over-a-row-without-a-parent {
+    CREATE TABLE parent_table_whose_name_has_the_most_bytes_that_postgresql_xxxx (id int PRIMARY KEY);
+    CREATE TABLE profiles (id int PRIMARY KEY, a int);
+    INSERT INTO profiles VALUES (1, 7);
+    ALTER TABLE profiles ADD FOREIGN KEY (a) REFERENCES parent_table_whose_name_has_the_most_bytes_that_postgresql_xxxx;
+}
+@sqlstate 23503
+expect error {insert or update on table "profiles" violates foreign key constraint "profiles_a_fkey"}
+
 @setup owners_and_pets
 test add-foreign-key-with-a-missing-column {
     ALTER TABLE pets ADD FOREIGN KEY (zz) REFERENCES owners (id);
