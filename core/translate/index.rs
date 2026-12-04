@@ -103,6 +103,7 @@ pub fn translate_create_index(
     resolver: &Resolver,
     stmt: ast::Stmt,
 ) -> crate::Result<()> {
+    program.flags.set_checks_existing_rows(true);
     let written_stmt = stmt.clone();
     let ast::Stmt::CreateIndex {
         unique,
@@ -801,6 +802,7 @@ pub fn translate_reindex(
     if connection.mvcc_enabled() {
         bail_parse_error!("REINDEX is not supported in MVCC mode");
     }
+    program.flags.set_checks_existing_rows(true);
 
     let opts = ProgramBuilderOpts::new(5, 40, 5);
     program.extend(&opts);
