@@ -2,7 +2,9 @@
 //! after the database is opened again, and on a connection that was open
 //! before. Also the checks in the MVCC journal mode.
 
-use super::{connect_to_users_and_profiles, connect_with_foreign_keys, rows};
+use super::{
+    connect_to_users_and_profiles, connect_with_foreign_keys, rows, switch_to_mvcc_journal_mode,
+};
 use crate::common::TempDatabase;
 
 #[turso_macros::test]
@@ -155,13 +157,4 @@ fn on_delete_cascade_into_another_schema_is_committed_in_mvcc_journal_mode(db: T
 
     // THEN: the profile of user 1 is gone, and the new profile is stored.
     assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "12|2");
-}
-
-/// Puts the database in the MVCC journal mode.
-fn switch_to_mvcc_journal_mode(db: &TempDatabase) {
-    let conn = db.connect_postgres();
-    conn.inner()
-        .pragma_update("journal_mode", "'mvcc'")
-        .unwrap();
-    assert!(db.db.mvcc_enabled(), "the journal mode is not MVCC");
 }
