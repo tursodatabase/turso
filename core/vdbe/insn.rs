@@ -14,7 +14,7 @@ use crate::ast::{ResolveType, SortOrder};
 use crate::function::AccumulatorFunc;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::{
-    schema::{BTreeTable, CheckConstraint, Column, ForeignKey, Index},
+    schema::{BTreeTable, CheckConstraint, Column, ForeignKey, Index, UniqueSet},
     storage::{pager::CreateBTreeFlags, wal::CheckpointMode},
     sync::{Arc, OnceLock, Weak},
     translate::{collate::CollationSeq, emitter::TransactionMode, plan::BitSet},
@@ -316,6 +316,22 @@ pub struct AddColumnData {
     pub column: Column,
     pub check_constraints: Vec<CheckConstraint>,
     pub foreign_keys: Vec<Arc<ForeignKey>>,
+}
+
+/// Data for AddConstraint instruction (boxed to keep Insn small).
+#[derive(Debug, Clone)]
+pub struct AddConstraintData {
+    pub db: usize,
+    pub namespace: NamespaceId,
+    pub table: String,
+    /// The UNIQUE sets, foreign keys and CHECK constraints of the table with
+    /// the added constraint, as a load of the new table SQL reads them.
+    pub unique_sets: crate::alloc::Vec<UniqueSet>,
+    pub foreign_keys: crate::alloc::Vec<Arc<ForeignKey>>,
+    pub check_constraints: crate::alloc::Vec<CheckConstraint>,
+    /// The automatic index of an added UNIQUE constraint, without its root
+    /// page, and the register that has the root page.
+    pub automatic_index: Option<(Arc<Index>, usize)>,
 }
 
 /// Data for AlterColumn instruction (boxed to keep Insn small).
@@ -2232,6 +2248,12 @@ pub enum Insn {
     AlterColumn {
         data: Box<AlterColumnData>,
     },
+    /// Add a constraint to a table of the in-memory schema. For a UNIQUE
+    /// constraint, also add its automatic index. The statement stores the
+    /// constraint and the index before this instruction.
+    AddConstraint {
+        data: Box<AddConstraintData>,
+    },
     /// Try to set the maximum page count for database P1 to the value in P3.
     /// Do not let the maximum page count fall below the current page count and
     /// do not change the maximum page count value if P3==0.
@@ -2685,6 +2707,7 @@ impl InsnVariants {
             InsnVariants::DropColumn => execute::op_drop_column,
             InsnVariants::AddColumn => execute::op_add_column,
             InsnVariants::AlterColumn => execute::op_alter_column,
+            InsnVariants::AddConstraint => execute::op_add_constraint,
             InsnVariants::MaxPgcnt => execute::op_max_pgcnt,
             InsnVariants::JournalMode => execute::op_journal_mode,
             InsnVariants::IfNeg => execute::op_if_neg,
@@ -2813,6 +2836,7 @@ impl Insn {
             | Self::DropColumn { .. }
             | Self::AddColumn { .. }
             | Self::AlterColumn { .. }
+            | Self::AddConstraint { .. }
             | Self::JournalMode { .. }
             | Self::Vacuum { .. } => false,
             Self::MaxPgcnt { new_max, .. } => *new_max == 0,
