@@ -247,26 +247,60 @@ pub(crate) fn check_column_default(
     })))
 }
 
-/// Fails as PostgreSQL does when the condition of `construct`, such as CHECK,
-/// has a type with no assignment cast to `boolean`, the type of conditions.
+/// Fails as PostgreSQL does when `condition` has a type with no assignment cast
+/// to `boolean`, the type of conditions. `condition` is the condition of
+/// `construct`, such as CHECK.
 pub(crate) fn check_condition_type(
     construct: &str,
+    condition: &ast::Expr,
     source: &dyn Fn() -> CastSource,
     boolean: &TypeRef,
 ) -> Result<()> {
-    let Some(cast) = table_cast(source, boolean, CastContext::Assignment)? else {
-        return Ok(());
-    };
-    if resolve(cast.source, cast.target, cast.context).is_ok() {
-        return Ok(());
+    // A NULL or a string constant that is the whole condition has no type of
+    // its own, so PostgreSQL reads it as a boolean.
+    match condition {
+        ast::Expr::Literal(ast::Literal::Null) => return Ok(()),
+        ast::Expr::Literal(ast::Literal::String(quoted)) => {
+            return check_condition_constant(construct, quoted);
+        }
+        _ => {}
     }
+    // Each call of `source` finds the type of the condition again.
+    let source = source();
+    // FIXME(pg-catalog): PostgreSQL gives the type text to a combination of values that have no type, such as a CASE of string constants or `coalesce(NULL, NULL)`. Core gives such a CASE the type text only as the operand of an operator (`dialect_operand_type`). As the source of a cast, such a combination has no type. So this code hand-codes the PostgreSQL rule. An expression tree that carries PostgreSQL types replaces this code.
+    let source_type = if matches!(source, CastSource::Untyped) {
+        Text
+    } else {
+        let Some(cast) = table_cast(&|| source.clone(), boolean, CastContext::Assignment)? else {
+            return Ok(());
+        };
+        if resolve(cast.source, cast.target, cast.context).is_ok() {
+            return Ok(());
+        }
+        cast.source
+    };
     Err(sqlstate_error(
         SQLSTATE_DATATYPE_MISMATCH,
         format!(
             "argument of {construct} must be type boolean, not type {}",
-            cast.source.formatted_name()
+            source_type.formatted_name()
         ),
         None,
+    ))
+}
+
+/// Fails for the string constant `quoted` that is the whole condition of
+/// `construct`. PostgreSQL reads the constant with the input function of
+/// boolean. So text that is not a boolean fails as that input function fails.
+fn check_condition_constant(construct: &str, quoted: &str) -> Result<()> {
+    let text = crate::deparse::unquote(quoted).expect("a string literal is quoted");
+    let read = crate::pg_type::type_input(Bool.oid()).expect("boolean has an INPUT");
+    read(None, &text)?;
+    // FIXME(pg-catalog): PostgreSQL gives the type boolean to a string constant that is a condition, so `CHECK ('t')` is true. The engine reads the constant as text, and for the engine the text 't' is false. An expression tree that carries PostgreSQL types gives the constant its type and removes this error.
+    Err(sqlstate_error_with_hint(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        format!("a string constant as the condition of {construct} is not supported"),
+        "Use true or false instead.",
     ))
 }
 
