@@ -247,10 +247,21 @@ fn constraint_name(violation: &ConstraintViolation, table: &str) -> Option<Strin
     }
 }
 
+/// The message of a constraint violation. A violation by a row that the
+/// table already has, which a statement such as CREATE UNIQUE INDEX or
+/// ALTER TABLE ADD CONSTRAINT finds, has the message of PostgreSQL for it.
 fn constraint_message(violation: &ConstraintViolation, report: &ErrorReport) -> String {
     let table = report.table_name.as_deref().unwrap();
     let constraint = report.constraint_name.as_deref().unwrap_or("");
     match violation.kind {
+        ConstraintKind::PrimaryKey | ConstraintKind::Unique if violation.existing_row => {
+            format!("could not create unique index \"{constraint}\"")
+        }
+        ConstraintKind::Check if violation.existing_row => {
+            format!(
+                "check constraint \"{constraint}\" of relation \"{table}\" is violated by some row"
+            )
+        }
         ConstraintKind::PrimaryKey | ConstraintKind::Unique => {
             format!("duplicate key value violates unique constraint \"{constraint}\"")
         }
@@ -271,6 +282,11 @@ fn constraint_message(violation: &ConstraintViolation, report: &ErrorReport) -> 
 }
 
 fn constraint_detail(violation: &ConstraintViolation) -> Option<String> {
+    // PostgreSQL does not show the row when a CHECK fails on a row that
+    // the table already has.
+    if violation.existing_row && violation.kind == ConstraintKind::Check {
+        return None;
+    }
     let values = violation
         .values
         .iter()
@@ -285,6 +301,8 @@ fn constraint_detail(violation: &ConstraintViolation) -> Option<String> {
             Some(format!(
                 "Key ({columns})=({values}) is not present in table \"{parent}\"."
             ))
+        } else if violation.existing_row {
+            Some(format!("Key ({columns})=({values}) is duplicated."))
         } else {
             Some(format!("Key ({columns})=({values}) already exists."))
         }
