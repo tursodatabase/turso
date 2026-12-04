@@ -92,6 +92,45 @@ fn unnamed_check_with_a_cast_to_a_type_of_a_schema_is_prepared_again_in_mvcc(db:
     check_cast_to_a_type_of_a_schema_when_prepared_again(db, true);
 }
 
+#[turso_macros::test]
+fn foreign_keys_to_tables_with_long_names_are_kept_after_reopen(db: TempDatabase) {
+    // GIVEN: two parent tables with names of 60 bytes. One name has ASCII
+    // characters, and the other name has two-byte characters. ALTER TABLE added
+    // a foreign key from a child table to each parent table. The engine stores
+    // each parent table under a name with its schema in front. That name has
+    // more than the 63 bytes that PostgreSQL allows in a name.
+    let parents = ["a".repeat(60), "\u{e9}".repeat(30)];
+    let conn = connect(&db, false);
+    conn.execute("CREATE TABLE c (x text, y text)").unwrap();
+    for (parent, column) in parents.iter().zip(["x", "y"]) {
+        conn.execute(format!(
+            "CREATE TABLE \"{parent}\" (k text PRIMARY KEY);
+             INSERT INTO \"{parent}\" VALUES ('present');
+             ALTER TABLE c ADD FOREIGN KEY ({column}) REFERENCES \"{parent}\";"
+        ))
+        .unwrap();
+    }
+    conn.close().unwrap();
+    drop(conn);
+
+    // WHEN: the test opens the database again.
+    let db = db.reopen();
+    let conn = connect(&db, false);
+
+    // THEN: each foreign key refuses a key that its parent table does not have.
+    // The child table accepts a row with keys that the parent tables have.
+    for row in ["('missing', 'present')", "('present', 'missing')"] {
+        let error = conn
+            .execute(format!("INSERT INTO c VALUES {row}"))
+            .unwrap_err();
+        assert_eq!(error.sqlstate, "23503", "{row}: {}", error.message);
+    }
+    conn.execute("INSERT INTO c VALUES ('present', 'present')")
+        .unwrap();
+    assert_eq!(rows(&conn, "SELECT x, y FROM c"), "present|present");
+    assert_eq!(integrity_check(&conn), ["ok"]);
+}
+
 fn check_added_constraints_after_reopen(db: TempDatabase, mvcc: bool) {
     // GIVEN: `pets` with a UNIQUE constraint from CREATE TABLE, and two
     // UNIQUE constraints, a foreign key and a CHECK constraint that ALTER
