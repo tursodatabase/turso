@@ -42,6 +42,10 @@ pub struct ConstraintViolation {
     pub values: Vec<crate::Value>,
     pub row_values: bool,
     pub parent_table: Option<String>,
+    /// Whether the row that breaks the constraint was in the table before the
+    /// statement. In that case, the statement checked a new constraint or index
+    /// against the rows of the table.
+    pub existing_row: bool,
 }
 
 impl ConstraintViolation {
@@ -56,6 +60,7 @@ impl ConstraintViolation {
             values: Vec::new(),
             row_values: false,
             parent_table: None,
+            existing_row: false,
         }
     }
 }
