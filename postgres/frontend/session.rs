@@ -575,7 +575,7 @@ fn translate_statement<'a>(
     // Keep this rewrite last: it writes engine names into the statement, and
     // only its own parse keeps a long engine name whole.
     let (sql, parse_result) = name_foreign_key_tables(&pg_conn.conn, sql, parse_result)?;
-    let existing_generated = turso_pg_parser::alter_table_add_column_table(&parse_result)
+    let existing_generated = turso_pg_parser::alter_table_add_table(&parse_result)
         .and_then(|(schema, table)| {
             relation_lookup_namespaces(&pg_conn.conn, schema.as_deref())
                 .into_iter()
@@ -632,6 +632,12 @@ fn translate_statement<'a>(
     let translated = translator
         .translate_with_prereqs(&parse_result)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;
+    let sql = match &translated.chosen_constraint_name {
+        Some((location, name)) => Cow::Owned(turso_pg_parser::name_added_constraint(
+            &sql, *location, name,
+        )),
+        None => sql,
+    };
     let sql = write_out_renamed_serial_columns(&pg_conn.conn, sql, &translated.serial_sequences)?;
     reject_catalog_dml(translated.cmd.stmt())?;
     reject_catalog_ddl(translated.cmd.stmt())?;
