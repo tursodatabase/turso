@@ -3271,9 +3271,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     // On commit_tx failure the `?` rolls back the pager txn; durable_txid_max and
                     // the log offset stay put, so a retry re-stages from the previous boundary.
                     tracing::debug!("Committing pager transaction");
+                    // The publish after this commit makes later commits depend on this frame,
+                    // and the log truncate drops the records that the frame replaces. So the
+                    // frame must be durable even under NORMAL, where a pager commit does not
+                    // fsync the WAL.
+                    let commit_sync_mode = match self.sync_mode {
+                        SyncMode::Normal => SyncMode::Full,
+                        sync_mode => sync_mode,
+                    };
                     match self.pager.commit_tx(
                         &self.connection,
-                        self.sync_mode,
+                        commit_sync_mode,
                         self.update_transaction_state,
                     )? {
                         IOResult::Done(_) => {
