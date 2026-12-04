@@ -8128,15 +8128,7 @@ pub fn create_table(
             while i < unique_sets.len() {
                 let mut j = i + 1;
                 while j < unique_sets.len() {
-                    let lengths_equal =
-                        unique_sets[i].columns.len() == unique_sets[j].columns.len();
-                    if lengths_equal
-                        && unique_sets[i]
-                            .columns
-                            .iter()
-                            .zip(unique_sets[j].columns.iter())
-                            .all(|(a, b)| ident::same(rules, &a.name, &b.name))
-                    {
+                    if unique_sets[i].has_same_columns(&unique_sets[j], rules) {
                         // SQLite rejects duplicate constraints on the same columns when both
                         // specify ON CONFLICT with different resolve types.
                         if let (Some(a), Some(b)) = (
@@ -8283,6 +8275,18 @@ impl UniqueSet {
             conflict_clause: *conflict_clause,
             constraint_name: constraint.name.as_ref().map(|n| n.as_str().to_owned()),
         })
+    }
+
+    /// Whether `other` has the same columns as this set, in the same order.
+    /// `rules` compare the column names. This function does not compare the
+    /// sort orders. A table keeps only the first of two such sets.
+    pub fn has_same_columns(&self, other: &UniqueSet, rules: &dyn IdentRules) -> bool {
+        self.columns.len() == other.columns.len()
+            && self
+                .columns
+                .iter()
+                .zip(&other.columns)
+                .all(|(a, b)| ident::same(rules, &a.name, &b.name))
     }
 }
 
