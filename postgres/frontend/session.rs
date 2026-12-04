@@ -39,10 +39,10 @@ use turso_pg_parser::sqlstate::{
 use turso_pg_parser::translator::{
     check_enum_labels, execution_takes_snapshot, frontend_stmt, is_drop_matview,
     is_information_schema_view, is_tx_exit_stmt, set_transaction_access_mode, unnamed_index_name,
-    unqualified_create_table_name_location, unsupported_alter_enum, FrontendStmt, PgCopyFromStmt,
-    PgCreateSchemaStmt, PgDropRelationsStmt, PgDropSchemaStmt, PgGrantStmt, PgGrantTables,
-    PgGrantee, PgSetStmt, PgSetTo, PgSetValue, PgShowStmt, PostgreSQLTranslator, SerialSequence,
-    TranslateResult,
+    unqualified_create_table_name_location, unsupported_alter_enum, FrontendStmt, NameUse,
+    PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt, PgDropSchemaStmt, PgGrantStmt,
+    PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue, PgShowStmt, PostgreSQLTranslator,
+    SerialSequence, TranslateResult,
 };
 use turso_pg_parser::ParseError;
 use turso_pg_parser::RegKind;
@@ -615,13 +615,20 @@ fn translate_statement<'a>(
     }
     let conn_for_names = Arc::clone(&pg_conn.conn);
     let conn_for_functions = Arc::clone(&pg_conn.conn);
+    let conn_for_constraints = Arc::clone(&pg_conn.conn);
+    // The translator can ask about several constraint names. pg_constraint
+    // does not change during the translation, so it is read once.
+    let constraint_rows = std::cell::OnceCell::new();
     let translator = PostgreSQLTranslator::new()
         .with_relation_name_check(move |schema, name| {
             schema_has_relation(&conn_for_names, schema, name)
         })
         .with_scalar_function_check(move |name| is_scalar_function(&conn_for_functions, name))
         .with_type_modifier_check(crate::pg_type::takes_no_type_modifier)
-        .with_existing_generated_columns(existing_generated);
+        .with_existing_generated_columns(existing_generated)
+        .with_constraint_name_check(move |schema, table, name| {
+            constraint_name_use(&conn_for_constraints, &constraint_rows, schema, table, name)
+        });
     let translated = translator
         .translate_with_prereqs(&parse_result)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;
@@ -1894,6 +1901,43 @@ fn schema_has_relation(conn: &Arc<Connection>, schema: &str, name: &str) -> bool
                 s.relation_kind(namespace.target.id, name).is_some()
             })
         })
+}
+
+/// What the schema of table `table` uses `name` for: the name of a
+/// relation, of a constraint, or of a constraint of `table` itself.
+/// PostgreSQL refuses a constraint name that ALTER TABLE ADD CONSTRAINT
+/// gives when it is taken, and chooses a free one when the statement gives
+/// none. `constraint_rows` keeps the rows of pg_constraint after the first
+/// read.
+fn constraint_name_use(
+    conn: &Arc<Connection>,
+    constraint_rows: &std::cell::OnceCell<Vec<Vec<Value>>>,
+    schema: Option<&str>,
+    table: &str,
+    name: &str,
+) -> NameUse {
+    // The statement fails later for a table that does not exist.
+    let Some(namespace) = table_namespace(conn, schema, table) else {
+        return NameUse::default();
+    };
+    let relation = class_name_is_taken(conn, &namespace, name);
+    // pg_constraint lists the constraints of the main database only.
+    let (constraint, constraint_of_table) = if namespace.database_id() == turso_core::MAIN_DB_ID {
+        crate::catalog::pg_constraint_name_use(
+            conn,
+            constraint_rows,
+            namespace.target.id,
+            table,
+            name,
+        )
+    } else {
+        (false, false)
+    };
+    NameUse {
+        relation,
+        constraint,
+        constraint_of_table,
+    }
 }
 
 /// The namespace of table `table`. A table named with a schema is in that
