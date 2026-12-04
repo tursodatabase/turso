@@ -49,6 +49,8 @@ CREATE INDEX idx_orders_customer_date ON orders (customer_id, order_date DESC);
 
 A composite index is useful when queries filter or sort by multiple columns. The order of columns matters -- an index on `(a, b)` can accelerate queries filtering on `a` alone, but not queries filtering only on `b`.
 
+In the PostgreSQL frontend, an index cannot have a `json` column or a column of a domain over `json`: `CREATE INDEX` fails with SQLSTATE `42704`, as in PostgreSQL, because `json` has no default B-tree operator class.
+
 ## NULL Ordering {#nulls-first-last}
 
 <Info>
