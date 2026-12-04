@@ -1,15 +1,15 @@
 use crate::alloc::{TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
-use crate::ast::{CompoundOperator, Expr, Literal, SortOrder};
+use crate::ast::{CompoundOperator, Expr, SortOrder};
 use crate::schema::ident::Ident;
 use crate::schema::{Index, IndexColumn, PseudoCursorType};
 use crate::sync::Arc;
 use crate::translate::collate::{compound_column_collation, CollationSeq};
 use crate::translate::emitter::{
+    emit_limit_counter, emit_offset_counter,
     select::{emit_materialized_build_inputs, emit_query},
     LimitCtx, Resolver, TranslateCtx,
 };
 use crate::translate::eqp::{EqpCompoundOp, EqpDetail, EqpSortMethod};
-use crate::translate::expr::translate_expr;
 use crate::translate::order_by::sorter_insert;
 use crate::translate::plan::{
     CompoundOrderByKey, EvalAt, Plan, QueryDestination, ResultSetColumn, SelectPlan, SubqueryOrigin,
@@ -1166,75 +1166,11 @@ impl CompoundLimit {
         resolver: &Resolver,
     ) -> crate::Result<Self> {
         let reg_limit = program.alloc_register();
-        match limit.as_ref() {
-            Expr::Literal(Literal::Numeric(n)) => {
-                if let Ok(value) = n.parse::<i64>() {
-                    program.add_comment(program.offset(), "LIMIT counter");
-                    program.emit_insn(Insn::Integer {
-                        value,
-                        dest: reg_limit,
-                    });
-                } else {
-                    let value = n
-                        .parse::<f64>()
-                        .map_err(|_| LimboError::ParseError("invalid limit".to_string()))?;
-                    program.emit_insn(Insn::Real {
-                        value,
-                        dest: reg_limit,
-                    });
-                    program.add_comment(program.offset(), "LIMIT counter");
-                    program.emit_insn(Insn::MustBeInt {
-                        reg: reg_limit,
-                        target_pc: None,
-                    });
-                }
-            }
-            _ => {
-                _ = translate_expr(program, None, &limit, reg_limit, resolver)?;
-                program.add_comment(program.offset(), "LIMIT counter");
-                program.emit_insn(Insn::MustBeInt {
-                    reg: reg_limit,
-                    target_pc: None,
-                });
-            }
-        }
+        emit_limit_counter(program, &limit, reg_limit, resolver)?;
         let offset = match offset {
             Some(offset) => {
                 let reg_offset = program.alloc_register();
-                match offset.as_ref() {
-                    Expr::Literal(Literal::Numeric(n)) => {
-                        // Compile-time constant offset
-                        if let Ok(value) = n.parse::<i64>() {
-                            program.emit_insn(Insn::Integer {
-                                value,
-                                dest: reg_offset,
-                            });
-                        } else {
-                            let value = n.parse::<f64>().map_err(|_| {
-                                LimboError::ParseError("invalid offset".to_string())
-                            })?;
-                            program.emit_insn(Insn::Real {
-                                value,
-                                dest: reg_offset,
-                            });
-                        }
-                    }
-                    _ => {
-                        _ = translate_expr(program, None, &offset, reg_offset, resolver)?;
-                    }
-                }
-                program.add_comment(program.offset(), "OFFSET counter");
-                program.emit_insn(Insn::MustBeInt {
-                    reg: reg_offset,
-                    target_pc: None,
-                });
-                let combined_reg = program.alloc_register();
-                program.add_comment(program.offset(), "OFFSET + LIMIT");
-                program.emit_insn(Insn::OffsetLimit {
-                    offset_reg: reg_offset,
-                    combined_reg,
-                    limit_reg: reg_limit,
-                });
+                emit_offset_counter(program, &offset, reg_offset, reg_limit, resolver)?;
                 Some((offset, reg_offset))
             }
             None => None,

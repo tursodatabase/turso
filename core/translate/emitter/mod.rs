@@ -1909,45 +1909,7 @@ pub(crate) fn init_limit(
 
     if limit_ctx.initialize_counter {
         if let Some(expr) = limit {
-            match expr.as_ref() {
-                Expr::Literal(Literal::Numeric(n)) => match parse_numeric_literal(n)? {
-                    crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
-                        program.add_comment(program.offset(), "LIMIT counter");
-                        program.emit_insn(Insn::Integer {
-                            value,
-                            dest: limit_ctx.reg_limit,
-                        });
-                    }
-                    crate::types::Value::Numeric(crate::Numeric::Float(value)) => {
-                        program.emit_insn(Insn::Real {
-                            value: value.into(),
-                            dest: limit_ctx.reg_limit,
-                        });
-                        program.add_comment(program.offset(), "LIMIT counter");
-                        program.emit_insn(Insn::MustBeInt {
-                            reg: limit_ctx.reg_limit,
-                            target_pc: None,
-                        });
-                    }
-                    _ => unreachable!("parse_numeric_literal only returns Integer or Float"),
-                },
-                _ => {
-                    let r = limit_ctx.reg_limit;
-
-                    _ = translate_expr_no_constant_opt(
-                        program,
-                        None,
-                        expr,
-                        r,
-                        &t_ctx.resolver,
-                        NoConstantOptReason::RegisterReuse,
-                    )?;
-                    program.emit_insn(Insn::MustBeInt {
-                        reg: r,
-                        target_pc: None,
-                    });
-                }
-            }
+            emit_limit_counter(program, expr, limit_ctx.reg_limit, &t_ctx.resolver)?;
         }
     }
 
@@ -1955,51 +1917,13 @@ pub(crate) fn init_limit(
         if let Some(expr) = offset {
             let offset_reg = program.alloc_register();
             t_ctx.reg_offset = Some(offset_reg);
-            match expr.as_ref() {
-                Expr::Literal(Literal::Numeric(n)) => match parse_numeric_literal(n)? {
-                    crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
-                        program.emit_insn(Insn::Integer {
-                            value,
-                            dest: offset_reg,
-                        });
-                    }
-                    crate::types::Value::Numeric(crate::Numeric::Float(value)) => {
-                        program.emit_insn(Insn::Real {
-                            value: value.into(),
-                            dest: offset_reg,
-                        });
-                        program.emit_insn(Insn::MustBeInt {
-                            reg: offset_reg,
-                            target_pc: None,
-                        });
-                    }
-                    _ => unreachable!("parse_numeric_literal only returns Integer or Float"),
-                },
-                _ => {
-                    _ = translate_expr_no_constant_opt(
-                        program,
-                        None,
-                        expr,
-                        offset_reg,
-                        &t_ctx.resolver,
-                        NoConstantOptReason::RegisterReuse,
-                    )?;
-                }
-            }
-            program.add_comment(program.offset(), "OFFSET counter");
-            program.emit_insn(Insn::MustBeInt {
-                reg: offset_reg,
-                target_pc: None,
-            });
-
-            let combined_reg = program.alloc_register();
-            t_ctx.reg_limit_offset_sum = Some(combined_reg);
-            program.add_comment(program.offset(), "OFFSET + LIMIT");
-            program.emit_insn(Insn::OffsetLimit {
-                limit_reg: limit_ctx.reg_limit,
+            t_ctx.reg_limit_offset_sum = Some(emit_offset_counter(
+                program,
+                expr,
                 offset_reg,
-                combined_reg,
-            });
+                limit_ctx.reg_limit,
+                &t_ctx.resolver,
+            )?);
         }
     }
 
@@ -2011,6 +1935,114 @@ pub(crate) fn init_limit(
     });
 
     Ok(())
+}
+
+/// Emits the bytecode that sets the LIMIT counter `reg_limit` to the value of
+/// `limit`. The bytecode evaluates the expression each time it runs, because
+/// the counter changes after the bytecode sets it.
+pub(crate) fn emit_limit_counter(
+    program: &mut ProgramBuilder,
+    limit: &Expr,
+    reg_limit: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    match limit {
+        Expr::Literal(Literal::Numeric(n)) => match parse_numeric_literal(n)? {
+            crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
+                program.add_comment(program.offset(), "LIMIT counter");
+                program.emit_insn(Insn::Integer {
+                    value,
+                    dest: reg_limit,
+                });
+            }
+            crate::types::Value::Numeric(crate::Numeric::Float(value)) => {
+                program.emit_insn(Insn::Real {
+                    value: value.into(),
+                    dest: reg_limit,
+                });
+                program.add_comment(program.offset(), "LIMIT counter");
+                program.emit_insn(Insn::MustBeInt {
+                    reg: reg_limit,
+                    target_pc: None,
+                });
+            }
+            _ => unreachable!("parse_numeric_literal only returns Integer or Float"),
+        },
+        _ => {
+            _ = translate_expr_no_constant_opt(
+                program,
+                None,
+                limit,
+                reg_limit,
+                resolver,
+                NoConstantOptReason::RegisterReuse,
+            )?;
+            program.emit_insn(Insn::MustBeInt {
+                reg: reg_limit,
+                target_pc: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Emits the bytecode that sets the OFFSET counter `reg_offset` to the value
+/// of `offset`, and a new register to the sum of the OFFSET and the LIMIT
+/// counter `reg_limit`. Returns the new register. The bytecode evaluates the
+/// expression each time it runs, because the counter changes after the
+/// bytecode sets it.
+pub(crate) fn emit_offset_counter(
+    program: &mut ProgramBuilder,
+    offset: &Expr,
+    reg_offset: usize,
+    reg_limit: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    match offset {
+        Expr::Literal(Literal::Numeric(n)) => match parse_numeric_literal(n)? {
+            crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
+                program.emit_insn(Insn::Integer {
+                    value,
+                    dest: reg_offset,
+                });
+            }
+            crate::types::Value::Numeric(crate::Numeric::Float(value)) => {
+                program.emit_insn(Insn::Real {
+                    value: value.into(),
+                    dest: reg_offset,
+                });
+                program.emit_insn(Insn::MustBeInt {
+                    reg: reg_offset,
+                    target_pc: None,
+                });
+            }
+            _ => unreachable!("parse_numeric_literal only returns Integer or Float"),
+        },
+        _ => {
+            _ = translate_expr_no_constant_opt(
+                program,
+                None,
+                offset,
+                reg_offset,
+                resolver,
+                NoConstantOptReason::RegisterReuse,
+            )?;
+        }
+    }
+    program.add_comment(program.offset(), "OFFSET counter");
+    program.emit_insn(Insn::MustBeInt {
+        reg: reg_offset,
+        target_pc: None,
+    });
+
+    let combined_reg = program.alloc_register();
+    program.add_comment(program.offset(), "OFFSET + LIMIT");
+    program.emit_insn(Insn::OffsetLimit {
+        limit_reg: reg_limit,
+        offset_reg: reg_offset,
+        combined_reg,
+    });
+    Ok(combined_reg)
 }
 
 /// Emits `target_columns`, plus the columns needed by `target_columns`, into a
