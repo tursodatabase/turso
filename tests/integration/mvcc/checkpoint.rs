@@ -677,6 +677,77 @@ fn mvcc_passive_checkpoint_busy_under_pinned_reader_no_corruption() {
     );
 }
 
+/// A reader that pinned the WAL before its MVCC transaction began reads the rows
+/// that later passive checkpoints wrote, not its stale view of the B-tree.
+#[test]
+fn passive_checkpoint_keeps_versions_for_reader_pinned_before_its_transaction() {
+    check_reader_pinned_before_its_transaction(false);
+}
+
+/// The same, with the reader on a WAL read slot whose frame stops the backfill.
+#[test]
+fn passive_checkpoint_keeps_versions_for_reader_pinned_on_a_wal_slot() {
+    check_reader_pinned_before_its_transaction(true);
+}
+
+fn check_reader_pinned_before_its_transaction(pin_on_wal_slot: bool) {
+    let db = MvccTestDbNoConn::new_with_random_db_passive();
+    let writer = db.connect();
+    writer
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    writer
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT UNIQUE)")
+        .unwrap();
+    writer
+        .execute("INSERT INTO t VALUES (1, 'a'), (2, 'x')")
+        .unwrap();
+    writer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+
+    let blocker = db.connect();
+    if pin_on_wal_slot {
+        // While `blocker` holds read mark 0, the checkpoint writes WAL frames but cannot
+        // backfill them, so the reader below takes a WAL slot at those frames.
+        blocker.get_pager().begin_read_tx().unwrap();
+        writer.execute("INSERT INTO t VALUES (10, 'pre')").unwrap();
+        writer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+        writer.execute("DELETE FROM t WHERE id = 10").unwrap();
+    }
+    let reader = db.connect();
+    // `begin_fresh_mvcc_tx` pins the WAL first and enters `txs` later. Stop between the two.
+    reader.get_pager().begin_read_tx().unwrap();
+    if pin_on_wal_slot {
+        blocker.get_pager().end_read_tx();
+    }
+
+    writer.execute("UPDATE t SET v = 'b' WHERE id = 1").unwrap();
+    writer.execute("DELETE FROM t WHERE id = 2").unwrap();
+    writer.execute("INSERT INTO t VALUES (3, 'y')").unwrap();
+    writer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    writer
+        .execute("UPDATE t SET v = 'tmp' WHERE id = 1")
+        .unwrap();
+    writer.execute("UPDATE t SET v = 'b' WHERE id = 1").unwrap();
+    writer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+
+    for conn in [&reader, &db.connect()] {
+        conn.execute("BEGIN").unwrap();
+        assert_eq!(
+            get_rows(conn, "SELECT id, v FROM t ORDER BY id"),
+            vec![
+                vec![Value::from_i64(1), Value::build_text("b")],
+                vec![Value::from_i64(3), Value::build_text("y")],
+            ]
+        );
+        assert_eq!(
+            get_rows(conn, "SELECT id FROM t WHERE v = 'b'"),
+            vec![vec![Value::from_i64(1)]]
+        );
+        assert!(get_rows(conn, "SELECT id FROM t WHERE v IN ('a', 'x')").is_empty());
+        conn.execute("COMMIT").unwrap();
+    }
+}
+
 #[turso_macros::test(encryption)]
 fn test_recovery_checkpoint_then_more_writes() {
     let mut db = MvccTestDbNoConn::new_maybe_encrypted(encrypted);
