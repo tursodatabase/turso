@@ -777,11 +777,11 @@ impl DialectChecks for PostgresDialect {
     fn check_condition_type(
         &self,
         construct: &str,
-        _condition: &turso_core::ast::Expr,
+        condition: &turso_core::ast::Expr,
         source: &dyn Fn() -> turso_core::dialect::CastSource,
         condition_type: &turso_core::dialect::TypeRef,
     ) -> Result<()> {
-        crate::cast_planning::check_condition_type(construct, source, condition_type)
+        crate::cast_planning::check_condition_type(construct, condition, source, condition_type)
     }
 }
 

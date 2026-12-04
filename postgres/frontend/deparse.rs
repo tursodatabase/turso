@@ -800,7 +800,7 @@ fn signed_number_text(negative: bool, value: &str) -> Option<Printed> {
 }
 
 /// The text of an engine string literal, which keeps its quotes.
-fn unquote(quoted: &str) -> Option<String> {
+pub(crate) fn unquote(quoted: &str) -> Option<String> {
     let inner = quoted.strip_prefix('\'')?.strip_suffix('\'')?;
     Some(inner.replace("''", "'"))
 }
