@@ -1,10 +1,9 @@
 use crate::alloc::{TursoFromIterator, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
-    AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, CastSource, CatalogCmd,
-    CmdContext, Dialect, DropColumn, DropColumnInTableForeignKey, ForeignKeyColumnCountCheck,
-    NewOwner, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView,
-    TempTriggerOfRenamedTable,
+    AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, CatalogCmd, CmdContext,
+    Dialect, DropColumn, DropColumnInTableForeignKey, ForeignKeyColumnCountCheck, NewOwner,
+    RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::RelationKind;
@@ -34,8 +33,7 @@ use crate::{
         collate::key_collation,
         emitter::{emit_check_constraints, gencol::compute_virtual_columns, Resolver},
         expr::{
-            bind_self_reference, emit_stored_column,
-            expr_type::{column_modifiers, column_type, dialect_cast_source, type_ref_of_name},
+            bind_self_reference, emit_stored_column, expr_type::column_type,
             translate_expr_no_constant_opt, walk_expr, walk_expr_mut, NoConstantOptReason,
             SelfReference, WalkControl,
         },
@@ -2178,23 +2176,9 @@ fn emit_unique_index_of_added_set(
         };
         let ty = column_type(column, table.is_strict, schema);
         key_collation(key.collation, &ty, schema)?;
-        // A column without a declared type holds values of any type.
-        if let CastSource::Typed(base_type) = dialect_cast_source(ty, schema) {
-            let column_type = type_ref_of_name(
-                &column.ty_str,
-                column.array_dimensions(),
-                column_modifiers(column),
-                schema,
-            );
-            resolver
-                .catalog
-                .dialect
-                .checks()
-                .check_index_key_type(&column_type, &base_type)?;
-        }
         // The automatic index is an index like the one of CREATE INDEX, so
         // it takes the same columns.
-        check_index_key_column(column, &key.name, table, schema)?;
+        check_index_key_column(column, &key.name, table, &resolver.catalog)?;
         columns.try_push((position, key.sort_order))?;
     }
     // A load of the table text keeps only the first of two UNIQUE or

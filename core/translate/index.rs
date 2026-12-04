@@ -1,6 +1,6 @@
 use crate::alloc::{TryClone, TursoIteratorExt, TursoVecExt};
 use crate::ast::{self, Expr, QualifiedName, SortOrder, SortedColumn, TableInternalId};
-use crate::dialect::{CatalogCmd, CmdContext, CreateIndex, Dialect, DropIndex};
+use crate::dialect::{CastSource, CatalogCmd, CmdContext, CreateIndex, Dialect, DropIndex};
 use crate::error::SQLITE_CONSTRAINT_UNIQUE;
 use crate::index_method::IndexMethodConfiguration;
 use crate::namespace::{is_reserved_object_name, NamespaceRef};
@@ -15,7 +15,10 @@ use crate::translate::{
     collate::{key_collation, CollationSeq, TextCollation},
     emitter::Resolver,
     expr::emit_constraint_values_output,
-    expr::expr_type::{column_type, type_of, type_ordering, ExprType, TypeEnv},
+    expr::expr_type::{
+        column_modifiers, column_type, dialect_cast_source, type_of, type_ordering,
+        type_ref_of_name, ExprType, TypeEnv,
+    },
     expr::{
         bind_self_reference, bound_to_table, emit_stored_column, emit_table_column,
         translate_condition_expr, translate_expr, unwrap_parens, walk_expr_mut, ConditionMetadata,
@@ -272,7 +275,7 @@ pub fn translate_create_index(
         // holds a virtual generated column's expression, so it cannot tell.
         if col.expression().is_none() {
             if let Some(column) = tbl.columns().get(col.pos_in_table) {
-                check_index_key_column(column, &col.name, &tbl, resolver.schema())?;
+                check_index_key_column(column, &col.name, &tbl, &resolver.catalog)?;
             }
         }
     }
@@ -405,16 +408,21 @@ pub fn translate_create_index(
 }
 
 /// Fails when the table column `column`, named `name`, cannot be a column of
-/// an index key: a STRUCT or UNION column, a column of a type that has no
-/// order, or a column that `Schema::check_column_can_be_key` refuses. CREATE
-/// INDEX and ALTER TABLE ADD CONSTRAINT UNIQUE call this, so that they accept
-/// the same columns.
+/// an index key: a column of a type that the dialect does not index (see
+/// [check_index_key_column_type]), a STRUCT or UNION column, a column of a
+/// type that has no order, or a column that `Schema::check_column_can_be_key`
+/// refuses. CREATE INDEX and ALTER TABLE ADD CONSTRAINT UNIQUE call this, so
+/// that they accept the same columns.
 pub(crate) fn check_index_key_column(
     column: &Column,
     name: &str,
     table: &BTreeTable,
-    schema: &Schema,
+    catalog: &CatalogContext,
 ) -> crate::Result<()> {
+    // First, so that a type that the dialect does not index fails with the
+    // error of the dialect, not with the error about its order below.
+    check_index_key_column_type(column, table, catalog)?;
+    let schema = catalog.schema();
     if let Some(type_def) = schema.get_type_def(&column.ty_str, table.is_strict) {
         if type_def.is_struct() || type_def.is_union() {
             bail_parse_error!("cannot create index on STRUCT/UNION column '{}'", name);
@@ -428,6 +436,33 @@ pub(crate) fn check_index_key_column(
         }
     }
     schema.check_column_can_be_key(column, table.is_strict)
+}
+
+/// Fails when the dialect does not index values of the type of the table
+/// column `column`. CREATE TABLE calls this for the columns of its UNIQUE and
+/// PRIMARY KEY constraints, because each of these constraints gets an index.
+pub(crate) fn check_index_key_column_type(
+    column: &Column,
+    table: &BTreeTable,
+    catalog: &CatalogContext,
+) -> crate::Result<()> {
+    let schema = catalog.schema();
+    // A column without a declared type holds values of any type.
+    let CastSource::Typed(base_type) =
+        dialect_cast_source(column_type(column, table.is_strict, schema), schema)
+    else {
+        return Ok(());
+    };
+    let column_type = type_ref_of_name(
+        &column.ty_str,
+        column.array_dimensions(),
+        column_modifiers(column),
+        schema,
+    );
+    catalog
+        .dialect
+        .checks()
+        .check_index_key_type(&column_type, &base_type)
 }
 
 /// The namespace of the index that `idx_name` and `tbl_name` name by their
