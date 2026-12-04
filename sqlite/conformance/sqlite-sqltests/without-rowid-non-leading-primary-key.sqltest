@@ -1,0 +1,67 @@
+@database :memory:
+
+# A WITHOUT ROWID table stores its PRIMARY KEY columns first in the record.
+# When the key is not the first column, each value must still get the affinity
+# of its own column, so that SQLite can read the file and find rows by key.
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-non-leading-primary-key {
+    CREATE TABLE t(v TEXT, k INTEGER PRIMARY KEY, w INTEGER) WITHOUT ROWID;
+    INSERT INTO t VALUES ('a', 1, 10), ('b', 2, 20), ('c', 3, 30);
+    INSERT INTO t SELECT 4, '4', '40';
+    SELECT typeof(v), v, typeof(k), k, typeof(w), w FROM t ORDER BY k;
+    SELECT v FROM t WHERE k = 2;
+}
+expect {
+    text|a|integer|1|integer|10
+    text|b|integer|2|integer|20
+    text|c|integer|3|integer|30
+    text|4|integer|4|integer|40
+    b
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-primary-key-declared-after-columns {
+    CREATE TABLE t(a INTEGER, b TEXT, c INTEGER, PRIMARY KEY(b, a)) WITHOUT ROWID;
+    INSERT INTO t VALUES (2, 'x', 1), (1, 'x', 2), (1, 'w', 3), ('3', 4, '5');
+    SELECT typeof(a), a, typeof(b), b, typeof(c), c FROM t ORDER BY b, a;
+    SELECT c FROM t WHERE b = 'x' AND a = 1;
+}
+expect {
+    integer|3|text|4|integer|5
+    integer|1|text|w|integer|3
+    integer|1|text|x|integer|2
+    integer|2|text|x|integer|1
+    2
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-strict-non-leading-primary-key {
+    CREATE TABLE t(v TEXT, k INTEGER PRIMARY KEY, w INTEGER) STRICT, WITHOUT ROWID;
+    INSERT INTO t VALUES ('a', 1, 10), ('b', '2', '20'), (3, 3, 30);
+    SELECT typeof(v), v, typeof(k), k, typeof(w), w FROM t ORDER BY k;
+    SELECT v FROM t WHERE k = 2;
+}
+expect {
+    text|a|integer|1|integer|10
+    text|b|integer|2|integer|20
+    text|3|integer|3|integer|30
+    b
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test without-rowid-non-leading-primary-key-with-virtual-column {
+    CREATE TABLE t(a TEXT, b INTEGER, c AS (b + 1), d INTEGER PRIMARY KEY) WITHOUT ROWID;
+    INSERT INTO t(a, b, d) VALUES (1, '2', '3'), ('x', 5, 1);
+    SELECT typeof(a), a, typeof(b), b, c, typeof(d), d FROM t ORDER BY d;
+    SELECT a FROM t WHERE d = 3;
+}
+expect {
+    text|x|integer|5|6|integer|1
+    text|1|integer|2|3|integer|3
+    1
+}

@@ -1127,7 +1127,7 @@ pub(super) fn compile_insert(
     // Create and insert the record
     emit_make_record(
         program,
-        insertion.col_mappings.iter().map(|m| m.column),
+        ctx.table.stored_column_affinities()?,
         insertion.base_reg,
         insertion.record_register(),
     );
