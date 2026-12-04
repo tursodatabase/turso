@@ -2,12 +2,22 @@
 # constraint through the PostgreSQL frontend: the names that PostgreSQL
 # gives, the rows of pg_constraint, the check of the rows that the table
 # has, and the check of later writes.
+#
+# A PostgreSQL session of tursopg checks foreign keys only when they are on
+# (gap D-01), so the tests here do not write rows that a new foreign key
+# checks. The tests of those rows are in
+# tests/integration/postgres/cross_schema_foreign_keys/schema_changes.rs.
 
 @database :memory:
 
 setup items {
     CREATE TABLE items (id int PRIMARY KEY, code text, qty int);
     INSERT INTO items VALUES (1, 'a', 5), (2, 'b', 7);
+}
+
+setup owners_and_pets {
+    CREATE TABLE owners (id int PRIMARY KEY, email text UNIQUE, nick text);
+    CREATE TABLE pets (id int PRIMARY KEY, owner_id int, owner_email text);
 }
 
 @setup items
@@ -289,3 +299,163 @@ test add-check-with-the-name-of-another-constraint-of-the-table {
 }
 @sqlstate 42710
 expect error {constraint "items_pkey" for relation "items" already exists}
+
+@setup owners_and_pets
+test add-foreign-key-without-a-name {
+    ALTER TABLE pets ADD FOREIGN KEY (owner_id) REFERENCES owners;
+    ALTER TABLE pets ADD FOREIGN KEY (owner_email) REFERENCES owners (email) ON DELETE SET NULL;
+    SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 'pets'::regclass AND contype = 'f' ORDER BY conname;
+}
+expect {
+    pets_owner_email_fkey|FOREIGN KEY (owner_email) REFERENCES owners(email) ON DELETE SET NULL
+    pets_owner_id_fkey|FOREIGN KEY (owner_id) REFERENCES owners(id)
+}
+
+@setup owners_and_pets
+test add-foreign-key-of-two-columns-without-a-name {
+    ALTER TABLE owners ADD UNIQUE (id, email);
+    ALTER TABLE pets ADD FOREIGN KEY (owner_id, owner_email) REFERENCES owners (id, email);
+    SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 'pets'::regclass AND contype = 'f';
+}
+expect {
+    pets_owner_id_owner_email_fkey|FOREIGN KEY (owner_id, owner_email) REFERENCES owners(id, email)
+}
+
+test add-foreign-key-to-the-same-table {
+    CREATE TABLE staff (id int PRIMARY KEY, boss int);
+    ALTER TABLE staff ADD FOREIGN KEY (boss) REFERENCES staff;
+    SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 'staff'::regclass AND contype = 'f';
+}
+expect {
+    staff_boss_fkey|FOREIGN KEY (boss) REFERENCES staff(id)
+}
+
+test add-foreign-key-to-a-table-of-another-schema {
+    CREATE SCHEMA auth;
+    CREATE TABLE auth.users (id int PRIMARY KEY);
+    CREATE TABLE profiles (id int PRIMARY KEY, user_id int);
+    ALTER TABLE profiles ADD FOREIGN KEY (user_id) REFERENCES auth.users (id);
+    SELECT conname, confrelid::regclass, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 'profiles'::regclass AND contype = 'f';
+}
+expect {
+    profiles_user_id_fkey|auth.users|FOREIGN KEY (user_id) REFERENCES auth.users(id)
+}
+
+@setup owners_and_pets
+test add-foreign-key-with-a-missing-column {
+    ALTER TABLE pets ADD FOREIGN KEY (zz) REFERENCES owners (id);
+}
+@sqlstate 42703
+expect error {column "zz" referenced in foreign key constraint does not exist}
+@sqlstate 42703
+expect @tursopg error {unknown column "zz" in foreign key definition}
+
+@setup owners_and_pets
+test add-foreign-key-with-a-missing-referenced-column {
+    ALTER TABLE pets ADD FOREIGN KEY (owner_id) REFERENCES owners (zz);
+}
+@sqlstate 42703
+expect error {column "zz" referenced in foreign key constraint does not exist}
+
+@setup owners_and_pets
+test add-foreign-key-to-a-missing-table {
+    ALTER TABLE pets ADD FOREIGN KEY (owner_id) REFERENCES nosuch (id);
+}
+@sqlstate 42P01
+expect error {relation "nosuch" does not exist}
+
+@setup owners_and_pets
+test add-foreign-key-to-a-view {
+    CREATE VIEW owner_ids AS SELECT id FROM owners;
+    ALTER TABLE pets ADD FOREIGN KEY (owner_id) REFERENCES owner_ids (id);
+}
+@sqlstate 42809
+expect error {referenced relation "owner_ids" is not a table}
+
+test add-foreign-key-to-a-system-catalog {
+    CREATE TABLE notes (relid oid);
+    ALTER TABLE notes ADD FOREIGN KEY (relid) REFERENCES pg_class (oid);
+}
+@sqlstate 42501
+expect error {permission denied: "pg_class" is a system catalog}
+
+# tursopg finds the parent rows only through an index with the columns in the
+# order the foreign key names them, so it refuses this foreign key.
+@skip-if postgres "PostgreSQL accepts the columns of a unique constraint in any order"
+test add-foreign-key-to-unique-columns-in-other-order {
+    CREATE TABLE cells (x int, y int, UNIQUE (x, y));
+    CREATE TABLE marks (a int, b int);
+    ALTER TABLE marks ADD FOREIGN KEY (b, a) REFERENCES cells (y, x);
+}
+@sqlstate 0A000
+expect error {}
+
+@setup owners_and_pets
+test add-foreign-key-to-columns-without-a-unique-constraint {
+    ALTER TABLE pets ADD FOREIGN KEY (owner_email) REFERENCES owners (nick);
+}
+@sqlstate 42830
+expect error {there is no unique constraint matching given keys for referenced table "owners"}
+
+@setup owners_and_pets
+test add-foreign-key-with-more-referencing-columns {
+    ALTER TABLE pets ADD FOREIGN KEY (owner_id, owner_email) REFERENCES owners (id);
+}
+@sqlstate 42830
+expect error {number of referencing and referenced columns for foreign key disagree}
+
+# The unique index of the column named twice does not make it a key.
+test add-foreign-key-that-references-a-column-twice {
+    CREATE TABLE points (x int, y int);
+    CREATE UNIQUE INDEX points_x_x ON points (x, x);
+    CREATE TABLE marks (a int, b int);
+    ALTER TABLE marks ADD FOREIGN KEY (a, b) REFERENCES points (x, x);
+}
+@sqlstate 42830
+expect error {foreign key referenced-columns list must not contain duplicates}
+
+test add-foreign-key-to-a-table-without-a-primary-key {
+    CREATE TABLE tags (name text UNIQUE);
+    CREATE TABLE notes (tag text);
+    ALTER TABLE notes ADD FOREIGN KEY (tag) REFERENCES tags;
+}
+@sqlstate 42704
+expect error {there is no primary key for referenced table "tags"}
+
+# The table exists, so a unique index that CREATE UNIQUE INDEX made is a key
+# that a foreign key to the table itself can reference.
+test add-foreign-key-to-a-unique-index-of-the-same-table {
+    CREATE TABLE nodes (id int, parent int);
+    CREATE UNIQUE INDEX nodes_id ON nodes (id);
+    ALTER TABLE nodes ADD FOREIGN KEY (parent) REFERENCES nodes (id);
+    SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'nodes'::regclass;
+}
+expect {
+    nodes_parent_fkey|FOREIGN KEY (parent) REFERENCES nodes(id)
+}
+
+# The statement checks the rows even though a tursopg session does not check
+# foreign keys when it writes (gap D-01).
+@setup owners_and_pets
+test add-foreign-key-over-a-row-without-a-parent {
+    INSERT INTO pets VALUES (1, 5, NULL);
+    ALTER TABLE pets ADD FOREIGN KEY (owner_id) REFERENCES owners;
+}
+@sqlstate 23503
+expect error {insert or update on table "pets" violates foreign key constraint "pets_owner_id_fkey"}
+
+# A row whose key is NULL needs no parent row.
+@setup owners_and_pets
+test add-foreign-key-over-rows-with-a-parent-or-a-null-key {
+    INSERT INTO owners VALUES (1, 'a@example.com', 'a');
+    INSERT INTO pets VALUES (1, 1, NULL), (2, NULL, NULL);
+    ALTER TABLE pets ADD FOREIGN KEY (owner_id) REFERENCES owners;
+    SELECT count(*) FROM pets;
+}
+expect {
+    2
+}
