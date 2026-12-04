@@ -181,6 +181,43 @@ pub(crate) fn emit_converted_value(
     Ok(value_reg)
 }
 
+/// Checks the types of the generated columns of a STRICT `table` in the row
+/// of registers at `start_reg`. A statement calls this after it computes the
+/// generated columns for its BEFORE triggers: SQLite checks the types of the
+/// row before it fires them, so a generated value of a wrong type fails
+/// before a trigger runs.
+#[turso_macros::funnel(id = "input-conversion")]
+pub(crate) fn emit_generated_column_type_check(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    table: &Arc<BTreeTable>,
+    start_reg: usize,
+) -> Result<()> {
+    if !table.is_strict {
+        return Ok(());
+    }
+    let mut generated = ColumnMask::default();
+    for (index, column) in table.columns().iter().enumerate() {
+        if column.is_generated() {
+            generated.set(index)?;
+        }
+    }
+    if generated.is_empty() {
+        return Ok(());
+    }
+    program.emit_insn(Insn::TypeCheck {
+        start_reg,
+        count: table.columns().len(),
+        check_generated: true,
+        table_reference: BTreeTable::input_type_check_table_ref(
+            table,
+            resolver.schema(),
+            Some(&generated),
+        )?,
+    });
+    Ok(())
+}
+
 /// Runs the ENCODE of the columns of `table` that `values` names on the row
 /// of registers at `start_reg`, so that the registers hold the stored values
 /// of the columns, the values that a read of the row gives.
