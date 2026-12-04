@@ -574,7 +574,7 @@ fn translate_statement<'a>(
     // Keep this rewrite last: it writes engine names into the statement, and
     // only its own parse keeps a long engine name whole.
     let (sql, parse_result) = name_foreign_key_tables(&pg_conn.conn, sql, parse_result)?;
-    let existing_generated = turso_pg_parser::alter_table_add_column_table(&parse_result)
+    let existing_generated = turso_pg_parser::alter_table_add_table(&parse_result)
         .and_then(|(schema, table)| {
             relation_lookup_namespaces(&pg_conn.conn, schema.as_deref())
                 .into_iter()
@@ -636,7 +636,23 @@ fn translate_statement<'a>(
     let translated = translator
         .translate_with_prereqs(&parse_result)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;
-    let sql = splice_type_keys(sql, &translator.type_name_splices())?;
+    let type_splices = translator.type_name_splices();
+    let sql = splice_type_keys(sql, &type_splices)?;
+    let sql = match &translated.chosen_constraint_name {
+        Some((location, name)) => {
+            // Both offsets are in the text before the type keys go in. ALTER
+            // TABLE has one subcommand, so each type name is in the added
+            // constraint, after its offset, and the keys did not move it.
+            turso_core::turso_assert!(
+                type_splices.iter().all(|(splice, _)| splice > location),
+                "the type names of ADD CONSTRAINT come after the constraint"
+            );
+            Cow::Owned(turso_pg_parser::name_added_constraint(
+                &sql, *location, name,
+            ))
+        }
+        None => sql,
+    };
     let sql = write_out_renamed_serial_columns(&pg_conn.conn, sql, &translated.serial_sequences)?;
     reject_catalog_dml(translated.cmd.stmt())?;
     reject_catalog_ddl(translated.cmd.stmt())?;

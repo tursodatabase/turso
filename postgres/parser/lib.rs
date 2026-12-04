@@ -340,6 +340,15 @@ pub fn name_create_index(sql: &str, location: usize, name: &str) -> String {
     sql
 }
 
+/// Returns `sql` with `CONSTRAINT name` before the constraint that the ALTER
+/// TABLE ADD CONSTRAINT statement `sql` adds without a name. The constraint
+/// starts at the byte offset `location`.
+pub fn name_added_constraint(sql: &str, location: usize, name: &str) -> String {
+    let mut sql = sql.to_string();
+    sql.insert_str(location, &format!("CONSTRAINT {} ", quote_identifier(name)));
+    sql
+}
+
 /// `sql`, a CREATE TABLE statement, with its serial or identity column
 /// `column` written out with its sequence `sequence`, the parts of the name the stored
 /// text gives it. A serial column becomes what `serial` stands for: the
@@ -456,11 +465,9 @@ pub fn create_table_name(parse_result: &ParseResult) -> Option<(Option<String>, 
 }
 
 /// The schema, if the statement names one, and name of the table being
-/// altered, when the statement is `ALTER TABLE t ADD COLUMN`. Returns None
-/// for all other statements.
-pub fn alter_table_add_column_table(
-    parse_result: &ParseResult,
-) -> Option<(Option<String>, String)> {
+/// altered, when the statement is `ALTER TABLE t ADD COLUMN` or `ALTER TABLE
+/// t ADD CONSTRAINT`. Returns None for all other statements.
+pub fn alter_table_add_table(parse_result: &ParseResult) -> Option<(Option<String>, String)> {
     use pg_query::protobuf::node::Node;
     use pg_query::protobuf::AlterTableType;
     use pg_query::NodeRef;
@@ -474,7 +481,10 @@ pub fn alter_table_add_column_table(
     let Some(Node::AlterTableCmd(cmd)) = &cmd.node else {
         return None;
     };
-    if AlterTableType::try_from(cmd.subtype).ok()? != AlterTableType::AtAddColumn {
+    if !matches!(
+        AlterTableType::try_from(cmd.subtype).ok()?,
+        AlterTableType::AtAddColumn | AlterTableType::AtAddConstraint
+    ) {
         return None;
     }
     Some((
