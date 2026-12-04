@@ -6771,6 +6771,24 @@ fn pg_check_constraint_name(
     if !constraint.conname.is_empty() {
         return exact_name(constraint.conname.clone());
     }
+    let table_name = bare_table_name(table_name);
+    let base = match check_constraint_column(constraint) {
+        Some(column) => format!("{table_name}_{column}_check"),
+        None => format!("{table_name}_check"),
+    };
+    let mut name = base.clone();
+    let mut suffix = 1;
+    while !used_names.insert(name.clone()) {
+        name = format!("{base}{suffix}");
+        suffix += 1;
+    }
+    exact_name(name)
+}
+
+/// The column that the expression of the CHECK constraint `constraint` names,
+/// if the expression names exactly one column. PostgreSQL puts that column in
+/// the name that it chooses for a CHECK constraint without a name.
+fn check_constraint_column(constraint: &pg_query::protobuf::Constraint) -> Option<String> {
     let mut columns = Vec::new();
     if let Some(node) = constraint
         .raw_expr
@@ -6787,19 +6805,11 @@ fn pg_check_constraint_name(
             }
         }
     }
-    let table_name = bare_table_name(table_name);
-    let base = if let [column] = columns.as_slice() {
-        format!("{table_name}_{column}_check")
+    if columns.len() == 1 {
+        columns.pop()
     } else {
-        format!("{table_name}_check")
-    };
-    let mut name = base.clone();
-    let mut suffix = 1;
-    while !used_names.insert(name.clone()) {
-        name = format!("{base}{suffix}");
-        suffix += 1;
+        None
     }
-    exact_name(name)
 }
 
 fn join_keeps_unmatched_right_rows(join: &ast::JoinedSelectTable) -> bool {
