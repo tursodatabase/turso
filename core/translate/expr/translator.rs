@@ -107,6 +107,30 @@ pub fn resolve_expr(
     Ok(dest_reg)
 }
 
+/// Translates `expr` into `target_register`, a register that other code can
+/// write before the program computes `expr` again, as a BEFORE trigger writes
+/// a column of NEW. [translate_expr] can load a constant into
+/// `target_register` only once, so a constant is loaded into a register of its
+/// own, and copied into `target_register` each time.
+pub fn translate_expr_copying_constant(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    expr: &ast::Expr,
+    target_register: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    if !expr.is_constant(resolver) {
+        return translate_expr(program, referenced_tables, expr, target_register, resolver);
+    }
+    let constant_register = resolve_expr(program, referenced_tables, expr, resolver)?;
+    program.emit_insn(Insn::Copy {
+        src_reg: constant_register,
+        dst_reg: target_register,
+        extra_amount: 0,
+    });
+    Ok(target_register)
+}
+
 /// Translate an expression into bytecode.
 #[turso_macros::trace_stack]
 pub fn translate_expr(
