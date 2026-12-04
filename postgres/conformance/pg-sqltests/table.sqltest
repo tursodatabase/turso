@@ -306,6 +306,21 @@ expect {
     1|2|3
 }
 
+test table-unique-with-a-column-named-twice {
+    CREATE TABLE t (a int, b int, UNIQUE (a, b, a));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in unique constraint}
+
+test table-unique-of-two-columns-whose-names-differ-in-case {
+    CREATE TABLE u (a int, "A" int, UNIQUE (a, "A"));
+    INSERT INTO u VALUES (1, 1), (1, 2);
+    SELECT count(*) FROM u;
+}
+expect {
+    2
+}
+
 test table-check-of-a-text-value {
     CREATE TABLE t (s text, CHECK (s));
 }
