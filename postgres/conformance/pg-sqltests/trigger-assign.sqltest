@@ -404,6 +404,57 @@ expect {
     3|2026-01-02
 }
 
+# The statement converts a SET value from the type of its expression once,
+# before the BEFORE triggers run, also when a trigger sets the column.
+@setup test_assign
+test update-converts-set-date-once {
+    CREATE TABLE t (a int, d date, b text);
+    INSERT INTO t VALUES (1, NULL, NULL);
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '''z''');
+    UPDATE t SET d = '2026-1-2';
+    SELECT a, d, b FROM t;
+}
+expect {
+    1|2026-01-02|z
+}
+
+@setup test_assign
+test update-converts-set-date-that-trigger-sets-once {
+    CREATE TABLE t (a int, d date);
+    INSERT INTO t VALUES (1, NULL);
+    CREATE TRIGGER t_set_d BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('d', 'new.d + 1');
+    UPDATE t SET d = '2026-01-02';
+    SELECT a, d FROM t;
+}
+expect {
+    1|2026-01-03
+}
+
+# The assignment applies the type modifier of the column to the value that
+# the trigger sets, also in a SET column.
+@setup test_assign
+test update-rounds-numeric-that-trigger-sets {
+    CREATE TABLE t (a int, n numeric(5, 1));
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER t_add_n BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('n', 'new.n + 0.05');
+    UPDATE t SET n = 7;
+    SELECT a, n FROM t;
+}
+expect {
+    1|7.1
+}
+
+@setup test_assign
+test update-checks-length-of-value-that-trigger-sets {
+    CREATE TABLE t (a int, v varchar(3));
+    INSERT INTO t VALUES (1, 'a');
+    CREATE TRIGGER t_set_v BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('v', '''abcdef''');
+    UPDATE t SET v = 'b';
+}
+@sqlstate 22001
+expect error {
+}
+
 @setup test_assign
 test update-returning-reads-assignment {
     CREATE TABLE t (a int, b int);
