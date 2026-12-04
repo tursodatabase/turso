@@ -408,169 +408,118 @@ fn emit_column_constraints_validation(
         ))
     })?;
 
-    let resolved_table_arc = Arc::new(resolved_table.clone());
-    let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(resolved_table_arc.clone()));
-    program.emit_insn(Insn::OpenRead {
-        cursor_id,
-        root_page: resolved_table_arc.root_page,
-        db: database_id,
-    });
-
-    let skip_label = program.allocate_label();
-    let loop_start = program.allocate_label();
-    program.emit_insn(Insn::Rewind {
-        cursor_id,
-        pc_if_empty: skip_label,
-    });
-    program.preassign_label_to_next_insn(loop_start);
-
-    let rowid_reg = program.alloc_register();
-    program.emit_insn(Insn::RowId {
-        cursor_id,
-        dest: rowid_reg,
-    });
-
-    let layout = resolved_table.column_layout()?;
-    let base_dest_reg = program.alloc_registers(layout.column_count());
-    for (idx, table_column) in resolved_table.columns().iter().enumerate() {
-        if table_column.is_virtual_generated() || table_column.is_rowid_alias() {
-            continue;
-        }
-        emit_stored_column(
-            program,
-            cursor_id,
-            idx,
-            layout.to_register(base_dest_reg, idx),
-            resolver,
-        )?;
-    }
-
-    let dml_ctx = DmlColumnContext::layout(
-        resolved_table.columns(),
-        base_dest_reg,
-        rowid_reg,
-        layout,
-        DmlRowForm::Stored,
-    );
-    compute_virtual_columns(
+    let resolved_table = Arc::new(resolved_table);
+    emit_loop_over_table_rows(
         program,
-        &resolved_table.columns_topo_sort()?,
-        &dml_ctx,
+        &resolved_table,
         resolver,
-        &resolved_table_arc,
-    )?;
-    let result_reg = dml_ctx.to_column_reg(new_column_idx);
+        database_id,
+        |program, dml_ctx, rowid_reg| {
+            let result_reg = dml_ctx.to_column_reg(new_column_idx);
 
-    match virtual_column_check {
-        Some(VirtualColumnCheck::Kind(value_type)) => {
-            let type_passed = program.allocate_label();
-            program.emit_insn(Insn::IsType {
-                reg: result_reg,
-                column: None,
-                target_pc: type_passed,
-                value_type,
-            });
-            program.emit_insn(Insn::Halt {
-                constraint_info: None,
-                err_code: 1,
-                description: "type mismatch on DEFAULT".to_string(),
-                on_error: None,
-                description_reg: None,
-            });
-            program.preassign_label_to_next_insn(type_passed);
-        }
-        Some(VirtualColumnCheck::Store) => {
-            // Store a copy, so the CHECK constraints below see the computed
-            // value as reads of the column do.
-            let store_reg = program.alloc_register();
-            program.emit_insn(Insn::Copy {
-                src_reg: result_reg,
-                dst_reg: store_reg,
-                extra_amount: 0,
-            });
-            crate::translate::expr::emit_custom_type_encode_columns(
-                program,
-                resolver,
-                std::slice::from_ref(column),
-                store_reg,
-                None,
-                &table.name.to_ascii_lowercase(),
-                &ColumnLayout::Identity { column_count: 1 },
-            )?;
-        }
-        None => {}
-    }
+            match virtual_column_check {
+                Some(VirtualColumnCheck::Kind(value_type)) => {
+                    let type_passed = program.allocate_label();
+                    program.emit_insn(Insn::IsType {
+                        reg: result_reg,
+                        column: None,
+                        target_pc: type_passed,
+                        value_type,
+                    });
+                    program.emit_insn(Insn::Halt {
+                        constraint_info: None,
+                        err_code: 1,
+                        description: "type mismatch on DEFAULT".to_string(),
+                        on_error: None,
+                        description_reg: None,
+                    });
+                    program.preassign_label_to_next_insn(type_passed);
+                }
+                Some(VirtualColumnCheck::Store) => {
+                    // Store a copy, so the CHECK constraints below see the computed
+                    // value as reads of the column do.
+                    let store_reg = program.alloc_register();
+                    program.emit_insn(Insn::Copy {
+                        src_reg: result_reg,
+                        dst_reg: store_reg,
+                        extra_amount: 0,
+                    });
+                    crate::translate::expr::emit_custom_type_encode_columns(
+                        program,
+                        resolver,
+                        std::slice::from_ref(column),
+                        store_reg,
+                        None,
+                        &table.name.to_ascii_lowercase(),
+                        &ColumnLayout::Identity { column_count: 1 },
+                    )?;
+                }
+                None => {}
+            }
 
-    if !check_constraints.is_empty() {
-        let table = Table::BTree(resolved_table_arc.clone());
-        let table_references = TableReferences::new(
-            vec![JoinedTable {
-                op: Operation::default_scan_for(&table),
-                unmatched_right_rows_plan: None,
-                table,
-                identifier: resolved_table.name.to_ascii_lowercase(),
-                has_alias: false,
-                internal_id: program.table_reference_counter.next(),
-                join_info: None,
-                col_used_mask: ColumnUsedMask::default(),
-                column_use_counts: Vec::new(),
-                expression_index_usages: Vec::new(),
-                namespace,
-                indexed: None,
-                plan_estimate: None,
-                row_filter: None,
-            }],
-            vec![],
-        );
-        let check_constraints =
-            bind_column_checks(&resolved_table, check_constraints, namespace, resolver)?;
-        let mut check_resolver = resolver.fork();
-        let skip_row_label = program.allocate_label();
-        let check_halt_on_error = program.constraint_halt_on_error(ast::ResolveType::Abort);
-        emit_check_constraints(
-            program,
-            &check_constraints,
-            &mut check_resolver,
-            &resolved_table,
-            rowid_reg,
-            resolved_table
-                .columns()
-                .iter()
-                .enumerate()
-                .map(|(idx, col)| (col, dml_ctx.to_column_reg(idx))),
-            connection,
-            ast::ResolveType::Abort,
-            check_halt_on_error,
-            skip_row_label,
-            &table_references,
-        )?;
-    }
+            if !check_constraints.is_empty() {
+                let table = Table::BTree(resolved_table.clone());
+                let table_references = TableReferences::new(
+                    vec![JoinedTable {
+                        op: Operation::default_scan_for(&table),
+                        unmatched_right_rows_plan: None,
+                        table,
+                        identifier: resolved_table.name.to_ascii_lowercase(),
+                        has_alias: false,
+                        internal_id: program.table_reference_counter.next(),
+                        join_info: None,
+                        col_used_mask: ColumnUsedMask::default(),
+                        column_use_counts: Vec::new(),
+                        expression_index_usages: Vec::new(),
+                        namespace,
+                        indexed: None,
+                        plan_estimate: None,
+                        row_filter: None,
+                    }],
+                    vec![],
+                );
+                let check_constraints =
+                    bind_column_checks(&resolved_table, check_constraints, namespace, resolver)?;
+                let mut check_resolver = resolver.fork();
+                let skip_row_label = program.allocate_label();
+                let check_halt_on_error = program.constraint_halt_on_error(ast::ResolveType::Abort);
+                emit_check_constraints(
+                    program,
+                    &check_constraints,
+                    &mut check_resolver,
+                    &resolved_table,
+                    rowid_reg,
+                    resolved_table
+                        .columns()
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, col)| (col, dml_ctx.to_column_reg(idx))),
+                    connection,
+                    ast::ResolveType::Abort,
+                    check_halt_on_error,
+                    skip_row_label,
+                    &table_references,
+                )?;
+            }
 
-    if has_notnull {
-        let notnull_passed = program.allocate_label();
-        program.emit_insn(Insn::NotNull {
-            reg: result_reg,
-            target_pc: notnull_passed,
-        });
-        program.emit_insn(Insn::Halt {
-            constraint_info: None,
-            err_code: 1,
-            description: "NOT NULL constraint failed".to_string(),
-            on_error: None,
-            description_reg: None,
-        });
-        program.preassign_label_to_next_insn(notnull_passed);
-    }
-
-    program.emit_insn(Insn::Next {
-        cursor_id,
-        pc_if_next: loop_start,
-        fullscan: false,
-        is_index: false,
-    });
-
-    program.preassign_label_to_next_insn(skip_label);
-    Ok(())
+            if has_notnull {
+                let notnull_passed = program.allocate_label();
+                program.emit_insn(Insn::NotNull {
+                    reg: result_reg,
+                    target_pc: notnull_passed,
+                });
+                program.emit_insn(Insn::Halt {
+                    constraint_info: None,
+                    err_code: 1,
+                    description: "NOT NULL constraint failed".to_string(),
+                    on_error: None,
+                    description_reg: None,
+                });
+                program.preassign_label_to_next_insn(notnull_passed);
+            }
+            Ok(())
+        },
+    )
 }
 
 pub fn translate_alter_table(
@@ -2049,6 +1998,83 @@ enum VirtualColumnCheck {
     Kind(crate::types::ValueType),
     /// The value must store as the column's custom or array type does.
     Store,
+}
+
+/// Emits a loop over the rows of `table`. For each row, the loop reads the
+/// columns, computes the virtual generated columns, and then runs the bytecode
+/// that `body` emits. `body` gets the registers of the columns of the row and
+/// the register of its rowid.
+fn emit_loop_over_table_rows(
+    program: &mut ProgramBuilder,
+    table: &Arc<BTreeTable>,
+    resolver: &Resolver,
+    database_id: usize,
+    body: impl FnOnce(&mut ProgramBuilder, &DmlColumnContext, usize) -> Result<()>,
+) -> Result<()> {
+    let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(table.clone()));
+    program.emit_insn(Insn::OpenRead {
+        cursor_id,
+        root_page: table.root_page,
+        db: database_id,
+    });
+
+    // This loop does not use `ProgramBuilder::cursor_loop`, because that loop
+    // ends at a row with a NULL rowid. A row of a WITHOUT ROWID table has no
+    // rowid.
+    let skip_label = program.allocate_label();
+    let loop_start = program.allocate_label();
+    program.emit_insn(Insn::Rewind {
+        cursor_id,
+        pc_if_empty: skip_label,
+    });
+    program.preassign_label_to_next_insn(loop_start);
+
+    let rowid_reg = program.alloc_register();
+    program.emit_insn(Insn::RowId {
+        cursor_id,
+        dest: rowid_reg,
+    });
+
+    let layout = table.column_layout()?;
+    let base_dest_reg = program.alloc_registers(layout.column_count());
+    for (idx, table_column) in table.columns().iter().enumerate() {
+        if table_column.is_virtual_generated() || table_column.is_rowid_alias() {
+            continue;
+        }
+        emit_stored_column(
+            program,
+            cursor_id,
+            idx,
+            layout.to_register(base_dest_reg, idx),
+            resolver,
+        )?;
+    }
+
+    let dml_ctx = DmlColumnContext::layout(
+        table.columns(),
+        base_dest_reg,
+        rowid_reg,
+        layout,
+        DmlRowForm::Stored,
+    );
+    compute_virtual_columns(
+        program,
+        &table.columns_topo_sort()?,
+        &dml_ctx,
+        resolver,
+        table,
+    )?;
+    body(program, &dml_ctx, rowid_reg)?;
+
+    program.emit_insn(Insn::Next {
+        cursor_id,
+        pc_if_next: loop_start,
+        fullscan: false,
+        is_index: false,
+    });
+
+    program.preassign_label_to_next_insn(skip_label);
+    Ok(())
 }
 
 /// Whether the dialect's cast on assignment changes the DEFAULT of `column`
