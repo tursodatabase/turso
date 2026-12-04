@@ -1,0 +1,159 @@
+# ALTER TABLE ... ADD CONSTRAINT of a UNIQUE, FOREIGN KEY or CHECK
+# constraint through the PostgreSQL frontend: the names that PostgreSQL
+# gives, the rows of pg_constraint, the check of the rows that the table
+# has, and the check of later writes.
+
+@database :memory:
+
+setup items {
+    CREATE TABLE items (id int PRIMARY KEY, code text, qty int);
+    INSERT INTO items VALUES (1, 'a', 5), (2, 'b', 7);
+}
+
+@setup items
+test add-unique-with-a-name {
+    ALTER TABLE items ADD CONSTRAINT items_code_uniq UNIQUE (code);
+    SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 'items'::regclass AND contype <> 'n' ORDER BY conname;
+}
+expect {
+    items_code_uniq|u|UNIQUE (code)
+    items_pkey|p|PRIMARY KEY (id)
+}
+
+@setup items
+test add-unique-without-a-name {
+    ALTER TABLE ONLY items ADD UNIQUE (code);
+    ALTER TABLE items ADD UNIQUE (code, qty);
+    SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 'items'::regclass AND contype = 'u' ORDER BY conname;
+}
+expect {
+    items_code_key|UNIQUE (code)
+    items_code_qty_key|UNIQUE (code, qty)
+}
+
+@setup items
+test add-unique-gives-its-index-the-name-of-the-constraint {
+    ALTER TABLE items ADD CONSTRAINT items_code_uniq UNIQUE (code);
+    SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'items' ORDER BY indexname;
+}
+expect {
+    items_code_uniq|CREATE UNIQUE INDEX items_code_uniq ON public.items USING btree (code)
+    items_pkey|CREATE UNIQUE INDEX items_pkey ON public.items USING btree (id)
+}
+
+@setup items
+test add-unique-without-a-name-skips-the-name-of-an-index {
+    CREATE INDEX items_code_key ON items (qty);
+    ALTER TABLE items ADD UNIQUE (code);
+    SELECT conname FROM pg_constraint WHERE conrelid = 'items'::regclass AND contype = 'u';
+}
+expect {
+    items_code_key1
+}
+
+@setup items
+test add-unique-without-a-name-skips-the-name-of-a-constraint {
+    ALTER TABLE items ADD CONSTRAINT items_code_key CHECK (qty > 0);
+    ALTER TABLE items ADD UNIQUE (code);
+    SELECT conname, contype FROM pg_constraint
+    WHERE conrelid = 'items'::regclass AND contype IN ('c', 'u') ORDER BY conname;
+}
+expect {
+    items_code_key|c
+    items_code_key1|u
+}
+
+test add-unique-without-a-name-in-two-schemas {
+    CREATE SCHEMA s1;
+    CREATE TABLE items (id int, code text);
+    CREATE TABLE s1.items (id int, code text);
+    ALTER TABLE items ADD UNIQUE (code);
+    ALTER TABLE s1.items ADD UNIQUE (code);
+    SELECT n.nspname, c.conname FROM pg_constraint c
+    JOIN pg_namespace n ON n.oid = c.connamespace
+    WHERE c.contype = 'u' AND n.nspname IN ('public', 's1') ORDER BY n.nspname;
+}
+expect {
+    public|items_code_key
+    s1|items_code_key
+}
+
+@setup items
+test add-unique-rejects-a-duplicate-insert {
+    ALTER TABLE items ADD UNIQUE (code);
+    INSERT INTO items VALUES (3, 'a', 9);
+}
+@sqlstate 23505
+expect error {duplicate key value violates unique constraint "items_code_key"}
+
+@setup items
+test add-unique-accepts-two-nulls {
+    ALTER TABLE items ADD UNIQUE (code);
+    INSERT INTO items VALUES (3, NULL, 1), (4, NULL, 2);
+    SELECT count(*) FROM items WHERE code IS NULL;
+}
+expect {
+    2
+}
+
+@setup items
+test add-unique-is-a-target-of-on-conflict {
+    ALTER TABLE items ADD UNIQUE (code);
+    INSERT INTO items VALUES (3, 'a', 9) ON CONFLICT (code) DO UPDATE SET qty = excluded.qty;
+    SELECT id, code, qty FROM items ORDER BY id;
+}
+expect {
+    1|a|9
+    2|b|7
+}
+
+@setup items
+test add-unique-over-duplicate-rows-fails {
+    INSERT INTO items VALUES (3, 'a', 9);
+    ALTER TABLE items ADD UNIQUE (code);
+}
+@sqlstate 23505
+expect error {could not create unique index "items_code_key"}
+
+@setup items
+test add-unique-over-rows-with-two-nulls {
+    INSERT INTO items VALUES (3, NULL, 9), (4, NULL, 9);
+    ALTER TABLE items ADD UNIQUE (code);
+    SELECT conname FROM pg_constraint WHERE conrelid = 'items'::regclass AND contype = 'u';
+}
+expect {
+    items_code_key
+}
+
+@setup items
+test add-unique-with-a-missing-column {
+    ALTER TABLE items ADD UNIQUE (zz);
+}
+@sqlstate 42703
+expect error {column "zz" named in key does not exist}
+@sqlstate 42703
+expect @tursopg error {no such column: zz}
+
+@setup items
+test add-unique-with-a-column-named-twice {
+    ALTER TABLE items ADD UNIQUE (code, code);
+}
+@sqlstate 42701
+expect error {column "code" appears twice in unique constraint}
+
+@setup items
+test add-unique-with-the-name-of-a-relation {
+    ALTER TABLE items ADD CONSTRAINT items UNIQUE (code);
+}
+@sqlstate 42P07
+expect error {relation "items" already exists}
+
+test add-unique-with-the-name-of-an-index-of-another-table {
+    CREATE TABLE a (n int CONSTRAINT a_n_key UNIQUE);
+    CREATE TABLE b (n int);
+    ALTER TABLE b ADD CONSTRAINT a_n_key UNIQUE (n);
+}
+@sqlstate 42P07
+expect error {relation "a_n_key" already exists}
