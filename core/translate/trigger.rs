@@ -1,9 +1,11 @@
 use crate::ast::{self, QualifiedName};
-use crate::dialect::{CatalogCmd, CmdContext, CreateTrigger, DropTrigger};
+use crate::dialect::{CatalogCmd, CmdContext, CreateTrigger, Dialect, DropTrigger};
 use crate::namespace::is_reserved_object_name;
 use crate::namespace::NamespaceRef;
+use crate::schema::Table;
 use crate::sync::Arc;
 use crate::translate::emitter::Resolver;
+use crate::translate::trigger_exec::{assigned_column, trigger_assignment};
 use crate::translate::ProgramBuilder;
 use crate::translate::ProgramBuilderOpts;
 use crate::util::{escape_sql_string_literal, normalize_ident};
@@ -246,6 +248,13 @@ pub fn translate_create_trigger(
     if table.virtual_table().is_some() {
         bail_parse_error!("cannot create triggers on virtual tables");
     }
+    validate_trigger_assignments(
+        time,
+        event,
+        &table,
+        commands,
+        resolver.catalog.dialect.as_ref(),
+    )?;
 
     let opts = ProgramBuilderOpts::new(1, 30, 1);
     program.extend(&opts);
@@ -285,6 +294,44 @@ pub fn translate_create_trigger(
             .then_some(target_table_database_id),
     });
 
+    Ok(())
+}
+
+/// Checks the assignments to NEW in the commands of a trigger. Only a BEFORE
+/// INSERT trigger can set a column of NEW, and only a column that is not the
+/// rowid and not a generated column.
+fn validate_trigger_assignments(
+    time: Option<ast::TriggerTime>,
+    event: &ast::TriggerEvent,
+    table: &Table,
+    commands: &[ast::TriggerCmd],
+    dialect: &dyn Dialect,
+) -> Result<()> {
+    for command in commands {
+        let Some((column, _)) = trigger_assignment(command, dialect) else {
+            continue;
+        };
+        let is_before = matches!(time, None | Some(ast::TriggerTime::Before));
+        if !is_before || *event != ast::TriggerEvent::Insert {
+            bail_parse_error!(
+                "only a BEFORE INSERT trigger can set NEW.{}",
+                column.as_str()
+            );
+        }
+        let table = table.btree().expect(
+            "CREATE TRIGGER refuses a view and a virtual table before it checks the commands",
+        );
+        let (_, table_column) = assigned_column(&table, &column)?;
+        if table_column.is_rowid_alias() {
+            bail_parse_error!("a trigger cannot set the rowid NEW.{}", column.as_str());
+        }
+        if table_column.is_generated() {
+            bail_parse_error!(
+                "a trigger cannot set the generated column NEW.{}",
+                column.as_str()
+            );
+        }
+    }
     Ok(())
 }
 

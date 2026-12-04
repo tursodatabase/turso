@@ -112,6 +112,52 @@ pub(crate) fn emit_input_conversion(
     Ok(())
 }
 
+/// Emits a value for column `column_index` of `table` with `emit_value`, which
+/// writes the register that it gets, and converts the value to the input type
+/// of the column, as [emit_input_conversion] converts the values of a row. The
+/// value has no known source type. Returns the register of the converted
+/// value.
+pub(crate) fn emit_converted_value(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    table: &Arc<BTreeTable>,
+    column_index: usize,
+    emit_value: impl FnOnce(&mut ProgramBuilder, usize) -> Result<()>,
+) -> Result<usize> {
+    if !table.is_strict {
+        let reg = program.alloc_register();
+        emit_value(program, reg)?;
+        let affinity = table.columns()[column_index].affinity();
+        if affinity != Affinity::Blob {
+            program.emit_insn(Insn::Affinity {
+                start_reg: reg,
+                count: NonZeroUsize::MIN,
+                affinities: std::iter::once(affinity.aff_mask()).collect(),
+            });
+        }
+        return Ok(reg);
+    }
+    // emit_input_conversion converts a row, so the value goes into a row of
+    // registers of its own, in the register of its column. The conversion
+    // reads only that register.
+    let layout = table.column_layout()?;
+    let row_start = program.alloc_registers(table.columns().len());
+    let value_reg = layout.to_register(row_start, column_index);
+    emit_value(program, value_reg)?;
+    let mut column = ColumnMask::default();
+    column.set(column_index)?;
+    emit_input_conversion(
+        program,
+        resolver,
+        table,
+        row_start,
+        &layout,
+        StatementValues::Only(&column),
+        &[],
+    )?;
+    Ok(value_reg)
+}
+
 /// Converts the value in `reg` to the type of `column` as the dialect does a
 /// cast on assignment. `source` gives the source of the value.
 pub(crate) fn emit_assignment_cast(
