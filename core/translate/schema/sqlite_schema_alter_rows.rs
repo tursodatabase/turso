@@ -2,7 +2,9 @@
 //! `sqlite_schema`, and the rows of engine tables that name a user table.
 
 use crate::ast;
-use crate::dialect::{AddColumn, AlterColumn, CmdContext, DropColumn, RenameColumn, RenameTable};
+use crate::dialect::{
+    AddColumn, AddConstraint, AlterColumn, CmdContext, DropColumn, RenameColumn, RenameTable,
+};
 use crate::function::{AlterTableFunc, Func, FuncCtx};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::BTreeTable;
@@ -10,7 +12,9 @@ use crate::sync::Arc;
 use crate::translate::alter::database_uses_mvcc;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::Resolver;
-use crate::translate::schema::sqlite_schema_rows::open_sqlite_schema_for_write;
+use crate::translate::schema::sqlite_schema_rows::{
+    emit_automatic_index_rows, open_sqlite_schema_for_write,
+};
 use crate::translate::schema::SQLITE_TABLEID;
 use crate::translate::update::translate_update_for_schema_change;
 use crate::util::escape_sql_string_literal;
@@ -233,6 +237,40 @@ pub(super) fn emit_drop_column_rows(
         column.statement,
     )?;
     Ok(())
+}
+
+/// Stores the `CREATE TABLE` text of a table with its new constraint, and
+/// the row of the automatic index of a new UNIQUE constraint.
+pub(super) fn emit_add_constraint_rows(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    constraint: &AddConstraint<'_>,
+) -> Result<()> {
+    emit_update_of_table_sql(
+        program,
+        ctx,
+        constraint.namespace,
+        constraint.name,
+        constraint.table,
+        constraint.statement,
+    )?;
+    let Some(index) = constraint.automatic_index else {
+        return Ok(());
+    };
+    let resolver = ctx.resolver;
+    let namespace = NamespaceRef {
+        database_id: ctx.database_id,
+        id: constraint.namespace,
+    };
+    let sqlite_schema_cursor_id = ctx.sqlite_schema_cursor(program);
+    emit_automatic_index_rows(
+        program,
+        resolver,
+        sqlite_schema_cursor_id,
+        &resolver.mangle_name(namespace, constraint.table.name.as_str()),
+        &resolver.mangle_name(namespace, constraint.name),
+        std::slice::from_ref(index),
+    )
 }
 
 /// Emits a loop over every row of `sqlite_schema` of the database the
