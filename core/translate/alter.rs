@@ -2648,6 +2648,11 @@ fn reject_alter_of_view(
         ast::AlterTableBody::DropColumn(_) => {
             crate::bail_parse_error!("cannot drop column from view \"{view_name}\"")
         }
+        // SQLite has no ADD CONSTRAINT. The message is the one that ENABLE
+        // ROW LEVEL SECURITY gives for a view.
+        ast::AlterTableBody::AddConstraint(_) => {
+            crate::bail_parse_error!("\"{view_name}\" is not a table")
+        }
         // These are translated before this check runs.
         ast::AlterTableBody::OwnerTo { .. }
         | ast::AlterTableBody::EnableRowSecurity
