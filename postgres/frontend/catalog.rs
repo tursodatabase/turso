@@ -5392,7 +5392,7 @@ fn ddl_with_user_names(
     table_name: &str,
     sql: &str,
 ) -> String {
-    let Ok(parse_result) = turso_pg_parser::parse(sql) else {
+    let Ok(mut parse_result) = turso_pg_parser::parse(sql) else {
         return sql.to_string();
     };
     let translator = turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(sql);
@@ -5400,7 +5400,7 @@ fn ddl_with_user_names(
         return sql.to_string();
     }
     let mut names: Vec<(usize, NamespaceId, String)> =
-        turso_pg_parser::foreign_key_tables(&parse_result)
+        turso_pg_parser::foreign_key_tables(&mut parse_result)
             .into_iter()
             .map(|table| {
                 let (target, bare) = schema.demangle_name(&table.name);

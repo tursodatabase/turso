@@ -166,46 +166,45 @@ pub fn parse(sql: &str) -> Result<ParseResult, ParseError> {
     pg_query::parse(sql, pg_query::ParserOptions::DEFAULT).map_err(parse_error)
 }
 
-/// Parses a stored table definition without truncating engine relation names.
+/// Parses a CREATE TABLE or ALTER TABLE statement, but does not truncate the
+/// engine names of its relations. The statement is the stored text of a table,
+/// or a statement with foreign keys that name their tables by engine name.
 pub fn parse_stored_table(sql: &str) -> Result<ParseResult, ParseError> {
     let mut parsed = parse(sql)?;
     for raw in &mut parsed.protobuf.stmts {
-        if let Some(node) = raw.stmt.as_mut() {
-            restore_stored_relation_names(sql, node)?;
+        let Some(node) = raw.stmt.as_mut() else {
+            continue;
+        };
+        if let Some(NodeEnum::CreateStmt(create)) = &mut node.node {
+            if let Some(relation) = create.relation.as_mut() {
+                restore_engine_name(sql, relation)?;
+            }
         }
+        // A session writes an engine name at each table that
+        // `foreign_key_tables` finds. The same walk finds the names here.
+        visit_foreign_key_tables(node, &mut |table| restore_engine_name(sql, table))?;
     }
     Ok(parsed)
 }
 
-fn restore_stored_relation_names(
+/// Puts back the engine name of `relation` from `sql` if pg_query truncated
+/// it.
+fn restore_engine_name(
     sql: &str,
-    node: &mut pg_query::protobuf::Node,
+    relation: &mut pg_query::protobuf::RangeVar,
 ) -> Result<(), ParseError> {
-    let (relation, children) = match &mut node.node {
-        Some(NodeEnum::CreateStmt(create)) => {
-            (create.relation.as_mut(), &mut create.table_elts[..])
-        }
-        Some(NodeEnum::ColumnDef(column)) => (None, &mut column.constraints[..]),
-        Some(NodeEnum::Constraint(constraint)) => (constraint.pktable.as_mut(), &mut [][..]),
-        _ => return Ok(()),
-    };
-    if let Some(relation) = relation {
-        // Namespace prefixes are added after PostgreSQL has checked the user
-        // name. Applying its identifier limit again can sever table/index and
-        // foreign-key references when loading a schema.
-        if relation.schemaname.is_empty()
-            && names::is_mangled_name(&relation.relname)
-            && relation.location >= 0
-        {
-            let start = relation.location as usize;
-            let end = qualified_name_end(sql, start)?;
-            relation.relname = turso_ast::Name::from_string(&sql[start..end])
-                .as_str()
-                .to_string();
-        }
-    }
-    for child in children {
-        restore_stored_relation_names(sql, child)?;
+    // Namespace prefixes are added after PostgreSQL has checked the user
+    // name. Applying its identifier limit again can sever table/index and
+    // foreign-key references when loading a schema.
+    if relation.schemaname.is_empty()
+        && names::is_mangled_name(&relation.relname)
+        && relation.location >= 0
+    {
+        let start = relation.location as usize;
+        let end = qualified_name_end(sql, start)?;
+        relation.relname = turso_ast::Name::from_string(&sql[start..end])
+            .as_str()
+            .to_string();
     }
     Ok(())
 }
@@ -523,41 +522,55 @@ pub struct ForeignKeyTable {
 }
 
 /// The tables that the foreign keys of a CREATE TABLE or ALTER TABLE
-/// statement refer to, in the order they are written.
-pub fn foreign_key_tables(parse_result: &ParseResult) -> Vec<ForeignKeyTable> {
+/// statement refer to, in the order they are written. This function does not
+/// change `parse_result`. It takes it as mutable only because it shares its
+/// walk with `parse_stored_table`, which changes names.
+pub fn foreign_key_tables(parse_result: &mut ParseResult) -> Vec<ForeignKeyTable> {
     let mut tables = Vec::new();
-    for stmt in &parse_result.protobuf.stmts {
-        if let Some(node) = &stmt.stmt {
-            collect_foreign_key_tables(node, &mut tables);
+    for stmt in &mut parse_result.protobuf.stmts {
+        if let Some(node) = stmt.stmt.as_mut() {
+            let Ok(()) = visit_foreign_key_tables(node, &mut |table| {
+                tables.push(ForeignKeyTable {
+                    location: table.location as usize,
+                    schema: (!table.schemaname.is_empty()).then(|| table.schemaname.clone()),
+                    name: table.relname.clone(),
+                });
+                Ok::<(), std::convert::Infallible>(())
+            });
         }
     }
     tables.sort_by_key(|table| table.location);
     tables
 }
 
-fn collect_foreign_key_tables(node: &pg_query::protobuf::Node, tables: &mut Vec<ForeignKeyTable>) {
-    let children: &[pg_query::protobuf::Node] = match &node.node {
-        Some(NodeEnum::CreateStmt(create)) => &create.table_elts,
-        Some(NodeEnum::AlterTableStmt(alter)) => &alter.cmds,
-        Some(NodeEnum::AlterTableCmd(cmd)) => {
-            cmd.def.as_deref().map(std::slice::from_ref).unwrap_or(&[])
-        }
-        Some(NodeEnum::ColumnDef(column)) => &column.constraints,
+/// Calls `visit` for the table of each foreign key in `node`. This function is
+/// the only list of the nodes that can hold a foreign key. `foreign_key_tables`
+/// and `parse_stored_table` must find the same tables, else a long parent name
+/// stays truncated and a foreign key can refer to the wrong table.
+fn visit_foreign_key_tables<E>(
+    node: &mut pg_query::protobuf::Node,
+    visit: &mut impl FnMut(&mut pg_query::protobuf::RangeVar) -> Result<(), E>,
+) -> Result<(), E> {
+    let children: &mut [pg_query::protobuf::Node] = match &mut node.node {
+        Some(NodeEnum::CreateStmt(create)) => &mut create.table_elts,
+        Some(NodeEnum::AlterTableStmt(alter)) => &mut alter.cmds,
+        Some(NodeEnum::AlterTableCmd(cmd)) => cmd
+            .def
+            .as_deref_mut()
+            .map_or(&mut [][..], std::slice::from_mut),
+        Some(NodeEnum::ColumnDef(column)) => &mut column.constraints,
         Some(NodeEnum::Constraint(constraint)) => {
-            if let Some(pktable) = &constraint.pktable {
-                tables.push(ForeignKeyTable {
-                    location: pktable.location as usize,
-                    schema: (!pktable.schemaname.is_empty()).then(|| pktable.schemaname.clone()),
-                    name: pktable.relname.clone(),
-                });
+            if let Some(table) = constraint.pktable.as_mut() {
+                visit(table)?;
             }
-            &[]
+            &mut []
         }
-        _ => &[],
+        _ => &mut [],
     };
     for child in children {
-        collect_foreign_key_tables(child, tables);
+        visit_foreign_key_tables(child, visit)?;
     }
+    Ok(())
 }
 
 /// The reg type that a string constant is cast to.
@@ -1029,8 +1042,8 @@ mod tests {
     #[test]
     fn foreign_key_tables_are_found_with_their_schema_and_location() {
         let sql = "CREATE TABLE t (a int REFERENCES app.p (id), b int, FOREIGN KEY (b) REFERENCES \"Q\"(id), c int REFERENCES other . r)";
-        let parse_result = parse(sql).unwrap();
-        let tables = foreign_key_tables(&parse_result);
+        let mut parse_result = parse(sql).unwrap();
+        let tables = foreign_key_tables(&mut parse_result);
         assert_eq!(
             tables,
             [
@@ -1061,13 +1074,30 @@ mod tests {
         );
         assert!(
             foreign_key_tables(
-                &parse("ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES app.p (id)")
+                &mut parse("ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES app.p (id)")
                     .unwrap()
             )
             .len()
                 == 1
         );
-        assert!(foreign_key_tables(&parse("CREATE TABLE t (a int)").unwrap()).is_empty());
+        assert!(foreign_key_tables(&mut parse("CREATE TABLE t (a int)").unwrap()).is_empty());
+    }
+
+    #[test]
+    fn parse_stored_table_keeps_long_foreign_key_tables_of_alter_table() {
+        // The engine name of a table has its namespace in front of the name. So
+        // the engine name can have more than the 63 bytes that PostgreSQL
+        // allows in a name.
+        let name = format!("__turso_ns1_{}", "p".repeat(60));
+        for sql in [
+            format!("ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES {name} (id)"),
+            format!("ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES \"{name}\""),
+            format!("ALTER TABLE t ADD COLUMN a int REFERENCES {name}"),
+        ] {
+            let tables = foreign_key_tables(&mut parse_stored_table(&sql).unwrap());
+            let names: Vec<&str> = tables.iter().map(|table| table.name.as_str()).collect();
+            assert_eq!(names, [name.as_str()], "{sql}");
+        }
     }
 
     #[test]

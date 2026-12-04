@@ -1672,9 +1672,9 @@ fn prepare_create_table_target_check(
 fn name_foreign_key_tables<'a>(
     conn: &Arc<Connection>,
     sql: Cow<'a, str>,
-    parse_result: turso_pg_parser::ParseResult,
+    mut parse_result: turso_pg_parser::ParseResult,
 ) -> Result<(Cow<'a, str>, turso_pg_parser::ParseResult)> {
-    let tables = foreign_key_tables(&parse_result);
+    let tables = foreign_key_tables(&mut parse_result);
     if tables.is_empty() {
         return Ok((sql, parse_result));
     }
