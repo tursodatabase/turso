@@ -781,7 +781,7 @@ fn test_spilled_hash_join_counts_the_same_on_every_probe_pass() {
     let mut stmt = conn
         .prepare("SELECT a.x, (SELECT count(*) FROM c JOIN d ON c.k = d.k AND d.w < a.y) FROM a")
         .unwrap();
-    let hash_builds = stmt.set_hash_build_mem_budget(32 * 1024);
+    let hash_builds = stmt.set_hash_build_mem_budget(16 * 1024);
     assert_eq!(hash_builds, 1, "the join must be built once and reused");
 
     let rows = stmt.run_collect_rows().unwrap();

@@ -16,6 +16,8 @@ use turso_core::{IOResult, MemoryIO, Numeric};
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+const NO_PAYLOAD: &[Value] = &[];
+
 /// Create a hash table with the given memory budget
 fn create_hash_table(mem_budget: usize) -> HashTable {
     let io = Arc::new(MemoryIO::new());
@@ -34,7 +36,7 @@ fn create_hash_table(mem_budget: usize) -> HashTable {
 fn insert_integer_entries(ht: &mut HashTable, count: usize) {
     for i in 0..count {
         let key = turso_core::alloc::vec![Value::from_i64(i as i64)];
-        let _ = ht.insert(key, i as i64, turso_core::alloc::vec![], None);
+        let _ = ht.insert(&key, i as i64, NO_PAYLOAD, None);
     }
 }
 
@@ -44,7 +46,7 @@ fn insert_entries_with_text_payload(ht: &mut HashTable, count: usize, text_size:
     for i in 0..count {
         let key = turso_core::alloc::vec![Value::from_i64(i as i64)];
         let payload = turso_core::alloc::vec![Value::Text(payload_text.clone().into())];
-        let _ = ht.insert(key, i as i64, payload, None);
+        let _ = ht.insert(&key, i as i64, &payload, None);
     }
 }
 
@@ -52,7 +54,7 @@ fn insert_entries_with_text_payload(ht: &mut HashTable, count: usize, text_size:
 fn insert_text_key_entries(ht: &mut HashTable, count: usize) {
     for i in 0..count {
         let key = turso_core::alloc::vec![Value::Text(format!("key_{i}").into())];
-        let _ = ht.insert(key, i as i64, turso_core::alloc::vec![], None);
+        let _ = ht.insert(&key, i as i64, NO_PAYLOAD, None);
     }
 }
 
@@ -174,7 +176,7 @@ fn bench_build_and_probe(c: &mut Criterion) {
                             {
                                 found += 1;
                             }
-                        } else if ht.probe(key, None).unwrap().is_some() {
+                        } else if ht.probe(&key, None).unwrap().is_some() {
                             found += 1;
                         }
                     }
@@ -212,7 +214,7 @@ fn bench_build_and_probe(c: &mut Criterion) {
                             {
                                 found += 1;
                             }
-                        } else if ht.probe(key, None).unwrap().is_some() {
+                        } else if ht.probe(&key, None).unwrap().is_some() {
                             found += 1;
                         }
                     }
@@ -302,7 +304,7 @@ fn bench_in_memory(c: &mut Criterion) {
                     let mut found = 0;
                     for i in 0..count {
                         let key = turso_core::alloc::vec![Value::from_i64(i as i64)];
-                        if ht.probe(key, None).unwrap().is_some() {
+                        if ht.probe(&key, None).unwrap().is_some() {
                             found += 1;
                         }
                     }
@@ -320,7 +322,7 @@ fn bench_in_memory(c: &mut Criterion) {
                 for i in 0..count {
                     let key = [Value::from_i64((i / 2) as i64)];
                     let key_refs = [key[0].as_ref()];
-                    if let Ok(IOResult::Done(true)) = ht.insert_distinct(&key, &key_refs, None) {
+                    if let Ok(IOResult::Done(true)) = ht.insert_distinct(&key_refs, None) {
                         inserted += 1;
                     }
                 }
@@ -348,7 +350,7 @@ fn bench_in_memory_key_shapes(c: &mut Criterion) {
                 let mut found = 0;
                 for i in 0..count {
                     let key = turso_core::alloc::vec![Value::Text(format!("key_{i}").into())];
-                    if ht.probe(key, None).unwrap().is_some() {
+                    if ht.probe(&key, None).unwrap().is_some() {
                         found += 1;
                     }
                 }
@@ -364,13 +366,13 @@ fn bench_in_memory_key_shapes(c: &mut Criterion) {
                     let mut ht = create_in_memory_hash_table_with_collation(CollationSeq::NOCASE);
                     for i in 0..count {
                         let key = turso_core::alloc::vec![Value::Text(format!("Key_{i}").into())];
-                        let _ = ht.insert(key, i as i64, turso_core::alloc::vec![], None);
+                        let _ = ht.insert(&key, i as i64, NO_PAYLOAD, None);
                     }
                     let _ = ht.finalize_build(None);
                     let mut found = 0;
                     for i in 0..count {
                         let key = turso_core::alloc::vec![Value::Text(format!("key_{i}").into())];
-                        if ht.probe(key, None).unwrap().is_some() {
+                        if ht.probe(&key, None).unwrap().is_some() {
                             found += 1;
                         }
                     }
@@ -390,7 +392,7 @@ fn bench_in_memory_key_shapes(c: &mut Criterion) {
                     let mut found = 0;
                     for i in 0..count {
                         let key = turso_core::alloc::vec![Value::from_i64(i as i64)];
-                        if ht.probe(key, None).unwrap().is_some() {
+                        if ht.probe(&key, None).unwrap().is_some() {
                             found += 1;
                         }
                     }
@@ -408,13 +410,13 @@ fn bench_in_memory_key_shapes(c: &mut Criterion) {
                     let mut ht = create_in_memory_hash_table();
                     for i in 0..count {
                         let key = turso_core::alloc::vec![Value::from_i64((i / 4) as i64)];
-                        let _ = ht.insert(key, i as i64, turso_core::alloc::vec![], None);
+                        let _ = ht.insert(&key, i as i64, NO_PAYLOAD, None);
                     }
                     let _ = ht.finalize_build(None);
                     let mut found = 0;
                     for key in 0..count / 4 {
                         let key = turso_core::alloc::vec![Value::from_i64(key as i64)];
-                        if ht.probe(key, None).unwrap().is_some() {
+                        if ht.probe(&key, None).unwrap().is_some() {
                             found += 1;
                             while ht.next_match().unwrap().is_some() {
                                 found += 1;
@@ -438,7 +440,7 @@ fn bench_in_memory_key_shapes(c: &mut Criterion) {
                     let mut found = 0;
                     for i in 0..count {
                         let key = turso_core::alloc::vec![Value::from_i64((i * 2) as i64)];
-                        if ht.probe(key, None).unwrap().is_some() {
+                        if ht.probe(&key, None).unwrap().is_some() {
                             found += 1;
                         }
                     }
@@ -511,12 +513,9 @@ fn bench_spilled_distinct(c: &mut Criterion) {
                     let mut ht = create_hash_table(256 * 1024);
                     let mut inserted = 0usize;
                     for i in 0..count {
-                        let key = [Value::from_i64((i / 2) as i64)];
-                        let key_refs = [key[0].as_ref()];
+                        let key_refs = [turso_core::ValueRef::from_i64((i / 2) as i64)];
                         loop {
-                            if let Ok(IOResult::Done(added)) =
-                                ht.insert_distinct(&key, &key_refs, None)
-                            {
+                            if let Ok(IOResult::Done(added)) = ht.insert_distinct(&key_refs, None) {
                                 if added {
                                     inserted += 1;
                                 }

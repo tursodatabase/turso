@@ -49,9 +49,7 @@ use crate::util::{escape_sql_string_literal, normalize_ident, trim_ascii_whitesp
 use crate::vdbe::affinity::{
     apply_numeric_affinity, real_to_i64, try_for_float, Affinity, NumericParseResult, ParsedNumber,
 };
-use crate::vdbe::hash_table::{
-    HashEntry, HashInsertResult, HashTable, HashTableConfig, PendingHashInsert, DEFAULT_MEM_BUDGET,
-};
+use crate::vdbe::hash_table::{HashRow, HashTable, HashTableConfig, DEFAULT_MEM_BUDGET};
 use crate::vdbe::insn::{AlterColumnData, ConstraintInfo, InsertFlags, TypeText};
 use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
@@ -18122,10 +18120,6 @@ pub fn op_hash_build(
     }) {
         Some(op_state) => op_state,
         None => OpHashBuildState {
-            key_values: crate::alloc::Vec::try_with_capacity_ext(data.num_keys)?,
-            key_idx: 0,
-            payload_values: crate::alloc::Vec::try_with_capacity_ext(data.num_payload)?,
-            payload_idx: 0,
             rowid: None,
             cursor_id: data.cursor_id,
             hash_table_id: data.hash_table_id,
@@ -18155,28 +18149,6 @@ pub fn op_hash_build(
             partition_count: None,
         };
         e.insert(HashTable::new(config, pager.io.clone())?);
-    }
-
-    // Read pre-computed key values directly from registers
-    while op_state.key_idx < data.num_keys {
-        let i = op_state.key_idx;
-        let reg = &state.registers[data.key_start_reg + i];
-        let value = reg.get_value().clone();
-        // The resume state preallocates space for every key register before the loop starts.
-        op_state.key_values.push(value);
-        op_state.key_idx += 1;
-    }
-
-    // Read payload values from registers if provided
-    if let Some(payload_reg) = data.payload_start_reg {
-        while op_state.payload_idx < data.num_payload {
-            let i = op_state.payload_idx;
-            let reg = &state.registers[payload_reg + i];
-            let value = reg.get_value().clone();
-            // The resume state preallocates space for every payload register before the loop starts.
-            op_state.payload_values.push(value);
-            op_state.payload_idx += 1;
-        }
     }
 
     // Get the rowid from the cursor
@@ -18210,19 +18182,27 @@ pub fn op_hash_build(
         op_state.rowid = Some(rowid_val);
     }
 
-    // Insert the rowid into the hash table
+    // Insert the row into the hash table. The key and payload values are read
+    // from their registers, which still hold them when this instruction runs
+    // again after an I/O.
     if let Some(ht) = state.hash_tables.get_mut(&data.hash_table_id) {
         let rowid = op_state.rowid.expect("rowid set");
-        let pending = PendingHashInsert {
-            key_values: std::mem::replace(&mut op_state.key_values, crate::alloc::vec![]),
-            rowid,
-            payload_values: std::mem::replace(&mut op_state.payload_values, crate::alloc::vec![]),
+        let keys: SmallVec<[ValueRef; 4]> = registers_to_ref_values(
+            &state.registers[data.key_start_reg..data.key_start_reg + data.num_keys],
+        )
+        .collect();
+        let payload: SmallVec<[ValueRef; 8]> = match data.payload_start_reg {
+            Some(payload_reg) => registers_to_ref_values(
+                &state.registers[payload_reg..payload_reg + data.num_payload],
+            )
+            .collect(),
+            None => SmallVec::new(),
         };
-        match ht.insert_pending(pending, Some(&mut state.metrics.hash_join))? {
-            HashInsertResult::Done => {}
-            HashInsertResult::IO { io, pending } => {
-                op_state.key_values = pending.key_values;
-                op_state.payload_values = pending.payload_values;
+        let inserted = ht.insert(&keys, rowid, &payload, Some(&mut state.metrics.hash_join))?;
+        drop((keys, payload));
+        match inserted {
+            IOResult::Done(()) => {}
+            IOResult::IO(io) => {
                 *state.active_op_state.hash_build() = Some(op_state);
                 return Ok(state.suspend_on_io(io));
             }
@@ -18269,31 +18249,11 @@ pub fn op_hash_distinct(
         .get_mut(&data.hash_table_id)
         .expect("hash table exists");
 
-    // Stage the key values in a per-statement scratch Vec; try_clone_from
-    // reuses each slot's allocation across rows.
-    let key_values = &mut state.distinct_key_values;
-    key_values.truncate(data.num_keys);
-    for (i, dst) in key_values.iter_mut().enumerate() {
-        dst.try_clone_from(state.registers[data.key_start_reg + i].get_value())?;
-    }
-    // Clone new values
-    if key_values.len() < data.num_keys {
-        key_values.try_reserve(data.num_keys)?;
-        for i in key_values.len()..data.num_keys {
-            key_values
-                .push_within_capacity(
-                    state.registers[data.key_start_reg + i]
-                        .get_value()
-                        .try_clone()?,
-                )
-                .unwrap();
-        }
-    }
-
-    let mut key_refs: SmallVec<[ValueRef; 2]> = SmallVec::with_capacity(data.num_keys);
-    key_refs.extend(key_values.iter().map(|v| v.as_ref()));
-    let inserted =
-        hash_table.insert_distinct(key_values, &key_refs, Some(&mut state.metrics.hash_join))?;
+    let key_refs: SmallVec<[ValueRef; 4]> = registers_to_ref_values(
+        &state.registers[data.key_start_reg..data.key_start_reg + data.num_keys],
+    )
+    .collect();
+    let inserted = hash_table.insert_distinct(&key_refs, Some(&mut state.metrics.hash_join))?;
     drop(key_refs);
     match inserted {
         IOResult::Done(inserted) => {
@@ -18330,19 +18290,15 @@ pub fn op_hash_build_finalize(
     Ok(InsnFunctionStepResult::Step)
 }
 
-/// Write payload values from a hash entry to registers.
+/// Write the payload values of a hash table row to registers.
 fn write_hash_payload_to_registers(
     registers: &mut super::registers::Registers,
-    entry: &HashEntry,
+    row: HashRow,
     payload_dest_reg: Option<usize>,
     num_payload: usize,
 ) -> Result<()> {
     if let Some(dest_reg) = payload_dest_reg {
-        let mut outputs = registers.write(dest_reg..dest_reg + num_payload);
-        for (i, value) in entry.payload_values.iter().take(num_payload).enumerate() {
-            // try_clone_value_from reuses the destination register's allocation.
-            outputs[i].try_clone_value_from(value)?;
-        }
+        registers.decode_columns(row.payload_record(), 0, dest_reg..dest_reg + num_payload)?;
     }
     Ok(())
 }
@@ -18375,34 +18331,15 @@ pub fn op_hash_probe<C, P>(
     let payload_dest_reg = payload_dest_reg.map(|r| r as usize);
     let num_payload = *num_payload as usize;
     let probe_rowid_reg = probe_rowid_reg.map(|r| r as usize);
-    let (probe_keys, partition_idx, probe_buffered) =
-        if let Some(op_state) = state.active_op_state.hash_probe().take() {
-            if op_state.hash_table_id == hash_table_id {
-                (
-                    op_state.probe_keys,
-                    Some(op_state.partition_idx),
-                    op_state.probe_buffered,
-                )
-            } else {
-                // Different hash table, read fresh keys
-                let keys = (0..num_keys)
-                    .map(|i| {
-                        let reg = &state.registers[key_start_reg + i];
-                        reg.get_value().clone()
-                    })
-                    .try_collect()?;
-                (keys, None, false)
-            }
-        } else {
-            // First entry, read probe keys from registers
-            let keys = (0..num_keys)
-                .map(|i| {
-                    let reg = &state.registers[key_start_reg + i];
-                    reg.get_value().clone()
-                })
-                .try_collect()?;
-            (keys, None, false)
-        };
+    let (partition_idx, probe_buffered) = match state.active_op_state.hash_probe().take() {
+        Some(op_state) if op_state.hash_table_id == hash_table_id => {
+            (Some(op_state.partition_idx), op_state.probe_buffered)
+        }
+        _ => (None, false),
+    };
+    let probe_keys: SmallVec<[ValueRef; 4]> =
+        registers_to_ref_values(&state.registers[key_start_reg..key_start_reg + num_keys])
+            .collect();
 
     let Some(hash_table) = state.hash_tables.get_mut(&hash_table_id) else {
         // Empty build side: treat as no match and jump to target.
@@ -18433,14 +18370,14 @@ pub fn op_hash_probe<C, P>(
                     _ => 0,
                 };
                 match hash_table.buffer_probe_row(
-                    probe_keys,
+                    &probe_keys,
                     probe_rowid,
                     Some(&mut state.metrics.hash_join),
                 )? {
                     IOResult::Done(()) => {}
                     IOResult::IO(io) => {
+                        drop(probe_keys);
                         *state.active_op_state.hash_probe() = Some(OpHashProbeState {
-                            probe_keys: crate::alloc::vec![], // keys consumed
                             hash_table_id,
                             partition_idx,
                             probe_buffered: true,
@@ -18465,16 +18402,18 @@ pub fn op_hash_probe<C, P>(
         }
 
         // Probe the loaded partition
-        match hash_table.probe_partition(
+        let found = hash_table.probe_partition(
             partition_idx,
             &probe_keys,
             Some(&mut state.metrics.hash_join),
-        )? {
-            Some(entry) => {
-                state.registers.set_int(dest_reg, entry.rowid);
+        )?;
+        drop(probe_keys);
+        match found {
+            Some(row) => {
+                state.registers.set_int(dest_reg, row.rowid());
                 write_hash_payload_to_registers(
                     &mut state.registers,
-                    entry,
+                    row,
                     payload_dest_reg,
                     num_payload,
                 )?;
@@ -18490,12 +18429,14 @@ pub fn op_hash_probe<C, P>(
         }
     } else {
         // Non-spilled hash table, use normal probe
-        match hash_table.probe(probe_keys, Some(&mut state.metrics.hash_join))? {
-            Some(entry) => {
-                state.registers.set_int(dest_reg, entry.rowid);
+        let found = hash_table.probe(&probe_keys, Some(&mut state.metrics.hash_join))?;
+        drop(probe_keys);
+        match found {
+            Some(row) => {
+                state.registers.set_int(dest_reg, row.rowid());
                 write_hash_payload_to_registers(
                     &mut state.registers,
-                    entry,
+                    row,
                     payload_dest_reg,
                     num_payload,
                 )?;
@@ -18535,11 +18476,11 @@ pub fn op_hash_next(
         LimboError::InternalError(format!("Hash table not found with ID: {hash_table_id}"))
     })?;
     match hash_table.next_match()? {
-        Some(entry) => {
-            state.registers.set_int(*dest_reg, entry.rowid);
+        Some(row) => {
+            state.registers.set_int(*dest_reg, row.rowid());
             write_hash_payload_to_registers(
                 &mut state.registers,
-                entry,
+                row,
                 *payload_dest_reg,
                 *num_payload,
             )?;
@@ -18715,9 +18656,9 @@ fn advance_unmatched_scan(
 
     loop {
         match hash_table.next_unmatched() {
-            Some(entry) => {
-                registers.set_int(dest_reg, entry.rowid);
-                write_hash_payload_to_registers(registers, entry, payload_dest_reg, num_payload)?;
+            Some(row) => {
+                registers.set_int(dest_reg, row.rowid());
+                write_hash_payload_to_registers(registers, row, payload_dest_reg, num_payload)?;
                 *pc += 1;
                 return Ok(InsnFunctionStepResult::Step);
             }
@@ -18848,15 +18789,15 @@ pub fn op_hash_grace_next_probe(
     })?;
 
     match hash_table.grace_next_probe_entry()? {
-        IOResult::Done(Some(entry)) => {
+        IOResult::Done(Some(row)) => {
             // Write probe keys to registers
-            for (i, value) in entry.key_values.into_iter().enumerate() {
-                if i < num_keys {
-                    state.registers.set_value(key_start_reg + i, value);
-                }
-            }
+            state.registers.decode_columns(
+                row.keys_record(),
+                0,
+                key_start_reg..key_start_reg + num_keys,
+            )?;
             // Write probe rowid
-            state.registers.set_int(probe_rowid_dest, entry.probe_rowid);
+            state.registers.set_int(probe_rowid_dest, row.rowid());
             state.pc += 1;
             Ok(InsnFunctionStepResult::Step)
         }
@@ -20279,7 +20220,7 @@ mod tests {
 
         for i in 0..1024 {
             match ht
-                .insert(vec![Value::from_i64(i)], i, vec![], None)
+                .insert(&[Value::from_i64(i)], i, &[] as &[Value], None)
                 .unwrap()
             {
                 IOResult::Done(()) => {}
