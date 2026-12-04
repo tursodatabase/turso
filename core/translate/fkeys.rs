@@ -852,7 +852,8 @@ fn emit_fk_parent_key_probe(
 /// a parent key: its key columns must compare with the parent key's
 /// collations, otherwise a seek would miss or wrongly find child rows. A
 /// partial index cannot find them all, because it has no entries for the
-/// child rows that fail its WHERE clause.
+/// child rows that fail its WHERE clause. An index method, such as an FTS
+/// index, has no B-tree to seek.
 pub(super) fn child_index_for_fk(
     resolver: &Resolver,
     database_id: usize,
@@ -863,6 +864,7 @@ pub(super) fn child_index_for_fk(
         s.get_indices(fk_ref.child_namespace, fk_ref.child_table.name.as_str())
             .find(|ix| {
                 ix.where_clause.is_none()
+                    && ix.index_method.is_none()
                     && ix.columns.len() == child_cols.len()
                     && ix
                         .columns
