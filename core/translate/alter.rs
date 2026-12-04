@@ -2190,7 +2190,7 @@ fn emit_unique_index_of_added_set(
                 .catalog
                 .dialect
                 .checks()
-                .check_unique_column_type(&column_type, &base_type)?;
+                .check_index_key_type(&column_type, &base_type)?;
         }
         // The automatic index is an index like the one of CREATE INDEX, so
         // it takes the same columns.
