@@ -821,7 +821,7 @@ fn check_foreign_key_targets(
             .dialect
             .checks()
             .check_foreign_key_target(&|| {
-                foreign_key_target_problem(fk, table, namespace, binder)
+                foreign_key_target_problem(fk, table, true, namespace, binder)
             })?;
     }
     Ok(())
@@ -845,18 +845,22 @@ pub(crate) fn check_foreign_key_columns_exist(
     Ok(())
 }
 
-/// What is wrong with the table or columns that `fk`, a foreign key of the
-/// new table `table`, references. A foreign key may reference `table` itself.
-fn foreign_key_target_problem<'a>(
+/// What is wrong with the table or columns that `fk`, a foreign key of
+/// `table`, references. When `table_is_new`, CREATE TABLE makes `table`, and
+/// a foreign key may reference it before the schema has it. Otherwise the
+/// schema has `table` with its unique indexes, as for ALTER TABLE.
+pub(crate) fn foreign_key_target_problem<'a>(
     fk: &'a ForeignKey,
     table: &BTreeTable,
+    table_is_new: bool,
     namespace: NamespaceRef,
     binder: &Resolver,
 ) -> Option<ForeignKeyTargetProblem<'a>> {
     use ForeignKeyTargetProblem::*;
     let schema = binder.catalog.schema();
     let parent_table = fk.parent_table.as_str();
-    let references_itself = fk.parent_namespace == namespace.id
+    let references_itself = table_is_new
+        && fk.parent_namespace == namespace.id
         && fk.parent_table.eq_ignore_ascii_case(table.name.as_str());
     let existing_parent;
     let parent = if references_itself {
