@@ -4122,6 +4122,7 @@ fn build_constraint_violation_error(
             violation.row_values = !info.row_col_names.is_empty();
         }
         violation.parent_table.clone_from(&info.parent_table);
+        violation.existing_row = program.checks_existing_rows;
     }
     LimboError::ConstraintViolation(Box::new(violation))
 }
