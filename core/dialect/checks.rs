@@ -2,7 +2,7 @@
 
 use super::{CastSource, TypeRef};
 use crate::schema::ForeignKeyTargetProblem;
-use crate::Result;
+use crate::{ast, Result};
 
 /// Decisions of a dialect to accept or refuse a statement that the engine
 /// can execute.
@@ -67,5 +67,19 @@ pub trait DialectChecks {
     fn check_foreign_key_target<'a>(
         &self,
         problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+    ) -> Result<()>;
+
+    /// Fails when `condition` cannot be the condition of `construct`, such
+    /// as CHECK, because of its type. `source` gives the type of `condition`.
+    /// `condition_type` is the type of conditions of the schema (see
+    /// `Schema::type_of_conditions`).
+    ///
+    /// SQLite takes a value of any type as a condition.
+    fn check_condition_type(
+        &self,
+        construct: &str,
+        condition: &ast::Expr,
+        source: &dyn Fn() -> CastSource,
+        condition_type: &TypeRef,
     ) -> Result<()>;
 }
