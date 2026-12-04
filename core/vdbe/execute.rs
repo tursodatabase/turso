@@ -18124,6 +18124,59 @@ fn replace_trigger_sql(
     Ok(())
 }
 
+pub fn op_add_constraint(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(AddConstraint { data }, insn);
+    let normalized_table_name = normalize_ident(&data.table);
+    let new_index = match &data.automatic_index {
+        Some((index, root_page_reg)) => {
+            let mut index = crate::schema::Index::clone(index);
+            index.root_page = state.registers[*root_page_reg]
+                .get_value()
+                .as_int()
+                .ok_or_else(|| {
+                    LimboError::InternalError(
+                        "AddConstraint: the value in root_page is not an integer".into(),
+                    )
+                })?;
+            Some(Arc::new(index))
+        }
+        None => None,
+    };
+    let unique_sets = data.unique_sets.try_to_vec()?;
+    let foreign_keys = data.foreign_keys.try_to_vec()?;
+    let check_constraints = data.check_constraints.try_to_vec()?;
+
+    let dialect = connection.dialect();
+    connection.with_database_schema_mut(data.db, |schema| -> Result<()> {
+        // Add the index first, so that alter_table binds it with the other
+        // indexes of the table.
+        if let Some(index) = new_index {
+            schema.add_index(data.namespace, index)?;
+        }
+        schema.alter_table(
+            data.namespace,
+            &normalized_table_name,
+            &dialect,
+            &connection.syms.read(),
+            |btree, _| {
+                btree.unique_sets = unique_sets;
+                btree.foreign_keys = foreign_keys;
+                btree.check_constraints = check_constraints;
+                Ok(())
+            },
+        )
+    })??;
+
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
 pub fn op_if_neg(
     _program: &Program,
     state: &mut ProgramState,
