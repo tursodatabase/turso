@@ -172,6 +172,41 @@ test add-unique-with-the-name-of-an-index-of-another-table {
 @sqlstate 42P07
 expect error {relation "a_n_key" already exists}
 
+# PostgreSQL checks the columns of a UNIQUE constraint and their types before
+# its name.
+@setup items
+test add-unique-with-the-name-of-a-relation-and-a-missing-column {
+    ALTER TABLE items ADD CONSTRAINT items UNIQUE (zz);
+}
+@sqlstate 42703
+expect error {column "zz" named in key does not exist}
+@sqlstate 42703
+expect @tursopg error {no such column: zz}
+
+test add-unique-with-the-name-of-a-relation-and-a-json-column {
+    CREATE TABLE docs (id int, body json);
+    ALTER TABLE docs ADD CONSTRAINT docs UNIQUE (body);
+}
+@sqlstate 42704
+expect error {data type json has no default operator class for access method "btree"}
+
+@setup items
+test add-unique-with-the-name-of-a-constraint-and-a-missing-column {
+    ALTER TABLE items ADD CONSTRAINT items_pkey UNIQUE (zz);
+}
+@sqlstate 42703
+expect error {column "zz" named in key does not exist}
+@sqlstate 42703
+expect @tursopg error {no such column: zz}
+
+@setup items
+test add-unique-with-the-name-of-a-relation-over-duplicate-rows {
+    INSERT INTO items VALUES (3, 'a', 1);
+    ALTER TABLE items ADD CONSTRAINT items UNIQUE (code);
+}
+@sqlstate 42P07
+expect error {relation "items" already exists}
+
 test add-unique-of-a-json-column {
     CREATE TABLE docs (id int, body json);
     ALTER TABLE docs ADD UNIQUE (id, body);
@@ -514,6 +549,38 @@ test add-check-of-null {
 expect {
     3
 }
+
+# PostgreSQL reads the expression of a CHECK constraint before it checks the
+# name, and checks the rows after the name.
+@setup items
+test add-check-with-the-name-of-another-constraint-and-a-missing-column {
+    ALTER TABLE items ADD CONSTRAINT items_pkey CHECK (zz > 0);
+}
+@sqlstate 42703
+expect error {column "zz" does not exist}
+@sqlstate 42703
+expect @tursopg error {no such column: zz}
+
+@setup items
+test add-check-with-the-name-of-another-constraint-that-is-not-boolean {
+    ALTER TABLE items ADD CONSTRAINT items_pkey CHECK (qty);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type integer}
+
+@setup items
+test add-check-with-the-name-of-another-constraint-and-a-string-constant-that-is-not-a-boolean {
+    ALTER TABLE items ADD CONSTRAINT items_pkey CHECK ('abc');
+}
+@sqlstate 22P02
+expect error {invalid input syntax for type boolean: "abc"}
+
+@setup items
+test add-check-with-the-name-of-another-constraint-over-a-row-that-violates-it {
+    ALTER TABLE items ADD CONSTRAINT items_pkey CHECK (qty > 6);
+}
+@sqlstate 42710
+expect error {constraint "items_pkey" for relation "items" already exists}
 
 @setup owners_and_pets
 test add-foreign-key-without-a-name {
