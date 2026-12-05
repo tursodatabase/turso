@@ -15045,6 +15045,20 @@ pub fn op_sequence_begin_inner_tx(
         CheckpointReadLockState::NotHeld,
         conn.portable_logical_changes_enabled(),
     )?;
+    // The inner tx takes a newer snapshot than the outer tx. If DDL committed
+    // in between, the root page the program opens may now belong to another
+    // table (a PASSIVE checkpoint reuses the pages of a dropped table), and
+    // the sequence row would be written into that table.
+    let inner_schema_cookie = mv_store
+        .with_header(|h| h.schema_cookie.get(), Some(&inner_tx_id))
+        .expect("inner tx was just begun");
+    if inner_schema_cookie != conn.with_schema(*db, |schema| schema.schema_version) {
+        // `rollback_tx` clears the connection's tx slot for `db`, which
+        // still holds the outer tx.
+        mv_store.rollback_tx(inner_tx_id, pager.clone(), &conn, *db);
+        conn.set_mv_tx_for_db(*db, outer_tx);
+        return Err(LimboError::SchemaConflict.into());
+    }
     conn.set_mv_tx_for_db(
         *db,
         Some((
