@@ -183,13 +183,11 @@ enum DestroyState {
     ClearOverflowPages {
         cell: BTreeCell,
     },
-    /// Transitional state used after a spill yield from one of the descent
-    /// reads inside `ProcessPage` or after `ClearOverflowPages` returned
-    /// `Done`. We've committed to descending into `target` (its parent's
-    /// cell_idx has already been advanced or `clear_overflow_pages` has
-    /// already cleared the overflow chain for the divider cell), so on
-    /// re-entry we just retry the read + push + transition to `LoadPage`
-    /// without re-running those prior steps.
+    /// Reads the child page `target`, pushes it and moves to `LoadPage`.
+    /// `ProcessPage` and `ClearOverflowPages` move to this state before the
+    /// read, after they advance the cell index of the parent or clear the
+    /// overflow chain of the divider cell. If the read yields for IO or
+    /// fails, for example with Busy, the retry repeats only the read.
     PendingDescent {
         target: i64,
     },
@@ -973,10 +971,11 @@ pub struct BTreeCursor {
     /// [`LimboError::BlobHandleExpired`]; nothing ever clears it — SQLite's expired
     /// blob handles behave the same way until closed.
     blob_expired: bool,
-    /// If `Some(page_idx)`, a previous call to [`BTreeCursor::get_next_record`]
-    /// or [`BTreeCursor::get_prev_record`] yielded mid-descent into `page_idx`
-    /// for spill IO, AFTER the loop-top `stack.advance()` / `stack.retreat()`
-    /// mutations had already been applied. On re-entry, the traversal loop
+    /// If `Some(page_idx)`, [`BTreeCursor::get_next_record`] or
+    /// [`BTreeCursor::get_prev_record`] has applied the loop-top
+    /// `stack.advance()` / `stack.retreat()` mutations for a descent into
+    /// `page_idx`, but has not read that page yet. The read can yield for IO or
+    /// fail, for example with Busy. On re-entry, the traversal loop
     /// short-circuits to retry the read+descend rather than re-running those
     /// mutations and corrupting the cursor's cell-index state.
     iteration_pending_descent: Option<IterationPendingDescent>,
@@ -1498,11 +1497,11 @@ impl BTreeCursor {
     pub fn get_prev_record(&mut self) -> IOResultOr<()> {
         let mut inner = || {
             loop {
-                // Resume hook: if a previous backwards-iteration call yielded
-                // for spill IO mid-descent, the loop-top mutations
-                // (cell_idx set, `stack.retreat()` for IndexInterior) have
-                // already been applied. Retry the read+descend without
-                // re-running them.
+                // Resume hook: if a descent is pending, the loop-top
+                // mutations (cell_idx set, `stack.retreat()` for
+                // IndexInterior) have already been applied, by this call or
+                // by a previous call whose read yielded for IO or failed. Do
+                // the read+descend without re-running them.
                 if let Some(IterationPendingDescent::Backwards(target)) =
                     self.iteration_pending_descent
                 {
@@ -1630,22 +1629,12 @@ impl BTreeCursor {
 
                 // The loop-top mutations (cell_idx set above, optional
                 // `stack.retreat()` for IndexInterior) have already been
-                // applied for this step. Route a spill yield through
-                // `iteration_pending_descent` so the resume hook at the top
-                // of the loop replays only the read+descend on re-entry.
-                match self.pager.read_page(left_child_page as i64)? {
-                    IOResult::Done((mem_page, c)) => {
-                        self.descend_backwards(mem_page)?;
-                        if let Some(c) = c {
-                            io_yield_one!(c);
-                        }
-                    }
-                    IOResult::IO(IOCompletions(spill_c)) => {
-                        self.iteration_pending_descent =
-                            Some(IterationPendingDescent::Backwards(left_child_page as i64));
-                        io_yield_one!(spill_c);
-                    }
-                }
+                // applied for this step. Record the descent before the page
+                // read, so that the resume hook at the top of the loop does
+                // the read. If the read yields for IO or fails, for example
+                // with Busy, the next call repeats only the read.
+                self.iteration_pending_descent =
+                    Some(IterationPendingDescent::Backwards(left_child_page as i64));
             }
         };
 
@@ -1831,12 +1820,13 @@ impl BTreeCursor {
                 return Ok::<_, Box<crate::LimboError>>(IOResult::Done(false));
             }
             loop {
-                // Resume hook: if a previous call yielded for spill IO mid-
-                // descent, the loop-top mutations (stack.advance) have
-                // already been applied. Retry the read+descend without
-                // re-running them. If the spill is still pending the pager's
-                // `pending_reads` memoization will return IO again; otherwise
-                // it returns Done immediately and we descend.
+                // Resume hook: if a descent is pending, the loop-top
+                // mutations (stack.advance) have already been applied, by
+                // this call or by a previous call whose read yielded for IO
+                // or failed. Do the read+descend without re-running them. If
+                // a spill is still pending the pager's `pending_reads`
+                // memoization will return IO again; otherwise it returns Done
+                // immediately and we descend.
                 if let Some(IterationPendingDescent::Forwards(target)) =
                     self.iteration_pending_descent
                 {
@@ -1895,27 +1885,14 @@ impl BTreeCursor {
                         (Some(right_most_pointer), false) => {
                             // do rightmost
                             self.stack.advance();
-                            // Spill yield from here would re-enter the loop
-                            // top with cell_idx already advanced twice; we
-                            // record the descent target in
-                            // `iteration_pending_descent` so the resume hook
-                            // above skips the loop-top advances on re-entry.
-                            match self.pager.read_page(right_most_pointer as i64)? {
-                                IOResult::Done((mem_page, c)) => {
-                                    self.descend(mem_page)?;
-                                    if let Some(c) = c {
-                                        io_yield_one!(c);
-                                    }
-                                    continue;
-                                }
-                                IOResult::IO(IOCompletions(spill_c)) => {
-                                    self.iteration_pending_descent =
-                                        Some(IterationPendingDescent::Forwards(
-                                            right_most_pointer as i64,
-                                        ));
-                                    io_yield_one!(spill_c);
-                                }
-                            }
+                            // cell_idx has advanced twice. Record the descent
+                            // before the page read, so that the resume hook
+                            // above does the read. If the read yields for IO
+                            // or fails, for example with Busy, the next call
+                            // repeats only the read, not the advances.
+                            self.iteration_pending_descent =
+                                Some(IterationPendingDescent::Forwards(right_most_pointer as i64));
+                            continue;
                         }
                         _ => {
                             if self.ancestor_pages_have_more_children() {
@@ -1947,23 +1924,10 @@ impl BTreeCursor {
                 }
 
                 let left_child_page = contents.cell_interior_read_left_child_page(cell_idx)?;
-                // Same re-entry handling as the rightmost branch above —
-                // the loop-top `stack.advance()` has already fired for this
-                // step, so we route a spill yield through
-                // `iteration_pending_descent`.
-                match self.pager.read_page(left_child_page as i64)? {
-                    IOResult::Done((mem_page, c)) => {
-                        self.descend(mem_page)?;
-                        if let Some(c) = c {
-                            io_yield_one!(c);
-                        }
-                    }
-                    IOResult::IO(IOCompletions(spill_c)) => {
-                        self.iteration_pending_descent =
-                            Some(IterationPendingDescent::Forwards(left_child_page as i64));
-                        io_yield_one!(spill_c);
-                    }
-                }
+                // Same as the rightmost branch above: the loop-top
+                // `stack.advance()` has already run for this step.
+                self.iteration_pending_descent =
+                    Some(IterationPendingDescent::Forwards(left_child_page as i64));
             }
         };
         let has_record = return_if_io!(inner());
@@ -5835,34 +5799,17 @@ impl BTreeCursor {
                             //  Non-leaf page which has processed all children but not it's potential right child
                             (false, n) if n == contents.cell_count() as i32 => {
                                 if let Some(rightmost) = contents.rightmost_pointer()? {
-                                    // Spill yield here would re-enter
-                                    // `ProcessPage` and re-fire the loop-top
-                                    // `stack.advance()`. Route through
-                                    // `PendingDescent` so re-entry resumes
-                                    // there.
-                                    match self.pager.read_page(rightmost as i64)? {
-                                        IOResult::Done((rightmost_page, c)) => {
-                                            self.stack.push(rightmost_page)?;
-                                            let destroy_info =
-                                                self.state.mut_destroy_info().expect(
-                                                    "unable to get a mut reference to destroy state in cursor",
-                                                );
-                                            destroy_info.state = DestroyState::LoadPage;
-                                            if let Some(c) = c {
-                                                io_yield_one!(c);
-                                            }
-                                        }
-                                        IOResult::IO(IOCompletions(spill_c)) => {
-                                            let destroy_info =
-                                                self.state.mut_destroy_info().expect(
-                                                    "unable to get a mut reference to destroy state in cursor",
-                                                );
-                                            destroy_info.state = DestroyState::PendingDescent {
-                                                target: rightmost as i64,
-                                            };
-                                            io_yield_one!(spill_c);
-                                        }
-                                    }
+                                    // `PendingDescent` does the page read, so
+                                    // that a retry after the read yields for
+                                    // IO or fails, for example with Busy, does
+                                    // not repeat the `stack.advance()` at the
+                                    // top of `ProcessPage`.
+                                    let destroy_info = self.state.mut_destroy_info().expect(
+                                        "unable to get a mut reference to destroy state in cursor",
+                                    );
+                                    destroy_info.state = DestroyState::PendingDescent {
+                                        target: rightmost as i64,
+                                    };
                                 } else {
                                     let destroy_info = self.state.mut_destroy_info().expect(
                                         "unable to get a mut reference to destroy state in cursor",
@@ -5924,31 +5871,13 @@ impl BTreeCursor {
                                     BTreeCell::IndexInteriorCell(cell) => cell.left_child_page,
                                     _ => panic!("expected interior cell"),
                                 };
-                                // Spill yield routed through `PendingDescent`
-                                // — see the rightmost branch comment above.
-                                match self.pager.read_page(child_page_id as i64)? {
-                                    IOResult::Done((child_page, c)) => {
-                                        self.stack.push(child_page)?;
-                                        let destroy_info =
-                                            self.state.mut_destroy_info().expect(
-                                                "unable to get a mut reference to destroy state in cursor",
-                                            );
-                                        destroy_info.state = DestroyState::LoadPage;
-                                        if let Some(c) = c {
-                                            io_yield_one!(c);
-                                        }
-                                    }
-                                    IOResult::IO(IOCompletions(spill_c)) => {
-                                        let destroy_info =
-                                            self.state.mut_destroy_info().expect(
-                                                "unable to get a mut reference to destroy state in cursor",
-                                            );
-                                        destroy_info.state = DestroyState::PendingDescent {
-                                            target: child_page_id as i64,
-                                        };
-                                        io_yield_one!(spill_c);
-                                    }
-                                }
+                                // Same as the rightmost branch above.
+                                let destroy_info = self.state.mut_destroy_info().expect(
+                                    "unable to get a mut reference to destroy state in cursor",
+                                );
+                                destroy_info.state = DestroyState::PendingDescent {
+                                    target: child_page_id as i64,
+                                };
                             }
                         },
                     }
@@ -5959,32 +5888,19 @@ impl BTreeCursor {
                         //  For an index interior cell, clear the left child page now that overflow pages have been cleared
                         BTreeCell::IndexInteriorCell(index_int_cell) => {
                             // `clear_overflow_pages` has returned `Done` and
-                            // reset its internal state to `Start`. Re-entry
-                            // into `ClearOverflowPages` would re-run it
-                            // against the same (already-cleared) cell, so
-                            // route a spill yield from the read through
-                            // `PendingDescent` to skip back into the descent
-                            // path.
-                            let target = index_int_cell.left_child_page as i64;
-                            match self.pager.read_page(target)? {
-                                IOResult::Done((child_page, c)) => {
-                                    self.stack.push(child_page)?;
-                                    let destroy_info = self.state.mut_destroy_info().expect(
-                                        "unable to get a mut reference to destroy state in cursor",
-                                    );
-                                    destroy_info.state = DestroyState::LoadPage;
-                                    if let Some(c) = c {
-                                        io_yield_one!(c);
-                                    }
-                                }
-                                IOResult::IO(IOCompletions(spill_c)) => {
-                                    let destroy_info = self.state.mut_destroy_info().expect(
-                                        "unable to get a mut reference to destroy state in cursor",
-                                    );
-                                    destroy_info.state = DestroyState::PendingDescent { target };
-                                    io_yield_one!(spill_c);
-                                }
-                            }
+                            // reset its internal state to `Start`. A retry in
+                            // `ClearOverflowPages` would run it again on the
+                            // same, already cleared, cell. `PendingDescent`
+                            // does the page read, so that a retry after the
+                            // read yields for IO or fails, for example with
+                            // Busy, repeats only the read.
+                            let destroy_info = self
+                                .state
+                                .mut_destroy_info()
+                                .expect("unable to get a mut reference to destroy state in cursor");
+                            destroy_info.state = DestroyState::PendingDescent {
+                                target: index_int_cell.left_child_page as i64,
+                            };
                         }
                         //  For any leaf cell, advance the index now that overflow pages have been cleared
                         BTreeCell::TableLeafCell(_) | BTreeCell::IndexLeafCell(_) => {
@@ -7774,56 +7690,27 @@ impl CursorTrait for BTreeCursor {
                         // Move to right child
                         // should be safe as contents is not a leaf page
                         let right_most_pointer = contents.rightmost_pointer()?.unwrap();
-                        // Spill yield here would re-enter `CountState::Loop`,
-                        // which re-runs `stack.advance()` and the leaf-count
-                        // increment. Transition to `CountState::Descend` so
-                        // re-entry skips those mutations and only retries the
-                        // read + (second) advance + push.
-                        match self.pager.read_page(right_most_pointer as i64)? {
-                            IOResult::Done((child, c)) => {
-                                self.stack.advance();
-                                self.stack.push(child)?;
-                                if let Some(c) = c {
-                                    io_yield_one!(c);
-                                }
-                            }
-                            IOResult::IO(IOCompletions(spill_c)) => {
-                                self.count_state = CountState::Descend {
-                                    target: right_most_pointer as i64,
-                                };
-                                io_yield_one!(spill_c);
-                            }
-                        }
+                        // `stack.advance()` and the count increment above are
+                        // done for this page. `CountState::Descend` does the
+                        // page read, so that a retry after the read yields
+                        // for IO or fails, for example with Busy, repeats
+                        // only the read.
+                        self.count_state = CountState::Descend {
+                            target: right_most_pointer as i64,
+                        };
                     } else {
                         // Move to child left page.
                         // Avoid full cell decoding (transmute, varint parsing, record building)
                         // by directly reading the 4-byte left child pointer.
                         let left_child_page =
                             contents.cell_interior_read_left_child_page(cell_idx)?;
-
-                        // Same re-entry handling as the rightmost
-                        // branch above.
-                        match self.pager.read_page(left_child_page as i64)? {
-                            IOResult::Done((child, c)) => {
-                                self.stack.advance();
-                                self.stack.push(child)?;
-                                if let Some(c) = c {
-                                    io_yield_one!(c);
-                                }
-                            }
-                            IOResult::IO(IOCompletions(spill_c)) => {
-                                self.count_state = CountState::Descend {
-                                    target: left_child_page as i64,
-                                };
-                                io_yield_one!(spill_c);
-                            }
-                        }
+                        // Same as the rightmost branch above.
+                        self.count_state = CountState::Descend {
+                            target: left_child_page as i64,
+                        };
                     }
                 }
                 CountState::Descend { target } => {
-                    // Resume after a spill yield from `CountState::Loop` mid-
-                    // descent. The loop-top mutations are already applied for
-                    // this step; finish the descent and return to `Loop`.
                     let (child, c) = return_if_io!(self.pager.read_page(target));
                     self.stack.advance();
                     self.stack.push(child)?;

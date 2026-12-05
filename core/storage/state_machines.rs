@@ -34,11 +34,11 @@ pub enum AdvanceState {
 pub enum CountState {
     Start,
     Loop,
-    /// Resume state used after `CountState::Loop` yielded for spill IO
-    /// mid-descent. The loop-top `stack.advance()` and `self.count +=
-    /// cell_count()` mutations have already been applied for this step,
-    /// so on re-entry we retry only the read + (second-)advance + push,
-    /// then transition back to `Loop`.
+    /// Reads the child page `target`, advances the cell index of the parent,
+    /// pushes the child and moves back to `Loop`. `Loop` moves to this state
+    /// after its `stack.advance()` and count increment for the page. If the
+    /// read yields for IO or fails, for example with Busy, the retry repeats
+    /// only the read.
     Descend {
         target: i64,
     },
