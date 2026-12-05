@@ -14658,6 +14658,8 @@ pub(super) struct OpParseSchemaInner {
     trigger_target_database_id: Option<usize>,
     db: usize,
     previous_auto_commit: bool,
+    /// Whether the rows replace the whole schema of `db`, as after ALTER TABLE.
+    reload_all: bool,
 }
 
 /// A row of `sqlite_schema` read by ParseSchema.
@@ -14700,6 +14702,12 @@ pub(super) fn op_parse_schema(
     // If we have in-progress state, resume stepping through schema rows.
     if state.active_op_state.parse_schema().is_some() {
         return op_parse_schema_step(state, &conn);
+    }
+
+    // ALTER TABLE reloads temp too, which has no schema until it is used.
+    if *db == crate::TEMP_DB_ID && where_clause.is_none() && conn.temp.database.read().is_none() {
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
     }
 
     // set auto commit to false in order for parse schema to not commit changes as transaction state is stored in connection,
@@ -14759,6 +14767,7 @@ pub(super) fn op_parse_schema(
         trigger_target_database_id: *trigger_target_database_id,
         db: *db,
         previous_auto_commit,
+        reload_all: where_clause.is_none(),
     }));
 
     // Now begin stepping through the schema rows
@@ -14802,6 +14811,7 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                     trigger_target_database_id,
                     db,
                     previous_auto_commit,
+                    reload_all,
                 } = *state
                     .active_op_state
                     .parse_schema()
@@ -14831,16 +14841,40 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                 } else {
                     None
                 };
+                let fresh = if reload_all {
+                    Some(conn.get_source_database(db).new_schema()?)
+                } else {
+                    None
+                };
                 let syms = conn.syms.read();
                 let dialect = conn.dialect();
-                conn.with_database_schema_mut(db, |schema| {
+                conn.with_database_schema_mut(db, |schema| -> Result<()> {
+                    // A TEMP trigger's target database is not in its row: keep it by name.
+                    let mut trigger_targets = Vec::new();
+                    if fresh.is_some() {
+                        for trigger in schema.triggers(NamespaceId::ROOT) {
+                            if let Some(target) = trigger.target_database_id {
+                                trigger_targets.push((trigger.name.clone(), target));
+                            }
+                        }
+                    }
+                    // The rows go into a new schema, which replaces the old one only
+                    // when every row loads. If a row fails, the statement fails and
+                    // the old schema stays, as it matches the rows after the rollback.
+                    let mut reloaded = fresh
+                        .map(|fresh| schema.emptied_for_reload(fresh))
+                        .transpose()?;
+                    let target = match reloaded.as_mut() {
+                        Some(reloaded) => reloaded,
+                        None => &mut *schema,
+                    };
                     let attached_resolver = |alias: &str| {
                         qualifiers
                             .database_id(&crate::util::normalize_ident(conn.ident_rules(), alias))
                     };
                     let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();
                     for row in &rows {
-                        schema.handle_schema_row(
+                        target.handle_schema_row(
                             &row.ty,
                             &row.name,
                             &row.tbl_name,
@@ -14853,7 +14887,7 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                         )?;
                         if row.ty == "trigger" {
                             if let Some(target_database_id) = trigger_target_database_id {
-                                schema.set_trigger_target_database_id(
+                                target.set_trigger_target_database_id(
                                     NamespaceId::ROOT,
                                     &row.name,
                                     target_database_id,
@@ -14861,16 +14895,27 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                             }
                         }
                     }
-                    if let Some(cookie) = temp_schema_cookie {
-                        schema.schema_version = cookie;
+                    for (name, target_database_id) in trigger_targets {
+                        target.set_trigger_target_database_id(
+                            NamespaceId::ROOT,
+                            &name,
+                            target_database_id,
+                        )?;
                     }
-                    schema.populate_views_then_indices(
+                    if let Some(cookie) = temp_schema_cookie {
+                        target.schema_version = cookie;
+                    }
+                    target.populate_views_then_indices(
                         &dialect,
                         &syms,
                         unbuilt,
                         has_mv_store,
                         Some(crate::schema::StoredBindFailure::OfStatement),
-                    )
+                    )?;
+                    if let Some(reloaded) = reloaded {
+                        *schema = reloaded;
+                    }
+                    Ok(())
                 })??;
 
                 state.pc += 1;
