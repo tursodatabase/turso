@@ -238,7 +238,6 @@
 use crate::io::{FileSyncType, SharedBufferData};
 use crate::sync::atomic::{AtomicUsize, Ordering};
 use crate::sync::Arc;
-use crate::sync::RwLock;
 use crate::turso_assert;
 use crate::types::IOResultOr;
 use crate::{
@@ -246,7 +245,6 @@ use crate::{
     io::{start_in_group, CompletionGroup, ReadComplete},
     io_yield_one,
     mvcc::database::{LogRecord, MVTableId, Row, RowID, RowKey, RowVersion, SortableIndexKey},
-    return_if_io,
     storage::sqlite3_ondisk::{
         read_varint, read_varint_partial, varint_len, write_varint, DatabaseHeader,
     },
@@ -1612,25 +1610,14 @@ pub enum HeaderReadResult {
     Invalid,
 }
 
-/// In-flight read state for [`StreamingLogicalLogReader`]. Tracks a pread
-/// that has been issued but not yet completed, so the reader's IO-returning
-/// methods can yield through their completion and resume on re-entry without
-/// re-issuing the read.
-enum InFlightRead {
-    /// A read that the decoder asked for. Its callback stores the number of
-    /// bytes that were read into `buf` in `bytes_read`, and the reader feeds
-    /// those bytes to the decoder once the completion finishes.
-    Chunk {
-        completion: Completion,
-        buf: Arc<Buffer>,
-        bytes_read: Arc<AtomicUsize>,
-    },
-    /// A `read_exact_at` one-shot read whose callback appends to `out`.
-    Exact {
-        completion: Completion,
-        out: Arc<RwLock<Vec<u8>>>,
-        expected_len: usize,
-    },
+/// A read that the decoder asked for and that is not complete. The reader
+/// yields on its completion and does not issue the read again.
+struct InFlightRead {
+    completion: Completion,
+    buf: Arc<Buffer>,
+    /// The number of bytes that the read put into `buf`. The callback of
+    /// the read sets it, because a completion does not keep the count.
+    bytes_read: Arc<AtomicUsize>,
 }
 
 /// Reads a logical log from a file. This type does only the IO: it issues
@@ -1639,8 +1626,6 @@ enum InFlightRead {
 pub struct StreamingLogicalLogReader {
     file: Arc<dyn File>,
     decoder: LogDecoder,
-    /// Set when a read has been issued but its completion has not yet been
-    /// observed by the calling IOResult method. Cleared on completion.
     in_flight_read: Option<InFlightRead>,
 }
 
@@ -1650,10 +1635,9 @@ impl StreamingLogicalLogReader {
         encryption_ctx: Option<EncryptionContext>,
         encrypted_payload_chunk_size: usize,
     ) -> Self {
-        let file_size = file.size().expect("failed to get file size") as usize;
         Self {
             file,
-            decoder: LogDecoder::new(file_size, encryption_ctx, encrypted_payload_chunk_size),
+            decoder: LogDecoder::new(encryption_ctx, encrypted_payload_chunk_size),
             in_flight_read: None,
         }
     }
@@ -1716,11 +1700,7 @@ impl StreamingLogicalLogReader {
 
     pub(crate) fn try_read_header_nonblock(&mut self) -> IOResultOr<HeaderReadResult> {
         let log_size = self.file.size()? as usize;
-        let Some(request) = self.decoder.header_request(log_size) else {
-            return Ok(IOResult::Done(HeaderReadResult::NoLog));
-        };
-        let header_bytes = return_if_io!(self.read_exact_at(request.offset, request.len));
-        Ok(IOResult::Done(self.decoder.read_log_header(&header_bytes)?))
+        self.drive_decoder(|decoder| decoder.read_header(log_size))
     }
 
     #[cfg(test)]
@@ -1777,24 +1757,27 @@ impl StreamingLogicalLogReader {
     /// Runs one call of the decoder to its end. When the decoder needs bytes
     /// of the log, reads them from the file and feeds them to the decoder.
     ///
-    /// Non-blocking: a pread in flight is tracked in `self.in_flight_read`
-    /// and the method yields its completion until done. Re-entry feeds the
-    /// bytes to the decoder and calls it again without re-issuing the read.
-    fn drive_decoder<T>(&mut self, call: fn(&mut LogDecoder) -> DecodeResult<T>) -> IOResultOr<T> {
+    /// Does not block: when a read is not complete, returns its completion.
+    /// The next call with the same `call` continues from that read.
+    fn drive_decoder<T>(
+        &mut self,
+        mut call: impl FnMut(&mut LogDecoder) -> DecodeResult<T>,
+    ) -> IOResultOr<T> {
         loop {
-            if let Some(InFlightRead::Chunk { completion, .. }) = &self.in_flight_read {
-                if !completion.succeeded() {
-                    let c = completion.clone();
+            if let Some(read) = &self.in_flight_read {
+                if let Some(err) = read.completion.get_error() {
+                    // Forget the failed read, so that the next call issues
+                    // it again and does not wait on this completion.
+                    self.in_flight_read = None;
+                    return Err(LimboError::from(err).into());
+                }
+                if !read.completion.succeeded() {
+                    let c = read.completion.clone();
                     io_yield_one!(c);
                 }
-                let Some(InFlightRead::Chunk {
-                    buf, bytes_read, ..
-                }) = self.in_flight_read.take()
-                else {
-                    unreachable!("in_flight_read variant just matched Chunk");
-                };
-                let bytes_read = bytes_read.load(Ordering::Acquire);
-                self.decoder.feed(&buf.as_slice()[..bytes_read])?;
+                let read = self.in_flight_read.take().expect("a read is in flight");
+                let bytes_read = read.bytes_read.load(Ordering::Acquire);
+                self.decoder.feed(&read.buf.as_slice()[..bytes_read])?;
             }
 
             let request = match call(&mut self.decoder)? {
@@ -1811,15 +1794,13 @@ impl StreamingLogicalLogReader {
                 }
                 Err(err) => Some(err),
             });
-            let c = Completion::new_read(buf.clone(), completion);
-            let c = self.file.pread(request.offset, c)?;
-            self.in_flight_read = Some(InFlightRead::Chunk {
-                completion: c,
+            let completion = Completion::new_read(buf.clone(), completion);
+            let completion = self.file.pread(request.offset, completion)?;
+            self.in_flight_read = Some(InFlightRead {
+                completion,
                 buf,
                 bytes_read,
             });
-            // Loop to take the resume branch — covers both synchronous and
-            // asynchronous completion paths.
         }
     }
 
@@ -1906,64 +1887,6 @@ impl StreamingLogicalLogReader {
             ParsedOp::UpdateHeader { header, commit_ts } => {
                 Ok(StreamingResult::UpdateHeader { header, commit_ts })
             }
-        }
-    }
-
-    /// Non-blocking read of exactly `len` bytes at file offset `pos`.
-    ///
-    /// On entry: if an in-flight `Exact` read is already pending, resume it
-    /// (yield until done, then return its accumulated buffer). Otherwise
-    /// issue a fresh pread, stash it in `self.in_flight_read`, and either
-    /// yield the completion (when not synchronously done) or loop to take
-    /// the resume branch.
-    fn read_exact_at(&mut self, pos: u64, len: usize) -> IOResultOr<Vec<u8>> {
-        loop {
-            if let Some(InFlightRead::Exact { completion, .. }) = &self.in_flight_read {
-                if !completion.succeeded() {
-                    let c = completion.clone();
-                    io_yield_one!(c);
-                }
-                let Some(InFlightRead::Exact {
-                    out, expected_len, ..
-                }) = self.in_flight_read.take()
-                else {
-                    unreachable!("in_flight_read variant just matched Exact");
-                };
-                let result = out.read().clone();
-                if result.len() != expected_len {
-                    return Err(LimboError::Corrupt(format!(
-                        "Logical log short read: expected {expected_len}, got {}",
-                        result.len()
-                    ))
-                    .into());
-                }
-                return Ok(IOResult::Done(result));
-            }
-
-            let header_buf = Arc::new(Buffer::new_temporary(len));
-            let out = Arc::new(RwLock::new(Vec::with_capacity(len)));
-            let out_clone = out.clone();
-            let completion: Box<ReadComplete> = Box::new(move |res| {
-                let out = out_clone.clone();
-                let mut out = out.write();
-                let Ok((buf, bytes_read)) = res else {
-                    tracing::error!("couldn't read logical log header err={:?}", res);
-                    return None;
-                };
-                if bytes_read > 0 {
-                    out.extend_from_slice(&buf.as_slice()[..bytes_read as usize]);
-                }
-                None
-            });
-            let c = Completion::new_read(header_buf, completion);
-            let c = self.file.pread(pos, c)?;
-            self.in_flight_read = Some(InFlightRead::Exact {
-                completion: c,
-                out,
-                expected_len: len,
-            });
-            // Loop to take the resume branch — handles both the synchronous-
-            // completion and not-finished cases uniformly.
         }
     }
 }
@@ -2073,7 +1996,7 @@ pub(crate) enum IndexOpKind {
 
 #[cfg(test)]
 mod tests {
-    use super::decoder::{Decode, LogDecoder};
+    use super::decoder::{Decode, LogDecoder, ReadRequest};
     use crate::types::IOResult;
     use crate::util::IOExt as _;
     use std::cell::RefCell;
@@ -2258,9 +2181,10 @@ mod tests {
     }
 
     fn decode_streaming_varint(bytes: &[u8]) -> crate::Result<Option<(u64, [u8; 9], usize)>> {
-        // The log size is 0, so the decoder has only the bytes in its buffer.
-        let mut decoder = LogDecoder::new(0, None, ENCRYPTED_PAYLOAD_CHUNK_SIZE);
-        decoder.buffer.extend_from_slice(bytes);
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let mut decoder = LogDecoder::over_bytes(bytes);
         match decoder.consume_varint_bytes().map_err(|err| *err)? {
             Decode::Done(varint) => Ok(varint),
             Decode::NeedData(request) => {
@@ -2535,20 +2459,20 @@ mod tests {
                 IOResult::Done(other) => panic!("unexpected header result: {other:?}"),
                 IOResult::IO(_) => assert!(slow.step(), "stalled reading header"),
             }
-            peak = peak.max(reader.decoder.buffer.len());
+            peak = peak.max(reader.decoder.buffered_len());
         }
 
         // Frames.
         let mut ops = Vec::new();
         loop {
             let result = reader.next_frame().unwrap();
-            peak = peak.max(reader.decoder.buffer.len());
+            peak = peak.max(reader.decoder.buffered_len());
             match result {
                 IOResult::Done(Some(frame_ops)) => ops.extend(frame_ops),
                 IOResult::Done(None) => break,
                 IOResult::IO(_) => {
                     assert!(slow.step(), "stalled reading frame");
-                    peak = peak.max(reader.decoder.buffer.len());
+                    peak = peak.max(reader.decoder.buffered_len());
                 }
             }
         }
@@ -3071,9 +2995,9 @@ mod tests {
         // Flip one byte in the op data (varint payload_len).
         let mut reader = StreamingLogicalLogReader::new(file.clone(), None);
         reader.read_header(&io).unwrap();
-        // After read_header, reader.offset = LOG_HDR_SIZE.
-        // Skip frame header (TX_HEADER_SIZE) + fixed op prefix (tag+flags+table_id = 6 bytes).
-        let offset = reader.decoder.offset + TX_HEADER_SIZE + 6; // first byte of varint payload_len
+        // Skip the log header, the frame header (TX_HEADER_SIZE) and the fixed op prefix
+        // (tag+flags+table_id = 6 bytes).
+        let offset = LOG_HDR_SIZE + TX_HEADER_SIZE + 6; // first byte of varint payload_len
         let buf = Arc::new(Buffer::new(vec![0xFF]));
         let c = file
             .pwrite(offset as u64, buf, Completion::new_write(|_| {}))
@@ -3804,14 +3728,30 @@ mod tests {
             Some((enc_ctx, chunk_size)) => (Some(enc_ctx.clone()), *chunk_size),
             None => (None, ENCRYPTED_PAYLOAD_CHUNK_SIZE),
         };
-        let mut decoder = LogDecoder::new(log.len(), enc_ctx, chunk_size);
+        let mut decoder = LogDecoder::new(enc_ctx, chunk_size);
         let mut frames = Vec::new();
         let mut error = None;
-        let header = match decoder.header_request(log.len()) {
-            None => Ok(HeaderReadResult::NoLog),
-            Some(request) => {
-                let start = request.offset as usize;
-                decoder.read_log_header(&log[start..start + request.len])
+        // Answers a request of the decoder. Checks that the request is for
+        // bytes that the log has and that the decoder does not have.
+        let mut fed = 0usize;
+        let mut feed = |decoder: &mut LogDecoder, request: ReadRequest| {
+            let start = request.offset as usize;
+            assert_eq!(start, fed, "request does not continue the log");
+            assert!(request.len > 0, "request for no bytes");
+            assert!(start + request.len <= log.len(), "request past the log end");
+            let len = feed_size().min(request.len);
+            fed += len;
+            decoder.feed(&log[start..start + len])
+        };
+        let header = loop {
+            match decoder.read_header(log.len()) {
+                Ok(Decode::Done(header)) => break Ok(header),
+                Ok(Decode::NeedData(request)) => {
+                    if let Err(err) = feed(&mut decoder, request) {
+                        break Err(err.to_string());
+                    }
+                }
+                Err(err) => break Err(err.to_string()),
             }
         };
         if matches!(header, Ok(HeaderReadResult::Valid(_))) {
@@ -3840,12 +3780,7 @@ mod tests {
                         break;
                     }
                     Ok(Decode::NeedData(request)) => {
-                        let start = request.offset as usize;
-                        assert_eq!(start, decoder.offset, "request does not continue the log");
-                        assert!(request.len > 0, "request for no bytes");
-                        assert!(start + request.len <= log.len(), "request past the log end");
-                        let len = feed_size().min(request.len);
-                        if let Err(err) = decoder.feed(&log[start..start + len]) {
+                        if let Err(err) = feed(&mut decoder, request) {
                             error = Some(err.to_string());
                             break;
                         }
@@ -3858,7 +3793,7 @@ mod tests {
             }
         }
         DecodedLog {
-            header: format!("{:?}", header.map_err(|err| err.to_string())),
+            header: format!("{header:?}"),
             frames,
             error,
             last_valid_offset: decoder.last_valid_offset(),
@@ -4374,8 +4309,18 @@ mod tests {
                 false => 600,
             }
         });
-        // The decoder asked for bytes, so at least one frame was not
-        // complete when the file ended.
+        // The empty feed is the answer to a request for the log header or
+        // for a frame.
+        if decoded.header.starts_with("Err") {
+            assert!(
+                decoded.header.contains("read 0 bytes"),
+                "{}",
+                decoded.header
+            );
+            assert!(decoded.frames.is_empty());
+            assert_eq!(decoded.last_valid_offset, 0);
+            return;
+        }
         assert!(
             decoded
                 .error
@@ -4384,6 +4329,8 @@ mod tests {
             "{:?}",
             decoded.error
         );
+        // The decoder asked for bytes, so at least one frame was not
+        // complete.
         assert!(decoded.frames.len() < written.frames.len());
         assert_eq!(decoded.frames, written.frames[..decoded.frames.len()]);
         assert_eq!(
@@ -4563,7 +4510,7 @@ mod tests {
 
         let mut reader = StreamingLogicalLogReader::new(file.clone(), None);
         reader.read_header(&io).unwrap();
-        let header = reader.decoder.header.as_ref().unwrap();
+        let header = reader.decoder.header().unwrap();
         assert_eq!(header.version, LOG_VERSION);
         // Verify the on-disk CRC matches a fresh computation over the header bytes
         let encoded = header.encode();
@@ -4663,7 +4610,7 @@ mod tests {
             reader.try_read_header(&io).unwrap(),
             HeaderReadResult::Valid(_)
         ));
-        let header = reader.decoder.header.as_ref().unwrap();
+        let header = reader.decoder.header().unwrap();
         assert_eq!(header.salt, salt_after);
 
         match io.block(|| reader.parse_next_transaction()) {
@@ -5363,12 +5310,8 @@ mod tests {
     }
 
     fn read_file_bytes(file: Arc<dyn crate::File>, io: &Arc<dyn crate::IO>) -> Vec<u8> {
-        let file_size = file.size().unwrap() as usize;
-        if file_size == 0 {
-            return Vec::new();
-        }
-        let mut reader = StreamingLogicalLogReader::new(file, None);
-        io.block(|| reader.read_exact_at(0, file_size)).unwrap()
+        let _ = io;
+        read_file_to_vec(&file)
     }
 
     fn overwrite_file_bytes(file: Arc<dyn crate::File>, io: &Arc<dyn crate::IO>, bytes: &[u8]) {
@@ -7529,5 +7472,48 @@ mod tests {
 
         // Keep the last chunk variable used so the compiler notices if the range math changes.
         assert!(last_chunk.end > last_chunk.start);
+    }
+
+    /// A log file whose size cannot be read.
+    struct NoSizeFile;
+
+    impl crate::File for NoSizeFile {
+        fn lock_file(&self, _exclusive: bool) -> crate::Result<()> {
+            Ok(())
+        }
+        fn unlock_file(&self) -> crate::Result<()> {
+            Ok(())
+        }
+        fn pread(&self, _pos: u64, _c: Completion) -> crate::Result<Completion> {
+            unimplemented!("NoSizeFile has no bytes")
+        }
+        fn pwrite(
+            &self,
+            _pos: u64,
+            _buffer: Arc<Buffer>,
+            _c: Completion,
+        ) -> crate::Result<Completion> {
+            unimplemented!("NoSizeFile is read-only")
+        }
+        fn sync(
+            &self,
+            _c: Completion,
+            _sync_type: crate::io::FileSyncType,
+        ) -> crate::Result<Completion> {
+            unimplemented!("NoSizeFile is read-only")
+        }
+        fn size(&self) -> crate::Result<u64> {
+            Err(crate::LimboError::InternalError("no file size".to_string()))
+        }
+        fn truncate(&self, _len: u64, _c: Completion) -> crate::Result<Completion> {
+            unimplemented!("NoSizeFile is read-only")
+        }
+    }
+
+    #[test]
+    fn reader_returns_the_error_of_the_file_size() {
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let mut reader = StreamingLogicalLogReader::new(Arc::new(NoSizeFile), None);
+        assert!(reader.try_read_header(&io).is_err());
     }
 }

@@ -5,10 +5,11 @@
 //! not know about files or completions. Its caller reads the log and gives
 //! the bytes to the decoder:
 //!
-//! 1. Call `header_request` with the size of the log. Read the bytes that it
-//!    asks for and give them to `read_log_header`.
-//! 2. Call `next_frame`. When it returns [`Decode::NeedData`], read the bytes
-//!    of the request, give them to `feed`, and call `next_frame` again.
+//! 1. Call `read_header` with the size of the log.
+//! 2. Call `next_frame` until it returns `None`.
+//!
+//! When a call returns [`Decode::NeedData`], read the bytes of the request,
+//! give them to `feed`, and make the same call again.
 //!
 //! Thus a test can decode a log from memory in any split of the bytes, and
 //! the same decoder can run on any IO backend.
@@ -215,11 +216,11 @@ enum EncryptedChunkReadResult {
 /// that its caller feeds to it. See the module documentation.
 pub(super) struct LogDecoder {
     /// Offset in the log of the next byte that `feed` gets.
-    pub(super) offset: usize,
+    offset: usize,
     /// Log Header
-    pub(super) header: Option<LogHeader>,
+    header: Option<LogHeader>,
     /// Bytes of the log that were fed and are not yet compacted away.
-    pub(super) buffer: Vec<u8>,
+    buffer: Vec<u8>,
     /// Position to read from loaded buffer
     buffer_offset: usize,
     /// Buffer index of the latest checkpoint of the transaction frame that is
@@ -255,7 +256,6 @@ pub(super) struct LogDecoder {
 
 impl LogDecoder {
     pub(super) fn new(
-        log_size: usize,
         encryption_ctx: Option<EncryptionContext>,
         encrypted_payload_chunk_size: usize,
     ) -> Self {
@@ -269,7 +269,7 @@ impl LogDecoder {
             buffer: Vec::with_capacity(4096),
             buffer_offset: 0,
             frame_anchor: 0,
-            log_size,
+            log_size: 0,
             last_valid_offset: 0,
             running_crc: 0,
             encryption_ctx,
@@ -278,6 +278,28 @@ impl LogDecoder {
             frame_in_progress: None,
             at_end: false,
         }
+    }
+
+    /// A decoder of `bytes` with no log header, for a test of one consume
+    /// function.
+    #[cfg(test)]
+    pub(super) fn over_bytes(bytes: &[u8]) -> Self {
+        let mut decoder = Self::new(None, 0);
+        decoder.log_size = bytes.len();
+        decoder.feed(bytes).expect("the test bytes are not empty");
+        decoder
+    }
+
+    /// The log header, when `read_header` found a valid one.
+    #[cfg(test)]
+    pub(super) fn header(&self) -> Option<&LogHeader> {
+        self.header.as_ref()
+    }
+
+    /// The number of bytes in the buffer.
+    #[cfg(test)]
+    pub(super) fn buffered_len(&self) -> usize {
+        self.buffer.len()
     }
 
     /// Returns the byte offset just past the last fully validated transaction frame.
@@ -293,62 +315,40 @@ impl LogDecoder {
         self.running_crc
     }
 
-    /// Sets the size of the log and returns the range of the log header. The
-    /// caller reads all of the range and gives it to `read_log_header`.
-    /// Returns None when the log is too short to have a header: no log
-    /// exists (first run, or truncated to zero).
-    pub(super) fn header_request(&mut self, log_size: usize) -> Option<ReadRequest> {
+    /// Reads and validates the log header. `log_size` is the size of the
+    /// log in bytes. When the header is valid, the decoder is at the first
+    /// transaction frame. Returns `NoLog` when the log is too short to have
+    /// a header: no log exists (first run, or truncated to zero).
+    pub(super) fn read_header(&mut self, log_size: usize) -> DecodeResult<HeaderReadResult> {
+        turso_assert!(self.frame_anchor == 0, "the log header is read only once");
         self.log_size = log_size;
-        (log_size >= LOG_HDR_SIZE).then_some(ReadRequest {
-            offset: 0,
-            len: LOG_HDR_SIZE,
-        })
-    }
-
-    /// Validates the log header and, when it is valid, puts the decoder at
-    /// the first transaction frame.
-    #[spec(requires: header_bytes.len() == LOG_HDR_SIZE)]
-    pub(super) fn read_log_header(&mut self, header_bytes: &[u8]) -> Result<HeaderReadResult> {
+        self.buffer_offset = 0;
+        let Some(header_bytes) = return_if_need_data!(self.try_consume_fixed::<LOG_HDR_SIZE>())
+        else {
+            return Ok(Decode::Done(HeaderReadResult::NoLog));
+        };
         // All-zero header means no durable log header yet (pre-fsync crash), not corruption.
         if header_bytes.iter().all(|&b| b == 0) {
-            return Ok(HeaderReadResult::NoLog);
+            self.buffer_offset = 0;
+            return Ok(Decode::Done(HeaderReadResult::NoLog));
         }
+        // The frames start after the header, also when the header is not
+        // valid.
+        self.frame_anchor = self.buffer_offset;
+        self.last_valid_offset = LOG_HDR_SIZE;
         let hdr_len = u16::from_le_bytes([header_bytes[6], header_bytes[7]]) as usize;
         if hdr_len != LOG_HDR_SIZE {
-            self.set_invalid_header_state();
-            return Ok(HeaderReadResult::Invalid);
+            return Ok(Decode::Done(HeaderReadResult::Invalid));
         }
-
-        match LogHeader::decode(header_bytes) {
+        match LogHeader::decode(&header_bytes) {
             Ok(header) => {
                 self.running_crc = derive_initial_crc(header.salt);
                 self.header = Some(header.clone());
-                self.offset = hdr_len;
-                self.buffer.clear();
-                self.buffer_offset = 0;
-                self.frame_anchor = 0;
-                self.frame_in_progress = None;
-                self.at_end = false;
-                self.last_valid_offset = hdr_len;
-                Ok(HeaderReadResult::Valid(header))
+                Ok(Decode::Done(HeaderReadResult::Valid(header)))
             }
-            Err(LimboError::Corrupt(_)) => {
-                self.set_invalid_header_state();
-                Ok(HeaderReadResult::Invalid)
-            }
-            Err(err) => Err(err),
+            Err(LimboError::Corrupt(_)) => Ok(Decode::Done(HeaderReadResult::Invalid)),
+            Err(err) => Err(err.into()),
         }
-    }
-
-    fn set_invalid_header_state(&mut self) {
-        self.header = None;
-        self.offset = LOG_HDR_SIZE;
-        self.buffer.clear();
-        self.buffer_offset = 0;
-        self.frame_anchor = 0;
-        self.frame_in_progress = None;
-        self.at_end = false;
-        self.last_valid_offset = LOG_HDR_SIZE;
     }
 
     /// Gives the decoder the bytes that a read of the last [`ReadRequest`]
