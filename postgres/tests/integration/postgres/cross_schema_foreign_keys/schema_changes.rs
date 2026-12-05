@@ -97,28 +97,22 @@ fn gap_e_118_tursopg_returns_wrong_result_drop_cascade_of_a_table_that_another_s
     );
 }
 
-// E-119: DROP TABLE of the parent and the child in one statement
-// tursopg: SQLSTATE 23503 with the message of SQLite, and no table is dropped.
-// PostgreSQL: drops the two tables.
 #[turso_macros::test]
-fn gap_e_119_tursopg_returns_wrong_result_drop_of_parent_and_child_in_one_statement(
-    db: TempDatabase,
-) {
+fn gap_e_119_drop_of_parent_and_child_in_one_statement(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
     let conn = connect_to_users_and_profiles(&db);
 
     // WHEN: `auth.users` and `profiles` are dropped in one statement, the
     // parent first.
-    let error = conn.execute("DROP TABLE auth.users, profiles").unwrap_err();
+    conn.execute("DROP TABLE auth.users, profiles").unwrap();
 
-    // THEN: the statement fails and the two tables stay.
-    assert_eq!(error.sqlstate, "23503");
+    // THEN: the two tables are gone.
     assert_eq!(
         rows(
             &conn,
             "SELECT count(*) FROM pg_class WHERE relname IN ('users', 'profiles')"
         ),
-        "2"
+        "0"
     );
 }
 
