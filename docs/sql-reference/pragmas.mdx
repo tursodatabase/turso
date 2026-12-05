@@ -875,6 +875,7 @@ The database becomes encrypted when the second value is set. The assignments wor
 - The PRAGMA applies to the main database. An attached database takes its cipher and key from its `ATTACH` URI, so `PRAGMA aux.hexkey = ...` and `PRAGMA temp.hexkey = ...` return an error.
 - No other connection or `ATTACH` uses the database.
 - The connection has no open transaction and no running statement.
+- The connection can write: the database is not open read-only, and `PRAGMA query_only` is off.
 - The database does not use MVCC, the experimental multiprocess WAL, or an external page codec. To use MVCC, run `PRAGMA journal_mode = 'mvcc'` after the two PRAGMAs.
 
 If a condition is false, the assignment returns an error and changes nothing. The assignment applies when the statement runs, so `EXPLAIN PRAGMA hexkey = ...` and a prepared statement that does not run change nothing.
