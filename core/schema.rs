@@ -3262,6 +3262,18 @@ impl Schema {
         Ok(())
     }
 
+    /// Drops the table object of the connection `owner` for each virtual
+    /// table, so the next use connects the table again.
+    pub(crate) fn disconnect_virtual_tables(&self, owner: u64) {
+        for namespace in self.namespaces.values() {
+            for table in namespace.tables.values() {
+                if let Table::Virtual(vtab) = table.as_ref() {
+                    vtab.disconnect(owner);
+                }
+            }
+        }
+    }
+
     pub fn get_table(&self, namespace: NamespaceId, name: &str) -> Option<Arc<Table>> {
         let name = self.normalize_table_lookup_name(name);
         self.namespace(namespace).tables.get(&*name).cloned()
@@ -5467,6 +5479,7 @@ impl TryClone for VirtualTable {
             is_droppable: self.is_droppable,
             innocuous: self.innocuous,
             ident_rules: self.ident_rules,
+            connector: self.connector.clone(),
         })
     }
 }

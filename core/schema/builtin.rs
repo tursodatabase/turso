@@ -79,6 +79,7 @@ fn pragma_tables() -> crate::Result<&'static [(Arc<str>, Arc<Table>)]> {
                 is_droppable: false,
                 innocuous: true,
                 ident_rules: SqliteIdentRules::get(),
+                connector: None,
             };
             Ok((
                 Arc::from(vtab.name.as_str()),

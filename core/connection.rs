@@ -668,11 +668,13 @@ pub struct Connection {
     /// Whether pragma ignore_check_constraints=ON for this connection
     check_constraints_pragma: CompiledFlag,
     automatic_index_pragma: CompiledFlag,
-    /// The virtual tables in the current transaction, by id. A statement
-    /// gets each one from the schema it was prepared with, and the
-    /// transaction keeps it until COMMIT or ROLLBACK, even when ALTER TABLE
-    /// loads the schema again.
+    /// The virtual table objects in the current transaction, by id. The
+    /// transaction keeps each one until COMMIT or ROLLBACK, even when ALTER
+    /// TABLE loads the schema again. DROP TABLE removes the one it destroys.
     pub(crate) vtab_txn_states: RwLock<HashMap<u64, Arc<VirtualTable>>>,
+    /// The number that identifies this connection in the list of table
+    /// objects of each virtual table. See [VirtualTable::connected].
+    pub(crate) vtab_owner_id: u64,
     /// One prepared cursor per index-method attachment touched by the active
     /// database transaction. Statement reset transfers cursors here so the
     /// eventual transaction outcome is delivered exactly once per attachment.
@@ -710,6 +712,7 @@ crate::assert::assert_send_sync!(Connection);
 impl Drop for Connection {
     fn drop(&mut self) {
         if !self.is_closed() {
+            self.disconnect_virtual_tables();
             // A handle dropped mid-transaction rolls that transaction back
             // below, so parked index-method cursors must receive the same
             // rollback outcome they would get from an explicit close().
@@ -888,6 +891,7 @@ impl Connection {
             check_constraints_pragma: CompiledFlag::new(false),
             automatic_index_pragma: CompiledFlag::new(true),
             vtab_txn_states: RwLock::new(HashMap::default()),
+            vtab_owner_id: crate::vtab::next_vtab_id(),
             index_method_tx_cursors: crate::sync::Mutex::new(Vec::new()),
             has_index_method_tx_cursors: crate::sync::atomic::AtomicBool::new(false),
             named_savepoints: RwLock::new(Vec::new()),
@@ -2432,6 +2436,7 @@ impl Connection {
             ));
         }
         self.closed.store(true, Ordering::SeqCst);
+        self.disconnect_virtual_tables();
         let pager = self.pager.load();
 
         match self.get_tx_state() {
@@ -2477,6 +2482,19 @@ impl Connection {
                 .checkpoint_shutdown(self.wal_auto_actions(), self.get_sync_mode())?;
         };
         Ok(())
+    }
+
+    /// Drops the virtual table objects of this connection, as sqlite3_close
+    /// does with disconnectAllVtab. They are in the tables of the schema of
+    /// the connection and of the shared schema.
+    fn disconnect_virtual_tables(&self) {
+        self.schema
+            .read()
+            .disconnect_virtual_tables(self.vtab_owner_id);
+        self.db
+            .schema
+            .lock()
+            .disconnect_virtual_tables(self.vtab_owner_id);
     }
 
     /// Disable every automatic WAL maintenance action for this connection
