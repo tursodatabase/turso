@@ -137,6 +137,17 @@ expect {
     '€x'
 }
 
+test concat-blob-returns-text {
+    SELECT typeof(x'41' || x'42'), quote(x'41' || x'42');
+    SELECT typeof(x'01' || x'02'), hex(x'01' || x'02');
+    SELECT typeof(x'' || x''), quote(x'' || x'');
+}
+expect {
+    text|'AB'
+    text|0102
+    text|''
+}
+
 test concat-multibyte-text {
     SELECT quote('héllo' || '—');
     SELECT length('héllo' || '—');
