@@ -1,16 +1,17 @@
-use crate::alloc::{TursoFromIterator, TursoIteratorExt};
+use crate::alloc::{TursoFromIterator, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
-    AccessStatement, AddColumn, AlterColumn, CatalogCmd, CmdContext, Dialect, DropColumn,
-    DropColumnInTableForeignKey, ForeignKeyColumnCountCheck, NewOwner, RenameColumn, RenameTable,
-    RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
+    AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, CatalogCmd, CmdContext,
+    Dialect, DropColumn, DropColumnInTableForeignKey, ForeignKeyColumnCountCheck, NewOwner,
+    RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::RelationKind;
+use crate::security::permission::Object;
 use crate::sync::Arc;
-use crate::translate::row_security;
+use crate::translate::{roles, row_security};
 use crate::types::StrictType;
-use crate::{turso_assert_eq, turso_assert_ne, SymbolTable};
+use crate::{turso_assert, turso_assert_eq, turso_assert_ne, SymbolTable};
 
 use super::{
     index::emit_refill_index,
@@ -24,9 +25,10 @@ use crate::{
     },
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
-        ConstraintPlacement, ForeignKey, FromDefinitionFlags, Index, Schema, Table,
+        ConstraintPlacement, ForeignKey, FromDefinitionFlags, Index, Schema, Table, UniqueSet,
         EXPR_INDEX_SENTINEL,
     },
+    storage::pager::CreateBTreeFlags,
     translate::{
         collate::key_collation,
         emitter::{emit_check_constraints, gencol::compute_virtual_columns, Resolver},
@@ -36,15 +38,17 @@ use crate::{
             SelfReference, WalkControl,
         },
         expression_index::single_table_column_usage,
-        index::expression_type_ordering,
+        fkeys::{emit_fk_restrict_halt, fk_constraint_info},
+        foreign_key_check::emit_check_of_child,
+        index::{check_index_key_column, expression_type_ordering},
         plan::{ColumnMask, ColumnUsedMask, JoinedTable, Operation, TableReferences},
         trigger::create_trigger_to_sql,
     },
-    util::{normalize_ident, parse_numeric_literal},
+    util::{normalize_ident, parse_numeric_literal, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX},
     vdbe::{
         affinity::Affinity,
         builder::{CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder},
-        insn::{to_u32, AddColumnData, Cookie, Insn, RegisterOrLiteral},
+        insn::{to_u32, AddColumnData, AddConstraintData, Cookie, Insn, RegisterOrLiteral},
     },
     vtab::VirtualTable,
     LimboError, Numeric, Result, Value, ValueRef,
@@ -408,169 +412,88 @@ fn emit_column_constraints_validation(
         ))
     })?;
 
-    let resolved_table_arc = Arc::new(resolved_table.clone());
-    let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(resolved_table_arc.clone()));
-    program.emit_insn(Insn::OpenRead {
-        cursor_id,
-        root_page: resolved_table_arc.root_page,
-        db: database_id,
-    });
-
-    let skip_label = program.allocate_label();
-    let loop_start = program.allocate_label();
-    program.emit_insn(Insn::Rewind {
-        cursor_id,
-        pc_if_empty: skip_label,
-    });
-    program.preassign_label_to_next_insn(loop_start);
-
-    let rowid_reg = program.alloc_register();
-    program.emit_insn(Insn::RowId {
-        cursor_id,
-        dest: rowid_reg,
-    });
-
-    let layout = resolved_table.column_layout()?;
-    let base_dest_reg = program.alloc_registers(layout.column_count());
-    for (idx, table_column) in resolved_table.columns().iter().enumerate() {
-        if table_column.is_virtual_generated() || table_column.is_rowid_alias() {
-            continue;
-        }
-        emit_stored_column(
-            program,
-            cursor_id,
-            idx,
-            layout.to_register(base_dest_reg, idx),
-            resolver,
-        )?;
-    }
-
-    let dml_ctx = DmlColumnContext::layout(
-        resolved_table.columns(),
-        base_dest_reg,
-        rowid_reg,
-        layout,
-        DmlRowForm::Stored,
-    );
-    compute_virtual_columns(
+    let resolved_table = Arc::new(resolved_table);
+    let check_constraints =
+        bind_column_checks(&resolved_table, check_constraints, namespace, resolver)?;
+    emit_loop_over_table_rows(
         program,
-        &resolved_table.columns_topo_sort()?,
-        &dml_ctx,
+        &resolved_table,
         resolver,
-        &resolved_table_arc,
-    )?;
-    let result_reg = dml_ctx.to_column_reg(new_column_idx);
+        database_id,
+        |program, dml_ctx, rowid_reg| {
+            let result_reg = dml_ctx.to_column_reg(new_column_idx);
 
-    match virtual_column_check {
-        Some(VirtualColumnCheck::Kind(value_type)) => {
-            let type_passed = program.allocate_label();
-            program.emit_insn(Insn::IsType {
-                reg: result_reg,
-                column: None,
-                target_pc: type_passed,
-                value_type,
-            });
-            program.emit_insn(Insn::Halt {
-                constraint_info: None,
-                err_code: 1,
-                description: "type mismatch on DEFAULT".to_string(),
-                on_error: None,
-                description_reg: None,
-            });
-            program.preassign_label_to_next_insn(type_passed);
-        }
-        Some(VirtualColumnCheck::Store) => {
-            // Store a copy, so the CHECK constraints below see the computed
-            // value as reads of the column do.
-            let store_reg = program.alloc_register();
-            program.emit_insn(Insn::Copy {
-                src_reg: result_reg,
-                dst_reg: store_reg,
-                extra_amount: 0,
-            });
-            crate::translate::expr::emit_custom_type_encode_columns(
-                program,
-                resolver,
-                std::slice::from_ref(column),
-                store_reg,
-                None,
-                &table.name.to_ascii_lowercase(),
-                &ColumnLayout::Identity { column_count: 1 },
-            )?;
-        }
-        None => {}
-    }
+            match virtual_column_check {
+                Some(VirtualColumnCheck::Kind(value_type)) => {
+                    let type_passed = program.allocate_label();
+                    program.emit_insn(Insn::IsType {
+                        reg: result_reg,
+                        column: None,
+                        target_pc: type_passed,
+                        value_type,
+                    });
+                    program.emit_insn(Insn::Halt {
+                        constraint_info: None,
+                        err_code: 1,
+                        description: "type mismatch on DEFAULT".to_string(),
+                        on_error: None,
+                        description_reg: None,
+                    });
+                    program.preassign_label_to_next_insn(type_passed);
+                }
+                Some(VirtualColumnCheck::Store) => {
+                    // Store a copy, so the CHECK constraints below see the computed
+                    // value as reads of the column do.
+                    let store_reg = program.alloc_register();
+                    program.emit_insn(Insn::Copy {
+                        src_reg: result_reg,
+                        dst_reg: store_reg,
+                        extra_amount: 0,
+                    });
+                    crate::translate::expr::emit_custom_type_encode_columns(
+                        program,
+                        resolver,
+                        std::slice::from_ref(column),
+                        store_reg,
+                        None,
+                        &table.name.to_ascii_lowercase(),
+                        &ColumnLayout::Identity { column_count: 1 },
+                    )?;
+                }
+                None => {}
+            }
 
-    if !check_constraints.is_empty() {
-        let table = Table::BTree(resolved_table_arc.clone());
-        let table_references = TableReferences::new(
-            vec![JoinedTable {
-                op: Operation::default_scan_for(&table),
-                unmatched_right_rows_plan: None,
-                table,
-                identifier: resolved_table.name.to_ascii_lowercase(),
-                has_alias: false,
-                internal_id: program.table_reference_counter.next(),
-                join_info: None,
-                col_used_mask: ColumnUsedMask::default(),
-                column_use_counts: Vec::new(),
-                expression_index_usages: Vec::new(),
-                namespace,
-                indexed: None,
-                plan_estimate: None,
-                row_filter: None,
-            }],
-            vec![],
-        );
-        let check_constraints =
-            bind_column_checks(&resolved_table, check_constraints, namespace, resolver)?;
-        let mut check_resolver = resolver.fork();
-        let skip_row_label = program.allocate_label();
-        let check_halt_on_error = program.constraint_halt_on_error(ast::ResolveType::Abort);
-        emit_check_constraints(
-            program,
-            &check_constraints,
-            &mut check_resolver,
-            &resolved_table,
-            rowid_reg,
-            resolved_table
-                .columns()
-                .iter()
-                .enumerate()
-                .map(|(idx, col)| (col, dml_ctx.to_column_reg(idx))),
-            connection,
-            ast::ResolveType::Abort,
-            check_halt_on_error,
-            skip_row_label,
-            &table_references,
-        )?;
-    }
+            if !check_constraints.is_empty() {
+                emit_check_of_row(
+                    program,
+                    &check_constraints,
+                    &resolved_table,
+                    dml_ctx,
+                    rowid_reg,
+                    resolver,
+                    connection,
+                    namespace,
+                )?;
+            }
 
-    if has_notnull {
-        let notnull_passed = program.allocate_label();
-        program.emit_insn(Insn::NotNull {
-            reg: result_reg,
-            target_pc: notnull_passed,
-        });
-        program.emit_insn(Insn::Halt {
-            constraint_info: None,
-            err_code: 1,
-            description: "NOT NULL constraint failed".to_string(),
-            on_error: None,
-            description_reg: None,
-        });
-        program.preassign_label_to_next_insn(notnull_passed);
-    }
-
-    program.emit_insn(Insn::Next {
-        cursor_id,
-        pc_if_next: loop_start,
-        fullscan: false,
-        is_index: false,
-    });
-
-    program.preassign_label_to_next_insn(skip_label);
-    Ok(())
+            if has_notnull {
+                let notnull_passed = program.allocate_label();
+                program.emit_insn(Insn::NotNull {
+                    reg: result_reg,
+                    target_pc: notnull_passed,
+                });
+                program.emit_insn(Insn::Halt {
+                    constraint_info: None,
+                    err_code: 1,
+                    description: "NOT NULL constraint failed".to_string(),
+                    on_error: None,
+                    description_reg: None,
+                });
+                program.preassign_label_to_next_insn(notnull_passed);
+            }
+            Ok(())
+        },
+    )
 }
 
 pub fn translate_alter_table(
@@ -686,6 +609,19 @@ pub fn translate_alter_table(
             unreachable!(
                 "OWNER TO and row-level security are translated before the table is resolved"
             )
+        }
+        ast::AlterTableBody::AddConstraint(constraint) => {
+            translate_add_constraint(
+                program,
+                resolver,
+                connection,
+                namespace,
+                btree,
+                &table_indexes,
+                constraint,
+                input,
+                schema_version,
+            )?;
         }
         ast::AlterTableBody::DropColumn(column_name) => {
             let column_name = column_name.as_str();
@@ -2004,6 +1940,322 @@ pub fn translate_alter_table(
     Ok(())
 }
 
+/// Translates `ALTER TABLE ... ADD CONSTRAINT` of a UNIQUE, FOREIGN KEY or
+/// CHECK constraint. The statement checks the rows of the table first: a row
+/// that breaks the constraint fails the statement, and the table does not
+/// change. Then `Insn::AddConstraint` gives the table in the schema the
+/// constraints that a load of the new table SQL reads, and adds the
+/// automatic index of a UNIQUE constraint. ParseSchema of the new schema rows
+/// cannot do this, because the load pairs the automatic indexes of a table
+/// with its UNIQUE constraints only when it reads all of them.
+#[allow(clippy::too_many_arguments)]
+fn translate_add_constraint(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    connection: &Arc<crate::Connection>,
+    namespace: NamespaceRef,
+    mut btree: BTreeTable,
+    table_indexes: &[Arc<Index>],
+    constraint: ast::NamedTableConstraint,
+    input: &str,
+    schema_version: u32,
+) -> Result<()> {
+    program.flags.set_checks_existing_rows(true);
+    let database_id = namespace.database_id;
+    let mut automatic_index = None;
+    let mut automatic_index_data = None;
+    match &constraint.constraint {
+        ast::TableConstraint::Unique { .. } => {
+            let set = UniqueSet::from_table_constraint(&constraint)?;
+            let (index, automatic) = emit_unique_index_of_added_set(
+                program,
+                resolver,
+                namespace,
+                &btree,
+                &set,
+                table_indexes,
+            )?;
+            btree.unique_sets.push(set);
+            automatic_index_data = Some((index, automatic.root_reg));
+            automatic_index = Some(automatic);
+        }
+        ast::TableConstraint::ForeignKey { columns, .. } => {
+            schema::check_foreign_key_columns_exist(&btree, columns)?;
+            let dialect = &resolver.catalog.dialect;
+            let fk = Arc::new(ForeignKey::from_table_constraint(
+                btree.name.as_str(),
+                &constraint,
+                next_foreign_key_decl_order(&btree),
+                dialect.supports_namespaces(),
+                dialect.foreign_key_column_count_check(),
+            )?);
+            // As for CREATE TABLE, the dialect decides what happens to a
+            // foreign key whose parent table or columns cannot be its key.
+            dialect.checks().check_foreign_key_target(&|| {
+                schema::foreign_key_target_problem(&fk, &btree, false, namespace, resolver)
+            })?;
+            // The check of the rows reads the parent table, so the role needs
+            // the REFERENCES privilege on it, as in PostgreSQL.
+            let parent = resolver.with_schema(database_id, |s| {
+                s.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
+            });
+            if let Some(parent) = parent {
+                roles::check_privilege(
+                    resolver,
+                    connection,
+                    NamespaceRef {
+                        database_id,
+                        id: fk.parent_namespace,
+                    },
+                    parent.name.as_str(),
+                    ast::Privilege::References,
+                    Object::Table(parent.name.as_str().to_string()),
+                )?;
+            }
+            // The table with only the new foreign key, so that the check looks
+            // for the parent rows of that key alone. The rows are checked even
+            // when writes do not check foreign keys: a row without a parent
+            // breaks the constraint that the statement adds.
+            let mut child = btree.clone();
+            child.foreign_keys = crate::alloc::try_vec![fk.clone()]?;
+            let child = Arc::new(child);
+            let items = resolver.with_schema(database_id, |s| {
+                s.resolved_fks_for_check(namespace.id, &child)
+            })?;
+            emit_check_of_child(
+                program,
+                resolver,
+                database_id,
+                &child,
+                &items,
+                |program, item, columns, _| {
+                    let regs = item
+                        .child_pos
+                        .iter()
+                        .map(|&pos| columns.to_column_reg(pos))
+                        .collect();
+                    let info = fk_constraint_info(program, resolver, &child, &fk, regs)?;
+                    emit_fk_restrict_halt(program, Some(Box::new(info)))
+                },
+            )?;
+            btree.foreign_keys.push(fk);
+        }
+        ast::TableConstraint::Check { expr, source } => {
+            let mut resolved_table = btree.clone();
+            resolved_table.prepare_generated_columns()?;
+            let resolved_table = Arc::new(resolved_table);
+            // As in CREATE TABLE, binding the expression refuses what a CHECK
+            // cannot have, such as a name that is not a column of the table.
+            let mut bound_expr = expr.as_ref().clone();
+            bind_self_reference(
+                &mut bound_expr,
+                &Table::BTree(resolved_table.clone()),
+                TableInternalId::SELF_TABLE,
+                namespace,
+                SelfReference::Check,
+                resolver,
+            )?;
+            // CREATE TABLE also compares the types of the comparisons in a
+            // CHECK of a STRICT table, when the dialect asks core to. Only the
+            // PostgreSQL translator makes ADD CONSTRAINT, and the PostgreSQL
+            // dialect does not ask, so ADD CHECK does not make that check. A
+            // dialect that asks must add the check here.
+            turso_assert!(
+                !(btree.is_strict
+                    && resolver
+                        .catalog
+                        .dialect
+                        .core_checks_check_constraint_types()),
+                "ADD CHECK does not compare the types in a CHECK of a STRICT table"
+            );
+            schema::check_check_constraint_type(expr, &bound_expr, &btree, &resolver.catalog)?;
+            let mut check =
+                CheckConstraint::new(constraint.name.as_ref(), expr, source.as_deref(), None);
+            // The constraint is not in the schema yet, so the check of the
+            // rows uses the expression that this statement bound.
+            check.bound = Some(bound_expr);
+            emit_loop_over_table_rows(
+                program,
+                &resolved_table,
+                resolver,
+                database_id,
+                |program, columns, rowid_reg| {
+                    emit_check_of_row(
+                        program,
+                        std::slice::from_ref(&check),
+                        &resolved_table,
+                        columns,
+                        rowid_reg,
+                        resolver,
+                        connection,
+                        namespace,
+                    )
+                },
+            )?;
+            btree.check_constraints.push(check);
+        }
+        // The frontend refuses ADD PRIMARY KEY before it gives the statement.
+        ast::TableConstraint::PrimaryKey { .. } => {
+            crate::bail_parse_error!("ALTER TABLE ADD PRIMARY KEY is not supported")
+        }
+    }
+    // The schema gets the constraints as a load of the new table SQL reads
+    // them (`Schema::handle_schema_row`), so that it does not change at the
+    // next load. The load parses the SQL, then resolves the types, which
+    // drops the UNIQUE set of a PRIMARY KEY that becomes the rowid.
+    let stored_table_name = resolver.mangle_name(namespace, btree.name.as_str());
+    let mut loaded = resolver
+        .catalog
+        .dialect
+        .parse_table_sql(&btree.to_sql_as(&stored_table_name), btree.root_page)?;
+    resolver.with_schema(database_id, |schema| {
+        loaded.resolve_types_and_domains(schema)
+    })?;
+
+    let cmd_context = CmdContext::new(connection, resolver, database_id);
+    resolver.catalog.dialect.catalog().emit(
+        program,
+        &cmd_context,
+        &CatalogCmd::AddConstraint(AddConstraint {
+            namespace: namespace.id,
+            name: &normalize_ident(btree.name.as_str()),
+            table: &btree,
+            constraint_name: constraint.name.as_ref().map(|name| name.as_str()),
+            automatic_index: automatic_index.as_ref(),
+            statement: input,
+        }),
+    )?;
+    cmd_context.close_sqlite_schema_cursor(program);
+    program.emit_insn(Insn::SetCookie {
+        db: database_id,
+        cookie: Cookie::SchemaVersion,
+        value: schema_version as i32 + 1,
+        p5: 0,
+    });
+    program.emit_insn(Insn::AddConstraint {
+        data: Box::new(AddConstraintData {
+            db: database_id,
+            namespace: namespace.id,
+            table: btree.name.as_str().to_owned(),
+            unique_sets: loaded.unique_sets,
+            foreign_keys: loaded.foreign_keys,
+            check_constraints: loaded.check_constraints,
+            automatic_index: automatic_index_data,
+        }),
+    });
+    Ok(())
+}
+
+/// The error of ALTER TABLE ADD CONSTRAINT UNIQUE on the columns of another
+/// UNIQUE or PRIMARY KEY constraint of the table. The PostgreSQL frontend
+/// reports it as 0A000.
+pub const REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED: &str = "a UNIQUE constraint with the columns of another UNIQUE or PRIMARY KEY constraint of the table is not supported";
+
+/// Creates the automatic index of the UNIQUE constraint `set` that ALTER
+/// TABLE adds to `table`, and fills it from the rows of the table. Two rows
+/// with the same key fail the statement. Returns the index, without its
+/// root page, and the name and root page register of the index.
+fn emit_unique_index_of_added_set(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    table: &BTreeTable,
+    set: &UniqueSet,
+    table_indexes: &[Arc<Index>],
+) -> Result<(Arc<Index>, AutomaticIndex)> {
+    if !table.has_rowid {
+        crate::bail_parse_error!(
+            "ALTER TABLE ADD CONSTRAINT UNIQUE on a WITHOUT ROWID table is not supported"
+        );
+    }
+    let schema = resolver.schema();
+    let mut columns = crate::alloc::Vec::try_with_capacity_ext(set.columns.len())?;
+    for key in &set.columns {
+        let Some((position, column)) = table.get_column(&key.name) else {
+            crate::bail_parse_error!("no such column: {}", key.name);
+        };
+        let ty = column_type(column, table.is_strict, schema);
+        key_collation(key.collation, &ty, schema)?;
+        // The automatic index is an index like the one of CREATE INDEX, so
+        // it takes the same columns.
+        check_index_key_column(column, &key.name, table, &resolver.catalog)?;
+        columns.try_push((position, key.sort_order))?;
+    }
+    // A load of the table text keeps only the first of two UNIQUE or
+    // PRIMARY KEY constraints with the same columns, so the second one would
+    // lose its index at the next load. Compare with the constraints as the
+    // load reads them: there, a PRIMARY KEY that its type makes the rowid is
+    // still a constraint.
+    let stored_table_name = resolver.mangle_name(namespace, table.name.as_str());
+    let loaded = resolver
+        .catalog
+        .dialect
+        .parse_table_sql(&table.to_sql_as(&stored_table_name), table.root_page)?;
+    if loaded
+        .unique_sets
+        .iter()
+        .any(|other| other.has_same_columns(set))
+    {
+        crate::bail_parse_error!("{REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED}");
+    }
+
+    // SQLite numbers the automatic indexes of a table from 1, in the order
+    // of its UNIQUE and PRIMARY KEY constraints. The new constraint is the
+    // last one, so its index gets the next number.
+    let mangled_table_name = resolver.mangle_name(namespace, &normalize_ident(table.name.as_str()));
+    let mut number = table_indexes
+        .iter()
+        .filter(|index| {
+            index
+                .name
+                .as_str()
+                .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
+        })
+        .count()
+        + 1;
+    let row_name = |number: usize| {
+        format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{stored_table_name}_{number}")
+    };
+    while resolver.with_schema(namespace.database_id, |s| {
+        s.get_object_type(namespace.id, &row_name(number)).is_some()
+    }) {
+        number += 1;
+    }
+
+    let root_reg = program.alloc_register();
+    program.emit_insn(Insn::CreateBtree {
+        db: namespace.database_id,
+        root: root_reg,
+        flags: CreateBTreeFlags::new_index(),
+    });
+    let index = Arc::new(Index::automatic_from_unique(
+        table,
+        (row_name(number), 0),
+        columns,
+        set.conflict_clause,
+        &set.columns,
+        set.constraint_name.clone(),
+    )?);
+    let index_cursor_id = program.alloc_cursor_index(None, &index)?;
+    emit_refill_index(
+        program,
+        resolver,
+        namespace,
+        &Arc::new(table.clone()),
+        &index,
+        index_cursor_id,
+        RegisterOrLiteral::Register(root_reg),
+        None,
+    )?;
+    Ok((
+        index,
+        AutomaticIndex {
+            name: format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{mangled_table_name}_{number}"),
+            root_reg,
+        },
+    ))
+}
+
 /// The CHECK constraints in `constraints`, the definition of `column`.
 fn column_checks(
     column: &Column,
@@ -2049,6 +2301,138 @@ enum VirtualColumnCheck {
     Kind(crate::types::ValueType),
     /// The value must store as the column's custom or array type does.
     Store,
+}
+
+/// Emits a loop over the rows of `table` that reads the columns of each row,
+/// computes its virtual generated columns, and then runs the bytecode that
+/// `body` emits. `body` gets the registers of the row's columns and the
+/// register of its rowid.
+fn emit_loop_over_table_rows(
+    program: &mut ProgramBuilder,
+    table: &Arc<BTreeTable>,
+    resolver: &Resolver,
+    database_id: usize,
+    body: impl FnOnce(&mut ProgramBuilder, &DmlColumnContext, usize) -> Result<()>,
+) -> Result<()> {
+    let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(table.clone()));
+    program.emit_insn(Insn::OpenRead {
+        cursor_id,
+        root_page: table.root_page,
+        db: database_id,
+    });
+
+    // Not `ProgramBuilder::cursor_loop`: it ends the loop at a NULL rowid,
+    // and a row of a WITHOUT ROWID table has no rowid.
+    let skip_label = program.allocate_label();
+    let loop_start = program.allocate_label();
+    program.emit_insn(Insn::Rewind {
+        cursor_id,
+        pc_if_empty: skip_label,
+    });
+    program.preassign_label_to_next_insn(loop_start);
+
+    let rowid_reg = program.alloc_register();
+    program.emit_insn(Insn::RowId {
+        cursor_id,
+        dest: rowid_reg,
+    });
+
+    let layout = table.column_layout()?;
+    let base_dest_reg = program.alloc_registers(layout.column_count());
+    for (idx, table_column) in table.columns().iter().enumerate() {
+        if table_column.is_virtual_generated() || table_column.is_rowid_alias() {
+            continue;
+        }
+        emit_stored_column(
+            program,
+            cursor_id,
+            idx,
+            layout.to_register(base_dest_reg, idx),
+            resolver,
+        )?;
+    }
+
+    let dml_ctx = DmlColumnContext::layout(
+        table.columns(),
+        base_dest_reg,
+        rowid_reg,
+        layout,
+        DmlRowForm::Stored,
+    );
+    compute_virtual_columns(
+        program,
+        &table.columns_topo_sort()?,
+        &dml_ctx,
+        resolver,
+        table,
+    )?;
+    body(program, &dml_ctx, rowid_reg)?;
+
+    program.emit_insn(Insn::Next {
+        cursor_id,
+        pc_if_next: loop_start,
+        fullscan: false,
+        is_index: false,
+    });
+
+    program.preassign_label_to_next_insn(skip_label);
+    Ok(())
+}
+
+/// Emits the CHECK constraints `checks` of `table` for the row whose columns
+/// `columns` has. A CHECK that fails halts the statement, as for an INSERT
+/// with ABORT.
+#[allow(clippy::too_many_arguments)]
+fn emit_check_of_row(
+    program: &mut ProgramBuilder,
+    checks: &[CheckConstraint],
+    table: &Arc<BTreeTable>,
+    columns: &DmlColumnContext,
+    rowid_reg: usize,
+    resolver: &Resolver,
+    connection: &Arc<crate::Connection>,
+    namespace: NamespaceRef,
+) -> Result<()> {
+    let joined_table = Table::BTree(table.clone());
+    let table_references = TableReferences::new(
+        vec![JoinedTable {
+            op: Operation::default_scan_for(&joined_table),
+            unmatched_right_rows_plan: None,
+            table: joined_table,
+            identifier: table.name.to_ascii_lowercase(),
+            has_alias: false,
+            internal_id: program.table_reference_counter.next(),
+            join_info: None,
+            col_used_mask: ColumnUsedMask::default(),
+            column_use_counts: Vec::new(),
+            expression_index_usages: Vec::new(),
+            namespace,
+            indexed: None,
+            plan_estimate: None,
+            row_filter: None,
+        }],
+        vec![],
+    );
+    let mut check_resolver = resolver.fork();
+    let skip_row_label = program.allocate_label();
+    let check_halt_on_error = program.constraint_halt_on_error(ast::ResolveType::Abort);
+    emit_check_constraints(
+        program,
+        checks,
+        &mut check_resolver,
+        table,
+        rowid_reg,
+        table
+            .columns()
+            .iter()
+            .enumerate()
+            .map(|(idx, col)| (col, columns.to_column_reg(idx))),
+        connection,
+        ast::ResolveType::Abort,
+        check_halt_on_error,
+        skip_row_label,
+        &table_references,
+    )
 }
 
 /// Whether the dialect's cast on assignment changes the DEFAULT of `column`
@@ -2161,22 +2545,27 @@ fn add_column_foreign_key(
     constraint: &ast::NamedColumnConstraint,
     supports_namespaces: bool,
 ) -> Result<()> {
-    let decl_order = table
-        .foreign_keys
-        .iter()
-        .map(|fk| fk.decl_order)
-        .max()
-        .map_or(0, |order| order + 1);
     let fk = ForeignKey::from_column_constraint(
         column_name,
         constraint,
-        decl_order,
+        next_foreign_key_decl_order(table),
         supports_namespaces,
         // ALTER TABLE does not check the referenced table and columns.
         ForeignKeyColumnCountCheck::WhenParsed,
     )?;
     table.foreign_keys.push(Arc::new(fk));
     Ok(())
+}
+
+/// The declaration order of a foreign key that ALTER TABLE adds to `table`.
+/// The new foreign key comes after the ones that the table has.
+fn next_foreign_key_decl_order(table: &BTreeTable) -> usize {
+    table
+        .foreign_keys
+        .iter()
+        .map(|fk| fk.decl_order)
+        .max()
+        .map_or(0, |order| order + 1)
 }
 
 /// Reject ALTER TABLE on a plain or materialized view with SQLite's messages
@@ -2209,6 +2598,11 @@ fn reject_alter_of_view(
         }
         ast::AlterTableBody::DropColumn(_) => {
             crate::bail_parse_error!("cannot drop column from view \"{view_name}\"")
+        }
+        // SQLite has no ADD CONSTRAINT. The message is the one that ENABLE
+        // ROW LEVEL SECURITY gives for a view.
+        ast::AlterTableBody::AddConstraint(_) => {
+            crate::bail_parse_error!("\"{view_name}\" is not a table")
         }
         // These are translated before this check runs.
         ast::AlterTableBody::OwnerTo { .. }

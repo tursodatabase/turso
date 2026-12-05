@@ -43,6 +43,12 @@ pub struct TranslateResult {
     pub postreqs: Vec<ast::Stmt>,
     /// The sequences of the serial columns of a CREATE TABLE statement.
     pub serial_sequences: Vec<SerialSequence>,
+    /// The name that the translation chose for the constraint that ALTER
+    /// TABLE ADD CONSTRAINT adds without a name, and the byte offset in the
+    /// statement text where the constraint starts. A statement is prepared
+    /// again from its text, and a new translation can choose another name,
+    /// so the text has to name the constraint.
+    pub chosen_constraint_name: Option<(usize, String)>,
 }
 
 /// The sequence of a serial column of a CREATE TABLE statement.
@@ -71,12 +77,31 @@ type ScalarFunctionCheck = Box<dyn Fn(&str) -> bool>;
 /// `pg_type` is 0.
 type TypeTakesNoModifierCheck = Box<dyn Fn(&str) -> bool>;
 
+/// What the schema of a table, by the schema's name if the statement gives
+/// one and the table's name, uses a name for.
+type ConstraintNameCheck = Box<dyn Fn(Option<&str>, &str, &str) -> NameUse>;
+
+/// What the schema of a table already uses a name for. ALTER TABLE ADD
+/// CONSTRAINT asks this to choose the name of a new constraint of the table,
+/// or to refuse the name that the statement gives.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NameUse {
+    /// A table, index, view or sequence of the schema has the name.
+    pub relation: bool,
+    /// A constraint of a table of the schema has the name.
+    pub constraint: bool,
+    /// A constraint of the table itself has the name.
+    pub constraint_of_table: bool,
+}
+
 /// Translates a PostgreSQL query into Turso's AST
 #[derive(Default)]
 pub struct PostgreSQLTranslator {
     translating_index: std::cell::Cell<bool>,
     /// Set while a CREATE TABLE or ALTER TABLE statement is being translated.
     translating_table_definition: std::cell::Cell<bool>,
+    /// `TranslateResult::chosen_constraint_name` of the translation.
+    chosen_constraint_name: std::cell::RefCell<Option<(usize, String)>>,
     /// None when nothing is known about the schema, as in tests.
     relation_name_is_taken: Option<RelationNameCheck>,
     /// None when nothing is known about the functions, as when a table
@@ -88,6 +113,10 @@ pub struct PostgreSQLTranslator {
     generation_expression_table: std::cell::RefCell<Option<String>>,
     /// Generated columns already present in the table, used for ADD COLUMN validation.
     existing_generated_columns: Vec<String>,
+    /// None when nothing is known about the schema, as in tests.
+    constraint_name_use: Option<ConstraintNameCheck>,
+    /// Whether a UNIQUE constraint that names a column twice is refused.
+    refuses_repeated_unique_column: bool,
 }
 
 impl PostgreSQLTranslator {
@@ -170,9 +199,32 @@ impl PostgreSQLTranslator {
         Ok(mapping)
     }
 
-    /// Translate an `ALTER TABLE ... ADD COLUMN` of a table with these generated columns.
+    /// Translate an `ALTER TABLE ... ADD COLUMN` or `ADD CONSTRAINT` of a
+    /// table with these generated columns.
     pub fn with_existing_generated_columns(mut self, columns: Vec<String>) -> Self {
         self.existing_generated_columns = columns;
+        self
+    }
+
+    /// A translator that chooses and checks the name of a constraint that
+    /// ALTER TABLE ADD CONSTRAINT adds, asking `name_use(schema, table,
+    /// name)` what the schema of the table uses `name` for.
+    pub fn with_constraint_name_check(
+        mut self,
+        name_use: impl Fn(Option<&str>, &str, &str) -> NameUse + 'static,
+    ) -> Self {
+        self.constraint_name_use = Some(Box::new(name_use));
+        self
+    }
+
+    /// A translator that refuses a UNIQUE constraint that names a column
+    /// twice, as PostgreSQL does.
+    ///
+    /// Only statements that a client sends are checked: a table that an
+    /// older version stored with such a constraint is translated again when
+    /// its schema loads, and has to keep loading.
+    pub fn with_repeated_unique_column_check(mut self) -> Self {
+        self.refuses_repeated_unique_column = true;
         self
     }
 
@@ -283,13 +335,7 @@ impl PostgreSQLTranslator {
 
         // CREATE TABLE is special: serial columns generate prerequisite CREATE SEQUENCE stmts
         if let NodeRef::CreateStmt(create) = &node.0 {
-            let translated = self.translate_create_table_with_prereqs(create)?;
-            return Ok(TranslateResult {
-                prereqs: translated.prereqs,
-                cmd: translated.cmd,
-                postreqs: translated.postreqs,
-                serial_sequences: translated.serial_sequences,
-            });
+            return self.translate_create_table_with_prereqs(create);
         }
 
         let cmd = match node.0 {
@@ -302,6 +348,7 @@ impl PostgreSQLTranslator {
             cmd,
             postreqs: vec![],
             serial_sequences: vec![],
+            chosen_constraint_name: self.chosen_constraint_name.take(),
         })
     }
 
@@ -565,24 +612,14 @@ impl PostgreSQLTranslator {
                             });
                         }
                         ConstrType::ConstrUnique => {
-                            let unique_cols = extract_key_columns(&constraint.keys)?;
                             table_constraints.push(ast::NamedTableConstraint {
                                 name: if constraint.conname.is_empty() {
                                     None
                                 } else {
                                     Some(exact_name(constraint.conname.clone()))
                                 },
-                                constraint: ast::TableConstraint::Unique {
-                                    columns: unique_cols
-                                        .into_iter()
-                                        .map(|c| ast::SortedColumn {
-                                            expr: Box::new(ast::Expr::Id(exact_name(c))),
-                                            order: None,
-                                            nulls: None,
-                                        })
-                                        .collect(),
-                                    conflict_clause: None,
-                                },
+                                constraint: self
+                                    .unique_constraint(&extract_key_columns(&constraint.keys)?)?,
                             });
                         }
                         ConstrType::ConstrForeign => {
@@ -692,6 +729,7 @@ impl PostgreSQLTranslator {
             cmd: ast::Cmd::Stmt(stmt),
             postreqs,
             serial_sequences,
+            chosen_constraint_name: None,
         })
     }
 
@@ -1445,20 +1483,16 @@ impl PostgreSQLTranslator {
                 ));
             }
             AlterTableType::AtAddConstraint => {
-                let error = ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
-                    "ALTER TABLE ADD CONSTRAINT is not supported",
-                );
-                let is_unique = matches!(
-                    cmd.def.as_ref().and_then(|def| def.node.as_ref()),
-                    Some(pg_query::protobuf::node::Node::Constraint(constraint))
-                        if constraint.contype == pg_query::protobuf::ConstrType::ConstrUnique as i32
-                );
-                return Err(if is_unique {
-                    error.with_hint("Use CREATE UNIQUE INDEX instead.")
-                } else {
-                    error
-                });
+                let Some(Node::Constraint(constraint)) =
+                    cmd.def.as_ref().and_then(|def| def.node.as_ref())
+                else {
+                    return Err(ParseError::internal_error(
+                        "ADD CONSTRAINT: expected Constraint",
+                    ));
+                };
+                ast::AlterTableBody::AddConstraint(
+                    self.translate_added_constraint(relation, constraint)?,
+                )
             }
             AlterTableType::AtEnableRowSecurity => ast::AlterTableBody::EnableRowSecurity,
             AlterTableType::AtDisableRowSecurity => ast::AlterTableBody::DisableRowSecurity,
@@ -1500,6 +1534,156 @@ impl PostgreSQLTranslator {
         };
 
         Ok(ast::Stmt::AlterTable(ast::AlterTable { name, body }))
+    }
+
+    /// Translates the constraint that `ALTER TABLE ... ADD CONSTRAINT` adds
+    /// to the table `relation`. Only UNIQUE, FOREIGN KEY and CHECK
+    /// constraints are supported.
+    fn translate_added_constraint(
+        &self,
+        relation: &pg_query::protobuf::RangeVar,
+        constraint: &pg_query::protobuf::Constraint,
+    ) -> Result<ast::NamedTableConstraint, ParseError> {
+        use pg_query::protobuf::ConstrType;
+
+        let contype = ConstrType::try_from(constraint.contype).unwrap_or(ConstrType::Undefined);
+        if !matches!(
+            contype,
+            ConstrType::ConstrUnique | ConstrType::ConstrForeign | ConstrType::ConstrCheck
+        ) {
+            return Err(ParseError::not_supported(format!(
+                "ALTER TABLE ADD {}",
+                constr_type_name(contype)
+            )));
+        }
+        reject_constraint_attributes(constraint)?;
+        let mut foreign_key_columns = Vec::new();
+        let (table_constraint, columns, label) = match contype {
+            ConstrType::ConstrUnique => {
+                let columns = extract_key_columns(&constraint.keys)?;
+                (
+                    self.unique_constraint(&columns)?,
+                    Some(columns.join("_")),
+                    "key",
+                )
+            }
+            ConstrType::ConstrForeign => {
+                let fk = extract_foreign_key(constraint)?;
+                foreign_key_columns = extract_key_columns(&constraint.fk_attrs)?;
+                let named = self.pg_fk_to_table_constraint(&fk, &constraint.fk_attrs)?;
+                (
+                    named.constraint,
+                    Some(foreign_key_columns.join("_")),
+                    "fkey",
+                )
+            }
+            ConstrType::ConstrCheck => {
+                let raw_expr = constraint
+                    .raw_expr
+                    .as_ref()
+                    .ok_or_else(|| ParseError::internal_error("CHECK missing expression"))?;
+                let check = ast::TableConstraint::Check {
+                    expr: Box::new(self.translate_expr(raw_expr)?),
+                    source: None,
+                };
+                (check, check_constraint_column(constraint), "check")
+            }
+            other => unreachable!("ADD CONSTRAINT {other:?} was refused above"),
+        };
+        let name =
+            self.added_constraint_name(relation, constraint, contype, columns.as_deref(), label)?;
+        // A foreign key action cannot write to a generated column, as in
+        // CREATE TABLE. PostgreSQL checks this after the name.
+        if foreign_key_columns
+            .iter()
+            .any(|column| self.existing_generated_columns.contains(column))
+        {
+            reject_foreign_key_actions_on_generated_column(constraint)?;
+        }
+        if constraint.conname.is_empty() {
+            *self.chosen_constraint_name.borrow_mut() =
+                Some((constraint.location as usize, name.clone()));
+        }
+        Ok(ast::NamedTableConstraint {
+            name: Some(exact_name(name)),
+            constraint: table_constraint,
+        })
+    }
+
+    /// The engine's UNIQUE table constraint on `columns`. As in PostgreSQL, a
+    /// column that the list names twice is an error, if this translator
+    /// refuses it (see `with_repeated_unique_column_check`).
+    fn unique_constraint(&self, columns: &[String]) -> Result<ast::TableConstraint, ParseError> {
+        if self.refuses_repeated_unique_column {
+            for (position, column) in columns.iter().enumerate() {
+                if columns[..position]
+                    .iter()
+                    .any(|earlier| earlier.eq_ignore_ascii_case(column))
+                {
+                    return Err(ParseError::sqlstate(
+                        SQLSTATE_DUPLICATE_COLUMN,
+                        format!("column \"{column}\" appears twice in unique constraint"),
+                    ));
+                }
+            }
+        }
+        Ok(ast::TableConstraint::Unique {
+            columns: columns
+                .iter()
+                .map(|column| ast::SortedColumn {
+                    expr: Box::new(ast::Expr::Id(exact_name(column.as_str()))),
+                    order: None,
+                    nulls: None,
+                })
+                .collect(),
+            conflict_clause: None,
+        })
+    }
+
+    /// The name of the constraint of type `contype` that ALTER TABLE ADD
+    /// CONSTRAINT adds to the table `relation`: the name that the statement
+    /// gives, or else PostgreSQL's `<table>_<columns>_<label>` with the first
+    /// number that makes the name unused in the schema. A UNIQUE constraint
+    /// gives its name to its index, so the name must not be the name of a
+    /// relation either.
+    fn added_constraint_name(
+        &self,
+        relation: &pg_query::protobuf::RangeVar,
+        constraint: &pg_query::protobuf::Constraint,
+        contype: pg_query::protobuf::ConstrType,
+        columns: Option<&str>,
+        label: &str,
+    ) -> Result<String, ParseError> {
+        use pg_query::protobuf::ConstrType;
+
+        let schema = (!relation.schemaname.is_empty()).then_some(relation.schemaname.as_str());
+        let table = bare_table_name(&relation.relname);
+        let name_use = |name: &str| {
+            self.constraint_name_use
+                .as_ref()
+                .map_or_else(NameUse::default, |name_use| {
+                    name_use(schema, &relation.relname, name)
+                })
+        };
+        if constraint.conname.is_empty() {
+            let is_index = contype == ConstrType::ConstrUnique;
+            return available_object_name(table, columns, label, |name| {
+                let name_use = name_use(name);
+                Ok(name_use.constraint || (is_index && name_use.relation))
+            });
+        }
+        let name = &constraint.conname;
+        // PostgreSQL checks the name of a foreign key before its parent
+        // table. It checks the name of a UNIQUE or CHECK constraint after
+        // the columns and the expression, so the PostgreSQL catalog checks
+        // that name when the engine adds the constraint.
+        if contype == ConstrType::ConstrForeign && name_use(name).constraint_of_table {
+            return Err(ParseError::sqlstate(
+                SQLSTATE_DUPLICATE_OBJECT,
+                format!("constraint \"{name}\" for relation \"{table}\" already exists"),
+            ));
+        }
+        Ok(name.clone())
     }
 
     /// Translates the `OWNER TO` subcommand of `ALTER TABLE`, `ALTER VIEW`,
@@ -6754,6 +6938,24 @@ fn pg_check_constraint_name(
     if !constraint.conname.is_empty() {
         return exact_name(constraint.conname.clone());
     }
+    let table_name = bare_table_name(table_name);
+    let base = match check_constraint_column(constraint) {
+        Some(column) => format!("{table_name}_{column}_check"),
+        None => format!("{table_name}_check"),
+    };
+    let mut name = base.clone();
+    let mut suffix = 1;
+    while !used_names.insert(name.clone()) {
+        name = format!("{base}{suffix}");
+        suffix += 1;
+    }
+    exact_name(name)
+}
+
+/// The column that the expression of CHECK constraint `constraint` names,
+/// when it names exactly one. PostgreSQL names an unnamed CHECK constraint
+/// after that column.
+fn check_constraint_column(constraint: &pg_query::protobuf::Constraint) -> Option<String> {
     let mut columns = Vec::new();
     if let Some(node) = constraint
         .raw_expr
@@ -6770,19 +6972,11 @@ fn pg_check_constraint_name(
             }
         }
     }
-    let table_name = bare_table_name(table_name);
-    let base = if let [column] = columns.as_slice() {
-        format!("{table_name}_{column}_check")
+    if columns.len() == 1 {
+        columns.pop()
     } else {
-        format!("{table_name}_check")
-    };
-    let mut name = base.clone();
-    let mut suffix = 1;
-    while !used_names.insert(name.clone()) {
-        name = format!("{base}{suffix}");
-        suffix += 1;
+        None
     }
-    exact_name(name)
 }
 
 fn join_keeps_unmatched_right_rows(join: &ast::JoinedSelectTable) -> bool {
@@ -10996,6 +11190,7 @@ fn constr_type_name(contype: pg_query::protobuf::ConstrType) -> String {
         ConstrType::ConstrCheck => "CHECK".into(),
         ConstrType::ConstrForeign => "REFERENCES".into(),
         ConstrType::ConstrPrimary => "PRIMARY KEY".into(),
+        ConstrType::ConstrNotnull => "NOT NULL".into(),
         other => {
             let debug = format!("{other:?}");
             debug
@@ -14791,6 +14986,139 @@ mod tests {
         assert_not_supported("ALTER TABLE t DROP COLUMN IF EXISTS a", "IF [NOT] EXISTS");
         assert_not_supported("ALTER TABLE t DROP COLUMN a CASCADE", "CASCADE");
         assert_translates("ALTER TABLE t DROP COLUMN a RESTRICT");
+    }
+
+    #[test]
+    fn fail_closed_alter_table_add_constraint() {
+        assert_not_supported("ALTER TABLE t ADD PRIMARY KEY (a)", "PRIMARY KEY");
+        assert_not_supported(
+            "ALTER TABLE t ADD CONSTRAINT c EXCLUDE USING btree (a WITH =)",
+            "EXCLUDE",
+        );
+        assert_not_supported("ALTER TABLE t ADD CONSTRAINT c NOT NULL a", "NOT NULL");
+        assert_not_supported("ALTER TABLE t ADD CHECK (a > 0) NOT VALID", "NOT VALID");
+        assert_not_supported(
+            "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES p (id) NOT VALID",
+            "NOT VALID",
+        );
+        assert_not_supported(
+            "ALTER TABLE t ADD CONSTRAINT c UNIQUE USING INDEX i",
+            "USING INDEX",
+        );
+        assert_translates("ALTER TABLE ONLY t ADD CONSTRAINT c UNIQUE (a)");
+        assert_translates("ALTER TABLE t ADD CHECK (a > 0)");
+        assert_translates("ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES p (id)");
+    }
+
+    #[test]
+    fn alter_table_add_constraint_without_a_name_gets_the_postgresql_name() {
+        let unused = |_: &str| NameUse::default();
+        assert_eq!(
+            name_of_added_constraint("ALTER TABLE t ADD UNIQUE (a, b)", unused),
+            Ok("t_a_b_key".to_owned())
+        );
+        assert_eq!(
+            name_of_added_constraint("ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES p", unused),
+            Ok("t_a_fkey".to_owned())
+        );
+        assert_eq!(
+            name_of_added_constraint("ALTER TABLE t ADD CHECK (a > 0)", unused),
+            Ok("t_a_check".to_owned())
+        );
+        assert_eq!(
+            name_of_added_constraint("ALTER TABLE t ADD CHECK (a > b)", unused),
+            Ok("t_check".to_owned())
+        );
+        // The index of a UNIQUE constraint gets the name of the constraint,
+        // so the name of a relation is not available for a UNIQUE
+        // constraint. It is available for a CHECK constraint.
+        let relations = |name: &str| NameUse {
+            relation: name == "t_a_key" || name == "t_a_check",
+            ..NameUse::default()
+        };
+        assert_eq!(
+            name_of_added_constraint("ALTER TABLE t ADD UNIQUE (a)", relations),
+            Ok("t_a_key1".to_owned())
+        );
+        assert_eq!(
+            name_of_added_constraint("ALTER TABLE t ADD CHECK (a > 0)", relations),
+            Ok("t_a_check".to_owned())
+        );
+        let constraints = |name: &str| NameUse {
+            constraint: name == "t_a_check" || name == "t_a_check1",
+            ..NameUse::default()
+        };
+        assert_eq!(
+            name_of_added_constraint("ALTER TABLE t ADD CHECK (a > 0)", constraints),
+            Ok("t_a_check2".to_owned())
+        );
+    }
+
+    #[test]
+    fn alter_table_add_constraint_refuses_a_foreign_key_name_in_use() {
+        let foreign_key = "ALTER TABLE t ADD CONSTRAINT x FOREIGN KEY (a) REFERENCES p";
+        // A constraint of another table can have the name of a foreign key,
+        // but a constraint of the table itself cannot.
+        let other_table = |_: &str| NameUse {
+            constraint: true,
+            ..NameUse::default()
+        };
+        assert_eq!(
+            name_of_added_constraint(foreign_key, other_table),
+            Ok("x".to_owned())
+        );
+        let same_table = |_: &str| NameUse {
+            relation: true,
+            constraint: true,
+            constraint_of_table: true,
+        };
+        assert_eq!(
+            name_of_added_constraint(foreign_key, same_table),
+            Err(format!(
+                "{SQLSTATE_DUPLICATE_OBJECT}: constraint \"x\" for relation \"t\" already exists"
+            ))
+        );
+        // PostgreSQL checks the name of a UNIQUE or CHECK constraint after
+        // its columns and expression, which the engine checks. So the
+        // translator keeps that name, and the catalog checks it.
+        assert_eq!(
+            name_of_added_constraint("ALTER TABLE t ADD CONSTRAINT x UNIQUE (a)", same_table),
+            Ok("x".to_owned())
+        );
+        assert_eq!(
+            name_of_added_constraint("ALTER TABLE t ADD CONSTRAINT x CHECK (a > 0)", same_table),
+            Ok("x".to_owned())
+        );
+    }
+
+    /// The name of the constraint that `sql`, an ALTER TABLE ADD CONSTRAINT
+    /// statement, adds when the schema uses each name as `name_use` says, or
+    /// the SQLSTATE and the message of the error.
+    fn name_of_added_constraint(
+        sql: &str,
+        name_use: impl Fn(&str) -> NameUse + 'static,
+    ) -> Result<String, String> {
+        let parsed = crate::parse(sql).unwrap();
+        let translated = PostgreSQLTranslator::new()
+            .with_constraint_name_check(move |_, _, name| name_use(name))
+            .translate_with_prereqs(&parsed)
+            .map_err(|err| match err {
+                ParseError::Sqlstate {
+                    sqlstate, message, ..
+                } => format!("{sqlstate}: {message}"),
+                other => panic!("{sql}: an error without a SQLSTATE: {other}"),
+            })?;
+        match translated.cmd {
+            ast::Cmd::Stmt(ast::Stmt::AlterTable(ast::AlterTable {
+                body: ast::AlterTableBody::AddConstraint(constraint),
+                ..
+            })) => Ok(constraint
+                .name
+                .expect("the translator names each constraint that it adds")
+                .as_str()
+                .to_owned()),
+            other => panic!("{sql}: {other:?}"),
+        }
     }
 
     #[test]

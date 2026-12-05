@@ -1,0 +1,824 @@
+# ALTER TABLE ... ADD CONSTRAINT of a UNIQUE, FOREIGN KEY or CHECK
+# constraint through the PostgreSQL frontend: the names that PostgreSQL
+# gives, the rows of pg_constraint, the check of the rows that the table
+# has, and the check of later writes.
+#
+# A PostgreSQL session of tursopg checks foreign keys only when they are on
+# (gap D-01), so the tests here do not write rows that a new foreign key
+# checks. The tests of those rows are in
+# tests/integration/postgres/cross_schema_foreign_keys/schema_changes.rs.
+
+@database :memory:
+
+setup items {
+    CREATE TABLE items (id int PRIMARY KEY, code text, qty int);
+    INSERT INTO items VALUES (1, 'a', 5), (2, 'b', 7);
+}
+
+setup owners_and_pets {
+    CREATE TABLE owners (id int PRIMARY KEY, email text UNIQUE, nick text);
+    CREATE TABLE pets (id int PRIMARY KEY, owner_id int, owner_email text);
+}
+
+setup columns_of_many_types {
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE DOMAIN dmood AS mood;
+    CREATE DOMAIN dint AS int;
+    CREATE DOMAIN dbool AS boolean;
+    CREATE TABLE f (id int, bo boolean, m mood, dm dmood, di dint, db dbool, ia int[], ta text[]);
+    INSERT INTO f VALUES (1, true, 'ok', 'ok', 1, true, '{1}', '{a}');
+}
+
+setup generated_key {
+    CREATE TABLE p (id int PRIMARY KEY);
+    INSERT INTO p VALUES (10), (20);
+    CREATE TABLE w (id int PRIMARY KEY, a int, g int GENERATED ALWAYS AS (a * 10) STORED);
+    INSERT INTO w (id, a) VALUES (1, 1), (2, 2);
+}
+
+@setup items
+test add-unique-with-a-name {
+    ALTER TABLE items ADD CONSTRAINT items_code_uniq UNIQUE (code);
+    SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 'items'::regclass AND contype <> 'n' ORDER BY conname;
+}
+expect {
+    items_code_uniq|u|UNIQUE (code)
+    items_pkey|p|PRIMARY KEY (id)
+}
+
+@setup items
+test add-unique-without-a-name {
+    ALTER TABLE ONLY items ADD UNIQUE (code);
+    ALTER TABLE items ADD UNIQUE (code, qty);
+    SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 'items'::regclass AND contype = 'u' ORDER BY conname;
+}
+expect {
+    items_code_key|UNIQUE (code)
+    items_code_qty_key|UNIQUE (code, qty)
+}
+
+@setup items
+test add-unique-gives-its-index-the-name-of-the-constraint {
+    ALTER TABLE items ADD CONSTRAINT items_code_uniq UNIQUE (code);
+    SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'items' ORDER BY indexname;
+}
+expect {
+    items_code_uniq|CREATE UNIQUE INDEX items_code_uniq ON public.items USING btree (code)
+    items_pkey|CREATE UNIQUE INDEX items_pkey ON public.items USING btree (id)
+}
+
+@setup items
+test add-unique-without-a-name-skips-the-name-of-an-index {
+    CREATE INDEX items_code_key ON items (qty);
+    ALTER TABLE items ADD UNIQUE (code);
+    SELECT conname FROM pg_constraint WHERE conrelid = 'items'::regclass AND contype = 'u';
+}
+expect {
+    items_code_key1
+}
+
+@setup items
+test add-unique-without-a-name-skips-the-name-of-a-constraint {
+    ALTER TABLE items ADD CONSTRAINT items_code_key CHECK (qty > 0);
+    ALTER TABLE items ADD UNIQUE (code);
+    SELECT conname, contype FROM pg_constraint
+    WHERE conrelid = 'items'::regclass AND contype IN ('c', 'u') ORDER BY conname;
+}
+expect {
+    items_code_key|c
+    items_code_key1|u
+}
+
+test add-unique-without-a-name-in-two-schemas {
+    CREATE SCHEMA s1;
+    CREATE TABLE items (id int, code text);
+    CREATE TABLE s1.items (id int, code text);
+    ALTER TABLE items ADD UNIQUE (code);
+    ALTER TABLE s1.items ADD UNIQUE (code);
+    SELECT n.nspname, c.conname FROM pg_constraint c
+    JOIN pg_namespace n ON n.oid = c.connamespace
+    WHERE c.contype = 'u' AND n.nspname IN ('public', 's1') ORDER BY n.nspname;
+}
+expect {
+    public|items_code_key
+    s1|items_code_key
+}
+
+@setup items
+test add-unique-rejects-a-duplicate-insert {
+    ALTER TABLE items ADD UNIQUE (code);
+    INSERT INTO items VALUES (3, 'a', 9);
+}
+@sqlstate 23505
+expect error {duplicate key value violates unique constraint "items_code_key"}
+
+@setup items
+test add-unique-accepts-two-nulls {
+    ALTER TABLE items ADD UNIQUE (code);
+    INSERT INTO items VALUES (3, NULL, 1), (4, NULL, 2);
+    SELECT count(*) FROM items WHERE code IS NULL;
+}
+expect {
+    2
+}
+
+@setup items
+test add-unique-is-a-target-of-on-conflict {
+    ALTER TABLE items ADD UNIQUE (code);
+    INSERT INTO items VALUES (3, 'a', 9) ON CONFLICT (code) DO UPDATE SET qty = excluded.qty;
+    SELECT id, code, qty FROM items ORDER BY id;
+}
+expect {
+    1|a|9
+    2|b|7
+}
+
+@setup items
+test add-unique-over-duplicate-rows-fails {
+    INSERT INTO items VALUES (3, 'a', 9);
+    ALTER TABLE items ADD UNIQUE (code);
+}
+@sqlstate 23505
+expect error {could not create unique index "items_code_key"}
+
+@setup items
+test add-unique-over-rows-with-two-nulls {
+    INSERT INTO items VALUES (3, NULL, 9), (4, NULL, 9);
+    ALTER TABLE items ADD UNIQUE (code);
+    SELECT conname FROM pg_constraint WHERE conrelid = 'items'::regclass AND contype = 'u';
+}
+expect {
+    items_code_key
+}
+
+@setup items
+test add-unique-with-a-missing-column {
+    ALTER TABLE items ADD UNIQUE (zz);
+}
+@sqlstate 42703
+expect error {column "zz" named in key does not exist}
+@sqlstate 42703
+expect @tursopg error {no such column: zz}
+
+@setup items
+test add-unique-with-a-column-named-twice {
+    ALTER TABLE items ADD UNIQUE (code, code);
+}
+@sqlstate 42701
+expect error {column "code" appears twice in unique constraint}
+
+@setup items
+test add-unique-with-the-name-of-a-relation {
+    ALTER TABLE items ADD CONSTRAINT items UNIQUE (code);
+}
+@sqlstate 42P07
+expect error {relation "items" already exists}
+
+test add-unique-with-the-name-of-an-index-of-another-table {
+    CREATE TABLE a (n int CONSTRAINT a_n_key UNIQUE);
+    CREATE TABLE b (n int);
+    ALTER TABLE b ADD CONSTRAINT a_n_key UNIQUE (n);
+}
+@sqlstate 42P07
+expect error {relation "a_n_key" already exists}
+
+# PostgreSQL checks the columns of a UNIQUE constraint and their types before
+# its name.
+@setup items
+test add-unique-with-the-name-of-a-relation-and-a-missing-column {
+    ALTER TABLE items ADD CONSTRAINT items UNIQUE (zz);
+}
+@sqlstate 42703
+expect error {column "zz" named in key does not exist}
+@sqlstate 42703
+expect @tursopg error {no such column: zz}
+
+test add-unique-with-the-name-of-a-relation-and-a-json-column {
+    CREATE TABLE docs (id int, body json);
+    ALTER TABLE docs ADD CONSTRAINT docs UNIQUE (body);
+}
+@sqlstate 42704
+expect error {data type json has no default operator class for access method "btree"}
+
+@setup items
+test add-unique-with-the-name-of-a-constraint-and-a-missing-column {
+    ALTER TABLE items ADD CONSTRAINT items_pkey UNIQUE (zz);
+}
+@sqlstate 42703
+expect error {column "zz" named in key does not exist}
+@sqlstate 42703
+expect @tursopg error {no such column: zz}
+
+@setup items
+test add-unique-with-the-name-of-a-relation-over-duplicate-rows {
+    INSERT INTO items VALUES (3, 'a', 1);
+    ALTER TABLE items ADD CONSTRAINT items UNIQUE (code);
+}
+@sqlstate 42P07
+expect error {relation "items" already exists}
+
+test add-unique-of-a-json-column {
+    CREATE TABLE docs (id int, body json);
+    ALTER TABLE docs ADD UNIQUE (id, body);
+}
+@sqlstate 42704
+expect error {data type json has no default operator class for access method "btree"}
+
+test add-unique-of-a-column-of-a-domain-over-json {
+    CREATE DOMAIN document AS json;
+    CREATE TABLE docs (body document);
+    ALTER TABLE docs ADD UNIQUE (body);
+}
+@sqlstate 42704
+expect error {data type document has no default operator class for access method "btree"}
+
+# An array of json has a btree operator class. ADD UNIQUE on jsonb is a
+# known gap, in gaps/jsonb-order.sqltest.
+test add-unique-of-a-json-array-column {
+    CREATE TABLE docs (bodies json[]);
+    ALTER TABLE docs ADD UNIQUE (bodies);
+    SELECT conname FROM pg_constraint WHERE conrelid = 'docs'::regclass ORDER BY conname;
+}
+expect {
+    docs_bodies_key
+}
+
+@setup items
+test add-check-with-a-name {
+    ALTER TABLE items ADD CONSTRAINT qty_positive CHECK (qty > 0);
+    SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 'items'::regclass AND contype = 'c';
+}
+expect {
+    qty_positive|c|CHECK ((qty > 0))
+}
+
+@setup items
+test add-check-without-a-name {
+    ALTER TABLE items ADD CHECK (qty > 0);
+    ALTER TABLE items ADD CHECK (qty < 100);
+    ALTER TABLE items ADD CHECK (id > 0 AND code <> '');
+    ALTER TABLE items ADD CHECK (true);
+    SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 'items'::regclass AND contype = 'c' ORDER BY conname;
+}
+expect {
+    items_check|CHECK (((id > 0) AND (code <> ''::text)))
+    items_check1|CHECK (true)
+    items_qty_check|CHECK ((qty > 0))
+    items_qty_check1|CHECK ((qty < 100))
+}
+
+test add-check-without-a-name-skips-a-name-of-another-table-of-the-schema {
+    CREATE TABLE a (n int CONSTRAINT b_n_check CHECK (n > 0));
+    CREATE TABLE b (n int);
+    ALTER TABLE b ADD CHECK (n > 0);
+    SELECT c.relname, k.conname FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid
+    WHERE k.contype = 'c' AND c.relname IN ('a', 'b') ORDER BY c.relname;
+}
+expect {
+    a|b_n_check
+    b|b_n_check1
+}
+
+test add-check-with-the-name-of-a-constraint-of-another-table {
+    CREATE TABLE a (n int CONSTRAINT n_positive CHECK (n > 0));
+    CREATE TABLE b (n int);
+    ALTER TABLE b ADD CONSTRAINT n_positive CHECK (n > 0);
+    SELECT c.relname, k.conname FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid
+    WHERE k.conname = 'n_positive' ORDER BY c.relname;
+}
+expect {
+    a|n_positive
+    b|n_positive
+}
+
+@setup items
+test add-check-rejects-an-insert {
+    ALTER TABLE items ADD CONSTRAINT qty_positive CHECK (qty > 0);
+    INSERT INTO items VALUES (3, 'c', 0);
+}
+@sqlstate 23514
+expect error {new row for relation "items" violates check constraint "qty_positive"}
+
+@setup items
+test add-check-rejects-an-update {
+    ALTER TABLE items ADD CHECK (qty > 0);
+    UPDATE items SET qty = -1 WHERE id = 2;
+}
+@sqlstate 23514
+expect error {new row for relation "items" violates check constraint "items_qty_check"}
+
+@setup items
+test add-check-accepts-null {
+    INSERT INTO items VALUES (3, 'c', NULL);
+    ALTER TABLE items ADD CHECK (qty > 0);
+    INSERT INTO items VALUES (4, 'd', NULL);
+    SELECT count(*) FROM items WHERE qty IS NULL;
+}
+expect {
+    2
+}
+
+@setup items
+test add-check-over-a-row-that-violates-it-fails {
+    ALTER TABLE items ADD CHECK (qty > 5);
+}
+@sqlstate 23514
+expect error {check constraint "items_qty_check" of relation "items" is violated by some row}
+
+# As in CREATE TABLE, the types of the operands of a comparison choose its
+# operator, so a CHECK can compare values of two types.
+test add-check-that-compares-a-numeric-with-an-integer {
+    CREATE TABLE prices (price numeric);
+    INSERT INTO prices VALUES (2.5);
+    ALTER TABLE prices ADD CHECK (price > 0);
+    INSERT INTO prices VALUES (-1);
+}
+@sqlstate 23514
+expect error {new row for relation "prices" violates check constraint "prices_price_check"}
+
+test add-check-that-compares-a-jsonb-with-a-string-constant {
+    CREATE TABLE docs (data jsonb);
+    INSERT INTO docs VALUES ('{"a":1,"b":2}');
+    ALTER TABLE docs ADD CHECK (data - 'a' <> '{}');
+    INSERT INTO docs VALUES ('{"a":1}');
+}
+@sqlstate 23514
+expect error {new row for relation "docs" violates check constraint "docs_data_check"}
+
+@setup items
+test add-check-with-a-missing-column {
+    ALTER TABLE items ADD CHECK (zz > 0);
+}
+@sqlstate 42703
+expect error {}
+
+@setup items
+test add-check-of-a-text-value {
+    ALTER TABLE items ADD CHECK (code);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type text}
+
+@setup items
+test add-check-of-an-integer-value {
+    ALTER TABLE items ADD CHECK (qty + 1);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type integer}
+
+@setup items
+test add-check-of-a-case-of-string-constants {
+    ALTER TABLE items ADD CHECK (CASE WHEN qty > 0 THEN 'yes' ELSE 'no' END);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type text}
+
+@setup items
+test add-check-of-a-coalesce-of-nulls {
+    ALTER TABLE items ADD CHECK (coalesce(NULL, NULL));
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type text}
+
+@setup items
+test add-check-of-a-string-constant-that-is-not-a-boolean {
+    ALTER TABLE items ADD CHECK ('abc');
+}
+@sqlstate 22P02
+expect error {invalid input syntax for type boolean: "abc"}
+
+@setup columns_of_many_types
+test add-check-of-an-enum-value {
+    ALTER TABLE f ADD CHECK (m);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type mood}
+
+@setup columns_of_many_types
+test add-check-of-an-enum-constant {
+    ALTER TABLE f ADD CHECK ('sad'::mood);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type mood}
+
+@setup columns_of_many_types
+test add-check-of-a-case-of-enum-values {
+    ALTER TABLE f ADD CHECK (CASE WHEN bo THEN m END);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type mood}
+
+@setup columns_of_many_types
+test add-check-of-a-domain-over-an-enum {
+    ALTER TABLE f ADD CHECK (dm);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type dmood}
+
+@setup columns_of_many_types
+test add-check-of-a-domain-over-an-integer {
+    ALTER TABLE f ADD CHECK (di);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type dint}
+
+@setup columns_of_many_types
+test add-check-of-a-domain-over-boolean {
+    ALTER TABLE f ADD CONSTRAINT f_db CHECK (db);
+    ALTER TABLE f ADD CONSTRAINT f_not_db CHECK (NOT db OR bo AND db);
+    SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 'f'::regclass AND contype = 'c' ORDER BY conname;
+}
+expect {
+    f_db|CHECK (db)
+    f_not_db|CHECK (((NOT db) OR (bo AND db)))
+}
+
+@setup columns_of_many_types
+test add-check-of-an-integer-array {
+    ALTER TABLE f ADD CHECK (ia);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type integer\[\]}
+
+@setup columns_of_many_types
+test add-check-of-a-text-array {
+    ALTER TABLE f ADD CHECK (ta);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type text\[\]}
+
+@setup columns_of_many_types
+test add-check-of-an-array-constructor {
+    ALTER TABLE f ADD CHECK (ARRAY[1, 2]);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type integer\[\]}
+
+@setup columns_of_many_types
+test add-check-with-an-integer-argument-of-not {
+    ALTER TABLE f ADD CHECK (NOT id);
+}
+@sqlstate 42804
+expect error {argument of NOT must be type boolean, not type integer}
+
+@setup columns_of_many_types
+test add-check-with-an-integer-argument-of-and {
+    ALTER TABLE f ADD CHECK (id AND bo);
+}
+@sqlstate 42804
+expect error {argument of AND must be type boolean, not type integer}
+
+@setup columns_of_many_types
+test add-check-with-an-enum-argument-of-or {
+    ALTER TABLE f ADD CHECK (bo OR m);
+}
+@sqlstate 42804
+expect error {argument of OR must be type boolean, not type mood}
+
+@setup columns_of_many_types
+test add-check-with-a-domain-argument-of-not {
+    ALTER TABLE f ADD CHECK (bo AND NOT dm);
+}
+@sqlstate 42804
+expect error {argument of NOT must be type boolean, not type dmood}
+
+@setup columns_of_many_types
+test add-check-with-an-array-argument-of-and {
+    ALTER TABLE f ADD CHECK ((id > 0) AND (ia));
+}
+@sqlstate 42804
+expect error {argument of AND must be type boolean, not type integer\[\]}
+
+# PostgreSQL checks the arguments of an inner operator before those of the
+# outer one, and the arguments from left to right.
+@setup columns_of_many_types
+test add-check-checks-the-arguments-of-an-inner-and-first {
+    ALTER TABLE f ADD CHECK (NOT (id AND bo));
+}
+@sqlstate 42804
+expect error {argument of AND must be type boolean, not type integer}
+
+@setup columns_of_many_types
+test add-check-checks-the-arguments-from-left-to-right {
+    ALTER TABLE f ADD CHECK (id AND 'x');
+}
+@sqlstate 42804
+expect error {argument of AND must be type boolean, not type integer}
+
+@setup columns_of_many_types
+test add-check-with-a-string-constant-argument-that-is-not-a-boolean {
+    ALTER TABLE f ADD CHECK (NOT 'x');
+}
+@sqlstate 22P02
+expect error {invalid input syntax for type boolean: "x"}
+
+@setup columns_of_many_types
+test add-check-with-null-arguments {
+    ALTER TABLE f ADD CONSTRAINT f_not_null CHECK (NOT NULL);
+    ALTER TABLE f ADD CONSTRAINT f_bo_and_null CHECK (bo AND NULL);
+    SELECT conname FROM pg_constraint WHERE conrelid = 'f'::regclass AND contype = 'c' ORDER BY conname;
+}
+expect {
+    f_bo_and_null
+    f_not_null
+}
+
+@setup items
+test add-check-of-null {
+    ALTER TABLE items ADD CHECK (NULL);
+    INSERT INTO items VALUES (3, 'c', 1);
+    SELECT count(*) FROM items;
+}
+expect {
+    3
+}
+
+@setup items
+test add-check-with-the-name-of-another-constraint-of-the-table {
+    ALTER TABLE items ADD CONSTRAINT items_pkey CHECK (qty > 0);
+}
+@sqlstate 42710
+expect error {constraint "items_pkey" for relation "items" already exists}
+
+# PostgreSQL reads the expression of a CHECK constraint before it checks the
+# name, and checks the rows after the name.
+@setup items
+test add-check-with-the-name-of-another-constraint-and-a-missing-column {
+    ALTER TABLE items ADD CONSTRAINT items_pkey CHECK (zz > 0);
+}
+@sqlstate 42703
+expect error {column "zz" does not exist}
+@sqlstate 42703
+expect @tursopg error {no such column: zz}
+
+@setup items
+test add-check-with-the-name-of-another-constraint-that-is-not-boolean {
+    ALTER TABLE items ADD CONSTRAINT items_pkey CHECK (qty);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type integer}
+
+@setup items
+test add-check-with-the-name-of-another-constraint-and-a-string-constant-that-is-not-a-boolean {
+    ALTER TABLE items ADD CONSTRAINT items_pkey CHECK ('abc');
+}
+@sqlstate 22P02
+expect error {invalid input syntax for type boolean: "abc"}
+
+@setup items
+test add-check-with-the-name-of-another-constraint-over-a-row-that-violates-it {
+    ALTER TABLE items ADD CONSTRAINT items_pkey CHECK (qty > 6);
+}
+@sqlstate 42710
+expect error {constraint "items_pkey" for relation "items" already exists}
+
+@setup owners_and_pets
+test add-foreign-key-without-a-name {
+    ALTER TABLE pets ADD FOREIGN KEY (owner_id) REFERENCES owners;
+    ALTER TABLE pets ADD FOREIGN KEY (owner_email) REFERENCES owners (email) ON DELETE SET NULL;
+    SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 'pets'::regclass AND contype = 'f' ORDER BY conname;
+}
+expect {
+    pets_owner_email_fkey|FOREIGN KEY (owner_email) REFERENCES owners(email) ON DELETE SET NULL
+    pets_owner_id_fkey|FOREIGN KEY (owner_id) REFERENCES owners(id)
+}
+
+@setup owners_and_pets
+test add-foreign-key-of-two-columns-without-a-name {
+    ALTER TABLE owners ADD UNIQUE (id, email);
+    ALTER TABLE pets ADD FOREIGN KEY (owner_id, owner_email) REFERENCES owners (id, email);
+    SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 'pets'::regclass AND contype = 'f';
+}
+expect {
+    pets_owner_id_owner_email_fkey|FOREIGN KEY (owner_id, owner_email) REFERENCES owners(id, email)
+}
+
+test add-foreign-key-to-the-same-table {
+    CREATE TABLE staff (id int PRIMARY KEY, boss int);
+    ALTER TABLE staff ADD FOREIGN KEY (boss) REFERENCES staff;
+    SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 'staff'::regclass AND contype = 'f';
+}
+expect {
+    staff_boss_fkey|FOREIGN KEY (boss) REFERENCES staff(id)
+}
+
+test add-foreign-key-to-a-table-of-another-schema {
+    CREATE SCHEMA auth;
+    CREATE TABLE auth.users (id int PRIMARY KEY);
+    CREATE TABLE profiles (id int PRIMARY KEY, user_id int);
+    ALTER TABLE profiles ADD FOREIGN KEY (user_id) REFERENCES auth.users (id);
+    SELECT conname, confrelid::regclass, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 'profiles'::regclass AND contype = 'f';
+}
+expect {
+    profiles_user_id_fkey|auth.users|FOREIGN KEY (user_id) REFERENCES auth.users(id)
+}
+
+@setup owners_and_pets
+test add-foreign-key-with-a-missing-column {
+    ALTER TABLE pets ADD FOREIGN KEY (zz) REFERENCES owners (id);
+}
+@sqlstate 42703
+expect error {column "zz" referenced in foreign key constraint does not exist}
+@sqlstate 42703
+expect @tursopg error {unknown column "zz" in foreign key definition}
+
+@setup owners_and_pets
+test add-foreign-key-with-a-missing-referenced-column {
+    ALTER TABLE pets ADD FOREIGN KEY (owner_id) REFERENCES owners (zz);
+}
+@sqlstate 42703
+expect error {column "zz" referenced in foreign key constraint does not exist}
+
+@setup owners_and_pets
+test add-foreign-key-to-a-missing-table {
+    ALTER TABLE pets ADD FOREIGN KEY (owner_id) REFERENCES nosuch (id);
+}
+@sqlstate 42P01
+expect error {relation "nosuch" does not exist}
+
+@setup owners_and_pets
+test add-foreign-key-to-a-view {
+    CREATE VIEW owner_ids AS SELECT id FROM owners;
+    ALTER TABLE pets ADD FOREIGN KEY (owner_id) REFERENCES owner_ids (id);
+}
+@sqlstate 42809
+expect error {referenced relation "owner_ids" is not a table}
+
+test add-foreign-key-to-a-system-catalog {
+    CREATE TABLE notes (relid oid);
+    ALTER TABLE notes ADD FOREIGN KEY (relid) REFERENCES pg_class (oid);
+}
+@sqlstate 42501
+expect error {permission denied: "pg_class" is a system catalog}
+
+# tursopg finds the parent rows only through an index with the columns in the
+# order the foreign key names them, so it refuses this foreign key.
+@skip-if postgres "PostgreSQL accepts the columns of a unique constraint in any order"
+test add-foreign-key-to-unique-columns-in-other-order {
+    CREATE TABLE cells (x int, y int, UNIQUE (x, y));
+    CREATE TABLE marks (a int, b int);
+    ALTER TABLE marks ADD FOREIGN KEY (b, a) REFERENCES cells (y, x);
+}
+@sqlstate 0A000
+expect error {}
+
+@setup owners_and_pets
+test add-foreign-key-to-columns-without-a-unique-constraint {
+    ALTER TABLE pets ADD FOREIGN KEY (owner_email) REFERENCES owners (nick);
+}
+@sqlstate 42830
+expect error {there is no unique constraint matching given keys for referenced table "owners"}
+
+@setup owners_and_pets
+test add-foreign-key-with-more-referencing-columns {
+    ALTER TABLE pets ADD FOREIGN KEY (owner_id, owner_email) REFERENCES owners (id);
+}
+@sqlstate 42830
+expect error {number of referencing and referenced columns for foreign key disagree}
+
+# The unique index of the column named twice does not make it a key.
+test add-foreign-key-that-references-a-column-twice {
+    CREATE TABLE points (x int, y int);
+    CREATE UNIQUE INDEX points_x_x ON points (x, x);
+    CREATE TABLE marks (a int, b int);
+    ALTER TABLE marks ADD FOREIGN KEY (a, b) REFERENCES points (x, x);
+}
+@sqlstate 42830
+expect error {foreign key referenced-columns list must not contain duplicates}
+
+test add-foreign-key-to-a-table-without-a-primary-key {
+    CREATE TABLE tags (name text UNIQUE);
+    CREATE TABLE notes (tag text);
+    ALTER TABLE notes ADD FOREIGN KEY (tag) REFERENCES tags;
+}
+@sqlstate 42704
+expect error {there is no primary key for referenced table "tags"}
+
+# The table exists, so a unique index that CREATE UNIQUE INDEX made is a key
+# that a foreign key to the table itself can reference.
+test add-foreign-key-to-a-unique-index-of-the-same-table {
+    CREATE TABLE nodes (id int, parent int);
+    CREATE UNIQUE INDEX nodes_id ON nodes (id);
+    ALTER TABLE nodes ADD FOREIGN KEY (parent) REFERENCES nodes (id);
+    SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'nodes'::regclass;
+}
+expect {
+    nodes_parent_fkey|FOREIGN KEY (parent) REFERENCES nodes(id)
+}
+
+# The statement checks the rows even though a tursopg session does not check
+# foreign keys when it writes (gap D-01).
+@setup owners_and_pets
+test add-foreign-key-over-a-row-without-a-parent {
+    INSERT INTO pets VALUES (1, 5, NULL);
+    ALTER TABLE pets ADD FOREIGN KEY (owner_id) REFERENCES owners;
+}
+@sqlstate 23503
+expect error {insert or update on table "pets" violates foreign key constraint "pets_owner_id_fkey"}
+
+# A row whose key is NULL needs no parent row.
+@setup owners_and_pets
+test add-foreign-key-over-rows-with-a-parent-or-a-null-key {
+    INSERT INTO owners VALUES (1, 'a@example.com', 'a');
+    INSERT INTO pets VALUES (1, 1, NULL), (2, NULL, NULL);
+    ALTER TABLE pets ADD FOREIGN KEY (owner_id) REFERENCES owners;
+    SELECT count(*) FROM pets;
+}
+expect {
+    2
+}
+
+# A foreign key action cannot write to a generated column, as in CREATE
+# TABLE. PostgreSQL checks ON UPDATE first.
+@setup generated_key
+test add-foreign-key-of-a-generated-column-with-on-delete-set-null {
+    ALTER TABLE w ADD FOREIGN KEY (g) REFERENCES p ON DELETE SET NULL;
+}
+@sqlstate 42601
+expect error {invalid ON DELETE action for foreign key constraint containing generated column}
+
+@setup generated_key
+test add-foreign-key-of-a-generated-column-with-on-delete-set-default {
+    ALTER TABLE w ADD FOREIGN KEY (g) REFERENCES p ON DELETE SET DEFAULT;
+}
+@sqlstate 42601
+expect error {invalid ON DELETE action for foreign key constraint containing generated column}
+
+@setup generated_key
+test add-foreign-key-of-a-generated-column-with-on-update-cascade {
+    ALTER TABLE w ADD FOREIGN KEY (g) REFERENCES p ON UPDATE CASCADE ON DELETE SET NULL;
+}
+@sqlstate 42601
+expect error {invalid ON UPDATE action for foreign key constraint containing generated column}
+
+@setup generated_key
+test add-foreign-key-of-a-generated-column-with-on-delete-cascade {
+    ALTER TABLE w ADD FOREIGN KEY (g) REFERENCES p ON DELETE CASCADE;
+    SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 'w'::regclass AND contype = 'f';
+}
+expect {
+    w_g_fkey|FOREIGN KEY (g) REFERENCES p(id) ON DELETE CASCADE
+}
+
+test add-constraint-rows-match-create-table {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE a (id int, pid int, s text,
+        CONSTRAINT a_u UNIQUE (s),
+        CONSTRAINT a_f FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE,
+        CONSTRAINT a_c CHECK (s <> ''));
+    CREATE TABLE b (id int, pid int, s text);
+    ALTER TABLE b ADD CONSTRAINT b_u UNIQUE (s);
+    ALTER TABLE b ADD CONSTRAINT b_f FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE;
+    ALTER TABLE b ADD CONSTRAINT b_c CHECK (s <> '');
+    SELECT c.relname, k.contype, k.condeferrable, k.condeferred, k.convalidated,
+        k.conislocal, k.coninhcount, pg_get_constraintdef(k.oid)
+    FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid
+    WHERE c.relname IN ('a', 'b') AND k.contype <> 'n' ORDER BY k.contype, c.relname;
+}
+expect {
+    a|c|f|f|t|t|0|CHECK ((s <> ''::text))
+    b|c|f|f|t|t|0|CHECK ((s <> ''::text))
+    a|f|f|f|t|t|0|FOREIGN KEY (pid) REFERENCES p(id) ON DELETE CASCADE
+    b|f|f|f|t|t|0|FOREIGN KEY (pid) REFERENCES p(id) ON DELETE CASCADE
+    a|u|f|f|t|t|0|UNIQUE (s)
+    b|u|f|f|t|t|0|UNIQUE (s)
+}
+
+@setup items
+test add-constraint-is-undone-by-rollback {
+    BEGIN;
+    ALTER TABLE items ADD CHECK (qty > 0);
+    ALTER TABLE items ADD UNIQUE (code);
+    ROLLBACK;
+    INSERT INTO items VALUES (3, 'a', 0);
+    SELECT count(*) FROM pg_constraint WHERE conrelid = 'items'::regclass AND contype IN ('c', 'u');
+}
+expect {
+    0
+}
+
+test add-constraint-to-a-view {
+    CREATE TABLE t (id int);
+    CREATE VIEW v AS SELECT id FROM t;
+    ALTER TABLE v ADD CHECK (id > 0);
+}
+@sqlstate 42809
+expect error {ALTER action ADD CONSTRAINT cannot be performed on relation "v"}
+@sqlstate 42809
+expect @tursopg error {"v" is not a table}
+
+test add-constraint-to-a-missing-table {
+    ALTER TABLE nosuch ADD CHECK (id > 0);
+}
+@sqlstate 42P01
+expect error {}

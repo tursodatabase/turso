@@ -39,10 +39,10 @@ use turso_pg_parser::sqlstate::{
 use turso_pg_parser::translator::{
     check_enum_labels, execution_takes_snapshot, frontend_stmt, is_drop_matview,
     is_information_schema_view, is_tx_exit_stmt, set_transaction_access_mode, unnamed_index_name,
-    unqualified_create_table_name_location, unsupported_alter_enum, FrontendStmt, PgCopyFromStmt,
-    PgCreateSchemaStmt, PgDropRelationsStmt, PgDropSchemaStmt, PgGrantStmt, PgGrantTables,
-    PgGrantee, PgSetStmt, PgSetTo, PgSetValue, PgShowStmt, PostgreSQLTranslator, SerialSequence,
-    TranslateResult,
+    unqualified_create_table_name_location, unsupported_alter_enum, FrontendStmt, NameUse,
+    PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt, PgDropSchemaStmt, PgGrantStmt,
+    PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue, PgShowStmt, PostgreSQLTranslator,
+    SerialSequence, TranslateResult,
 };
 use turso_pg_parser::ParseError;
 use turso_pg_parser::RegKind;
@@ -575,7 +575,7 @@ fn translate_statement<'a>(
     // Keep this rewrite last: it writes engine names into the statement, and
     // only its own parse keeps a long engine name whole.
     let (sql, parse_result) = name_foreign_key_tables(&pg_conn.conn, sql, parse_result)?;
-    let existing_generated = turso_pg_parser::alter_table_add_column_table(&parse_result)
+    let existing_generated = turso_pg_parser::alter_table_add_table(&parse_result)
         .and_then(|(schema, table)| {
             relation_lookup_namespaces(&pg_conn.conn, schema.as_deref())
                 .into_iter()
@@ -615,16 +615,30 @@ fn translate_statement<'a>(
     }
     let conn_for_names = Arc::clone(&pg_conn.conn);
     let conn_for_functions = Arc::clone(&pg_conn.conn);
+    let conn_for_constraints = Arc::clone(&pg_conn.conn);
+    // The translator can ask about several constraint names. pg_constraint
+    // does not change during the translation, so it is read once.
+    let constraint_rows = std::cell::OnceCell::new();
     let translator = PostgreSQLTranslator::new()
         .with_relation_name_check(move |schema, name| {
             schema_has_relation(&conn_for_names, schema, name)
         })
         .with_scalar_function_check(move |name| is_scalar_function(&conn_for_functions, name))
         .with_type_modifier_check(crate::pg_type::takes_no_type_modifier)
-        .with_existing_generated_columns(existing_generated);
+        .with_existing_generated_columns(existing_generated)
+        .with_constraint_name_check(move |schema, table, name| {
+            constraint_name_use(&conn_for_constraints, &constraint_rows, schema, table, name)
+        })
+        .with_repeated_unique_column_check();
     let translated = translator
         .translate_with_prereqs(&parse_result)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;
+    let sql = match &translated.chosen_constraint_name {
+        Some((location, name)) => Cow::Owned(turso_pg_parser::name_added_constraint(
+            &sql, *location, name,
+        )),
+        None => sql,
+    };
     let sql = write_out_renamed_serial_columns(&pg_conn.conn, sql, &translated.serial_sequences)?;
     reject_catalog_dml(translated.cmd.stmt())?;
     reject_catalog_ddl(translated.cmd.stmt())?;
@@ -1872,32 +1886,16 @@ fn create_table_schema_from_search_path(
 
 /// Whether the schema of table `table` already has a table, index, view or
 /// sequence named `name`, which makes PostgreSQL choose another name for a
-/// new index on the table. A table named with a schema is in that schema.
-/// Otherwise the table is looked up in the same order as core does: temp
-/// first, then the namespaces of the search path.
+/// new index on the table.
 fn relation_name_is_taken(
     conn: &Arc<Connection>,
     schema: Option<&str>,
     table: &str,
     name: &str,
 ) -> Result<bool> {
-    let namespaces = relation_lookup_namespaces(conn, schema);
-    let mut taken = false;
-    for namespace in namespaces {
-        let (table_exists, name_exists) = conn.with_schema(namespace.database_id(), |schema| {
-            let ns = namespace.target.id;
-            (
-                schema.get_table(ns, table).is_some() && !schema.is_materialized_view(ns, table),
-                crate::classes::class_catalog(schema)
-                    .is_some_and(|catalog| catalog.name_is_taken(ns, name)),
-            )
-        });
-        taken = name_exists;
-        if table_exists {
-            break;
-        }
-    }
-    Ok(taken)
+    // The statement fails later for a table that does not exist.
+    Ok(table_namespace(conn, schema, table)
+        .is_some_and(|namespace| class_name_is_taken(conn, &namespace, name)))
 }
 
 /// Whether schema `schema` has a table, index, view or sequence named
@@ -1910,6 +1908,65 @@ fn schema_has_relation(conn: &Arc<Connection>, schema: &str, name: &str) -> bool
                 s.relation_kind(namespace.target.id, name).is_some()
             })
         })
+}
+
+/// What the schema of table `table` uses `name` for: the name of a
+/// relation, of a constraint, or of a constraint of `table` itself.
+/// PostgreSQL refuses a constraint name that ALTER TABLE ADD CONSTRAINT
+/// gives when it is taken, and chooses a free one when the statement gives
+/// none. `constraint_rows` keeps the rows of pg_constraint after the first
+/// read.
+fn constraint_name_use(
+    conn: &Arc<Connection>,
+    constraint_rows: &std::cell::OnceCell<Vec<Vec<Value>>>,
+    schema: Option<&str>,
+    table: &str,
+    name: &str,
+) -> NameUse {
+    // The statement fails later for a table that does not exist.
+    let Some(namespace) = table_namespace(conn, schema, table) else {
+        return NameUse::default();
+    };
+    let relation = class_name_is_taken(conn, &namespace, name);
+    // pg_constraint lists the constraints of the main database only.
+    let (constraint, constraint_of_table) = if namespace.database_id() == turso_core::MAIN_DB_ID {
+        crate::catalog::pg_constraint_name_use(
+            conn,
+            constraint_rows,
+            namespace.target.id,
+            table,
+            name,
+        )
+    } else {
+        (false, false)
+    };
+    NameUse {
+        relation,
+        constraint,
+        constraint_of_table,
+    }
+}
+
+/// The namespace of table `table`. A table named with a schema is in that
+/// schema. Otherwise the table is looked up in the same order as core does:
+/// temp first, then the namespaces of the search path.
+fn table_namespace(conn: &Arc<Connection>, schema: Option<&str>, table: &str) -> Option<Qualifier> {
+    relation_lookup_namespaces(conn, schema)
+        .into_iter()
+        .find(|namespace| {
+            conn.with_schema(namespace.database_id(), |s| {
+                let ns = namespace.target.id;
+                s.get_table(ns, table).is_some() && !s.is_materialized_view(ns, table)
+            })
+        })
+}
+
+/// Whether `namespace` has a table, index, view or sequence named `name`.
+fn class_name_is_taken(conn: &Arc<Connection>, namespace: &Qualifier, name: &str) -> bool {
+    conn.with_schema(namespace.database_id(), |s| {
+        crate::classes::class_catalog(s)
+            .is_some_and(|catalog| catalog.name_is_taken(namespace.target.id, name))
+    })
 }
 
 /// Whether `name`, called with no arguments, resolves to a function that is

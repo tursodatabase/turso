@@ -771,3 +771,62 @@ test owner-writes-its-own-table {
 expect {
     1|2
 }
+
+# ADD FOREIGN KEY reads the rows of the referenced table, so a role needs the
+# REFERENCES privilege on that table, as in PostgreSQL. Without it, the
+# statement fails before it reads a row, also when each key has a parent.
+test role-without-references-cannot-add-a-foreign-key {
+    CREATE ROLE rf_no_references;
+    CREATE TABLE rf_parent (id int PRIMARY KEY, secret int UNIQUE);
+    INSERT INTO rf_parent VALUES (1, 42), (2, 77);
+    CREATE TABLE rf_child (s int);
+    INSERT INTO rf_child VALUES (42);
+    ALTER TABLE rf_child OWNER TO rf_no_references;
+    SET ROLE rf_no_references;
+    ALTER TABLE rf_child ADD FOREIGN KEY (s) REFERENCES rf_parent (secret);
+}
+@sqlstate 42501
+expect error {permission denied for table rf_parent}
+
+test role-without-references-gets-no-key-of-the-referenced-table {
+    CREATE ROLE rf_no_references_probe;
+    CREATE TABLE rf_probed (id int PRIMARY KEY, secret int UNIQUE);
+    INSERT INTO rf_probed VALUES (1, 42);
+    CREATE TABLE rf_prober (s int);
+    INSERT INTO rf_prober VALUES (50);
+    ALTER TABLE rf_prober OWNER TO rf_no_references_probe;
+    SET ROLE rf_no_references_probe;
+    ALTER TABLE rf_prober ADD FOREIGN KEY (s) REFERENCES rf_probed (secret);
+}
+@sqlstate 42501
+expect error {permission denied for table rf_probed}
+
+test role-with-references-adds-a-foreign-key {
+    CREATE ROLE rf_with_references;
+    CREATE TABLE rf_granted (id int PRIMARY KEY);
+    INSERT INTO rf_granted VALUES (1);
+    CREATE TABLE rf_referrer (pid int);
+    INSERT INTO rf_referrer VALUES (1);
+    ALTER TABLE rf_referrer OWNER TO rf_with_references;
+    GRANT REFERENCES ON rf_granted TO rf_with_references;
+    SET ROLE rf_with_references;
+    ALTER TABLE rf_referrer ADD FOREIGN KEY (pid) REFERENCES rf_granted;
+    RESET ROLE;
+    SELECT conname FROM pg_constraint WHERE conrelid = 'rf_referrer'::regclass;
+}
+expect {
+    rf_referrer_pid_fkey
+}
+
+test role-with-only-select-cannot-add-a-foreign-key {
+    CREATE ROLE rf_only_select;
+    CREATE TABLE rf_readable (id int PRIMARY KEY);
+    INSERT INTO rf_readable VALUES (1);
+    CREATE TABLE rf_reader (pid int);
+    ALTER TABLE rf_reader OWNER TO rf_only_select;
+    GRANT SELECT ON rf_readable TO rf_only_select;
+    SET ROLE rf_only_select;
+    ALTER TABLE rf_reader ADD FOREIGN KEY (pid) REFERENCES rf_readable;
+}
+@sqlstate 42501
+expect error {permission denied for table rf_readable}

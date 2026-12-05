@@ -1,6 +1,6 @@
 use crate::alloc::{TryClone, TursoIteratorExt, TursoVecExt};
 use crate::ast::{self, Expr, QualifiedName, SortOrder, SortedColumn, TableInternalId};
-use crate::dialect::{CatalogCmd, CmdContext, CreateIndex, Dialect, DropIndex};
+use crate::dialect::{CastSource, CatalogCmd, CmdContext, CreateIndex, Dialect, DropIndex};
 use crate::error::SQLITE_CONSTRAINT_UNIQUE;
 use crate::index_method::IndexMethodConfiguration;
 use crate::namespace::{is_reserved_object_name, NamespaceRef};
@@ -14,7 +14,11 @@ use crate::translate::{
     catalog::CatalogContext,
     collate::{key_collation, CollationSeq, TextCollation},
     emitter::Resolver,
-    expr::expr_type::{column_type, type_of, type_ordering, ExprType, TypeEnv},
+    expr::emit_constraint_values_output,
+    expr::expr_type::{
+        column_modifiers, column_type, dialect_cast_source, type_of, type_ordering,
+        type_ref_of_name, ExprType, TypeEnv,
+    },
     expr::{
         bind_self_reference, bound_to_table, emit_stored_column, emit_table_column,
         translate_condition_expr, translate_expr, unwrap_parens, walk_expr_mut, ConditionMetadata,
@@ -26,7 +30,7 @@ use crate::translate::{
 use crate::type_ordering::TypeOrdering;
 use crate::util::escape_sql_string_literal;
 use crate::vdbe::builder::{CursorKey, ProgramBuilderOpts, SelfTableContext};
-use crate::vdbe::insn::{to_u32, ClearBtreeCount, Cookie};
+use crate::vdbe::insn::{to_u32, ClearBtreeCount, ConstraintInfo, Cookie};
 use crate::{bail_parse_error, LimboError, SymbolTable, MAIN_DB_ID, TEMP_DB_ID};
 use crate::{
     schema::{
@@ -103,6 +107,7 @@ pub fn translate_create_index(
     resolver: &Resolver,
     stmt: ast::Stmt,
 ) -> crate::Result<()> {
+    program.flags.set_checks_existing_rows(true);
     let written_stmt = stmt.clone();
     let ast::Stmt::CreateIndex {
         unique,
@@ -270,29 +275,7 @@ pub fn translate_create_index(
         // holds a virtual generated column's expression, so it cannot tell.
         if col.expression().is_none() {
             if let Some(column) = tbl.columns().get(col.pos_in_table) {
-                if let Some(type_def) = resolver
-                    .schema()
-                    .get_type_def(&column.ty_str, tbl.is_strict)
-                {
-                    if type_def.is_struct() || type_def.is_union() {
-                        bail_parse_error!(
-                            "cannot create index on STRUCT/UNION column '{}'",
-                            col.name
-                        );
-                    }
-                    if column.type_ordering().is_none()
-                        && !resolver.schema().type_is_sortable(type_def)
-                    {
-                        bail_parse_error!(
-                            "cannot create index on column '{}' of type '{}': type has no order",
-                            col.name,
-                            type_def.name
-                        );
-                    }
-                }
-                resolver
-                    .schema()
-                    .check_column_can_be_key(column, tbl.is_strict)?;
+                check_index_key_column(column, &col.name, &tbl, &resolver.catalog)?;
             }
         }
     }
@@ -422,6 +405,64 @@ pub fn translate_create_index(
     cmd_context.close_sqlite_schema_cursor(program);
 
     Ok(())
+}
+
+/// Fails when the table column `column`, named `name`, cannot be a column of
+/// an index key: a column of a type that the dialect does not index (see
+/// [check_index_key_column_type]), a STRUCT or UNION column, a column of a
+/// type that has no order, or a column that `Schema::check_column_can_be_key`
+/// refuses. CREATE INDEX and ALTER TABLE ADD CONSTRAINT UNIQUE call this, so
+/// that they accept the same columns.
+pub(crate) fn check_index_key_column(
+    column: &Column,
+    name: &str,
+    table: &BTreeTable,
+    catalog: &CatalogContext,
+) -> crate::Result<()> {
+    // First, so that a type that the dialect does not index fails with the
+    // error of the dialect, not with the error about its order below.
+    check_index_key_column_type(column, table, catalog)?;
+    let schema = catalog.schema();
+    if let Some(type_def) = schema.get_type_def(&column.ty_str, table.is_strict) {
+        if type_def.is_struct() || type_def.is_union() {
+            bail_parse_error!("cannot create index on STRUCT/UNION column '{}'", name);
+        }
+        if column.type_ordering().is_none() && !schema.type_is_sortable(type_def) {
+            bail_parse_error!(
+                "cannot create index on column '{}' of type '{}': type has no order",
+                name,
+                type_def.name
+            );
+        }
+    }
+    schema.check_column_can_be_key(column, table.is_strict)
+}
+
+/// Fails when the dialect does not index values of the type of the table
+/// column `column`. CREATE TABLE calls this for the columns of its UNIQUE and
+/// PRIMARY KEY constraints, because each of these constraints gets an index.
+pub(crate) fn check_index_key_column_type(
+    column: &Column,
+    table: &BTreeTable,
+    catalog: &CatalogContext,
+) -> crate::Result<()> {
+    let schema = catalog.schema();
+    // A column without a declared type holds values of any type.
+    let CastSource::Typed(base_type) =
+        dialect_cast_source(column_type(column, table.is_strict, schema), schema)
+    else {
+        return Ok(());
+    };
+    let column_type = type_ref_of_name(
+        &column.ty_str,
+        column.array_dimensions(),
+        column_modifiers(column),
+        schema,
+    );
+    catalog
+        .dialect
+        .checks()
+        .check_index_key_type(&column_type, &base_type)
 }
 
 /// The namespace of the index that `idx_name` and `tbl_name` name by their
@@ -732,8 +773,27 @@ pub(crate) fn emit_refill_index(
                 num_regs: columns.len(),
                 pc_when_nonequal: goto_label,
             });
+            // SQLite's message names only the columns, so the key is read
+            // only for a dialect that shows the values.
+            let constraint_info = if resolver.catalog.dialect.constraint_errors_show_values() {
+                // The pseudo cursor still reads the record before, which has
+                // the same key as the current one.
+                let key_start = program.alloc_registers(columns.len());
+                for i in 0..columns.len() {
+                    program.emit_column_or_rowid(pseudo_cursor_id, i, key_start + i);
+                }
+                let mut info = ConstraintInfo::unique_index(
+                    tbl,
+                    idx,
+                    (key_start..key_start + columns.len()).collect(),
+                );
+                emit_constraint_values_output(program, resolver, tbl, &mut info)?;
+                Some(Box::new(info))
+            } else {
+                None
+            };
             program.emit_insn(Insn::Halt {
-                constraint_info: None,
+                constraint_info,
                 err_code: SQLITE_CONSTRAINT_UNIQUE,
                 description: format_unique_violation_desc(tbl, idx),
                 on_error: None,
@@ -788,6 +848,7 @@ pub fn translate_reindex(
     if connection.mvcc_enabled() {
         bail_parse_error!("REINDEX is not supported in MVCC mode");
     }
+    program.flags.set_checks_existing_rows(true);
 
     let opts = ProgramBuilderOpts::new(5, 40, 5);
     program.extend(&opts);
@@ -1204,8 +1265,9 @@ pub(crate) fn expression_type_ordering(
     type_ordering(&expression_type(expr, table, schema, syms, dialect), schema)
 }
 
-/// The type of an index expression over `table`'s columns.
-fn expression_type(
+/// The type of `expr`, an expression over `table`'s columns such as an
+/// index expression or a CHECK constraint.
+pub(crate) fn expression_type(
     expr: &Expr,
     table: &BTreeTable,
     schema: &Schema,

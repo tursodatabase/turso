@@ -2,7 +2,7 @@
 
 use super::{CastSource, TypeRef};
 use crate::schema::ForeignKeyTargetProblem;
-use crate::Result;
+use crate::{ast, Result};
 
 /// Decisions of a dialect to accept or refuse a statement that the engine
 /// can execute.
@@ -68,4 +68,31 @@ pub trait DialectChecks {
         &self,
         problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
     ) -> Result<()>;
+
+    /// Fails when `condition` cannot be the condition of `construct`, such
+    /// as CHECK, or an argument of `construct`, such as NOT, AND or OR,
+    /// because of its type. `source` gives the type of `condition` without
+    /// its domains. `domain` gives the name of the domain that is the type of
+    /// `condition`, or None when its type is not a domain. `condition_type`
+    /// is the type of conditions of the schema (see
+    /// `Schema::type_of_conditions`).
+    ///
+    /// SQLite takes a value of any type as a condition.
+    fn check_condition_type(
+        &self,
+        construct: &str,
+        condition: &ast::Expr,
+        source: &dyn Fn() -> CastSource,
+        domain: &dyn Fn() -> Option<String>,
+        condition_type: &TypeRef,
+    ) -> Result<()>;
+
+    /// Fails when an index key cannot have a column of the type
+    /// `column_type`. `base_type` is the type of the values of the column:
+    /// `column_type` without its domains. CREATE INDEX makes such an index,
+    /// and so do the UNIQUE and PRIMARY KEY constraints of CREATE TABLE and
+    /// ALTER TABLE.
+    ///
+    /// SQLite indexes values of any type.
+    fn check_index_key_type(&self, column_type: &TypeRef, base_type: &TypeRef) -> Result<()>;
 }

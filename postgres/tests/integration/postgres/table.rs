@@ -754,6 +754,26 @@ fn identity_kind_is_kept_after_reopen() {
     assert_eq!(kinds, [("a", "a"), ("b", "d"), ("c", ""), ("d", "")]);
 }
 
+/// Older versions stored a UNIQUE constraint that names a column twice. The
+/// core connection translates without the check that refuses it, as those
+/// versions did, and the table stays usable after the schema loads again.
+#[turso_macros::test]
+fn stored_unique_with_a_column_named_twice_still_loads(db: TempDatabase) {
+    let raw = db.connect_limbo();
+    raw.execute("CREATE TABLE public.twice (b int, c int, UNIQUE (b, c, B))")
+        .unwrap();
+    drop(raw);
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    conn.execute("INSERT INTO twice VALUES (1, 1)").unwrap();
+    let error = conn.execute("INSERT INTO twice VALUES (1, 1)").unwrap_err();
+    assert_eq!(error.sqlstate, "23505", "{error}");
+    let error = conn
+        .execute("CREATE TABLE again (b int, UNIQUE (b, b))")
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "42701", "{error}");
+}
+
 /// VACUUM rebuilds the database from the stored text of its tables, which
 /// the PostgreSQL frontend does not support yet.
 #[test]

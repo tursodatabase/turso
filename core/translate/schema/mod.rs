@@ -9,9 +9,9 @@ pub(crate) use sqlite_schema_rows::{
 };
 
 use crate::dialect::{
-    AutomaticIndex, CatalogCmd, CmdContext, CreateSchema, CreateTable, CreateType,
+    AutomaticIndex, CastSource, CatalogCmd, CmdContext, CreateSchema, CreateTable, CreateType,
     CreateVirtualTable, DropSchema, DropTable, DropType, EnumLabelChange,
-    ForeignKeyColumnCountCheck, TableText,
+    ForeignKeyColumnCountCheck, TableText, TypeIdentity, TypeRef,
 };
 use std::collections::BTreeSet;
 
@@ -35,12 +35,14 @@ use crate::translate::catalog::CatalogContext;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::{prepare_cdc_if_necessary, Resolver};
 use crate::translate::expr::expr_type::{
-    first_and_third_arguments, iif_values, query_column_type, BuiltinType, ExprType,
+    dialect_cast_source, first_and_third_arguments, iif_values, query_column_type,
+    without_wrappers, BuiltinType, ExprType,
 };
 use crate::translate::expr::{
     bind_self_reference, takes_input_of_type, walk_expr, SelfReference, WalkControl,
 };
 use crate::translate::fkeys::{emit_fk_drop_child_table_check, emit_fk_drop_table_check};
+use crate::translate::index::check_index_key_column_type;
 use crate::translate::plan::{compound_column_affinity, Plan, QueryDestination};
 use crate::translate::select::{emit_select_plan, prepare_select_plan};
 use crate::translate::{ProgramBuilder, ProgramBuilderOpts};
@@ -764,15 +766,7 @@ fn validate(
             // where older Turso versions stored such tables still open.
             for constraint in constraints {
                 if let ast::TableConstraint::ForeignKey { columns, .. } = &constraint.constraint {
-                    if let Some(unknown) = columns
-                        .iter()
-                        .find(|c| table.get_column(c.col_name.as_str()).is_none())
-                    {
-                        return Err(LimboError::UndefinedColumn(format!(
-                            "unknown column \"{}\" in foreign key definition",
-                            unknown.col_name.as_str()
-                        )));
-                    }
+                    check_foreign_key_columns_exist(&table, columns)?;
                 }
             }
             if !table.has_rowid {
@@ -808,6 +802,20 @@ fn validate(
             }
             table.resolve_custom_types(resolver.schema())?;
             table.check_collates_are_allowed(resolver.schema())?;
+            for check in &table.check_constraints {
+                let bound = bind(&check.expr, SelfReference::Check)?;
+                check_check_constraint_type(&check.expr, &bound, &table, resolver)?;
+            }
+            // Each UNIQUE and PRIMARY KEY constraint gets an index, so the
+            // dialect checks the types of its columns as in CREATE INDEX.
+            // PostgreSQL makes the indexes after it checks the CHECK
+            // constraints and before it checks the targets of the foreign
+            // keys, so its errors come in that order.
+            for key in table.unique_sets.iter().flat_map(|set| &set.columns) {
+                if let Some((_, column)) = table.get_column(&key.name) {
+                    check_index_key_column_type(column, &table, resolver)?;
+                }
+            }
             check_foreign_key_targets(&table, namespace, binder)?;
         }
         table.check_keys_are_not_lossy(resolver.schema())?;
@@ -829,24 +837,46 @@ fn check_foreign_key_targets(
             .dialect
             .checks()
             .check_foreign_key_target(&|| {
-                foreign_key_target_problem(fk, table, namespace, binder)
+                foreign_key_target_problem(fk, table, true, namespace, binder)
             })?;
     }
     Ok(())
 }
 
-/// What is wrong with the table or columns that `fk`, a foreign key of the
-/// new table `table`, references. A foreign key may reference `table` itself.
-fn foreign_key_target_problem<'a>(
+/// Fails when `columns`, the child columns of a FOREIGN KEY table
+/// constraint, name a column that `table` does not have.
+pub(crate) fn check_foreign_key_columns_exist(
+    table: &BTreeTable,
+    columns: &[ast::IndexedColumn],
+) -> Result<()> {
+    if let Some(unknown) = columns
+        .iter()
+        .find(|c| table.get_column(c.col_name.as_str()).is_none())
+    {
+        return Err(LimboError::UndefinedColumn(format!(
+            "unknown column \"{}\" in foreign key definition",
+            unknown.col_name.as_str()
+        )));
+    }
+    Ok(())
+}
+
+/// What is wrong with the table or columns that `fk`, a foreign key of
+/// `table`, references. When `table_is_new`, CREATE TABLE makes `table`, and
+/// a foreign key may reference it before the schema has it. Otherwise the
+/// schema has `table` with its unique indexes, as for ALTER TABLE.
+pub(crate) fn foreign_key_target_problem<'a>(
     fk: &'a ForeignKey,
     table: &BTreeTable,
+    table_is_new: bool,
     namespace: NamespaceRef,
     binder: &Resolver,
 ) -> Option<ForeignKeyTargetProblem<'a>> {
     use ForeignKeyTargetProblem::*;
     let schema = binder.catalog.schema();
     let parent_table = fk.parent_table.as_str();
-    let references_itself = fk.parent_namespace == namespace.id
+    let references_itself = table_is_new
+        && fk.parent_namespace == namespace.id
         && fk.parent_table.eq_ignore_ascii_case(table.name.as_str());
     let existing_parent;
     let parent = if references_itself {
@@ -1020,6 +1050,89 @@ fn key_column_positions<'a>(
     names
         .map(|name| table.get_column(name).map(|(position, _)| position))
         .collect()
+}
+
+/// Asks the dialect whether `expr`, the expression of a CHECK constraint of
+/// `table`, has a type that a condition can have, and whether each argument
+/// of NOT, AND and OR in it has one. `bound` is `expr` bound to the table, so
+/// that each column it reads has the column's type.
+pub(crate) fn check_check_constraint_type(
+    expr: &ast::Expr,
+    bound: &ast::Expr,
+    table: &BTreeTable,
+    resolver: &CatalogContext,
+) -> Result<()> {
+    let schema = resolver.schema();
+    let Some(condition_type) = schema.type_of_conditions() else {
+        return Ok(());
+    };
+    let condition_type = TypeRef {
+        identity: TypeIdentity::Registered(Arc::clone(condition_type)),
+        array_dimensions: 0,
+        modifiers: Vec::new(),
+    };
+    // `bound` is `condition` bound to the table.
+    let check = |construct: &str, condition: &ast::Expr, bound: &ast::Expr| {
+        let expr_type = || {
+            crate::translate::index::expression_type(
+                bound,
+                table,
+                schema,
+                resolver.symbol_table,
+                resolver.dialect.as_ref(),
+            )
+        };
+        let source = || match expr_type() {
+            // A NULL, as a string literal, takes its type from where it is used.
+            ExprType::Null => CastSource::Untyped,
+            ty => dialect_cast_source(ty, schema),
+        };
+        let domain = || match expr_type() {
+            ExprType::Custom { type_def, .. } if type_def.is_domain => Some(type_def.name.clone()),
+            _ => None,
+        };
+        resolver.dialect.checks().check_condition_type(
+            construct,
+            condition,
+            &source,
+            &domain,
+            &condition_type,
+        )
+    };
+    // PostgreSQL checks the arguments before the whole expression.
+    check_argument_types(bound, &|construct, argument| {
+        check(construct, argument, argument)
+    })?;
+    check("CHECK", expr, bound)
+}
+
+/// Calls `check` for each argument of NOT, AND and OR in `expr`, with the
+/// name of the operator. As in PostgreSQL, the arguments of an operator come
+/// before the operator as an argument of another one, and the arguments of
+/// an operator come from left to right.
+fn check_argument_types(
+    expr: &ast::Expr,
+    check: &dyn Fn(&str, &ast::Expr) -> Result<()>,
+) -> Result<()> {
+    match without_wrappers(expr) {
+        ast::Expr::Unary(ast::UnaryOperator::Not, argument) => {
+            check_argument_types(argument, check)?;
+            check("NOT", without_wrappers(argument))
+        }
+        ast::Expr::Binary(left, operator @ (ast::Operator::And | ast::Operator::Or), right) => {
+            let name = if *operator == ast::Operator::And {
+                "AND"
+            } else {
+                "OR"
+            };
+            for argument in [left, right] {
+                check_argument_types(argument, check)?;
+                check(name, without_wrappers(argument))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Refuses a column type that a table cannot have. CREATE TABLE, ADD COLUMN
