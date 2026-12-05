@@ -448,12 +448,12 @@ fn update_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::MaxPageCount => {
-            let data = parse_signed_number(&value)?;
-            let max_page_count_value = match data {
-                Value::Numeric(Numeric::Integer(i)) => i as usize,
-                Value::Numeric(Numeric::Float(f)) => f64::from(f) as usize,
-                _ => unreachable!(),
-            };
+            // Like SQLite, a value that is not an integer reads as 0, which
+            // keeps the current maximum, and a large value is clamped.
+            let max_page_count_value = pragma_value_text(&value)
+                .and_then(|text| sqlite3_dec_or_hex_to_i64(&text))
+                .map_or(0, |x| x.clamp(0, 0xfffffffe))
+                as usize;
 
             let result_reg = program.alloc_register();
             program.emit_insn(Insn::MaxPgcnt {
@@ -495,30 +495,23 @@ fn update_pragma(
         PragmaName::AutoVacuum => {
             // SQLite spells the three modes either by name or by number, and
             // treats the two spellings as the same thing.
-            let requested_mode = match &value {
-                Expr::Name(name) => {
-                    let name = name.as_str().as_bytes();
-                    match_ignore_ascii_case!(match name {
-                        b"none" => Some(AutoVacuumMode::None),
-                        b"full" => Some(AutoVacuumMode::Full),
-                        b"incremental" => Some(AutoVacuumMode::Incremental),
-                        _ => Some(AutoVacuumMode::None),
-                    })
-                }
-                _ => match parse_signed_number(&value) {
-                    Ok(Value::Numeric(Numeric::Integer(n @ 0..=2))) => {
-                        Some(AutoVacuumMode::from(n as u8))
-                    }
-                    _ => Some(AutoVacuumMode::None),
-                },
-            };
+            let requested_mode = pragma_value_text(&value).map_or(AutoVacuumMode::None, |text| {
+                match_ignore_ascii_case!(match text.as_bytes() {
+                    b"none" => AutoVacuumMode::None,
+                    b"full" => AutoVacuumMode::Full,
+                    b"incremental" => AutoVacuumMode::Incremental,
+                    _ => match sqlite3_atoi(&text) {
+                        n @ 0..=2 => AutoVacuumMode::from(n as u8),
+                        _ => AutoVacuumMode::None,
+                    },
+                })
+            });
 
             // Auto-vacuum is off unless the experimental flag turns it on, so
             // asking for NONE only restates the state the database is already
             // in. Requiring the flag to switch the feature off would make every
             // `PRAGMA auto_vacuum=NONE` in portable SQL fail for no reason.
-            if requested_mode != Some(AutoVacuumMode::None) && !connection.db.opts.enable_autovacuum
-            {
+            if requested_mode != AutoVacuumMode::None && !connection.db.opts.enable_autovacuum {
                 return Err(LimboError::InvalidArgument(
                     "Autovacuum is not enabled. Use --experimental-autovacuum flag to enable it."
                         .to_string(),
@@ -533,12 +526,7 @@ fn update_pragma(
                 return Ok(TransactionMode::None);
             }
 
-            let Some(auto_vacuum_mode) = requested_mode else {
-                return Err(LimboError::InvalidArgument(
-                    "invalid auto vacuum mode".to_string(),
-                ));
-            };
-            pager.persist_auto_vacuum_mode(auto_vacuum_mode)?;
+            pager.persist_auto_vacuum_mode(requested_mode)?;
             Ok(TransactionMode::None)
         }
         PragmaName::CaptureDataChangesConn | PragmaName::UnstableCaptureDataChangesConn => {
@@ -593,23 +581,20 @@ fn update_pragma(
         }
         PragmaName::Synchronous => {
             use crate::SyncMode;
-            let mode = if let Expr::Literal(Literal::Numeric(n)) = &value {
-                match n.as_str() {
-                    "0" => SyncMode::Off,
-                    "1" => SyncMode::Normal,
-                    _ => SyncMode::Full, // SQLite defaults to NORMAL for invalid values, but we want to default to a higher durability level so deviating here.
-                }
-            } else {
-                let name_bytes = match &value {
-                    Expr::Literal(Literal::Keyword(name)) => name.as_bytes(),
-                    Expr::Name(name) | Expr::Id(name) => name.as_str().as_bytes(),
-                    _ => b"",
-                };
-                match_ignore_ascii_case!(match name_bytes {
-                    b"OFF" | b"0" => SyncMode::Off,
-                    b"NORMAL" | b"1" => SyncMode::Normal,
-                    _ => SyncMode::Full,
-                })
+            // SQLite gives NORMAL for a value that is not a level, and NORMAL
+            // is not one of its level words. Turso gives FULL for more
+            // durability, so it must read NORMAL itself.
+            let level = match pragma_value_text(&value) {
+                Some(text) if text.eq_ignore_ascii_case("normal") => 1,
+                Some(text) => sqlite3_get_safety_level(&text, false, 2),
+                None => 2,
+            };
+            // Like SQLite, the level wraps at 8 and a wrapped level of 0 is OFF.
+            // Turso has no level above FULL.
+            let mode = match level.wrapping_add(1) & 7 {
+                0 | 1 => SyncMode::Off,
+                2 => SyncMode::Normal,
+                _ => SyncMode::Full,
             };
             connection.set_sync_mode_for_database(database_id, mode)?;
             Ok(TransactionMode::None)
@@ -705,29 +690,18 @@ fn update_pragma(
         PragmaName::ListTypes => bail_parse_error!("list_types cannot be set"),
         PragmaName::TempStore => {
             use crate::TempStore;
-            // Try to parse as a string first (default, file, memory)
-            let temp_store = if let Expr::Literal(Literal::Numeric(n)) = &value {
-                // Numeric value: 0, 1, or 2
-                match n.as_str() {
-                    "0" => TempStore::Default,
-                    "1" => TempStore::File,
-                    "2" => TempStore::Memory,
-                    _ => bail_parse_error!("temp_store must be 0, 1, 2, DEFAULT, FILE, or MEMORY"),
-                }
-            } else {
-                // Try as keyword/identifier: DEFAULT, FILE, MEMORY
-                let name_bytes = match &value {
-                    Expr::Literal(Literal::Keyword(name)) => name.as_bytes(),
-                    Expr::Name(name) | Expr::Id(name) => name.as_str().as_bytes(),
-                    Expr::Literal(Literal::String(s)) => s.as_bytes(),
-                    _ => bail_parse_error!("temp_store must be 0, 1, 2, DEFAULT, FILE, or MEMORY"),
-                };
-                match_ignore_ascii_case!(match name_bytes {
-                    b"DEFAULT" | b"0" => TempStore::Default,
-                    b"FILE" | b"1" => TempStore::File,
-                    b"MEMORY" | b"2" => TempStore::Memory,
-                    _ => bail_parse_error!("temp_store must be 0, 1, 2, DEFAULT, FILE, or MEMORY"),
-                })
+            // Like SQLite's `getTempStore`, only the first digit counts, and a
+            // value that is not a mode reads as DEFAULT.
+            let text = pragma_value_text(&value).unwrap_or_default();
+            let temp_store = match text.as_bytes().first() {
+                Some(b'1') => TempStore::File,
+                Some(b'2') => TempStore::Memory,
+                Some(b'0') => TempStore::Default,
+                _ => match_ignore_ascii_case!(match text.as_bytes() {
+                    b"FILE" => TempStore::File,
+                    b"MEMORY" => TempStore::Memory,
+                    _ => TempStore::Default,
+                }),
             };
             // SQLite allows changing temp_store even after temp objects
             // exist: it closes the temp btree and drops everything
@@ -2001,23 +1975,35 @@ fn add_pragma_result_columns(program: &mut ProgramBuilder, pragma: &PragmaName) 
     }
 }
 
-/// Reads a boolean PRAGMA value the way SQLite's `sqlite3GetBoolean` does. A
-/// value that starts with a digit is true when the low byte of its
-/// `sqlite3Atoi` value is not 0, so `0.5`, `256` and `00` are false. For any
-/// other value, the words on, yes and true are true, the words off, no and
-/// false are false, and the rest give `default`, so `-1` gives `default`.
+/// Reads a boolean PRAGMA value the way SQLite's `sqlite3GetBoolean` does:
+/// the safety level of the value without the words full and extra, so `0.5`,
+/// `256` and `00` are false and `-1` gives `default`.
 fn pragma_bool_value(expr: &Expr, default: bool) -> bool {
-    let Some(text) = pragma_value_text(expr) else {
-        return default;
-    };
-    if text.starts_with(|c: char| c.is_ascii_digit()) {
-        return sqlite3_atoi(&text) as u8 != 0;
-    }
-    match_ignore_ascii_case!(match text.as_bytes() {
-        b"ON" | b"YES" | b"TRUE" => true,
-        b"OFF" | b"NO" | b"FALSE" => false,
-        _ => default,
+    pragma_value_text(expr).map_or(default, |text| {
+        sqlite3_get_safety_level(&text, true, u8::from(default)) != 0
     })
+}
+
+/// SQLite's `getSafetyLevel`. A value that starts with a digit gives the low
+/// byte of its `sqlite3Atoi` value. The words on, yes and true give 1, the
+/// words off, no and false give 0, full gives 2 and extra gives 3, unless
+/// `omit_full` is set. Any other value gives `default`.
+fn sqlite3_get_safety_level(text: &str, omit_full: bool, default: u8) -> u8 {
+    if text.starts_with(|c: char| c.is_ascii_digit()) {
+        return sqlite3_atoi(text) as u8;
+    }
+    let level = match_ignore_ascii_case!(match text.as_bytes() {
+        b"ON" | b"YES" | b"TRUE" => 1,
+        b"OFF" | b"NO" | b"FALSE" => 0,
+        b"FULL" => 2,
+        b"EXTRA" => 3,
+        _ => return default,
+    });
+    if omit_full && level > 1 {
+        default
+    } else {
+        level
+    }
 }
 
 /// The text of a PRAGMA value as SQLite's `sqlite3Pragma` reads it into
@@ -2077,4 +2063,22 @@ fn sqlite3_get_int32(text: &str) -> Option<i32> {
         i64::from_str_radix(&digits[..len], radix).ok()?
     };
     i32::try_from(if negative { -value } else { value }).ok()
+}
+
+/// SQLite's `sqlite3DecOrHexToI64`, with `None` where SQLite returns an
+/// error: the whole text must be a decimal integer that fits in 64 bits, or
+/// `0x` and at most 16 hexadecimal digits.
+fn sqlite3_dec_or_hex_to_i64(text: &str) -> Option<i64> {
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        let digits = hex.trim_start_matches('0');
+        if digits.len() > 16 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return Some(if digits.is_empty() {
+            0
+        } else {
+            u64::from_str_radix(digits, 16).ok()? as i64
+        });
+    }
+    text.trim_ascii().parse().ok()
 }
