@@ -8,8 +8,8 @@
 use crate::common::ExecRows;
 use std::sync::Arc;
 use turso_core::{
-    ConnectOpts, Connection, Database, DatabaseOpts, EncryptionKey, EncryptionOpts, OpenOptions,
-    PlatformIO, SessionRole, IO,
+    ConnectOpts, Connection, Database, DatabaseOpts, EncryptionKey, EncryptionOpts, OpenFlags,
+    OpenOptions, PlatformIO, SessionRole, IO,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -696,4 +696,42 @@ fn encryption_pragmas_are_refused_with_multiprocess_wal() {
     let conn = connect(&db, None).unwrap();
     assert_refused(conn.execute(cipher_sql(CIPHER)), "multiprocess WAL");
     assert_refused(conn.execute(key_sql(KEY)), "multiprocess WAL");
+}
+
+/// The PRAGMAs write nothing when they run, but they decide how each later
+/// write is encrypted, also the writes of other connections. So a connection
+/// that must not write refuses them.
+#[test]
+fn encryption_pragmas_are_refused_on_a_connection_that_must_not_write() {
+    let env = Env::new();
+    {
+        let db = env.open();
+        let conn = connect(&db, None).unwrap();
+        conn.execute("PRAGMA query_only = 1").unwrap();
+        assert_refused(conn.execute(cipher_sql(CIPHER)), "PRAGMA query_only is on");
+        assert_refused(conn.execute(key_sql(KEY)), "PRAGMA query_only is on");
+        assert_eq!(hexkey_state(&conn), KEY_NOT_SET);
+        conn.execute("PRAGMA query_only = 0").unwrap();
+        encrypt(&conn);
+        fill(&conn);
+        conn.close().unwrap();
+    }
+    assert_reopens_encrypted(&env, CIPHER, KEY);
+
+    let env = Env::new();
+    std::fs::File::create(&env.path).unwrap();
+    let db = Database::open(
+        env.io.clone(),
+        &env.path,
+        env.options(DatabaseOpts::new().with_encryption(true))
+            .flags(OpenFlags::ReadOnly),
+    )
+    .unwrap();
+    let conn = connect(&db, None).unwrap();
+    assert_refused(
+        conn.execute(cipher_sql(CIPHER)),
+        "the database is read-only",
+    );
+    assert_refused(conn.execute(key_sql(KEY)), "the database is read-only");
+    assert_eq!(hexkey_state(&conn), KEY_NOT_SET);
 }
