@@ -442,6 +442,34 @@ fn test_abandoned_insert_does_not_poison_next_insert() {
     }
 }
 
+/// A write statement abandoned while `begin_write_tx` waits for I/O leaves the
+/// connection usable. Before the fix, the connection stayed in
+/// `PendingUpgrade`, and the next statement panicked. Here the I/O is the
+/// write of page 1 of a new database.
+#[test]
+fn test_write_abandoned_during_its_upgrade_leaves_the_connection_usable() {
+    let io = Arc::new(MemoryYieldIO::new());
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let path = temp_dir.path().join("abandoned-upgrade.db");
+    let conn = open_conn(io.clone(), path.to_str().unwrap());
+    conn.execute("BEGIN").unwrap();
+
+    assert!(abandon_statement_after_io_completion(
+        &conn,
+        &io,
+        "CREATE TABLE t(x)",
+        1
+    ));
+
+    assert_eq!(ids(&conn, "SELECT count(*) FROM sqlite_schema"), vec![0]);
+    expect_unfinished_write_commit_error(
+        conn.execute("COMMIT"),
+        "COMMIT after a write abandoned during its upgrade",
+    );
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    assert_eq!(ids(&conn, "SELECT count(*) FROM sqlite_schema"), vec![1]);
+}
+
 /// Regression test for issue #8291.
 ///
 /// A single big INSERT pushes the WAL past the 1000-frame auto-checkpoint

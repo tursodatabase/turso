@@ -580,6 +580,14 @@ trait WalCoordination: Debug + Send + Sync {
     /// Release the checkpoint-related locks previously acquired for `guard`.
     fn release_checkpoint_guard(&self, guard: CoordinationCheckpointGuardKind);
 
+    /// Try to acquire only the checkpoint lock, in every process that shares
+    /// the WAL. While the caller holds it, no checkpoint writes to the
+    /// database file.
+    fn try_acquire_checkpoint_lock(&self) -> bool;
+
+    /// Release the lock acquired by `try_acquire_checkpoint_lock`.
+    fn release_checkpoint_lock(&self);
+
     /// Compute the highest frame a checkpoint may safely backfill and refresh read marks.
     fn determine_max_safe_checkpoint_frame(&self, max_frame: u64) -> u64;
 
@@ -830,12 +838,20 @@ pub trait Wal: Debug + Send + Sync {
 
     /// Try to acquire the checkpoint serialization lock. Returns `Busy` if
     /// another checkpointer or VACUUM already holds it. Used by plain VACUUM
-    /// to fail fast if a concurrent checkpoint would block later.
+    /// to fail fast if a concurrent checkpoint would block later. It locks only
+    /// this process, so other code must use `try_lock_checkpoint`.
     fn try_begin_vacuum_checkpoint_lock(&self) -> Result<()>;
 
     /// Release the checkpoint serialization lock acquired by
     /// `try_begin_vacuum_checkpoint_lock`.
     fn release_vacuum_checkpoint_lock(&self);
+
+    /// Try to acquire the checkpoint lock in every process that shares the
+    /// WAL. Returns `Busy` if a checkpoint or VACUUM holds it.
+    fn try_lock_checkpoint(&self) -> Result<()>;
+
+    /// Release the lock acquired by `try_lock_checkpoint`.
+    fn unlock_checkpoint(&self);
 
     /// Acquire exclusive WAL access. This will block all new readers and writers. Also,
     /// this routine succeeds only if no other transactions are active. This is used by
@@ -1202,6 +1218,14 @@ impl WalCoordination for InProcessWalCoordination {
                 self.unlock_checkpoint_lock();
             }
         }
+    }
+
+    fn try_acquire_checkpoint_lock(&self) -> bool {
+        self.try_checkpoint_lock()
+    }
+
+    fn release_checkpoint_lock(&self) {
+        self.unlock_checkpoint_lock();
     }
 
     fn determine_max_safe_checkpoint_frame(&self, max_frame: u64) -> u64 {
@@ -2311,6 +2335,22 @@ impl WalCoordination for ShmWalCoordination {
                 self.authority.release_checkpoint(self.owner);
             }
         }
+    }
+
+    fn try_acquire_checkpoint_lock(&self) -> bool {
+        if !self.authority.try_acquire_checkpoint(self.owner) {
+            return false;
+        }
+        if !self.fallback.try_checkpoint_lock() {
+            self.authority.release_checkpoint(self.owner);
+            return false;
+        }
+        true
+    }
+
+    fn release_checkpoint_lock(&self) {
+        self.fallback.unlock_checkpoint_lock();
+        self.authority.release_checkpoint(self.owner);
     }
 
     #[aristo::intent(
@@ -4439,6 +4479,17 @@ impl Wal for WalFile {
         self.with_shared(|shared| {
             shared.runtime.checkpoint_lock.unlock();
         });
+    }
+
+    fn try_lock_checkpoint(&self) -> Result<()> {
+        if !self.coordination.try_acquire_checkpoint_lock() {
+            return Err(LimboError::Busy);
+        }
+        Ok(())
+    }
+
+    fn unlock_checkpoint(&self) {
+        self.coordination.release_checkpoint_lock();
     }
 
     fn begin_vacuum_blocking_tx(&self) -> Result<()> {

@@ -1276,6 +1276,10 @@ pub struct ProgramState {
     uses_subjournal: bool,
     /// Whether this statement is an active write inside an explicit transaction.
     pub(crate) is_active_write: bool,
+    /// Whether this statement put the connection in
+    /// `TransactionState::PendingUpgrade`, while `Pager::begin_write_tx` waits
+    /// for I/O.
+    pub(crate) upgrading_to_write: bool,
     /// Whether this statement has passed a `Transaction` instruction and is
     /// counted in `Connection::n_active_read_statements`.
     pub(crate) is_active_read: bool,
@@ -1404,6 +1408,7 @@ impl ProgramState {
             ephemeral_temp_files: FxHashMap::default(),
             uses_subjournal: false,
             is_active_write: false,
+            upgrading_to_write: false,
             is_active_read: false,
             is_active_destroy: false,
             tx_read_only_at_start: false,
@@ -1630,6 +1635,7 @@ impl ProgramState {
         }
         self.uses_subjournal = false;
         self.is_active_write = false;
+        self.upgrading_to_write = false;
         self.tx_read_only_at_start = false;
         self.write_baseline = WriteBaseline::None;
         self.has_stmt_transaction = false;
@@ -4045,10 +4051,27 @@ impl Program {
         // Errors from nested statements are handled by the parent statement.
         if !connection.is_nested_stmt() && !self.is_trigger_subprogram() {
             state.pending_fresh_tx = None;
+            // If the statement stopped while `begin_write_tx` waited for I/O,
+            // undo the upgrade, as a `Busy` from `begin_write_tx` does.
+            // Otherwise the next statement finds `PendingUpgrade`.
+            let stopped_during_upgrade = std::mem::take(&mut state.upgrading_to_write);
+            if stopped_during_upgrade {
+                if let TransactionState::PendingUpgrade { has_read_txn } = connection.get_tx_state()
+                {
+                    if has_read_txn {
+                        connection.set_tx_state(TransactionState::Read);
+                    } else {
+                        pager.end_read_tx();
+                        connection.set_tx_state(TransactionState::None);
+                    }
+                }
+            }
             let unfinished_statement_reset_or_drop =
                 err.is_none() && state.execution_state.is_running();
             let inside_explicit_transaction = !connection.get_auto_commit();
-            let unfinished_writer = state.is_active_write;
+            // A write statement that stopped during its upgrade is unfinished
+            // too, although it did not write yet.
+            let unfinished_writer = state.is_active_write || stopped_during_upgrade;
             let can_rollback_just_this_statement =
                 state.auto_txn_cleanup == TxnCleanup::RollbackSavepoint;
 
