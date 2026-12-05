@@ -14,6 +14,7 @@ use turso_core::{
 
 use crate::{
     changes_file::ChangesFile,
+    database_replay_generator::{coalesce_rowid_identity_chains, DatabaseReplayGenerator},
     database_sync_engine_io::{DataCompletion, SyncEngineIo},
     database_sync_lazy_storage::LazyDatabaseStorage,
     database_sync_operations::{
@@ -2416,6 +2417,26 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
                     Err(error) => Some(Err(error)),
                 })
                 .collect::<Result<Vec<_>>>()?;
+            // Fold chains of unpushed changes on rowid-identity tables (an
+            // unpushed insert followed by updates or a delete of the same row)
+            // into the insert's final image: after the remote apply the rowid
+            // such a change carries may belong to a remote row, so replaying
+            // the chain verbatim would update or delete that row by mistake.
+            let local_changes = coalesce_rowid_identity_chains(
+                coro,
+                &replay.generator,
+                local_changes
+                    .into_iter()
+                    .map(DatabaseTapeOperation::RowChange)
+                    .collect(),
+            )
+            .await?
+            .into_iter()
+            .filter_map(|operation| match operation {
+                DatabaseTapeOperation::RowChange(change) => Some(change),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
             let replayed_local_changes = !local_changes.is_empty();
             tracing::info!(
                 "apply_logical_mvcc_changes(path={}): logical local replay floor={replay_floor}; local_changes={} skipped_internal_local_changes={}",
@@ -2445,6 +2466,7 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
                 };
 
                 assert!(!local_replay.conn().get_auto_commit());
+                let mut claimed_replayed_rows = std::collections::HashSet::new();
                 for (i, change) in local_changes.into_iter().enumerate() {
                     let operation = if let Some(transformed) = &mut transformed {
                         match std::mem::replace(
@@ -2462,6 +2484,33 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
                     } else {
                         DatabaseTapeOperation::RowChange(change)
                     };
+                    // An unpushed insert on a rowid-identity table may already
+                    // have its row locally — left by the original write or by an
+                    // earlier pull's replay. Replay only adds one more copy of
+                    // it then, so claim that row by its content instead. Rows
+                    // the remote apply just wrote are never claimed: a
+                    // same-content remote row is the server's own row, and the
+                    // pushed insert must still add the client's row beside it.
+                    if let DatabaseTapeOperation::RowChange(row_change) = &operation {
+                        if let Some(rowid) = local_replay
+                            .generator
+                            .claim_replayed_rowid(
+                                coro,
+                                row_change,
+                                &remote_apply_stats.touched_rows,
+                                &mut claimed_replayed_rows,
+                            )
+                            .await?
+                        {
+                            tracing::debug!(
+                                "apply_logical_mvcc_changes(path={}): reused local copy of unpushed insert on table={} rowid={}",
+                                self.main_db_path,
+                                row_change.table_name,
+                                rowid,
+                            );
+                            continue;
+                        }
+                    }
                     local_replay.replay(coro, operation).await?;
                 }
                 assert!(!local_replay.conn().get_auto_commit());
@@ -3139,6 +3188,30 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
                     Err(error) => Some(Err(error)),
                 })
                 .collect::<Result<Vec<_>>>()?;
+            // Fold chains of unpushed changes on rowid-identity tables into
+            // their net change: replaying an insert's later update or delete
+            // would address it by the client-side rowid, which after the remote
+            // apply may belong to a remote row.
+            let local_changes = coalesce_rowid_identity_chains(
+                coro,
+                &DatabaseReplayGenerator::new(
+                    phase_conn.clone(),
+                    DatabaseReplaySessionOpts {
+                        use_implicit_rowid: false,
+                    },
+                ),
+                local_changes
+                    .into_iter()
+                    .map(DatabaseTapeOperation::RowChange)
+                    .collect(),
+            )
+            .await?
+            .into_iter()
+            .filter_map(|operation| match operation {
+                DatabaseTapeOperation::RowChange(change) => Some(change),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
             let replayed_local_changes = !local_changes.is_empty();
             let recaptured_local_changes = replayed_local_changes;
             let mut preserve_local_replay_floor = None;

@@ -19,7 +19,7 @@ use crate::{
     client_proto::{
         LogicalOp, LogicalOpType, LogicalSchemaAction, LogicalSchemaKind, LogicalTxnData,
     },
-    database_replay_generator::DatabaseReplayGenerator,
+    database_replay_generator::{coalesce_rowid_identity_chains, DatabaseReplayGenerator},
     database_sync_engine::{DataStats, DatabaseSyncEngineOpts},
     database_sync_engine_io::{DataCompletion, DataPollResult, SyncEngineIo},
     database_tape::{
@@ -3014,6 +3014,12 @@ pub async fn push_logical_changes<IO: SyncEngineIo, Ctx>(
     let mut batch: Vec<DatabaseTapeRowChange> = Vec::new();
     let mut total_rows_changed: i64 = 0;
 
+    // Collect the whole unpushed stream before batching: chains of changes on
+    // rowid-identity tables must be coalesced across commit (and batch)
+    // boundaries, and the watermark the server records has to cover the folded
+    // tail of the stream.
+    let mut operations = Vec::new();
+    let mut max_scanned_change_id = replay_floor_change_id;
     let mut next_operation = changes.next(ctx.coro).await?;
     while let Some(operation) = next_operation.take() {
         next_operation = changes.next(ctx.coro).await?;
@@ -3033,15 +3039,32 @@ pub async fn push_logical_changes<IO: SyncEngineIo, Ctx>(
                 if !should_push_change(&change, opts)? {
                     continue;
                 }
+                max_scanned_change_id = max_scanned_change_id.max(change.change_id);
+                operations.push(DatabaseTapeOperation::RowChange(change));
+            }
+            DatabaseTapeOperation::Commit => operations.push(DatabaseTapeOperation::Commit),
+        }
+    }
+
+    let operations = coalesce_rowid_identity_chains(ctx.coro, &generator, operations).await?;
+
+    let mut operations = operations.into_iter().peekable();
+    while let Some(operation) = operations.next() {
+        match operation {
+            DatabaseTapeOperation::StmtReplay(_) | DatabaseTapeOperation::SchemaReplay(_) => {
+                panic!("changes iterator must not use replay-only operations")
+            }
+            DatabaseTapeOperation::RowChange(change) => {
                 batch.push(change);
             }
             DatabaseTapeOperation::Commit => {
                 // push batch if we reach threshold OR if this is last operation
-                let must_push =
-                    threshold.is_some_and(|t| batch.len() >= t) || next_operation.is_none();
+                let is_last_operation = operations.peek().is_none();
+                let must_push = threshold.is_some_and(|t| batch.len() >= t) || is_last_operation;
                 if !must_push {
                     continue;
                 }
+                let watermark_floor = is_last_operation.then_some(max_scanned_change_id);
                 let (rows_changed, next_change_id) = send_push_batch(
                     ctx,
                     &generator,
@@ -3050,6 +3073,7 @@ pub async fn push_logical_changes<IO: SyncEngineIo, Ctx>(
                     client_id,
                     source_pull_gen,
                     last_change_id,
+                    watermark_floor,
                 )
                 .await?;
                 total_rows_changed += rows_changed;
@@ -3082,6 +3106,7 @@ pub async fn push_logical_changes<IO: SyncEngineIo, Ctx>(
 ///
 /// Returns the count of rows that actually produced SQL steps
 /// (post-transformation, excluding `Skip`).
+#[allow(clippy::too_many_arguments)]
 async fn send_push_batch<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     generator: &DatabaseReplayGenerator,
@@ -3090,6 +3115,7 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
     client_id: &str,
     source_pull_gen: i64,
     mut last_change_id: Option<i64>,
+    watermark_floor: Option<i64>,
 ) -> Result<(i64, i64)> {
     let mut transformed = if opts.use_transform {
         Some(apply_transformation(ctx, batch_changes, generator).await?)
@@ -3268,10 +3294,15 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
         }
     }
 
-    if rows_changed > 0 {
+    // The watermark the server records for this client must cover every change
+    // the stream was scanned up to, not just the ones that produced SQL steps:
+    // coalescing may have folded or dropped the tail of the stream.
+    let next_change_id = last_change_id
+        .unwrap_or(0)
+        .max(watermark_floor.unwrap_or(0));
+    if rows_changed > 0 || next_change_id > last_change_id.unwrap_or(0) {
         tracing::info!("prepare update stmt for turso_sync_last_change_id table with client_id={} and last_change_id={:?}", client_id, last_change_id);
         // update turso_sync_last_change_id table with new value before commit
-        let next_change_id = last_change_id.unwrap_or(0);
         tracing::info!("push_logical_changes: client_id={client_id}, set pull_gen={source_pull_gen}, change_id={next_change_id}, rows_changed={rows_changed}");
         sql_over_http_requests.push(step(
             TURSO_SYNC_UPSERT_LAST_CHANGE_ID.to_string(),
@@ -3303,7 +3334,7 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
     };
 
     let _ = sql_execute_http(ctx, replay_hrana_request, &add_column_step_indices).await?;
-    Ok((rows_changed, last_change_id.unwrap_or(0)))
+    Ok((rows_changed, next_change_id))
 }
 
 pub async fn apply_transformation<IO: SyncEngineIo, Ctx>(
