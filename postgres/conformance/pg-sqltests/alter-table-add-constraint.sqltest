@@ -22,6 +22,15 @@ setup owners_and_pets {
     CREATE TABLE pets (id int PRIMARY KEY, owner_id int, owner_email text);
 }
 
+setup columns_of_many_types {
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE DOMAIN dmood AS mood;
+    CREATE DOMAIN dint AS int;
+    CREATE DOMAIN dbool AS boolean;
+    CREATE TABLE f (id int, bo boolean, m mood, dm dmood, di dint, db dbool, ia int[]);
+    INSERT INTO f VALUES (1, true, 'ok', 'ok', 1, true, '{1}');
+}
+
 @setup items
 test add-unique-with-a-name {
     ALTER TABLE items ADD CONSTRAINT items_code_uniq UNIQUE (code);
@@ -355,6 +364,156 @@ test add-check-of-a-string-constant-that-is-not-a-boolean {
 }
 @sqlstate 22P02
 expect error {invalid input syntax for type boolean: "abc"}
+
+@setup columns_of_many_types
+test add-check-of-an-enum-value {
+    ALTER TABLE f ADD CHECK (m);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type mood}
+
+@setup columns_of_many_types
+test add-check-of-an-enum-constant {
+    ALTER TABLE f ADD CHECK ('sad'::mood);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type mood}
+
+@setup columns_of_many_types
+test add-check-of-a-case-of-enum-values {
+    ALTER TABLE f ADD CHECK (CASE WHEN bo THEN m END);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type mood}
+
+@setup columns_of_many_types
+test add-check-of-a-domain-over-an-enum {
+    ALTER TABLE f ADD CHECK (dm);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type dmood}
+
+@setup columns_of_many_types
+test add-check-of-a-domain-over-an-integer {
+    ALTER TABLE f ADD CHECK (di);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type dint}
+
+# The message names a type of another schema without its key. PostgreSQL
+# writes s.dint and s.mood, because s is not in the search path.
+test add-check-of-a-domain-of-another-schema {
+    CREATE SCHEMA s;
+    CREATE DOMAIN s.dint AS integer;
+    CREATE TABLE g (di s.dint);
+    ALTER TABLE g ADD CHECK (di);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type (s\.)?dint\b}
+
+test add-check-of-an-enum-of-another-schema {
+    CREATE SCHEMA s;
+    CREATE TYPE s.mood AS ENUM ('sad', 'ok');
+    CREATE TABLE g (m s.mood);
+    ALTER TABLE g ADD CHECK (m);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type (s\.)?mood\b}
+
+@setup columns_of_many_types
+test add-check-of-a-domain-over-boolean {
+    ALTER TABLE f ADD CONSTRAINT f_db CHECK (db);
+    ALTER TABLE f ADD CONSTRAINT f_not_db CHECK (NOT db OR bo AND db);
+    SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 'f'::regclass AND contype = 'c' ORDER BY conname;
+}
+expect {
+    f_db|CHECK (db)
+    f_not_db|CHECK (((NOT db) OR (bo AND db)))
+}
+
+@setup columns_of_many_types
+test add-check-of-an-integer-array {
+    ALTER TABLE f ADD CHECK (ia);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type integer\[\]}
+
+@setup columns_of_many_types
+test add-check-of-an-array-constructor {
+    ALTER TABLE f ADD CHECK (ARRAY[1, 2]);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type integer\[\]}
+
+@setup columns_of_many_types
+test add-check-with-an-integer-argument-of-not {
+    ALTER TABLE f ADD CHECK (NOT id);
+}
+@sqlstate 42804
+expect error {argument of NOT must be type boolean, not type integer}
+
+@setup columns_of_many_types
+test add-check-with-an-integer-argument-of-and {
+    ALTER TABLE f ADD CHECK (id AND bo);
+}
+@sqlstate 42804
+expect error {argument of AND must be type boolean, not type integer}
+
+@setup columns_of_many_types
+test add-check-with-an-enum-argument-of-or {
+    ALTER TABLE f ADD CHECK (bo OR m);
+}
+@sqlstate 42804
+expect error {argument of OR must be type boolean, not type mood}
+
+@setup columns_of_many_types
+test add-check-with-a-domain-argument-of-not {
+    ALTER TABLE f ADD CHECK (bo AND NOT dm);
+}
+@sqlstate 42804
+expect error {argument of NOT must be type boolean, not type dmood}
+
+@setup columns_of_many_types
+test add-check-with-an-array-argument-of-and {
+    ALTER TABLE f ADD CHECK ((id > 0) AND (ia));
+}
+@sqlstate 42804
+expect error {argument of AND must be type boolean, not type integer\[\]}
+
+# PostgreSQL checks the arguments of an inner operator before those of the
+# outer one, and the arguments from left to right.
+@setup columns_of_many_types
+test add-check-checks-the-arguments-of-an-inner-and-first {
+    ALTER TABLE f ADD CHECK (NOT (id AND bo));
+}
+@sqlstate 42804
+expect error {argument of AND must be type boolean, not type integer}
+
+@setup columns_of_many_types
+test add-check-checks-the-arguments-from-left-to-right {
+    ALTER TABLE f ADD CHECK (id AND 'x');
+}
+@sqlstate 42804
+expect error {argument of AND must be type boolean, not type integer}
+
+@setup columns_of_many_types
+test add-check-with-a-string-constant-argument-that-is-not-a-boolean {
+    ALTER TABLE f ADD CHECK (NOT 'x');
+}
+@sqlstate 22P02
+expect error {invalid input syntax for type boolean: "x"}
+
+@setup columns_of_many_types
+test add-check-with-null-arguments {
+    ALTER TABLE f ADD CONSTRAINT f_not_null CHECK (NOT NULL);
+    ALTER TABLE f ADD CONSTRAINT f_bo_and_null CHECK (bo AND NULL);
+    SELECT conname FROM pg_constraint WHERE conrelid = 'f'::regclass AND contype = 'c' ORDER BY conname;
+}
+expect {
+    f_bo_and_null
+    f_not_null
+}
 
 @setup items
 test add-check-of-null {
