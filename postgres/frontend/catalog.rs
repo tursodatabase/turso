@@ -779,9 +779,16 @@ impl DialectChecks for PostgresDialect {
         construct: &str,
         condition: &turso_core::ast::Expr,
         source: &dyn Fn() -> turso_core::dialect::CastSource,
+        domain: &dyn Fn() -> Option<String>,
         condition_type: &turso_core::dialect::TypeRef,
     ) -> Result<()> {
-        crate::cast_planning::check_condition_type(construct, condition, source, condition_type)
+        crate::cast_planning::check_condition_type(
+            construct,
+            condition,
+            source,
+            domain,
+            condition_type,
+        )
     }
 
     /// PostgreSQL makes an index with the default btree operator class of the
