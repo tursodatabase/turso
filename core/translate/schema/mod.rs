@@ -11,7 +11,7 @@ pub(crate) use sqlite_schema_rows::{
 use crate::dialect::{
     AutomaticIndex, CatalogCmd, CmdContext, CreateSchema, CreateTable, CreateType,
     CreateVirtualTable, DropSchema, DropTable, DropType, EnumLabelChange,
-    ForeignKeyColumnCountCheck, TableText,
+    ForeignKeyColumnCountCheck, TableRemoval, TableText,
 };
 use std::collections::BTreeSet;
 
@@ -2258,6 +2258,21 @@ pub fn translate_drop_table(
         DroppedWithSequences::Table(&normalize_ident(name)),
     )? {
         dependents.push(usage);
+    }
+    match resolver.with_schema(database_id, |schema| {
+        connection.dialect().checks().check_table_removal(
+            TableRemoval::DropTable,
+            connection,
+            schema,
+            namespace.id,
+            &normalize_ident(name),
+        )
+    }) {
+        Ok(()) => {}
+        Err(LimboError::DependentObjects(refusal)) if !dependents.is_empty() => {
+            dependents.extend(refusal.dependents);
+        }
+        Err(err) => return Err(err),
     }
     if !dependents.is_empty() {
         return Err(LimboError::dependent_objects(

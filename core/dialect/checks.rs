@@ -1,8 +1,16 @@
 //! The decisions of a dialect to accept or refuse a statement.
 
 use super::{CastSource, TypeRef};
-use crate::schema::{ForeignKeyTargetProblem, TypeDef};
-use crate::Result;
+use crate::namespace::NamespaceId;
+use crate::schema::{ForeignKeyTargetProblem, Schema, TypeDef};
+use crate::{Connection, Result};
+
+/// A statement that removes a table or all of its rows at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableRemoval {
+    DropTable,
+    Truncate,
+}
 
 /// Decisions of a dialect to accept or refuse a statement that the engine
 /// can execute.
@@ -83,5 +91,19 @@ pub trait DialectChecks {
     fn check_foreign_key_target<'a>(
         &self,
         problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+    ) -> Result<()>;
+
+    /// Refuses `DROP TABLE` or `TRUNCATE` on `table` of `namespace` when
+    /// another table has a foreign key to it.
+    ///
+    /// PostgreSQL refuses both statements (`2BP01` and `0A000`). SQLite allows
+    /// them and runs the referencing tables' `ON DELETE` actions.
+    fn check_table_removal(
+        &self,
+        removal: TableRemoval,
+        connection: &Connection,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &str,
     ) -> Result<()>;
 }

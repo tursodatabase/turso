@@ -34,7 +34,7 @@ pub use catalog::{
     DropType, DropView, EnumLabelChange, NewOwner, OwnerColumn, RelationName, RenameColumn,
     RenameTable, RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
-pub use checks::DialectChecks;
+pub use checks::{DialectChecks, TableRemoval};
 
 use crate::ast::{self, Cmd, CreateTableBody, IdentityKind, Privilege, QualifiedName, Stmt};
 use crate::{
