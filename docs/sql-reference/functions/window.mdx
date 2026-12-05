@@ -74,6 +74,8 @@ where `<start>` and `<end>` (or the shorthand `<bound>`) are one of:
   For example, `ORDER BY d RANGE BETWEEN 1 PRECEDING AND CURRENT ROW` over a `date` column is an error, because PostgreSQL needs an `interval` offset there and Turso has no `interval` type. A parameter such as `?`, or a string such as `'1'`, is read as the column's type when the statement runs, as in PostgreSQL: over a `bigint` column `'1.5'` is an error, and over a `numeric` column it is the exact decimal 1.5. A domain, as the `ORDER BY` value or as the offset, counts as the type it is based on. When the `ORDER BY` value is a `numeric`, the bounds are computed with numeric arithmetic.
 - `GROUPS` counts peer groups (sets of rows that are equal on the `ORDER BY` expression).
 
+An offset must be a constant. In a frame written in the `OVER` clause, as in SQLite, an offset that names a column, calls a function, reads the current time or has a subquery is NULL, and its names are not looked up. The statement then fails with `frame starting offset must be a non-negative integer` (or `frame ending offset ...`) when the frame has rows. In a frame of a named window in the `WINDOW` clause, an offset that names a column fails with `no such column`. Through the PostgreSQL frontend, the names in an offset are looked up as in PostgreSQL.
+
 Example — a three-row moving window:
 
 ```sql

@@ -548,6 +548,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn binds_frame_offsets(&self) -> bool {
+        true
+    }
+
     fn update_from_set_computes_aggregates(&self) -> bool {
         false
     }

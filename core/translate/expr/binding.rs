@@ -1022,6 +1022,9 @@ fn bind_window_call(
         resolver,
     )?;
     if let Some(frame) = frame {
+        if !resolver.catalog.dialect.binds_frame_offsets() {
+            null_unless_constant(frame);
+        }
         // SQLite drops the rename tokens of a frame bound
         // (sqlite3WindowOffsetExpr, window.c:1165-1171).
         let mark = resolver.name_use_mark();
@@ -1042,6 +1045,48 @@ fn bind_window_call(
         report_error(binding, error, resolver)?;
     }
     Ok(())
+}
+
+/// Makes each offset of `frame` NULL when it names a column, calls a
+/// function, reads the current time or has a subquery, as SQLite's parser
+/// does for an offset that is not a constant (sqlite3WindowOffsetExpr). The
+/// frame check then fails when the statement runs. Without this, a rename
+/// of a column that an offset names would break the view: the rename keeps
+/// the old name in the offset, as SQLite does, and the binder would not find
+/// it. The parser makes an unquoted TRUE or FALSE a literal, so each
+/// `Expr::Id` names a column.
+fn null_unless_constant(frame: &mut ast::FrameClause) {
+    for bound in std::iter::once(&mut frame.start).chain(frame.end.as_mut()) {
+        let (ast::FrameBound::Preceding(expr) | ast::FrameBound::Following(expr)) = bound else {
+            continue;
+        };
+        let mut constant = true;
+        // The closure returns no error.
+        let _ = walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
+            constant &= !matches!(
+                e,
+                Expr::Literal(
+                    ast::Literal::CurrentDate
+                        | ast::Literal::CurrentTime
+                        | ast::Literal::CurrentTimestamp
+                ) | Expr::Id(_)
+                    | Expr::Name(_)
+                    | Expr::Qualified(..)
+                    | Expr::DoublyQualified(..)
+                    | Expr::FunctionCall { .. }
+                    | Expr::FunctionCallStar { .. }
+                    | Expr::Raise(..)
+                    | Expr::Subquery(_)
+                    | Expr::Exists(_)
+                    | Expr::InSelect { .. }
+                    | Expr::InTable { .. }
+            );
+            Ok(WalkControl::Continue)
+        });
+        if !constant {
+            **expr = Expr::Literal(ast::Literal::Null);
+        }
+    }
 }
 
 /// Binds the PARTITION BY and ORDER BY of the named window `name`, which a

@@ -462,6 +462,24 @@ test rows-column-offset-empty-table-ok {
 expect {
 }
 
+# SQLite's parser makes an offset that names a column NULL
+# (sqlite3WindowOffsetExpr) and does not bind its names. So an unknown
+# name is no error until the frame check runs.
+@setup empty_rows
+test rows-unknown-name-offset-empty-table-ok {
+    SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN zz PRECEDING AND CURRENT ROW) FROM te;
+}
+expect {
+}
+
+@setup base
+test rows-unknown-name-offset-rejected {
+    SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN zz PRECEDING AND CURRENT ROW) FROM t;
+}
+expect error {
+    frame starting offset must be a non-negative integer
+}
+
 # The end offset takes the same runtime-checked path: invalid over an
 # empty table is fine, and the error message names the ending offset.
 @setup empty_rows

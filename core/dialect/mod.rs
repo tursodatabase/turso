@@ -789,6 +789,14 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// Whether the names in a frame offset of a window are bound.
+    /// - SQLite's parser makes an offset that is not a constant NULL, so its
+    ///   names are not bound (window.c, sqlite3WindowOffsetExpr).
+    /// - PostgreSQL binds the offset (parse_clause.c, transformFrameOffset).
+    fn binds_frame_offsets(&self) -> bool {
+        false
+    }
+
     /// Whether the SET values of `UPDATE ... FROM` are an aggregate context:
     /// an aggregate there aggregates over all the joined rows.
     /// - In SQLite they are. It codes UPDATE FROM as a SELECT whose result
