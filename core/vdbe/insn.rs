@@ -488,11 +488,11 @@ pub struct HashDistinctData {
     pub target_pc: BranchOffset,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum ClearBtreeCount {
     Nothing,
     RowsWritten,
-    ChangesAndRowsWritten,
+    ChangesAndRowsWritten { table: Arc<BTreeTable> },
 }
 
 #[derive(Debug, Clone)]
