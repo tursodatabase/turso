@@ -3826,7 +3826,19 @@ mod tests {
                 assert!(last_valid_offset <= log.len());
                 match step {
                     Ok(Decode::Done(Some(frame))) => frames.push(frame),
-                    Ok(Decode::Done(None)) => break,
+                    Ok(Decode::Done(None)) => {
+                        // The end is final: more calls change nothing.
+                        let running_crc = decoder.running_crc();
+                        for _ in 0..3 {
+                            assert!(
+                                matches!(decoder.next_frame(), Ok(Decode::Done(None))),
+                                "a call after the end did not return the end"
+                            );
+                            assert_eq!(decoder.last_valid_offset(), last_valid_offset);
+                            assert_eq!(decoder.running_crc(), running_crc);
+                        }
+                        break;
+                    }
                     Ok(Decode::NeedData(request)) => {
                         let start = request.offset as usize;
                         assert_eq!(start, decoder.offset, "request does not continue the log");

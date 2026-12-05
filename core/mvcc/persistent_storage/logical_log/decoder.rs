@@ -96,11 +96,8 @@ enum FramePhase {
 ///
 /// `running_crc` is the chained CRC *up to and excluding* the in-flight unit; the
 /// in-flight unit folds onto a local copy that is committed back here only at its
-/// checkpoint. `frame_start` is captured once at frame open and is the value used
-/// for `last_valid_offset` when the frame turns out to be invalid — it must never
-/// be recomputed from the (mid-frame) consume cursor.
+/// checkpoint.
 struct FrameInProgress {
-    frame_start: usize,
     phase: FramePhase,
     // Header fields (filled once the Header phase completes):
     payload_size: usize,
@@ -118,9 +115,8 @@ struct FrameInProgress {
 }
 
 impl FrameInProgress {
-    fn new(frame_start: usize) -> Self {
+    fn new() -> Self {
         Self {
-            frame_start,
             phase: FramePhase::Header,
             payload_size: 0,
             op_count: 0,
@@ -251,6 +247,10 @@ pub(super) struct LogDecoder {
     /// `parse_next_transaction`, carried across requests for data. `None`
     /// between frames. See [`FrameInProgress`].
     frame_in_progress: Option<FrameInProgress>,
+    /// True after a torn or invalid frame. No frame can follow it, because
+    /// each frame continues the CRC of the frame before it. Without this
+    /// flag a later call would start a frame in the middle of the bad one.
+    at_end: bool,
     /// True when the last `feed` had no bytes. The log is then shorter than
     /// `log_size`, and the next `read_more_data` reports it.
     fed_no_bytes: bool,
@@ -279,6 +279,7 @@ impl LogDecoder {
             encrypted_payload_chunk_size,
             decrypt_scratch,
             frame_in_progress: None,
+            at_end: false,
             fed_no_bytes: false,
         }
     }
@@ -331,6 +332,7 @@ impl LogDecoder {
                 self.buffer_offset = 0;
                 self.frame_anchor = 0;
                 self.frame_in_progress = None;
+                self.at_end = false;
                 self.last_valid_offset = hdr_len;
                 Ok(HeaderReadResult::Valid(header))
             }
@@ -349,6 +351,7 @@ impl LogDecoder {
         self.buffer_offset = 0;
         self.frame_anchor = 0;
         self.frame_in_progress = None;
+        self.at_end = false;
         self.last_valid_offset = LOG_HDR_SIZE;
     }
 
@@ -379,21 +382,6 @@ impl LogDecoder {
     )]
     pub(super) fn next_frame(&mut self) -> DecodeResult<Option<Vec<ParsedOp>>> {
         loop {
-            // EOF fast-path, only meaningful when starting a fresh frame.
-            // When a frame is in progress we must resume it regardless of
-            // how few bytes remain from the latest checkpoint (e.g. only
-            // the 8-byte trailer is left), so gate the guard on
-            // `frame_in_progress.is_none()`. Rewind to the frame anchor
-            // first so a mid-frame `buffer_offset` does not undercount
-            // `remaining_bytes()`. `parse_next_transaction` rewinds again
-            // (idempotent).
-            if self.frame_in_progress.is_none() {
-                self.buffer_offset = self.frame_anchor;
-                if self.remaining_bytes() < TX_MIN_FRAME_SIZE {
-                    return Ok(Decode::Done(None));
-                }
-            }
-
             let ops = match return_if_need_data!(self.parse_next_transaction()) {
                 ParseResult::Frame(frame) => frame.ops,
                 ParseResult::Eof | ParseResult::InvalidFrame => {
@@ -417,22 +405,17 @@ impl LogDecoder {
     /// consume cursor so `read_more_data` can compact everything before it and a
     /// later request rewinds only to the latest checkpoint. Re-entry rewinds
     /// `buffer_offset` to `frame_anchor` and re-runs just the in-flight unit from
-    /// local state. `frame_start` is captured once at frame open (never
-    /// recomputed) so an invalid frame reports the correct `last_valid_offset`.
+    /// local state.
     pub(super) fn parse_next_transaction(&mut self) -> DecodeResult<ParseResult> {
         loop {
+            // A call that returned `NeedData` stopped in the middle of a
+            // unit. Parse that unit again from the latest checkpoint.
+            self.buffer_offset = self.frame_anchor;
             if self.frame_in_progress.is_none() {
-                // Start a fresh frame at the current consume cursor.
-                self.buffer_offset = self.frame_anchor;
-                if self.remaining_bytes() < TX_MIN_FRAME_SIZE {
+                if self.at_end || self.remaining_bytes() < TX_MIN_FRAME_SIZE {
                     return Ok(Decode::Done(ParseResult::Eof));
                 }
-                let frame_start = self.offset.saturating_sub(self.bytes_can_read());
-                self.frame_in_progress = Some(FrameInProgress::new(frame_start));
-            } else {
-                // Resume the in-flight frame: rewind the consume cursor to the
-                // latest checkpoint and re-run the current phase from there.
-                self.buffer_offset = self.frame_anchor;
+                self.frame_in_progress = Some(FrameInProgress::new());
             }
 
             let phase = self
@@ -444,8 +427,10 @@ impl LogDecoder {
                 FramePhase::Header => {
                     let header = match return_if_need_data!(self.parse_frame_header()) {
                         HeaderParseOutcome::Ok(header) => header,
-                        HeaderParseOutcome::Eof => return self.abort_frame_eof(),
-                        HeaderParseOutcome::Invalid => return self.invalidate_frame(),
+                        HeaderParseOutcome::Eof => return self.end_log(ParseResult::Eof),
+                        HeaderParseOutcome::Invalid => {
+                            return self.end_log(ParseResult::InvalidFrame)
+                        }
                     };
                     // Unencrypted frames with an extension block consume it as a
                     // separate phase; encrypted frames carry the extension inside
@@ -479,7 +464,7 @@ impl LogDecoder {
                     };
                     let bytes = match return_if_need_data!(self.try_consume_bytes(extension_size)) {
                         Some(bytes) => bytes,
-                        None => return self.abort_frame_eof(),
+                        None => return self.end_log(ParseResult::Eof),
                     };
                     let running_crc = crc32c::crc32c_append(running_crc, &bytes);
                     let portable_changes = match find_extension_payload(
@@ -490,7 +475,7 @@ impl LogDecoder {
                         Ok(payload) => payload,
                         Err(LimboError::Corrupt(msg)) => {
                             tracing::warn!("corrupt extension block: {msg}");
-                            return self.invalidate_frame();
+                            return self.end_log(ParseResult::InvalidFrame);
                         }
                         Err(e) => return Err(e.into()),
                     };
@@ -510,11 +495,11 @@ impl LogDecoder {
                             .phase = FramePhase::Trailer;
                         self.advance_checkpoint();
                     }
-                    Ok(Decode::Done(PayloadOutcome::Eof)) => return self.abort_frame_eof(),
+                    Ok(Decode::Done(PayloadOutcome::Eof)) => return self.end_log(ParseResult::Eof),
                     Ok(Decode::NeedData(request)) => return Ok(Decode::NeedData(request)),
                     Err(err) if matches!(*err, LimboError::Corrupt(_)) => {
                         tracing::warn!("corrupt payload: {err}");
-                        return self.invalidate_frame();
+                        return self.end_log(ParseResult::InvalidFrame);
                     }
                     Err(e) => return Err(e),
                 },
@@ -523,7 +508,7 @@ impl LogDecoder {
                     let trailer_bytes =
                         match return_if_need_data!(self.try_consume_fixed::<TX_TRAILER_SIZE>()) {
                             Some(bytes) => bytes,
-                            None => return self.abort_frame_eof(),
+                            None => return self.end_log(ParseResult::Eof),
                         };
                     let crc32c_expected = u32::from_le_bytes([
                         trailer_bytes[0],
@@ -543,10 +528,10 @@ impl LogDecoder {
                         .expect("frame in progress")
                         .running_crc;
                     if crc32c_expected != running_crc {
-                        return self.invalidate_frame();
+                        return self.end_log(ParseResult::InvalidFrame);
                     }
                     if end_magic != END_MAGIC {
-                        return self.invalidate_frame();
+                        return self.end_log(ParseResult::InvalidFrame);
                     }
                     return self.commit_frame();
                 }
@@ -558,8 +543,7 @@ impl LogDecoder {
     /// Reads from the current consume cursor and mutates only local state plus
     /// the consume cursor, so it is safe to re-run from the frame anchor on
     /// re-entry. The chained CRC is seeded from `self.running_crc` and folded
-    /// over the header bytes. Field/structural problems return `Invalid`; the
-    /// caller sets `last_valid_offset` from the captured `frame_start`.
+    /// over the header bytes. Field/structural problems return `Invalid`.
     fn parse_frame_header(&mut self) -> DecodeResult<HeaderParseOutcome> {
         // TX HEADER v2 layout (24 bytes):
         // FRAME_MAGIC(4) | payload_size(8) | op_count(4) | commit_ts(8)
@@ -1162,44 +1146,26 @@ impl LogDecoder {
         self.frame_anchor = self.buffer_offset;
     }
 
-    /// Torn tail: not enough bytes remain to finish the in-progress frame. Drop
-    /// it without advancing the chain — `last_valid_offset`/`running_crc` stay at
-    /// the last fully committed frame. EOF is terminal for a recovery pass
-    /// (`log_size` is fixed once recovery starts).
+    /// Ends the decode at the last valid frame. `result` is `Eof` when the
+    /// log ends before the end of the frame in progress (a torn tail), and
+    /// `InvalidFrame` when the frame has a bad field or a bad CRC.
+    /// `last_valid_offset` and `running_crc` stay at the end of the last
+    /// valid frame, so the writer overwrites the bad frame on the next
+    /// append.
     #[spec(
         captures: self.last_valid_offset as old_offset,
-        ensures: self.last_valid_offset == old_offset,
+        ensures: self.at_end && self.last_valid_offset == old_offset,
     )]
-    fn abort_frame_eof(&mut self) -> DecodeResult<ParseResult> {
+    fn end_log(&mut self, result: ParseResult) -> DecodeResult<ParseResult> {
         self.frame_in_progress = None;
-        Ok(Decode::Done(ParseResult::Eof))
-    }
-
-    /// The in-progress frame is structurally invalid (bad magic/flags/CRC/op).
-    /// Set `last_valid_offset` to the captured frame start so the writer
-    /// overwrites the torn frame on the next append, and drop the frame without
-    /// advancing the chain.
-    #[spec(
-        requires: self.frame_starts_at_last_valid_offset(),
-        captures: self.last_valid_offset as old_offset,
-        ensures: self.last_valid_offset == old_offset,
-    )]
-    fn invalidate_frame(&mut self) -> DecodeResult<ParseResult> {
-        let frame_start = self
-            .frame_in_progress
-            .as_ref()
-            .expect("frame in progress")
-            .frame_start;
-        self.last_valid_offset = frame_start;
-        self.frame_in_progress = None;
-        Ok(Decode::Done(ParseResult::InvalidFrame))
+        self.at_end = true;
+        Ok(Decode::Done(result))
     }
 
     /// Commit a fully validated frame: advance `last_valid_offset` to the byte
     /// past the trailer, carry this frame's CRC as the seed for the next frame,
     /// and move the frame anchor past the trailer.
     #[spec(
-        requires: self.frame_starts_at_last_valid_offset(),
         captures: self.last_valid_offset as old_offset,
         ensures: |out| {
             self.last_valid_offset > old_offset
@@ -1226,16 +1192,6 @@ impl LogDecoder {
             commit_ts: fip.commit_ts,
             end_offset: self.last_valid_offset,
         })))
-    }
-
-    /// Spec helper: true when the frame in progress starts at the end of the
-    /// last valid frame. Frames follow each other with no gap, so a torn or
-    /// invalid frame is cut at the end of the last valid frame.
-    #[cfg(anodized_panic)]
-    fn frame_starts_at_last_valid_offset(&self) -> bool {
-        self.frame_in_progress
-            .as_ref()
-            .is_some_and(|frame| frame.frame_start == self.last_valid_offset)
     }
 
     fn consume_and_crc_bytes(
