@@ -1794,7 +1794,7 @@ impl StreamingLogicalLogReader {
                     unreachable!("in_flight_read variant just matched Chunk");
                 };
                 let bytes_read = bytes_read.load(Ordering::Acquire);
-                self.decoder.feed(&buf.as_slice()[..bytes_read]);
+                self.decoder.feed(&buf.as_slice()[..bytes_read])?;
             }
 
             let request = match call(&mut self.decoder)? {
@@ -3845,7 +3845,10 @@ mod tests {
                         assert!(request.len > 0, "request for no bytes");
                         assert!(start + request.len <= log.len(), "request past the log end");
                         let len = feed_size().min(request.len);
-                        decoder.feed(&log[start..start + len]);
+                        if let Err(err) = decoder.feed(&log[start..start + len]) {
+                            error = Some(err.to_string());
+                            break;
+                        }
                     }
                     Err(err) => {
                         error = Some(err.to_string());
@@ -4352,24 +4355,35 @@ mod tests {
     ) {
         let encryption = encryption.as_ref();
         let written = write_prop_log(&prop_txs(txs), encryption);
+        // Count the feeds of a full decode, so that the empty feed is one
+        // of them.
+        let mut feed_count = 0usize;
+        decode_log_without_io(&written.bytes, encryption, || {
+            feed_count += 1;
+            600
+        });
+        if feed_count == 0 {
+            return;
+        }
+        let feeds_before_empty = feeds_before_empty as usize % feed_count;
         let mut feeds = 0usize;
-        let mut fed_empty = false;
         let decoded = decode_log_without_io(&written.bytes, encryption, || {
             feeds += 1;
-            match feeds > feeds_before_empty as usize {
-                true => {
-                    fed_empty = true;
-                    0
-                }
+            match feeds > feeds_before_empty {
+                true => 0,
                 false => 600,
             }
         });
-        if !fed_empty {
-            assert_eq!(decoded.frames, written.frames);
-            return;
-        }
         // The decoder asked for bytes, so at least one frame was not
         // complete when the file ended.
+        assert!(
+            decoded
+                .error
+                .as_ref()
+                .is_some_and(|error| error.contains("read 0 bytes")),
+            "{:?}",
+            decoded.error
+        );
         assert!(decoded.frames.len() < written.frames.len());
         assert_eq!(decoded.frames, written.frames[..decoded.frames.len()]);
         assert_eq!(
@@ -4379,12 +4393,13 @@ mod tests {
     }
 
     /// What this property checks: when a read returns no bytes before the
-    /// end of the log, the decode stops. The decoder returns only whole
-    /// frames from before that read, and its last valid offset is the end
-    /// of these frames.
+    /// end of the log, the decode stops with an error. The decoder returns
+    /// only whole frames from before that read, and its last valid offset
+    /// is the end of these frames.
     /// Why this matters: a file that is shorter than its reported size must
     /// not make recovery wait for bytes without end or replay a partial
-    /// frame.
+    /// frame. It is also not a torn tail: if recovery cut the log there, it
+    /// would lose the frames that a later read can return.
     #[quickcheck]
     fn prop_empty_feed_stops_decode(txs: Vec<PropTx>, feeds_before_empty: u8) {
         check_empty_feed_stops_decode(txs, feeds_before_empty, None);

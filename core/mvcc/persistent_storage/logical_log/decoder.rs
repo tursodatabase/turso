@@ -251,9 +251,6 @@ pub(super) struct LogDecoder {
     /// each frame continues the CRC of the frame before it. Without this
     /// flag a later call would start a frame in the middle of the bad one.
     at_end: bool,
-    /// True when the last `feed` had no bytes. The log is then shorter than
-    /// `log_size`, and the next `read_more_data` reports it.
-    fed_no_bytes: bool,
 }
 
 impl LogDecoder {
@@ -280,7 +277,6 @@ impl LogDecoder {
             decrypt_scratch,
             frame_in_progress: None,
             at_end: false,
-            fed_no_bytes: false,
         }
     }
 
@@ -357,13 +353,22 @@ impl LogDecoder {
 
     /// Gives the decoder the bytes that a read of the last [`ReadRequest`]
     /// returned. `bytes` starts at the offset of the request and is not
-    /// longer than the request. It can be shorter. An empty `bytes` means
-    /// that the log ends before its size, and the next call reports it.
+    /// longer than the request. It can be shorter.
+    ///
+    /// An empty `bytes` is an error: the file is shorter than the size that
+    /// it reported. This is not a torn tail, which ends at the reported
+    /// size, so the decoder does not cut the log there.
     #[spec(requires: bytes.len() <= self.log_size.saturating_sub(self.offset))]
-    pub(super) fn feed(&mut self, bytes: &[u8]) {
-        self.fed_no_bytes = bytes.is_empty();
+    pub(super) fn feed(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Err(LimboError::Corrupt(format!(
+                "Expected to read more bytes but read 0 bytes at offset {}",
+                self.offset
+            )));
+        }
         self.buffer.extend_from_slice(bytes);
         self.offset += bytes.len();
+        Ok(())
     }
 
     /// Reads the next complete transaction frame.
@@ -1368,7 +1373,7 @@ impl LogDecoder {
     /// consume cursor. When they are not, returns a request for more bytes
     /// of the log. The caller of the decoder answers the request with `feed`
     /// and calls the decoder again, which runs the in-flight unit again from
-    /// `frame_anchor`. If a read returned 0 bytes, that indicates corruption.
+    /// `frame_anchor`.
     #[spec(ensures: |out| match out {
         Ok(Decode::NeedData(request)) => {
             request.offset == self.offset as u64
@@ -1378,14 +1383,6 @@ impl LogDecoder {
         _ => true,
     })]
     fn read_more_data(&mut self, need: usize) -> DecodeResult<()> {
-        if std::mem::take(&mut self.fed_no_bytes) {
-            return Err(LimboError::Corrupt(format!(
-                "Expected to read more bytes but read 0 bytes at offset {}",
-                self.offset
-            ))
-            .into());
-        }
-
         let buffer_size = self.buffer.len();
         turso_assert!(
             buffer_size >= self.buffer_offset,
