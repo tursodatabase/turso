@@ -60,10 +60,14 @@ pub fn translate_select(
     Ok(num_result_cols)
 }
 
-/// [translate_select] for the rows of `INSERT INTO t VALUES (...), (...)`. An
-/// INSERT converts each row to its target column, so a bare VALUES source does
-/// not need one type for the rows of a column, whatever WITH clause it carries.
-/// `value_columns` has the column that each value of a row is written to.
+/// [translate_select] for the rows that an INSERT reads, and for the value
+/// that a trigger assigns to a column of NEW. Returns the number of result
+/// columns and the source of each value, which the planned query gives: only
+/// the plan knows the type of a scalar subquery. An INSERT converts each row
+/// of `INSERT INTO t VALUES (...), (...)` to its target column, so a bare
+/// VALUES source does not need one type for the rows of a column, whatever
+/// WITH clause it carries. `value_columns` has the column that each value of
+/// a row is written to.
 pub fn translate_insert_source_select(
     select: ast::Select,
     resolver: &Resolver,

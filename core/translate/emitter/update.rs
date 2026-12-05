@@ -1,5 +1,5 @@
 use super::gencol::{compute_generated_columns, emit_row_from_cursor, sets_custom_type_column};
-use super::new_values::{emit_input_conversion, StatementValues};
+use super::new_values::{emit_input_conversion, emit_stored_values, StatementValues};
 use super::TranslateCtx;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ast::{RefAct, ResolveType, TriggerEvent, TriggerTime};
@@ -1482,19 +1482,29 @@ fn emit_update_insns<'a>(
                     StatementValues::Only(&set_user_value_columns),
                     set_value_sources,
                 )?;
+                emit_stored_values(
+                    program,
+                    &t_ctx.resolver,
+                    &btree_table,
+                    start,
+                    &layout,
+                    StatementValues::Only(&set_user_value_columns),
+                )?;
                 // NEW row values are already in 'start' registers.
                 // If the rowid is being updated (INTEGER PRIMARY KEY in SET clause),
                 // use the new rowid register; otherwise use the current rowid (beg).
                 let new_rowid_reg = effective_rowid_reg;
 
-                // Compute virtual columns for NEW values
+                // Compute virtual columns for NEW values. emit_stored_values
+                // made the SET values stored values, so the row holds stored
+                // values only.
                 if let Table::BTree(ref btree) = target_table.table {
                     let new_ctx = DmlColumnContext::layout(
                         columns,
                         start,
                         new_rowid_reg,
                         layout.clone(),
-                        DmlRowForm::StoredExceptUpdated(user_value_columns.clone()),
+                        DmlRowForm::Stored,
                     );
                     compute_generated_columns(
                         program,
@@ -1637,6 +1647,18 @@ fn emit_update_insns<'a>(
     let update_affects_virtual_columns = affected_columns.count() > changed_columns.count();
     let has_returning = returning.as_ref().is_some_and(|r| !r.is_empty());
     if let Table::BTree(ref btree) = target_table.table {
+        // With BEFORE triggers, the SET values were converted from their
+        // sources before the triggers ran, and an assignment of a trigger
+        // converts the value that it sets. A second conversion from the
+        // source would read a converted value as a value of the source type:
+        // a date that the first conversion made from a text would be read as
+        // a text. So here the values have no known source, and this only
+        // checks their types.
+        let sources = if has_before_triggers {
+            &[][..]
+        } else {
+            set_value_sources
+        };
         emit_input_conversion(
             program,
             &t_ctx.resolver,
@@ -1644,7 +1666,7 @@ fn emit_update_insns<'a>(
             start,
             &layout,
             StatementValues::Only(&user_value_columns),
-            set_value_sources,
+            sources,
         )?;
         if notnull_checks_follow_type_check {
             // Before the generated columns are computed again below, so that
