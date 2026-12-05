@@ -896,8 +896,8 @@ impl File for UringFile {
     fn sync(&self, c: Completion, _sync_type: crate::io::FileSyncType) -> Result<Completion> {
         trace!("sync()");
         let fd = io_uring::types::Fd(self.file.as_raw_fd());
-        if self.dir_needs_sync.load(Ordering::Acquire) {
-            if let Some(parent_dir) = &self.parent_dir {
+        if let Some(parent_dir) = &self.parent_dir {
+            if self.dir_needs_sync.load(Ordering::Acquire) {
                 let dir_fd = open_parent_dir(parent_dir)?;
                 let key = get_key(c.clone());
                 let sync = io_uring::opcode::Fsync::new(fd).build().user_data(key);
@@ -913,8 +913,6 @@ impl File for UringFile {
                 // SAFETY: holding `state` Mutex.
                 unsafe { state.submit_entry(&self.ring, &sync)? };
                 return Ok(c);
-            } else {
-                self.dir_needs_sync.store(false, Ordering::Release);
             }
         }
         let sync = io_uring::opcode::Fsync::new(fd)

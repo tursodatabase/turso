@@ -9,9 +9,8 @@ use rustix::{
     fd::{AsFd, AsRawFd},
     fs::{self, FlockOperation},
 };
-use std::ffi::CString;
-use std::os::fd::{FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::{OwnedFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 
@@ -125,32 +124,23 @@ pub(crate) fn parent_dir_for_open(path: &str, flags: OpenFlags) -> Option<PathBu
 }
 
 pub(crate) fn open_parent_dir(dir: &Path) -> Result<Option<OwnedFd>> {
-    let c_path = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
-        LimboError::InvalidArgument("parent directory path contains interior NUL byte".into())
-    })?;
-    loop {
-        let fd = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        if fd != -1 {
-            return Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }));
-        }
-        let err = std::io::Error::last_os_error();
-        match err.kind() {
-            ErrorKind::Interrupted => continue,
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(dir)
+    {
+        Ok(file) => Ok(Some(OwnedFd::from(file))),
+        Err(err) => match err.kind() {
             ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::NotADirectory => {
                 debug!(
                     "skipping parent directory sync for '{}': {}",
                     dir.display(),
                     err
                 );
-                return Ok(None);
+                Ok(None)
             }
-            _ => return Err(io_error(err, "open_parent_dir")),
-        }
+            _ => Err(io_error(err, "open_parent_dir")),
+        },
     }
 }
 
@@ -597,11 +587,11 @@ impl File for UnixFile {
             #[cfg(not(target_vendor = "apple"))]
             trace!("fsync");
 
-            if self.dir_needs_sync.load(Ordering::Acquire) {
-                if let Some(parent_dir) = &self.parent_dir {
+            if let Some(parent_dir) = &self.parent_dir {
+                if self.dir_needs_sync.load(Ordering::Acquire) {
                     sync_parent_dir(parent_dir, sync_type)?;
+                    self.dir_needs_sync.store(false, Ordering::Release);
                 }
-                self.dir_needs_sync.store(false, Ordering::Release);
             }
 
             c.complete(0);
