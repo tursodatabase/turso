@@ -789,6 +789,13 @@ impl Statement {
                     "tx_state": self.connection.get_tx_state()
                 }
             );
+            // The program does not roll back on SchemaUpdated, so the implicit transaction
+            // that the last attempt started is still open. If it stays open, the next
+            // autocommit statement on this connection runs inside it and is never committed.
+            if let Err(err) = self.rollback_autocommit_txn() {
+                self.release_active_root_if_counted(true);
+                return Err(err);
+            }
         }
 
         // Aggregate metrics when statement completes
