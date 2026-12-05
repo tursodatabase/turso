@@ -1220,6 +1220,21 @@ impl Connection {
         self.bump_prepare_context_generation();
     }
 
+    /// Gives the connection the committed schema of the main database again,
+    /// after a rollback of a transaction that changed the schema.
+    pub(crate) fn install_committed_schema(&self) {
+        *self.schema.write() = self.db.clone_schema();
+        // SQLite loads the schema again after such a rollback, which
+        // connects each virtual table again.
+        self.schema
+            .read()
+            .disconnect_virtual_tables(self.vtab_owner_id);
+        // Programs prepared against the rolled-back schema may use btrees
+        // that no longer exist, and later DDL can bring the schema version
+        // back to the number they were prepared with.
+        self.bump_prepare_context_generation();
+    }
+
     /// Bump the prepare context generation counter. Must be called whenever any
     /// connection setting that is tracked in `PrepareContext` changes, so that
     /// prepared statements know they need to be reprepared.
@@ -5290,6 +5305,18 @@ impl Connection {
             temp_schema_snapshot,
             staged_schema_snapshot,
         )
+    }
+
+    /// Forgets the cached schema cookie of `main_pager` and of the temp and
+    /// attached pagers, after a rollback of their pages. The next read of
+    /// each header caches the cookie again.
+    pub(crate) fn forget_cached_schema_cookies(&self, main_pager: &Pager) {
+        self.with_all_attached_pagers_with_index(|pagers| {
+            for (_db_id, attached_pager) in pagers {
+                attached_pager.set_schema_cookie(None);
+            }
+        });
+        main_pager.set_schema_cookie(None);
     }
 
     pub(crate) fn release_named_savepoint_frame(&self, name: &str) -> SavepointResult {

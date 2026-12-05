@@ -2884,6 +2884,162 @@ fn virtual_table_objects_are_per_connection() {
     );
 }
 
+/// CREATE VIRTUAL TABLE writes the schema row and the schema cookie before
+/// the schema load calls the module. When the module refuses the arguments,
+/// only the statement rolls back, and the connection goes back to the schema
+/// from before it. The transaction goes on, and COMMIT keeps the INSERT from
+/// before the failed statement, as in SQLite.
+#[test]
+fn failed_create_virtual_table_in_transaction() {
+    for end in ["COMMIT", "ROLLBACK"] {
+        let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)));
+        let api = unsafe { conn._build_turso_ext() };
+        let code = unsafe { CArgumentsModule::register_CArgumentsModule(&api) };
+        unsafe { conn._free_extension_ctx(api) };
+        assert_eq!(code, ResultCode::OK);
+        let values =
+            |c: &Arc<Connection>, sql: &str| c.prepare(sql).unwrap().run_collect_rows().unwrap();
+
+        conn.execute("CREATE TABLE t(a)").unwrap();
+        conn.execute("BEGIN").unwrap();
+        conn.execute("INSERT INTO t VALUES (1)").unwrap();
+        assert!(conn
+            .execute("CREATE VIRTUAL TABLE bad USING c_arguments_module(1)")
+            .is_err());
+        assert_eq!(
+            values(&conn, "SELECT a FROM t"),
+            vec![vec![Value::from_i64(1)]]
+        );
+        conn.execute(end).unwrap();
+        conn.execute("CREATE TABLE u(x)").unwrap();
+        let kept = if end == "COMMIT" {
+            vec![vec![Value::from_i64(1)]]
+        } else {
+            vec![]
+        };
+        let other = conn
+            .db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        assert_eq!(values(&other, "SELECT a FROM t"), kept);
+        assert_eq!(
+            values(&other, "SELECT name FROM sqlite_schema ORDER BY name"),
+            vec![vec![Value::build_text("t")], vec![Value::build_text("u")]]
+        );
+    }
+}
+
+/// The load of the schemas after a failed statement in a transaction also
+/// finds the module of a virtual table that the connection did not load.
+/// Only the statement rolls back, and the transaction goes on.
+#[test]
+fn failed_drop_column_in_transaction_without_the_module() {
+    let conn = c_store_connection();
+    conn.execute("CREATE TABLE t(x, y)").unwrap();
+    conn.execute("CREATE VIEW v AS SELECT y FROM t").unwrap();
+    conn.execute("CREATE VIRTUAL TABLE kv USING c_store_module")
+        .unwrap();
+    let other = conn
+        .db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    other.execute("BEGIN").unwrap();
+    other.execute("INSERT INTO t VALUES (1, 2)").unwrap();
+    let err = other.execute("ALTER TABLE t DROP COLUMN y").unwrap_err();
+    assert!(err.to_string().contains("cannot drop column"), "{err}");
+    other.execute("INSERT INTO t VALUES (3, 4)").unwrap();
+    other.execute("COMMIT").unwrap();
+    assert_eq!(
+        other
+            .prepare("SELECT x, y FROM t ORDER BY x")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        vec![
+            vec![Value::from_i64(1), Value::from_i64(2)],
+            vec![Value::from_i64(3), Value::from_i64(4)],
+        ]
+    );
+}
+
+/// The schema load after a failed statement in a transaction can fail too.
+/// Then the whole transaction rolls back, and the connection gets the
+/// committed schema. Here the load fails because the module of a virtual
+/// table declares a schema that does not parse. Before, the connection kept
+/// the part of the schema that the load had read, here no table at all, also
+/// after ROLLBACK.
+#[test]
+fn failed_schema_reload_rolls_back_the_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema_file = dir.path().join("schema.sql");
+    std::fs::write(&schema_file, "CREATE TABLE x(value INTEGER)").unwrap();
+    let conn = file_schema_connection();
+    conn.execute("CREATE TABLE t(a)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1), (1)").unwrap();
+    conn.execute(format!(
+        "CREATE VIRTUAL TABLE fv USING file_schema('{}')",
+        schema_file.display()
+    ))
+    .unwrap();
+    let values = |sql: &str| conn.prepare(sql).unwrap().run_collect_rows().unwrap();
+
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO t VALUES (2)").unwrap();
+    std::fs::write(&schema_file, "not a schema").unwrap();
+    let err = conn.execute("CREATE UNIQUE INDEX u ON t(a)").unwrap_err();
+    assert!(
+        err.to_string().contains("UNIQUE constraint failed"),
+        "{err}"
+    );
+    assert!(conn.get_auto_commit());
+    assert_eq!(
+        values("SELECT a FROM t"),
+        vec![vec![Value::from_i64(1)], vec![Value::from_i64(1)]]
+    );
+    let err = conn.execute("CREATE TABLE t(a)").unwrap_err();
+    assert!(err.to_string().contains("already exists"), "{err}");
+}
+
+/// The schema load after a failed statement in a transaction keeps a
+/// virtual table that its module cannot connect any more, as the load after
+/// ALTER TABLE does. So only the statement rolls back, as in SQLite, and the
+/// transaction goes on.
+#[test]
+fn failed_statement_in_transaction_keeps_a_virtual_table_that_cannot_connect() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema_file = dir.path().join("schema.sql");
+    std::fs::write(&schema_file, "CREATE TABLE x(value INTEGER)").unwrap();
+    let conn = file_schema_connection();
+    conn.execute("CREATE TABLE t(a)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1), (1)").unwrap();
+    conn.execute(format!(
+        "CREATE VIRTUAL TABLE fv USING file_schema('{}')",
+        schema_file.display()
+    ))
+    .unwrap();
+    let values = |sql: &str| conn.prepare(sql).unwrap().run_collect_rows().unwrap();
+
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO t VALUES (2)").unwrap();
+    std::fs::remove_file(&schema_file).unwrap();
+    let err = conn.execute("CREATE UNIQUE INDEX u ON t(a)").unwrap_err();
+    assert!(
+        err.to_string().contains("UNIQUE constraint failed"),
+        "{err}"
+    );
+    assert!(!conn.get_auto_commit());
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(
+        values("SELECT a FROM t"),
+        vec![
+            vec![Value::from_i64(1)],
+            vec![Value::from_i64(1)],
+            vec![Value::from_i64(2)]
+        ]
+    );
+}
+
 fn c_store_connection() -> Arc<Connection> {
     let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)));
     let api = unsafe { conn._build_turso_ext() };
