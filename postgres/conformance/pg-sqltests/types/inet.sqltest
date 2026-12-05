@@ -1,0 +1,583 @@
+# The inet and cidr types read text as PostgreSQL does, write it in its
+# canonical form, and order their values by family, network, mask and address.
+
+@database :memory:
+
+test inet-reads-an-address-with-or-without-a-mask {
+    SELECT
+        '192.168.1.5'::inet,
+        '192.168.1.5/24'::inet,
+        '192.168.1.5/32'::inet,
+        '10.1.2.3/8'::inet,
+        '0.0.0.0/0'::inet;
+}
+expect {
+    192.168.1.5|192.168.1.5/24|192.168.1.5|10.1.2.3/8|0.0.0.0/0
+}
+
+test inet-reads-ipv6-and-writes-its-shortest-form {
+    SELECT
+        '::1'::inet,
+        '2001:db8::1/64'::inet,
+        '2001:0DB8:0000:0000:0000:0000:0000:0001'::inet,
+        '::ffff:1.2.3.4'::inet,
+        '::/0'::inet,
+        '1:2:3:4:5:6:7:8'::inet;
+}
+expect {
+    ::1|2001:db8::1/64|2001:db8::1|::ffff:1.2.3.4|::/0|1:2:3:4:5:6:7:8
+}
+
+test cidr-always-writes-its-mask {
+    SELECT '192.168.1.5'::cidr, '10.1.2.0/24'::cidr, '2001:db8::/32'::cidr, '::1'::cidr;
+}
+expect {
+    192.168.1.5/32|10.1.2.0/24|2001:db8::/32|::1/128
+}
+
+test cidr-reads-the-abbreviated-forms {
+    SELECT '10'::cidr, '192.168'::cidr, '224'::cidr, '0x0a'::cidr, '10.1'::cidr;
+}
+expect {
+    10.0.0.0/8|192.168.0.0/24|224.0.0.0/4|10.0.0.0/8|10.1.0.0/16
+}
+
+test inet-refuses-an-abbreviated-address {
+    SELECT '192.168'::inet;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type inet: "192.168"
+}
+
+test inet-refuses-an-octet-above-255 {
+    SELECT '192.168.1.256'::inet;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type inet: "192.168.1.256"
+}
+
+test inet-refuses-a-mask-above-the-length-of-the-address {
+    SELECT '10.0.0.1/33'::inet;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type inet: "10.0.0.1/33"
+}
+
+test inet-refuses-text-that-is-not-an-address {
+    SELECT 'a'::inet;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type inet: "a"
+}
+
+test inet-refuses-white-space-around-the-address {
+    SELECT ' 10.0.0.1'::inet;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type inet: " 10.0.0.1"
+}
+
+test inet-refuses-two-double-colons {
+    SELECT '1::2::3'::inet;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type inet: "1::2::3"
+}
+
+test cidr-refuses-bits-to-the-right-of-the-mask {
+    SELECT '10.1.2.3/24'::cidr;
+}
+@sqlstate 22P02
+expect error {
+    invalid cidr value: "10.1.2.3/24"
+}
+
+test inet-keeps-bits-to-the-right-of-the-mask {
+    SELECT '10.1.2.3/24'::inet;
+}
+expect {
+    10.1.2.3/24
+}
+
+test inet-and-cidr-columns-keep-and-write-their-values {
+    CREATE TABLE t (a inet, c cidr);
+    INSERT INTO t VALUES ('10.0.0.1', '10.0.0.0/8'), ('::1/128', '2001:db8::/32'), (NULL, NULL);
+    SELECT a, c FROM t ORDER BY a NULLS LAST;
+}
+expect {
+    10.0.0.1|10.0.0.0/8
+    ::1|2001:db8::/32
+    |
+}
+
+test inet-column-refuses-a-value-that-is-not-an-address {
+    CREATE TABLE t (a inet);
+    INSERT INTO t VALUES ('10.0.0.256');
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type inet: "10.0.0.256"
+}
+
+test cidr-column-refuses-bits-to-the-right-of-the-mask {
+    CREATE TABLE t (c cidr);
+    INSERT INTO t VALUES ('10.0.0.1/8');
+}
+@sqlstate 22P02
+expect error {
+    invalid cidr value: "10.0.0.1/8"
+}
+
+test inet-column-takes-a-default {
+    CREATE TABLE t (id int, a inet DEFAULT '127.0.0.1');
+    INSERT INTO t (id) VALUES (1);
+    SELECT a FROM t;
+}
+expect {
+    127.0.0.1
+}
+
+test inet-values-sort-by-family-network-mask-and-address {
+    CREATE TABLE t (id int, a inet);
+    INSERT INTO t VALUES
+        (1, '10.0.0.1/24'), (2, '::1'), (3, '10.0.0.1'), (4, '9.0.0.0/8'),
+        (5, '10.0.0.1/8'), (6, '10.0.0.0/8'), (7, '192.168.0.0/16'),
+        (8, '10.0.0.0/32'), (9, '10.0.0.0/16'), (10, '2001:db8::/32'),
+        (11, '::/0'), (12, '0.0.0.0/0');
+    SELECT id FROM t ORDER BY a, id;
+}
+expect {
+    12
+    4
+    6
+    5
+    9
+    1
+    8
+    3
+    7
+    11
+    2
+    10
+}
+
+test inet-values-order-by-descending {
+    CREATE TABLE t (a inet);
+    INSERT INTO t VALUES ('10.0.0.1'), ('9.0.0.0/8'), ('::1'), ('10.0.0.0/8');
+    SELECT a FROM t ORDER BY a DESC;
+}
+expect {
+    ::1
+    10.0.0.1
+    10.0.0.0/8
+    9.0.0.0/8
+}
+
+test inet-distinct-and-group-by-use-the-same-equality {
+    CREATE TABLE t (a inet);
+    INSERT INTO t VALUES ('10.0.0.1'), ('10.0.0.1/32'), ('10.0.0.1/24'), ('10.0.0.1');
+    SELECT count(DISTINCT a), count(*) FROM t;
+}
+expect {
+    2|4
+}
+
+test inet-group-by {
+    CREATE TABLE t (a inet);
+    INSERT INTO t VALUES ('10.0.0.1'), ('10.0.0.1/32'), ('10.0.0.1/24'), ('10.0.0.1');
+    SELECT a, count(*) FROM t GROUP BY a ORDER BY a;
+}
+expect {
+    10.0.0.1/24|1
+    10.0.0.1|3
+}
+
+test inet-unique-refuses-an-equal-value {
+    CREATE TABLE t (a inet UNIQUE);
+    INSERT INTO t VALUES ('10.0.0.1'), ('10.0.0.1/32');
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "t_a_key"
+}
+
+test inet-unique-accepts-values-with-another-mask {
+    CREATE TABLE t (a inet UNIQUE);
+    INSERT INTO t VALUES ('10.0.0.1'), ('10.0.0.1/24');
+    SELECT count(*) FROM t;
+}
+expect {
+    2
+}
+
+test inet-index-answers-a-range {
+    CREATE TABLE t (id int, a inet);
+    CREATE INDEX t_a ON t (a);
+    INSERT INTO t VALUES (1, '10.0.0.1/24'), (2, '::1'), (3, '10.0.0.1'), (4, '9.0.0.0/8'), (5, '10.0.0.1/8'), (6, '10.0.0.0/8'), (7, '192.168.0.0/16'), (9, '10.0.0.0/16');
+    SELECT id FROM t WHERE a >= '10.0.0.0/8' AND a < '10.0.0.0/16' ORDER BY a;
+}
+expect {
+    6
+    5
+}
+
+test inet-compares-two-values {
+    SELECT
+        '10.0.0.1'::inet < '10.0.0.2'::inet,
+        '10.0.0.0/8'::inet < '10.0.0.0/16'::inet,
+        '::1'::inet > '1.2.3.4'::inet,
+        '10.0.0.1'::inet = '10.0.0.1/32'::inet,
+        '10.0.0.1'::inet <> '10.0.0.1/24'::inet,
+        '10.0.0.1/24'::inet <= '10.0.0.1/24'::inet,
+        '10.0.0.1/24'::inet >= '10.0.0.2/24'::inet;
+}
+expect {
+    t|t|t|t|t|t|f
+}
+
+test inet-column-equals-a-literal-in-another-spelling {
+    CREATE TABLE t (a inet);
+    INSERT INTO t VALUES ('10.0.0.1'), ('10.0.0.2');
+    SELECT count(*) FROM t WHERE a = '10.0.0.1/32';
+}
+expect {
+    1
+}
+
+test inet-column-is-in-a-list {
+    CREATE TABLE t (a inet);
+    INSERT INTO t VALUES ('10.0.0.1'), ('10.0.0.2'), ('10.0.0.3');
+    SELECT count(*) FROM t WHERE a IN ('10.0.0.1/32', '10.0.0.3');
+}
+expect {
+    2
+}
+
+test cidr-and-inet-compare-as-inet {
+    SELECT '10.1.0.0/16'::cidr = '10.1.0.0/16'::inet, '10.0.0.0/8'::cidr < '10.0.0.1'::inet;
+}
+expect {
+    t|t
+}
+
+test cidr-column-equals-a-literal-with-bits-to-the-right-of-the-mask {
+    CREATE TABLE t (c cidr);
+    INSERT INTO t VALUES ('10.0.0.0/8');
+    SELECT (SELECT count(*) FROM t WHERE c = '10.0.0.1/8'), (SELECT count(*) FROM t WHERE c IN ('10.0.0.1/8'));
+}
+expect {
+    0|0
+}
+
+test inet-does-not-equal-text {
+    SELECT '10.0.0.1'::inet = '10.0.0.1'::text;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: inet = text
+}
+
+test inet-does-not-equal-macaddr {
+    SELECT '10.0.0.1'::inet = '08:00:2b:01:02:03'::macaddr;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: inet = macaddr
+}
+
+test inet-casts-to-text-with-its-mask {
+    SELECT '10.0.0.1'::inet::text, '10.0.0.1/24'::inet::text, '::1'::inet::varchar, '10.0.0.0/8'::cidr::text;
+}
+expect {
+    10.0.0.1/32|10.0.0.1/24|::1/128|10.0.0.0/8
+}
+
+test text-casts-to-inet-and-cidr {
+    SELECT '10.0.0.1/24'::text::inet, '10.0.0.0/8'::text::cidr;
+}
+expect {
+    10.0.0.1/24|10.0.0.0/8
+}
+
+test text-column-casts-to-inet {
+    CREATE TABLE t (s text);
+    INSERT INTO t VALUES ('::1'), ('10.0.0.1/8');
+    SELECT s::inet FROM t ORDER BY s::inet;
+}
+expect {
+    10.0.0.1/8
+    ::1
+}
+
+test text-that-is-not-an-address-fails-the-cast {
+    SELECT 'x'::text::inet;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type inet: "x"
+}
+
+test cidr-casts-to-inet {
+    SELECT '10.0.0.0/8'::cidr::inet, ('10.0.0.0/8'::cidr::inet)::text;
+}
+expect {
+    10.0.0.0/8|10.0.0.0/8
+}
+
+test inet-casts-to-cidr-and-clears-the-bits-to-the-right-of-the-mask {
+    SELECT '10.1.2.3/24'::inet::cidr, '10.1.2.3'::inet::cidr, '2001:db8::1/32'::inet::cidr;
+}
+expect {
+    10.1.2.0/24|10.1.2.3/32|2001:db8::/32
+}
+
+test inet-column-assigns-a-cidr {
+    CREATE TABLE t (a inet);
+    INSERT INTO t SELECT '10.0.0.0/8'::cidr;
+    SELECT a FROM t;
+}
+expect {
+    10.0.0.0/8
+}
+
+test cidr-column-assigns-an-inet {
+    CREATE TABLE t (c cidr);
+    INSERT INTO t SELECT '10.1.2.3/24'::inet;
+    SELECT c FROM t;
+}
+expect {
+    10.1.2.0/24
+}
+
+test inet-joins-text-with-its-mask {
+    SELECT '10.0.0.1'::inet || 'x', 'x' || '10.0.0.1/24'::inet, 'x' || '10.0.0.0/8'::cidr;
+}
+expect {
+    10.0.0.1/32x|x10.0.0.1/24|x10.0.0.0/8
+}
+
+test inet-copy-out-writes-the-address {
+    CREATE TABLE t (a inet, c cidr);
+    INSERT INTO t VALUES ('10.0.0.1', '10.0.0.0/8'), ('::1/64', '::/0');
+    COPY t TO STDOUT;
+}
+expect {
+    10.0.0.1|10.0.0.0/8
+    ::1/64|::/0
+}
+
+test inet-array-keeps-its-elements {
+    SELECT ARRAY['10.0.0.1'::inet, '::1'::inet];
+}
+expect {
+    {10.0.0.1,::1}
+}
+
+test inet-min-and-max-follow-the-order-of-the-type {
+    CREATE TABLE t (a inet, c cidr);
+    INSERT INTO t VALUES ('10.0.0.1', '10.0.0.0/8'), ('9.0.0.0/8', '9.0.0.0/8'), ('::1', '::/0');
+    SELECT min(a), max(a), min(c), max(c) FROM t;
+}
+expect {
+    9.0.0.0/8|::1|9.0.0.0/8|::/0
+}
+
+test cidr-values-sort-by-family-network-and-mask {
+    CREATE TABLE t (c cidr);
+    INSERT INTO t VALUES ('10.0.0.0/16'), ('9.0.0.0/8'), ('10.0.0.0/8'), ('::/0');
+    SELECT c FROM t ORDER BY c;
+}
+expect {
+    9.0.0.0/8
+    10.0.0.0/8
+    10.0.0.0/16
+    ::/0
+}
+
+test cidr-unique-refuses-an-equal-value {
+    CREATE TABLE t (c cidr UNIQUE);
+    INSERT INTO t VALUES ('10.0.0.0/8'), ('10.0.0.0/8');
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "t_c_key"
+}
+
+test inet-window-orders-by-the-order-of-the-type {
+    CREATE TABLE t (a inet);
+    INSERT INTO t VALUES ('10.0.0.2'), ('10.0.0.1');
+    SELECT a, row_number() OVER (ORDER BY a) FROM t ORDER BY a;
+}
+expect {
+    10.0.0.1|1
+    10.0.0.2|2
+}
+
+test inet-is-compared-with-any-and-in {
+    SELECT
+        '10.0.0.1'::inet = ANY (ARRAY['10.0.0.1'::inet]),
+        '10.0.0.1'::inet IN ('10.0.0.1'::inet, '::1'::inet);
+}
+expect {
+    t|t
+}
+
+test inet-union-merges-equal-values {
+    SELECT '10.0.0.1'::inet UNION SELECT '10.0.0.1/32'::inet;
+}
+expect {
+    10.0.0.1
+}
+
+test inet-coalesce-and-case-keep-the-type {
+    SELECT coalesce(NULL::inet, '10.0.0.1'::inet), CASE WHEN true THEN '10.0.0.1/8'::inet END;
+}
+expect {
+    10.0.0.1|10.0.0.1/8
+}
+
+test inet-update-reads-the-literal {
+    CREATE TABLE t (id int, a inet);
+    INSERT INTO t VALUES (1, '10.0.0.1');
+    UPDATE t SET a = '192.168.0.1/16' WHERE id = 1;
+    SELECT a FROM t;
+}
+expect {
+    192.168.0.1/16
+}
+
+test pg-input-is-valid-reads-inet-and-cidr-as-postgres-does {
+    SELECT
+        pg_input_is_valid('10.0.0.1/24', 'inet'),
+        pg_input_is_valid('10.0.0.1/24', 'cidr'),
+        pg_input_is_valid('192.168', 'inet'),
+        pg_input_is_valid('192.168', 'cidr'),
+        pg_input_is_valid('10.0.0.256', 'inet');
+}
+expect {
+    t|f|f|t|f
+}
+
+test int4-does-not-cast-to-inet {
+    SELECT 5::inet;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type integer to inet
+}
+
+test inet-does-not-cast-to-int4 {
+    SELECT '10.0.0.1'::inet::int4;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type inet to integer
+}
+
+test inet-does-not-cast-to-macaddr {
+    SELECT '10.0.0.1'::inet::macaddr;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type inet to macaddr
+}
+
+@compat-gap "type:inet[]"
+test inet-array-column {
+    CREATE TABLE t (a inet[]);
+    INSERT INTO t VALUES (ARRAY['10.0.0.1'::inet, '::1'::inet]);
+    SELECT a, a[2]::text FROM t;
+}
+expect {
+    {10.0.0.1,::1}|::1/128
+}
+@sqlstate 42601
+expect @tursopg error {
+    arrays of type inet are not supported
+}
+
+@compat-gap "function:concat"
+test concat-writes-an-inet-as-text {
+    CREATE TABLE t (a inet);
+    INSERT INTO t VALUES ('10.0.0.1/24');
+    SELECT concat(a, 'x') = '10.0.0.1/24x' FROM t;
+}
+expect {
+    t
+}
+@sqlstate 42883
+expect @tursopg error {
+    function concat\(inet, unknown\) does not exist
+}
+
+@compat-gap "function:concat_ws"
+test concat-ws-writes-an-inet-as-text {
+    CREATE TABLE t (a inet);
+    INSERT INTO t VALUES ('10.0.0.1/24');
+    SELECT concat_ws('-', a, 'x') = '10.0.0.1/24-x' FROM t;
+}
+expect {
+    t
+}
+@sqlstate 42883
+expect @tursopg error {
+    function concat_ws\(unknown, inet, unknown\) does not exist
+}
+
+@compat-gap "function:format"
+test format-writes-an-inet-as-text {
+    CREATE TABLE t (a inet);
+    INSERT INTO t VALUES ('10.0.0.1/24');
+    SELECT format('%s', a) = '10.0.0.1/24' FROM t;
+}
+expect {
+    t
+}
+@sqlstate 42883
+expect @tursopg error {
+    function format\(unknown, inet\) does not exist
+}
+
+@compat-gap "function:to_jsonb"
+test to-jsonb-writes-an-inet-as-text {
+    CREATE TABLE t (a inet);
+    INSERT INTO t VALUES ('10.0.0.1/24');
+    SELECT to_jsonb(a)::text = '"10.0.0.1/24"' FROM t;
+}
+expect {
+    t
+}
+@sqlstate 42883
+expect @tursopg error {
+    function to_jsonb\(inet\) does not exist
+}
+
+@compat-gap "function:array_to_string"
+test array-to-string-writes-an-inet-as-text {
+    CREATE TABLE t (a inet);
+    INSERT INTO t VALUES ('10.0.0.1/24');
+    SELECT array_to_string(ARRAY[a], ',') = '10.0.0.1/24' FROM t;
+}
+expect {
+    t
+}
+@sqlstate 42883
+expect @tursopg error {
+    function array_to_string\(inet\[\], unknown\) does not exist
+}
+
+test length-of-an-inet {
+    CREATE TABLE t (a inet);
+    INSERT INTO t VALUES ('10.0.0.1/24');
+    SELECT length(a) FROM t;
+}
+@sqlstate 42883
+expect error {
+    function length\(inet\) does not exist
+}

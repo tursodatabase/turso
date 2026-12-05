@@ -47,9 +47,7 @@ jobs:
 
 
       - name: Install cargo-codspeed
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-codspeed
+        uses: ./.github/actions/install-cargo-codspeed
 
       - name: Build memory benchmarks
         run: |
@@ -141,9 +139,7 @@ jobs:
           toolchain: "1.88.0"
 
       - name: Install cargo-codspeed
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-codspeed
+        uses: ./.github/actions/install-cargo-codspeed
 
       - name: Download benchmark binaries
         uses: actions/download-artifact@v4
@@ -157,12 +153,34 @@ jobs:
           zstd -q -d --long=31 -c codspeed-memory-benchmarks.tar.zst | tar -xf - -C target
           rm codspeed-memory-benchmarks.tar.zst
 
+      # The action downloads the CodSpeed CLI on every run and has no input
+      # to use a cached copy. When GitHub release downloads fail (HTTP 618
+      # "jwt:expired" on 2026-11-30), the download fails the step, so a
+      # failed run is tried once more below.
       - name: Run memory benchmarks
+        id: run_benchmarks
+        continue-on-error: true
         uses: CodSpeedHQ/action@v5.6.3
         with:
           mode: memory
           # The CodSpeed runner runs this with `bash -c`; the single quotes
           # keep the filter's regex characters away from the shell.
+          run: |
+            if [ "${{ matrix.name }}" = "fts-queries" ]; then
+              cargo codspeed run -m memory -p memory-benchmark-codspeed --bench fts_queries
+            else
+              cargo codspeed run -m memory -p memory-benchmark-codspeed --bench memory_profiles '${{ matrix.filter }}'
+            fi
+
+      - name: Wait before retrying the memory benchmarks
+        if: steps.run_benchmarks.outcome == 'failure'
+        run: sleep 60
+
+      - name: Run memory benchmarks (retry)
+        if: steps.run_benchmarks.outcome == 'failure'
+        uses: CodSpeedHQ/action@v5.6.3
+        with:
+          mode: memory
           run: |
             if [ "${{ matrix.name }}" = "fts-queries" ]; then
               cargo codspeed run -m memory -p memory-benchmark-codspeed --bench fts_queries

@@ -166,12 +166,28 @@ impl BufferPool {
         inner.get_db_page_buffer()
     }
 
+    /// Request a `Buffer` the size of the `db_page_size`, as
+    /// [`BufferPool::get_page`] does, with all its bytes set to zero.
+    #[inline]
+    pub fn get_zeroed_page(&self) -> Buffer {
+        let inner = self.inner_mut();
+        inner.get_zeroed_db_page_buffer()
+    }
+
     /// Request a `Buffer` for use with a WAL frame,
     /// `[Database::page_size] + `WAL_FRAME_HEADER_SIZE`
     #[inline]
     pub fn get_wal_frame(&self) -> Buffer {
         let inner = self.inner_mut();
         inner.get_wal_frame_buffer()
+    }
+
+    /// Request a `Buffer` for a WAL frame, as [`BufferPool::get_wal_frame`]
+    /// does, that holds `header` and then `page`.
+    #[inline]
+    pub fn get_wal_frame_from(&self, header: &[u8], page: &[u8]) -> Buffer {
+        let inner = self.inner_mut();
+        inner.get_wal_frame_buffer_from(header, page)
     }
 
     #[inline]
@@ -269,12 +285,55 @@ impl PoolInner {
             .unwrap_or_else(|| Buffer::new_temporary(db_page_size))
     }
 
+    fn get_zeroed_db_page_buffer(&mut self) -> Buffer {
+        let db_page_size = self.get_db_page_size();
+        // A slot of the arena keeps the bytes of its last page, so it is set
+        // to zero here. When the arena is full, new_temporary_zeroed sets
+        // only a reused buffer to zero: a new one is zero when allocated.
+        match self
+            .page_arena
+            .as_ref()
+            .and_then(|arena| Arena::try_alloc(arena, db_page_size))
+        {
+            Some(buffer) => {
+                buffer.as_mut_slice().fill(0);
+                buffer
+            }
+            None => Buffer::new_temporary_zeroed(db_page_size),
+        }
+    }
+
     fn get_wal_frame_buffer(&mut self) -> Buffer {
         let len = self.get_db_page_size() + WAL_FRAME_HEADER_SIZE;
         self.wal_frame_arena
             .as_ref()
             .and_then(|wal_arena| Arena::try_alloc(wal_arena, len))
             .unwrap_or_else(|| Buffer::new_temporary(len))
+    }
+
+    fn get_wal_frame_buffer_from(&mut self, header: &[u8], page: &[u8]) -> Buffer {
+        let len = self.get_db_page_size() + WAL_FRAME_HEADER_SIZE;
+        turso_assert!(
+            header.len() + page.len() == len,
+            "WAL frame parts must fill the frame",
+            { "header_len": header.len(), "page_len": page.len(), "frame_len": len }
+        );
+        // A large transaction can use all the slots of the arena. A new
+        // temporary buffer is then built from the two parts instead of a
+        // buffer of zeros that the two copies write over.
+        match self
+            .wal_frame_arena
+            .as_ref()
+            .and_then(|wal_arena| Arena::try_alloc(wal_arena, len))
+        {
+            Some(buffer) => {
+                let (header_bytes, page_bytes) = buffer.as_mut_slice().split_at_mut(header.len());
+                header_bytes.copy_from_slice(header);
+                page_bytes.copy_from_slice(page);
+                buffer
+            }
+            None => Buffer::new_temporary_from(header, page),
+        }
     }
 
     /// Allocate a new arena for the pool to use
@@ -411,6 +470,15 @@ impl Arena {
             // temporary heap buffers via the caller.
             return None;
         }
+        // When the cache holds more pages than the arena has slots, each page
+        // read asks a full arena for a slot. `alloc_one` then reads all the
+        // words of the bitmap before it fails, and the count of allocated
+        // slots gives the same result without the scan. While another thread
+        // frees a slot, the count can be one too high. The caller then uses a
+        // temporary buffer, as it does when the arena is full.
+        if arena.allocated_slots.load(Ordering::Acquire) >= arena.free_slots.n_slots() as usize {
+            return None;
+        }
         let first_idx = arena.free_slots.alloc_one()?;
         arena.allocated_slots.fetch_add(1, Ordering::AcqRel);
         let offset = first_idx as usize * arena.slot_size;
@@ -458,10 +526,30 @@ mod arena {
             panic!("mmap failed: {}", std::io::Error::last_os_error());
         }
         #[cfg(target_os = "linux")]
-        {
-            libc::madvise(ptr, len, libc::MADV_HUGEPAGE);
+        if huge_pages_requested() {
+            advise_huge_pages(ptr, len);
         }
         ptr as *mut u8
+    }
+
+    /// Whether the page arenas should ask Linux for 2 MB transparent huge pages.
+    /// Off by default: a huge page is filled as soon as one of its slots is used, so
+    /// each open database would cost up to ~2 MB of memory even when it is small.
+    /// Set `TURSO_HUGE_PAGES=1` (or `true`) to turn it on. Read once per process, so
+    /// every database in the process gets the same setting. Transparent huge pages
+    /// only exist on Linux, so this function only exists there.
+    #[cfg(target_os = "linux")]
+    fn huge_pages_requested() -> bool {
+        static HUGE_PAGES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("TURSO_HUGE_PAGES")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        });
+        *HUGE_PAGES
+    }
+
+    #[cfg(target_os = "linux")]
+    pub unsafe fn advise_huge_pages(ptr: *mut c_void, len: usize) {
+        libc::madvise(ptr, len, libc::MADV_HUGEPAGE);
     }
 
     pub unsafe fn dealloc(ptr: *mut u8, len: usize) {
@@ -1765,5 +1853,81 @@ mod shuttle_tests {
             },
             1000,
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux", not(miri)))]
+mod tests {
+    use super::arena;
+
+    const LEN: usize = 4 * 1024 * 1024;
+
+    #[test]
+    fn arena_asks_for_huge_pages_only_when_requested() {
+        let plain = unsafe { arena::alloc(LEN) };
+        let huge = unsafe { arena::alloc(LEN) };
+        unsafe { arena::advise_huge_pages(huge.cast(), LEN) };
+        let plain_flagged = has_huge_page_flag(plain);
+        let huge_flagged = has_huge_page_flag(huge);
+        unsafe {
+            arena::dealloc(plain, LEN);
+            arena::dealloc(huge, LEN);
+        }
+        assert!(
+            !plain_flagged,
+            "arena advised MADV_HUGEPAGE without being asked"
+        );
+        assert!(huge_flagged, "arena not advised MADV_HUGEPAGE when asked");
+    }
+
+    /// Whether the mapping holding `ptr` has the `hg` flag in `/proc/self/smaps`, which the
+    /// kernel sets on `madvise(MADV_HUGEPAGE)` whatever the system's huge page mode is.
+    fn has_huge_page_flag(ptr: *mut u8) -> bool {
+        let addr = ptr as usize;
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut in_mapping = false;
+        for line in smaps.lines() {
+            let range = line.split_whitespace().next().unwrap_or("");
+            if let Some((start, end)) = range.split_once('-') {
+                if let (Ok(start), Ok(end)) = (
+                    usize::from_str_radix(start, 16),
+                    usize::from_str_radix(end, 16),
+                ) {
+                    in_mapping = (start..end).contains(&addr);
+                    continue;
+                }
+            }
+            if in_mapping {
+                if let Some(flags) = line.strip_prefix("VmFlags:") {
+                    return flags.split_whitespace().any(|flag| flag == "hg");
+                }
+            }
+        }
+        panic!("no mapping in /proc/self/smaps holds {addr:#x}");
+    }
+}
+
+#[cfg(test)]
+mod arena_slot_tests {
+    use super::*;
+    use crate::io::MemoryIO;
+
+    /// A full arena gives no slot, so the pool gives temporary buffers, and a
+    /// slot that is freed can be taken again.
+    #[test]
+    fn full_arena_gives_a_slot_again_after_a_free() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let pool = BufferPool::begin_init(&io, BufferPool::TEST_ARENA_SIZE);
+        pool.finalize_with_page_size(4096).unwrap();
+        let slots = BufferPool::TEST_ARENA_SIZE / 4096;
+
+        let mut pages: Vec<Buffer> = (0..slots).map(|_| pool.get_page()).collect();
+        assert!(pages.iter().all(Buffer::is_pooled));
+        assert!(!pool.get_page().is_pooled());
+
+        pages.pop();
+        let page = pool.get_page();
+        assert!(page.is_pooled());
+        assert!(!pool.get_page().is_pooled());
     }
 }

@@ -13,7 +13,7 @@ description = "Turso Rust API"
 workspace = true
 
 [features]
-default = ["mimalloc", "fts", "simd"]
+default = ["mimalloc", "fts", "simd", "tls-aws-lc"]
 mimalloc = ["dep:mimalloc"]
 pure-rust-crypto = ["turso_sdk_kit/pure-rust-crypto", "turso_sync_sdk_kit?/pure-rust-crypto"]
 fts = ["turso_sdk_kit/fts"]
@@ -33,21 +33,32 @@ sync = [
     "dep:rustls",
     "dep:rustls-native-certs",
 ]
+# Crypto provider for the TLS connections that `sync` makes. If both are on,
+# aws-lc-rs is used. To use ring only, turn off the default features.
+# aws-lc-rs sends an X25519MLKEM768 key share first. ring has no post-quantum
+# key exchange.
+tls-aws-lc = ["hyper-rustls?/aws-lc-rs", "rustls?/aws_lc_rs", "rustls?/prefer-post-quantum"]
+tls-ring = ["hyper-rustls?/ring", "rustls?/ring"]
 
 [dependencies]
-turso_core = { path = "../../core", version = "0.9.0-pre.6", default-features = false, features = ["baseline"] }
-turso_sdk_kit = { path = "../../sdk-kit", version = "0.9.0-pre.6", default-features = false, features = [
+turso_core = { path = "../../core", version = "0.9.0-pre.8", default-features = false, features = ["baseline"] }
+turso_sdk_kit = { path = "../../sdk-kit", version = "0.9.0-pre.8", default-features = false, features = [
     "encryption",
     "pure-rust-crypto",
 ] }
-turso_sync_sdk_kit = { path = "../../sync/sdk-kit", version = "0.9.0-pre.6", default-features = false, optional = true }
+turso_sync_sdk_kit = { path = "../../sync/sdk-kit", version = "0.9.0-pre.8", default-features = false, optional = true }
 thiserror = { workspace = true }
 tracing-subscriber.workspace = true
 tracing.workspace = true
 
 hyper = { version = "1.8.1", features = ["http1"], optional = true }
 tokio = { workspace = true, features = ["full"], optional = true }
-hyper-rustls = { features = [ "rustls-native-certs", "http1" ], optional = true, version = "0.27.9" }
+hyper-rustls = { version = "0.27.9", default-features = false, features = [
+    "rustls-native-certs",
+    "http1",
+    "tls12",
+    "logging",
+], optional = true }
 hyper-util = { version = "0.1.19", features = [
     "http1",
     "tokio",
@@ -75,7 +86,12 @@ tokio = { workspace = true, features = ["full"] }
 rand.workspace = true
 rand_chacha = { workspace = true }
 anyhow.workspace = true
-reqwest = { version = "0.13.2", features = ["json"] }
+# No TLS: the tests talk to local HTTP servers.
+reqwest = { version = "0.13.2", default-features = false, features = ["json"] }
 serde_json.workspace = true
-tokio-rustls = "0.26.4"
+tokio-rustls = { version = "0.26.4", default-features = false }
 rustls-native-certs = "0.8.3"
+
+[[example]]
+name = "sync_encryption_e2e"
+required-features = ["sync"]

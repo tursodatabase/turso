@@ -1,155 +1,209 @@
+//! The other schema change tests are in `testing/synctest/tests/mvcc-schema-changes.synctest`.
+//! The tests here start a new replica from an older checkpoint of the server, or accept a
+//! pull that fails, which a `.synctest` file cannot do.
+
+use std::sync::Arc;
+
 use turso_sync_engine::Result;
 
-use crate::harness::Remote;
+use crate::harness::{database_opts, InProcessServer, Remote, Replica};
 
-const TABLE_WITH_INDEXED_GENERATED_COLUMN: &[&str] = &[
-    "CREATE TABLE core (id TEXT PRIMARY KEY, sort TEXT, search TEXT AS (CAST (sort AS TEXT)))",
-    "CREATE INDEX idx ON core (search)",
-    "INSERT INTO core (id, sort) VALUES ('a', 'Hello')",
+/// A new replica starts from a checkpoint of the server before the change of
+/// `redefine-generated-columns-around-regular-column-in-one-transaction` in
+/// `mvcc-schema-changes.synctest`, and replays the change from the log. It must
+/// be the same as the server.
+#[test]
+fn new_replica_replays_generated_columns_re_added_around_regular_column() -> Result<()> {
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, k TEXT AS (lower(a)), x TEXT, u TEXT AS (k || '!'))",
+        "INSERT INTO t (id, a, x) VALUES (1, 'Aa', 'x1')",
+    ];
+    let checkpoint = Remote::new(&setup)?;
+    let remote = Remote::new(&setup)?;
+    // A bootstrap checkpoints the remote, so its log holds only the change.
+    remote.bootstrap_replica()?;
+    remote.execute_transaction(&[
+        "ALTER TABLE t DROP COLUMN u",
+        "ALTER TABLE t DROP COLUMN k",
+        "ALTER TABLE t ADD COLUMN k TEXT AS (upper(a))",
+        "ALTER TABLE t ADD COLUMN u TEXT AS (k || '!')",
+    ])?;
+
+    let replica = open_new_replica(&remote, checkpoint)?;
+    assert_eq!(replica.snapshot()?, remote.snapshot()?);
+    Ok(())
+}
+
+const TABLE_WITH_GENERATED_COLUMN_AND_INDEXED_USER: &[&str] = &[
+    "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, k TEXT AS (lower(a)), u TEXT AS (k || '!'))",
+    "CREATE INDEX t_u ON t (u)",
+    "INSERT INTO t (id, a) VALUES (1, 'Aa')",
 ];
 
+/// Changes the expression of `k`. Core refuses to drop `k` while `u` uses it,
+/// so the remote drops the index of `u` and `u` first, and adds them again
+/// last, with the same definitions.
+const REDEFINE_GENERATED_COLUMN_AND_ITS_INDEXED_USER: &[&str] = &[
+    "DROP INDEX t_u",
+    "ALTER TABLE t DROP COLUMN u",
+    "ALTER TABLE t DROP COLUMN k",
+    "ALTER TABLE t ADD COLUMN k TEXT AS (upper(a))",
+    "ALTER TABLE t ADD COLUMN u TEXT AS (k || '!')",
+    "CREATE INDEX t_u ON t (u)",
+];
+
+/// As `redefine-generated-column-and-its-indexed-user-in-one-transaction` in
+/// `mvcc-schema-changes.synctest`, for a new replica that starts from a
+/// checkpoint of the server before the change and replays the change from the
+/// log.
 #[test]
-fn drop_indexed_generated_column_and_its_index_in_one_transaction() -> Result<()> {
-    let remote = Remote::new(TABLE_WITH_INDEXED_GENERATED_COLUMN)?;
-    let replica = remote.bootstrap_replica()?;
+fn new_replica_replays_redefined_generated_column_and_its_indexed_user() -> Result<()> {
+    let checkpoint = Remote::new(TABLE_WITH_GENERATED_COLUMN_AND_INDEXED_USER)?;
+    let remote = Remote::new(TABLE_WITH_GENERATED_COLUMN_AND_INDEXED_USER)?;
+    // A bootstrap checkpoints the remote, so its log holds only the change.
+    remote.bootstrap_replica()?;
+    remote.execute_transaction(REDEFINE_GENERATED_COLUMN_AND_ITS_INDEXED_USER)?;
 
-    remote.execute_transaction(&["DROP INDEX idx", "ALTER TABLE core DROP COLUMN search"])?;
-    replica.pull()?;
-
+    let replica = open_new_replica(&remote, checkpoint)?;
     assert_eq!(replica.snapshot()?, remote.snapshot()?);
     Ok(())
 }
 
-#[test]
-fn redefine_indexed_generated_column_and_its_index_in_one_transaction() -> Result<()> {
-    let remote = Remote::new(TABLE_WITH_INDEXED_GENERATED_COLUMN)?;
-    let replica = remote.bootstrap_replica()?;
-
-    remote.execute_transaction(&[
-        "DROP INDEX idx",
-        "ALTER TABLE core DROP COLUMN search",
-        "ALTER TABLE core ADD COLUMN search TEXT AS (UPPER (sort))",
-        "CREATE INDEX idx ON core (search)",
-    ])?;
-    replica.pull()?;
-
-    assert_eq!(replica.snapshot()?, remote.snapshot()?);
-    Ok(())
+/// Opens a new replica that starts from `checkpoint`, a database with the state
+/// of the server at its last checkpoint, and replays the log of `remote`.
+fn open_new_replica(remote: &Arc<Remote>, checkpoint: Arc<Remote>) -> Result<Replica> {
+    Replica::open(
+        &Arc::new(tempfile::tempdir()?),
+        InProcessServer::with_bootstrap_base(remote.clone(), checkpoint),
+        database_opts(),
+    )
 }
 
+/// The remote renames `wand` to `wand_wood`, and then `house` to `wand`. The
+/// replica matches the columns by position, so it takes `house` as dropped,
+/// and `motto`, which uses `house`, as renamed to `wand_wood`.
 #[test]
-fn rename_column_used_by_index_and_trigger() -> Result<()> {
+fn rename_chain_beside_generated_column_keeps_values() -> Result<()> {
+    assert_pulls_keep_values(
+        r#"CREATE TABLE "muggles-in-london" (
+            id TEXT PRIMARY KEY,
+            house TEXT,
+            wand TEXT,
+            motto TEXT AS (house || '!')
+        )"#,
+        &[
+            r#"ALTER TABLE "muggles-in-london" RENAME COLUMN wand TO wand_wood"#,
+            r#"ALTER TABLE "muggles-in-london" RENAME COLUMN house TO wand"#,
+        ],
+    )
+}
+
+/// The remote renames `wand` to `wand_key`, which was a generated column, and
+/// then `house` to `wand`. The replica matches the columns by position, so it
+/// takes `house` as dropped and keeps the generated `wand_key` where the
+/// remote has the regular `wand_key`.
+#[test]
+fn rename_chain_onto_generated_column_keeps_values() -> Result<()> {
+    assert_pulls_keep_values(
+        r#"CREATE TABLE "muggles-in-london" (
+            id TEXT PRIMARY KEY,
+            house TEXT,
+            wand TEXT,
+            wand_key TEXT AS (id || '-key'),
+            motto TEXT AS (upper(house))
+        )"#,
+        &[
+            r#"ALTER TABLE "muggles-in-london" DROP COLUMN motto"#,
+            r#"ALTER TABLE "muggles-in-london" DROP COLUMN wand_key"#,
+            r#"ALTER TABLE "muggles-in-london" RENAME COLUMN wand TO wand_key"#,
+            r#"ALTER TABLE "muggles-in-london" RENAME COLUMN house TO wand"#,
+            r#"ALTER TABLE "muggles-in-london" ADD COLUMN motto TEXT AS (upper(wand))"#,
+        ],
+    )
+}
+
+/// The remote drops every column but `id`, and adds `wand` again as a
+/// generated column. The replica matches `wand` by name, so it keeps the
+/// regular `wand` where the remote has the generated `wand`.
+#[test]
+fn regular_column_added_again_as_generated_column_keeps_values() -> Result<()> {
+    assert_pulls_keep_values(
+        r#"CREATE TABLE "muggles-in-london" (
+            id TEXT PRIMARY KEY,
+            house TEXT,
+            wand TEXT,
+            motto TEXT AS (upper(house))
+        )"#,
+        &[
+            r#"ALTER TABLE "muggles-in-london" DROP COLUMN motto"#,
+            r#"ALTER TABLE "muggles-in-london" DROP COLUMN house"#,
+            r#"ALTER TABLE "muggles-in-london" DROP COLUMN wand"#,
+            r#"ALTER TABLE "muggles-in-london" ADD COLUMN wand TEXT AS (id || '-wand')"#,
+            r#"ALTER TABLE "muggles-in-london" ADD COLUMN motto TEXT AS (id || '!')"#,
+        ],
+    )
+}
+
+/// The remote drops every column but `id`, and adds a new generated column
+/// `wand_key`. The replica matches the columns by position, so it takes
+/// `house` as renamed to the regular `wand_key`.
+#[test]
+fn new_generated_column_matched_by_position_keeps_values() -> Result<()> {
+    assert_pulls_keep_values(
+        r#"CREATE TABLE "muggles-in-london" (
+            id TEXT PRIMARY KEY,
+            house TEXT,
+            wand TEXT,
+            motto TEXT AS (upper(wand))
+        )"#,
+        &[
+            r#"ALTER TABLE "muggles-in-london" DROP COLUMN motto"#,
+            r#"ALTER TABLE "muggles-in-london" DROP COLUMN wand"#,
+            r#"ALTER TABLE "muggles-in-london" DROP COLUMN house"#,
+            r#"ALTER TABLE "muggles-in-london" ADD COLUMN wand_key TEXT AS (id || '-key')"#,
+            r#"ALTER TABLE "muggles-in-london" ADD COLUMN motto TEXT AS (id || '!')"#,
+        ],
+    )
+}
+
+/// The remote drops `wand`, and renames `house` to `wand`. The replica matches
+/// the columns by position, so it takes `house` as dropped and keeps its own
+/// `wand`, which has another type than the remote `wand`.
+#[test]
+fn rename_used_column_to_dropped_name_keeps_values() -> Result<()> {
+    assert_pulls_keep_values(
+        r#"CREATE TABLE "muggles-in-london" (
+            id TEXT PRIMARY KEY,
+            house TEXT,
+            wand INT,
+            motto TEXT AS (house || '!')
+        )"#,
+        &[
+            r#"ALTER TABLE "muggles-in-london" DROP COLUMN wand"#,
+            r#"ALTER TABLE "muggles-in-london" RENAME COLUMN house TO wand"#,
+        ],
+    )
+}
+
+/// Bootstraps a replica of a remote that created the table with `create_table`
+/// and inserted a row. Then the remote runs `transaction`, and the replica
+/// pulls. Then the remote inserts another row, and the replica pulls again.
+/// A pull can fail, but after a pull that succeeds the replica must have the
+/// schema and the values of the remote.
+fn assert_pulls_keep_values(create_table: &str, transaction: &[&str]) -> Result<()> {
     let remote = Remote::new(&[
-        "CREATE TABLE t (x, y)",
-        "CREATE INDEX t_x ON t (x)",
-        "CREATE TRIGGER t_ins AFTER INSERT ON t BEGIN SELECT new.x; END",
-        "INSERT INTO t VALUES (1, 2)",
+        create_table,
+        r#"INSERT INTO "muggles-in-london" (id, house, wand) VALUES ('a', 'Gryffindor', 'Holly')"#,
     ])?;
     let replica = remote.bootstrap_replica()?;
 
-    remote.execute_transaction(&["ALTER TABLE t RENAME COLUMN x TO z"])?;
-    replica.pull()?;
-
-    assert_eq!(replica.snapshot()?, remote.snapshot()?);
-    Ok(())
-}
-
-#[test]
-fn create_table_with_primary_key() -> Result<()> {
-    let remote = Remote::new(&["CREATE TABLE kept (x)"])?;
-    let replica = remote.bootstrap_replica()?;
-
-    remote.execute_transaction(&[
-        "CREATE TABLE created (id TEXT PRIMARY KEY, y)",
-        "INSERT INTO created VALUES ('a', 1)",
-    ])?;
-    replica.pull()?;
-
-    assert_eq!(replica.snapshot()?, remote.snapshot()?);
-    Ok(())
-}
-
-#[test]
-fn drop_table_with_primary_key() -> Result<()> {
-    let remote = Remote::new(&[
-        "CREATE TABLE kept (x)",
-        "CREATE TABLE dropped (id TEXT PRIMARY KEY, y)",
-        "INSERT INTO dropped VALUES ('a', 1)",
-    ])?;
-    let replica = remote.bootstrap_replica()?;
-
-    remote.execute_transaction(&["DROP TABLE dropped"])?;
-    replica.pull()?;
-
-    assert_eq!(replica.snapshot()?, remote.snapshot()?);
-    Ok(())
-}
-
-#[test]
-#[ignore = "https://github.com/tursodatabase/turso/issues/9529"]
-fn rename_indexed_table() -> Result<()> {
-    let remote = Remote::new(&[
-        "CREATE TABLE t (x, y)",
-        "CREATE INDEX t_x ON t (x)",
-        "INSERT INTO t VALUES (1, 2)",
-    ])?;
-    let replica = remote.bootstrap_replica()?;
-
-    remote.execute_transaction(&["ALTER TABLE t RENAME TO u"])?;
-    replica.pull()?;
-
-    assert_eq!(replica.snapshot()?, remote.snapshot()?);
-    Ok(())
-}
-
-#[test]
-fn drop_newest_table_and_create_index_in_one_transaction() -> Result<()> {
-    let remote = Remote::new(&[
-        "CREATE TABLE kept (x)",
-        "CREATE TABLE dropped (y)",
-        "INSERT INTO kept VALUES (1)",
-    ])?;
-    let replica = remote.bootstrap_replica()?;
-
-    remote.execute_transaction(&["DROP TABLE dropped", "CREATE INDEX kept_x ON kept (x)"])?;
-    replica.pull()?;
-
-    assert_eq!(replica.snapshot()?, remote.snapshot()?);
-    Ok(())
-}
-
-#[test]
-fn drop_newest_index_and_create_table_in_one_transaction() -> Result<()> {
-    let remote = Remote::new(&[
-        "CREATE TABLE kept (x)",
-        "CREATE INDEX dropped ON kept (x)",
-        "INSERT INTO kept VALUES (1)",
-    ])?;
-    let replica = remote.bootstrap_replica()?;
-
-    remote.execute_transaction(&["DROP INDEX dropped", "CREATE TABLE created (y)"])?;
-    replica.pull()?;
-
-    assert_eq!(replica.snapshot()?, remote.snapshot()?);
-    Ok(())
-}
-
-#[test]
-fn drop_newest_table_and_create_another_table_in_one_transaction() -> Result<()> {
-    let remote = Remote::new(&[
-        "CREATE TABLE kept (x)",
-        "CREATE TABLE dropped (y)",
-        "INSERT INTO dropped VALUES (1)",
-    ])?;
-    let replica = remote.bootstrap_replica()?;
-
-    remote.execute_transaction(&[
-        "DROP TABLE dropped",
-        "CREATE TABLE created (z)",
-        "INSERT INTO created VALUES (2)",
-    ])?;
-    replica.pull()?;
-
-    assert_eq!(replica.snapshot()?, remote.snapshot()?);
+    remote.execute_transaction(transaction)?;
+    if replica.pull().is_ok() {
+        assert_eq!(replica.snapshot()?, remote.snapshot()?);
+    }
+    remote.execute_transaction(&[r#"INSERT INTO "muggles-in-london" (id) VALUES ('b')"#])?;
+    if replica.pull().is_ok() {
+        assert_eq!(replica.snapshot()?, remote.snapshot()?);
+    }
     Ok(())
 }

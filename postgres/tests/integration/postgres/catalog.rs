@@ -56,7 +56,7 @@ fn test_physical_catalog_tableoid_is_hidden(db: TempDatabase) {
         conn.prepare("SELECT * FROM pg_class")
             .unwrap()
             .num_columns(),
-        33
+        34
     );
     assert_eq!(
         conn.prepare("SELECT * FROM pg_namespace")
@@ -268,6 +268,46 @@ fn test_alter_table_preserves_catalog_names_after_reopen(db: TempDatabase) {
     );
 }
 
+#[test]
+fn pg_attribute_keeps_the_type_modifier_of_a_negative_scale_after_alter_table_and_reopen() {
+    let db = TempDatabase::builder().build();
+    {
+        let conn = db.connect_postgres();
+        conn.execute("CREATE TABLE rewritten (c numeric(6,-3), v varchar(4))")
+            .unwrap();
+        conn.execute("ALTER TABLE rewritten ADD COLUMN x int")
+            .unwrap();
+    }
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    let mut stmt = conn
+        .prepare(
+            "SELECT attname, atttypmod, format_type(atttypid, atttypmod) FROM pg_attribute \
+             WHERE attrelid = 'rewritten'::regclass AND attnum > 0 ORDER BY attnum",
+        )
+        .unwrap();
+    assert_eq!(
+        stmt.run_collect_rows().unwrap(),
+        vec![
+            vec![
+                Value::build_text("c"),
+                Value::from_i64(395265),
+                Value::build_text("numeric(6,-3)")
+            ],
+            vec![
+                Value::build_text("v"),
+                Value::from_i64(8),
+                Value::build_text("character varying(4)")
+            ],
+            vec![
+                Value::build_text("x"),
+                Value::from_i64(-1),
+                Value::build_text("integer")
+            ],
+        ]
+    );
+}
+
 /// Opening a database and reading its schema again go through the same
 /// steps, so the catalogs must report the same objects after both.
 #[test]
@@ -303,6 +343,59 @@ fn catalogs_report_the_same_objects_after_open_and_after_the_schema_is_read_agai
         );
     }
     assert_eq!(after_open, after_reading_again);
+}
+
+/// Every user table needs a row in the classes table. A file where one is
+/// missing is corrupt: open must fail, and so must a reload.
+#[test]
+fn a_table_without_a_class_row_fails_the_load_at_open_and_when_the_schema_is_read_again() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE docs (id int)").unwrap();
+    conn.inner()
+        .prepare_engine_schema_statement(
+            "DELETE FROM __turso_internal_classes WHERE relname = 'docs'",
+        )
+        .unwrap()
+        .run_ignore_rows()
+        .unwrap();
+    let expected = format!(
+        "relation \"docs\" of namespace {} has no row in __turso_internal_classes",
+        public_namespace(&conn)
+    );
+
+    let error = conn
+        .inner()
+        .force_reparse_schema_without_publish()
+        .unwrap_err();
+    assert!(
+        matches!(&error, turso_core::LimboError::Corrupt(message) if *message == expected),
+        "{error:?}"
+    );
+
+    conn.close().unwrap();
+    drop(conn);
+    let TempDatabase { path, io, db } = db;
+    drop(db);
+    let Err(error) = turso_pg::open_database_with_io(
+        io,
+        path.to_str().unwrap(),
+        turso_core::OpenFlags::default(),
+        turso_core::DatabaseOpts::new().with_encryption(true),
+    ) else {
+        panic!("a database with a table that has no class row opened");
+    };
+    assert!(error.to_string().contains(&expected), "{error}");
+}
+
+/// The id of the namespace of the schema `public`.
+fn public_namespace(conn: &turso_pg::Connection) -> u32 {
+    conn.inner().with_schema(turso_core::MAIN_DB_ID, |schema| {
+        schema
+            .namespace_named("public")
+            .expect("a PostgreSQL database has the schema public")
+            .as_u32()
+    })
 }
 
 /// What the catalogs report about schemas, relations, sequences, types and
@@ -424,4 +517,103 @@ fn a_schema_a_role_and_a_table_are_present_after_open() {
         conn.execute("SET ROLE alice").unwrap();
         conn.execute("INSERT INTO app.docs VALUES (1)").unwrap();
     }
+}
+
+/// Before CREATE INDEX got PostgreSQL's default NULL order, tursopg stored index SQL without one
+/// and built the index with SQLite's default: NULLs first for ASC. Such an index keeps that order
+/// and its definition says so.
+#[test]
+fn index_stored_without_a_null_order_keeps_sqlite_null_order_after_reopen() {
+    let db = TempDatabase::builder().build();
+    {
+        let conn = db.connect_postgres();
+        conn.execute("CREATE TABLE t (id int PRIMARY KEY, a int)")
+            .unwrap();
+        conn.execute("CREATE INDEX i ON t (a NULLS FIRST)").unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 5)").unwrap();
+        conn.execute("INSERT INTO t VALUES (2, NULL)").unwrap();
+        conn.execute("INSERT INTO t VALUES (3, 1)").unwrap();
+
+        // Store the index SQL that an older tursopg wrote for `CREATE INDEX i ON t (a)`. The index
+        // itself is built with NULLs first, as that version built it.
+        conn.inner()
+            .prepare_engine_schema_statement(
+                "UPDATE sqlite_schema SET sql = 'CREATE INDEX __turso_ns1_i ON __turso_ns1_t (a)' WHERE name = '__turso_ns1_i'",
+            )
+            .unwrap()
+            .run_ignore_rows()
+            .unwrap();
+    }
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    let rows = conn
+        .inner()
+        .prepare_engine_schema_statement(
+            "SELECT sql FROM sqlite_schema WHERE name = '__turso_ns1_i'",
+        )
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![Value::build_text(
+            "CREATE INDEX __turso_ns1_i ON __turso_ns1_t (a)"
+        )]]
+    );
+
+    let rows = conn
+        .prepare("SELECT indexdef FROM pg_indexes WHERE indexname = 'i'")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![Value::build_text(
+            "CREATE INDEX i ON public.t USING btree (a NULLS FIRST)"
+        )]]
+    );
+
+    let rows = conn
+        .prepare("SELECT a FROM t ORDER BY a NULLS FIRST")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Null],
+            vec![Value::from_i64(1)],
+            vec![Value::from_i64(5)],
+        ]
+    );
+
+    let rows = conn
+        .prepare("EXPLAIN SELECT a FROM t ORDER BY a NULLS FIRST")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            Value::from_i64(1),
+            Value::from_i64(0),
+            Value::from_i64(0),
+            Value::build_text("SCAN t USING COVERING INDEX i"),
+        ]]
+    );
+
+    let rows = conn
+        .prepare("SELECT a FROM t ORDER BY a")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::from_i64(1)],
+            vec![Value::from_i64(5)],
+            vec![Value::Null],
+        ]
+    );
 }

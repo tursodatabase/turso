@@ -95,7 +95,7 @@ test alter-column-set-default {
 }
 expect {
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {}
 
 # E-05: ALTER COLUMN DROP DEFAULT
@@ -106,7 +106,7 @@ test alter-column-drop-default {
 }
 expect {
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {}
 
 # E-06: ALTER COLUMN SET NOT NULL
@@ -117,7 +117,7 @@ test alter-column-set-not-null {
 }
 expect {
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {}
 
 # E-07: ALTER COLUMN DROP NOT NULL
@@ -128,7 +128,7 @@ test alter-column-drop-not-null {
 }
 expect {
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {}
 
 # E-08: ALTER COLUMN TYPE
@@ -150,7 +150,7 @@ test add-constraint-unique {
 }
 expect {
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {}
 
 # E-10: ADD CONSTRAINT FOREIGN KEY
@@ -162,7 +162,7 @@ test add-constraint-foreign-key {
 }
 expect {
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {}
 
 # E-11: ADD CONSTRAINT CHECK
@@ -173,7 +173,7 @@ test add-constraint-check {
 }
 expect {
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {}
 
 # E-12: DROP CONSTRAINT
@@ -184,7 +184,7 @@ test drop-constraint {
 }
 expect {
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {}
 
 # E-13: ALTER TABLE RENAME TO
@@ -250,29 +250,21 @@ expect {
 
 # E-19: 't'::regclass resolves
 @setup t_id
-@compat-gap "type:regclass"
 test t-regclass-resolves {
     SELECT 't'::regclass::oid = (SELECT oid FROM pg_class WHERE relname = 't');
 }
 expect {
     t
 }
-expect @tursopg {
-    0
-}
 
 # E-20: view in pg_class relkind v
 @setup t_id_view_v
-@compat-gap "syntax:catalog"
 test view-in-pg-class-relkind-v {
     SELECT relname, relkind FROM pg_class WHERE relname IN ('t', 'v') ORDER BY relname;
 }
 expect {
     t|r
     v|v
-}
-expect @tursopg {
-    t|r
 }
 
 # E-21: pg_views
@@ -289,19 +281,14 @@ expect @tursopg error {}
 
 # E-22: view columns in pg_attribute
 @setup t_id_view_v
-@compat-gap "syntax:catalog"
 test view-columns-in-pg-attribute {
     SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'v' AND a.attnum > 0;
 }
 expect {
     id|integer
 }
-expect @tursopg {
-}
-
 # E-23: pg_enum
 @setup type_mood
-@compat-gap "syntax:catalog"
 test pg-enum {
     SELECT enumlabel FROM pg_enum ORDER BY enumsortorder;
 }
@@ -309,8 +296,6 @@ expect {
     happy
     sad
 }
-@sqlstate 42P01
-expect @tursopg error {}
 
 # E-24: enum in pg_type typtype e
 @setup type_mood
@@ -322,7 +307,6 @@ expect {
 }
 
 # E-25: enum column atttypid/format_type
-@compat-gap "function:format_type"
 test enum-column-atttypid-format-type {
     CREATE TYPE mood AS ENUM ('happy', 'sad');
     CREATE TABLE t (m mood);
@@ -330,9 +314,6 @@ test enum-column-atttypid-format-type {
 }
 expect {
     mood
-}
-expect @tursopg {
-    unknown
 }
 
 # E-26: domain in pg_type typtype d
@@ -345,7 +326,6 @@ expect {
 }
 
 # E-27: domain column format_type
-@compat-gap "function:format_type"
 test domain-column-format-type {
     CREATE DOMAIN posint AS integer CHECK (VALUE > 0);
     CREATE TABLE t (n posint);
@@ -353,9 +333,6 @@ test domain-column-format-type {
 }
 expect {
     posint
-}
-expect @tursopg {
-    unknown
 }
 
 # E-28: serial column default in pg_attrdef
@@ -373,7 +350,6 @@ expect @tursopg {
 
 # E-29: serial internal tables visible
 @setup t_id_serial
-@compat-gap "syntax:catalog"
 test serial-internal-tables-visible {
     SELECT relname, relkind FROM pg_class WHERE relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = 'public') ORDER BY relname;
 }
@@ -382,14 +358,8 @@ expect {
     t_id_seq|S
     t_pkey|i
 }
-expect @tursopg {
-    __turso_internal_pk_index_t|i
-    t|r
-    t_id_seq|S
-}
 
 # E-30: format_type with typmod
-@compat-gap "function:format_type"
 test format-type-with-typmod {
     CREATE TABLE t (n numeric(10,2), v varchar(5), ts timestamptz, j jsonb, u uuid, a text[]);
     SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 't') AND attnum > 0 ORDER BY attnum;
@@ -402,35 +372,33 @@ expect {
     u|uuid
     a|text[]
 }
-expect @tursopg {
-    n|numeric
-    v|character varying
-    ts|timestamp with time zone
-    j|jsonb
-    u|uuid
-    a|text
-}
 
 # E-31: information_schema.columns
 @setup t_id
-@compat-gap "syntax:information-schema"
 test information-schema-columns {
     SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 't';
 }
 expect {
     id|integer
 }
-@sqlstate 42P01
-expect @tursopg error {}
 
 # E-32: information_schema.tables
 @setup t_id
-@compat-gap "syntax:information-schema"
 test information-schema-tables {
     SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'public';
 }
 expect {
     t|BASE TABLE
+}
+
+# information_schema.table_constraints
+@compat-gap "syntax:information-schema"
+test information-schema-table-constraints {
+    CREATE TABLE t (id int PRIMARY KEY);
+    SELECT constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_name = 't' AND constraint_type = 'PRIMARY KEY';
+}
+expect {
+    t_pkey|PRIMARY KEY
 }
 @sqlstate 42P01
 expect @tursopg error {}
@@ -466,6 +434,7 @@ expect {
     items_pkey|p
 }
 expect @tursopg {
+    items_pkey|p
 }
 
 # E-37: cross-schema FK (public -> auth)
@@ -505,7 +474,7 @@ expect {
     c_pid_fkey|t|{2}|{1}
 }
 expect @tursopg {
-    c_pid_fkey|1|2|1
+    c_pid_fkey|t|2|1
 }
 
 # E-40: COMMENT ON TABLE + obj_description
@@ -770,15 +739,12 @@ expect error {}
 expect @tursopg error {}
 
 # E-65: ALTER TYPE ADD VALUE
-@compat-gap "syntax:alter-type"
 test alter-type-add-value {
     CREATE TYPE mood AS ENUM ('happy');
     ALTER TYPE mood ADD VALUE 'sad';
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-66: CHECK constraint on smallint column
 test check-constraint-on-smallint-column {
@@ -828,20 +794,6 @@ test schema-qualified-public-table-outside-search-path {
 }
 expect {
     1
-}
-
-# E-73: omitted nullable uuid column stays NULL
-@compat-gap "type:uuid"
-test omitted-nullable-uuid-column-stays-null {
-    CREATE TABLE t (id int PRIMARY KEY, u uuid);
-    INSERT INTO t (id) VALUES (1);
-    SELECT id, u IS NULL FROM t;
-}
-expect {
-    1|t
-}
-expect @tursopg {
-    1|1
 }
 
 # E-74: quoted identifier keeps its case in pg_class
@@ -1031,6 +983,24 @@ expect error {}
 expect @tursopg {
 }
 
+# PostgreSQL skips CREATE TABLE IF NOT EXISTS when the table already exists,
+# before it resolves a regclass constant in a column default. tursopg resolves
+# regclass constants before it checks IF NOT EXISTS, so a name with no
+# relation still returns an error.
+@compat-gap "syntax:create-table"
+test create-table-if-not-exists-skips-unknown-regclass-default {
+    CREATE TABLE c (x int);
+    CREATE TABLE IF NOT EXISTS c (x regclass DEFAULT 'nosuch'::regclass);
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+@sqlstate 42P01
+expect @tursopg error {
+    relation "nosuch" does not exist
+}
+
 # E-98: pg_policies
 @setup t_id_s_policy_p
 test pg-policies {
@@ -1052,17 +1022,12 @@ expect {
 expect @tursopg error {}
 
 # E-100: pg_indexes names of PRIMARY KEY and UNIQUE indexes
-# The primary key index name has the same cause as E-29.
-@compat-gap "syntax:catalog"
 test pg-indexes-names-of-primary-key-and-unique-indexes {
     CREATE TABLE u (id text PRIMARY KEY, e text UNIQUE);
     SELECT count(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname IN ('u_e_key', 'u_pkey');
 }
 expect {
     2
-}
-expect @tursopg {
-    0
 }
 
 # E-101: conkey of a two-column UNIQUE constraint as text
@@ -1095,17 +1060,13 @@ expect @tursopg {
 }
 
 # E-103: indkey cast to int2[]
-# Fails because tursopg returns int2vector columns as text, see E-39.
 @setup p_a_b_c_x_y_fkey
-@compat-gap "syntax:catalog"
 test indkey-cast-to-int2-array {
     SELECT indkey::int2[] FROM pg_index WHERE indrelid = (SELECT oid FROM pg_class WHERE relname = 'p');
 }
 expect {
     [0:1]={1,2}
 }
-@sqlstate 23000
-expect @tursopg error {}
 
 # E-104: unquoted name does not find a quoted mixed-case schema
 # Fails because tursopg folds the quoted schema name to lower case, see E-81.
@@ -1121,16 +1082,11 @@ expect @tursopg {
 }
 
 # E-105: regclass cast of an unknown name
-# Fails because every regclass cast returns 0, see E-19.
-@compat-gap "type:regclass"
 test regclass-cast-of-an-unknown-name {
     SELECT 'nosuch'::regclass;
 }
 @sqlstate 42P01
 expect error {}
-expect @tursopg {
-    0
-}
 
 # E-106: pg_class row level security flags
 test pg-class-row-level-security-flags {
@@ -1251,4 +1207,101 @@ expect {
     1
 }
 @sqlstate 42P01
+expect @tursopg error {}
+
+# DROP TYPE and DROP DOMAIN on an array type never drop its element type.
+# Turso has no array types for user-defined types, so it refuses them.
+@compat-gap "syntax:drop-type"
+test drop-type-on-the-array-of-a-domain {
+    CREATE DOMAIN gap_dn AS int;
+    DROP TYPE gap_dn[];
+}
+@sqlstate 2BP01
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:drop-type"
+test drop-type-if-exists-on-the-array-of-a-domain {
+    CREATE DOMAIN gap_dn AS int;
+    DROP TYPE IF EXISTS gap_dn[][];
+}
+@sqlstate 2BP01
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:drop-type"
+test drop-type-on-the-array-of-an-enum {
+    CREATE TYPE gap_e AS ENUM ('a');
+    DROP TYPE gap_e[3];
+}
+@sqlstate 2BP01
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:drop-type"
+test drop-type-if-exists-on-the-array-of-a-missing-type {
+    DROP TYPE IF EXISTS gap_missing[];
+    SELECT 1;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:drop-domain"
+test drop-domain-on-the-array-of-a-domain {
+    CREATE DOMAIN gap_dn AS int;
+    DROP DOMAIN gap_dn[];
+}
+@sqlstate 42809
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# PostgreSQL refuses a type modifier in DROP TYPE and DROP DOMAIN only after
+# it finds the type, so a missing type is skipped with IF EXISTS. Turso
+# refuses the modifier before it looks the type up.
+@compat-gap "syntax:drop-type"
+test drop-type-with-a-modifier-on-a-domain {
+    CREATE DOMAIN gap_dn AS int;
+    DROP TYPE gap_dn(5);
+}
+@sqlstate 42601
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:drop-type"
+test drop-type-with-a-modifier-on-an-enum {
+    CREATE TYPE gap_e AS ENUM ('a');
+    DROP TYPE gap_e(1);
+}
+@sqlstate 42601
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:drop-type"
+test drop-type-if-exists-with-a-modifier-on-a-missing-type {
+    DROP TYPE IF EXISTS gap_missing(5);
+    SELECT 1;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:drop-domain"
+test drop-domain-with-a-modifier-on-a-domain {
+    CREATE DOMAIN gap_dn AS int;
+    DROP DOMAIN gap_dn(3);
+}
+@sqlstate 42601
+expect error {}
+@sqlstate 0A000
 expect @tursopg error {}

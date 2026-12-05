@@ -1,0 +1,157 @@
+# Arrays
+
+Turso has arrays as a value type, with the behavior of PostgreSQL arrays. This
+page describes what an array is, how the engine keeps and compares it, and where
+the code is. The bytes of a stored array are in [STORAGE_FORMAT.md](STORAGE_FORMAT.md).
+The SQL that users write is in `docs/sql-reference/functions/array.mdx`.
+
+> **WARNING: arrays are experimental and not stable.**
+>
+> The syntax, the behavior, and the way arrays are stored in the database file
+> can change in any release, without notice and without a migration. A change can
+> be silent: after an upgrade, a database that holds arrays can still open and
+> return different values, instead of failing with an error. It can also stop
+> opening. Turso does not promise that arrays written by one version can be read
+> by another. Do not keep data in arrays that you cannot afford to lose or to
+> create again.
+
+Both frontends use the same code in `turso_core`, and both read and print arrays
+in the PostgreSQL text form.
+
+## What an array is
+
+An array value has:
+
+- **Elements.** Each element is NULL, an integer, a real, a text, a blob, or
+  another array.
+- **A lower bound.** This is the subscript of the first element. It is 1, as in
+  SQL, unless the array was written with other bounds, as in `'[0:2]={a,b,c}'`.
+  It can be any 32-bit integer. An array with no elements has no bounds.
+- **Dimensions.** A one-dimensional array has elements. An array of more
+  dimensions is an array of arrays: each element of the outer array is an array
+  of the next dimension. Each dimension has its own lower bound.
+
+An array is one value. It is stored as a BLOB in a column and in a register.
+
+## Columns
+
+An array column is declared with the type of its elements and `[]` for each
+dimension, such as `integer[]` or `text[][]`. Array columns need a STRICT table.
+
+When a value is stored, `ArrayEncode` checks it against the declared element
+type, as a STRICT column does. A text such as `'5'` becomes the integer 5 in an
+`integer[]`, and a value that cannot take the type is an error. NULL is allowed
+at every level. An array may have at most 100,000 elements.
+
+Elements compare by their stored form. A type whose values would not compare in
+their own order that way is refused as an element type, and the error says so. A
+column of `int2vector[]` is refused for this reason.
+
+## Text form
+
+An array is read from and printed as text in the PostgreSQL form:
+
+```text
+{1,2,3}                     elements between braces, separated by commas
+{a,"b c",NULL}              text with special characters is quoted
+[0:2]={10,20,30}            another lower bound, in front of the braces
+```
+
+The text form covers one dimension. A text such as `{{1,2},{3,4}}` is not read as
+an array, and an array of more than one dimension is printed with each inner
+array as bytes. Build such an array with `ARRAY[ARRAY[1,2], ARRAY[3,4]]` and
+read it with subscripts. This is a limit of the text reader and writer. The
+stored form keeps arrays of arrays, and each dimension keeps its lower bound.
+
+An array that starts at 1 is printed without bounds. The bounds are
+`[lower:upper]=`, with no space inside the brackets, and `[n]` stands for
+`[1:n]`. The upper bound must fit the elements. A bound that would make the
+last subscript larger than `i32::MAX` is an error.
+
+`ARRAY[1, 2, 3]` builds an array from expressions. `ArrayDecode` turns a stored
+array into its text for output, and the dialect decides how a blob element is
+written.
+
+## The life of an array value
+
+| Step | What happens |
+| -- | -- |
+| `INSERT`, `UPDATE`, `CAST(x AS integer[])` | `ArrayEncode` reads the value as a text or a stored array, converts each element to the element type, and writes the stored form. It keeps the lower bound, including those of inner arrays. |
+| `SELECT` of an array column | `ArrayDecode` prints the array as text. |
+| `a[i]`, `a[i:j]`, `a[i] = x` | `ArrayElement`, the function `array_slice` and `ArraySetElement` count subscripts from the lower bound. A slice starts at 1. |
+| `array_length`, `array_lower`, `array_upper` | `ArrayLength`, and the scalar functions of the same names, read the bounds of one dimension. |
+| `a || b`, `array_append`, `array_cat` | `ArrayConcat` calls the functions in `core/vdbe/array.rs`. |
+| An element-wise cast such as `a::bigint[]` | A loop in `core/translate/expr/arrays.rs` converts each element and builds a new array. `ArrayLowerBound` and `ArraySetLowerBound` keep the lower bound across the loop. |
+
+## Lower bounds
+
+The rules are those of PostgreSQL:
+
+- A subscript counts from the lower bound, so `a[0]` is the first element of an
+  array that starts at 0, and it is NULL for an array that starts at 1.
+- A slice has its own subscripts, and it starts at 1.
+- `array_position` returns a subscript. `array_lower` and `array_upper` are NULL
+  for an empty array.
+- `array_append`, `array_cat`, `array_remove` and `||` keep the lower bound of
+  the first array. `array_prepend` keeps the lower bound of the array it changes.
+  An empty first array takes the lower bound of the other array.
+- `array_append` and `||` fail when the last subscript of the result would be
+  `i32::MAX` or more, and `array_prepend` fails for an array that starts at
+  `i32::MIN`.
+
+## Comparison, ordering and hashing
+
+Arrays compare element by element, then by length, then by lower bound, as
+`array_cmp` of PostgreSQL does. A NULL element is greater than every other
+element and equal to another NULL. Two arrays with the same elements and
+different lower bounds are different values.
+
+The code is `TypeOrdering` in `core/type_ordering.rs`. An array column has the
+order `Array` or `TextArray`, depending on whether its elements are texts. The
+order decides `=`, `<`, `ORDER BY`, `DISTINCT`, `GROUP BY`, hash joins and the
+keys of an index. A hash of an array has the same elements, length and lower
+bound as its comparison, so values that compare equal have equal hashes.
+
+A text that is compared with an array is read as an array first. `TextArray`
+reads an unquoted `1.0` as a text, and `Array` reads it as a number.
+
+## int2vector and oidvector
+
+`int2vector` and `oidvector` are the types of the key columns of the PostgreSQL
+catalogs, such as `pg_index.indkey`. Their first subscript is 0. The PostgreSQL
+frontend registers them in `postgres/frontend/pg_type/vector.rs`.
+
+- A value is stored as an array whose lower bound is 0. So `indkey[0]` is the
+  first column and `indkey::int2[]` prints `[0:1]={1,2}`.
+- The text of a vector is its numbers separated by spaces, such as `1 2`.
+- A vector declares that its values are arrays of an element type, `smallint` or
+  `oid`. `||` and the array functions take a vector as an array of that type.
+- The order of an `int2vector` is `StoredArray`: elements first, as for an
+  array. The order of an `oidvector` is `StoredVector`: its length first, as
+  `btoidvectorcmp` compares it. Both orders leave a text operand to the type, so
+  a string literal compared with a vector is read with the input of the vector.
+
+## Known gaps
+
+- The text form of an array of more than one dimension is not supported, for
+  input or output, with or without bounds. See [Text form](#text-form).
+- `array_dims` is missing, and so are `cardinality` and `unnest` in a select
+  list.
+- An array of vectors, such as `int2vector[]`, is refused. `ARRAY[v]` of a
+  vector prints the stored bytes of the vector.
+- Array operators and functions take any two arrays. PostgreSQL also refuses
+  arrays of element types that do not match.
+- The messages for an array text that is not valid are not those of PostgreSQL.
+
+## Code
+
+| What | Where |
+| -- | -- |
+| Stored form | `core/vdbe/array_value.rs` |
+| Text form, element access, functions | `core/vdbe/array.rs` |
+| `ArrayEncode`, `ArrayDecode` and the other instructions | `core/vdbe/execute.rs`, `core/vdbe/insn.rs` |
+| Translation of `ARRAY[]`, subscripts and element loops | `core/translate/expr/arrays.rs` |
+| Ordering and hashing | `core/type_ordering.rs` |
+| Element types of a column | `Schema::check_array_element_type` in `core/schema.rs` |
+| `int2vector` and `oidvector` | `postgres/frontend/pg_type/vector.rs` |
+| Tests | `sqlite/conformance/turso-sqltests/array*.sqltest`, `postgres/conformance/pg-sqltests/types/array-bounds.sqltest`, `postgres/conformance/pg-sqltests/types/int2vector.sqltest` |

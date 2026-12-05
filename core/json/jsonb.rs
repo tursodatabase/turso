@@ -8,7 +8,7 @@ use crate::types::{validate_utf8, value_blob_from_slice, ValueBlob, ValueRef};
 use crate::{bail_parse_error, LimboError, Result};
 use std::{borrow::Cow, fmt::Write};
 
-use super::path::{JsonPath, PathElement};
+use super::path::{bad_path_error, JsonPath, MalformedStep, MalformedStepKind, PathElement};
 
 const SIZE_MARKER_8BIT: u8 = 12;
 const SIZE_MARKER_16BIT: u8 = 13;
@@ -218,8 +218,12 @@ fn first_marked_byte<const QUOTE_AND_BACKSLASH: bool, const BOUNDED: bool>(
         }
         offset
     };
+    // Only the x86_64 loop reads `quote`. Other targets scan with `table` alone.
     #[cfg(not(target_arch = "x86_64"))]
-    let start = 0;
+    let start = {
+        let _ = quote;
+        0
+    };
     if BOUNDED && start >= limit {
         return limit;
     }
@@ -560,26 +564,19 @@ pub trait PathOperation {
 
     // Execute the actual operation
     fn execute(&mut self, json: &mut Jsonb, stack: TraversalStack) -> Result<()>;
-
-    /// Whether `execute` can change the document.
-    fn changes_document(&self) -> bool {
-        true
-    }
-
-    // Name of the operation for logging/debugging
 }
 
+/// Writes a value at a path: json_set, json_replace and json_insert. They
+/// differ only in `mode`, which decides whether the path must exist, must
+/// not exist, or either.
 pub struct SetOperation {
     value: Jsonb,
     mode: PathOperationMode,
 }
 
 impl SetOperation {
-    pub fn new(value: Jsonb) -> Self {
-        Self {
-            value,
-            mode: PathOperationMode::Upsert,
-        }
+    pub fn new(value: Jsonb, mode: PathOperationMode) -> Self {
+        Self { value, mode }
     }
 }
 
@@ -650,21 +647,11 @@ impl PathOperation for SetOperation {
     }
 }
 
-pub struct DeleteOperation {
-    mode: PathOperationMode,
-}
-
-impl DeleteOperation {
-    pub fn new() -> Self {
-        Self {
-            mode: PathOperationMode::ReplaceExisting,
-        }
-    }
-}
+pub struct DeleteOperation;
 
 impl PathOperation for DeleteOperation {
     fn operation_mode(&self) -> PathOperationMode {
-        self.mode
+        PathOperationMode::ReplaceExisting
     }
 
     fn execute(&mut self, json: &mut Jsonb, mut stack: TraversalStack) -> Result<()> {
@@ -728,168 +715,6 @@ impl PathOperation for DeleteOperation {
             let nul_bytes = nul.as_bytes();
             json.data.clear();
             json.data.extend_from_slice(nul_bytes);
-        }
-
-        Ok(())
-    }
-}
-
-pub struct ReplaceOperation {
-    value: Jsonb,
-    mode: PathOperationMode,
-}
-
-impl ReplaceOperation {
-    pub fn new(value: Jsonb) -> Self {
-        Self {
-            value,
-            mode: PathOperationMode::ReplaceExisting,
-        }
-    }
-}
-
-impl PathOperation for ReplaceOperation {
-    fn operation_mode(&self) -> PathOperationMode {
-        self.mode
-    }
-
-    fn execute(&mut self, json: &mut Jsonb, mut stack: TraversalStack) -> Result<()> {
-        if stack.is_empty() {
-            bail_parse_error!("Nothing to operate on!")
-        }
-        let value = &self.value.data;
-        let target = stack.pop().ok_or_else(|| {
-            LimboError::InternalError("stack should not be empty after check".to_string())
-        })?;
-
-        // handle array
-        if target.has_specific_index() {
-            let array_value_idx = target.get_array_index().ok_or_else(|| {
-                LimboError::InternalError("target should have array index".to_string())
-            })?;
-            let obj_value_idx = target.field_value_index;
-            let (JsonbHeader(_, obj_value_size), obj_value_header_size) =
-                json.read_header(obj_value_idx)?;
-            let (JsonbHeader(_, array_value_size), array_value_header_size) =
-                json.read_header(array_value_idx)?;
-
-            let delta =
-                value.len() as isize - (array_value_size + array_value_header_size) as isize;
-
-            let end_pos = array_value_idx + array_value_size + array_value_header_size;
-            json.data
-                .splice(array_value_idx..end_pos, value.iter().copied());
-
-            // update parent
-            let h_delta = if matches!(
-                target.field_key_index,
-                JsonLocationKind::ObjectProperty(_) | JsonLocationKind::DocumentRoot
-            ) {
-                let new_h_delta = json.write_element_header(
-                    obj_value_idx,
-                    ElementType::ARRAY,
-                    (obj_value_size as isize + delta) as usize,
-                    true,
-                )?;
-                new_h_delta as isize - obj_value_header_size as isize
-            } else {
-                0
-            };
-
-            json.update_parent_references(stack, target.delta + delta + h_delta)?;
-        } else {
-            let old_value_idx = target.field_value_index;
-            let (JsonbHeader(_, old_value_size), old_value_header_size) =
-                json.read_header(old_value_idx)?;
-            let delta = value.len() as isize - (old_value_header_size + old_value_size) as isize;
-
-            let end_pos = old_value_idx + old_value_header_size + old_value_size;
-
-            json.data
-                .splice(old_value_idx..end_pos, value.iter().copied());
-
-            json.update_parent_references(stack, delta + target.delta)?;
-        }
-
-        Ok(())
-    }
-}
-
-pub struct InsertOperation {
-    value: Jsonb,
-    mode: PathOperationMode,
-}
-
-impl InsertOperation {
-    pub fn new(value: Jsonb) -> Self {
-        Self {
-            value,
-            mode: PathOperationMode::InsertNew,
-        }
-    }
-}
-
-impl PathOperation for InsertOperation {
-    fn operation_mode(&self) -> PathOperationMode {
-        self.mode
-    }
-
-    fn execute(&mut self, json: &mut Jsonb, mut stack: TraversalStack) -> Result<()> {
-        if stack.is_empty() {
-            bail_parse_error!("Nothing to operate on!")
-        }
-        let value = &self.value.data;
-        let target = stack.pop().ok_or_else(|| {
-            LimboError::InternalError("stack should not be empty after check".to_string())
-        })?;
-
-        // handle array
-        if target.has_specific_index() {
-            let array_value_idx = target.get_array_index().ok_or_else(|| {
-                LimboError::InternalError("target should have array index".to_string())
-            })?;
-            let obj_value_idx = target.field_value_index;
-            let (JsonbHeader(_, obj_value_size), obj_value_header_size) =
-                json.read_header(obj_value_idx)?;
-            let (JsonbHeader(_, array_value_size), array_value_header_size) =
-                json.read_header(array_value_idx)?;
-
-            let delta =
-                value.len() as isize - (array_value_size + array_value_header_size) as isize;
-
-            let end_pos = array_value_idx + array_value_size + array_value_header_size;
-            json.data
-                .splice(array_value_idx..end_pos, value.iter().copied());
-
-            // update parent
-            let h_delta = if matches!(
-                target.field_key_index,
-                JsonLocationKind::ObjectProperty(_) | JsonLocationKind::DocumentRoot
-            ) {
-                let new_h_delta = json.write_element_header(
-                    obj_value_idx,
-                    ElementType::ARRAY,
-                    (obj_value_size as isize + delta) as usize,
-                    true,
-                )?;
-                new_h_delta as isize - obj_value_header_size as isize
-            } else {
-                0
-            };
-
-            json.update_parent_references(stack, target.delta + delta + h_delta)?;
-        } else {
-            let old_value_idx = target.field_value_index;
-            let (JsonbHeader(_, old_value_size), old_value_header_size) =
-                json.read_header(old_value_idx)?;
-            let delta = value.len() as isize - (old_value_header_size + old_value_size) as isize;
-
-            let end_pos = old_value_idx + old_value_header_size + old_value_size;
-
-            json.data
-                .splice(old_value_idx..end_pos, value.iter().copied());
-
-            json.update_parent_references(stack, delta + target.delta)?;
         }
 
         Ok(())
@@ -1311,6 +1136,12 @@ impl Jsonb {
         Ok(result)
     }
 
+    /// Writes the JSON text of the element at `cursor` to `string`, and
+    /// returns the position after the element. The function is inlined into
+    /// its callers: serialize_object and serialize_array call it for each
+    /// element, and a call saved and restored six registers each time, also
+    /// for an element as small as a number.
+    #[inline(always)]
     fn serialize_value(
         &self,
         string: &mut String,
@@ -1494,6 +1325,11 @@ impl Jsonb {
         }
     }
 
+    /// Writes the JSON text of the string element with the payload at
+    /// `cursor` to `string`. The function is inlined into its callers, which
+    /// call it for each key and each string value: a call saved and restored
+    /// six registers each time.
+    #[inline(always)]
     fn serialize_string(
         &self,
         string: &mut String,
@@ -1835,6 +1671,11 @@ impl Jsonb {
         cursor
     }
 
+    /// Parses the JSON value at `pos` and returns the position after it. The
+    /// function is inlined into its callers: deserialize_obj and
+    /// deserialize_array call it for each element, and a call saved and
+    /// restored six registers each time.
+    #[inline(always)]
     fn deserialize_value(
         &mut self,
         input: &[u8],
@@ -1869,7 +1710,10 @@ impl Jsonb {
             b'n' | b'N' => {
                 pos = self.deserialize_null_or_nan(input, pos, info)?;
             }
-            b'"' | b'\'' => {
+            b'"' => {
+                pos = self.deserialize_double_quoted(input, pos, info)?;
+            }
+            b'\'' => {
                 pos = self.deserialize_string(input, pos, info)?;
             }
             c if c.is_ascii_digit()
@@ -1927,7 +1771,7 @@ impl Jsonb {
                 break;
             }
             if c == b'"' {
-                pos = self.deserialize_key(input, pos, info)?;
+                pos = self.deserialize_double_quoted(input, pos, info)?;
             } else if c == b'\'' || c == b'\\' || is_json5_id_char(c, true) {
                 pos = self.deserialize_string(input, pos, info)?;
             } else if matches!(c, b']' | b',' | b':') {
@@ -2048,7 +1892,28 @@ impl Jsonb {
     /// at `header_pos`, for the payload after the 2-byte placeholder. When the
     /// header is not 2 bytes, the payload moves to follow it. The result is
     /// the same as a header written for the payload size in the first place.
+    ///
+    /// A payload of 12 to 255 bytes, the common case, keeps the 2-byte header
+    /// of the placeholder, so only its size byte changes. This case is inlined
+    /// into the parser, without a call that saves and restores six registers.
+    #[inline(always)]
     fn finish_container(&mut self, header_pos: usize, element_type: ElementType) -> Result<()> {
+        let payload_size = self.len() - (header_pos + 2);
+        if (12..=0xFF).contains(&payload_size) {
+            self.data[header_pos + 1] = payload_size as u8;
+            return Ok(());
+        }
+        self.finish_container_with_other_header(header_pos, element_type)
+    }
+
+    /// [Self::finish_container] for a payload that does not have a header of
+    /// 2 bytes: the payload moves to follow the header.
+    #[inline(never)]
+    fn finish_container_with_other_header(
+        &mut self,
+        header_pos: usize,
+        element_type: ElementType,
+    ) -> Result<()> {
         let payload_start = header_pos + 2;
         let payload_end = self.len();
         let header = JsonbHeader::new(element_type, payload_end - payload_start).into_bytes();
@@ -2125,12 +1990,13 @@ impl Jsonb {
         self.deserialize_string_with_escapes(input, pos, pos + len, string_start, quote, info)
     }
 
-    /// Parses the double-quoted object key at `pos`, as
-    /// [Self::deserialize_string] does. Most keys are short and plain, and
-    /// this copy of its fast path for them can be inlined into the object
-    /// loop, without the call.
-    #[inline]
-    fn deserialize_key(
+    /// Parses the double-quoted string at `pos`, an object key or a value,
+    /// as [Self::deserialize_string] does. Most strings are plain and shorter
+    /// than 256 bytes, and this copy of its fast path for them is inlined into
+    /// the parser, without the call. A string of 12 to 255 bytes gets the
+    /// 2-byte header that [Self::write_element_header] writes for it.
+    #[inline(always)]
+    fn deserialize_double_quoted(
         &mut self,
         input: &[u8],
         pos: usize,
@@ -2138,8 +2004,16 @@ impl Jsonb {
     ) -> PResult<usize> {
         if let Some(rest) = input.get(pos + 1..) {
             let len = plain_part_len(rest, b'"');
-            if let (Some(b'"'), Some(&header)) = (rest.get(len), TEXT_HEADERS.get(len)) {
-                self.data.push(header);
+            if rest.get(len) == Some(&b'"') {
+                if let Some(&header) = TEXT_HEADERS.get(len) {
+                    self.data.push(header);
+                } else if len <= 0xFF {
+                    self.data
+                        .push(ElementType::TEXT as u8 | (SIZE_MARKER_8BIT << 4));
+                    self.data.push(len as u8);
+                } else {
+                    return self.deserialize_string(input, pos, info);
+                }
                 self.data.extend_from_slice(&rest[..len]);
                 return Ok(pos + len + 2);
             }
@@ -2825,16 +2699,27 @@ impl Jsonb {
         array_len(&self.data)
     }
 
+    /// Walks `path` from the root, creating the containers that `mode`
+    /// allows it to create. Returns the elements that each step found, None
+    /// when a step finds nothing, or the error of a malformed step that the
+    /// walk reaches.
     pub fn navigate_path(
         &mut self,
         path: &JsonPath,
         mode: PathOperationMode,
-    ) -> Result<TraversalStack> {
+    ) -> Result<Option<TraversalStack>> {
         let mut path_iter = path.elements.iter().peekable();
         let mut pos = 0;
         let mut stack = TraversalStack::with_capacity(path.elements.len());
 
         while let Some(current) = path_iter.next() {
+            if let PathElement::Malformed(step) = current {
+                if malformed_step_finds_nothing(&self.data[pos..], step)? {
+                    return Ok(None);
+                }
+                return Err(bad_path_error(&step.path));
+            }
+
             let next_is_array = matches!(path_iter.peek(), Some(PathElement::ArrayLocator(_)))
                 && !matches!(current, PathElement::ArrayLocator(_));
 
@@ -2869,13 +2754,25 @@ impl Jsonb {
             // A value this segment creates is either overwritten by the final
             // operation or entered by the next segment, so it is created as the
             // container the next segment expects.
-            let placeholder_type = if matches!(path_iter.peek(), Some(PathElement::ArrayLocator(_)))
-            {
+            let placeholder_type = if matches!(
+                path_iter.peek(),
+                Some(
+                    PathElement::ArrayLocator(_)
+                        | PathElement::Malformed(MalformedStep {
+                            kind: MalformedStepKind::Array { .. },
+                            ..
+                        })
+                )
+            ) {
                 ElementType::ARRAY
             } else {
                 ElementType::OBJECT
             };
-            let result = self.navigate_to_segment(segment, pos, segment_mode, placeholder_type)?;
+            // navigate_to_segment fails when the segment finds nothing.
+            let Ok(result) = self.navigate_to_segment(segment, pos, segment_mode, placeholder_type)
+            else {
+                return Ok(None);
+            };
 
             pos = match &result.array_position_info {
                 Some(ArrayPositionKind::SpecificIndex(idx)) => *idx,
@@ -2885,34 +2782,30 @@ impl Jsonb {
             stack.push(result);
         }
 
-        Ok(stack)
+        Ok(Some(stack))
     }
 
-    pub fn operate_on_path<T>(&mut self, path: &JsonPath, operation: &mut T) -> Result<()>
+    /// Applies `operation` to the element at `path`. Returns whether the path
+    /// found the element and the operation succeeded on it, or the error of
+    /// a malformed step that the walk reaches.
+    pub fn operate_on_path<T>(&mut self, path: &JsonPath, operation: &mut T) -> Result<bool>
     where
         T: PathOperation,
     {
         let mode = operation.operation_mode();
 
         // Traversal appends placeholder containers as it walks insert
-        // and upsert segments, so a failure part-way through must not
-        // publish those edits: a failed operation leaves the document
-        // unchanged. A traversal that cannot insert followed by an
-        // operation that does not edit leaves nothing to undo, so the
-        // copy is not made for a search.
-        let snapshot = if mode.allows_insert() || operation.changes_document() {
-            Some(self.data.clone())
-        } else {
-            None
-        };
+        // and upsert segments, and an operation can fail part-way through
+        // its edit, so a failure must not publish those edits: a failed
+        // operation leaves the document unchanged.
+        let snapshot = self.data.clone();
         let result = match self.navigate_path(path, mode) {
-            Ok(stack) => operation.execute(self, stack),
+            Ok(Some(stack)) => Ok(operation.execute(self, stack).is_ok()),
+            Ok(None) => Ok(false),
             Err(e) => Err(e),
         };
-        if result.is_err() {
-            if let Some(snapshot) = snapshot {
-                self.data = snapshot;
-            }
+        if !matches!(result, Ok(true)) {
+            self.data = snapshot;
         }
         result
     }
@@ -3393,10 +3286,7 @@ impl Jsonb {
                     }
                 }
             }
-            _ => {
-                // BracketQuotedKey: SQLite compat — never matches,
-                // falls through to "Not found" → NULL
-            }
+            other => unreachable!("navigate_path does not make the segment {other:?}"),
         };
 
         Err(LimboError::ParseError("Not found".to_string()))
@@ -3871,7 +3761,8 @@ pub(crate) struct PathTarget {
 /// and no copy of it. Returns None when the path selects no element: a key
 /// that the object does not have, an index that the array does not have, a
 /// step into an element of a different type, an append locator (`[#]`) or a
-/// bracket-quoted key.
+/// malformed step that SQLite does not read on the element that it reaches.
+/// Returns the error of a malformed step that SQLite reads.
 ///
 /// Each header is read with checked bounds, and an element that does not fit
 /// in its container is an error. Thus a document that was not validated gives
@@ -3890,7 +3781,14 @@ pub(crate) fn find_path_element(data: &[u8], path: &JsonPath) -> Result<Option<P
                 find_object_member(data, target, key.as_bytes(), *quoted)?
             }
             PathElement::ArrayLocator(Some(index)) => find_array_element(data, target, *index)?,
-            PathElement::ArrayLocator(None) | PathElement::BracketQuotedKey(_) => None,
+            PathElement::ArrayLocator(None) => None,
+            PathElement::Malformed(step) => {
+                if malformed_step_finds_nothing(&data[target.start..target.end], step)? {
+                    None
+                } else {
+                    return Err(bad_path_error(&step.path));
+                }
+            }
         };
         let Some(found) = found else {
             return Ok(None);
@@ -3898,6 +3796,25 @@ pub(crate) fn find_path_element(data: &[u8], path: &JsonPath) -> Result<Option<P
         target = found;
     }
     Ok(Some(target))
+}
+
+/// Returns whether the malformed `step` finds nothing in the element at the
+/// start of `element`. SQLite returns "not found" for such a step before it
+/// reads the step, so the step is not an error.
+fn malformed_step_finds_nothing(element: &[u8], step: &MalformedStep) -> Result<bool> {
+    match step.kind {
+        MalformedStepKind::Array { from_end } => {
+            let (JsonbHeader(element_type, _), _) = JsonbHeader::from_slice(0, element)?;
+            if element_type != ElementType::ARRAY {
+                return Ok(true);
+            }
+            match from_end {
+                Some(n) => Ok(n as usize > array_len(element)?),
+                None => Ok(false),
+            }
+        }
+        MalformedStepKind::Other => Ok(false),
+    }
 }
 
 /// Finds the value of the first member of the object `object` whose key is
@@ -4998,6 +4915,30 @@ mod tests {
     fn parse_has_json5(input: &str) -> bool {
         let (_, info) = Jsonb::from_str_tracking(input).unwrap();
         info.has_json5
+    }
+
+    /// The inline path for double-quoted strings writes the same bytes as
+    /// deserialize_string: for headers of 1, 2 and 3 bytes, and for a string
+    /// with an escape, which the inline path leaves to deserialize_string.
+    #[test]
+    fn double_quoted_strings_match_deserialize_string() {
+        for len in [0, 1, 11, 12, 13, 100, 255, 256, 1000] {
+            for text in ["x".repeat(len), format!("{}\\n", "y".repeat(len))] {
+                let input = format!("\"{text}\"");
+                let input = input.as_bytes();
+                let mut fast = Jsonb::new(input.len() + PARSE_CAPACITY_SLACK).unwrap();
+                let mut slow = Jsonb::new(input.len() + PARSE_CAPACITY_SLACK).unwrap();
+                let mut fast_info = ParseInfo::default();
+                let mut slow_info = ParseInfo::default();
+                let fast_end = fast
+                    .deserialize_double_quoted(input, 0, &mut fast_info)
+                    .unwrap();
+                let slow_end = slow.deserialize_string(input, 0, &mut slow_info).unwrap();
+                assert_eq!(fast_end, slow_end, "{text:?}");
+                assert_eq!(fast.as_bytes(), slow.as_bytes(), "{text:?}");
+                assert_eq!(fast_info.has_json5, slow_info.has_json5, "{text:?}");
+            }
+        }
     }
 
     #[test]
@@ -6252,8 +6193,7 @@ mod path_operations_tests {
         let result = jsonb.navigate_path(&path, PathOperationMode::ReplaceExisting);
 
         // Verify navigation succeeds
-        assert!(result.is_ok());
-        let stack = result.unwrap();
+        let stack = result.unwrap().unwrap();
         assert_eq!(stack.len(), 1);
         assert_eq!(stack[0].field_value_index, 0);
         assert_eq!(stack[0].field_key_index, JsonLocationKind::DocumentRoot);
@@ -6274,8 +6214,7 @@ mod path_operations_tests {
         let result = jsonb.navigate_path(&path, PathOperationMode::ReplaceExisting);
 
         // Verify navigation succeeds and points to the correct value
-        assert!(result.is_ok());
-        let stack = result.unwrap();
+        let stack = result.unwrap().unwrap();
         assert_eq!(stack.len(), 2);
 
         // Verify we can get the value at this position
@@ -6305,8 +6244,7 @@ mod path_operations_tests {
         let result = jsonb.navigate_path(&path, PathOperationMode::ReplaceExisting);
 
         // Verify navigation succeeds
-        assert!(result.is_ok());
-        let stack = result.unwrap();
+        let stack = result.unwrap().unwrap();
         assert_eq!(stack.len(), 3);
     }
 
@@ -6326,8 +6264,7 @@ mod path_operations_tests {
         let result = jsonb.navigate_path(&path, PathOperationMode::ReplaceExisting);
 
         // Verify navigation succeeds
-        assert!(result.is_ok());
-        let stack = result.unwrap();
+        let stack = result.unwrap().unwrap();
         assert_eq!(stack.len(), 2);
 
         // Verify we can get the value at the array position
@@ -6359,8 +6296,7 @@ mod path_operations_tests {
         let result = jsonb.navigate_path(&path, PathOperationMode::ReplaceExisting);
 
         // Verify navigation succeeds
-        assert!(result.is_ok());
-        let stack = result.unwrap();
+        let stack = result.unwrap().unwrap();
         assert_eq!(stack.len(), 2);
 
         // Verify we can get the value at the array position
@@ -6374,7 +6310,7 @@ mod path_operations_tests {
 
         // Create a new value to set
         let new_value = Jsonb::from_str("\"Jane\"").unwrap();
-        let mut operation = SetOperation::new(new_value);
+        let mut operation = SetOperation::new(new_value, PathOperationMode::Upsert);
 
         // Create a path to the "name" property
         let path = create_path(vec![
@@ -6384,7 +6320,7 @@ mod path_operations_tests {
 
         // Execute the operation
         let result = jsonb.operate_on_path(&path, &mut operation);
-        assert!(result.is_ok());
+        assert!(matches!(result, Ok(true)));
 
         // Verify the value was updated
         let updated_json = jsonb.to_string().unwrap();
@@ -6398,7 +6334,7 @@ mod path_operations_tests {
 
         // Create a new value to insert
         let new_value = Jsonb::from_str("30").unwrap();
-        let mut operation = InsertOperation::new(new_value);
+        let mut operation = SetOperation::new(new_value, PathOperationMode::InsertNew);
 
         // Create a path to a new "age" property
         let path = create_path(vec![
@@ -6408,7 +6344,7 @@ mod path_operations_tests {
 
         // Execute the operation
         let result = jsonb.operate_on_path(&path, &mut operation);
-        assert!(result.is_ok());
+        assert!(matches!(result, Ok(true)));
 
         // Verify the value was inserted
         let updated_json = jsonb.to_string().unwrap();
@@ -6421,7 +6357,7 @@ mod path_operations_tests {
         let mut jsonb = Jsonb::from_str(json_str).unwrap();
 
         // Create a delete operation
-        let mut operation = DeleteOperation::new();
+        let mut operation = DeleteOperation;
 
         // Create a path to the "age" property
         let path = create_path(vec![
@@ -6431,7 +6367,7 @@ mod path_operations_tests {
 
         // Execute the operation
         let result = jsonb.operate_on_path(&path, &mut operation);
-        assert!(result.is_ok());
+        assert!(matches!(result, Ok(true)));
 
         // Verify the property was deleted
         let updated_json = jsonb.to_string().unwrap();
@@ -6445,7 +6381,7 @@ mod path_operations_tests {
 
         // Create a new value to replace with
         let new_value = Jsonb::from_str("50").unwrap();
-        let mut operation = ReplaceOperation::new(new_value);
+        let mut operation = SetOperation::new(new_value, PathOperationMode::ReplaceExisting);
 
         // Create a path to the second array element (index 1)
         let path = create_path(vec![
@@ -6456,7 +6392,7 @@ mod path_operations_tests {
 
         // Execute the operation
         let result = jsonb.operate_on_path(&path, &mut operation);
-        assert!(result.is_ok());
+        assert!(matches!(result, Ok(true)));
 
         // Verify the value was replaced
         let updated_json = jsonb.to_string().unwrap();
@@ -6488,7 +6424,7 @@ mod path_operations_tests {
 
         // Create a new value to set
         let new_value = Jsonb::from_str("\"Doe\"").unwrap();
-        let mut operation = ReplaceOperation::new(new_value);
+        let mut operation = SetOperation::new(new_value, PathOperationMode::ReplaceExisting);
 
         // Create a path to a non-existent property with ReplaceExisting mode
         let path = create_path(vec![
@@ -6498,7 +6434,7 @@ mod path_operations_tests {
 
         // Execute the operation - should fail because path doesn't exist
         let result = jsonb.operate_on_path(&path, &mut operation);
-        assert!(result.is_err());
+        assert!(matches!(result, Ok(false)));
     }
 
     #[test]
@@ -6508,7 +6444,7 @@ mod path_operations_tests {
 
         // Create a new value to set
         let new_value = Jsonb::from_str("100").unwrap();
-        let mut operation = SetOperation::new(new_value);
+        let mut operation = SetOperation::new(new_value, PathOperationMode::Upsert);
 
         // Create a deeply nested path
         let path = create_path(vec![
@@ -6521,7 +6457,7 @@ mod path_operations_tests {
 
         // Execute the operation
         let result = jsonb.operate_on_path(&path, &mut operation);
-        assert!(result.is_ok());
+        assert!(matches!(result, Ok(true)));
 
         // Verify the deep value was updated
         let updated_json = jsonb.to_string().unwrap();
@@ -6539,8 +6475,10 @@ mod path_operations_tests {
         let json_str = r#"{"name": "John"}"#;
         let mut jsonb = Jsonb::from_str(json_str).unwrap();
 
-        let mut operation = SetOperation::new(Jsonb::from_str("30").unwrap());
-        operation.mode = PathOperationMode::ReplaceExisting;
+        let mut operation = SetOperation::new(
+            Jsonb::from_str("30").unwrap(),
+            PathOperationMode::ReplaceExisting,
+        );
 
         let path = create_path(vec![
             PathElement::Root(),
@@ -6548,14 +6486,14 @@ mod path_operations_tests {
         ]);
 
         let result = jsonb.operate_on_path(&path, &mut operation);
-        assert!(result.is_err());
+        assert!(matches!(result, Ok(false)));
 
         // 2. InsertNew mode - should succeed for new paths
         let json_str = r#"{"name": "John"}"#;
         let mut jsonb = Jsonb::from_str(json_str).unwrap();
 
-        let mut operation = InsertOperation::new(Jsonb::from_str("30").unwrap());
-        operation.mode = PathOperationMode::InsertNew;
+        let mut operation =
+            SetOperation::new(Jsonb::from_str("30").unwrap(), PathOperationMode::InsertNew);
 
         let path = create_path(vec![
             PathElement::Root(),
@@ -6563,25 +6501,25 @@ mod path_operations_tests {
         ]);
 
         let result = jsonb.operate_on_path(&path, &mut operation);
-        assert!(result.is_ok());
+        assert!(matches!(result, Ok(true)));
 
         let updated_json = jsonb.to_string().unwrap();
         assert_eq!(updated_json, r#"{"name":"John","age":30}"#);
 
         // 3. InsertNew mode - should fail when path already exists
-        let mut operation = InsertOperation::new(Jsonb::from_str("31").unwrap());
-        operation.mode = PathOperationMode::InsertNew;
+        let mut operation =
+            SetOperation::new(Jsonb::from_str("31").unwrap(), PathOperationMode::InsertNew);
 
         let result = jsonb.operate_on_path(&path, &mut operation);
-        assert!(result.is_err());
+        assert!(matches!(result, Ok(false)));
 
         // 4. Upsert mode - should work for both existing and new paths
         let json_str = r#"{"name": "John", "age": 30}"#;
         let mut jsonb = Jsonb::from_str(json_str).unwrap();
 
         // Update existing value with Upsert
-        let mut operation = SetOperation::new(Jsonb::from_str("31").unwrap());
-        operation.mode = PathOperationMode::Upsert;
+        let mut operation =
+            SetOperation::new(Jsonb::from_str("31").unwrap(), PathOperationMode::Upsert);
 
         let path = create_path(vec![
             PathElement::Root(),
@@ -6589,11 +6527,13 @@ mod path_operations_tests {
         ]);
 
         let result = jsonb.operate_on_path(&path, &mut operation);
-        assert!(result.is_ok());
+        assert!(matches!(result, Ok(true)));
 
         // Insert new value with Upsert
-        let mut operation = SetOperation::new(Jsonb::from_str("\"Doe\"").unwrap());
-        operation.mode = PathOperationMode::Upsert;
+        let mut operation = SetOperation::new(
+            Jsonb::from_str("\"Doe\"").unwrap(),
+            PathOperationMode::Upsert,
+        );
 
         let path = create_path(vec![
             PathElement::Root(),
@@ -6601,7 +6541,7 @@ mod path_operations_tests {
         ]);
 
         let result = jsonb.operate_on_path(&path, &mut operation);
-        assert!(result.is_ok());
+        assert!(matches!(result, Ok(true)));
 
         let updated_json = jsonb.to_string().unwrap();
         assert_eq!(updated_json, r#"{"name":"John","age":31,"surname":"Doe"}"#);
@@ -6730,9 +6670,9 @@ mod path_operations_tests {
         let mut jsonb = Jsonb {
             data: crate::alloc::vec![0x8B, 0xC7, 0xC8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         };
-        let mut delete = DeleteOperation::new();
+        let mut delete = DeleteOperation;
         assert!(
-            jsonb.operate_on_path(&path, &mut delete).is_err(),
+            matches!(jsonb.operate_on_path(&path, &mut delete), Ok(false)),
             "oversized child size must not be drained out of bounds"
         );
     }

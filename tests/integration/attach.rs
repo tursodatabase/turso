@@ -1071,3 +1071,300 @@ fn test_savepoint_loads_evicted_attached_header_before_mirroring() {
     conn.execute("SAVEPOINT s").unwrap();
     conn.execute("RELEASE s").unwrap();
 }
+
+/// Two `ATTACH ... AS aux` statements on one connection, where the first one
+/// waits for I/O after its alias check and the second one runs to completion
+/// in that window. The first one must fail with the same error as a plain
+/// duplicate alias when it resumes, and the second database must stay
+/// attached as `aux`. Before the fix, the first one panicked in
+/// `Namespace::add` with "namespace name already exists".
+#[test]
+fn test_attach_same_alias_while_first_attach_waits_for_io() -> anyhow::Result<()> {
+    use crate::queued_io::QueuedIo;
+    use turso_core::{OpenOptions, PlatformIO, StepResult, IO};
+
+    let dir = TempDir::new()?;
+    let mut paths = Vec::new();
+    for name in ["first", "second"] {
+        let path = dir.path().join(format!("{name}.db"));
+        let path = path.to_str().context("non-UTF-8 temp path")?.to_string();
+        let db = Database::open_file(Arc::new(PlatformIO::new()?), &path, Arc::new(SqliteDialect))?;
+        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+        conn.execute("CREATE TABLE t (v TEXT)")?;
+        conn.execute(format!("INSERT INTO t VALUES ('{name}')"))?;
+        conn.close()?;
+        paths.push(path);
+    }
+
+    let io = Arc::new(QueuedIo::new_with_io(Arc::new(PlatformIO::new()?)));
+    let main_path = dir.path().join("main.db");
+    let db = Database::open(
+        io.clone(),
+        main_path.to_str().context("non-UTF-8 temp path")?,
+        OpenOptions::new(Arc::new(SqliteDialect)).db_opts(DatabaseOpts::new().with_attach(true)),
+    )?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+
+    // Step the first ATTACH until it waits for I/O. Its alias check has
+    // already passed at this point.
+    let mut first = conn.prepare(format!("ATTACH '{}' AS aux", paths[0]))?;
+    loop {
+        match first.step()? {
+            StepResult::IO => break,
+            StepResult::Done => panic!("the first ATTACH finished without waiting for I/O"),
+            _ => {}
+        }
+    }
+
+    // The second ATTACH takes the alias while the first one waits.
+    conn.execute(format!("ATTACH '{}' AS aux", paths[1]))?;
+
+    let err = loop {
+        match first.step() {
+            Ok(StepResult::IO) => io.step()?,
+            Ok(StepResult::Done) => panic!("the first ATTACH took an alias that is in use"),
+            Ok(_) => {}
+            Err(err) => break err,
+        }
+    };
+    assert_eq!(err.to_string(), "database aux is already in use");
+
+    // `aux` still names the second database, and only once.
+    let aux_rows: Vec<_> = limbo_exec_rows(&conn, "PRAGMA database_list")
+        .into_iter()
+        .filter(|row| row[1] == rusqlite::types::Value::Text("aux".to_string()))
+        .collect();
+    assert_eq!(aux_rows.len(), 1);
+    let rows = limbo_exec_rows(&conn, "SELECT v FROM aux.t");
+    assert_eq!(
+        rows,
+        vec![vec![rusqlite::types::Value::Text("second".to_string())]]
+    );
+
+    // The failed ATTACH left nothing behind, even while its statement is
+    // still alive: the alias can be detached, and the first file can be
+    // attached under it.
+    conn.execute("DETACH aux")?;
+    conn.execute(format!("ATTACH '{}' AS aux", paths[0]))?;
+    let rows = limbo_exec_rows(&conn, "SELECT v FROM aux.t");
+    assert_eq!(
+        rows,
+        vec![vec![rusqlite::types::Value::Text("first".to_string())]]
+    );
+    drop(first);
+    Ok(())
+}
+
+/// A statement whose conflict resolution is ROLLBACK ends the transaction.
+/// When it ends a transaction that wrote only to an attached database, the
+/// main pager kept the savepoints of the ended transaction. A later
+/// `SAVEPOINT b` that started a new transaction then sat above a stale
+/// savepoint, so `RELEASE b` did not commit and a later ROLLBACK discarded
+/// the writes made after the error. Each script runs on SQLite and on Turso,
+/// and the result of every statement and the final rows must match.
+#[turso_macros::test]
+fn test_rollback_conflict_on_attached_db_closes_savepoints(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let dir = tmp_db.path.parent().unwrap();
+    let scripts: &[&[&str]] = &[
+        &[
+            "CREATE TABLE aux.t(a INTEGER PRIMARY KEY ON CONFLICT ROLLBACK, b)",
+            "INSERT INTO aux.t VALUES(1,1)",
+            "SAVEPOINT a",
+            "INSERT INTO aux.t VALUES(1,2)",
+            "SAVEPOINT b",
+            "INSERT INTO aux.t VALUES(2,2)",
+            "RELEASE b",
+            "ROLLBACK",
+        ],
+        &[
+            "CREATE TABLE aux.t(a INTEGER PRIMARY KEY, b)",
+            "INSERT INTO aux.t VALUES(1,1)",
+            "BEGIN",
+            "INSERT OR ROLLBACK INTO aux.t VALUES(1,2)",
+            "SAVEPOINT b",
+            "INSERT INTO aux.t VALUES(2,2)",
+            "RELEASE b",
+            "ROLLBACK",
+        ],
+        &[
+            "CREATE TABLE aux.t(a INTEGER PRIMARY KEY, b)",
+            "CREATE TRIGGER aux.tr BEFORE INSERT ON t WHEN new.b < 0 \
+             BEGIN SELECT RAISE(ROLLBACK, 'negative'); END",
+            "INSERT INTO aux.t VALUES(1,1)",
+            "SAVEPOINT a",
+            "INSERT INTO aux.t VALUES(5,-1)",
+            "SAVEPOINT b",
+            "INSERT INTO aux.t VALUES(2,2)",
+            "RELEASE b",
+            "ROLLBACK",
+        ],
+        &[
+            "CREATE TABLE main.m(x)",
+            "CREATE TABLE aux.t(a INTEGER PRIMARY KEY ON CONFLICT ROLLBACK, b)",
+            "INSERT INTO aux.t VALUES(1,1)",
+            "SAVEPOINT a",
+            "INSERT INTO main.m VALUES(1)",
+            "INSERT INTO aux.t VALUES(1,2)",
+            "SAVEPOINT b",
+            "INSERT INTO aux.t VALUES(2,2)",
+            "RELEASE b",
+            "ROLLBACK",
+        ],
+    ];
+    for (i, script) in scripts.iter().enumerate() {
+        for aux_name in [
+            ":memory:".to_string(),
+            format!("rollback_savepoints_{i}.db"),
+        ] {
+            let aux = if aux_name == ":memory:" {
+                aux_name.clone()
+            } else {
+                dir.join(&aux_name).to_string_lossy().to_string()
+            };
+            let sqlite_dir = TempDir::new()?;
+            let sqlite_aux = if aux_name == ":memory:" {
+                aux_name.clone()
+            } else {
+                sqlite_dir
+                    .path()
+                    .join(&aux_name)
+                    .to_string_lossy()
+                    .to_string()
+            };
+            let limbo = tmp_db.connect_limbo();
+            let sqlite = RusqliteConnection::open_in_memory()?;
+            limbo.execute(format!("ATTACH '{aux}' AS aux"))?;
+            sqlite.execute_batch(&format!("ATTACH '{sqlite_aux}' AS aux"))?;
+            for sql in script.iter() {
+                let limbo_ok = limbo.execute(sql).is_ok();
+                let sqlite_ok = sqlite.execute_batch(sql).is_ok();
+                assert_eq!(
+                    limbo_ok, sqlite_ok,
+                    "script {i}, aux {aux_name}: `{sql}` succeeded in only one engine"
+                );
+            }
+            assert_eq!(
+                limbo_exec_rows(&limbo, "SELECT * FROM aux.t ORDER BY a"),
+                sqlite_exec_rows(&sqlite, "SELECT * FROM aux.t ORDER BY a"),
+                "script {i}, aux {aux_name}"
+            );
+            limbo.execute("DETACH aux")?;
+            if script[0].starts_with("CREATE TABLE main.m") {
+                limbo.execute("DROP TABLE main.m")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// SQLITE_FULL rolls back only the failing statement when the statement has a
+/// statement savepoint, and the transaction and its savepoints stay open. A
+/// statement that wrote only to an attached or temp database did not mark its
+/// statement savepoint for error cleanup, so Turso rolled back the whole
+/// transaction, a later `RELEASE b` committed the rows written after the
+/// error, and the final ROLLBACK failed. Each script runs on SQLite and on
+/// Turso, and the result of every statement and the rows after it must match.
+#[test]
+fn test_database_full_on_attached_db_rolls_back_only_the_statement() -> anyhow::Result<()> {
+    let tail: &[&str] = &[
+        "SAVEPOINT a",
+        "INSERT INTO {db}.t VALUES(2,2)",
+        "INSERT INTO {db}.t VALUES(11, zeroblob(5000)), (12, zeroblob(5000)), \
+         (13, zeroblob(5000))",
+        "SAVEPOINT b",
+        "INSERT INTO {db}.t VALUES(3,3)",
+        "ROLLBACK TO b",
+        "INSERT INTO {db}.t VALUES(4,4)",
+        "RELEASE b",
+        "ROLLBACK TO a",
+        "INSERT INTO {db}.t VALUES(5,5)",
+        "INSERT INTO {db}.t VALUES(21, zeroblob(5000)), (22, zeroblob(5000)), \
+         (23, zeroblob(5000))",
+        "SAVEPOINT c",
+        "INSERT INTO {db}.t VALUES(6,6)",
+        "RELEASE c",
+        "ROLLBACK",
+        "BEGIN",
+        "INSERT INTO {db}.t VALUES(7,7)",
+        "INSERT INTO {db}.t VALUES(31, zeroblob(5000)), (32, zeroblob(5000)), \
+         (33, zeroblob(5000))",
+        "COMMIT",
+    ];
+    for (db_name, attach) in [
+        ("aux", Some(true)),
+        ("aux", Some(false)),
+        ("temp", None),
+        ("main", None),
+    ] {
+        let tmp_db = attach_enabled_db(DatabaseOpts::new());
+        let sqlite_dir = TempDir::new()?;
+        let limbo = tmp_db.connect_limbo();
+        let sqlite = RusqliteConnection::open(sqlite_dir.path().join("main.db"))?;
+        let label = format!("{db_name}, attach file: {attach:?}");
+        if let Some(on_disk) = attach {
+            let (limbo_aux, sqlite_aux) = if on_disk {
+                (
+                    tmp_db
+                        .path
+                        .parent()
+                        .unwrap()
+                        .join("full_aux.db")
+                        .to_string_lossy()
+                        .to_string(),
+                    sqlite_dir
+                        .path()
+                        .join("full_aux.db")
+                        .to_string_lossy()
+                        .to_string(),
+                )
+            } else {
+                (":memory:".to_string(), ":memory:".to_string())
+            };
+            limbo.execute(format!("ATTACH '{limbo_aux}' AS aux"))?;
+            sqlite.execute_batch(&format!("ATTACH '{sqlite_aux}' AS aux"))?;
+        }
+        let setup = [
+            "CREATE TABLE {db}.t(a INTEGER PRIMARY KEY, b)",
+            "INSERT INTO {db}.t VALUES(1,1)",
+        ];
+        let rows_sql = format!("SELECT a FROM {db_name}.t ORDER BY a");
+        let mut full_errors = 0;
+        for sql in setup
+            .iter()
+            .chain(tail.iter())
+            .map(|s| s.replace("{db}", db_name))
+        {
+            let limbo_result = limbo.execute(&sql).map_err(|e| e.to_string());
+            let sqlite_result = sqlite.execute_batch(&sql).map_err(|e| e.to_string());
+            if sqlite_result
+                .as_ref()
+                .is_err_and(|e| e.contains("database or disk is full"))
+            {
+                full_errors += 1;
+            }
+            assert_eq!(
+                limbo_result.is_ok(),
+                sqlite_result.is_ok(),
+                "{label}: `{sql}`: turso {limbo_result:?}, sqlite {sqlite_result:?}"
+            );
+            assert_eq!(
+                limbo_exec_rows(&limbo, &rows_sql),
+                sqlite_exec_rows(&sqlite, &rows_sql),
+                "{label}: rows after `{sql}`"
+            );
+            if sql.starts_with("INSERT INTO") && sql.contains("VALUES(1,1)") {
+                // Leave room for the small rows only: the table and the
+                // schema already use the pages below this limit.
+                let page_count: i64 =
+                    sqlite.query_row(&format!("PRAGMA {db_name}.page_count"), [], |r| r.get(0))?;
+                let pragma = format!("PRAGMA {db_name}.max_page_count={}", page_count + 1);
+                limbo_exec_rows(&limbo, &pragma);
+                sqlite.query_row(&pragma, [], |_| Ok(()))?;
+            }
+        }
+        assert_eq!(full_errors, 3, "{label}: every large insert must fail");
+    }
+    Ok(())
+}

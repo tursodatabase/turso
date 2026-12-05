@@ -8,7 +8,6 @@ mod input;
 mod manual;
 mod mcp_server;
 mod opcodes_dictionary;
-mod read_state_machine;
 mod sync_server;
 
 #[cfg(feature = "mvcc_repl")]
@@ -31,7 +30,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn rustyline_config() -> Config {
     Config::builder()
         .completion_type(rustyline::CompletionType::List)
-        .auto_add_history(true)
+        // Limbo::readline adds each line itself, without encryption keys.
+        .auto_add_history(false)
         .build()
 }
 
@@ -48,6 +48,7 @@ fn run_mcp_server(app: app::Limbo) -> anyhow::Result<()> {
         app.get_io().as_ref(),
         app.opts.db_file.clone(),
         interrupt_count,
+        app.db_opts,
     );
 
     mcp_server.run()
@@ -67,6 +68,7 @@ fn run_sync_server(app: app::Limbo) -> anyhow::Result<()> {
                 flags: app.opts.flags,
                 db_opts: app.db_opts,
                 max_open: app.opts.sync_max_databases,
+                encryption: app.sync_encryption.clone(),
             },
             app.opts.sync_workers,
         )?,
@@ -76,6 +78,7 @@ fn run_sync_server(app: app::Limbo) -> anyhow::Result<()> {
             app.get_connection(),
             interrupt_count,
             app.opts.sync_workers,
+            app.sync_encryption.clone(),
         )?,
     };
 

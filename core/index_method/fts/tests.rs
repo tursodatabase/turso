@@ -1,4 +1,5 @@
 use super::*;
+use crate::ast::{Expr, Literal, Name, Parameter, UnaryOperator};
 use crate::{
     alloc::TursoVecInExt,
     index_method::{
@@ -9,7 +10,6 @@ use crate::{
 };
 use rustc_hash::FxHashMap;
 use std::num::NonZeroU32;
-use turso_parser::ast::{Expr, Literal, Name, UnaryOperator, Variable};
 
 #[test]
 fn field_weights_accept_finite_positive_boundaries() {
@@ -76,7 +76,7 @@ fn score_result_uses_the_fields_selected_by_the_query() {
     let args: Vec<Box<Expr>> = vec![
         Box::new(Expr::Id(Name::exact("title".to_string()))),
         Box::new(Expr::Id(Name::exact("body".to_string()))),
-        Box::new(Expr::Variable(Variable::indexed(NonZeroU32::MIN))),
+        Box::new(Expr::Parameter(Parameter::indexed(NonZeroU32::MIN))),
     ];
     let score = Expr::FunctionCall {
         name: Name::exact("fts_score".to_string()),
@@ -88,6 +88,7 @@ fn score_result_uses_the_fields_selected_by_the_query() {
             filter_clause: None,
             over_clause: None,
         },
+        schema_expr: Default::default(),
     };
 
     for (fields, expected_columns) in [("1", &[1][..]), ("0", &[0][..]), ("0,1", &[0, 1][..])] {
@@ -190,7 +191,7 @@ fn fts_cost_estimate_applies_literal_limit_to_output_rows() {
 
     let dynamic = estimate_cost(
         FTS_PATTERN_MATCH_LIMIT,
-        Some(Expr::Variable(Variable::indexed(NonZeroU32::MIN))),
+        Some(Expr::Parameter(Parameter::indexed(NonZeroU32::MIN))),
     );
     assert_eq!(dynamic.estimated_rows, unlimited.estimated_rows);
 }

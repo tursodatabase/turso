@@ -13,7 +13,7 @@ mod checkpoint_write_failure;
 mod common;
 mod conflict_resolution;
 mod connection;
-mod custom_types;
+mod custom_types_removed;
 mod database;
 mod database_leak;
 mod database_open;
@@ -25,7 +25,6 @@ mod fuzz_transaction;
 mod incremental_view;
 mod index_method;
 mod integrity_check;
-mod lossy_index_keys;
 #[cfg(feature = "io_memory_yield")]
 mod memory_yield;
 #[cfg(all(
@@ -46,13 +45,13 @@ mod schema;
 mod security;
 mod statement;
 mod statement_lifecycle;
-mod statement_metadata;
 mod statement_reset;
 mod stats;
 mod stmt_journal;
 mod stmt_readonly;
 mod storage;
 mod suspended_statement_checkpoint;
+mod table_overlay;
 #[cfg(all(feature = "fs", not(target_family = "wasm")))]
 mod temp_file;
 mod transaction_errors;

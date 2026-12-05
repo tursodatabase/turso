@@ -55,6 +55,7 @@ A known gap is a case where tursopg gives a different result than PostgreSQL. Ea
 - A test without an `@tursopg` block matches PostgreSQL. It is a regression test.
 - `run-postgres` needs a server with the `en_US.UTF-8` locale, which is the default of the Docker image. B-12, B-74, B-94 and B-95 give different results with the `C` locale or an ICU locale.
 - Cases that need bound parameters, a database reopen, two commands in one prepared statement, MVCC, or a query after a failed statement are in [`tests/integration/postgres/gaps.rs`](tests/integration/postgres/gaps.rs), named `gap_<id>_<short_title>`. A test of a gap that matches PostgreSQL asserts the PostgreSQL result. A test of an open gap is named `gap_<id>_tursopg_returns_wrong_result_<short_title>` and asserts the current wrong tursopg result, with the PostgreSQL result in a comment above it. When you fix the gap, its test fails: change the assert to the PostgreSQL result and remove `tursopg_returns_wrong_result` from the name. Run them with `cargo test -p turso_pg_tests --test integration_tests gaps::`.
+- Tests of foreign keys between schemas are in [`tests/integration/postgres/cross_schema_foreign_keys/`](tests/integration/postgres/cross_schema_foreign_keys/), because only the embedded API can turn the foreign key checks on. A test of an open gap there has a gap ID and the name `gap_<id>_tursopg_returns_wrong_result_<short_title>`, as in `gaps.rs`. Run them with `cargo test -p turso_pg_tests --test integration_tests cross_schema_foreign_keys::`.
 
 ## Running the upstream regression suite
 

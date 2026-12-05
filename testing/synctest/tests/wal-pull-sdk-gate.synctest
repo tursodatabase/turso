@@ -1,0 +1,60 @@
+# The SDK's sync busy gate on WAL databases (tursodatabase/turso#11984). Before that PR,
+# the gate failed every statement of the app with Busy while a pull ran, and a pull failed
+# with Busy at once when the app held the write lock.
+
+# A read transaction that began before the pull reads the same rows during the pull.
+test reads-during-pull-are-not-busy {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    server exec INSERT INTO t VALUES (1, 'old');
+    a init
+    a.r exec BEGIN;
+    a.r exec SELECT * FROM t;
+    expect {
+        1|old
+    }
+    server exec INSERT INTO t VALUES (2, 'new');
+    interleave {
+        a pull &pull
+        a.r exec SELECT * FROM t;
+            SELECT * FROM t;
+            SELECT * FROM t; &read
+    }
+    wait pull
+    expect {
+        true
+    }
+    wait read
+    expect {
+        1|old
+        1|old
+        1|old
+    }
+    a.r exec COMMIT;
+    a.r exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|old
+        2|new
+    }
+}
+
+# A pull waits for the app's write transaction to end, as other writers do.
+test pull-waits-for-app-write-transaction {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    a.w exec BEGIN IMMEDIATE;
+    a.w exec INSERT INTO t VALUES (2, 'local');
+    server exec INSERT INTO t VALUES (1, 'remote');
+    a pull &pull
+    step pull 50
+    a.w exec COMMIT;
+    wait pull
+    expect {
+        true
+    }
+    a push
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote
+        2|local
+    }
+}

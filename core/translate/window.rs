@@ -1,6 +1,9 @@
 use crate::alloc::TursoSliceExt;
+use crate::ast::Name;
+use crate::ast::{Expr, FrameBound, Literal, Over, SortOrder, TableInternalId};
 use crate::function::{AccumulatorFunc, AggFunc, WindowFunc};
 use crate::namespace::NamespaceRef;
+use crate::schema::ident::Ident;
 use crate::schema::{BTreeCharacteristics, BTreeTable, Index, IndexColumn, Table};
 use crate::schema::{RangeOffsets, TypeDef};
 use crate::sync::Arc;
@@ -21,9 +24,8 @@ use crate::translate::plan::{
     Aggregate, Distinctness, JoinOrderMember, JoinedTable, QueryDestination, ResultSetColumn,
     RewrittenWindowCall, SelectPlan, TableReferences, Window, WindowFunction,
 };
-use crate::translate::planner::resolve_window_and_aggregate_functions;
 use crate::translate::result_row::emit_select_result;
-use crate::translate::subquery::plan_subqueries_from_select_plan;
+use crate::translate::select::first_aggregate_without_over_clause;
 use crate::types::KeyInfo;
 use crate::util::exprs_are_equivalent;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
@@ -31,19 +33,16 @@ use crate::vdbe::insn::{
     to_u32, AggStepData, {IdxInsertFlags, InsertFlags, Insn},
 };
 use crate::vdbe::{BranchOffset, CursorID};
-use crate::Connection;
 use crate::Result;
 use crate::{turso_assert, turso_assert_eq};
 use std::mem;
-use turso_parser::ast::Name;
-use turso_parser::ast::{Expr, FrameBound, Literal, Over, SortOrder, TableInternalId};
 
 const SUBQUERY_DATABASE_ID: usize = 0;
 const SUBQUERY_NAMESPACE: NamespaceRef = NamespaceRef::root_of(SUBQUERY_DATABASE_ID);
 
 struct WindowSubqueryContext<'a> {
     resolver: &'a Resolver<'a>,
-    subquery_order_by: &'a mut Vec<(Box<Expr>, SortOrder, Option<turso_parser::ast::NullsOrder>)>,
+    subquery_order_by: &'a mut Vec<(Box<Expr>, SortOrder, Option<crate::ast::NullsOrder>)>,
     subquery_result_columns: &'a mut Vec<ResultSetColumn>,
     subquery_id: &'a TableInternalId,
 }
@@ -105,7 +104,6 @@ pub fn plan_windows(
     program: &mut ProgramBuilder,
     plan: &mut SelectPlan,
     resolver: &Resolver,
-    connection: &Arc<Connection>,
     windows: &mut Vec<Window>,
 ) -> crate::Result<()> {
     // Remove named windows that are not referenced by any function, as they can be ignored.
@@ -119,26 +117,71 @@ pub fn plan_windows(
         );
     }
 
-    prepare_window_subquery(program, plan, resolver, connection, windows, 0)
+    prepare_window_subquery(program, plan, resolver, windows, 0)
 }
 
+/// Plans the subquery of the first window in `windows`, and the subqueries of
+/// the windows after it, which nest in one another.
+///
+/// This function is on the stack one time for each window. The work before
+/// and after the planning of the next window is in functions that are not
+/// inlined, and the plan of the subquery is in a [Box], so that the frame
+/// stays small.
 fn prepare_window_subquery(
     program: &mut ProgramBuilder,
     outer_plan: &mut SelectPlan,
     resolver: &Resolver,
-    connection: &Arc<Connection>,
     windows: &mut Vec<Window>,
     processed_window_count: usize,
 ) -> crate::Result<()> {
+    // The innermost plan holds the original FROM/WHERE/GROUP BY and the bound
+    // subqueries that they read. Its subqueries are planned with the query.
     if windows.is_empty() {
-        // The innermost plan holds the original FROM/WHERE/GROUP BY plus any
-        // raw subquery expressions pushed down from outer window layers.
-        // Plan them now so they become SubqueryResult nodes with entries in
-        // non_from_clause_subqueries.
-        plan_subqueries_from_select_plan(program, outer_plan, resolver, connection)?;
         return Ok(());
     }
 
+    let (current_window, mut inner_plan, subquery_id) = split_window_layer(
+        program,
+        outer_plan,
+        resolver,
+        windows,
+        processed_window_count,
+    )?;
+
+    // Each window adds one level of subquery, so it counts as a nested query.
+    let nested_query = resolver.enter_nested_query()?;
+    prepare_window_subquery(
+        program,
+        &mut inner_plan,
+        resolver,
+        windows,
+        processed_window_count + 1,
+    )?;
+    drop(nested_query);
+
+    add_window_subquery(
+        outer_plan,
+        current_window,
+        inner_plan,
+        subquery_id,
+        processed_window_count,
+        resolver,
+    )
+}
+
+/// Takes the first window of `windows`, and moves the FROM clause, the WHERE
+/// clause, the GROUP BY clause and the aggregates of `outer_plan` into a new
+/// inner plan. The inner plan returns the rows in the order of the window.
+/// Rewrites the expressions of `outer_plan` to read the columns of the inner
+/// plan. Returns the window, the inner plan and the ID of its subquery.
+#[inline(never)]
+fn split_window_layer(
+    program: &mut ProgramBuilder,
+    outer_plan: &mut SelectPlan,
+    resolver: &Resolver,
+    windows: &mut Vec<Window>,
+    processed_window_count: usize,
+) -> crate::Result<(Box<Window>, Box<SelectPlan>, TableInternalId)> {
     // Layer windows in their declaration order: the first-declared window
     // becomes the outermost subquery (its PARTITION/ORDER drives the
     // user-visible row order), and later-declared windows nest deeper. Each
@@ -179,19 +222,22 @@ fn prepare_window_subquery(
     // columns with its ORDER BY columns.This ensures that rows in the subquery are returned
     // in the correct order for partitioning and window function evaluation.
     for expr in current_window.partition_by.iter_mut() {
-        append_order_by(outer_plan, expr, &SortOrder::Asc, None, &mut ctx)?;
+        append_order_by(expr, &SortOrder::Asc, None, &mut ctx)?;
         current_window.deduplicated_partition_by_len = Some(ctx.subquery_result_columns.len())
     }
     for (expr, order, nulls) in current_window.order_by.iter_mut() {
-        append_order_by(outer_plan, expr, order, *nulls, &mut ctx)?;
+        append_order_by(expr, order, *nulls, &mut ctx)?;
     }
 
     // Rewrite expressions from the outer query’s result columns and ORDER BY clause so that
     // they reference the subquery instead. The original expressions are included in the
     // subquery’s result columns.
+    // SQLite leaves other subqueries in the outer query, which computes no
+    // aggregate (window.c, selectWindowRewriteExprCb; expr.c, TK_AGG_FUNCTION).
     for col in outer_plan.result_columns.iter_mut() {
         rewrite_terminal_expr(
-            &mut outer_plan.aggregates,
+            &outer_plan.aggregates,
+            &outer_plan.non_from_clause_subqueries,
             &mut col.expr,
             &mut current_window,
             &mut ctx,
@@ -199,12 +245,21 @@ fn prepare_window_subquery(
     }
     for (expr, _, _) in outer_plan.order_by.iter_mut() {
         rewrite_terminal_expr(
-            &mut outer_plan.aggregates,
+            &outer_plan.aggregates,
+            &outer_plan.non_from_clause_subqueries,
             expr,
             &mut current_window,
             &mut ctx,
         )?;
     }
+
+    // An outer layer pushes each call of this window into its subquery as a
+    // whole expression and reuses one column for equivalent calls, as SQLite's
+    // `selectWindowRewriteExprCb` does. `link_window_function` keeps one entry per
+    // occurrence for calls with nondeterministic functions such as `random()`
+    // or `date()`, so the entries of the calls that were merged into an earlier
+    // equivalent call match no expression in this layer and compute nothing.
+    current_window.functions.retain(|f| f.rewritten.is_some());
 
     // When there is no ORDER BY or PARTITION BY clause, the window function takes zero arguments,
     // and no other columns are selected (e.g., "SELECT count() OVER () FROM products"),
@@ -214,7 +269,9 @@ fn prepare_window_subquery(
             expr: Expr::Literal(Literal::Numeric("0".to_string())),
             alias: None,
             implicit_column_name: None,
+            written_name: None,
             contains_aggregates: false,
+            values_condition_type: None,
         });
     }
 
@@ -228,7 +285,7 @@ fn prepare_window_subquery(
         outer_plan.table_references.outer_query_refs().to_vec(),
     );
 
-    let mut inner_plan = SelectPlan {
+    let mut inner_plan = Box::new(SelectPlan {
         join_order: mem::replace(&mut outer_plan.join_order, new_join_order),
         table_references: mem::replace(&mut outer_plan.table_references, new_table_references),
         result_columns: subquery_result_columns,
@@ -248,23 +305,63 @@ fn prepare_window_subquery(
         estimated_output_rows: None,
         estimated_cost: None,
         simple_aggregate: None,
-    };
+        codegen_error: None,
+    });
+    move_subqueries_read_by_inner_plan(outer_plan, &mut inner_plan)?;
+    Ok((Box::new(current_window), inner_plan, subquery_id))
+}
 
-    // Each window adds one level of subquery, so it counts as a nested query.
-    let nested_query = resolver.enter_nested_query()?;
-    prepare_window_subquery(
-        program,
-        &mut inner_plan,
-        resolver,
-        connection,
-        windows,
-        processed_window_count + 1,
-    )?;
-    drop(nested_query);
+/// Moves the bound subqueries that the expressions of `inner_plan` read from
+/// `outer_plan` to `inner_plan`, which evaluates them. This is like SQLite's
+/// window.c sqlite3WindowRewrite, which moves the expressions with their
+/// subqueries into the new inner SELECT.
+fn move_subqueries_read_by_inner_plan(
+    outer_plan: &mut SelectPlan,
+    inner_plan: &mut SelectPlan,
+) -> crate::Result<()> {
+    let mut read_ids = Vec::new();
+    let group_by_exprs = inner_plan.group_by.iter().flat_map(|group_by| {
+        group_by
+            .exprs
+            .iter()
+            .chain(group_by.having.iter().flatten())
+    });
+    let exprs = inner_plan
+        .where_clause
+        .iter()
+        .map(|term| &term.expr)
+        .chain(group_by_exprs)
+        .chain(inner_plan.result_columns.iter().map(|column| &column.expr))
+        .chain(inner_plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()));
+    for expr in exprs {
+        walk_expr(expr, &mut |e: &Expr| -> crate::Result<WalkControl> {
+            if let Expr::SubqueryResult { subquery_id, .. } = e {
+                read_ids.push(*subquery_id);
+            }
+            Ok(WalkControl::Continue)
+        })?;
+    }
+    let (read, not_read) = mem::take(&mut outer_plan.non_from_clause_subqueries)
+        .into_iter()
+        .partition(|subquery| read_ids.contains(&subquery.internal_id));
+    inner_plan.non_from_clause_subqueries = read;
+    outer_plan.non_from_clause_subqueries = not_read;
+    Ok(())
+}
 
+/// Adds the subquery of a window, with its planned inner plan, to `outer_plan`.
+#[inline(never)]
+fn add_window_subquery(
+    outer_plan: &mut SelectPlan,
+    current_window: Box<Window>,
+    inner_plan: Box<SelectPlan>,
+    subquery_id: TableInternalId,
+    processed_window_count: usize,
+    resolver: &Resolver,
+) -> crate::Result<()> {
     let subquery = JoinedTable::new_subquery(
         format!("window_subquery_{processed_window_count}"),
-        inner_plan,
+        *inner_plan,
         None,
         subquery_id,
         resolver,
@@ -286,10 +383,9 @@ fn prepare_window_subquery(
 }
 
 fn append_order_by(
-    plan: &mut SelectPlan,
     expr: &mut Expr,
     sort_order: &SortOrder,
-    nulls_order: Option<turso_parser::ast::NullsOrder>,
+    nulls_order: Option<crate::ast::NullsOrder>,
     ctx: &mut WindowSubqueryContext,
 ) -> crate::Result<()> {
     // Deduplicate: if an equivalent expression already exists in the subquery ORDER BY,
@@ -305,19 +401,14 @@ fn append_order_by(
             .push((Box::new(expr.clone()), *sort_order, nulls_order));
     }
 
-    let contains_aggregates = resolve_window_and_aggregate_functions(
-        expr,
-        ctx.resolver,
-        &mut plan.aggregates,
-        None,
-        &mut [],
-    )?;
+    let contains_aggregates = first_aggregate_without_over_clause(expr, ctx.resolver)?.is_some();
     rewrite_expr_as_subquery_column(expr, ctx, contains_aggregates);
     Ok(())
 }
 
 fn rewrite_terminal_expr(
-    aggregates: &mut Vec<Aggregate>,
+    aggregates: &[Aggregate],
+    subqueries: &[crate::translate::plan::NonFromClauseSubquery],
     top_level_expr: &mut Expr,
     current_window: &mut Window,
     ctx: &mut WindowSubqueryContext,
@@ -373,6 +464,24 @@ fn rewrite_terminal_expr(
                 | Expr::Exists(..)
                 | Expr::InSelect { .. }
                 | Expr::Subquery(..) => {
+                    // SQLite keeps a subquery in the outer query of the
+                    // rewrite (selectWindowRewriteExprCb), but computes the
+                    // aggregates in the inner query, so the code of an
+                    // aggregate of this query in the subquery reports the
+                    // misuse. Turso moves the subquery into the inner query,
+                    // where the code would find the aggregate.
+                    if let Expr::SubqueryResult {
+                        subquery_id,
+                        lhs: _lhs,
+                        not_in: _not_in,
+                        query_type: _query_type,
+                    } = expr
+                    {
+                        let subquery = subqueries.iter().find(|s| s.internal_id == *subquery_id);
+                        if let Some((0, name)) = subquery.and_then(|s| s.reads_aggregate.as_ref()) {
+                            crate::bail_parse_error!("misuse of aggregate: {}()", name);
+                        }
+                    }
                     rewrite_expr_as_subquery_column(expr, ctx, false);
                     return Ok(WalkControl::SkipChildren);
                 }
@@ -411,11 +520,9 @@ fn find_window_function_entry<'a>(
 /// calls (e.g. `random()`) get a fresh column on every occurrence.
 fn push_into_source_subquery(
     expr: &mut Expr,
-    aggregates: &mut Vec<Aggregate>,
     ctx: &mut WindowSubqueryContext,
 ) -> crate::Result<()> {
-    let contains_aggregates =
-        resolve_window_and_aggregate_functions(expr, ctx.resolver, aggregates, None, &mut [])?;
+    let contains_aggregates = first_aggregate_without_over_clause(expr, ctx.resolver)?.is_some();
     if expr_contains_nondeterministic_scalar_function(expr, ctx.resolver)? {
         push_new_subquery_column(expr, ctx, contains_aggregates);
     } else {
@@ -429,7 +536,7 @@ fn push_into_source_subquery(
 /// `ctx`). Returns the rewritten form, ready to be stored on the matching
 /// `WindowFunction`.
 fn rewrite_expr_referencing_current_window(
-    aggregates: &mut Vec<Aggregate>,
+    aggregates: &[Aggregate],
     window_name: String,
     ctx: &mut WindowSubqueryContext,
     expr: &mut Expr,
@@ -439,16 +546,18 @@ fn rewrite_expr_referencing_current_window(
         Expr::FunctionCall {
             args,
             order_by,
-            within_group: _,
+            within_group: _within_group,
             filter_over,
-            ..
+            name: _name,
+            distinctness: _distinctness,
+            schema_expr: _schema_expr,
         } => {
             let evaluate_args_after_buffer = window_function_uses_subtypes(func);
             for arg in args.iter_mut() {
                 if evaluate_args_after_buffer {
                     rewrite_late_window_arg(arg, aggregates, ctx)?;
                 } else {
-                    push_into_source_subquery(arg, aggregates, ctx)?;
+                    push_into_source_subquery(arg, ctx)?;
                 }
             }
             turso_assert!(
@@ -457,12 +566,16 @@ fn rewrite_expr_referencing_current_window(
             );
             filter_over
         }
-        Expr::FunctionCallStar { filter_over, .. } => filter_over,
+        Expr::FunctionCallStar {
+            filter_over,
+            name: _name,
+            schema_expr: _schema_expr,
+        } => filter_over,
         _ => unreachable!("only functions can reference windows"),
     };
 
     if let Some(filter_expr) = filter_over.filter_clause.as_deref_mut() {
-        push_into_source_subquery(filter_expr, aggregates, ctx)?;
+        push_into_source_subquery(filter_expr, ctx)?;
     }
     let filter_expr = filter_over.filter_clause.as_deref().cloned();
     filter_over.over_clause = Some(Box::new(Over::Name(Name::exact(window_name))));
@@ -500,7 +613,7 @@ fn window_function_uses_subtypes(window_func: &AccumulatorFunc) -> bool {
 /// path, including evaluating scalar calls separately for step and inverse.
 fn rewrite_late_window_arg(
     arg: &mut Expr,
-    aggregates: &mut [Aggregate],
+    aggregates: &[Aggregate],
     ctx: &mut WindowSubqueryContext,
 ) -> Result<()> {
     walk_expr_mut(arg, &mut |node| {
@@ -576,7 +689,9 @@ fn push_new_subquery_column(
         expr: subquery_expr,
         alias: None,
         implicit_column_name: None,
+        written_name: None,
         contains_aggregates,
+        values_condition_type: None,
     });
 }
 
@@ -654,7 +769,11 @@ fn allocate_window_minmax(
             .expect("min/max window calls must have one argument");
         let collation = ExprContext::new(Some(table_references), resolver).expr_collation(arg)?;
         let index = Arc::new(Index {
-            name: format!("window_minmax_{}_{}", program.offset().as_offset_int(), i),
+            name: Ident::new(format!(
+                "window_minmax_{}_{}",
+                program.offset().as_offset_int(),
+                i
+            )),
             table_name: String::new(),
             root_page: 0,
             columns: crate::alloc::vec![
@@ -678,9 +797,11 @@ fn allocate_window_minmax(
             ephemeral: true,
             has_rowid: false,
             where_clause: None,
+            prefilter: None,
             index_method: None,
             on_conflict: None,
             constraint_name: None,
+            bound: None,
         });
         let cursor = program.alloc_cursor_id(CursorType::BTreeIndex(index));
         let registers = program.alloc_registers(3);
@@ -966,7 +1087,7 @@ fn emit_frame_offset(
     resolver: &Resolver,
     expr: &Expr,
     reg: usize,
-    mode: turso_parser::ast::FrameMode,
+    mode: crate::ast::FrameMode,
     pos: FrameBoundPosition,
 ) -> Result<()> {
     let is_constant = is_constant_frame_offset(expr, resolver)?;
@@ -986,7 +1107,7 @@ fn emit_frame_offset(
         });
     }
     let integer_only = match mode {
-        turso_parser::ast::FrameMode::Range => {
+        crate::ast::FrameMode::Range => {
             let window = plan.window.as_ref().expect("missing window");
             let [(order_expr, ..)] = window.order_by.as_slice() else {
                 unreachable!("RANGE offsets require exactly one ORDER BY expression");
@@ -994,7 +1115,7 @@ fn emit_frame_offset(
             let context = ExprContext::new(Some(&plan.table_references), resolver);
             check_range_offset_type(order_expr, is_constant.then_some(expr), &context.type_env())?
         }
-        turso_parser::ast::FrameMode::Rows | turso_parser::ast::FrameMode::Groups => true,
+        crate::ast::FrameMode::Rows | crate::ast::FrameMode::Groups => true,
     };
     emit_window_check_offset(program, reg, integer_only, pos);
     Ok(())
@@ -1111,7 +1232,7 @@ impl EmitWindow {
         window: &'a Window,
         plan: &SelectPlan,
         result_columns: &'a [ResultSetColumn],
-        order_by: &'a [(Box<Expr>, SortOrder, Option<turso_parser::ast::NullsOrder>)],
+        order_by: &'a [(Box<Expr>, SortOrder, Option<crate::ast::NullsOrder>)],
     ) -> crate::Result<()> {
         let joined_tables = &plan.joined_tables();
         turso_assert_eq!(joined_tables.len(), 1, "expected only one joined table");
@@ -1258,7 +1379,6 @@ impl EmitWindow {
             t_ctx.resolver.cache_expr_reg(
                 std::borrow::Cow::Borrowed(func.current_expr()),
                 reg_acc_result_start + i,
-                false,
             );
         }
 
@@ -1273,14 +1393,12 @@ impl EmitWindow {
         )?;
         let reg_col_start = program.alloc_registers(expressions_referencing_subquery.len());
         for (i, (expr, _)) in expressions_referencing_subquery.iter().enumerate() {
-            t_ctx.resolver.cache_expr_reg(
-                std::borrow::Cow::Borrowed(expr),
-                reg_col_start + i,
-                false,
-            );
+            t_ctx
+                .resolver
+                .cache_expr_reg(std::borrow::Cow::Borrowed(expr), reg_col_start + i);
         }
 
-        t_ctx.meta_window = Some(WindowMetadata {
+        t_ctx.meta_window = Some(Box::new(WindowMetadata {
             labels: WindowLabels {
                 flush_buffer: program.allocate_label(),
                 row_output: program.allocate_label(),
@@ -1304,13 +1422,13 @@ impl EmitWindow {
                 // see if they are peers, so all of these stay `None`.
                 // Mirrors SQLite's `regPeer` allocation gate at
                 // window.c:2892-2896.
-                source_peer_values: if window.frame.mode != turso_parser::ast::FrameMode::Rows {
+                source_peer_values: if window.frame.mode != crate::ast::FrameMode::Rows {
                     alloc_optional_registers(program, order_by_len)
                 } else {
                     None
                 },
                 cursor_peer_values: {
-                    let is_peer_tracked = window.frame.mode != turso_parser::ast::FrameMode::Rows;
+                    let is_peer_tracked = window.frame.mode != crate::ast::FrameMode::Rows;
                     // Order matters: this allocates registers, so keep it
                     // Start / Current / End to match `FrameCursor`.
                     CursorPeerValues([
@@ -1353,9 +1471,9 @@ impl EmitWindow {
             },
             src_column_count,
             expressions_referencing_subquery,
-            buffer_table_name: buffer_table.name.clone(),
+            buffer_table_name: buffer_table.name.to_ascii_lowercase(),
             minmax,
-        });
+        }));
 
         Ok(())
     }
@@ -1554,7 +1672,7 @@ impl EmitWindow {
         // branch — SQLite gets that re-entry for free because its
         // first-row test is `rowid == 1` and ResetSorter restarts the
         // rowids.
-        let same_kind_bounded = window.frame.mode != turso_parser::ast::FrameMode::Range
+        let same_kind_bounded = window.frame.mode != crate::ast::FrameMode::Range
             && matches!(
                 (&window.frame.start, &window.frame.end),
                 (FrameBound::Preceding(_), FrameBound::Preceding(_))
@@ -1620,7 +1738,7 @@ impl EmitWindow {
         // start count is set to the difference of the two offsets
         // (window.c:2962-2965).
         if matches!(window.frame.start, FrameBound::Following(_))
-            && window.frame.mode != turso_parser::ast::FrameMode::Range
+            && window.frame.mode != crate::ast::FrameMode::Range
         {
             if let (Some(start_offset_reg), Some(end_offset_reg)) =
                 (registers.start_offset_reg, registers.end_offset_reg)
@@ -1677,7 +1795,7 @@ impl EmitWindow {
         // waits and the end-of-partition flush does the work. Mirrors
         // SQLite's `windowIfNewPeer` call at window.c:2984-2986 (an
         // unconditional jump when there's no ORDER BY, window.c:2076).
-        if window.frame.mode != turso_parser::ast::FrameMode::Rows {
+        if window.frame.mode != crate::ast::FrameMode::Rows {
             program.add_comment(
                 program.offset(),
                 "peer of previous row: buffer only, handle at group end",
@@ -1696,7 +1814,7 @@ impl EmitWindow {
         // Pick the order to run the three operations in, based on the
         // frame's bounds — one of SQLite's three `sqlite3WindowCodeStep`
         // cases (window.c:2987-3037).
-        let is_range = window.frame.mode == turso_parser::ast::FrameMode::Range;
+        let is_range = window.frame.mode == crate::ast::FrameMode::Range;
         let end_is_unbounded = matches!(window.frame.end, FrameBound::UnboundedFollowing);
         if matches!(window.frame.start, FrameBound::Following(_)) {
             // Pattern A — the frame starts after the current row (`<expr>
@@ -1943,7 +2061,7 @@ fn alloc_optional_registers(program: &mut ProgramBuilder, count: usize) -> Optio
 
 fn collect_expressions_referencing_subquery<'a>(
     result_columns: &'a [ResultSetColumn],
-    order_by: &'a [(Box<Expr>, SortOrder, Option<turso_parser::ast::NullsOrder>)],
+    order_by: &'a [(Box<Expr>, SortOrder, Option<crate::ast::NullsOrder>)],
     subquery_id: &TableInternalId,
 ) -> crate::Result<Vec<(&'a Expr, usize)>> {
     let mut expressions_referencing_subquery: Vec<(&'a Expr, usize)> = Vec::new();
@@ -1963,7 +2081,12 @@ fn collect_expressions_referencing_subquery<'a>(
                             return Ok(WalkControl::SkipChildren);
                         }
                     }
-                    Expr::Column { column, table, .. } => {
+                    Expr::Column {
+                        column,
+                        table,
+                        database: _database,
+                        is_rowid_alias: _is_rowid_alias,
+                    } => {
                         turso_assert_eq!(
                             table,
                             subquery_id,
@@ -2073,7 +2196,12 @@ fn emit_load_order_by_columns(
         // here by copying the values into an array of registers.
         for (i, (expr, _, _)) in window.order_by.iter().enumerate() {
             match expr {
-                Expr::Column { column, .. } => {
+                Expr::Column {
+                    column,
+                    database: _database,
+                    table: _table,
+                    is_rowid_alias: _is_rowid_alias,
+                } => {
                     program.emit_insn(Insn::Copy {
                         src_reg: registers.src_columns_start + column,
                         dst_reg: reg_new_order_by_columns_start + i,
@@ -2154,7 +2282,7 @@ enum WindowOp {
 ///   first_value / nth_value: only rows that have already left the frame
 ///   are deleted, and those functions only ever look up rows still in it.
 fn window_delete_op(window: &Window) -> Option<WindowOp> {
-    let is_range = window.frame.mode == turso_parser::ast::FrameMode::Range;
+    let is_range = window.frame.mode == crate::ast::FrameMode::Range;
     match &window.frame.start {
         FrameBound::Following(expr) => {
             (!is_range && window_expr_gt_zero(expr)).then_some(WindowOp::ReturnRow)
@@ -2204,7 +2332,7 @@ fn window_cache_frame(window: &Window) -> bool {
 /// changes results. Mirrors SQLite's `windowExprGtZero`
 /// (window.c:2439-2449).
 fn window_expr_gt_zero(expr: &Expr) -> bool {
-    if let Expr::Literal(turso_parser::ast::Literal::Numeric(s)) = expr {
+    if let Expr::Literal(crate::ast::Literal::Numeric(s)) = expr {
         if let Ok(n) = s.parse::<i64>() {
             return n > 0;
         }
@@ -2271,6 +2399,7 @@ fn emit_window_agg_final(
             program.emit_insn(Insn::AggFinal {
                 register: acc_reg,
                 func: func.func.clone(),
+                collation: None,
             });
             program.emit_insn(Insn::Copy {
                 src_reg: acc_reg,
@@ -2286,6 +2415,7 @@ fn emit_window_agg_final(
                 acc_reg,
                 dest_reg: result_reg,
                 func: func.func.clone(),
+                collation: None,
             });
         }
     }
@@ -2333,7 +2463,7 @@ fn emit_window_full_scan(
 
     let compare_peers = matches!(
         exclude,
-        turso_parser::ast::FrameExclude::Group | turso_parser::ast::FrameExclude::Ties
+        crate::ast::FrameExclude::Group | crate::ast::FrameExclude::Ties
     );
     let order_by_len = window.order_by.len();
     let current_peer =
@@ -2386,8 +2516,8 @@ fn emit_window_full_scan(
     });
 
     match exclude {
-        turso_parser::ast::FrameExclude::NoOthers => {}
-        turso_parser::ast::FrameExclude::CurrentRow => {
+        crate::ast::FrameExclude::NoOthers => {}
+        crate::ast::FrameExclude::CurrentRow => {
             program.emit_insn(Insn::Eq {
                 lhs: current_rowid,
                 rhs: scan_rowid,
@@ -2396,8 +2526,8 @@ fn emit_window_full_scan(
                 collation: CollationSeq::for_internal_values(),
             });
         }
-        turso_parser::ast::FrameExclude::Group | turso_parser::ast::FrameExclude::Ties => {
-            if matches!(exclude, turso_parser::ast::FrameExclude::Ties) {
+        crate::ast::FrameExclude::Group | crate::ast::FrameExclude::Ties => {
+            if matches!(exclude, crate::ast::FrameExclude::Ties) {
                 program.emit_insn(Insn::Eq {
                     lhs: current_rowid,
                     rhs: scan_rowid,
@@ -2578,9 +2708,9 @@ fn emit_window_range_test(
     // the value's type as in any other arithmetic: numeric adds exactly.
     // None means SQLite's operator runs.
     let operator = if subtract {
-        turso_parser::ast::Operator::Subtract
+        crate::ast::Operator::Subtract
     } else {
-        turso_parser::ast::Operator::Add
+        crate::ast::Operator::Add
     };
     let arithmetic = Expr::Binary(
         Box::new(order_expr.clone()),
@@ -2591,8 +2721,8 @@ fn emit_window_range_test(
     let collation = context.expr_collation(order_expr)?;
     let big_null = matches!(
         (sort_order, nulls_order),
-        (SortOrder::Asc, Some(turso_parser::ast::NullsOrder::Last))
-            | (SortOrder::Desc, Some(turso_parser::ast::NullsOrder::First))
+        (SortOrder::Asc, Some(crate::ast::NullsOrder::Last))
+            | (SortOrder::Desc, Some(crate::ast::NullsOrder::First))
     );
     let label_done = program.allocate_label();
 
@@ -2661,7 +2791,7 @@ fn emit_window_range_test(
             reg2,
             target_pc,
             crate::vdbe::insn::CmpInsFlags::default(),
-            collation,
+            collation.clone(),
         );
     }
     if let Some(call) = &type_arithmetic {
@@ -2723,7 +2853,7 @@ fn check_range_offset_type(
     let offset_type = match offset.map(without_wrappers) {
         // A parameter's type comes from where it is used, as a string's does,
         // though `type_of` gives it SQLite's ANY.
-        Some(Expr::Variable(variable)) if variable.custom_type.is_none() => ExprType::Untyped,
+        Some(Expr::Parameter(parameter)) if parameter.custom_type().is_none() => ExprType::Untyped,
         Some(offset) => without_domain(type_of(offset, env), schema),
         None => ExprType::Null,
     };
@@ -2808,7 +2938,9 @@ enum RangeType {
 fn range_type(ty: &ExprType) -> RangeType {
     match ty {
         ExprType::Null | ExprType::Untyped => RangeType::ReadWhenRun,
-        ExprType::Builtin(BuiltinType::Integer) => RangeType::Sqlite(RangeOffsets::Integer),
+        ExprType::Builtin(BuiltinType::Integer | BuiltinType::Boolean) => {
+            RangeType::Sqlite(RangeOffsets::Integer)
+        }
         ExprType::Builtin(BuiltinType::Decimal) => RangeType::Sqlite(RangeOffsets::Numeric),
         ExprType::Builtin(
             BuiltinType::Real
@@ -2880,7 +3012,7 @@ fn emit_window_op(
     // equal ORDER BY values (a peer group); with no ORDER BY every row
     // counts as equal, so it runs to the end of the partition. Mirrors
     // SQLite's `WindowCodeArg.eFrmType != TK_ROWS` test (window.c:2247).
-    let b_peer = frame_mode != turso_parser::ast::FrameMode::Rows;
+    let b_peer = frame_mode != crate::ast::FrameMode::Rows;
 
     // AGGINVERSE does nothing when the frame starts at UNBOUNDED
     // PRECEDING: no row ever leaves the frame. Mirrors SQLite's early
@@ -2921,7 +3053,7 @@ fn emit_window_op(
     // ORDER BY values and loop back after each peer group until the cursor
     // reaches the value boundary.
     let range_loop_start = if let Some(reg) = countdown_reg {
-        if frame_mode == turso_parser::ast::FrameMode::Range {
+        if frame_mode == crate::ast::FrameMode::Range {
             let label = program.allocate_label();
             program.preassign_label_to_next_insn(label);
             match op {
@@ -2993,7 +3125,7 @@ fn emit_window_op(
     // the frame-end cursor. While the source is still producing rows, also
     // keep csr_end at or before the newest buffered row. During flush SQLite
     // clears its source-rowid register, disabling the latter guard.
-    let same_kind_range_offsets = frame_mode == turso_parser::ast::FrameMode::Range
+    let same_kind_range_offsets = frame_mode == crate::ast::FrameMode::Range
         && countdown_reg.is_some()
         && matches!(
             (&window.frame.start, &window.frame.end),
@@ -3248,11 +3380,9 @@ fn emit_window_arg_from_cursor(
                     dest: value_reg,
                     default: None,
                 });
-                t_ctx.resolver.cache_expr_reg(
-                    std::borrow::Cow::Owned(node.clone()),
-                    value_reg,
-                    false,
-                );
+                t_ctx
+                    .resolver
+                    .cache_expr_reg(std::borrow::Cow::Owned(node.clone()), value_reg);
                 return Ok(WalkControl::SkipChildren);
             }
             Ok(WalkControl::Continue)
@@ -3268,7 +3398,7 @@ fn emit_window_arg_from_cursor(
     }
     t_ctx
         .resolver
-        .cache_expr_reg(std::borrow::Cow::Owned(arg.clone()), dest, false);
+        .cache_expr_reg(std::borrow::Cow::Owned(arg.clone()), dest);
     Ok(())
 }
 
@@ -3330,8 +3460,20 @@ fn emit_function_step(
         }
         let acc_reg = acc_start + i;
         let args: Vec<Expr> = match func.current_expr() {
-            Expr::FunctionCall { args, .. } => args.iter().map(|a| (**a).clone()).collect(),
-            Expr::FunctionCallStar { .. } => vec![],
+            Expr::FunctionCall {
+                args,
+                name: _name,
+                distinctness: _distinctness,
+                order_by: _order_by,
+                within_group: _within_group,
+                filter_over: _filter_over,
+                schema_expr: _schema_expr,
+            } => args.iter().map(|a| (**a).clone()).collect(),
+            Expr::FunctionCallStar {
+                name: _name,
+                filter_over: _filter_over,
+                schema_expr: _schema_expr,
+            } => vec![],
             _ => unreachable!("window functions are FunctionCall or FunctionCallStar expressions"),
         };
 
@@ -3420,6 +3562,7 @@ fn emit_function_step(
                         acc_reg,
                         &t_ctx.resolver,
                         None,
+                        None,
                     )?;
 
                     if let Some(label) = filter_skip_label {
@@ -3437,6 +3580,7 @@ fn emit_function_step(
                         delimiter: 0,
                         func: AccumulatorFunc::Window(win_func.clone()),
                         collation: CollationSeq::BINARY,
+                        minmax_keeps_best_reg: None,
                     }),
                 });
             }
@@ -3482,8 +3626,20 @@ fn emit_function_inverse(
     for (i, func) in window.functions.iter().enumerate() {
         let acc_reg = acc_start + i;
         let args: Vec<Expr> = match func.current_expr() {
-            Expr::FunctionCall { args, .. } => args.iter().map(|a| (**a).clone()).collect(),
-            Expr::FunctionCallStar { .. } => vec![],
+            Expr::FunctionCall {
+                args,
+                name: _name,
+                distinctness: _distinctness,
+                order_by: _order_by,
+                within_group: _within_group,
+                filter_over: _filter_over,
+                schema_expr: _schema_expr,
+            } => args.iter().map(|a| (**a).clone()).collect(),
+            Expr::FunctionCallStar {
+                name: _name,
+                filter_over: _filter_over,
+                schema_expr: _schema_expr,
+            } => vec![],
             _ => unreachable!("window functions are FunctionCall or FunctionCallStar expressions"),
         };
 
@@ -3601,7 +3757,15 @@ fn emit_lag_lead_lookup(
         let result_reg = acc_result_start + i;
 
         let args: Vec<&Expr> = match func.current_expr() {
-            Expr::FunctionCall { args, .. } => args.iter().map(|a| a.as_ref()).collect(),
+            Expr::FunctionCall {
+                args,
+                name: _name,
+                distinctness: _distinctness,
+                order_by: _order_by,
+                within_group: _within_group,
+                filter_over: _filter_over,
+                schema_expr: _schema_expr,
+            } => args.iter().map(|a| a.as_ref()).collect(),
             _ => unreachable!("lag / lead are always Expr::FunctionCall"),
         };
 
@@ -3738,7 +3902,15 @@ fn emit_first_value_nth_value_lookup(
         let result_reg = acc_result_start + i;
 
         let args: Vec<&Expr> = match func.current_expr() {
-            Expr::FunctionCall { args, .. } => args.iter().map(|a| a.as_ref()).collect(),
+            Expr::FunctionCall {
+                args,
+                name: _name,
+                distinctness: _distinctness,
+                order_by: _order_by,
+                within_group: _within_group,
+                filter_over: _filter_over,
+                schema_expr: _schema_expr,
+            } => args.iter().map(|a| a.as_ref()).collect(),
             _ => unreachable!("first_value / nth_value are always Expr::FunctionCall"),
         };
         let arg_value_col = match args.first() {
@@ -4063,7 +4235,7 @@ pub fn emit_window_flush(
             None,
             true,
         )?;
-        let inverse_before_return = window.frame.mode == turso_parser::ast::FrameMode::Range
+        let inverse_before_return = window.frame.mode == crate::ast::FrameMode::Range
             && matches!(window.frame.start, FrameBound::Preceding(_));
         if inverse_before_return {
             emit_window_op(
@@ -4104,7 +4276,7 @@ pub fn emit_window_flush(
         // rows that remain, with the totals now final.
         emit_window_op(program, t_ctx, plan, WindowOp::AggStep, None, None, true)?;
         let (return_row_countdown, agg_inverse_countdown) =
-            if window.frame.mode == turso_parser::ast::FrameMode::Range {
+            if window.frame.mode == crate::ast::FrameMode::Range {
                 (None, registers.start_offset_reg)
             } else if matches!(window.frame.end, FrameBound::UnboundedFollowing) {
                 (registers.start_offset_reg, None)
@@ -4114,7 +4286,7 @@ pub fn emit_window_flush(
         let label_after_inverse_eof = program.allocate_label();
         let label_loop_1 = program.allocate_label();
         program.preassign_label_to_next_insn(label_loop_1);
-        if window.frame.mode == turso_parser::ast::FrameMode::Range {
+        if window.frame.mode == crate::ast::FrameMode::Range {
             emit_window_op(
                 program,
                 t_ctx,

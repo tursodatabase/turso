@@ -10,10 +10,10 @@
 //! granted privileges on, which row-level security limits, and switches
 //! roles. It may not use a sequence or change the schema it does not own.
 
+use crate::ast;
 use crate::namespace::NamespaceRef;
 use crate::sync::Arc;
 use crate::Connection;
-use turso_parser::ast;
 
 use crate::security::permission::{Action, Object, PermissionDenied};
 use crate::security::roles::RoleId;
@@ -204,6 +204,9 @@ pub fn check_statement_privileges(
             Action::Drop,
             Object::Trigger(trigger_name.name.as_str().to_string()),
         ),
+        ast::Stmt::AlterType { type_name, .. } => {
+            PermissionDenied::owner(Action::Alter, Object::Type(type_name.to_string()))
+        }
         ast::Stmt::DropType { type_name, .. } => {
             PermissionDenied::owner(Action::Drop, Object::Type(type_name.to_string()))
         }
@@ -494,9 +497,12 @@ pub(crate) fn reads_columns_of<'a>(
                 ast::Expr::Column { table: read, .. } | ast::Expr::RowId { table: read, .. } => {
                     *read == table
                 }
-                ast::Expr::SubqueryResult { subquery_id, .. } => {
-                    subquery_reads_columns_of(table, *subquery_id, subqueries)?
-                }
+                ast::Expr::SubqueryResult {
+                    subquery_id,
+                    lhs: _lhs,
+                    not_in: _not_in,
+                    query_type: _query_type,
+                } => subquery_reads_columns_of(table, *subquery_id, subqueries)?,
                 ast::Expr::Subquery(_) | ast::Expr::InSelect { .. } | ast::Expr::Exists(_) => {
                     return Err(LimboError::InternalError(
                         "subquery is not planned before its privileges are checked".to_string(),

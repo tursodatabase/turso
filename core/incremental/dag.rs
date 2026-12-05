@@ -19,13 +19,13 @@
 
 use std::sync::Arc;
 
-use turso_parser::ast;
+use crate::ast;
 
+use crate::ast::TableInternalId;
 use crate::schema::BTreeTable;
 use crate::translate::collate::CollationSeq;
 use crate::translate::plan::Aggregate;
 use crate::{error::LimboError, Result};
-use turso_parser::ast::TableInternalId;
 
 /// Index into [`MaintenanceDag::nodes`]. A node's inputs always have smaller
 /// indices, so iterating `0..nodes.len()` visits the DAG in topological order.
@@ -65,7 +65,7 @@ impl StreamSchema {
 
 /// One key column of a stateful operator: which values share a class, and
 /// whether one class can hold more than one exact value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyColumn {
     /// Values equal under this collation share a class.
     pub collation: CollationSeq,
@@ -320,26 +320,7 @@ impl DagBuilder {
                 table,
                 identifier,
                 logical_id,
-            } => (
-                table
-                    .columns()
-                    .iter()
-                    .enumerate()
-                    .map(|(column_index, column)| {
-                        column.name.as_ref().map(|_| ast::Expr::Column {
-                            database: None,
-                            table: *logical_id,
-                            column: column_index,
-                            is_rowid_alias: column.is_rowid_alias(),
-                        })
-                    })
-                    .collect(),
-                vec![StreamBinding {
-                    table: table.clone(),
-                    identifier: identifier.clone(),
-                    logical_id: *logical_id,
-                }],
-            ),
+            } => table_stream_columns(table, identifier, *logical_id),
             OpNode::Filter { input, .. } => (
                 self.output_schemas[*input].columns.clone(),
                 self.output_schemas[*input].bindings.clone(),
@@ -359,26 +340,7 @@ impl DagBuilder {
                         "derived-table alias arity does not match its input stream".to_string(),
                     ));
                 }
-                (
-                    table
-                        .columns()
-                        .iter()
-                        .enumerate()
-                        .map(|(column_index, column)| {
-                            column.name.as_ref().map(|_| ast::Expr::Column {
-                                database: None,
-                                table: *logical_id,
-                                column: column_index,
-                                is_rowid_alias: column.is_rowid_alias(),
-                            })
-                        })
-                        .collect(),
-                    vec![StreamBinding {
-                        table: table.clone(),
-                        identifier: identifier.clone(),
-                        logical_id: *logical_id,
-                    }],
-                )
+                table_stream_columns(table, identifier, *logical_id)
             }
             OpNode::Join {
                 inputs,
@@ -464,6 +426,34 @@ impl DagBuilder {
     }
 }
 
+/// The columns and the one binding of a stream whose rows are rows of `table`
+/// under the name `identifier`. A column without a SQL name gets no expression.
+fn table_stream_columns(
+    table: &Arc<BTreeTable>,
+    identifier: &str,
+    logical_id: TableInternalId,
+) -> (Vec<Option<ast::Expr>>, Vec<StreamBinding>) {
+    let columns = table
+        .columns()
+        .iter()
+        .enumerate()
+        .map(|(column_index, column)| {
+            column.name.as_ref().map(|_| ast::Expr::Column {
+                database: None,
+                table: logical_id,
+                column: column_index,
+                is_rowid_alias: column.is_rowid_alias(),
+            })
+        })
+        .collect();
+    let binding = StreamBinding {
+        table: table.clone(),
+        identifier: identifier.to_string(),
+        logical_id,
+    };
+    (columns, vec![binding])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,6 +499,7 @@ mod tests {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         };
         let aggregate = || {
             Aggregate::new(

@@ -1,0 +1,71 @@
+---
+source: update-from.sqltest
+expression: UPDATE t SET b = 1 FROM s WHERE t.a > 0 RETURNING (SELECT t.c || 'z');
+info:
+  statement_type: UPDATE
+  tables:
+  - s
+  - t
+  setup_blocks:
+  - update-from-returning-subquery-schema
+  database: ':memory:'
+---
+QUERY PLAN
+|--SCAN s
+|--SEARCH t USING COVERING INDEX t_a (a>?)
+`--CORRELATED SCALAR SUBQUERY 1
+   `--SCAN CONSTANT ROW
+
+BYTECODE
+addr  opcode          p1  p2  p3  p4                 p5  comment
+   0  Init             0  48   0                      0  Start at 48
+   1  OpenEphemeral    1   1   0                      0  cursor=1 is_table=true
+   2  OpenEphemeral    0   1   0                      0  cursor=0 is_table=true
+   3  OpenRead         2   4   0  k(3,B,B,B)          0  table=s, root=4, iDb=0
+   4  OpenRead         3   3   0  k(2,B)              0  index=t_a, root=3, iDb=0
+   5  Rewind           2  15   0                      0  Rewind table s
+   6    Integer        0   4   0                      0  r[4]=0
+   7    SeekGT         3  14   4                      0  key=[4..4]
+   8      Integer      1   2   0                      0  r[2]=1
+   9      IdxRowId     3   3   0                      0  r[3]=cursor 3 for index t_a.rowid
+  10      IsNull       3  13   0                      0  if (r[3]==NULL) goto 13
+  11      MakeRecord   2   1   5                      0  r[5]=mkrec(r[2..2]); for ephemeral_scratch
+  12      Insert       0   5   3  ephemeral_scratch   6  intkey=r[3] data=r[5]
+  13    Next           3   8   0                      0
+  14  Next             2   6   0                      1
+  15  OpenWrite        4   2   0                      0  root=2; iDb=0
+  16  Rewind           0  42   0                      0  Rewind table ephemeral(ephemeral_scratch)
+  17    RowId          0   6   0                      0  r[6]=ephemeral(ephemeral_scratch).rowid
+  18    NotExists      4  41   6                      0
+  19    Null           0   7   0                      0  r[7]=NULL
+  20    Column         4   1   8                      0  r[8]=t.a
+  21    Column         0   0   9                      0  r[9]=ephemeral(ephemeral_scratch).__update_from_0
+  22    Column         4   3  10                      0  r[10]=t.c
+  23    Affinity       7   4   0                      0  r[7..11] = D, D, D, B
+  24    MakeRecord     7   4  11                      0  r[11]=mkrec(r[7..10])
+  25    NotExists      4  41   6                      0
+  26    Delete         4   0   0  t                   0
+  27    Insert         4  11   6  t                   3  intkey=r[6] data=r[11]
+  28    BeginSubrtn   12   0   0                      0  r[12]=NULL
+  29    Null           0   1   0                      0  r[1]=NULL
+  30    Integer        1  14   0                      0  r[14]=1; LIMIT counter
+  31    IfNot         14  36   0                      0  if !r[14] goto 36
+  32    Column         4   3  15                      0  r[15]=t.c
+  33    Concat        16  15  13                      0  r[13]=r[15] + r[16]
+  34    Copy          13   1   0                      0  r[1]=r[13]
+  35    DecrJumpZero  14  36   0                      0  if (--r[14]==0) goto 36
+  36    Return        12   0   1                      0
+  37    Copy           1  17   0                      0  r[17]=r[1]
+  38    MakeRecord    17   1  18                      0  r[18]=mkrec(r[17..17])
+  39    NewRowid       1  19   0                      0  r[19]=rowid
+  40    Insert         1  18  19                      4  intkey=r[19] data=r[18]
+  41  Next             0  17   0                      1
+  42  FkCheck          0   0   0                      0
+  43  Rewind           1  47   0                      0  Rewind  ephemeral(t)
+  44    Column         1   0  20                      0  r[20]=ephemeral(t).(SELECT t.c || 'z')
+  45    ResultRow     20   1   0                      0  output=r[20]
+  46  Next             1  44   0                      0
+  47  Halt             0   0   0                      0
+  48  Transaction      0   2   3                      0  iDb=0 tx_mode=Write
+  49  String8          0  16   0  z                   0  r[16]='z'
+  50  Goto             0   1   0                      0

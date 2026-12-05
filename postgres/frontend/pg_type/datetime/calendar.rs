@@ -1,0 +1,189 @@
+//! The calendar of PostgreSQL's date and timestamp types: Julian day numbers,
+//! the broken-down time, and the stored forms. A date is stored as the number
+//! of days and a timestamp as the number of microseconds since 2000-01-01.
+
+pub(super) const USECS_PER_SEC: i64 = 1_000_000;
+pub(super) const USECS_PER_MINUTE: i64 = 60 * USECS_PER_SEC;
+pub(super) const USECS_PER_HOUR: i64 = 60 * USECS_PER_MINUTE;
+pub(super) const USECS_PER_DAY: i64 = 24 * USECS_PER_HOUR;
+pub(super) const SECS_PER_MINUTE: i32 = 60;
+pub(super) const HOURS_PER_DAY: i32 = 24;
+
+pub(super) const POSTGRES_EPOCH_JDATE: i32 = 2_451_545;
+pub(super) const UNIX_EPOCH_JDATE: i32 = 2_440_588;
+
+const JULIAN_MINYEAR: i32 = -4713;
+const JULIAN_MINMONTH: i32 = 11;
+const JULIAN_MAXYEAR: i32 = 5_874_898;
+const JULIAN_MAXMONTH: i32 = 6;
+const DATE_END_JULIAN: i32 = 2_147_483_494;
+pub(super) const TIMESTAMP_END_JULIAN: i64 = 109_203_528;
+
+pub(super) const DATE_NOBEGIN: i32 = i32::MIN;
+pub(super) const DATE_NOEND: i32 = i32::MAX;
+pub(super) const TIMESTAMP_NOBEGIN: i64 = i64::MIN;
+pub(super) const TIMESTAMP_NOEND: i64 = i64::MAX;
+
+const MIN_TIMESTAMP: i64 = -211_813_488_000_000_000;
+const END_TIMESTAMP: i64 = (TIMESTAMP_END_JULIAN - POSTGRES_EPOCH_JDATE as i64) * USECS_PER_DAY;
+
+/// A time broken into fields. The year is the full year with 1 BC as year
+/// 0, 2 BC as year -1, and so on.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Tm {
+    pub(super) year: i32,
+    pub(super) mon: i32,
+    pub(super) mday: i32,
+    pub(super) hour: i32,
+    pub(super) min: i32,
+    pub(super) sec: i32,
+    pub(super) yday: i32,
+}
+
+pub(super) fn is_leap(year: i32) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+pub(super) fn days_in_month(year: i32, month: i32) -> i32 {
+    const DAYS: [[i32; 12]; 2] = [
+        [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31],
+        [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31],
+    ];
+    DAYS[usize::from(is_leap(year))][(month - 1) as usize]
+}
+
+pub(super) fn date2j(year: i32, month: i32, day: i32) -> i32 {
+    let (month, year) = if month > 2 {
+        (month + 1, year + 4800)
+    } else {
+        (month + 13, year + 4799)
+    };
+    let century = year / 100;
+    let mut julian = year * 365 - 32167;
+    julian += year / 4 - century + century / 4;
+    julian += 7834 * month / 256 + day;
+    julian
+}
+
+pub(super) fn j2date(jd: i32) -> (i32, i32, i32) {
+    let mut julian = jd as u32;
+    julian = julian.wrapping_add(32044);
+    let mut quad = julian / 146_097;
+    let extra = (julian - quad * 146_097) * 4 + 3;
+    julian = julian
+        .wrapping_add(60)
+        .wrapping_add(quad * 3)
+        .wrapping_add(extra / 146_097);
+    quad = julian / 1461;
+    julian -= quad * 1461;
+    let mut y = (julian * 4 / 1461) as i32;
+    julian = (if y != 0 {
+        (julian + 305) % 365
+    } else {
+        (julian + 306) % 366
+    }) + 123;
+    y += (quad * 4) as i32;
+    let year = y - 4800;
+    let quad = julian * 2141 / 65536;
+    let day = (julian - 7834 * quad / 256) as i32;
+    let month = ((quad + 10) % 12 + 1) as i32;
+    (year, month, day)
+}
+
+pub(super) fn is_valid_julian(year: i32, month: i32) -> bool {
+    (year > JULIAN_MINYEAR || (year == JULIAN_MINYEAR && month >= JULIAN_MINMONTH))
+        && (year < JULIAN_MAXYEAR || (year == JULIAN_MAXYEAR && month < JULIAN_MAXMONTH))
+}
+
+pub(super) fn is_valid_date(days: i32) -> bool {
+    (-POSTGRES_EPOCH_JDATE..DATE_END_JULIAN - POSTGRES_EPOCH_JDATE).contains(&days)
+}
+
+pub(super) fn is_valid_timestamp(micros: i64) -> bool {
+    (MIN_TIMESTAMP..END_TIMESTAMP).contains(&micros)
+}
+
+/// The days since 2000-01-01 of a date that has all its fields, or `None`
+/// when it is outside the range of the type.
+pub(super) fn tm_to_days(tm: &Tm) -> Option<i32> {
+    if !is_valid_julian(tm.year, tm.mon) {
+        return None;
+    }
+    let days = date2j(tm.year, tm.mon, tm.mday) - POSTGRES_EPOCH_JDATE;
+    is_valid_date(days).then_some(days)
+}
+
+/// `tm2timestamp`: the microseconds since 2000-01-01 of `tm` and `fsec`, moved
+/// by `tz` seconds (west of UTC is positive) when it is given.
+pub(super) fn tm_to_timestamp(tm: &Tm, fsec: i32, tz: Option<i32>) -> Option<i64> {
+    if !is_valid_julian(tm.year, tm.mon) {
+        return None;
+    }
+    let days = i64::from(date2j(tm.year, tm.mon, tm.mday) - POSTGRES_EPOCH_JDATE);
+    let time = ((i64::from(tm.hour) * 60 + i64::from(tm.min)) * 60 + i64::from(tm.sec))
+        * USECS_PER_SEC
+        + i64::from(fsec);
+    let mut result = days.checked_mul(USECS_PER_DAY)?.checked_add(time)?;
+    if let Some(tz) = tz {
+        result += i64::from(tz) * USECS_PER_SEC;
+    }
+    is_valid_timestamp(result).then_some(result)
+}
+
+/// `timestamp2tm` without a time zone conversion: the fields of a finite
+/// timestamp and its microseconds.
+pub(super) fn timestamp_to_tm(micros: i64) -> Option<(Tm, i32)> {
+    let mut date = micros.div_euclid(USECS_PER_DAY);
+    let time = micros.rem_euclid(USECS_PER_DAY);
+    date += i64::from(POSTGRES_EPOCH_JDATE);
+    let date = i32::try_from(date).ok().filter(|date| *date >= 0)?;
+    let (year, mon, mday) = j2date(date);
+    let (hour, min, sec, fsec) = split_time(time);
+    Some((
+        Tm {
+            year,
+            mon,
+            mday,
+            hour,
+            min,
+            sec,
+            yday: 0,
+        },
+        fsec,
+    ))
+}
+
+pub(super) fn days_to_tm(days: i32) -> Tm {
+    let (year, mon, mday) = j2date(days + POSTGRES_EPOCH_JDATE);
+    Tm {
+        year,
+        mon,
+        mday,
+        ..Tm::default()
+    }
+}
+
+fn split_time(time: i64) -> (i32, i32, i32, i32) {
+    let hour = time / USECS_PER_HOUR;
+    let time = time - hour * USECS_PER_HOUR;
+    let min = time / USECS_PER_MINUTE;
+    let time = time - min * USECS_PER_MINUTE;
+    let sec = time / USECS_PER_SEC;
+    let fsec = time - sec * USECS_PER_SEC;
+    (hour as i32, min as i32, sec as i32, fsec as i32)
+}
+
+/// `time_overflows`: every field is in range and the whole time is at most
+/// 24:00:00.
+pub(super) fn time_overflows(hour: i32, min: i32, sec: i32, fsec: i32) -> bool {
+    if !(0..=HOURS_PER_DAY).contains(&hour)
+        || !(0..SECS_PER_MINUTE).contains(&min)
+        || !(0..=SECS_PER_MINUTE).contains(&sec)
+        || !(0..=USECS_PER_SEC as i32).contains(&fsec)
+    {
+        return true;
+    }
+    let time = ((i64::from(hour) * 60 + i64::from(min)) * 60 + i64::from(sec)) * USECS_PER_SEC
+        + i64::from(fsec);
+    time > USECS_PER_DAY
+}

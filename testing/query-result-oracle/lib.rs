@@ -290,24 +290,48 @@ impl ChosenValueCollation {
             _ => None,
         }
     }
+}
 
+/// How a result column compares whose value a query chose among several
+/// values that compare equal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChosenValue {
+    /// The collation under which the text values compare equal.
+    pub collation: ChosenValueCollation,
+    /// Whether an integer matches a real with the same number. Only a column
+    /// that keeps each value's storage class (BLOB affinity) can hold both
+    /// 2 and 2.0; a column with another affinity converts one into the other
+    /// when it stores the value.
+    pub integer_matches_real: bool,
+}
+
+impl From<ChosenValueCollation> for ChosenValue {
+    /// A column compared under `collation` in which an integer matches a real
+    /// with the same number.
+    fn from(collation: ChosenValueCollation) -> Self {
+        Self {
+            collation,
+            integer_matches_real: true,
+        }
+    }
+}
+
+impl ChosenValue {
     /// One fixed member of `value`'s class: values equal under this
-    /// collation map to the same member. As in SQLite comparisons, an integer
-    /// and a real are equal when they are the same number, and the collation
-    /// only applies to text: NOCASE folds ASCII letters, RTRIM ignores
-    /// trailing spaces.
+    /// comparison map to the same member. The collation only applies to
+    /// text: NOCASE folds ASCII letters, RTRIM ignores trailing spaces.
     fn class_member(self, value: &Value) -> Value {
         match value {
-            Value::Real(real) => match real_as_exact_integer(*real) {
+            Value::Real(real) if self.integer_matches_real => match real_as_exact_integer(*real) {
                 Some(integer) => Value::Integer(integer),
                 None => value.clone(),
             },
-            Value::Text(text) => Value::Text(match self {
-                Self::Binary => text.clone(),
-                Self::NoCase => text.to_ascii_lowercase(),
-                Self::RTrim => text.trim_end_matches(' ').to_string(),
+            Value::Text(text) => Value::Text(match self.collation {
+                ChosenValueCollation::Binary => text.clone(),
+                ChosenValueCollation::NoCase => text.to_ascii_lowercase(),
+                ChosenValueCollation::RTrim => text.trim_end_matches(' ').to_string(),
             }),
-            Value::Null | Value::Integer(_) | Value::Blob(_) => value.clone(),
+            Value::Null | Value::Integer(_) | Value::Real(_) | Value::Blob(_) => value.clone(),
         }
     }
 }
@@ -325,15 +349,15 @@ pub fn diff_result_sets(left: &ResultSet, right: &ResultSet) -> ResultSetDiff {
 }
 
 /// Compare two typed result sets as multisets, where in each column `i` with
-/// `chosen[i] == Some(collation)` any two values equal under `collation`
-/// match. Such a column shows one value chosen from several that compare
-/// equal, and SQL leaves open which one (a GROUP BY key under NOCASE may show
-/// 'a' or 'A'). Every other column, and every column past `chosen.len()`,
-/// compares exactly.
+/// `chosen[i] == Some(chosen_value)` any two values equal under
+/// `chosen_value` match. Such a column shows one value chosen from several
+/// that compare equal, and SQL leaves open which one (a GROUP BY key under
+/// NOCASE may show 'a' or 'A'). Every other column, and every column past
+/// `chosen.len()`, compares exactly.
 pub fn diff_result_sets_with_chosen_values(
     left: &ResultSet,
     right: &ResultSet,
-    chosen: &[Option<ChosenValueCollation>],
+    chosen: &[Option<ChosenValue>],
 ) -> ResultSetDiff {
     let class_row = |row: &Row| {
         Row(row
@@ -342,7 +366,7 @@ pub fn diff_result_sets_with_chosen_values(
             .enumerate()
             .map(
                 |(column, value)| match chosen.get(column).copied().flatten() {
-                    Some(collation) => collation.class_member(value),
+                    Some(chosen_value) => chosen_value.class_member(value),
                     None => value.clone(),
                 },
             )
@@ -436,6 +460,14 @@ mod tests {
         let integer = result(1, vec![vec![Value::Integer(1)]]);
         let real = result(1, vec![vec![Value::Real(1.0)]]);
         assert!(!diff_result_sets(&integer, &real).is_empty());
+
+        let binary_exact_numbers = [Some(ChosenValue {
+            collation: ChosenValueCollation::Binary,
+            integer_matches_real: false,
+        })];
+        assert!(
+            !diff_result_sets_with_chosen_values(&integer, &real, &binary_exact_numbers).is_empty()
+        );
     }
 
     #[test]
@@ -468,9 +500,9 @@ mod tests {
         let text = |value: &str| Value::Text(value.to_string());
         let row = |chosen: Value, exact: Value| vec![chosen, exact];
         let view = result(2, vec![row(text("a"), text("x"))]);
-        let nocase = [Some(ChosenValueCollation::NoCase)];
-        let rtrim = [Some(ChosenValueCollation::RTrim)];
-        let binary = [Some(ChosenValueCollation::Binary)];
+        let nocase = [Some(ChosenValueCollation::NoCase.into())];
+        let rtrim = [Some(ChosenValueCollation::RTrim.into())];
+        let binary = [Some(ChosenValueCollation::Binary.into())];
 
         let other_case = result(2, vec![row(text("A"), text("x"))]);
         assert!(diff_result_sets_with_chosen_values(&view, &other_case, &nocase).is_empty());
@@ -494,6 +526,14 @@ mod tests {
         assert!(diff_result_sets_with_chosen_values(&integer, &real, &binary).is_empty());
         assert!(!diff_result_sets_with_chosen_values(&integer, &other_real, &binary).is_empty());
         assert!(!diff_result_sets(&integer, &real).is_empty());
+
+        let binary_exact_numbers = [Some(ChosenValue {
+            collation: ChosenValueCollation::Binary,
+            integer_matches_real: false,
+        })];
+        assert!(
+            !diff_result_sets_with_chosen_values(&integer, &real, &binary_exact_numbers).is_empty()
+        );
     }
 
     #[test]
@@ -504,7 +544,7 @@ mod tests {
         let diff = diff_result_sets_with_chosen_values(
             &view,
             &fresh,
-            &[Some(ChosenValueCollation::NoCase)],
+            &[Some(ChosenValueCollation::NoCase.into())],
         );
         assert_eq!(
             diff.only_in_right,

@@ -1,0 +1,281 @@
+# timestamp + interval and timestamp - interval with an interval literal. The
+# left side is a timestamp or timestamptz column, now() or a cast, and the
+# result has its type. The session time zone is UTC on both servers.
+#
+# tursopg reads only interval literals of integers with the units microsecond
+# to year, and refuses every other use of interval with 0A000.
+
+@database :memory:
+
+test timestamp-plus-interval-units {
+    SELECT timestamp '2026-01-01' + interval '2 weeks 3 days 4 hours 5 minutes 6 seconds',
+           timestamp '2026-01-01 00:00:00.5' + interval '250 milliseconds',
+           timestamp '2026-01-01' + interval '1 second 5 milliseconds 7 microseconds',
+           timestamp '2026-01-01' + interval '1 year 1 month';
+}
+expect {
+    2026-01-18 04:05:06|2026-01-01 00:00:00.75|2026-01-01 00:00:01.005007|2027-02-01 00:00:00
+}
+
+test timestamp-plus-interval-unit-spellings {
+    SELECT timestamp '2026-01-01' + interval '1 DAY',
+           timestamp '2026-01-01' + interval '1 Days',
+           timestamp '2026-01-01' + interval '  1   day  ',
+           timestamp '2026-01-01' + interval '+1 day -2 hours',
+           timestamp '2026-01-01' + '1 day'::interval;
+}
+expect {
+    2026-01-02 00:00:00|2026-01-02 00:00:00|2026-01-02 00:00:00|2026-01-01 22:00:00|2026-01-02 00:00:00
+}
+
+test timestamp-plus-interval-abbreviated-units {
+    SELECT timestamp '2026-01-31 00:00:00' + interval '1 mon 2 hrs 5 min';
+}
+expect {
+    2026-02-28 02:05:00
+}
+
+test timestamptz-minus-interval-clamps-to-month-end {
+    SELECT timestamptz '2026-03-31 10:00:00+00' - interval '1 month',
+           timestamp '2024-01-31' + interval '1 month',
+           timestamp '2023-01-31' + interval '1 month',
+           timestamp '2026-05-31' - interval '1 month 1 day';
+}
+expect {
+    2026-02-28 10:00:00+00|2024-02-29 00:00:00|2023-02-28 00:00:00|2026-04-29 00:00:00
+}
+
+test timestamp-columns-plus-interval {
+    CREATE TABLE t (id int, ts timestamp, tz timestamptz);
+    INSERT INTO t VALUES (1, '2026-01-31 08:00', '2026-01-31 08:00+00'), (2, NULL, NULL);
+    SELECT id, ts + interval '1 month', tz - interval '30 minutes' FROM t ORDER BY id;
+}
+expect {
+    1|2026-02-28 08:00:00|2026-01-31 07:30:00+00
+    2||
+}
+
+test timestamp-column-compared-with-timestamptz-minus-interval {
+    CREATE TABLE t (id int, ts timestamp);
+    INSERT INTO t VALUES (1, '2026-01-05 00:00'), (2, '2026-01-02 00:00');
+    SELECT id FROM t WHERE ts >= timestamptz '2026-01-10 00:00:00+00' - interval '7 days' ORDER BY id;
+}
+expect {
+    1
+}
+
+# The common ORM query: a timestamp column against now() - interval, as a
+# scan and, with an index on the column, as a range seek.
+test timestamp-column-compared-with-now-minus-interval {
+    CREATE TABLE recent (id int, ts timestamp);
+    INSERT INTO recent VALUES (1, '2000-01-01 00:00'), (2, '2999-01-01 00:00');
+    SELECT id FROM recent WHERE ts > now() - interval '7 days';
+    CREATE INDEX recent_ts ON recent (ts);
+    SELECT id FROM recent WHERE ts > now() - interval '7 days';
+}
+expect {
+    2
+    2
+}
+
+test domain-over-timestamptz-minus-interval {
+    CREATE DOMAIN dz AS timestamptz;
+    CREATE TABLE t10 (z dz);
+    INSERT INTO t10 VALUES ('2024-01-01 00:00:00+00');
+    SELECT z - interval '1 day' FROM t10;
+}
+expect {
+    2023-12-31 00:00:00+00
+}
+
+test timestamp-plus-interval-past-year-9999 {
+    SELECT timestamp '9999-12-31' + interval '1 day';
+}
+expect {
+    10000-01-01 00:00:00
+}
+
+test timestamp-minus-interval-before-year-1 {
+    SELECT timestamp '0001-01-01' - interval '1 day';
+}
+expect {
+    0001-12-31 00:00:00 BC
+}
+
+test timestamp-plus-interval-out-of-range {
+    SELECT timestamp '294276-12-31' + interval '1000 years';
+}
+@sqlstate 22008
+expect error {
+    timestamp out of range
+}
+
+test interval-plus-timestamptz {
+    SELECT interval '1 day' + timestamptz '2026-01-01 00:00:00+00';
+}
+expect {
+    2026-01-02 00:00:00+00
+}
+
+test timestamptz-minus-timestamptz {
+    SELECT timestamptz '2026-01-02 00:00:00+00' - timestamptz '2026-01-01 00:00:00+00';
+}
+expect {
+    1 day
+}
+
+test interval-times-number {
+    SELECT interval '1 day' * 2;
+}
+expect {
+    2 days
+}
+
+test bare-interval-literal {
+    SELECT interval '1 day';
+}
+expect {
+    1 day
+}
+
+test timestamptz-minus-computed-interval {
+    SELECT now() - ('1 ' || 'day')::interval > timestamptz '2000-01-01 00:00:00+00';
+}
+expect {
+    t
+}
+
+test date-plus-interval {
+    SELECT date '2026-01-31' + interval '1 month';
+}
+expect {
+    2026-02-28 00:00:00
+}
+
+test untyped-literal-minus-interval {
+    SELECT '2026-01-01' - interval '1 day';
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type interval: "2026-01-01"
+}
+
+test interval-literal-unknown-unit {
+    SELECT timestamp '2026-01-01' + interval '1 fortnight';
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type interval: "1 fortnight"
+}
+
+test interval-literal-repeated-unit {
+    SELECT timestamp '2026-01-01' + interval '1 day 1 days';
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type interval: "1 day 1 days"
+}
+
+test interval-literal-empty {
+    SELECT timestamp '2026-01-01' + interval '';
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type interval: ""
+}
+
+test interval-literal-out-of-range {
+    SELECT timestamp '2026-01-01' + interval '2147483648 days';
+}
+@sqlstate 22015
+expect error {
+    interval field value out of range: "2147483648 days"
+}
+
+test interval-literal-time-form {
+    SELECT timestamp '2026-01-01' + interval '1:30';
+}
+expect {
+    2026-01-01 01:30:00
+}
+
+test interval-literal-ago {
+    SELECT timestamp '2026-01-01' + interval '1 day ago';
+}
+expect {
+    2025-12-31 00:00:00
+}
+
+test interval-literal-fraction {
+    SELECT timestamp '2026-01-01' + interval '1.5 days';
+}
+expect {
+    2026-01-02 12:00:00
+}
+
+@compat-gap "type:interval"
+test interval-literal-with-field {
+    SELECT timestamp '2026-01-01' + interval '1' day;
+}
+expect {
+    2026-01-02 00:00:00
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a type modifier in a cast is not supported
+}
+
+test generated-column-timestamp-plus-interval {
+    CREATE TABLE t (ts timestamp, g timestamp GENERATED ALWAYS AS (ts + interval '1 day') STORED);
+    INSERT INTO t (ts) VALUES ('2026-01-01');
+    SELECT g FROM t;
+}
+expect {
+    2026-01-02 00:00:00
+}
+
+test index-expression-timestamp-plus-interval {
+    CREATE TABLE t (ts timestamp);
+    CREATE INDEX i ON t ((ts + interval '1 day'));
+    INSERT INTO t VALUES ('2026-01-01');
+    SELECT ts FROM t;
+}
+expect {
+    2026-01-01 00:00:00
+}
+
+# tursopg refuses at compile time with 0A000 because it cannot tell which types
+# have the operator.
+test text-column-minus-interval {
+    CREATE TABLE t (a text);
+    INSERT INTO t VALUES ('2026-01-01');
+    SELECT a - interval '1 day' FROM t;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: text - interval
+}
+
+# PostgreSQL resolves NULL as an interval-compatible type and returns NULL.
+test null-plus-interval {
+    SELECT (NULL + interval '1 day') IS NULL;
+}
+expect {
+    t
+}
+
+test coalesce-timestamp-timestamptz-plus-interval {
+    CREATE TABLE ts_coalesce (ts timestamp);
+    INSERT INTO ts_coalesce VALUES ('2026-01-01');
+    SELECT coalesce(ts, now()) + interval '1 day' FROM ts_coalesce;
+}
+expect {
+    2026-01-02 00:00:00+00
+}
+
+test interval-plus-interval {
+    SELECT interval '1 day' + interval '1 day';
+}
+expect {
+    2 days
+}

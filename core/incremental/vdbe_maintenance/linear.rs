@@ -1,10 +1,8 @@
 use super::binding::{remap_bound_expr, seed_ephemeral_stream_cache, stream_table_references};
 use super::output::{EmittedNodeOutput, NodeOutputContract};
 use super::stream::{emit_ephemeral_delta_row, open_ephemeral_delta, EphemeralDelta};
+use crate::ast;
 use crate::incremental::dag;
-use crate::schema::Schema;
-use crate::security::roles::RoleId;
-use crate::sync::Arc;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{
     translate_condition_expr, translate_expr_no_constant_opt, ConditionMetadata,
@@ -12,9 +10,8 @@ use crate::translate::expr::{
 };
 use crate::turso_assert;
 use crate::vdbe::builder::ProgramBuilder;
-use crate::vdbe::insn::{to_u32, InsertFlags, Insn};
-use crate::{Connection, LimboError, Result};
-use turso_parser::ast;
+use crate::vdbe::insn::Insn;
+use crate::{LimboError, Result};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_filter(
@@ -24,8 +21,7 @@ pub(super) fn emit_filter(
     input: &EphemeralDelta,
     output_contract: &NodeOutputContract,
     predicate: &ast::Expr,
-    schema: &Schema,
-    connection: &Arc<Connection>,
+    resolver: &mut Resolver<'_>,
 ) -> Result<EmittedNodeOutput> {
     let output = open_ephemeral_delta(
         program,
@@ -35,21 +31,6 @@ pub(super) fn emit_filter(
         output_contract.binding_rowids.clone(),
     )?;
 
-    let syms = connection.syms.read();
-    let qualifiers = connection.qualifiers(schema);
-    let mut resolver = Resolver::new(
-        schema,
-        connection.database_schemas(),
-        &connection.temp.database,
-        connection.attached_databases(),
-        &qualifiers,
-        &syms,
-        connection.experimental_custom_types_enabled(),
-        connection.get_dqs_dml().into(),
-        connection.dialect().get_internal_dialect(),
-        None,
-        RoleId::SUPERUSER,
-    );
     let (table_references, binding_remap) = stream_table_references(program, &input.schema);
 
     let end_label = program.allocate_label();
@@ -64,15 +45,13 @@ pub(super) fn emit_filter(
         "filter output must preserve its complete input stream contract"
     );
     let record_start = program.alloc_registers(output.record_width());
-    let record_reg = program.alloc_register();
-    let rowid_reg = program.alloc_register();
 
     program.emit_insn(Insn::Rewind {
         cursor_id: input.cursor_id,
         pc_if_empty: end_label,
     });
     program.preassign_label_to_next_insn(loop_label);
-    seed_ephemeral_stream_cache(program, input, &binding_remap, &mut resolver)?;
+    seed_ephemeral_stream_cache(program, input, &binding_remap, resolver)?;
     let bound_predicate = remap_bound_expr(predicate, &binding_remap)?;
     translate_condition_expr(
         program,
@@ -84,7 +63,7 @@ pub(super) fn emit_filter(
             jump_target_when_false: next_label,
             jump_target_when_null: next_label,
         },
-        &resolver,
+        resolver,
     )?;
     program.preassign_label_to_next_insn(pass_label);
 
@@ -102,25 +81,7 @@ pub(super) fn emit_filter(
         dest: record_start + output.weight_column,
         default: None,
     });
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(record_start),
-        count: to_u32(output.record_width()),
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-    program.emit_insn(Insn::NewRowid {
-        cursor: output.cursor_id,
-        rowid_reg,
-        prev_largest_reg: 0,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: output.cursor_id,
-        key_reg: rowid_reg,
-        record_reg,
-        flag: InsertFlags::new().is_ephemeral_table_insert(),
-        table_name: String::new(),
-    });
+    output.emit_append(program, record_start);
     program.preassign_label_to_next_insn(next_label);
     program.emit_insn(Insn::Next {
         cursor_id: input.cursor_id,
@@ -129,7 +90,6 @@ pub(super) fn emit_filter(
         is_index: false,
     });
     program.preassign_label_to_next_insn(end_label);
-    drop(syms);
     EmittedNodeOutput::from_ephemeral(node_id, output, output_contract)
 }
 
@@ -151,8 +111,6 @@ fn append_alias_values(
     let end_label = program.allocate_label();
     let loop_label = program.allocate_label();
     let record_start = program.alloc_registers(output.record_width());
-    let record_reg = program.alloc_register();
-    let rowid_reg = program.alloc_register();
 
     program.emit_insn(Insn::Rewind {
         cursor_id: input.cursor_id,
@@ -181,25 +139,7 @@ fn append_alias_values(
         dest: record_start + output.weight_column,
         default: None,
     });
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(record_start),
-        count: to_u32(output.record_width()),
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-    program.emit_insn(Insn::NewRowid {
-        cursor: output.cursor_id,
-        rowid_reg,
-        prev_largest_reg: 0,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: output.cursor_id,
-        key_reg: rowid_reg,
-        record_reg,
-        flag: InsertFlags::new().is_ephemeral_table_insert(),
-        table_name: String::new(),
-    });
+    output.emit_append(program, record_start);
     program.emit_insn(Insn::Next {
         cursor_id: input.cursor_id,
         pc_if_next: loop_label,
@@ -354,8 +294,7 @@ pub(super) fn emit_project(
     input: &EphemeralDelta,
     projections: &[ast::Expr],
     output_contract: &NodeOutputContract,
-    schema: &Schema,
-    connection: &Arc<Connection>,
+    resolver: &mut Resolver<'_>,
 ) -> Result<EmittedNodeOutput> {
     let output = open_ephemeral_delta(
         program,
@@ -364,7 +303,7 @@ pub(super) fn emit_project(
         output_contract.emitted_identity,
         output_contract.binding_rowids.clone(),
     )?;
-    emit_project_rows(program, input, projections, &output, schema, connection)?;
+    emit_project_rows(program, input, projections, &output, resolver)?;
     EmittedNodeOutput::from_ephemeral(node_id, output, output_contract)
 }
 
@@ -374,8 +313,7 @@ fn emit_project_rows(
     input: &EphemeralDelta,
     projections: &[ast::Expr],
     output: &EphemeralDelta,
-    schema: &Schema,
-    connection: &Arc<Connection>,
+    resolver: &mut Resolver<'_>,
 ) -> Result<()> {
     let num_output_columns = output.width;
     turso_assert!(
@@ -383,21 +321,6 @@ fn emit_project_rows(
         "projection output does not match its sink schema"
     );
 
-    let syms = connection.syms.read();
-    let qualifiers = connection.qualifiers(schema);
-    let mut resolver = Resolver::new(
-        schema,
-        connection.database_schemas(),
-        &connection.temp.database,
-        connection.attached_databases(),
-        &qualifiers,
-        &syms,
-        connection.experimental_custom_types_enabled(),
-        connection.get_dqs_dml().into(),
-        connection.dialect().get_internal_dialect(),
-        None,
-        RoleId::SUPERUSER,
-    );
     let (table_references, binding_remap) = stream_table_references(program, &input.schema);
 
     let end_label = program.allocate_label();
@@ -407,7 +330,7 @@ fn emit_project_rows(
         pc_if_empty: end_label,
     });
     program.preassign_label_to_next_insn(loop_label);
-    seed_ephemeral_stream_cache(program, input, &binding_remap, &mut resolver)?;
+    seed_ephemeral_stream_cache(program, input, &binding_remap, resolver)?;
 
     turso_assert!(
         output.identity == input.identity
@@ -434,7 +357,7 @@ fn emit_project_rows(
             Some(&table_references),
             &bound,
             out_start + index,
-            &resolver,
+            resolver,
             NoConstantOptReason::RegisterReuse,
         )?;
     }
@@ -452,27 +375,7 @@ fn emit_project_rows(
         dst_reg: new_weight_reg,
         extra_amount: 0,
     });
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(metadata_start),
-        count: to_u32(output.record_width()),
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-    let output_rowid_reg = program.alloc_register();
-    program.emit_insn(Insn::NewRowid {
-        cursor: output.cursor_id,
-        rowid_reg: output_rowid_reg,
-        prev_largest_reg: 0,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: output.cursor_id,
-        key_reg: output_rowid_reg,
-        record_reg,
-        flag: InsertFlags::new().is_ephemeral_table_insert(),
-        table_name: String::new(),
-    });
+    output.emit_append(program, metadata_start);
     program.emit_insn(Insn::Next {
         cursor_id: input.cursor_id,
         pc_if_next: loop_label,
@@ -480,6 +383,5 @@ fn emit_project_rows(
         is_index: false,
     });
     program.preassign_label_to_next_insn(end_label);
-    drop(syms);
     Ok(())
 }

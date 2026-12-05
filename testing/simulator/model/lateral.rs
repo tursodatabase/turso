@@ -7,9 +7,9 @@ use sql_generation::model::{
     query::{predicate::Predicate, select::table_qualified_name},
     table::SimValue,
 };
-use turso_parser::ast::{
+use turso_core::ast::{
     self,
-    fmt::{BlankContext, ToTokens},
+    fmt::{BlankContext, WriteSql},
 };
 
 use crate::{generation::Shadow, runner::env::ShadowTablesMut};
@@ -401,5 +401,6 @@ fn function_call(name: &str, args: Vec<ast::Expr>) -> ast::Expr {
             filter_clause: None,
             over_clause: None,
         },
+        schema_expr: Default::default(),
     }
 }

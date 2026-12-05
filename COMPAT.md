@@ -234,7 +234,7 @@ avoid this window.
 | PRAGMA data_version              | ❌ No         |                                              |
 | PRAGMA database_list             | ✅ Yes        |                                              |
 | PRAGMA default_cache_size        | Not Needed | deprecated in SQLite                         |
-| PRAGMA defer_foreign_keys        | ❌ No         |                                              |
+| PRAGMA defer_foreign_keys        | ✅ Yes        |                                              |
 | PRAGMA empty_result_callbacks    | Not Needed | deprecated in SQLite                         |
 | PRAGMA encoding                  | ✅ Yes        |                                              |
 | PRAGMA foreign_key_check         | ✅ Yes        |                                              |
@@ -303,7 +303,7 @@ PRAGMAs that exist only in Turso and have no SQLite equivalent. Visible via `PRA
 | PRAGMA cipher                           | Reports the immutable open-time encryption cipher. Assignments are rejected.     |
 | PRAGMA hexkey                           | Reports whether the connection has a key, without returning key material. Assignments are rejected. |
 | PRAGMA data_sync_retry                  | Retry policy for disk sync failures (boolean).                                                   |
-| PRAGMA list_types                       | Introspect Turso's type system. Returns `(type, parent, encode, decode, default, operators)`.    |
+| PRAGMA list_types                       | Introspect Turso's type system. Returns `(type, parent, encode, coerce, default, operators)`.    |
 | PRAGMA mvcc_checkpoint_threshold        | MVCC checkpoint tuning. |
 | PRAGMA require_where                    | Safety: when enabled, refuses `UPDATE`/`DELETE` without a `WHERE` clause.                        |
 | PRAGMA i_am_a_dummy                     | Alias of `require_where` (homage to MySQL).                              |
@@ -792,7 +792,7 @@ Modifiers:
 | sqlite3_libversion_number | ✅ Yes  | Returns 3050004 |
 | sqlite3_sourceid       | ❌ No      |         |
 | sqlite3_threadsafe     | ✅ Yes     | Returns 1 |
-| sqlite3_complete       | ❌ No      | Stub    |
+| sqlite3_complete       | ✅ Yes     |         |
 | sqlite3_interrupt      | ✅ Yes     |         |
 | sqlite3_sleep          | ❌ No      | Stub    |
 | sqlite3_randomness     | ❌ No      |         |
@@ -975,7 +975,7 @@ Modifiers:
 | OpenWrite      | ✅ Yes     |         |
 | Or             | ✅ Yes    |         |
 | Pagecount      | ✅ Yes    |         |
-| Param          | ❌ No     |         |
+| Param          | ✅ Yes    | P1 is a position in the register list of the calling Program |
 | ParseSchema    | ✅ Yes    |         |
 | Permutation    | ❌ No     |         |
 | Prev           | ✅ Yes     |         |

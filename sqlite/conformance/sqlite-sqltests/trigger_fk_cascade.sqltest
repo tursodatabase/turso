@@ -227,3 +227,121 @@ expect {
     1020|9999
     1030|9999
 }
+
+# A trigger counts immediate foreign key violations on the counter of the
+# statement that fires it. The trigger's child row has no parent until the
+# second row of the INSERT inserts it.
+@cross-check-integrity
+test trigger-child-without-parent-repaired-by-later-row {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p);
+    CREATE TRIGGER tr AFTER INSERT ON p WHEN new.id = 1 BEGIN
+        INSERT INTO c VALUES (2);
+    END;
+    INSERT INTO p VALUES (1), (2);
+    SELECT * FROM c;
+}
+expect {
+    2
+}
+
+# A single-row INSERT that fires an AFTER trigger counts a missing parent
+# instead of failing at once, because the trigger can insert the parent.
+@cross-check-integrity
+test trigger-inserts-parent-of-inserted-child {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p);
+    CREATE TRIGGER tr AFTER INSERT ON c BEGIN
+        INSERT OR IGNORE INTO p VALUES (new.x);
+    END;
+    INSERT INTO c VALUES (5);
+    SELECT * FROM p;
+}
+expect {
+    5
+}
+
+@cross-check-integrity
+test trigger-does-not-insert-parent-of-inserted-child {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p);
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr AFTER INSERT ON c BEGIN
+        INSERT INTO log VALUES (new.x);
+    END;
+    INSERT INTO c VALUES (5);
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@cross-check-integrity
+test trigger-inserts-parent-of-updated-child {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(k INTEGER PRIMARY KEY, x REFERENCES p);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1, 1);
+    CREATE TRIGGER tr AFTER UPDATE ON c BEGIN
+        INSERT OR IGNORE INTO p VALUES (new.x);
+    END;
+    UPDATE c SET x = 9;
+    SELECT * FROM c;
+}
+expect {
+    1|9
+}
+
+# The BEFORE trigger inserts a child row of the row that the statement is
+# about to insert.
+@cross-check-integrity
+test before-trigger-inserts-child-of-inserted-parent {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p);
+    CREATE TRIGGER tr BEFORE INSERT ON p BEGIN
+        INSERT INTO c VALUES (new.id);
+    END;
+    INSERT INTO p VALUES (7);
+    SELECT * FROM c;
+}
+expect {
+    7
+}
+
+# The inserted parent row repairs the child rows that referenced its key
+# before it was inserted. The child row that its AFTER trigger inserts found
+# its parent and counted no violation, so it must not cancel the violation of
+# the other child row.
+@cross-check-integrity
+test after-trigger-child-does-not-cancel-other-violation {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p);
+    CREATE TRIGGER tr AFTER INSERT ON p BEGIN
+        INSERT INTO c VALUES (new.id), (new.id + 100);
+    END;
+    INSERT INTO p VALUES (1), (2);
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@cross-check-integrity
+test after-trigger-child-does-not-cancel-other-deferred-violation {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p DEFERRABLE INITIALLY DEFERRED);
+    CREATE TRIGGER tr AFTER INSERT ON p BEGIN
+        INSERT INTO c VALUES (new.id), (new.id + 100);
+    END;
+    BEGIN;
+    INSERT INTO p VALUES (1);
+    COMMIT;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}

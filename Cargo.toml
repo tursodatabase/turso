@@ -3,6 +3,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "ast",
     "bindings/java",
     "bindings/javascript",
     "bindings/javascript/sync",
@@ -27,11 +28,14 @@ members = [
     "tests",
     "sqlite/frontend",
     "sqlite/parser",
+    "postgres/catalog",
+    "postgres/catalog/generator",
     "postgres/cli",
     "postgres/client",
     "postgres/frontend",
     "postgres/parser",
     "postgres/regress",
+    "postgres/scanner",
     "postgres/dump-fuzzer",
     "postgres/server",
     "postgres/tests",
@@ -58,10 +62,14 @@ members = [
     "testing/differential-oracle/sql_gen",
     "testing/differential-oracle/fuzzer",
     "testing/query-result-oracle",
-    "testing/sqltest"
+    "testing/sqltest",
+    "testing/sqltest-sqlite",
+    "testing/sqltest-pg",
+    "testing/synctest"
 ]
 
 default-members = [
+    "ast",
     "bindings/java",
     "bindings/javascript",
     "bindings/javascript/sync",
@@ -103,11 +111,14 @@ default-members = [
     "testing/differential-oracle/sql_gen",
     "testing/differential-oracle/fuzzer",
     "testing/query-result-oracle",
-    "testing/sqltest"
+    "testing/sqltest",
+    "testing/sqltest-sqlite",
+    "testing/sqltest-pg",
+    "testing/synctest"
 ]
 
 [workspace.package]
-version = "0.9.0-pre.6"
+version = "0.9.0-pre.8"
 authors = ["the Turso authors"]
 edition = "2021"
 license = "MIT"
@@ -115,23 +126,26 @@ repository = "https://github.com/tursodatabase/turso"
 
 [workspace.dependencies]
 chumsky = { version = "0.13", default-features = false, features = ["std"] }
-turso = { path = "bindings/rust", version = "0.9.0-pre.6" }
-turso_node = { path = "bindings/javascript", version = "0.9.0-pre.6" }
-turso_sdk_kit = { path = "sdk-kit", version = "0.9.0-pre.6" }
-turso_sdk_kit_macros = { path = "sdk-kit-macros", version = "0.9.0-pre.6" }
-turso_sync_sdk_kit = { path = "sync/sdk-kit", version = "0.9.0-pre.6" }
-limbo_completion = { path = "extensions/completion", version = "0.9.0-pre.6" }
-limbo_csv = { path = "extensions/csv", version = "0.9.0-pre.6" }
-turso_core = { path = "core", version = "0.9.0-pre.6" }
-turso_sync_engine = { path = "sync/engine", version = "0.9.0-pre.6" }
-turso_ext = { path = "extensions/core", version = "0.9.0-pre.6" }
-turso_macros = { path = "macros", version = "0.9.0-pre.6" }
-turso_parser = { path = "sqlite/parser", version = "0.9.0-pre.6" }
-turso_sqlite = { path = "sqlite/frontend", version = "0.9.0-pre.6" }
-turso_pg = { path = "postgres/frontend", version = "0.9.0-pre.6" }
-turso_pg_client = { path = "postgres/client", version = "0.9.0-pre.6" }
-turso_pg_parser = { path = "postgres/parser", version = "0.9.0-pre.6" }
-turso_pg_server = { path = "postgres/server", version = "0.9.0-pre.6" }
+turso = { path = "bindings/rust", version = "0.9.0-pre.8" }
+turso_node = { path = "bindings/javascript", version = "0.9.0-pre.8" }
+turso_sdk_kit = { path = "sdk-kit", version = "0.9.0-pre.8" }
+turso_sdk_kit_macros = { path = "sdk-kit-macros", version = "0.9.0-pre.8" }
+turso_sync_sdk_kit = { path = "sync/sdk-kit", version = "0.9.0-pre.8" }
+limbo_completion = { path = "extensions/completion", version = "0.9.0-pre.8" }
+limbo_csv = { path = "extensions/csv", version = "0.9.0-pre.8" }
+turso_ast = { path = "ast", version = "0.9.0-pre.8" }
+turso_core = { path = "core", version = "0.9.0-pre.8" }
+turso_sync_engine = { path = "sync/engine", version = "0.9.0-pre.8" }
+turso_ext = { path = "extensions/core", version = "0.9.0-pre.8" }
+turso_macros = { path = "macros", version = "0.9.0-pre.8" }
+turso_parser = { path = "sqlite/parser", version = "0.9.0-pre.8" }
+turso_sqlite = { path = "sqlite/frontend", version = "0.9.0-pre.8" }
+turso_pg = { path = "postgres/frontend", version = "0.9.0-pre.8" }
+turso_pg_catalog = { path = "postgres/catalog", version = "0.9.0-pre.8" }
+turso_pg_client = { path = "postgres/client", version = "0.9.0-pre.8" }
+turso_pg_parser = { path = "postgres/parser", version = "0.9.0-pre.8" }
+turso_pg_scanner = { path = "postgres/scanner", version = "0.9.0-pre.8" }
+turso_pg_server = { path = "postgres/server", version = "0.9.0-pre.8" }
 sql_generation = { path = "sql_generation" }
 turso-dbhash = { path = "tools/dbhash" }
 strum = { version = "0.26", features = ["derive"] }
@@ -192,6 +206,22 @@ windows-sys = "0.61.2"
 # Multi threading testing
 loom = { version = "0.7" }
 shuttle = { version = "0.8.1" }
+
+# Proc macros run inside rustc each time that a crate that uses them compiles.
+# For example, #[turso_macros::test] runs on more than 800 functions in each
+# rebuild of tests/integration. Proc macros spend most of their time in syn,
+# proc-macro2 and quote, so these crates and turso_macros are optimized.
+[profile.dev.package.turso_macros]
+opt-level = 3
+
+[profile.dev.package.syn]
+opt-level = 3
+
+[profile.dev.package.proc-macro2]
+opt-level = 3
+
+[profile.dev.package.quote]
+opt-level = 3
 
 [profile.dev.package.similar]
 opt-level = 3
@@ -255,7 +285,7 @@ codegen-units = 16        # Less cross-unit inlining
 inherits = "release-official"
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(shuttle)', 'cfg(antithesis)', 'cfg(nightly)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(shuttle)', 'cfg(antithesis)', 'cfg(nightly)', 'cfg(anodized_panic)', 'cfg(anodized_print)', 'cfg(anodized_discard_specs)'] }
 # For now allow this for the allocator api migration
 unstable_name_collisions = "allow"
 

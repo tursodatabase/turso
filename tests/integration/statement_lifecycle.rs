@@ -223,6 +223,99 @@ fn fail_rolls_back_base_rows_when_index_method_preparation_fails() {
     assert!(get_rows(&conn, "SELECT id FROM docs").is_empty());
 }
 
+/// A trigger program reads NEW in the registers of the statement that fires
+/// it, which lends them to the program for each step. After a yield inside
+/// the program, the statement must own its registers again, and the next step
+/// must lend them again.
+#[test]
+fn trigger_program_reads_new_after_a_yield_inside_it() {
+    let io = Arc::new(MemoryIO::new());
+    let db = Database::open_file(
+        io.clone(),
+        ":memory:trigger-program-yield",
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    // The cursor yield points are in the MVCC cursor.
+    conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT)")
+        .unwrap();
+    conn.execute("CREATE TABLE other(x INTEGER)").unwrap();
+    conn.execute("INSERT INTO other VALUES (1), (2), (3)")
+        .unwrap();
+    conn.execute("CREATE TABLE log(id INTEGER, a INTEGER, b TEXT, n INTEGER)")
+        .unwrap();
+    // The first cursor step of the INSERT is in the scan of `other`, so the
+    // yield comes inside the trigger program. The program reads NEW again
+    // after the yield: the values of a multi-row VALUES stay where they are,
+    // and do not move to the start of the program.
+    conn.execute(
+        "CREATE TRIGGER log_insert AFTER INSERT ON t BEGIN \
+         INSERT INTO log SELECT NEW.id, NEW.a, NEW.b, sum(x) FROM other; \
+         INSERT INTO log VALUES (NEW.id, NEW.a, NEW.b, -1), (NEW.id, NEW.a, NEW.b, -2); \
+         END",
+    )
+    .unwrap();
+
+    let injector = FixedYieldInjector::new([CursorYieldPoint::NextStart.point()]);
+    conn.set_yield_injector(Some(injector.clone()));
+    let mut stmt = conn
+        .prepare("INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y')")
+        .unwrap();
+    let mut yields = 0;
+    loop {
+        match stmt.step().unwrap() {
+            turso_core::StepResult::IO => io.step().unwrap(),
+            turso_core::StepResult::Yield => yields += 1,
+            turso_core::StepResult::Done => break,
+            other => panic!("unexpected step result: {other:?}"),
+        }
+    }
+    conn.set_yield_injector(None);
+    assert!(
+        yields > 0 && injector.remaining.lock().is_empty(),
+        "the injected yield never fired, so nothing was tested"
+    );
+
+    let row = |id: i64, a: i64, b: &str, n: i64| {
+        vec![
+            Value::from_i64(id),
+            Value::from_i64(a),
+            Value::build_text(b.to_string()),
+            Value::from_i64(n),
+        ]
+    };
+    assert_eq!(
+        get_rows(&conn, "SELECT id, a, b, n FROM log ORDER BY id, n"),
+        vec![
+            row(1, 10, "x", -2),
+            row(1, 10, "x", -1),
+            row(1, 10, "x", 6),
+            row(2, 20, "y", -2),
+            row(2, 20, "y", -1),
+            row(2, 20, "y", 6),
+        ]
+    );
+    assert_eq!(
+        get_rows(&conn, "SELECT id, a, b FROM t ORDER BY id"),
+        vec![
+            vec![
+                Value::from_i64(1),
+                Value::from_i64(10),
+                Value::build_text("x")
+            ],
+            vec![
+                Value::from_i64(2),
+                Value::from_i64(20),
+                Value::build_text("y")
+            ],
+        ]
+    );
+}
+
 /// Delegates to `MemoryIO` and counts every `step` / `wait_for_completion`
 /// made while the test is inside `Statement::step`: that is the engine
 /// pumping I/O synchronously instead of yielding it to the caller.
@@ -268,6 +361,16 @@ impl NoPumpInsideStepIo {
     /// yield comes back to us and we pump it ourselves. Returns how many
     /// times the statement handed us I/O.
     fn drive(&self, conn: &Arc<Connection>, sql: &str) -> usize {
+        let (io_yields, result) = self.drive_to_end(conn, sql);
+        if let Err(err) = result {
+            panic!("unexpected error driving {sql}: {err}");
+        }
+        io_yields
+    }
+
+    /// Like [`Self::drive`], but the statement can also end with an error.
+    /// Returns how many times the statement handed us I/O, and how it ended.
+    fn drive_to_end(&self, conn: &Arc<Connection>, sql: &str) -> (usize, Result<()>) {
         let mut stmt = conn.prepare(sql).unwrap();
         let mut io_yields = 0;
         loop {
@@ -276,14 +379,15 @@ impl NoPumpInsideStepIo {
             let result = stmt.step();
             self.inside_step
                 .store(false, std::sync::atomic::Ordering::SeqCst);
-            match result.unwrap() {
-                StepResult::IO => {
+            match result {
+                Ok(StepResult::IO) => {
                     io_yields += 1;
                     self.inner.step().unwrap();
                 }
-                StepResult::Yield => {}
-                StepResult::Done => return io_yields,
-                other => panic!("unexpected result driving {sql}: {other:?}"),
+                Ok(StepResult::Yield) => {}
+                Ok(StepResult::Done) => return (io_yields, Ok(())),
+                Err(err) => return (io_yields, Err(err)),
+                Ok(other) => panic!("unexpected result driving {sql}: {other:?}"),
             }
         }
     }
@@ -800,6 +904,84 @@ fn toy_index_backing_store_ddl_yields_real_io_on_a_deferred_backend() {
             )[0][0],
             Value::from_i64(0),
             "mvcc={mvcc}"
+        );
+    }
+}
+
+/// A FAIL error keeps the rows that the statement wrote before the error, and
+/// an autocommit statement then commits them. That commit must give its I/O
+/// to the caller, like every other commit. Each FAIL shape is tested: the
+/// statement's OR FAIL, RAISE(FAIL) in a trigger, and a constraint with
+/// ON CONFLICT FAIL. Runs in WAL and MVCC journal modes.
+#[cfg(feature = "io_memory_yield")]
+#[test]
+fn fail_commit_yields_real_io_on_a_deferred_backend() {
+    for mvcc in [false, true] {
+        let io = Arc::new(NoPumpInsideStepIo::new(Arc::new(
+            turso_core::MemoryYieldIO::new(),
+        )));
+        let db = Database::open_file_with_flags(
+            io.clone(),
+            &format!("fail-commit-deferred-io-{mvcc}.db"),
+            OpenFlags::default(),
+            DatabaseOpts::new(),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        if mvcc {
+            conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        }
+        conn.execute(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, u UNIQUE, n NOT NULL ON CONFLICT FAIL)",
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TRIGGER stop BEFORE INSERT ON t WHEN NEW.u < 0 BEGIN \
+             SELECT RAISE(FAIL, 'stop'); END",
+        )
+        .unwrap();
+
+        for (sql, expected_error) in [
+            (
+                "INSERT OR FAIL INTO t VALUES (1, 1, 1), (2, 1, 2)",
+                "UNIQUE",
+            ),
+            ("INSERT INTO t VALUES (3, 3, 3), (4, -1, 4)", "stop"),
+            ("INSERT INTO t VALUES (5, 5, 5), (6, 6, NULL)", "NOT NULL"),
+        ] {
+            let (io_yields, result) = io.drive_to_end(&conn, sql);
+            let error = result.expect_err(sql);
+            assert!(
+                error.to_string().contains(expected_error),
+                "{sql} (mvcc={mvcc}): unexpected error {error}"
+            );
+            assert_eq!(
+                io.pumps_inside_step(),
+                0,
+                "{sql} pumped deferred I/O inside Statement::step (mvcc={mvcc})"
+            );
+            assert!(
+                io_yields > 0,
+                "the deferred backend surfaced no I/O during {sql} (mvcc={mvcc})"
+            );
+        }
+
+        // Another connection sees only committed rows.
+        let reader = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        assert_eq!(
+            get_rows(&reader, "SELECT id FROM t ORDER BY id"),
+            vec![
+                vec![Value::from_i64(1)],
+                vec![Value::from_i64(3)],
+                vec![Value::from_i64(5)],
+            ],
+            "FAIL keeps and commits the rows written before the error (mvcc={mvcc})"
         );
     }
 }

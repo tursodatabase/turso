@@ -1,0 +1,351 @@
+@database :memory:
+
+# Regression tests for https://github.com/tursodatabase/turso/issues/12600
+#
+# SQLite stores the name of a schema object in sqlite_schema with the case
+# that the CREATE statement gave it. Name lookups in SQL ignore case, but
+# code that looks up an object by its exact name in sqlite_schema needs the
+# original case.
+
+@cross-check-integrity
+test schema-rows-keep-name-case {
+    CREATE TABLE "MixedCase_Table" ("Id" INTEGER PRIMARY KEY, "SomeCol" TEXT UNIQUE);
+    CREATE INDEX "MyIdx" ON mixedcase_table ("SomeCol");
+    CREATE VIEW "MyView" AS SELECT 1;
+    CREATE TRIGGER "MyTrig" AFTER INSERT ON MIXEDCASE_TABLE BEGIN SELECT 1; END;
+    CREATE TABLE Unquoted (x);
+    SELECT type, name, tbl_name FROM sqlite_schema ORDER BY rowid;
+}
+expect {
+    table|MixedCase_Table|MixedCase_Table
+    index|sqlite_autoindex_MixedCase_Table_1|MixedCase_Table
+    index|MyIdx|MixedCase_Table
+    view|MyView|MyView
+    trigger|MyTrig|MIXEDCASE_TABLE
+    table|Unquoted|Unquoted
+}
+
+test temp-schema-rows-keep-name-case {
+    CREATE TABLE Base (x);
+    CREATE TEMP TABLE "TempTable" (x PRIMARY KEY);
+    CREATE TEMP TRIGGER "TempTrig" AFTER INSERT ON base BEGIN SELECT 1; END;
+    SELECT type, name, tbl_name FROM temp.sqlite_schema ORDER BY rowid;
+}
+expect {
+    table|TempTable|TempTable
+    index|sqlite_autoindex_TempTable_1|TempTable
+    trigger|TempTrig|base
+}
+
+test exact-name-lookup-in-schema-finds-table {
+    CREATE TABLE "MixedCase_Table" ("Id" INTEGER PRIMARY KEY);
+    SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'MixedCase_Table';
+}
+expect {
+    MixedCase_Table
+}
+
+@cross-check-integrity
+test drop-objects-with-other-case-removes-rows {
+    CREATE TABLE "MixedCase_Table" (a UNIQUE, b);
+    CREATE INDEX "MyIdx" ON "MixedCase_Table" (b);
+    CREATE VIEW "MyView" AS SELECT a FROM "MixedCase_Table";
+    CREATE TRIGGER "MyTrig" AFTER INSERT ON "MixedCase_Table" BEGIN SELECT 1; END;
+    CREATE TEMP TRIGGER "TempTrig" AFTER INSERT ON "MixedCase_Table" BEGIN SELECT 1; END;
+    INSERT INTO mixedcase_table VALUES (1, 2);
+    SELECT * FROM myview;
+    DROP INDEX myidx;
+    DROP VIEW myview;
+    DROP TRIGGER mytrig;
+    DROP TRIGGER temptrig;
+    SELECT type, name FROM sqlite_schema ORDER BY rowid;
+    SELECT count(*) FROM temp.sqlite_schema;
+    DROP TABLE mixedcase_table;
+    SELECT count(*) FROM sqlite_schema;
+}
+expect {
+    1
+    table|MixedCase_Table
+    index|sqlite_autoindex_MixedCase_Table_1
+    0
+    0
+}
+
+@cross-check-integrity
+test rename-table-keeps-new-name-case {
+    CREATE TABLE "Foo" (a UNIQUE);
+    CREATE INDEX "FooIdx" ON foo (a);
+    CREATE TABLE "Foo_x" (b UNIQUE);
+    ALTER TABLE foo RENAME TO "NewName";
+    SELECT type, name, tbl_name FROM sqlite_schema ORDER BY rowid;
+    ALTER TABLE NEWNAME ADD COLUMN b;
+    INSERT INTO newname VALUES (1, 2);
+    SELECT * FROM NewName;
+    SELECT type, name FROM sqlite_schema WHERE name = 'NewName';
+}
+expect {
+    table|NewName|NewName
+    index|sqlite_autoindex_NewName_1|NewName
+    index|FooIdx|NewName
+    table|Foo_x|Foo_x
+    index|sqlite_autoindex_Foo_x_1|Foo_x
+    1|2
+    table|NewName
+}
+
+# PRAGMA table_list gives the name of a table as CREATE TABLE wrote it, so
+# that a lookup of the name in sqlite_schema finds the row.
+test pragma-table-list-keeps-name-case {
+    CREATE TABLE "MixedCase" (a PRIMARY KEY, b UNIQUE, c);
+    CREATE VIEW "MyView" AS SELECT 1;
+    SELECT name FROM pragma_table_list WHERE schema = 'main' ORDER BY name;
+    SELECT name FROM pragma_table_list('MIXEDCASE');
+    ALTER TABLE mixedcase RENAME TO "NewName";
+    SELECT name FROM pragma_table_list('newname');
+}
+expect {
+    MixedCase
+    MyView
+    sqlite_schema
+    MixedCase
+    NewName
+}
+
+# PRAGMA foreign_key_check gives the name of the child table as CREATE TABLE
+# wrote it.
+test pragma-foreign-key-check-keeps-child-name-case {
+    CREATE TABLE "Parent" (a PRIMARY KEY);
+    CREATE TABLE "Child" (x REFERENCES parent(a));
+    INSERT INTO child VALUES (1);
+    SELECT "table", fkid FROM pragma_foreign_key_check;
+}
+expect {
+    Child|0
+}
+
+# The row of an AUTOINCREMENT table in sqlite_sequence has the table name as
+# CREATE TABLE wrote it, as the row in sqlite_schema has it.
+test sqlite-sequence-keeps-name-case {
+    CREATE TABLE "MixedCase" (a INTEGER PRIMARY KEY AUTOINCREMENT, b);
+    INSERT INTO mixedcase (b) VALUES (1), (2), (3);
+    DELETE FROM MIXEDCASE;
+    INSERT INTO mixedcase (b) VALUES (4);
+    SELECT m.name, s.seq FROM sqlite_schema m JOIN sqlite_sequence s ON s.name = m.name;
+    ALTER TABLE mixedcase RENAME TO "NewName";
+    INSERT INTO newname (b) VALUES (5);
+    SELECT a FROM newname ORDER BY a;
+    SELECT * FROM sqlite_sequence;
+    DROP TABLE NEWNAME;
+    SELECT count(*) FROM sqlite_sequence;
+}
+expect {
+    MixedCase|4
+    4
+    5
+    NewName|5
+    0
+}
+
+# The row of an AUTOINCREMENT table in sqlite_sequence is found by the name
+# that CREATE TABLE wrote.
+# Regression test for https://github.com/tursodatabase/turso/issues/5809
+@skip-if mvcc "AUTOINCREMENT ignores an UPDATE of sqlite_sequence in MVCC mode"
+test sqlite-sequence-row-is-found-by-written-name {
+    CREATE TABLE "MiXeD Name" (id INTEGER PRIMARY KEY AUTOINCREMENT, v);
+    INSERT INTO "MiXeD Name" (v) VALUES ('x');
+    UPDATE sqlite_sequence SET seq = 100 WHERE name = 'MiXeD Name';
+    INSERT INTO "MiXeD Name" (v) VALUES ('y');
+    SELECT id, v FROM "MiXeD Name" ORDER BY id;
+    SELECT name, seq FROM sqlite_sequence;
+}
+expect {
+    1|x
+    101|y
+    MiXeD Name|101
+}
+
+# A row of sqlite_sequence whose name differs in case from the name that
+# CREATE TABLE wrote is not a row of the table. ALTER TABLE RENAME leaves it.
+test sqlite-sequence-keeps-rows-of-other-case {
+    CREATE TABLE "MixedCase" (a INTEGER PRIMARY KEY AUTOINCREMENT, b);
+    INSERT INTO mixedcase (b) VALUES (1);
+    INSERT INTO sqlite_sequence VALUES ('MIXEDCASE', 500);
+    INSERT INTO mixedcase (b) VALUES (2);
+    ALTER TABLE mixedcase RENAME TO "NewName";
+    SELECT * FROM sqlite_sequence ORDER BY name;
+}
+expect {
+    MIXEDCASE|500
+    NewName|2
+}
+
+# An INSERT into an AUTOINCREMENT table does not read a row of
+# sqlite_sequence whose name differs in case from the name that CREATE TABLE
+# wrote. The row is not a row of the table, as in SQLite.
+test sqlite-sequence-row-of-other-case-is-not-read {
+    CREATE TABLE "MixedCase" (a INTEGER PRIMARY KEY AUTOINCREMENT, b);
+    INSERT INTO sqlite_sequence VALUES ('MIXEDCASE', 500);
+    INSERT INTO mixedcase (b) VALUES (1);
+    SELECT a FROM mixedcase;
+    SELECT * FROM sqlite_sequence ORDER BY name;
+}
+expect {
+    1
+    MIXEDCASE|500
+    MixedCase|1
+}
+
+# PRAGMA index_list gives the name of an index as the CREATE statement wrote
+# it, so that a lookup of the name in sqlite_schema finds the row. An
+# automatic index has the table name as CREATE TABLE wrote it.
+test pragma-index-list-keeps-name-case {
+    CREATE TABLE "MixedCase" (a PRIMARY KEY, b UNIQUE, c);
+    CREATE INDEX "MyIdx" ON mixedcase (c);
+    SELECT il.name, m.name FROM pragma_index_list('mixedcase') il
+        LEFT JOIN sqlite_schema m ON m.name = il.name ORDER BY il.name;
+}
+expect {
+    MyIdx|MyIdx
+    sqlite_autoindex_MixedCase_1|sqlite_autoindex_MixedCase_1
+    sqlite_autoindex_MixedCase_2|sqlite_autoindex_MixedCase_2
+}
+
+# Regression test for https://github.com/tursodatabase/turso/issues/10553
+test pragma-index-list-keeps-table-name-case-in-automatic-index {
+    CREATE TABLE MyR (x TEXT PRIMARY KEY);
+    PRAGMA index_list(MyR);
+}
+expect {
+    0|sqlite_autoindex_MyR_1|1|pk|0
+}
+
+test pragma-index-list-keeps-name-case-after-rename-and-rollback {
+    CREATE TABLE "MixedCase" (a UNIQUE, b);
+    CREATE INDEX "MyIdx" ON mixedcase (b);
+    BEGIN;
+    ALTER TABLE mixedcase RENAME TO "Other";
+    ROLLBACK;
+    SELECT name FROM pragma_index_list('mixedcase') ORDER BY name;
+    ALTER TABLE mixedcase RENAME TO "NewName";
+    ALTER TABLE newname ADD COLUMN c;
+    SELECT name FROM pragma_index_list('newname') ORDER BY name;
+    DROP INDEX myidx;
+    CREATE INDEX myidx ON newname (b);
+    SELECT name FROM pragma_index_list('newname') ORDER BY name;
+}
+expect {
+    MyIdx
+    sqlite_autoindex_MixedCase_1
+    MyIdx
+    sqlite_autoindex_NewName_1
+    myidx
+    sqlite_autoindex_NewName_1
+}
+
+# A statement finds an index by its name in any case.
+test index-is-found-by-name-in-any-case {
+    CREATE TABLE t (a, b);
+    CREATE INDEX "MyIdx" ON t (a);
+    CREATE INDEX myidx ON t (b);
+}
+expect error {
+    index myidx already exists
+}
+
+test drop-index-finds-name-in-any-case {
+    CREATE TABLE t (a, b);
+    CREATE INDEX "MyIdx" ON t (a);
+    INSERT INTO t VALUES (1, 2);
+    SELECT a FROM t INDEXED BY MYIDX WHERE a = 1;
+    DROP INDEX MYIDX;
+    SELECT count(*) FROM sqlite_schema WHERE type = 'index';
+}
+expect {
+    1
+    0
+}
+
+# The rows of sqlite_stat1 have the names of tables and indexes as the CREATE
+# statements wrote them, as the rows in sqlite_schema have them. A second
+# ANALYZE replaces the rows.
+test sqlite-stat1-keeps-name-case {
+    CREATE TABLE "MixedCase" (a INTEGER PRIMARY KEY, b);
+    CREATE INDEX "MyIdx" ON mixedcase (b);
+    CREATE TABLE "NoIndex" (a);
+    INSERT INTO mixedcase VALUES (1, 1), (2, 2);
+    INSERT INTO noindex VALUES (1);
+    ANALYZE;
+    SELECT m.name, s.stat FROM sqlite_schema m JOIN sqlite_stat1 s ON s.idx = m.name;
+    INSERT INTO mixedcase VALUES (3, 3);
+    ANALYZE mixedcase;
+    ANALYZE MYIDX;
+    SELECT * FROM sqlite_stat1 ORDER BY tbl;
+}
+expect {
+    MyIdx|2 1
+    MixedCase|MyIdx|3 1
+    NoIndex||1
+}
+
+# A row of sqlite_stat1 whose names differ in case from the names that the
+# CREATE statements wrote is not a row of the table. ANALYZE leaves it.
+test sqlite-stat1-keeps-rows-of-other-case {
+    CREATE TABLE "MixedCase" (a INTEGER PRIMARY KEY, b);
+    CREATE INDEX "MyIdx" ON mixedcase (b);
+    INSERT INTO mixedcase (b) VALUES (1);
+    ANALYZE;
+    INSERT INTO sqlite_stat1 VALUES ('MIXEDCASE', 'MYIDX', '9 9');
+    INSERT INTO mixedcase (b) VALUES (2);
+    ANALYZE mixedcase;
+    SELECT * FROM sqlite_stat1 ORDER BY tbl;
+}
+expect {
+    MIXEDCASE|MYIDX|9 9
+    MixedCase|MyIdx|2 1
+}
+
+# The parent table of a foreign key has the name that the REFERENCES clause
+# wrote, in PRAGMA foreign_key_list and in PRAGMA foreign_key_check.
+test pragma-foreign-key-lists-keep-name-case {
+    CREATE TABLE "Parent" (a PRIMARY KEY);
+    CREATE TABLE "Child" (x REFERENCES parent(a), y REFERENCES "Parent"(a), z REFERENCES PARENT(a));
+    INSERT INTO child VALUES (1, 1, 1);
+    SELECT "table", "from" FROM pragma_foreign_key_list('child') ORDER BY "from";
+    SELECT "table", parent, fkid FROM pragma_foreign_key_check ORDER BY fkid;
+}
+expect {
+    parent|x
+    Parent|y
+    PARENT|z
+    Child|PARENT|0
+    Child|Parent|1
+    Child|parent|2
+}
+
+# ALTER TABLE RENAME gives the foreign keys of other tables the new name of
+# the parent as the statement wrote it. SQLite changes these foreign keys
+# only when foreign keys are on.
+test foreign-key-list-has-new-parent-name-after-rename {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE "Parent" (a PRIMARY KEY);
+    CREATE TABLE child (x REFERENCES parent(a));
+    ALTER TABLE parent RENAME TO "NewParent";
+    SELECT "table" FROM pragma_foreign_key_list('child');
+}
+expect {
+    NewParent
+}
+
+# A foreign key finds its parent table when the REFERENCES clause wrote the
+# name in another case than CREATE TABLE.
+test foreign-key-finds-parent-in-any-case {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE "Parent" (a PRIMARY KEY);
+    CREATE TABLE child (x REFERENCES PARENT(a));
+    INSERT INTO parent VALUES (1);
+    INSERT INTO child VALUES (1);
+    DELETE FROM parent;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}

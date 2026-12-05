@@ -25,6 +25,9 @@ pub use turso_sync_sdk_kit::rsapi::DatabaseSyncStats;
 pub use turso_sync_sdk_kit::rsapi::PartialBootstrapStrategy;
 pub use turso_sync_sdk_kit::rsapi::PartialSyncOpts;
 
+#[cfg(not(any(feature = "tls-aws-lc", feature = "tls-ring")))]
+compile_error!("the `sync` feature needs a TLS crypto provider: enable `tls-aws-lc` or `tls-ring`");
+
 // Constants used across the sync module
 const DEFAULT_CLIENT_NAME: &str = "turso-sync-rust";
 const SYNC_BUSY_RETRY_DELAY: Duration = Duration::from_millis(10);
@@ -55,6 +58,20 @@ pub enum RemoteEncryptionCipher {
 }
 
 impl RemoteEncryptionCipher {
+    fn cipher_name(self) -> &'static str {
+        match self {
+            Self::Aes256Gcm => "aes256gcm",
+            Self::Aes128Gcm => "aes128gcm",
+            Self::ChaCha20Poly1305 => "chacha20poly1305",
+            Self::Aegis128L => "aegis128l",
+            Self::Aegis128X2 => "aegis128x2",
+            Self::Aegis128X4 => "aegis128x4",
+            Self::Aegis256 => "aegis256",
+            Self::Aegis256X2 => "aegis256x2",
+            Self::Aegis256X4 => "aegis256x4",
+        }
+    }
+
     /// Returns the total reserved bytes as required by the server
     pub fn reserved_bytes(&self) -> usize {
         match self {
@@ -106,6 +123,7 @@ pub struct Builder {
     partial_sync_config_experimental: Option<PartialSyncOpts>,
     // Encryption key (base64-encoded) for the Turso Cloud database
     remote_encryption_key: Option<String>,
+    local_encryption_key: Option<String>,
     // Encryption cipher for the Turso Cloud database
     remote_encryption_cipher: Option<RemoteEncryptionCipher>,
     // Sync-protocol override: None (default) auto-detects the remote protocol
@@ -118,10 +136,8 @@ pub struct Builder {
     pull_parallel_requests: Option<usize>,
     // Experimental engine features to enable on the local synced database.
     // These mirror the local [`crate::Builder`] flags so synced databases
-    // expose the same SQL surface as their local-only counterparts. Local
-    // at-rest `encryption` is intentionally omitted because the sync engine
-    // does not support local encryption (cloud encryption is configured
-    // separately via `with_remote_encryption`).
+    // expose the same SQL surface as their local-only counterparts.
+    // The sync encryption opt-in also enables core encryption.
     enable_attach: bool,
     enable_custom_types: bool,
     enable_index_method: bool,
@@ -130,6 +146,7 @@ pub struct Builder {
     enable_autovacuum: bool,
     enable_multiprocess_wal: bool,
     enable_without_rowid: bool,
+    enable_sync_encryption: bool,
 }
 
 impl Builder {
@@ -144,6 +161,7 @@ impl Builder {
             bootstrap_if_empty: true,
             partial_sync_config_experimental: None,
             remote_encryption_key: None,
+            local_encryption_key: None,
             remote_encryption_cipher: None,
             logical_mvcc_pull: None,
             pull_bytes_threshold: None,
@@ -156,6 +174,7 @@ impl Builder {
             enable_autovacuum: false,
             enable_multiprocess_wal: false,
             enable_without_rowid: false,
+            enable_sync_encryption: false,
         }
     }
 
@@ -226,6 +245,13 @@ impl Builder {
         self
     }
 
+    /// Opt in to experimental local encryption for synced replicas.
+    /// Required when a local encryption key is configured, including offline reopen.
+    pub fn experimental_sync_encryption(mut self, enable: bool) -> Self {
+        self.enable_sync_encryption = enable;
+        self
+    }
+
     // Set remote_url for HTTP requests.
     // If remote_url omitted in configuration - tursodb will try to load it from the metadata file
     pub fn with_remote_url(mut self, remote_url: impl Into<String>) -> Self {
@@ -285,7 +311,7 @@ impl Builder {
     }
 
     /// Set encryption key (base64-encoded) and cipher for the Turso Cloud database.
-    /// The cipher is used to calculate the correct reserved_bytes for the database.
+    /// Both credentials are sent on encrypted sync requests.
     pub fn with_remote_encryption(
         mut self,
         base64_key: impl Into<String>,
@@ -296,10 +322,31 @@ impl Builder {
         self
     }
 
+    /// Configure a single cipher and independent local (hex) and cloud (base64) keys.
+    /// The cloud key may be omitted when reopening an initialized replica offline.
+    pub fn with_encryption(
+        mut self,
+        cipher: RemoteEncryptionCipher,
+        local_key: Option<String>,
+        cloud_key: Option<String>,
+    ) -> Self {
+        self.remote_encryption_cipher = Some(cipher);
+        self.local_encryption_key = local_key;
+        self.remote_encryption_key = cloud_key;
+        self
+    }
+
+    /// Encrypt local database and sync files with this hex-encoded key.
+    /// Uses the same cipher selected by `with_remote_encryption`.
+    /// Requires `experimental_sync_encryption(true)`.
+    pub fn with_local_encryption_key(mut self, hex_key: impl Into<String>) -> Self {
+        self.local_encryption_key = Some(hex_key.into());
+        self
+    }
+
     /// Set encryption key (base64-encoded) for the Turso Cloud database.
-    /// The key will be sent as x-turso-encryption-key header with sync HTTP requests.
-    /// Note: For deferred sync (no initial bootstrap), use with_remote_encryption() instead
-    /// to also specify the cipher for correct reserved_bytes calculation.
+    /// A cipher must also be configured before `build`; use `with_remote_encryption`
+    /// to set both. Key-only encrypted sync configurations are rejected.
     pub fn with_remote_encryption_key(mut self, base64_key: impl Into<String>) -> Self {
         self.remote_encryption_key = Some(base64_key.into());
         self
@@ -339,6 +386,9 @@ impl Builder {
     /// feature tokens must match the names parsed by the core.
     fn experimental_features_string(&self) -> Option<String> {
         let mut features: Vec<&str> = Vec::new();
+        if self.enable_sync_encryption {
+            features.push("sync_encryption");
+        }
         if self.enable_attach {
             features.push("attach");
         }
@@ -381,14 +431,26 @@ impl Builder {
         // Compose the experimental_features string from the boolean flags
         // exposed on this Builder.
         let experimental_features = self.experimental_features_string();
-
+        let local_encryption = self
+            .local_encryption_key
+            .as_ref()
+            .map(|key| {
+                let cipher = self.remote_encryption_cipher.ok_or_else(|| {
+                    Error::Error("local sync encryption requires a shared cipher".into())
+                })?;
+                Ok::<_, Error>(turso_core::EncryptionOpts {
+                    cipher: cipher.cipher_name().into(),
+                    hexkey: key.clone(),
+                })
+            })
+            .transpose()?;
         // Build core database config for the embedded engine.
         let db_config = turso_sdk_kit::rsapi::TursoDatabaseConfig {
             path: self.path.clone(),
             experimental_features,
             // IMPORTANT: async IO must be turned on to delegate IO to this layer.
             async_io: true,
-            encryption: None,
+            encryption: local_encryption,
             vfs: IoBackend::Default,
             io: None,
             db_file: None,
@@ -409,6 +471,9 @@ impl Builder {
 
         // Build sync engine config.
         let sync_config = turso_sync_sdk_kit::rsapi::TursoDatabaseSyncConfig {
+            cipher: self
+                .remote_encryption_cipher
+                .map(|cipher| cipher.cipher_name().to_string()),
             path: self.path.clone(),
             remote_url: url.clone(),
             client_name: self
@@ -426,6 +491,7 @@ impl Builder {
             pull_bytes_threshold: self.pull_bytes_threshold,
             pull_parallel_requests: self.pull_parallel_requests,
             logical_mvcc_pull: self.logical_mvcc_pull,
+            busy_timeout_ms: None,
         };
 
         // Create sync wrapper.
@@ -596,11 +662,7 @@ async fn drive_operation_result(
 }
 
 fn is_sync_busy_error(error: &Error) -> bool {
-    match error {
-        Error::Busy(_) => true,
-        Error::Error(message) => message.contains("Database is busy"),
-        _ => false,
-    }
+    matches!(error, Error::Busy(_))
 }
 
 // Custom Future that integrates with TursoDatabaseAsyncOperation and our IO worker.
@@ -635,15 +697,7 @@ impl Future for AsyncOpFuture {
         // Try to resume the operation.
         match op.resume() {
             Ok(turso_sdk_kit::rsapi::TursoStatusCode::Done) => {
-                // Try to take the result (may be None).
-                let result = op.take_result().map(Some).or_else(|err| match err {
-                    turso_sdk_kit::rsapi::TursoError::Misuse(msg)
-                        if msg.contains("operation has no result") =>
-                    {
-                        Ok(None)
-                    }
-                    other => Err(Error::from(other)),
-                })?;
+                let result = op.take_result();
                 // Drop the op and complete.
                 this.op.take();
                 Poll::Ready(Ok(result))
@@ -1080,7 +1134,7 @@ impl IoWorker {
 fn sync_tls_config() -> std::io::Result<rustls::ClientConfig> {
     use hyper_rustls::ConfigBuilderExt;
 
-    let native = rustls::ClientConfig::builder().with_native_roots();
+    let native = tls_client_builder()?.with_native_roots();
     #[cfg(target_os = "android")]
     if native.is_err()
         && std::env::var_os("SSL_CERT_FILE").is_none()
@@ -1116,9 +1170,30 @@ fn android_tls_config(cert_dir: &std::path::Path) -> std::io::Result<rustls::Cli
             ),
         ));
     }
-    Ok(rustls::ClientConfig::builder()
+    Ok(tls_client_builder()?
         .with_root_certificates(roots)
         .with_no_client_auth())
+}
+
+/// Starts a TLS client config with an explicit crypto provider. Without one,
+/// rustls panics when it finds zero or more than one provider in the build.
+fn tls_client_builder(
+) -> std::io::Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>> {
+    rustls::ClientConfig::builder_with_provider(tls_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(std::io::Error::other)
+}
+
+/// Returns the process-level crypto provider if the application installed
+/// one, else the provider that the `tls-*` features select.
+fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    if let Some(provider) = rustls::crypto::CryptoProvider::get_default() {
+        return provider.clone();
+    }
+    #[cfg(feature = "tls-aws-lc")]
+    return Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    #[cfg(all(feature = "tls-ring", not(feature = "tls-aws-lc")))]
+    return Arc::new(rustls::crypto::ring::default_provider());
 }
 
 #[cfg(test)]
@@ -1129,6 +1204,7 @@ mod tests {
     use serde_json::json;
     use std::{
         env,
+        path::{Path, PathBuf},
         process::{Child, Command, Stdio},
         thread::sleep,
         time::{Duration, Instant},
@@ -1141,6 +1217,21 @@ mod tests {
 
     const ADMIN_URL: &str = "http://localhost:8081";
     const USER_URL: &str = "http://localhost:8080";
+
+    #[tokio::test]
+    async fn local_encryption_requires_a_shared_cipher_before_io() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("missing-cipher.db");
+        let result = super::Builder::new_remote(path.to_str().unwrap())
+            .experimental_sync_encryption(true)
+            .with_local_encryption_key("16".repeat(32))
+            .build()
+            .await;
+        assert!(
+            matches!(result, Err(crate::Error::Error(message)) if message.contains("requires a shared cipher"))
+        );
+        assert!(!path.exists());
+    }
 
     #[test]
     fn missing_native_roots_returns_build_error() {
@@ -1255,6 +1346,34 @@ mod tests {
         assert!(test_https_request(tls, "localhost").await.is_err());
     }
 
+    // A server that follows client order, as rustls does, picks the first
+    // group that both sides support. Classical X25519 first would let a
+    // passive attacker record traffic and decrypt it later.
+    #[cfg(feature = "tls-aws-lc")]
+    #[test]
+    fn sync_tls_offers_post_quantum_key_exchange_first() {
+        let config = super::tls_client_builder()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let mut client = rustls::ClientConnection::new(
+            std::sync::Arc::new(config),
+            "localhost".try_into().unwrap(),
+        )
+        .unwrap();
+        let mut hello = Vec::new();
+        client.write_tls(&mut hello).unwrap();
+        let mut acceptor = rustls::server::Acceptor::default();
+        acceptor.read_tls(&mut hello.as_slice()).unwrap();
+        let accepted = acceptor
+            .accept()
+            .map_err(|(err, _)| err)
+            .unwrap()
+            .expect("the client must send a whole ClientHello");
+        let groups = accepted.client_hello().named_groups().unwrap();
+        assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768));
+    }
+
     #[cfg(target_os = "android")]
     #[tokio::test]
     async fn sync_build_uses_android_system_roots() {
@@ -1289,7 +1408,9 @@ mod tests {
         let key =
             PrivateKeyDer::from_pem_slice(include_bytes!("../tests/fixtures/tls/localhost.key"))
                 .unwrap();
-        let server_tls = rustls::ServerConfig::builder()
+        let server_tls = rustls::ServerConfig::builder_with_provider(super::tls_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap();
@@ -1396,6 +1517,19 @@ mod tests {
     fn experimental_features_string_composition() {
         use crate::sync::Builder;
 
+        assert_eq!(
+            Builder::new_remote(":memory:")
+                .experimental_sync_encryption(true)
+                .experimental_features_string()
+                .as_deref(),
+            Some("sync_encryption")
+        );
+        assert!(Builder::new_remote(":memory:")
+            .experimental_sync_encryption(true)
+            .experimental_sync_encryption(false)
+            .experimental_features_string()
+            .is_none());
+
         // No features enabled -> no experimental_features string at all.
         assert_eq!(
             Builder::new_remote(":memory:").experimental_features_string(),
@@ -1485,6 +1619,11 @@ mod tests {
 
     impl TursoServer {
         pub async fn new() -> Result<Self> {
+            Self::new_with_ports(std::iter::repeat_with(random_port)).await
+        }
+
+        /// Like `new`, but a local server tries the ports from `ports` in order.
+        async fn new_with_ports(ports: impl Iterator<Item = u16>) -> Result<Self> {
             let client = Client::new();
 
             if env::var("LOCAL_SYNC_SERVER").is_err() {
@@ -1531,6 +1670,15 @@ mod tests {
                     .is_ok()
                     .then(|| TempDir::new().context("failed to create --sync-dir tempdir"))
                     .transpose()?;
+                let dir_mode = sync_dir.is_some();
+                // In single-database mode the server opens a file in a tempdir
+                // instead of :memory:, so that the database path it reports
+                // tells this server apart from servers of other tests.
+                let data_dir = match sync_dir {
+                    Some(dir) => dir,
+                    None => TempDir::new().context("failed to create sync database tempdir")?,
+                };
+                let data_dir_path = data_dir.path().canonicalize()?;
 
                 // The random port can be unusable: Windows runners reserve
                 // large chunks of 10_000..=65_535 for Hyper-V (bind fails with
@@ -1541,13 +1689,16 @@ mod tests {
                 // fresh port instead.
                 const SPAWN_ATTEMPTS: u32 = 10;
                 const READY_TIMEOUT: Duration = Duration::from_secs(60);
-                for attempt in 1..=SPAWN_ATTEMPTS {
-                    let port: u16 = rand::rng().random_range(10_000..=65_535);
-
+                for (attempt, port) in (1..=SPAWN_ATTEMPTS).zip(ports) {
                     let mut args = vec!["--sync-server".to_string(), format!("0.0.0.0:{port}")];
-                    if let Some(dir) = &sync_dir {
+                    if dir_mode {
                         args.push("--sync-dir".to_string());
-                        args.push(dir.path().to_string_lossy().into_owned());
+                        args.push(data_dir.path().to_string_lossy().into_owned());
+                    } else {
+                        // One file per port: a child of an earlier attempt
+                        // can still hold its file open.
+                        let db_path = data_dir.path().join(format!("{port}.db"));
+                        args.push(db_path.to_string_lossy().into_owned());
                     }
 
                     // IMPORTANT: do not use Stdio::piped() here. Nothing reads from
@@ -1568,21 +1719,37 @@ mod tests {
                     let started = Instant::now();
                     loop {
                         if client.get(&user_url).send().await.is_ok() {
-                            let db_prefix = if sync_dir.is_some() {
+                            let db_prefix = if dir_mode {
                                 format!("/db/{}", random_str().to_ascii_lowercase())
                             } else {
                                 String::new()
                             };
                             let db_url = format!("{user_url}{db_prefix}");
-                            return Ok(Self {
+                            let mut server = Self {
                                 user_url,
                                 db_url,
                                 host: String::new(),
                                 db_prefix,
                                 server: Some(child),
-                                _sync_dir_created_by_harness: sync_dir,
-                                client,
-                            });
+                                _sync_dir_created_by_harness: None,
+                                client: client.clone(),
+                            };
+                            // When a server of another test already listens on
+                            // the port, it answers the GET above and the child
+                            // fails to bind and exits. Accept the server only
+                            // if its database is in this harness's directory.
+                            match server.main_db_file().await {
+                                Ok(file) if file.starts_with(&data_dir_path) => {
+                                    server._sync_dir_created_by_harness = Some(data_dir);
+                                    return Ok(server);
+                                }
+                                other => eprintln!(
+                                    "port {port} is served by another sync server: {other:?} \
+                                     (attempt {attempt}/{SPAWN_ATTEMPTS})"
+                                ),
+                            }
+                            // Dropping the server kills the child.
+                            break;
                         }
                         match child
                             .try_wait()
@@ -1619,6 +1786,20 @@ mod tests {
 
         pub fn db_url(&self) -> &str {
             &self.db_url
+        }
+
+        /// Returns the canonical path of the file that holds the main
+        /// database of the server.
+        async fn main_db_file(&self) -> Result<PathBuf> {
+            let rows = self.db_sql("PRAGMA database_list").await?;
+            let file = rows
+                .iter()
+                .find_map(|row| match row.as_slice() {
+                    [_, Value::Text(name), Value::Text(file)] if name == "main" => Some(file),
+                    _ => None,
+                })
+                .ok_or_else(|| anyhow!("no main database in {rows:?}"))?;
+            Ok(Path::new(file).canonicalize()?)
         }
 
         pub async fn db_sql(&self, sql: &str) -> Result<Vec<Vec<Value>>> {
@@ -1677,6 +1858,10 @@ mod tests {
                 let _ = child.kill();
             }
         }
+    }
+
+    fn random_port() -> u16 {
+        rand::rng().random_range(10_000..=65_535)
     }
 
     async fn all_rows(mut rows: Rows) -> Result<Vec<Vec<Value>>> {
@@ -1822,6 +2007,19 @@ mod tests {
                 db.push().await.unwrap();
             }
         });
+    }
+
+    #[tokio::test]
+    pub async fn test_sync_server_skips_a_port_served_by_another_server() {
+        let other = TursoServer::new().await.unwrap();
+        other.db_sql("CREATE TABLE t(x)").await.unwrap();
+        let other_port: u16 = other.user_url.rsplit(':').next().unwrap().parse().unwrap();
+
+        let ports = std::iter::once(other_port).chain(std::iter::repeat_with(random_port));
+        let server = TursoServer::new_with_ports(ports).await.unwrap();
+        assert_ne!(server.db_url(), other.db_url());
+        // The database of the new server is empty.
+        server.db_sql("CREATE TABLE t(x)").await.unwrap();
     }
 
     fn run_with_deadline<F, Fut>(worker_threads: usize, deadline: Duration, test: F)

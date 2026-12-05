@@ -19,7 +19,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use query_result_oracle::{ChosenValueCollation, diff_result_sets_with_chosen_values};
+use query_result_oracle::{ChosenValue, ChosenValueCollation, diff_result_sets_with_chosen_values};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 use sql_gen::{ColumnDef, DataType, Schema, Table};
@@ -482,8 +482,15 @@ impl IvmState {
 
     /// Verify the IVM invariant for every tracked view: the materialized
     /// contents (as a user would read them) must equal a fresh evaluation of
-    /// the defining query, as multisets.
-    pub fn check_views(&self, turso_conn: &Arc<turso_core::Connection>) -> OracleResult {
+    /// the defining query, as multisets. A view whose defining query fails
+    /// while it runs on both Turso and SQLite is not checked, because the
+    /// query has no result to compare with (for example, SUM overflows on the
+    /// current rows).
+    pub fn check_views(
+        &self,
+        turso_conn: &Arc<turso_core::Connection>,
+        sqlite_conn: &rusqlite::Connection,
+    ) -> OracleResult {
         let mut failures = Vec::new();
         for view in &self.views {
             let view_sql = format!("SELECT * FROM \"{}\"", view.name);
@@ -497,6 +504,11 @@ impl IvmState {
                         "IVM check: reading materialized view {} failed: {e}\n  definition: {}",
                         view.name, view.definition
                     ));
+                    continue;
+                }
+                (_, QueryResult::Error(_))
+                    if sqlite_fails_while_running(sqlite_conn, &view.definition) =>
+                {
                     continue;
                 }
                 (_, QueryResult::Error(e)) => {
@@ -572,7 +584,7 @@ impl IvmState {
 fn chosen_value_collations(
     turso_conn: &Arc<turso_core::Connection>,
     view_name: &str,
-) -> Result<Vec<Option<ChosenValueCollation>>, String> {
+) -> Result<Vec<Option<ChosenValue>>, String> {
     turso_conn
         .materialized_view_chosen_value_collations(view_name)
         .map_err(|error| {
@@ -582,9 +594,11 @@ fn chosen_value_collations(
         .map(|collation| {
             collation
                 .map(|name| {
-                    ChosenValueCollation::from_name(&name).ok_or_else(|| {
-                        format!("{view_name} chose a value under unknown collation {name}")
-                    })
+                    ChosenValueCollation::from_name(&name)
+                        .map(ChosenValue::from)
+                        .ok_or_else(|| {
+                            format!("{view_name} chose a value under unknown collation {name}")
+                        })
                 })
                 .transpose()
         })
@@ -789,6 +803,23 @@ fn compatible_pair<'a>(
 struct ComposedRelation {
     sql: String,
     data_type: DataType,
+    /// The NOCASE or RTRIM collation of the value column, when the value
+    /// comes from a column of the collation probe table declared with one.
+    /// `None` means BINARY.
+    collation: Option<ChosenValueCollation>,
+}
+
+/// The NOCASE or RTRIM collation that `column` of `table` declares. Only the
+/// collation probe table declares one.
+fn declared_collation(table: &Table, column: &ColumnDef) -> Option<ChosenValueCollation> {
+    if table.name != COLLATION_PROBE_TABLE {
+        return None;
+    }
+    match column.name.as_str() {
+        "nocase_key" => Some(ChosenValueCollation::NoCase),
+        "rtrim_key" => Some(ChosenValueCollation::RTrim),
+        _ => None,
+    }
 }
 
 fn compositional_definition(
@@ -841,6 +872,7 @@ fn compose_relation(
                 quoted(&table.name)
             ),
             data_type,
+            collation: declared_collation(table, column),
         })
     };
 
@@ -865,6 +897,7 @@ fn compose_relation(
                     quoted(&child_alias)
                 ),
                 data_type: child.data_type,
+                collation: child.collation,
             })
         }
         2 => {
@@ -877,6 +910,7 @@ fn compose_relation(
                     quoted(&child_alias)
                 ),
                 data_type: child.data_type,
+                collation: child.collation,
             })
         }
         3 if data_type == DataType::Integer => {
@@ -901,14 +935,36 @@ fn compose_relation(
                     quoted(&child_alias)
                 ),
                 data_type: DataType::Integer,
+                collation: None,
             })
         }
         3..=5 => {
-            let left = compose_relation(tables, rng, data_type, depth - 1, next_alias)?;
-            let right = compose_relation(tables, rng, data_type, depth - 1, next_alias)?;
+            let mut left = compose_relation(tables, rng, data_type, depth - 1, next_alias)?;
+            let mut right = compose_relation(tables, rng, data_type, depth - 1, next_alias)?;
+            // The view checker compares the value column under the one
+            // collation that the view reports for it (see `check_views`). A
+            // value that an arm chose among equal values under NOCASE or
+            // RTRIM ('x' or 'x  ') must be compared under that collation.
+            // UNION, INTERSECT and EXCEPT report the first arm's collation,
+            // so a collated arm goes first and the arms never have two
+            // different collations. UNION ALL reports the collation of the
+            // first arm that chose a value, which can be BINARY for a
+            // DISTINCT over a derived table, so it never has a collated arm.
+            if left.collation.is_none() {
+                std::mem::swap(&mut left, &mut right);
+            }
+            if right.collation.is_some() && right.collation != left.collation {
+                return Some(left);
+            }
+            let operators: &[&str] = if left.collation.is_some() {
+                &["UNION", "INTERSECT", "EXCEPT"]
+            } else {
+                &["UNION ALL", "UNION", "INTERSECT", "EXCEPT"]
+            };
+            let operator = operators[rng.random_range(0..operators.len())];
+            let collation = left.collation;
             let left_alias = alias(next_alias, "s");
             let right_alias = alias(next_alias, "s");
-            let operator = ["UNION ALL", "UNION", "INTERSECT", "EXCEPT"][rng.random_range(0..4)];
             Some(ComposedRelation {
                 sql: format!(
                     "SELECT value FROM ({}) AS {} {operator} \
@@ -919,17 +975,33 @@ fn compose_relation(
                     quoted(&right_alias)
                 ),
                 data_type,
+                collation,
             })
         }
         6 | 7 => {
             let left = compose_relation(tables, rng, data_type, depth - 1, next_alias)?;
             let right = compose_relation(tables, rng, data_type, depth - 1, next_alias)?;
+            // A side may hold a value chosen among values equal under its
+            // NOCASE or RTRIM collation ('B' or 'b'). A comparison under
+            // another collation can match one choice and not the other
+            // ('B' >= 'B' but not 'b' >= 'B'), so the view and the query
+            // could keep different rows, and both would be right.
+            if left.collation != right.collation {
+                return Some(left);
+            }
             // The value column comes from a side the join never pads.
-            let (join, value) = match rng.random_range(0..9u8) {
-                0..=2 => ("JOIN", "l.value"),
-                3 => ("LEFT JOIN", "l.value"),
-                4 => ("RIGHT JOIN", "r.value"),
-                5 => ("FULL JOIN", "COALESCE(l.value, r.value)"),
+            let (join, value, collation) = match rng.random_range(0..9u8) {
+                0..=2 => ("JOIN", "l.value", left.collation),
+                3 => ("LEFT JOIN", "l.value", left.collation),
+                4 => ("RIGHT JOIN", "r.value", right.collation),
+                // COALESCE has no collation, so the view reports no chosen
+                // value for it, but it passes on a value that a side chose
+                // among equal values under NOCASE or RTRIM. The view checker
+                // would compare that value exactly.
+                5 if left.collation.is_some() || right.collation.is_some() => {
+                    ("JOIN", "l.value", left.collation)
+                }
+                5 => ("FULL JOIN", "COALESCE(l.value, r.value)", None),
                 // EXISTS, IN, and NOT EXISTS: the planner turns these into
                 // semi and anti joins.
                 kind => {
@@ -951,6 +1023,7 @@ fn compose_relation(
                             left.sql
                         ),
                         data_type,
+                        collation: left.collation,
                     });
                 }
             };
@@ -961,6 +1034,7 @@ fn compose_relation(
                     left.sql, right.sql
                 ),
                 data_type,
+                collation,
             })
         }
         _ => unreachable!(),
@@ -1516,6 +1590,16 @@ fn join(tables: &[&Table], rng: &mut ChaCha8Rng) -> Option<String> {
     ))
 }
 
+/// True when SQLite prepares `sql` but fails while running it. A query that
+/// SQLite cannot prepare, such as one that reads a Turso-only view, returns
+/// false: SQLite then says nothing about whether the query can succeed.
+fn sqlite_fails_while_running(sqlite_conn: &rusqlite::Connection, sql: &str) -> bool {
+    if sqlite_conn.prepare(sql).is_err() {
+        return false;
+    }
+    DifferentialOracle::execute_sqlite(sqlite_conn, sql).is_error()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1588,6 +1672,7 @@ mod tests {
     #[test]
     fn check_views_passes_after_dml_and_catches_stale_definition() {
         let conn = open_turso_with_views("ivm-check-test.db");
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
         for sql in [
             "CREATE TABLE t(id INTEGER PRIMARY KEY, num INTEGER)",
             "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
@@ -1605,23 +1690,72 @@ mod tests {
             definition: "SELECT id, num FROM t WHERE num >= 20".into(),
         });
 
-        assert!(state.check_views(&conn).is_pass());
+        assert!(state.check_views(&conn, &sqlite).is_pass());
 
         // Maintenance must keep the view in sync through inserts and deletes.
         for sql in ["INSERT INTO t VALUES (4, 40)", "DELETE FROM t WHERE id = 2"] {
             assert!(!DifferentialOracle::execute_turso(&conn, sql).is_error());
         }
-        assert!(state.check_views(&conn).is_pass());
+        assert!(state.check_views(&conn, &sqlite).is_pass());
 
         // A deliberately wrong tracked definition must be reported: this
         // exercises the comparison itself.
         state.views[0].definition = "SELECT id, num FROM t WHERE num >= 40".into();
-        assert!(state.check_views(&conn).is_fail());
+        assert!(state.check_views(&conn, &sqlite).is_fail());
+    }
+
+    #[test]
+    fn check_views_skips_a_definition_that_fails_on_both_engines() {
+        let conn = open_turso_with_views("ivm-both-fail-test.db");
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
+        let definition = "SELECT k, COUNT(*), SUM(id), MAX(id) FROM t GROUP BY k";
+        let create_view = format!("CREATE MATERIALIZED VIEW v AS {definition}");
+        for sql in [
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER)",
+            "CREATE TABLE only_in_sqlite(x INTEGER)",
+            &create_view,
+            // The view adds the rows in insertion order and its sum never
+            // leaves the i64 range. The query adds them in id order, and
+            // -9223372036854775808 + -1 overflows.
+            "INSERT INTO t VALUES (1, 1)",
+            "INSERT INTO t VALUES (-9223372036854775808, 1)",
+            "INSERT INTO t VALUES (-1, 1)",
+        ] {
+            if !sql.contains("MATERIALIZED") {
+                sqlite.execute_batch(sql).unwrap();
+            }
+            if sql.contains("only_in_sqlite") {
+                continue;
+            }
+            assert!(
+                !DifferentialOracle::execute_turso(&conn, sql).is_error(),
+                "setup failed: {sql}"
+            );
+        }
+        assert!(DifferentialOracle::execute_turso(&conn, definition).is_error());
+        assert!(DifferentialOracle::execute_sqlite(&sqlite, definition).is_error());
+
+        let mut state = IvmState::new();
+        state.views.push(IvmView {
+            name: "v".into(),
+            definition: definition.into(),
+        });
+        assert!(state.check_views(&conn, &sqlite).is_pass());
+
+        // A definition that fails on Turso but runs on SQLite is a failure.
+        state.views[0].definition = "SELECT x FROM only_in_sqlite".into();
+        assert!(state.check_views(&conn, &sqlite).is_fail());
+
+        // A definition that SQLite cannot prepare says nothing about Turso's
+        // error, so it is a failure too.
+        state.views[0].definition = "SELECT x FROM missing_everywhere".into();
+        assert!(state.check_views(&conn, &sqlite).is_fail());
     }
 
     #[test]
     fn check_views_reports_every_exact_mismatch() {
         let conn = open_turso_with_views("ivm-exact-mismatch-test.db");
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
         for sql in [
             "CREATE TABLE t(x INTEGER)",
             "INSERT INTO t VALUES (1), (1)",
@@ -1656,7 +1790,7 @@ mod tests {
             },
         ]);
 
-        let OracleResult::Fail(failure) = state.check_views(&conn) else {
+        let OracleResult::Fail(failure) = state.check_views(&conn, &sqlite) else {
             panic!("exact mismatches unexpectedly passed");
         };
         for name in ["v_multiplicity", "v_null", "v_type", "v_arity"] {
@@ -1678,6 +1812,7 @@ mod tests {
     #[test]
     fn compositional_oracle_mutates_every_leaf() {
         let conn = open_turso_with_views("ivm-composition-test.db");
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
         let definition = "SELECT COUNT(*) FROM a JOIN b ON a.k = b.k \
                           UNION ALL SELECT COUNT(*) FROM c";
         for sql in [
@@ -1700,7 +1835,7 @@ mod tests {
             name: "v_composed".into(),
             definition: definition.into(),
         });
-        assert!(state.check_views(&conn).is_pass());
+        assert!(state.check_views(&conn, &sqlite).is_pass());
 
         for sql in [
             "INSERT INTO a VALUES (2, 20)",
@@ -1715,7 +1850,7 @@ mod tests {
                 "mutation failed: {sql}"
             );
             assert!(
-                state.check_views(&conn).is_pass(),
+                state.check_views(&conn, &sqlite).is_pass(),
                 "IVM diverged after mutating a composition leaf: {sql}"
             );
         }
@@ -1724,6 +1859,7 @@ mod tests {
     #[test]
     fn join_to_set_op_oracle_mutates_every_leaf() {
         let conn = open_turso_with_views("ivm-join-setop-test.db");
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
         let definition = "SELECT a.k FROM a JOIN b ON a.k = b.k UNION SELECT k FROM c";
         for sql in [
             "CREATE TABLE a(id INTEGER PRIMARY KEY, k INTEGER)",
@@ -1745,7 +1881,7 @@ mod tests {
             name: "v_join_setop".into(),
             definition: definition.into(),
         });
-        assert!(state.check_views(&conn).is_pass());
+        assert!(state.check_views(&conn, &sqlite).is_pass());
 
         for sql in [
             "INSERT INTO a VALUES (3, 40)",
@@ -1760,7 +1896,7 @@ mod tests {
                 "mutation failed: {sql}"
             );
             assert!(
-                state.check_views(&conn).is_pass(),
+                state.check_views(&conn, &sqlite).is_pass(),
                 "IVM diverged after mutating join -> set-op leaf: {sql}"
             );
         }
@@ -1769,6 +1905,7 @@ mod tests {
     #[test]
     fn set_op_to_aggregate_oracle_mutates_every_leaf() {
         let conn = open_turso_with_views("ivm-setop-aggregate-test.db");
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
         let definition = "SELECT value, COUNT(*), SUM(value) FROM (\
                           SELECT k AS value FROM a \
                           UNION SELECT k AS value FROM b) \
@@ -1791,7 +1928,7 @@ mod tests {
             name: "v_setop_aggregate".into(),
             definition: definition.into(),
         });
-        assert!(state.check_views(&conn).is_pass());
+        assert!(state.check_views(&conn, &sqlite).is_pass());
 
         for sql in [
             "INSERT INTO a VALUES (3, 30)",
@@ -1806,7 +1943,7 @@ mod tests {
                 "mutation failed: {sql}"
             );
             assert!(
-                state.check_views(&conn).is_pass(),
+                state.check_views(&conn, &sqlite).is_pass(),
                 "IVM diverged after mutating set-op -> aggregate leaf: {sql}"
             );
         }
@@ -1815,6 +1952,7 @@ mod tests {
     #[test]
     fn mixed_set_op_to_aggregate_oracle_mutates_every_leaf() {
         let conn = open_turso_with_views("ivm-mixed-setop-aggregate-test.db");
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
         let definition = "SELECT value, COUNT(*) FROM (\
                           SELECT k AS value FROM a \
                           UNION SELECT k AS value FROM b \
@@ -1840,7 +1978,7 @@ mod tests {
             name: "v_mixed_setop_aggregate".into(),
             definition: definition.into(),
         });
-        assert!(state.check_views(&conn).is_pass());
+        assert!(state.check_views(&conn, &sqlite).is_pass());
 
         for sql in [
             "UPDATE a SET k = 40 WHERE id = 1",
@@ -1855,7 +1993,7 @@ mod tests {
                 "mutation failed: {sql}"
             );
             assert!(
-                state.check_views(&conn).is_pass(),
+                state.check_views(&conn, &sqlite).is_pass(),
                 "IVM diverged after mutating mixed set-op -> aggregate leaf: {sql}"
             );
         }
@@ -1864,6 +2002,7 @@ mod tests {
     #[test]
     fn aggregate_to_set_op_oracle_mutates_every_leaf() {
         let conn = open_turso_with_views("ivm-aggregate-setop-test.db");
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
         let definition = "SELECT k, COUNT(*) AS n FROM a GROUP BY k \
                           UNION \
                           SELECT k, COUNT(*) AS n FROM b GROUP BY k";
@@ -1885,7 +2024,7 @@ mod tests {
             name: "v_aggregate_setop".into(),
             definition: definition.into(),
         });
-        assert!(state.check_views(&conn).is_pass());
+        assert!(state.check_views(&conn, &sqlite).is_pass());
 
         for sql in [
             "INSERT INTO a VALUES (4, 30)",
@@ -1900,7 +2039,7 @@ mod tests {
                 "mutation failed: {sql}"
             );
             assert!(
-                state.check_views(&conn).is_pass(),
+                state.check_views(&conn, &sqlite).is_pass(),
                 "IVM diverged after mutating aggregate -> set-op leaf: {sql}"
             );
         }
@@ -1909,6 +2048,7 @@ mod tests {
     #[test]
     fn arranged_input_to_join_oracle_mutates_every_leaf() {
         let conn = open_turso_with_views("ivm-arranged-join-input-test.db");
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
         let definition = "SELECT d.k, d.n, r.label FROM (\
                           SELECT k, COUNT(*) AS n FROM a GROUP BY k) AS d \
                           JOIN r ON d.k = r.k";
@@ -1930,7 +2070,7 @@ mod tests {
             name: "v_arranged_join".into(),
             definition: definition.into(),
         });
-        assert!(state.check_views(&conn).is_pass());
+        assert!(state.check_views(&conn, &sqlite).is_pass());
 
         for sql in [
             "INSERT INTO a VALUES (4, 30)",
@@ -1945,9 +2085,66 @@ mod tests {
                 "mutation failed: {sql}"
             );
             assert!(
-                state.check_views(&conn).is_pass(),
+                state.check_views(&conn, &sqlite).is_pass(),
                 "IVM diverged after mutating an arranged join-input leaf: {sql}"
             );
+        }
+    }
+
+    /// Composed views over the collation probe table must pass the view
+    /// check through every collation mutation. A composed view may choose a
+    /// value among equal values under NOCASE or RTRIM ('x' or 'x  ') and
+    /// then pass it through an operator whose reported collation is another
+    /// one (COALESCE, or a UNION ALL whose first arm reports BINARY). The
+    /// checker would then compare a legal choice exactly and fail.
+    #[test]
+    fn composed_views_over_collated_columns_pass_every_collation_mutation() {
+        let conn = open_turso_with_views("ivm-composed-collation-test.db");
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
+        let (create, insert) = collation_probe_bootstrap_sql();
+        for sql in create.iter().chain(&insert) {
+            assert!(
+                !DifferentialOracle::execute_turso(&conn, sql).is_error(),
+                "setup failed: {sql}"
+            );
+            sqlite.execute_batch(sql).unwrap();
+        }
+        let schema = crate::schema::SchemaIntrospector::from_sqlite(&sqlite).unwrap();
+        let tables: Vec<&Table> = schema.tables.iter().collect();
+
+        let mut state = IvmState::new();
+        for seed in 0..300 {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            let Some(relation) = compositional_definition(&tables, &mut rng, 3) else {
+                continue;
+            };
+            if !relation.sql.contains("nocase_key") && !relation.sql.contains("rtrim_key") {
+                continue;
+            }
+            let name = format!("v_composed_{seed}");
+            let create_view = format!("CREATE MATERIALIZED VIEW {name} AS {}", relation.sql);
+            if DifferentialOracle::execute_turso(&conn, &create_view).is_error() {
+                continue;
+            }
+            state.views.push(IvmView {
+                name,
+                definition: relation.sql,
+            });
+        }
+        assert!(state.views.len() > 20, "too few composed views to test");
+
+        let check = |after: &str| {
+            if let OracleResult::Fail(failure) = state.check_views(&conn, &sqlite) {
+                panic!("view check failed after {after}:\n{failure}");
+            }
+        };
+        check("creating the views");
+        for sql in COLLATION_MUTATIONS {
+            assert!(
+                !DifferentialOracle::execute_turso(&conn, sql).is_error(),
+                "mutation failed: {sql}"
+            );
+            check(sql);
         }
     }
 }

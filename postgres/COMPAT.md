@@ -42,6 +42,11 @@ a "... is not supported" error rather than running with different semantics.
 The few remaining cases that are accepted without their full meaning are
 called out as "silently ignored" in the notes of the tables below.
 
+ATTACH and DETACH are statements of the SQLite frontend. PostgreSQL has no
+such statements: its schemas are in one database. A PostgreSQL connection
+rejects them with SQLSTATE 0A000, in SQL and in the connection API, also when
+the experimental attach option is on.
+
 ## Core SQL baseline
 
 Basics not enumerated by the official feature matrix.
@@ -51,31 +56,33 @@ Basics not enumerated by the official feature matrix.
 | SELECT (projections, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT/OFFSET) | ✅ Supported | |
 | JOINs (INNER, LEFT, RIGHT, FULL, CROSS, NATURAL, USING) | ✅ Supported | |
 | UNION / UNION ALL / INTERSECT / EXCEPT | 🟡 Partial | Including ORDER BY/LIMIT on compounds; INTERSECT ALL / EXCEPT ALL, a set operation nested on the right (`A UNION B INTERSECT C`, `A EXCEPT (B UNION C)`) and ORDER BY/LIMIT/WITH on a parenthesized branch are rejected |
-| Subqueries (FROM, IN, EXISTS, scalar) | ✅ Supported | `= ANY(array)` and `<> ALL(array)` work, including bound text-array parameters; other ANY/ALL array operators are rejected; `ALL`/row comparison subqueries error; an EXISTS subquery may select no columns (`EXISTS (SELECT FROM t)`), but a SELECT with no columns anywhere else is rejected |
+| Subqueries (FROM, IN, EXISTS, scalar) | ✅ Supported | `= ANY(array)` and `<> ALL(array)` work, including bound text-array parameters; a string literal as the array is read as the array of the type of the value (`date_column = ANY('{2020-01-01}')`), when the type has arrays: for numeric and bpchar, which have none, the literal is read as text (bpchar) or the call fails with 0A000 (numeric); other ANY/ALL array operators are rejected; `ALL`/row comparison subqueries error; an EXISTS subquery may select no columns (`EXISTS (SELECT FROM t)`), but a SELECT with no columns anywhere else is rejected |
 | INSERT (column lists, multi-row VALUES, DEFAULT, DEFAULT VALUES, INSERT ... SELECT) | ✅ Supported | Without a column list, `INSERT ... SELECT *` must give a value for every column that is not generated; duplicate target columns, array-element/field targets, OVERRIDING USER VALUE and ON CONFLICT with DEFAULT VALUES are rejected |
 | UPDATE (incl. FROM clause) | ✅ Supported | Multi-column `SET (a,b) = (...)` not supported; duplicate assignments and array-element/field targets rejected |
 | DELETE | 🟡 Partial | `USING` clause rejected |
-| CREATE TABLE | ✅ Supported | PK, NOT NULL, UNIQUE, DEFAULT, CHECK, FK (with ON DELETE/UPDATE actions); IF NOT EXISTS; tables are created STRICT |
-| CREATE TABLE AS / SELECT INTO | ✅ Supported | Schema derived from the SELECT; WITH NO DATA supported (lowered to LIMIT 0, so errors in an overridden LIMIT go unreported); explicit column list rejected; INTO on the first leaf of a compound SELECT (legal in PG) rejected; TEMP, WITH (...), TABLESPACE, USING and ON COMMIT rejected; completes with `SELECT n` like PostgreSQL, though an IF NOT EXISTS skip tags `SELECT 0` instead of `CREATE TABLE AS` |
+| CREATE TABLE | ✅ Supported | PK, NOT NULL, UNIQUE, DEFAULT, CHECK, FK (with ON DELETE/UPDATE actions); a foreign key to a table or column that does not exist, a view, a sequence, an index, a system catalog, the same column twice, columns without a PRIMARY KEY or UNIQUE constraint, or a different number of columns than it has, is rejected as in PostgreSQL; a foreign key that names the columns of a UNIQUE constraint in another order than the constraint is rejected (0A000); IF NOT EXISTS; tables are created STRICT; the index of a UNIQUE constraint keeps NULLs first, where PostgreSQL keeps them last, so on a nullable column `ORDER BY` with the default NULL order sorts instead of reading the index |
+| CREATE TABLE AS / SELECT INTO | 🟡 Partial | Schema derived from the SELECT; a result column whose type converts values (timestamptz, timestamp, date, time, uuid, json, numeric, boolean, a comparison or other condition, inet, domains, now()), is rejected with 0A000 because the copy would be a plain column; a copy of a varchar(n), smallint or integer column keeps the values but not the length or range check; a column of a registered type that keeps its stored value (float4, float8, smallint, integer) is declared with the name of its type, so it is shown as that type and written as it is, but the new table is not STRICT, so a value written to it later is not rounded to single precision and an expression on it is typed as a plain REAL; WITH NO DATA supported (lowered to LIMIT 0, so errors in an overridden LIMIT go unreported); explicit column list rejected; INTO on the first leaf of a compound SELECT (legal in PG) rejected; TEMP, WITH (...), TABLESPACE, USING and ON COMMIT rejected; completes with `SELECT n` like PostgreSQL, though an IF NOT EXISTS skip tags `SELECT 0` instead of `CREATE TABLE AS` |
 | ALTER TABLE | 🟡 Partial | ADD/DROP COLUMN, RENAME TABLE/COLUMN, OWNER TO, ENABLE/DISABLE ROW LEVEL SECURITY work (RENAME TABLE, like CREATE INDEX, needs CREATE on the schema, which only a superuser has until GRANT exists); one subcommand per statement; ALTER COLUMN TYPE, IF [NOT] EXISTS (except for OWNER TO) and CASCADE rejected; SET/DROP DEFAULT, SET/DROP NOT NULL, ADD CONSTRAINT rejected |
 | ALTER TABLE/VIEW/MATERIALIZED VIEW/SEQUENCE/INDEX ... OWNER TO | 🟡 Partial | Changes the stored owner, which may then alter and drop the relation; a table's indexes and serial sequences move with it, ALTER INDEX changes nothing, and a serial column's sequence refuses its own OWNER TO (0A000); superuser-only for now, so an owner cannot transfer ownership |
-| CREATE INDEX | ✅ Supported | UNIQUE, multi-column, partial (WHERE), expression indexes, IF NOT EXISTS |
+| CREATE INDEX | ✅ Supported | UNIQUE, multi-column, partial (WHERE), expression indexes, IF NOT EXISTS; NULLS FIRST/LAST, and without it NULLs are last for ASC and first for DESC, as in PostgreSQL; an index that an earlier version created without NULLS FIRST/LAST keeps NULLs first for ASC and last for DESC until it is dropped and created again. An omitted name avoids every relation name in the table's schema, including constraint indexes. An index expression or a WHERE clause that uses `->` or `->>` fails with `0A000` |
 | CREATE VIEW | ✅ Supported | A table named without a schema is bound to the schema it is found in when the view is created, so the view keeps reading it when `search_path` changes; column aliases supported when they name every select-list column; TEMP, UNLOGGED, OR REPLACE, WITH (options) and WITH CHECK OPTION rejected |
-| COMMENT ON | 🟡 Partial | Stored in `pg_description` for tables, views, materialized views, indexes, sequences, table columns and schemas. Any other kind of object, a column of a view, a catalog relation such as `pg_class`, and the index of a PRIMARY KEY or UNIQUE constraint, is rejected with 0A000 |
+| COMMENT ON | 🟡 Partial | Stored in `pg_description` for tables, views, materialized views, indexes, sequences, table columns and schemas. Any other kind of object, a column of a view, a catalog relation such as `pg_class`, the index of a PRIMARY KEY or UNIQUE constraint, and a built-in object such as the schema `public`, is rejected with 0A000 |
 | CREATE SCHEMA / DROP SCHEMA | ✅ Supported | A schema is stored in the main database under an id; its objects are stored under names that start with `__turso_ns<id>_`, which no user object may be named; an object qualified with `main` or `temp` is an error, since PostgreSQL has no such schemas; `public` is a schema like any other, created when a new database is made, and once dropped it stays dropped until CREATE SCHEMA public; DROP ... CASCADE; AUTHORIZATION rejected; CREATE TABLE without a schema creates the table in the first schema of `search_path` that exists; CREATE SCHEMA can contain CREATE TABLE, VIEW, INDEX and SEQUENCE statements, which create their objects in the new schema, but not inside a transaction block. Databases with schemas in `turso-postgres-schema-*.db` files from earlier versions are not supported; their schemas must be recreated. A database made by an earlier version, whose tables are in no schema, is refused when a session connects. |
 | ALTER SEQUENCE | 🟡 Partial | OWNED BY { table.column \| NONE } works, which is how a serial column's sequence belongs to its table; the other options are rejected |
 | CREATE SEQUENCE / nextval / currval / setval | ✅ Supported | START, INCREMENT, MIN/MAXVALUE, CYCLE; AS smallint/integer/bigint bounds the range; CACHE 1 accepted, a larger CACHE rejected (Turso does not cache sequence values); OWNED BY a column, TEMP and other options rejected; pg_sequences view; pg_sequence exposes the parameters of the sequences of every schema (bigint, cache 1); pg_class lists the sequences of every schema with relkind S (sequence dumps remain incomplete); a sequence named without a schema is looked up through `search_path`, and a column default, CHECK constraint, view or policy binds it to the schema it is in when the table, column, view or policy is created; a serial column's sequence is created in the table's schema |
 | Identity columns (GENERATED ALWAYS / BY DEFAULT AS IDENTITY) | ✅ Supported | smallint, integer and bigint columns; the column is NOT NULL and gets its values from a sequence named `<table>_<column>_seq`, which takes the options of CREATE SEQUENCE (START WITH, INCREMENT BY, MINVALUE, MAXVALUE, CYCLE) and is bounded by the range of the column type; GENERATED ALWAYS rejects a value other than DEFAULT in INSERT, UPDATE and ON CONFLICT DO UPDATE with SQLSTATE 428C9, while COPY FROM and INSERT ... OVERRIDING SYSTEM VALUE write the values they are given; another column type (22023) and a DEFAULT on an identity column (42601) are rejected; OVERRIDING USER VALUE is rejected; ALTER SEQUENCE ... OWNED BY on its sequence is rejected (0A000) |
-| CREATE DOMAIN | ✅ Supported | Base type + DEFAULT, NOT NULL, CHECK constraints enforced; array base types, type modifiers and non-binary COLLATE rejected |
-| CREATE TYPE ... AS ENUM | ✅ Supported | Values validated on write; other CREATE TYPE forms unsupported |
+| CREATE DOMAIN | ✅ Supported | Base type + DEFAULT, NOT NULL, CHECK constraints enforced; array base types, type modifiers and non-binary COLLATE rejected; DROP TYPE drops a domain, as in PostgreSQL; DROP TYPE and DROP DOMAIN on an array type such as `d[]` or with a type modifier such as `d(5)` are rejected (0A000) |
+| CREATE TYPE ... AS ENUM | ✅ Supported | A column stores an id for each label, so values sort and compare in the order the labels were declared, in ORDER BY, comparisons, min, max, GROUP BY, DISTINCT, joins and indexes. Values validated on write. Other CREATE TYPE forms unsupported. An enum type is in `public` only (CREATE TYPE in another schema fails with 0A000) |
+| ALTER TYPE ... ADD VALUE, RENAME VALUE | 🟡 Partial | ADD VALUE [IF NOT EXISTS] ... [BEFORE \| AFTER ...] and RENAME VALUE change the labels without rewriting rows; indexes stay in order. ADD VALUE fails inside a transaction block with 25001, where PostgreSQL 12 and later accept it and fail with 55P04 when the new label is used before the commit. RENAME VALUE is refused with 0A000 when a default, CHECK constraint, view, trigger or index WHERE clause names the label, when an expression index or a generated column is on a table that has a column of the type or casts to it, when the default or a CHECK constraint of an array column of the type names the label, and for the empty label. ALTER TYPE ADD VALUE BEFORE or AFTER an empty label is refused with 0A000. Other ALTER TYPE forms are unsupported |
+| `pg_enum` | 🟡 Partial | One row for each label, in a stored table of the database. `enumsortorder` is the position of the label, where PostgreSQL gives a label that is added in the middle a fraction. The oid of a label is its key and the id that a column stores for it: the next rowid of the table when the label is created, so it never changes and a rolled back statement does not give its oid again. The oids of labels and the oids of relations come from different tables, so a label and a relation can have one oid. `enum_range`, `enum_first` and `enum_last` do not exist |
 | DROP TABLE / DROP COLUMN / DROP SEQUENCE and sequences | 🟡 Partial | DROP TABLE drops the sequences the table owns and DROP COLUMN drops the sequences the column owns (a serial column, or `ALTER SEQUENCE ... OWNED BY table.column`); each of them, and DROP SEQUENCE, is refused with 2BP01 when a column default, CHECK constraint, view, trigger or policy that is not dropped with it still calls the sequence. DROP SCHEMA ... CASCADE is rejected when an object of another schema uses a sequence of the schema, where PostgreSQL drops that object |
 | DROP TABLE / DROP VIEW [, ...] [CASCADE] | 🟡 Partial | Without CASCADE, refused with 2BP01 when a view reads the relation, with the views that read it, directly or through other views, in DETAIL, and PostgreSQL's HINT. CASCADE drops those views too, of every schema, as does DROP SCHEMA ... CASCADE. Several relations can be named; all are dropped or none. No NOTICE names what CASCADE dropped. CASCADE is rejected with 0A000 when an object that is not a view depends on what it drops, such as a column default that calls a sequence of the table, where PostgreSQL drops the default. A role that is not a superuser needs to own the views that CASCADE drops, where PostgreSQL needs it to own only the relations it names. A table that a foreign key of another table references is still dropped, where PostgreSQL refuses without CASCADE, because foreign keys are not enforced |
 | TRUNCATE | 🟡 Partial | Lowered to DELETE of one table; several tables, CASCADE and RESTART IDENTITY rejected |
 | BEGIN / COMMIT / ROLLBACK | ✅ Supported | Every transaction is snapshot isolation, i.e. REPEATABLE READ; `ISOLATION LEVEL REPEATABLE READ` is accepted, every other level, DEFERRABLE and AND CHAIN are rejected. READ ONLY and READ WRITE are enforced, on BEGIN and on SET TRANSACTION; switching a READ ONLY transaction to READ WRITE after its first query is rejected with SQLSTATE 25001 like PostgreSQL. A statement error aborts the transaction but keeps its savepoints, so ROLLBACK TO recovers it; a failed COMMIT rolls the transaction back and returns the connection to idle |
 | LOCK TABLE | 🟡 Partial | ACCESS SHARE without NOWAIT is accepted as a no-op inside a transaction for pg_dump compatibility; table names are not checked, no locks are acquired, and no read snapshot is started; other modes are rejected |
-| Casts (`expr::type`, CAST) | ✅ Supported | Also `int4(x)`-style cast functions |
+| Casts (`expr::type`, CAST) | 🟡 Partial | Also `int4(x)`-style cast functions. Casts to and from int2, int4, int8, float4, float8, bool and text follow `pg_cast`, which lists them: a pair PostgreSQL has no cast for fails with 42846. The same holds for uuid, which has no row in `pg_cast` because its casts go through text: text to uuid is an explicit cast that reads the text as `uuid_in` does, and fails with 22P02 when it is not a UUID, and uuid to text is an assignment cast. A value written to a column by INSERT, UPDATE, ON CONFLICT DO UPDATE, a default or a stored generated column is converted to the column type as an assignment cast, and fails with 42804 when PostgreSQL has no assignment cast. CREATE TABLE and ALTER TABLE ADD COLUMN refuse a column default with no assignment cast to the column type, with 42804 and PostgreSQL's message, which names a real or numeric column as double precision. ADD COLUMN writes a default of another type, converted, into the rows that exist. A value is converted before NOT NULL is checked. Floats round to an integer half to even. A numeric literal and a numeric with a type modifier round half away from zero, as in PostgreSQL. A numeric, with or without a type modifier, rounds half away from zero when it is cast to an integer, and NaN and infinity fail with 0A000. The range of the target is checked. A float8 cast or written to text is in PostgreSQL's form, such as `3` and `1e+20`. regclass casts from text by looking the name up as PostgreSQL does (schema, search path, quoting, digits as an oid) and to text by printing the name, with `42P01` for a relation that does not exist. It finds the relations that `pg_class` lists (tables, views, sequences and indexes under the name `pg_class` gives them, and the catalogs) and the other PostgreSQL catalog tables by their PostgreSQL oid. A catalog view that `pg_class` does not list does not exist here, so its name fails with `42P01`. A regclass column prints the name in a result and in COPY, as PostgreSQL does, and the binary format sends the oid; a binary regclass parameter is refused with 0A000. `regclass[]`, `regtype[]` and a column of another reg type are still integers, and so is a regclass or regtype that goes through an expression such as `min`, `max`, `CASE`, `||`, `concat`, `format` or an array constructor: the engine, not PostgreSQL's rules, gives the expression its type, so it can print the number where PostgreSQL prints the name (`||`, `concat`, `format`, arrays) or the name where PostgreSQL prints the oid (`min`, `max`). A regclass constant that a view, a default, a check, an index, a policy or a materialized view stores is read as the oid of its relation when the statement runs, as in PostgreSQL, so renaming the relation does not break it and a name with no relation fails the statement with `42P01`; a regtype constant is read as the oid of its type in the same way, and fails with `42704`. This covers a string constant cast to regclass or regtype and a string default of a regclass or regtype column, and not a name that reaches regclass another way, such as the argument of `nextval`. A constant that names the table the same statement creates keeps its name, because the table has no oid yet. The object keeps no dependency on the relation, so `DROP TABLE` of that relation is not refused, and the oid then prints as a number. For the same reason pg_dump does not order a table before the table that its default names, so such a dump may not restore. A domain over regclass does not read or print relation names yet: a string default or a text value of the domain fails, and its values print as numbers. A quoted schema name in a regclass matches without regard to case. regtype casts from text by reading a type name as a statement writes it (`int`, `character varying`, `public.t`, `int4[]`, `_int4`, quoting, digits as an oid) and to text by printing the name as `format_type` does, `-` for 0 and the number for an oid that no type has; a type modifier that the type takes is read and dropped, a modifier on a type that takes none fails with `42601`, and a name of no type fails with `42704`. It finds the built-in types that have a `pg_type` row, their arrays, and the enum and domain types of CREATE TYPE and CREATE DOMAIN, whose oid is the one `pg_type` shows: a hash of the name, so two names can share one, and the type is taken to be in `public`. The row type of a relation, the array of an enum or a domain, and a type with no `pg_type` row, such as timetz, fail with 0A000. A regtype column prints the name in a result and in COPY, and the binary format sends the oid, as for regclass; a binary regtype parameter is refused with 0A000. regtype takes the operators of oid, so it is compared with an oid, and with a regclass as oids. The casts of inet, cidr, the reg types other than regclass and regtype, arrays and domains are not in `pg_cast` yet: the engine decides them by its own rules, which accept some casts PostgreSQL refuses (`types/cast-matrix.sqltest` has a gap test for each). A cast of another built-in type, such as point or xid, fails with 0A000. An index on a bytea column serves `=` and a range with a literal or a cast to bytea, as an index on a uuid or date column does with a cast to its type. Bytea is a registered type: a text literal is read as bytea input, bytea casts to text as hex, and smallint, integer and bigint cast to and from bytea as their big-endian bytes (explicit casts, as in PostgreSQL 17 and later). A cast of an integer to bytea takes the width of its type, which tursopg knows for a column, a cast, an operator result and a literal that fits in 32 bits. For a literal that does not fit (`4294967296::bytea`) it fails with 0A000, and for the result of a function (`count(*)::bytea`) it fails too. Cast the integer first, as `count(*)::bigint::bytea`. Numeric is a registered type, with and without a type modifier. A decimal constant such as `1.50` is a numeric and keeps its digits. A float4 casts to it with 6 digits and a float8 with 15, and a numeric has no negative zero. `numeric[]` is refused with 0A000. Not covered: the `castfunc` of a `pg_cast` row that is not one of the six of bytea, which is 0; implicit casts in expressions (operator and function arguments, CASE, UNION). The casts between date, timestamp and timestamptz, and from and to text, follow `pg_cast`: date to timestamp and timestamptz and timestamp to timestamptz are implicit, the others assignment casts. A time reads text as `time_in` does, and a timestamp or timestamptz casts to it as an assignment cast, which gives NULL for an infinite one; an interval casts to it as an assignment cast, which keeps the part below one day, and it casts to an interval implicitly. Its casts to and from timetz are missing, because that type is. |
 | Parameters (`$1`, `$2`, ...) | 🟡 Partial | Work through the extended wire protocol; text-format values only |
-| Operators: `\|\|`, `%`, bitwise, LIKE/ILIKE [ESCAPE], SIMILAR TO [ESCAPE], `~`/`~*`/`!~`/`!~*`, IS [NOT] DISTINCT FROM, BETWEEN | ✅ Supported | BETWEEN SYMMETRIC is rejected. Regex operators lower to REGEXP; `~*`/`!~*` add the `(?i)` flag. SIMILAR TO converts its pattern to a regex the way `similar_to_escape()` does. LIKE is case-sensitive with `\` as the default escape; ILIKE applies LOWER() to both sides, then matches like LIKE. In CREATE INDEX, LIKE and ILIKE need a string-literal pattern without ESCAPE, and SIMILAR TO needs a string-literal pattern and ESCAPE |
+| Operators: `\|\|`, `%`, bitwise, LIKE/ILIKE [ESCAPE], SIMILAR TO [ESCAPE], `~`/`~*`/`!~`/`!~*`, IS [NOT] DISTINCT FROM, BETWEEN | ✅ Supported | BETWEEN SYMMETRIC is rejected. Regex operators lower to REGEXP; `~*`/`!~*` add the `(?i)` flag. SIMILAR TO converts its pattern to a regex the way `similar_to_escape()` does. LIKE is case-sensitive with `\` as the default escape; ILIKE is the operator `~~*`: the translator writes a call of `~~*`, the dialect checks its operands against `pg_operator` as it does for `~~`, and the function lowers both sides and matches like LIKE, with the spaces of a char(n) kept. LIKE and ILIKE in CREATE INDEX are the same operator as in a query, so a partial index with a LIKE predicate serves a query with the same LIKE. A LIKE with ESCAPE in an index fails with 0A000, and SIMILAR TO there needs a string-literal pattern and ESCAPE. The operators of arrays and `jsonb || x` are chosen from the rows of `pg_operator` that take the pseudo-types `anyarray`, `anycompatible` and `anycompatiblearray`: `text[] || varchar[]`, `text[] || text` and `text || text[]` work, `text[] || integer` and `integer[] = bigint[]` fail with 42883, and a string literal next to an array is read as an array literal, so `text[] || 'x'` fails as in PostgreSQL (with 23000 and not 22P02: see `gaps/array-concatenation.sqltest`); `jsonb || "char"` writes the jsonb as text, and `jsonb || jsonb` still concatenates the text (see `gaps/operators-functions.sqltest`). A comparison, an arithmetic or a bit operator, and `||` next to a bytea, fails with 42883 when `pg_operator` has no row for operands of these kinds of types: see `pg_operator` in the Backend section. A string literal next to a bytea is read as bytea, so `bytea_column || '\x01'` joins bytes, except in a generated column and a DEFAULT, which do not run through the binding pass that reads it: a comparison of a bytea with a bare string literal there fails with 0A000, so write `'...'::bytea`, and a CHECK with one fails at CREATE TABLE. A parameter with no declared type next to a bytea is bound as text and compares false: declare it bytea or write `$1::bytea`, and `bytea_column LIKE '\x61%'` matches bytes. `@>` and `<@` next to a bytea fail with 42883, but `&&` does not: the translator lowers `&&` to `array_overlap()` before the types are known, so `bytea && bytea` runs (`types/bytea.sqltest` has a gap test). LIKE is the operator `~~`: the dialect chooses `bytealike` for a bytea operand and `textlike` for every other, and the translator no longer turns a literal pattern into GLOB. A bytea LIKE with a literal pattern in an index predicate fails, since the predicate is compiled without the step that reads the pattern as bytea |
 | Dollar-quoted strings, escape strings (`E'...'`), bit/hex string literals | ✅ Supported | |
 | generate_series | ✅ Supported | In FROM and with joins; table aliases name the output column (`AS g` gives `g`), explicit column aliases take precedence (`AS g(x)` gives `x`), and without an alias the column is named `generate_series`; qualified and unqualified calls resolve even with an empty search_path |
 | pg_catalog emulation | 🟡 Partial | See Backend section |
@@ -84,25 +91,103 @@ Basics not enumerated by the official feature matrix.
 ## Backend
 
 The pg_catalog tables emulated (live, reflecting real schema): `pg_class`,
-`pg_namespace`, `pg_attribute`, `pg_type` (builtin + array + enum types),
-`pg_index`, `pg_constraint`, `pg_attrdef`, `pg_tables`, `pg_sequence`, `pg_sequences`,
+`pg_namespace`, `pg_attribute`, `pg_type` (the built-in types that tursopg supports, with the values of PostgreSQL 18, the array of each, and the enum and domain types of the schema; a type without a row is not supported),
+`pg_enum`, `pg_index`, `pg_constraint`, `pg_attrdef`, `pg_tables`, `pg_sequence`, `pg_sequences`,
 `pg_database`, `pg_roles` (built-in `postgres` superuser and `pg_database_owner`, and roles from `CREATE ROLE`), `pg_auth_members` (memberships from `GRANT role TO role`), `pg_proc`, `pg_am`,
 `pg_policy` (row-level security policies, with `polqual` and `polwithcheck`
 as the text `pg_get_expr` prints), `pg_policies`, plus `pg_input_error_info`. Present but
-always empty: `pg_trigger`, `pg_statistic_ext`, `pg_inherits`, `pg_rewrite`,
+always empty: `pg_trigger`, `pg_statistic_ext`, `pg_inherits`,
 `pg_foreign_table`, `pg_partitioned_table`, `pg_collation`,
 `pg_publication*`, `pg_seclabels` (security labels are not supported).
-`pg_description` is a stored table. It has the comments that `COMMENT ON`
-stored, and the default `standard public schema` comment for `public`, so
-pg_dump does not emit a command to clear that comment on restore. Dropping a
-relation, a column or a schema deletes its comments. The public schema reports
+`pg_class` is a virtual table with all 34 PostgreSQL 18 columns and a hidden
+`tableoid`. It combines user relation rows from a private physical table with
+built-in catalog rows from the running binary. DDL updates the physical rows
+in the same transaction, and schema loading rejects missing or orphaned user
+identities. Column counts, check counts, index presence and ACL display text
+are derived from the current schema and roles instead of stored a second time.
+Changes to built-in catalog definitions do not require file updates.
+Views report zero pages and an unknown row estimate (`reltuples = -1`). Stored
+relations report initial estimates; collected PostgreSQL planner statistics are
+not implemented.
+Catalog indexes are not implemented, so built-in catalogs report
+`relhasindex = false`; PostgreSQL reports true for its indexed catalogs.
+`pg_description` has the 3,675 built-in comments of PostgreSQL 18 and the
+comments that `COMMENT ON` stored. The built-in comments come from the running
+binary and are not stored in the database file, so a newer binary shows its own
+built-in comments. One of them is the `standard public schema` comment of
+`public`, so pg_dump does not emit a command to clear that comment on restore.
+`COMMENT ON` a built-in object, such as the schema `public`, is rejected with
+0A000, so a built-in comment cannot be changed or removed. A built-in comment names its object by the
+oid of PostgreSQL, and `pg_proc` has other oids, so `obj_description(oid)`
+without a catalog name can return the built-in comment of another object.
+The catalog does not have the comments that PostgreSQL's `initdb` adds after
+`postgres.bki`, such as those of the system views. Dropping a relation, a
+column or a schema deletes its comments. The public schema reports
 `pg_database_owner` as its owner, with CREATE and USAGE for that role and USAGE
 for PUBLIC. These are catalog defaults; role management is not implemented.
 `pg_depend` has the rows of each view's `_RETURN` rule: the rule is part of
 the view, and depends on each table and view that the view reads, as whole
-relations and not column by column. The rule is not in `pg_rewrite` and the
-view is not in `pg_class`. DROP reads these rows to find the views that depend
+relations and not column by column. The rule is in `pg_rewrite` and the
+view is in `pg_class` with `relhasrules` set. The rule action is SQL text,
+not a PostgreSQL query tree. DROP reads these rows to find the views that depend
 on what it drops.
+`pg_operator` has the rows of PostgreSQL 18, with PostgreSQL's oids, for the
+operators `=`, `<>`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*`, `/`, `%`, `&`, `|`,
+`<<`, `>>`, `~`, `!~`, `~*`, `!~*` and `||` whose operand and result types are
+all among boolean, smallint, integer, bigint, real, double precision, numeric,
+text, bytea, date, time, timestamp, timestamptz, interval and uuid, and for the six comparisons
+of jsonb, macaddr and macaddr8, and for the operators of inet except `<<=` and `>>=`: 369 of PostgreSQL's 799 rows. It
+leaves out every other operator of jsonb, `<<=` and `>>=` of inet, every operator of another type, such as
+json and the array types, and every other
+operator name, such as `^` and `@`, and `~~` and `!~~` of any type but text and bytea. `oprcode`, `oprrest` and `oprjoin`
+are 0, because `pg_proc` does not have PostgreSQL's functions under their oids.
+`pg_proc` has the rows of PostgreSQL 18, with PostgreSQL's oids, for 95 functions:
+the aggregates `count`, `sum`, `avg`, `min`, `max`, `stddev` and `string_agg` over
+the number, text, bytea, date, timestamp and timestamptz types that tursopg
+accepts, `abs` for the six number types, and `now`, `quote_ident`,
+`format_type`, `pg_get_constraintdef` and `pg_is_in_recovery`, and the functions of bytea: `byteacat`,
+`bytealike`, `byteanlike` and the casts `bytea(int2)`, `bytea(int4)`, `bytea(int8)`, `int2(bytea)`, `int4(bytea)` and
+`int8(bytea)`, and the functions of inet: `host`, `text`, `abbrev`, `masklen`, `family`, `broadcast`, `network`, `netmask`, `hostmask`, `set_masklen`, `cidr`, `inet_merge`, `inet_same_family` and the functions of its operators. It does not list
+the other functions of PostgreSQL, and it does not list any function that
+only tursopg has.
+A comparison (also of BETWEEN, an IN list, `IN (SELECT ...)`, `CASE x WHEN`,
+NULLIF and each pair of two row values), an arithmetic operator or a
+bit operator is refused with 42883 (`operator does not exist`) when no row of
+that name has operand types of the same type category (`pg_type.typcategory`)
+as the operands: `text_column = 1`, `timestamptz_column > 5`, `true = 1`,
+`-date_column`. A string literal or a parameter fits any type. A CASE, a COALESCE,
+a column of a VALUES list or an array whose values are string literals is
+text, as in PostgreSQL. A scalar subquery has no type yet when the operator is
+chosen, so it fits any type too. The arithmetic and bit operators
+with a numeric that has a precision such as `numeric(10, 2)` are not
+decided by `pg_operator` but by the operator list of the engine, which fails
+with 42883 too; its message names the engine's type (`numeric % real` where
+PostgreSQL says `numeric % double precision`). Every comparison is decided by
+`pg_operator`. Still different
+from PostgreSQL, because the implicit casts of `pg_cast` are not used: two
+operands of the same category always pass, so `1.5::float8 % 2` and `5 & 1.0`
+run where PostgreSQL has no such operator. A value of type text may be a
+uuid, json or jsonb value that a cast or a function returned, so only
+the comparisons of text are checked: `text_column + 1` runs, and
+`uuid_column = text_column` is compared. An operand of a type without rows
+(arrays, domains over them) is not
+checked. For a json or jsonb operand only the comparisons are checked: `jsonb_column = 1` and
+`json_column -> 'a' < 1` fail with 42883, and so does `json_column = json_column`,
+because PostgreSQL has no comparison of json. Neither is an operand that is a subquery, or that reads a column of
+a subquery, a CTE, a view or a catalog table, unless the column has one of the
+types boolean, smallint, bigint, numeric, varchar, date, timestamp,
+timestamptz or uuid: `text_column = (SELECT 1)` is compared. A string literal next to a value of a number type is read as that type when
+`pg_operator` has the operator for two operands of the type: `1 = '1'` is
+true, and `1 = 'a'`, `'a' + 1` and `int_column IN (1, 'x')` fail with 22P02. The values of an IN list that
+read no column are given one type together with the left side, as PostgreSQL
+does with `select_common_type`: `1 IN ('1.5', 1.5)` reads `'1.5'` as a
+numeric and is false, while `1 IN ('1.5', 2)` fails with 22P02. A value that
+reads a column is compared with the left side alone. The implicit casts of that choice are the
+rows of `pg_cast` between the types that `pg_operator` has rows for, written
+in the frontend.
+A literal next to a numeric that the engine stores as a double, and that a double does not keep exactly (`n = '9007199254740993'`), fails with 0A000, where PostgreSQL compares all the digits of a numeric. Still different from PostgreSQL: a literal next to an integer that has no registered type, such as an integer written in the statement or the result of a function, is checked
+against the range of bigint, a literal that is NaN, an infinity or a numeric past the range
+of a double next to a numeric is compared as text, `x IS DISTINCT FROM y` does not choose an operator unless an operand is a string literal, and `-'1'` is -1 where PostgreSQL fails with 42725.
 `pg_statistic_ext` exposes the hidden system column
 `tableoid` for pg_dump discovery. `pg_trigger` exposes `tgparentid` for
 parent-trigger lookup and hidden `tableoid` during dump discovery.
@@ -118,9 +203,43 @@ column defaults in `pg_attrdef.adbin`, as PostgreSQL does for the forms the
 manual lists under `CREATE POLICY`, and return TursoPG's stored SQL for
 other forms; relation oid and pretty printing do not change the output),
 `pg_get_userbyid`, `pg_*_is_visible`, `pg_encoding_to_char`,
-`pg_input_is_valid`, `to_char` (numeric; other argument types fail with
+Casting a value of date, time, timestamp, timestamptz, json or an
+enum to a type that does not read text fails with 42846. A number cast to, or stored in a column of, one of these types other
+than json and the date and time types is read as its text: `20200101::inet` gives the address,
+where PostgreSQL refuses it, while `20200101::date` fails with 42846 and storing 20200101
+in a date column with 42804. TursoPG binds a parameter sent
+without a type as a number when its text is one, so refusing numbers would
+refuse such parameters too. The casts of
+json and jsonb follow `pg_cast`: `1::json` and `1::jsonb` fail with 42846, and
+a number stored in a json or jsonb column fails with 42804. `date::json` and
+`date::jsonb` fail with 42846. A jsonb value
+may be cast to a number: `'1'::jsonb::int`, `::bigint`, `::numeric`, `::float8`.
+A smallint, integer or bigint column refuses a value outside its range with
+22003, also when the column is the primary key. An error that names the type
+of an integer value may say `int4`, where PostgreSQL says `integer`. Text that is not an integer and
+a decimal written to such a column fail with 23000, where PostgreSQL fails with
+22P02 for the text and rounds the decimal. A cast to one of these types reads
+text as PostgreSQL does (white space around the number, a sign, `0x`, `0o` and
+`0b`, `_` between digits; 22P02 for other text, 22003 outside the range) and
+rounds a decimal half away from zero. A float8 is rounded the same way, where
+PostgreSQL rounds it half to even. `+ - * / % & | << >>`, `-x` and `~x` on
+these types run the function of their `pg_operator` row (`int4pl`, `int48mul`
+and the others): the result has the wider type of the operands and fails with
+22003 outside its range, and division by zero fails with 22012. An integer
+written in the statement and the result of a function have no registered type:
+next to a smallint, integer or bigint they count as an integer, or as a bigint
+when the value is outside the range of integer, and two of them are added as
+64-bit integers, so `2147483647 + 1` gives 2147483648 where PostgreSQL fails.
+`pg_input_is_valid`, `to_char` (numeric; NaN and other argument types fail with
 0A000), `now`/`clock_timestamp`/
 `transaction_timestamp`/`statement_timestamp`. `to_timestamp` fails with 0A000.
+`date_trunc(text, timestamp)`, `date_trunc(text, timestamptz)` and `date_trunc(text, interval)` (a date is cast to timestamptz and a time to interval) for the units
+microseconds, milliseconds, second, minute, hour, day, week, month, quarter,
+year, decade, century and millennium, with every spelling in PostgreSQL's units
+table; the result has the type of the second argument, or its base type for a
+domain over timestamp or timestamptz. An unknown unit fails
+with 22023. The units `timezone`, `timezone_h` and `timezone_m`, the
+three-argument form with a time zone fail with 0A000, and so does the `week` of an interval, as in PostgreSQL. An untyped literal as the second argument is ambiguous (42725), and another type finds no function (42883).
 Session information functions: `version()`, `current_database()` /
 `current_catalog`, `current_schema` (call, bare-keyword, and FROM-position
 forms; the first schema of `search_path` that exists), `current_schemas(boolean)`
@@ -128,6 +247,8 @@ forms; the first schema of `search_path` that exists), `current_schemas(boolean)
 `obj_description()`/`col_description()` read `pg_description`; `obj_description()`
 knows the catalogs `pg_class` and `pg_namespace` and returns NULL for any other.
 A call of either in a column DEFAULT, a CHECK constraint or an index, or with an aggregate or window function in an argument, is rejected with 0A000.
+`pg_table_is_visible(oid)` checks the current search path and name shadowing,
+including the implicit position of `pg_catalog`, and returns NULL for an unknown OID.
 DML against pg_catalog is rejected. `pg_typeof` is not
 implemented.
 Configuration settings functions: `set_config()` and `current_setting()`,
@@ -156,49 +277,162 @@ fails undoes its own changes.
 | pg_stat_io - I/O metrics view | ❌ Not supported | |
 | pg_wait_events system view | ❌ Not supported | |
 | Server statistics in shared memory | ❌ Not supported | |
-| SQL-standard information schema | ❌ Not supported | Only an `information_schema` row in pg_namespace; no views |
+| SQL-standard information schema | 🟡 Partial | `information_schema.schemata`, `tables` and `columns`, with PostgreSQL's column names. `tables` and `columns` list the tables and views of the user schemas, not those of `pg_catalog` or `information_schema`, and do not filter rows by privilege. A view is reported as not insertable into and not updatable, because a write to a view fails here. `column_default` is the text that `pg_get_expr` gives for the default, so a serial default prints in the engine's form. `identity_start`, `identity_increment`, `identity_maximum`, `identity_minimum` and the `character_set_*`, `collation_*`, `interval_*` and `scope_*` columns are NULL. A column of a view has no length, precision or array type, because the schema of a view keeps none. A `varchar` without a length, a `numeric` without a precision and a `real` report the type of the engine (`text`, `double precision`). `ordinal_position` is the position of the column among the columns that remain, so it moves down after `ALTER TABLE ... DROP COLUMN`, where PostgreSQL keeps a gap. The other views of the standard are not supported |
 | Support for anonymous shared memory | ❌ Not supported | |
 | XML, JSON and YAML output for EXPLAIN | ❌ Not supported | |
 
 ## Data Types, Functions, & Operators
 
-Type mapping: serial/smallserial/bigserial (and serial2/4/8) become
-`INTEGER NOT NULL DEFAULT nextval(...)` with an implicit sequence named
-`<table>_<column>_seq`, or, when a relation of the schema has that name,
-the first of `<table>_<column>_seq1`, `..._seq2`, ... that none has. boolean,
-smallint, bigint, uuid, timestamp[tz], bytea, json, jsonb, inet,
-cidr, macaddr, macaddr8 map to Turso custom types. varchar(n) and
+Type mapping: serial, smallserial and bigserial (and serial2/4/8) become
+`int4`, `smallint` and `bigint` with `NOT NULL DEFAULT nextval(...)` and an
+implicit sequence named `<table>_<column>_seq`, or, when a relation of the
+schema has that name, the first of `<table>_<column>_seq1`, `..._seq2`, ...
+that none has. A primary key of one smallint, integer or bigint column is the
+rowid of its table and has no index of its own. boolean, smallint, integer, bigint, uuid, date, time, timestamp[tz], bytea, json, jsonb, inet,
+cidr, macaddr, macaddr8 map to Turso custom types. varchar(n), char(n) and
 numeric(p,s) keep their type modifiers; type modifiers on any other type,
-including char(n), timestamp(p) and bit(n), are rejected. xml, tsvector/tsquery,
+including time(p), timestamp(p) and bit(n), are rejected. xml, tsvector/tsquery,
 bit/varbit, geometric types degrade to TEXT; money to REAL; OID/reg* types to
 INTEGER. Unknown type names pass through as custom types.
 
-date, time, timetz and interval, and arrays of every date and time type
-(`timestamp[]` and `timestamptz[]` included), are rejected as not supported
-(0A000) in column types, casts, typed literals and domains. So are
-`CURRENT_DATE`, `CURRENT_TIME`, `LOCALTIME` and the built-in functions that
-return date, time, timetz or interval, such as `age` and `make_date`.
+float4 and float8 are registered types. Their INPUT functions read text for
+casts, typed parameters, literal checks, `pg_input_is_valid` and
+`pg_input_error_info`. A float4 INPUT reads directly at single precision;
+it does not round through float8 first. Integer casts to float4 also round
+directly to single precision. Float INPUT accepts hexadecimal significands
+and binary exponents, such as `0x1.8p2`.
+A column stores the float as a REAL of the engine, so NaN, the infinities
+and -0 are kept, and a float4 is rounded to single precision. NaN equals
+itself and sorts after every number, as in PostgreSQL. A value is written as PostgreSQL's float
+output writes it (`1e+20`, `-0`, `Infinity`). `abs`, `round`,
+`sqrt`, `exp`, `ln`, `trunc`, `sum`, `avg` and `total` pass on a NaN. `+ - * /` and `-x` on floats
+run `float8pl` and the other functions of their `pg_operator` rows, with the 22003
+and 22012 errors. An integer, or a number written in the statement, next to a
+float is cast to the type of the row that PostgreSQL picks, so `x + 1` is a
+float8 for a float4 and for a float8, and `real + real` is a real. Still
+different from PostgreSQL: two operands with no registered float, such as
+`1.5 + 2`, run as the engine runs them. `choose_function` gives `coalesce`,
+`ifnull`, `greatest`, `least`, `sum`, `min`, `max` and `avg` of a float the type
+that PostgreSQL gives them: a float4 with numbers written in the statement is a
+float4, any float8 makes a float8, and `avg` is a float8. `||` with a text, `concat`,
+`concat_ws` and `format` write a float with the output of its type, and a `CASE`
+gives its results their common type. Still different from PostgreSQL: the
+result of other functions of a float has no registered type and is written as
+a plain REAL (`abs('-Infinity'::float8)` is `inf`), and an overflow in a function gives an infinity where PostgreSQL
+fails with 22003. `sqrt` of a negative number is NaN where PostgreSQL fails with
+2201F, and `round` rounds half away from zero. A float in an array is written
+as the engine writes a REAL (`{inf,0.0}`, and a float4 with the digits of a
+float8), because the text of an array does not use the output of the element
+type yet. For the same reason the DETAIL of a unique violation writes a float as
+the engine writes a REAL. A float cast to numeric keeps its value, where
+PostgreSQL keeps 6 digits of a float4 and 15 of a float8
+(`0.1::float4::numeric` is `0.10000000149011612`).
+
+A comparison, `AND`, `OR`, `NOT`, `IS` tests, `IN`, `BETWEEN`, `LIKE`, `EXISTS`,
+the regular expression operators, `= ANY(array)`, `@>`, `<@`, `&&` and the
+functions that answer a condition are boolean: they print as `t` or `f` and are
+described with OID 16. The type is kept through a subquery in FROM, a CTE, a
+view, a VALUES list, a UNION, a CASE and a coalesce. Still different from
+PostgreSQL: a boolean in an array prints as `t` or `f` in a result, but
+`array_to_string` still writes `1` and `0`, CREATE
+TABLE AS of a condition fails with 0A000, and `pg_is_in_recovery()` is true
+where a primary gives false. A subquery in FROM and a VALUES list in FROM keep only this type
+and the types of table columns: any other column, such as `1` or `now()`, is
+described with a wrong type, such as bytea, and a date or time value from it
+prints as it is stored.
+
+timetz, and arrays of every date and time type
+(`date[]`, `time[]`, `timestamp[]`, `timestamptz[]` and `interval[]` included), are rejected as not
+supported (0A000) in column types, casts, typed literals and domains. So are
+`CURRENT_TIME` and the built-in functions that
+return date, time, timetz or interval that tursopg has not ported (`LOCALTIME` is `now()::time`), such as `make_date`, `to_date`
+and `date()`.
+
+An interval is stored as PostgreSQL stores it, in 16 bytes: the microseconds,
+the days and the months. It sorts, groups and compares by its length with a month of
+30 days and a day of 24 hours, so `'1 day'` equals `'24:00:00'`, as in PostgreSQL. The OUTPUT
+writes the IntervalStyle `postgres` (`1 year 2 mons 3 days 04:05:06.789`). The input reads
+what `interval_in` reads: the PostgreSQL units and their abbreviations, `ago`, `@`, the SQL
+forms `1-2` and `3 4:05:06`, the ISO 8601 forms `P1Y2M3DT4H5M6S` and `P0001-02-03T04:05:06`,
+fractions that go down to the next unit, and `infinity` and `-infinity`. It was checked against
+PostgreSQL 18 on 3600 generated texts. The operators are the rows of `pg_operator`: the six comparisons,
+`interval + interval`, `interval - interval`, `-interval`, `interval * float8`,
+`float8 * interval`, `interval / float8`, a date, timestamp or timestamptz plus or minus an interval, `interval +
+date`, `interval + timestamp`, `interval + timestamptz`, and `timestamp - timestamp` and `timestamptz - timestamptz`,
+which give an interval. An untyped literal next to
+one of these is read as PostgreSQL resolves it: `timestamp + '1 day'` reads an interval and
+`timestamp - '1 day'` fails with 22007. `sum`, `avg`, `justify_days`, `justify_hours`, `justify_interval`, `make_interval` without
+named arguments and `age` work. A time casts to an interval implicitly, so the operators of interval, `sum` and `avg` take a time too. Gaps: an interval type
+modifier (`interval(3)`, `interval day to second`) and an interval array fail with 0A000;
+`sum` and `avg` of an interval fail with 0A000 as window functions; `extract`, `date_part` and `to_char` of an
+interval, `isfinite(interval)` are not supported; `generate_series` with an argument written as an interval or a time fails with 0A000, and a column
+of those types still runs on the stored numbers, where an interval step counts as one microsecond; the functions behind the
+operators (`interval_pl`, `timestamp_mi`) cannot be called by name; the session setting `IntervalStyle` is `postgres` only;
+a timestamptz plus an interval is computed in UTC; the binary format is refused.
 
 `now()`, `transaction_timestamp()` and `CURRENT_TIMESTAMP` are the time the
-transaction started, and `LOCALTIMESTAMP` is that time as a timestamp in UTC;
+transaction started, `LOCALTIMESTAMP` is that time as a timestamp in UTC, and
+`CURRENT_DATE` is its date;
 `statement_timestamp()` is the time the client's query arrived, shared by all
 statements of one query string;
 `clock_timestamp()` reads the clock at each call. All of them have microsecond
 precision.
 
+Comparing values of two different custom types fails when either type changes
+the values it stores (a STRUCT or UNION, a type with ENCODE), unless the two already have one order in common, as `numeric`
+and `bigint` do. A domain compares as the type it is declared on, so two
+domains over one type compare as that type. A `date` compares with a `timestamp` and a `timestamptz` as the timestamp at
+midnight of the date, and a `timestamp` compares with a `timestamptz` (`=`, `<`,
+IN, joins, index seeks) because both store the same number and the session time
+zone is always UTC; that stops being correct once another time zone exists. So tursopg refuses a connection that asks
+for another time zone, in the `TimeZone` startup parameter or in `options`
+(`-c TimeZone=x`, `--TimeZone=x`), with 0A000. It accepts only names for UTC,
+such as `UTC`, `Etc/UTC`, `GMT` and `+00`. Like PostgreSQL, tursopg refuses the
+comparison in a generated column, an index expression and a partial index WHERE
+(42P17, because PostgreSQL's comparison functions of the two types are not
+IMMUTABLE); a CHECK constraint and a DEFAULT allow it. A `JOIN ... USING` or NATURAL JOIN of the two is still refused. A CASE, coalesce, `greatest`, `least`, UNION,
+INTERSECT, EXCEPT or VALUES of the two gives a timestamptz, as in PostgreSQL.
+The error is `cannot compare type x with type y` with SQLSTATE 0A000. A pair
+that `pg_operator` has no comparison for, such as a `timestamptz` with a
+`varchar(n)`, fails with 42883 before this check, as in PostgreSQL. It covers `=`, `<`,
+`IS DISTINCT FROM`, BETWEEN, IN, `IN (SELECT ...)` and `IN (VALUES ...)`,
+`CASE x WHEN`, `NULLIF`, `min` and `max`, and joins, with or without an index.
+Not refused yet, and compared as stored: a join with a VALUES list in FROM or
+in a CTE, such as `WITH v(x) AS (VALUES (ts)) SELECT * FROM t, v WHERE d = x`.
+Other pairs that tursopg refuses to compare, such as a date and a
+timestamp, fail the same way in one result column: in UNION, UNION ALL, INTERSECT and EXCEPT,
+also with a VALUES part such as `SELECT d FROM t UNION ALL VALUES (CAST('2024-01-05' AS timestamp))`, a
+multi-row VALUES that is not the row source of an INSERT, a recursive CTE with
+UNION or UNION ALL, the results of CASE, `coalesce`, `ifnull` and `iif`, and `lag` and `lead`
+with a default of another type. A string literal compared with a custom type is read as that type.
+Two arrays compare when their element types compare, so `date[]` with
+`timestamp[]` fails. So do the array functions and operators that compare
+an array's elements with other values or put values into one array, such as
+`array_position(ats, d)`, `array_append(ats, d)`, `array_set_element(ats, 1, d)`,
+`ats || d`, `ARRAY[d, ts]`, `@>`, `<@` and `&&` for a `timestamp[]` and a
+`date`. A function that turns its arguments into text, such as `concat(ats, d)`,
+compares nothing and is accepted. PostgreSQL converts or refuses these. Two types that only check a value, such as `varchar(n)` and
+`smallint`, compare as they did before this check, as stored. PostgreSQL refuses
+that pair, so Turso accepts a comparison that PostgreSQL rejects.
+
 | Feature | Status | Notes |
 |---------|--------|-------|
 | Arrays of compound types | ❌ Not supported | |
-| Array support | ✅ Supported | `type[]` columns, ARRAY[...] literals, subscripts `a[i]`, slices `a[i:j]`, `@>`, `<@`, `&&`, array_length, array_append, array_agg; backed by native Turso arrays |
-| ENUM data type | ✅ Supported | CREATE TYPE ... AS ENUM; values validated on write; DROP TYPE [IF EXISTS] |
-| GUID/UUID data type | ✅ Supported | uuid columns, gen_random_uuid(), input validation, text casts |
-| macaddr8 data type | ✅ Supported | Along with inet, cidr, macaddr (round-trip tested) |
+| Array support | ✅ Supported | `type[]` columns, ARRAY[...] literals, subscripts `a[i]`, slices `a[i:j]`, `@>`, `<@`, `&&`, array_length, array_append, array_agg; backed by native Turso arrays. An array keeps a lower bound other than 1: `'[0:2]={10,20,30}'` is read and printed, and subscripts, slices, array_lower, array_upper, array_position, array_append, array_prepend, array_cat, array_remove and `\|\|` follow it. Two arrays with other lower bounds are different values. The text form of an array of more than one dimension is not supported: `'{{1,2},{3,4}}'` is refused, with or without a lower bound, and printing such an array shows each inner array as bytes. Build it with `ARRAY[ARRAY[1,2],ARRAY[3,4]]` and read it with subscripts. A Turso version that does not know lower bounds cannot read such an array: it reports a corrupt record or reads it as NULL |
+| int2vector, oidvector | ✅ Supported | Read as numbers separated by spaces and printed the same way, as PostgreSQL does. A value is an array that starts at subscript 0, so `indkey[0]` is the first column and `indkey::int2[]` prints `[0:1]={1,2}`. `pg_index.indkey` and `pg_proc.proargtypes` have these types; `indclass`, `indcollation` and `indoption` of pg_index are still NULL. Vectors compare element by element, and a string literal compared with a vector is read as one. `\|\|` and the array functions take a vector as an array of smallint or oid. The binary format is refused, and so are columns and casts of arrays of the types (`int2vector[]`); `ARRAY['1 2'::int2vector]` prints the stored bytes. A cast of a vector to an array or to json is decided by the engine, as it is for an array, so `'1 2'::int2vector::json` is accepted where PostgreSQL gives 42846. An oidvector compares by length first, as PostgreSQL does, but `min` and `max` of an oidvector column use that order where PostgreSQL compares `oid[]` element by element. `\|\|`, `array_cat` and `@>` take any two arrays, as they do for arrays, so they accept a vector with an array of another element type, and `'x' \|\| v` puts a text in a smallint array, where PostgreSQL refuses them. `format('%s', v)` and `concat` print the stored bytes of a vector |
+| ENUM data type | ✅ Supported | CREATE TYPE ... AS ENUM; values validated on write and sorted in the order of the labels; ALTER TYPE ADD VALUE and RENAME VALUE (ADD VALUE fails inside a transaction block with 25001, where PostgreSQL 12 and later accept it and refuse to use the new label before the commit, with 55P04); DROP TYPE [IF EXISTS]. An array of an enum compares its elements by their ids, not in the order of the enum, and cannot be an index, primary key or unique key (0A000), and an index on an expression of an enum type is refused with 0A000 as well. An enum is cast to itself and, by its text, to and from the string types: any other explicit cast fails with 42846 and any other assignment with 42804, as in PostgreSQL, and an implicit cast is left to the engine. An enum has the comparisons with the same enum and `||`, and a string literal or a parameter next to it is read as the enum: any other operator with an enum operand, and a comparison with another type, fails with 42883. A string literal or a parameter next to an enum array is refused with 0A000, where PostgreSQL reads it as the enum or the array: in `=`, `<>`, `IN`, `||`, `= ANY`, `<> ALL`, and in `array_cat`, `array_position`, `array_remove`, `array_append` and `array_prepend`. Cast it to the enum type or to the array type. The embedded API returns the id of a label as an integer: cast the column to text to read the label. The wire protocol and `tursopg` write the label |
+| GUID/UUID data type | ✅ Supported | uuid is a registered type stored as 16 bytes. Text is read as `uuid_in` reads it (braces, no hyphens, a hyphen after every four digits, upper case; no surrounding space) in a literal, a cast, a column, a parameter and `auth.uid()`, and is written in the canonical form. Values sort by their bytes. `gen_random_uuid()` returns a uuid. A uuid computes as its 16 bytes, and is written as text only where it is shown. The embedded API returns the 16 bytes as a blob: cast the column to text to read the text. The wire protocol and `tursopg` write the text. Gaps: `uuid_column = text_column` is compared, because a uuid that a cast or most functions return is typed text |
+| date, timestamp and timestamptz data types | 🟡 Partial | Registered types. A date is stored as the days and a timestamp or timestamptz as the microseconds since 2000-01-01, as PostgreSQL stores them, so the stored numbers sort as the values do; `infinity` and `-infinity` are the largest and the smallest number. The OUTPUT writes the ISO style (`2024-01-05`, `2024-01-05 10:00:00.5`, `2024-01-05 10:00:00+00`, and ` BC` for the years before 1) in a result, `COPY`, an array, a cast to text, `||`, `concat`, `format` and JSON. Text is read as `date_in`, `timestamp_in` and `timestamptz_in` read it, in a literal, a cast, a column, a default and a parameter: the ISO, month-name, slash, compact (`20240105`, `240105`), day-of-year, Julian, `T` and AM/PM forms, BC, `epoch`, `infinity`, `now`, `today`, `tomorrow` and `yesterday`, an offset or an abbreviation of PostgreSQL's default set, and a POSIX zone such as `utc+3`. It was checked against PostgreSQL 18 on 8000 generated texts for each type. The session time zone is UTC, so a timestamptz is written in UTC. The comparisons have the rows of `pg_operator`, also between the three types, and a string literal is read as the type; `date + integer`, `integer + date`, `date - integer` and `date - date` run the functions of their rows; `date_trunc` works on the stored number and fails with 22008 outside the range. A cast between the three types, and from and to text, follows `pg_cast`; any other cast fails with 42846. Gaps: a zone of the time zone database (`Europe/Helsinki`) and a POSIX zone with daylight saving rules fail with 0A000; `now` read as text is the clock when it is read, not the time the transaction started; the types have no arrays and no precision modifier; `to_char` of a date or timestamp fails with 0A000; `percentile_disc` of a timestamptz gives the stored number; the binary format is refused. |
+| inet and cidr data types | 🟡 Partial | Registered types stored as the bytes of PostgreSQL's `inet_struct` (the family, the number of mask bits and the address). They are written as `network_out` writes them: inet without `/32` or `/128`, cidr with its mask, and a cast to text and `||` write the mask as `network_show` does. Text is read as `network_in` reads it in a literal, a cast, a column, a default and a parameter: the same IPv4 and IPv6 forms, cidr takes the abbreviated and hexadecimal forms and refuses bits to the right of the mask, and a bad text fails with 22P02. The values sort as `network_cmp` does: by family, then the network bits, the mask length and the address, so ORDER BY, DISTINCT, GROUP BY, UNIQUE, an index, `min` and `max` follow it. The comparisons `=`, `<>`, `<`, `<=`, `>` and `>=` have the rows of `pg_operator` for inet, a cidr takes them through its implicit cast, and a string literal is read as an inet, also in `IN`; a comparison with another type fails with 42883. The operators `<<`, `>>`, `&&`, `~`, `&`, `\|`, `+` and `-`, and the functions `host`, `text`, `abbrev`, `masklen`, `family`, `broadcast`, `network`, `netmask`, `hostmask`, `set_masklen`, `cidr`, `inet_merge` and `inet_same_family` run the functions of `network.c` of PostgreSQL, and give its answers and errors. A parameter or a literal of unknown type next to an inet, or as the argument of one of these functions, is read as an inet. A column of inet or cidr that an older version wrote holds text, and is not converted. A function that PostgreSQL has for text, such as `lower` and `length`, fails with 42883 for an inet, as it does there, because an inet casts to text only by assignment. `pg_cast` has the cast of cidr to inet and of inet to cidr, which clears the bits to the right of the mask; a cast to or from text works and a cast to or from any other type fails with 42846, or with 42804 when a value is stored. Gaps: the operators `<<=` and `>>=` fail with 0A000, because the parser does not read them; the functions of inet fail with 42883 where a CHECK constraint, a generated column or an index expression calls them, because those expressions do not choose their functions; the functions that take any type (`concat`, `concat_ws`, `format`, `to_jsonb`, `array_to_string`) fail with 42883 for an inet, where PostgreSQL writes it with its output function, because the engine would write its stored bytes; a column of an array of inet or cidr is refused |
+| macaddr and macaddr8 data types | 🟡 Partial | Registered types stored as their 6 or 8 bytes, which sort as the values do, and written as `08:00:2b:01:02:03` by their OUTPUT, in a result, `COPY`, an array, a cast to text and `||`. Text is read as `macaddr_in` and `macaddr8_in` read it in a literal, a cast, a column, a default and a parameter: the same separators and groupings, a six-byte macaddr8 gets `ff:fe` after its third byte, and a bad text fails with 22P02 (22003 for a macaddr byte above 255). The comparisons `=`, `<>`, `<`, `<=`, `>` and `>=` have the rows of `pg_operator` and read a string literal as the type, also in `IN`; a comparison with another type fails with 42883, as in PostgreSQL. ORDER BY, DISTINCT, GROUP BY, UNIQUE and an index work. The types have no rows in `pg_cast`, so a cast to or from text works and a cast to or from any other type fails with 42846, or with 42804 when a value is stored. Gaps: the casts between macaddr and macaddr8 and the operators `~`, `&` and `\|` fail where PostgreSQL has them; `trunc(macaddr)` gives NULL; `macaddr = macaddr8` fails with 42883 where PostgreSQL gives 42725 |
+| "char" data type | 🟡 Partial | The one-byte type, not `char(n)`. It is a registered type stored as the byte, a number from 0 to 255, so the values sort as unsigned bytes. Text is read as `charin` reads it: the first byte of the text, a backslash and three octal digits as that byte, and nothing as the byte 0. The OUTPUT writes the character, nothing for 0, and a backslash with three octal digits above 127. The comparisons have the rows of `pg_operator`, and a comparison with a text, a varchar or a bpchar casts the `"char"` to text. A function that takes text gets the `"char"` as text. `pg_cast` has the casts to and from int4, text, varchar and bpchar, and a cast to or from any other type fails with 42846. The catalog columns of that type (`relkind`, `typtype`, `contype`, `prokind` and the others of the tables that tursopg serves) are `"char"` columns: their rows are made as text and the table gives the engine the byte, and the internal table that stores the relations of `pg_class` keeps the letters. Gaps, because the engine holds a `"char"` as a number and these paths do not convert it: the regex operators and `SIMILAR TO` on a `"char"` never match, because the translator makes them calls of the engine's regex function; `"char" IN (SELECT ...)` of a text fails with 0A000. Also a quoted `"CHAR"` is read as `"char"`, because the type registry of the engine matches type names without regard to case; the binary format is refused |
+| time data type | 🟡 Partial | A registered type, stored as the microseconds since midnight, so the stored numbers sort as the values do, and `24:00:00` is the largest. The OUTPUT writes `10:00:00.5`, in a result, `COPY`, a cast to text, `||`, `concat`, `format` and JSON. Text is read as `time_in` reads it (`DecodeTimeOnly`): a date and a time zone in the text are read and left out, as are the other forms of the timestamp INPUT, and a date alone, `epoch`, `infinity`, `today` and a month name fail with 22007. The comparisons have the rows of `pg_operator`, and a string literal is read as the type; a time compared with a date or a timestamp, or with an integer, fails, and a time compared with an interval is cast to an interval. A timestamp, timestamptz or interval casts to a time, which is the time of the day or the part of the interval below one day, and a time casts to an interval. `time ± interval`, `interval + time`, `time - time`, `date + time` and `time + date` are rows of `pg_operator`. Any other operator on a time (`time * 2`, `-time`, `timestamp + time`, `date - time`) runs as the operator of interval, as in PostgreSQL, and `time + time` fails with 42725. `sum` and `avg` of a time give an interval. `LOCALTIME` is `now()::time`. Gaps: a zone of the time zone database after a time fails with 0A000 where PostgreSQL gives 22007; the type has no arrays and no precision modifier; the binary format is refused. |
 | Multiranges | ❌ Not supported | |
 | NULLs in Array | ✅ Supported | `ARRAY[1, NULL, 3]` round-trips |
 | Phrase search | ❌ Not supported | tsvector/tsquery degrade to TEXT; no full-text search |
 | Range types | ❌ Not supported | |
 | smallserial type | ✅ Supported | serial2/serial4/serial8 aliases too; serial implies NOT NULL + implicit sequence, not PRIMARY KEY |
-| Type modifier support | 🟡 Partial | varchar(n) length enforced ("value too long for varchar"); numeric(p,s) scale applied; modifiers on other types and in casts (`x::varchar(3)`) rejected |
+| Type modifier support | 🟡 Partial | varchar(n) and char(n) lengths enforced (22001 "value too long for type character varying(n)"), char(n) padded with spaces; numeric(p,s) scale applied; a cast to varchar(n), char(n) and numeric(p,s) cuts, pads or rounds as PostgreSQL does; a modifier on a type that takes none (`int4(3)`, `text(5)`, `date(2)`, `"char"(2)`), in a column, a cast or `CREATE DOMAIN`, fails with 42601 as in PostgreSQL, which `typmodin` of `pg_type` decides; an array such as `text(3)[]` is decided by the row of its array (`_text`), and the message names `text[]`; a modifier on another type, such as `timestamp(0)` or `bit(8)`, and a modifier on an enum or a domain, is rejected with 0A000 |
 | UUIDv7 | ❌ Not supported | |
 | XML data type | ❌ Not supported | xml columns degrade to TEXT; no XML functions |
 
@@ -251,18 +485,18 @@ precision.
 | Multirow VALUES | ✅ Supported | In INSERT and as standalone VALUES lists |
 | ORDER BY / LIMIT on a standalone VALUES list | ❌ Not supported | Rejected: "ORDER BY clause is not allowed with VALUES clause" |
 | Non-decimal integer literals | ✅ Supported | `0x`, `0o`, `0b` |
-| ORDER BY NULLS FIRST/LAST | ✅ Supported | Honored in SELECT, window, and compound SELECT ORDER BY; without it, NULLs sort last for ASC and first for DESC, as in PostgreSQL; rejected (matching SQLite) in CREATE INDEX |
+| ORDER BY NULLS FIRST/LAST | ✅ Supported | Honored in SELECT, window, and compound SELECT ORDER BY; without it, NULLs sort last for ASC and first for DESC, as in PostgreSQL |
 | ORDER BY of a SELECT DISTINCT | 🟡 Partial | Every ORDER BY term must be in the select list, as in PostgreSQL. Rejected: COLLATE in the select list or in the ORDER BY of such a query |
 | ORDER BY a signed integer constant | ❌ Not supported | `ORDER BY +1` and `ORDER BY -(+1)`, also as a DISTINCT ON expression, are rejected. PostgreSQL sorts by the constant, where the engine would read a position in the select list |
 | ORDER BY USING operator | 🟡 Partial | Built-in `<` and `>` (including `pg_catalog` qualification) are translated to ascending and descending order; other operators are rejected |
 | range_agg range type aggregation function | ❌ Not supported | |
-| Recursive queries | 🟡 Partial | WITH RECURSIVE works with SQLite semantics (row-at-a-time recursive term, so e.g. DISTINCT in the recursive term over a multi-row anchor can differ from PG); SEARCH/CYCLE clauses are rejected |
+| Recursive queries | 🟡 Partial | WITH RECURSIVE works with SQLite semantics (row-at-a-time recursive term, so e.g. DISTINCT in the recursive term over a multi-row anchor can differ from PG); SEARCH/CYCLE clauses are rejected; a recursive query whose top-level set operation is not UNION or UNION ALL raises 42P19, and ORDER BY, LIMIT, OFFSET and FOR UPDATE/SHARE on it raise 0A000, as in PostgreSQL |
 | regexp_count, regexp_instr, regexp_like | ❌ Not supported | Regex *operators* (`~`, `~*`, SIMILAR TO) work |
 | Return OLD and NEW values from modified rows | ❌ Not supported | |
 | Row-wise comparison | ❌ Not supported | Row constructors `(a,b) < (c,d)` fail to translate |
 | SELECT ... FOR UPDATE/SHARE | ❌ Not supported | Rejected |
 | SELECT FOR NO KEY UPDATE/SELECT FOR KEY SHARE lock modes | ❌ Not supported | Rejected |
-| SQL standard interval handling | ❌ Not supported | interval is rejected (0A000) |
+| interval data type | 🟡 Partial | Registered type, stored as PostgreSQL stores it; input of every `interval_in` form, the postgres output style, the comparisons and the arithmetic operators of `pg_operator`, `age`, `justify_*` and `make_interval`. No type modifier, no array, no `extract`, no `sum` or `avg` over a window; see the date and time paragraph above. |
 | SYSTEM_USER | ❌ Not supported | current_user, current_role and session_user are supported |
 | TABLE statement | ✅ Supported | |
 | Underscores (_) for thousands separators | ✅ Supported | |
@@ -288,7 +522,7 @@ precision.
 | DROP object IF EXISTS | ✅ Supported | TABLE, INDEX, VIEW, MATERIALIZED VIEW, TYPE, DOMAIN, SEQUENCE, SCHEMA |
 | ON COMMIT clause for CREATE TEMPORARY TABLE | ❌ Not supported | Rejected, like TEMP itself |
 | REINDEX CONCURRENTLY | ❌ Not supported | REINDEX not supported at all |
-| Stored generated columns | 🟡 Partial | GENERATED ALWAYS AS (...) STORED, including ADD COLUMN; the type of the expression is not checked against the column type at CREATE, so a mismatch fails at INSERT instead; immutability is checked against a list of known non-immutable functions, and date/time casts and functions are checked using the declared types of the columns they read; `+`, `-`, `||` and casts to text or date/time types need the type of their operands, which is known for a literal, a cast, a column of the table being created, and the result of an operator with a known type rule, so any other operand (a function result, a `CASE` or `COALESCE`, or any column in `ADD COLUMN`) is rejected as not supported (0A000); a generated column of a custom type such as `timestamp`, or one whose expression reads such a column, is rejected with 42601; `extract`, `date_part` and `date_trunc` are not implemented |
+| Stored generated columns | 🟡 Partial | GENERATED ALWAYS AS (...) STORED, including ADD COLUMN; the type of the expression is not checked against the column type at CREATE, so a mismatch fails at INSERT instead; immutability is checked against a list of known non-immutable functions, and date/time casts and functions are checked using the declared types of the columns they read; `+`, `-`, `||` and casts to text or date/time types need the type of their operands, which is known for a literal, a cast, a column of the table being created, and the result of an operator with a known type rule, so any other operand (a function result, a `CASE` or `COALESCE`, or any column in `ADD COLUMN`) is rejected as not supported (0A000); a generated column of an array type, or one whose expression reads an array column, is rejected with 42601; numeric, varchar(n), smallint, bigint, uuid, enum and other scalar types are allowed and check or convert their values; `extract` and `date_part` are not implemented; an expression that uses `->` or `->>` fails with `0A000`; `@>` and `<@` compare arrays only, so they return NULL for jsonb values |
 | Temporal constraints | ❌ Not supported | |
 | Temporary tables (CREATE TEMP TABLE) | ❌ Not supported | Rejected (UNLOGGED is accepted and creates an ordinary table) |
 | Typed tables | ❌ Not supported | |
@@ -358,15 +592,22 @@ precision.
 | Feature | Status | Notes |
 |---------|--------|-------|
 | Improved set of JSON functions and operators | ❌ Not supported | |
-| JSONB data type | 🟡 Partial | jsonb columns supported (Turso custom type); `->` and `->>` operators work; `#>`, `#>>`, `?`, `?&`, `?\|`, `@@` fail to translate |
-| JSONB-modifying operators and functions | ❌ Not supported | |
+| JSONB data type | 🟡 Partial | A value is checked and stored as PostgreSQL's jsonb input and output functions do: one field of each name, the fields in jsonb's order, numbers as numeric writes them, and the jsonb output format (`{"a": 1, "b": 2}`). A cast to `jsonb[]` checks and stores each element so, and gives an array of jsonb. Casts follow PostgreSQL's pg_cast rows. Input nested deeper than 1000 levels fails with `54001`, where PostgreSQL's limit depends on `max_stack_depth`. `=`, UNIQUE and DISTINCT compare the stored text, so `'1'::jsonb = '1.0'::jsonb` is false where PostgreSQL gives true, and ORDER BY a jsonb column fails. A value that an older version stored in the binary form of SQLite's jsonb() is not converted: writing one fails with `0A000`, and reading a stored one gives its bytes |
+| JSONB operators `->` and `->>` | 🟡 Partial | `->` and `->>` work: a text key is the name of a field, not a JSON path, and of two fields with the same name the last one counts. `->>` returns text, and it writes a number as jsonb does (`1e2` as `100`), where PostgreSQL's json keeps the text of the input. A number with more digits than numeric allows makes `->>` fail with `22003`, where PostgreSQL fails when it makes the jsonb value. `->` returns a value of the type of the document, json or jsonb. A string literal on the left of `->` is read as json, where PostgreSQL fails with `42725`. The types of the operands are checked for each value when the query runs: a text left operand and a bigint key work, and a table without rows gives no error, where PostgreSQL reports `42883`. An integer key on a scalar returns NULL, as PostgreSQL does for json. For jsonb, PostgreSQL reads a scalar as an array of one element: `'"x"'::jsonb ->> 0` is `x`. A `CREATE INDEX` or a stored generated column that uses `->` or `->>` fails with `0A000` |
+| JSONB operators `@>` and `<@` | 🟡 Partial | `@>` and `<@` compare jsonb values as PostgreSQL does when neither operand is an array. A json or text value is compared as jsonb too, where PostgreSQL has no `@>` for it and fails with `42883`, and two string literals are compared as jsonb, where PostgreSQL fails with `42725`. Two values that are arrays and not JSON documents are compared as arrays: a column of a VALUES list or of a table that CREATE TABLE AS made has no array type, and two string literals such as `'{a}'` are not JSON. Thus `'{}'::jsonb @> '{a}'` is false, because `{}` is also an empty array, where PostgreSQL fails with `22P02`. An index expression and a stored generated column use the array function for `@>` and `<@`, which returns NULL for jsonb values |
+| JSONB operators `#>` and `#>>` | 🟡 Partial | `#>` and `#>>` find the value at a path of field names and array indexes, and return it as `->` and `->>` do. A text value on the right is read as a text array literal, where PostgreSQL fails with `42883`. An unquoted element with a space inside, such as `{- 1}`, fails with `22P02`, and an array literal with two dimensions is read as an array with one dimension. Two string literals around `#>` or `#>>` work, where PostgreSQL fails with `42725`; `#>` reads the left one as json. A `CREATE INDEX` or a stored generated column that uses `#>` or `#>>` fails with `0A000` |
+| JSONB operators `?`, `?\|` and `?&` | 🟡 Partial | `?`, `?\|` and `?&` test the keys at the top level. A json or text value is read as jsonb for these operators too, where PostgreSQL has them only for jsonb and fails with `42883`. The right operand of `?` is read as text, so `j ? 1` tests the key `1`, where PostgreSQL fails with `42883`. A text value on the right of `?\|` and `?&` is read as a text array literal, where PostgreSQL fails with `42883`. An unquoted element with a space inside, such as `{- 1}`, fails with `22P02`, and an array literal with two dimensions is read as an array with one dimension. A `CREATE INDEX` or a stored generated column that uses `?`, `?\|` or `?&` fails with `0A000` |
+| JSONB operator `@@` | ❌ Not supported | It fails to translate |
+| JSONB operator `-` | 🟡 Partial | `-` deletes from jsonb values. The rows of `jsonb - x` in pg_operator take a text, an integer or a text array on the right, so another right operand, such as a boolean, a uuid, a bigint, a json or a jsonb value, fails with `42883`, as in PostgreSQL. A parameter is read as text, as in PostgreSQL. A function result that has no type in core, such as `count(*)`, is read as text too, where PostgreSQL fails with `42883`. Another value that has no type in core, such as a scalar subquery, goes to `jsonb_delete` as it is, and the function chooses by the value what it deletes. A CHECK constraint that uses `-` on a jsonb value fails at CREATE TABLE with `42601`. A call of `jsonb_delete` by name fails with `42883`, where PostgreSQL runs it, because tursopg cannot check the types of its arguments |
+| JSONB-modifying operators and functions | ❌ Not supported | `\|\|` joins the texts of two jsonb values. `#-`, `jsonb_set`, `jsonb_insert` and the other functions that modify jsonb are not supported |
 | JSONB subscripting | ❌ Not supported | |
-| JSON data type | 🟡 Partial | Same as jsonb (see above) |
+| JSON data type | ✅ Supported | A value is stored as it is written, with its spaces, and only its syntax is checked, as in PostgreSQL. A cast to `json[]` checks each element so, and gives an array of json. Casts follow PostgreSQL's pg_cast rows |
 | array_to_json | ✅ Supported | |
+| to_json / to_jsonb | ✅ Supported | A value is written by its type, as PostgreSQL writes it; to_jsonb uses the jsonb output format. A row value, such as `to_json(t)` or `to_json(t.*)`, is not supported yet |
 | json_strip_nulls | 🟡 Partial | Input nested deeper than 1000 levels errors with `stack depth limit exceeded`, where PostgreSQL's limit depends on `max_stack_depth`; a text or jsonb argument is accepted, where PostgreSQL only takes json; `jsonb_strip_nulls` is not supported |
 | json_each | 🟡 Partial | Returns `key` (text) and `value` (json), accepts WITH ORDINALITY and column aliases. The wire protocol describes `value` as `text` (OID 25), where PostgreSQL describes it as `json` (OID 114). Input nested deeper than 1000 levels errors with `stack depth limit exceeded`, where PostgreSQL's limit depends on `max_stack_depth`; a text or jsonb argument is accepted, where PostgreSQL only takes json. `jsonb_each`, `json_each_text`, `jsonb_each_text` and the other functions that return members are not supported |
 | Table functions of SQLite (json_tree, completion, ...) | ❌ Not supported | Refused with `0A000` as a function in FROM; PostgreSQL has no such function and reports `42883`. The `pragma_*` functions work and check the privilege of the PRAGMA |
-| json_to_record / json_to_recordset (and jsonb_ variants) | 🟡 Partial | Work with a column definition list, after the alias or inside ROWS FROM (); WITH ORDINALITY works on the ROWS FROM form; ROWS FROM with several functions is not supported; error messages for malformed input differ from PostgreSQL; a repeated key reads its first value, like `->>`; a json/jsonb column drops whitespace (`{"y": 2}` comes back as `{"y":2}`), like `->`; an array column (`int[]`) accepts only an array literal string such as `"{1,2}"`, not a JSON array |
+| json_to_record / json_to_recordset (and jsonb_ variants) | 🟡 Partial | Work with a column definition list, after the alias or inside ROWS FROM (); WITH ORDINALITY works on the ROWS FROM form; ROWS FROM with several functions is not supported; error messages for malformed input differ from PostgreSQL; a json column drops whitespace (`{"y": 2}` comes back as `{"y":2}`); an array column (`int[]`) accepts only an array literal string such as `"{1,2}"`, not a JSON array |
 | SQL/JSON constructors | ❌ Not supported | |
 | SQL/JSON: datetime() | ❌ Not supported | |
 | SQL/JSON IS JSON | ❌ Not supported | |
@@ -618,7 +859,7 @@ Upgrade is not supported.
 | psql \bind | ❌ Not supported | |
 | psql \dconfig | ❌ Not supported | |
 | psql pipeline queries | ❌ Not supported | |
-| psql named prepared statements | ❌ Not supported | SQL-level PREPARE/EXECUTE/DEALLOCATE are not translated |
+| psql named prepared statements | 🟡 Partial | SQL-level PREPARE, EXECUTE and DEALLOCATE work when every parameter is written in PREPARE with the type oid, as pg_dump does, and each EXECUTE argument is a literal constant or a signed number. A parameter of another type is refused, because the query is compiled without the types of its parameters. A statement named in PREPARE and one named in a Parse message are separate sets, so a name can be used in both |
 | Version aware psql | ❌ Not supported | |
 
 ## Additional Modules (contrib)
@@ -675,3 +916,8 @@ Upgrade is not supported.
 Not applicable: the Turso Postgres frontend is Rust and builds on every
 platform Turso supports; PostgreSQL's platform/compiler feature entries do
 not carry over.
+
+Only implemented catalogs have relation identities in `pg_class`; empty
+compatibility placeholders do not. Catalog relation identities come from the running binary. They use
+PostgreSQL 18's OIDs in `pg_catalog`. Their attribute counts describe the columns
+that this frontend exposes, and `pg_attribute` lists those same columns.

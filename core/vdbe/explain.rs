@@ -1,10 +1,10 @@
+use crate::ast::SortOrder;
 use crate::translate::collate::CollationSeq;
 use crate::vdbe::{
     builder::CursorType,
-    insn::{ClearBtreeCount, IntegrityCkData, RegisterOrLiteral, SorterOpenData},
+    insn::{ClearBtreeCount, IntegrityCkData, RegisterOrLiteral, SorterOpenData, TypeText},
 };
 use crate::HashSet;
-use turso_parser::ast::SortOrder;
 
 use super::{Insn, InsnReference, PreparedProgram, Value};
 use crate::function::{Func, ScalarFunc};
@@ -40,9 +40,9 @@ impl ExplainInfo {
             .map(|(_, comment)| *comment)
     }
 
-    pub(crate) fn build_ephemeral_cursors(&mut self, insns: &[(Insn, usize)]) {
+    pub(crate) fn build_ephemeral_cursors(&mut self, insns: &[Insn]) {
         self.ephemeral_cursors.clear();
-        for (insn, _) in insns {
+        for insn in insns {
             match insn {
                 Insn::OpenEphemeral { cursor_id, .. } => {
                     self.ephemeral_cursors.insert(*cursor_id);
@@ -79,19 +79,19 @@ pub fn insn_to_row(
     let get_table_or_index_name = |cursor_id: usize| -> String {
         let cursor_type = &program.cursor_ref[cursor_id].1;
         let name = match cursor_type {
-            CursorType::BTreeTable(table) => table.name.as_str(),
-            CursorType::BTreeIndex(index) => index.name.as_str(),
-            CursorType::IndexMethod(descriptor) => descriptor.definition().index_name,
-            CursorType::Pseudo(_) => "pseudo",
-            CursorType::VirtualTable(virtual_table) => virtual_table.name.as_str(),
-            CursorType::MaterializedView(table, _) => table.name.as_str(),
-            CursorType::ViewDelta { view_name, .. } => view_name.as_str(),
-            CursorType::Sorter => "sorter",
+            CursorType::BTreeTable(table) => table.name.to_ascii_lowercase(),
+            CursorType::BTreeIndex(index) => index.name.as_str().to_string(),
+            CursorType::IndexMethod(descriptor) => descriptor.definition().index_name.to_string(),
+            CursorType::Pseudo(_) => "pseudo".to_string(),
+            CursorType::VirtualTable(virtual_table) => virtual_table.name.clone(),
+            CursorType::MaterializedView(table, _) => table.name.to_ascii_lowercase(),
+            CursorType::ViewDelta { view_name, .. } => view_name.clone(),
+            CursorType::Sorter => "sorter".to_string(),
         };
         if ephemeral_cursors.contains(&cursor_id) {
             format!("ephemeral({name})")
         } else {
-            name.to_string()
+            name
         }
     };
     match insn {
@@ -639,10 +639,9 @@ pub fn insn_to_row(
             } => {
                 let cursor_type = &program.cursor_ref[*cursor_id].1;
                 let column_name: Option<&String> = match cursor_type {
-                    CursorType::BTreeTable(table) => {
-                        let name = table.columns().get(*column).and_then(|v| v.name.as_ref());
-                        name
-                    }
+                    CursorType::BTreeTable(table) => table
+                        .column_at_physical_offset(*column)
+                        .and_then(|v| v.name.as_ref()),
                     CursorType::BTreeIndex(index) => {
                         let name = index.columns.get(*column).map(|c| &c.name);
                         name
@@ -688,9 +687,9 @@ pub fn insn_to_row(
                 let cursor_type = &program.cursor_ref[*cursor_id].1;
                 let column_name = |column: usize| -> String {
                     let name: Option<&String> = match cursor_type {
-                        CursorType::BTreeTable(table) => {
-                            table.columns().get(column).and_then(|v| v.name.as_ref())
-                        }
+                        CursorType::BTreeTable(table) => table
+                            .column_at_physical_offset(column)
+                            .and_then(|v| v.name.as_ref()),
                         CursorType::BTreeIndex(index) => index.columns.get(column).map(|c| &c.name),
                         _ => {
                             None
@@ -731,11 +730,11 @@ pub fn insn_to_row(
                     cursor_id, column, target_pc.as_debug_int()
                 ),
             ),
-            Insn::IsType { reg, target_pc, value_type } => (
+            Insn::IsType { reg, column, target_pc, value_type } => (
                 "IsType",
-                *reg as i64,
+                column.map_or(-1, |(cursor_id, _)| cursor_id as i64),
                 target_pc.as_debug_int() as i64,
-                0,
+                column.map_or(*reg, |(_, column)| column) as i64,
                 Value::build_text(value_type.to_string()),
                 0,
                 String::new(),
@@ -767,6 +766,21 @@ pub fn insn_to_row(
                 0,
                 description.clone(),
             ),
+            Insn::TypeConversion {
+                function: _,
+                reg,
+                params_reg,
+                param_count,
+                description,
+            } => (
+                "TypeConversion",
+                *reg as i64,
+                *params_reg as i64,
+                *param_count as i64,
+                Value::build_text(""),
+                0,
+                description.clone(),
+            ),
             Insn::ArrayEncode { data } => (
                 "ArrayEncode",
                 data.reg as i64,
@@ -776,7 +790,16 @@ pub fn insn_to_row(
                 0,
                 format!("{} ({})", data.target, data.element_type),
             ),
-            Insn::ArrayDecode { reg } => (
+            Insn::ValueOutput { reg, .. } => (
+                "ValueOutput",
+                *reg as i64,
+                0,
+                0,
+                Value::build_text(""),
+                0,
+                String::new(),
+            ),
+            Insn::ArrayDecode { reg, .. } => (
                 "ArrayDecode",
                 *reg as i64,
                 0,
@@ -789,19 +812,38 @@ pub fn insn_to_row(
                 array_reg,
                 index_reg,
                 dest,
+                subscript,
             } => (
                 "ArrayElement",
                 *array_reg as i64,
                 *index_reg as i64,
                 *dest as i64,
                 Value::build_text(""),
-                0,
+                subscript.is_some() as i64,
                 String::new(),
             ),
             Insn::ArrayLength { reg, dest } => (
                 "ArrayLength",
                 *reg as i64,
                 *dest as i64,
+                0,
+                Value::build_text(""),
+                0,
+                String::new(),
+            ),
+            Insn::ArrayLowerBound { reg, dest } => (
+                "ArrayLowerBound",
+                *reg as i64,
+                *dest as i64,
+                0,
+                Value::build_text(""),
+                0,
+                String::new(),
+            ),
+            Insn::ArraySetLowerBound { reg, bound_reg } => (
+                "ArraySetLowerBound",
+                *reg as i64,
+                *bound_reg as i64,
                 0,
                 Value::build_text(""),
                 0,
@@ -937,20 +979,6 @@ pub fn insn_to_row(
                 Value::build_text(""),
                 0,
                 format!("r[{value_reg}]"),
-            ),
-            Insn::ArraySlice {
-                array_reg,
-                start_reg,
-                end_reg,
-                dest,
-            } => (
-                "ArraySlice",
-                *array_reg as i64,
-                *start_reg as i64,
-                *dest as i64,
-                Value::build_text(""),
-                0,
-                format!("end_reg=r[{end_reg}]"),
             ),
             Insn::MakeRecord {
                 start_reg,
@@ -1386,7 +1414,13 @@ pub fn insn_to_row(
                     data.func.as_str().to_string()
                 }),
                 0,
-                format!("accum=r[{}] step(r[{}])", data.acc_reg, data.col),
+                match data.minmax_keeps_best_reg {
+                    Some(reg) => format!(
+                        "accum=r[{}] step(r[{}]); r[{}]=1 if accum kept its value",
+                        data.acc_reg, data.col, reg
+                    ),
+                    None => format!("accum=r[{}] step(r[{}])", data.acc_reg, data.col),
+                },
             ),
             Insn::AggInverse {
                 func,
@@ -1402,7 +1436,7 @@ pub fn insn_to_row(
                 0,
                 format!("accum=r[{}] inverse(r[{}])", *acc_reg, *col),
             ),
-            Insn::AggFinal { register, func } => (
+            Insn::AggFinal { register, func, .. } => (
                 "AggFinal",
                 0,
                 *register as i64,
@@ -1415,6 +1449,7 @@ pub fn insn_to_row(
                 acc_reg,
                 dest_reg,
                 func,
+                ..
             } => (
                 "AggValue",
                 0,
@@ -1423,28 +1458,6 @@ pub fn insn_to_row(
                 Value::build_text(func.as_str()),
                 0,
                 format!("accum=r[{}] dest=r[{}]", *acc_reg, *dest_reg),
-            ),
-            Insn::AggContextLoad {
-                acc_reg,
-                payload_start_reg,
-                func,
-            } => (
-                "AggContextLoad",
-                *acc_reg as i64,
-                *payload_start_reg as i64,
-                0,
-                Value::build_text(func.as_str()),
-                0,
-                format!("accum=r[{}] state=r[{}..]", *acc_reg, *payload_start_reg),
-            ),
-            Insn::AggContextStore { acc_reg, payload_start_reg, func } => (
-                "AggContextStore",
-                *acc_reg as i64,
-                *payload_start_reg as i64,
-                0,
-                Value::build_text(func.as_str()),
-                0,
-                format!("accum=r[{}] state=r[{}..]", *acc_reg, *payload_start_reg),
             ),
             Insn::IvmSumStep { data } => (
                 "IvmSumStep",
@@ -1484,13 +1497,14 @@ pub fn insn_to_row(
                             SortOrder::Asc => "",
                             SortOrder::Desc => "-",
                         };
-                        let coll_str = match *collation {
-                            CollationSeq::BINARY => format!("{sign}B"),
-                            coll => format!("{sign}{coll}"),
+                        let coll_str = if *collation == CollationSeq::BINARY {
+                            format!("{sign}B")
+                        } else {
+                            format!("{sign}{collation}")
                         };
                         match nulls {
-                            Some(turso_parser::ast::NullsOrder::First) => format!("{coll_str} NF"),
-                            Some(turso_parser::ast::NullsOrder::Last) => format!("{coll_str} NL"),
+                            Some(crate::ast::NullsOrder::First) => format!("{coll_str} NF"),
+                            Some(crate::ast::NullsOrder::Last) => format!("{coll_str} NL"),
                             None => coll_str,
                         }
                     })
@@ -1628,14 +1642,14 @@ pub fn insn_to_row(
                 0,
                 if func.arg_count == 0 {
                     format!("r[{dest}]=func()")
-                } else if *start_reg == *start_reg + func.arg_count - 1 {
+                } else if func.arg_count == 1 {
                     format!("r[{dest}]=func(r[{start_reg}])")
                 } else {
                     format!(
                         "r[{}]=func(r[{}..{}])",
                         dest,
                         start_reg,
-                        start_reg + func.arg_count - 1
+                        *start_reg as usize + func.arg_count as usize - 1
                     )
                 },
             ),
@@ -1993,23 +2007,19 @@ pub fn insn_to_row(
                 0,
                 format!("DROP SCHEMA id={}", namespace.as_u32()),
             ),
-            Insn::SequenceComputeNext {
-                db,
-                namespace: _,
-                seq_name,
-                in_value_reg,
-                in_is_called_reg,
-                was_empty_reg,
-                out_value_reg,
-            } => (
+            Insn::SequenceComputeNext { data } => (
                 "SequenceComputeNext",
-                *db as i64,
+                data.db as i64,
                 0,
-                *out_value_reg as i64,
-                Value::build_text(seq_name.clone()),
+                data.out_value_reg as i64,
+                Value::build_text(data.seq_name.clone()),
                 0,
                 format!(
-                    "r[{out_value_reg}] = next(r[{in_value_reg}], is_called=r[{in_is_called_reg}], empty=r[{was_empty_reg}])"
+                    "r[{}] = next(r[{}], is_called=r[{}], empty=r[{}])",
+                    data.out_value_reg,
+                    data.in_value_reg,
+                    data.in_is_called_reg,
+                    data.was_empty_reg
                 ),
             ),
             Insn::SetSequenceCurrval {
@@ -2089,15 +2099,26 @@ pub fn insn_to_row(
                     "commit inner tx; r[{status_reg}] = 0=Ok | 1=ConflictRetry"
                 ),
             ),
-            Insn::AddType { db, sql } => (
-                "AddType",
-                *db as i64,
-                0,
-                0,
-                Value::build_text(sql.clone()),
-                0,
-                "ADD TYPE".to_string(),
-            ),
+            Insn::AddType { db, sql } => match sql {
+                TypeText::Literal(sql) => (
+                    "AddType",
+                    *db as i64,
+                    0,
+                    0,
+                    Value::build_text(sql.clone()),
+                    0,
+                    "ADD TYPE".to_string(),
+                ),
+                TypeText::Register(reg) => (
+                    "AddType",
+                    *db as i64,
+                    *reg as i64,
+                    0,
+                    Value::Null,
+                    0,
+                    format!("ADD TYPE r[{reg}]"),
+                ),
+            },
             Insn::CatalogApply {
                 db,
                 apply,
@@ -2133,9 +2154,9 @@ pub fn insn_to_row(
                 0,
                 0,
                 0,
-                Value::build_text(index.name.clone()),
+                Value::build_text(index.name.as_str().to_string()),
                 0,
-                format!("DROP INDEX {}", index.name),
+                format!("DROP INDEX {}", index.name.as_str()),
             ),
             Insn::Close { cursor_id } => (
                 "Close",
@@ -2238,6 +2259,15 @@ pub fn insn_to_row(
                 Value::build_text(""),
                 0,
                 format!("r[{}]=parameter({})", *dest, *index),
+            ),
+            Insn::Param { index, dest } => (
+                "Param",
+                usize::from(*index) as i64,
+                *dest as i64,
+                0,
+                Value::build_text(""),
+                0,
+                format!("r[{}]=caller_parameter({})", *dest, *index),
             ),
             Insn::ZeroOrNull { rg1, rg2, dest } => (
                 "ZeroOrNull",
@@ -2555,19 +2585,14 @@ pub fn insn_to_row(
                 0,
                 format!("affinity(r[{}]={:?})", *reg, affinity),
             ),
-            Insn::RenameTable {
-                db: _,
-                namespace: _,
-                from,
-                to,
-            } => (
+            Insn::RenameTable { data } => (
                 "RenameTable",
                 0,
                 0,
                 0,
                 Value::build_text(""),
                 0,
-                format!("rename_table({from}, {to})"),
+                format!("rename_table({}, {})", data.from, data.to),
             ),
             Insn::DropColumn {
                 db: _,

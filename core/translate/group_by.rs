@@ -1,6 +1,6 @@
 use crate::alloc::TursoIteratorExt;
+use crate::ast::{self, SortOrder};
 use crate::translate::expr_context::ExprContext;
-use turso_parser::ast::{self, SortOrder};
 
 use super::{
     emitter::TranslateCtx,
@@ -9,7 +9,9 @@ use super::{
     result_row::emit_select_result,
 };
 use crate::translate::{
-    aggregation::{emit_aggregate_final, emit_aggregate_step, AggArgumentSource},
+    aggregation::{
+        emit_aggregate_final, emit_aggregate_step, AggArgumentSource, BareColumnRowCheck,
+    },
     expression_index::selected_expression_index,
     order_by::EmitOrderBy,
     plan::{Aggregate, NonFromClauseSubquery},
@@ -100,7 +102,7 @@ impl EmitGroupBy {
         order_by: &'a [(
             Box<ast::Expr>,
             ast::SortOrder,
-            Option<turso_parser::ast::NullsOrder>,
+            Option<crate::ast::NullsOrder>,
         )],
     ) -> Result<()> {
         collect_non_aggregate_expressions(
@@ -164,7 +166,7 @@ impl EmitGroupBy {
             let order_collations_nulls: crate::alloc::Vec<(
                 SortOrder,
                 CollationSeq,
-                Option<turso_parser::ast::NullsOrder>,
+                Option<crate::ast::NullsOrder>,
             )> = group_by
                 .exprs
                 .iter()
@@ -296,11 +298,7 @@ pub fn is_orderby_agg_or_const(resolver: &Resolver, e: &ast::Expr, aggs: &[Aggre
 /// appears in ORDER BY, and the remaining keys default to `ASC`.
 pub fn compute_group_by_sort_order(
     group_by_exprs: &[ast::Expr],
-    order_by: &[(
-        Box<ast::Expr>,
-        SortOrder,
-        Option<turso_parser::ast::NullsOrder>,
-    )],
+    order_by: &[(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)],
     aggs: &[Aggregate],
     resolver: &Resolver,
 ) -> (Vec<SortOrder>, Vec<Option<ast::NullsOrder>>) {
@@ -369,7 +367,12 @@ fn collect_agg_leaf_columns(aggregates: &[Aggregate], plan: &SelectPlan) -> Resu
                 }
                 Ok(WalkControl::SkipChildren)
             }
-            ast::Expr::SubqueryResult { subquery_id, .. } => {
+            ast::Expr::SubqueryResult {
+                subquery_id,
+                lhs: _lhs,
+                not_in: _not_in,
+                query_type: _query_type,
+            } => {
                 let is_correlated = plan
                     .non_from_clause_subqueries
                     .iter()
@@ -407,7 +410,7 @@ fn collect_non_aggregate_expressions<'a>(
     order_by: &'a [(
         Box<ast::Expr>,
         ast::SortOrder,
-        Option<turso_parser::ast::NullsOrder>,
+        Option<crate::ast::NullsOrder>,
     )],
 ) -> Result<()> {
     let mut result_columns = Vec::new();
@@ -469,7 +472,7 @@ fn collect_result_columns<'a>(
 ) -> Result<()> {
     fn is_deferred_grouped_output_subquery(
         plan: &SelectPlan,
-        subquery_id: turso_parser::ast::TableInternalId,
+        subquery_id: crate::ast::TableInternalId,
     ) -> bool {
         plan.non_from_clause_subqueries
             .iter()
@@ -479,6 +482,15 @@ fn collect_result_columns<'a>(
 
     walk_expr(root_expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
         match expr {
+            // An expression that the selected index stores is saved whole, as
+            // in `collect_agg_leaf_columns`. Its columns may not be readable
+            // when the index covers the query and the table cursor is not open.
+            _ if !plan.aggregates.iter().any(|a| a.original_expr == *expr)
+                && selected_expression_index(expr, &plan.table_references).is_some() =>
+            {
+                result_columns.push(expr);
+                return Ok(WalkControl::SkipChildren);
+            }
             ast::Expr::Column { table, .. } | ast::Expr::RowId { table, .. } => {
                 if plan
                     .table_references
@@ -496,7 +508,10 @@ fn collect_result_columns<'a>(
             // However, if the subquery is of the form: 'aggregate_result IN (SELECT...)', we need to skip it because the aggregation
             // is done later.
             ast::Expr::SubqueryResult {
-                subquery_id, lhs, ..
+                subquery_id,
+                lhs,
+                not_in: _not_in,
+                query_type: _query_type,
             } => {
                 // The subquery's value does not exist yet when the row is saved,
                 // but the left side of an IN still needs its columns saved.
@@ -549,7 +564,15 @@ fn can_return_json_subtype(expr: &ast::Expr) -> bool {
     walk_expr(expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
         can_return_subtype |= match expr {
             #[cfg(feature = "json")]
-            ast::Expr::FunctionCall { name, args, .. } => matches!(
+            ast::Expr::FunctionCall {
+                name,
+                args,
+                distinctness: _distinctness,
+                order_by: _order_by,
+                within_group: _within_group,
+                filter_over: _filter_over,
+                schema_expr: _schema_expr,
+            } => matches!(
                 crate::function::Func::resolve_function(name.as_str(), args.len()),
                 Ok(Some(crate::function::Func::Json(_)))
             ),
@@ -773,6 +796,12 @@ pub fn group_by_process_single_group(
 
     // Process each aggregate function for the current row
     program.preassign_label_to_next_insn(labels.label_grouping_agg_step);
+    let bare_column_row_check = BareColumnRowCheck::new(
+        program,
+        &plan.aggregates,
+        registers.reg_data_in_acc_flag,
+        true,
+    );
 
     match &row_source {
         GroupByRowSource::Sorter { pseudo_cursor, .. } => {
@@ -787,11 +816,9 @@ pub fn group_by_process_single_group(
             let cache_len = t_ctx.resolver.expr_to_reg_cache.len();
             let cache_was_enabled = t_ctx.resolver.expr_to_reg_cache_enabled;
             for (i, leaf_expr) in t_ctx.agg_leaf_columns.drain(..).enumerate() {
-                t_ctx.resolver.cache_expr_reg(
-                    std::borrow::Cow::Owned(leaf_expr),
-                    leaf_regs + i,
-                    false,
-                );
+                t_ctx
+                    .resolver
+                    .cache_expr_reg(std::borrow::Cow::Owned(leaf_expr), leaf_regs + i);
             }
             t_ctx.resolver.enable_expr_to_reg_cache();
 
@@ -800,6 +827,7 @@ pub fn group_by_process_single_group(
                     .reg_agg_start
                     .expect("aggregate registers must be initialized");
                 let agg_result_reg = agg_start_reg + i;
+                let minmax_keeps_best_reg = bare_column_row_check.emit_before_step(program, agg);
 
                 // FILTER: skip AggStep if filter condition is false
                 let filter_skip_label = if let Some(filter_expr) = &agg.filter_expr {
@@ -831,6 +859,7 @@ pub fn group_by_process_single_group(
                     agg_arg_source,
                     agg_result_reg,
                     &t_ctx.resolver,
+                    minmax_keeps_best_reg,
                 )?;
                 if let Distinctness::Distinct { ctx, .. } = &agg.distinctness {
                     let ctx = ctx
@@ -854,6 +883,7 @@ pub fn group_by_process_single_group(
                     .reg_agg_start
                     .expect("aggregate registers must be initialized");
                 let agg_result_reg = agg_start_reg + i;
+                let minmax_keeps_best_reg = bare_column_row_check.emit_before_step(program, agg);
 
                 // FILTER: skip AggStep if filter condition is false
                 let filter_skip_label = if let Some(filter_expr) = &agg.filter_expr {
@@ -889,6 +919,7 @@ pub fn group_by_process_single_group(
                     agg_arg_source,
                     agg_result_reg,
                     &t_ctx.resolver,
+                    minmax_keeps_best_reg,
                 )?;
                 if let Distinctness::Distinct { ctx, .. } = &agg.distinctness {
                     let ctx = ctx
@@ -906,15 +937,15 @@ pub fn group_by_process_single_group(
         }
     }
 
-    // We only need to store non-aggregate columns once per group
-    // Skip if we've already stored them for this group
+    // Store the non-aggregate columns once per group, or on each row that sets
+    // a new minimum or maximum.
     program.add_comment(
         program.offset(),
         "don't emit group columns if continuing existing group",
     );
     program.emit_insn(Insn::If {
         target_pc: labels.label_acc_indicator_set_flag_true,
-        reg: registers.reg_data_in_acc_flag,
+        reg: bare_column_row_check.skip_reg(),
         jump_if_null: false,
     });
 
@@ -932,11 +963,9 @@ pub fn group_by_process_single_group(
             {
                 if *expr_appears_in_result_columns {
                     program.emit_column_or_rowid(*pseudo_cursor, sorter_column_index, next_reg);
-                    t_ctx.resolver.cache_expr_reg(
-                        std::borrow::Cow::Borrowed(expr),
-                        next_reg,
-                        false,
-                    );
+                    t_ctx
+                        .resolver
+                        .cache_expr_reg(std::borrow::Cow::Borrowed(expr), next_reg);
                     next_reg += 1;
                 }
             }
@@ -961,7 +990,7 @@ pub fn group_by_process_single_group(
                 )?;
                 t_ctx
                     .resolver
-                    .cache_expr_reg(std::borrow::Cow::Borrowed(expr), dest_reg, false);
+                    .cache_expr_reg(std::borrow::Cow::Borrowed(expr), dest_reg);
             }
         }
     }
@@ -1085,10 +1114,9 @@ pub fn group_by_emit_row_phase<'a>(
             agg_result_reg,
             &t_ctx.resolver,
         )?;
-        t_ctx.resolver.cache_expr_reg(
+        t_ctx.resolver.cache_aggregate_reg(
             std::borrow::Cow::Owned(agg.original_expr.clone()),
             agg_result_reg,
-            false,
         );
     }
 
@@ -1098,7 +1126,7 @@ pub fn group_by_emit_row_phase<'a>(
     // Constants hoisted to the init section would cause the IfPos jump
     // (targeting label_agg_final) to land in the init block, which ends
     // with Goto back to the start of the program, creating an infinite loop.
-    let span_idx = program.constant_spans_next_idx();
+    let span_idx = program.constants_in_place_start();
 
     if let Some(having) = &group_by.having {
         emit_non_from_clause_subqueries_for_phase(

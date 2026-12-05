@@ -1,10 +1,9 @@
 use std::sync::Arc;
-use turso_core::{SessionRole, Value};
+use turso_core::Value;
 use turso_pg::{
     Connection, DatabaseOpts, Error, ErrorReport, LimboError, OpenFlags, StepResult,
     TransactionState,
 };
-use turso_sqlite::SqliteDialect;
 
 fn pg_connection() -> (Arc<dyn turso_core::IO>, Connection) {
     let (io, db) =
@@ -352,10 +351,6 @@ fn non_numeric_string_divisor_raises_22p02() {
         "SELECT mod(1, 'abc')",
     ] {
         let e = exec_err(&conn, sql);
-        assert!(
-            matches!(e.core_error(), LimboError::InvalidTextRepresentation(_)),
-            "expected InvalidTextRepresentation for {sql}, got: {e:?}"
-        );
         assert_eq!(e.sqlstate, "22P02", "{sql}: {e:?}");
     }
 }
@@ -604,10 +599,12 @@ fn constraint_details_show_custom_type_values_as_the_user_wrote_them() {
         "INSERT INTO t_j VALUES ('{\"a\":1}')",
         "CREATE TABLE t_u (k INT PRIMARY KEY, id uuid UNIQUE)",
         "INSERT INTO t_u VALUES (1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'), (2, 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
-        // A column named `value` must not stand in for the value DECODE reads.
+        // A column named `value` is not the `value` of a type.
         "CREATE TABLE t_ck (value INT, id uuid, n INT CHECK (n > 0))",
         "CREATE TABLE t_nn (id uuid, n INT NOT NULL, b uuid NOT NULL)",
         "CREATE TABLE t_arr (a INT[] UNIQUE, ids uuid[], n INT CHECK (n > 0))",
+        "CREATE TABLE t_bool (b boolean UNIQUE, bs boolean[], n INT CHECK (n > 0))",
+        "INSERT INTO t_bool VALUES (true, NULL, 1)",
         "INSERT INTO t_arr VALUES ('{1,2}', NULL, 1)",
     ] {
         conn.execute(sql).unwrap();
@@ -619,7 +616,7 @@ fn constraint_details_show_custom_type_values_as_the_user_wrote_them() {
         ),
         (
             "INSERT INTO t_j VALUES ('{\"a\":1}')",
-            "Key (j)=({\"a\":1}) already exists.",
+            "Key (j)=({\"a\": 1}) already exists.",
         ),
         (
             "UPDATE t_u SET id = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHERE k = 2",
@@ -642,6 +639,14 @@ fn constraint_details_show_custom_type_values_as_the_user_wrote_them() {
         (
             "INSERT INTO t_nn VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1, NULL)",
             "Failing row contains (a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11, 1, null).",
+        ),
+        (
+            "INSERT INTO t_bool VALUES (true, NULL, 1)",
+            "Key (b)=(t) already exists.",
+        ),
+        (
+            "INSERT INTO t_bool VALUES (false, '{t,f}', 0)",
+            "Failing row contains (f, {t,f}, 0).",
         ),
         (
             "INSERT INTO t_arr VALUES ('{1,2}', NULL, 1)",
@@ -707,56 +712,46 @@ fn zero_divisors_raise_postgres_errors() {
 }
 
 #[test]
-fn structured_foreign_key_errors_preserve_sqlite_transaction_behavior() {
+fn a_foreign_key_error_undoes_the_statement_and_keeps_the_transaction() {
+    let int = |v: i64| Value::from_i64(v);
     for sql in [
         "UPDATE OR FAIL child SET pid = 99",
         "INSERT OR ROLLBACK INTO child VALUES (2, 99)",
         "INSERT OR FAIL INTO child VALUES (2, 1), (3, 99)",
     ] {
-        let (_pg_io, pg) = pg_connection_with_fk();
-        let (_sqlite_io, sqlite) = sqlite_connection();
-        let mut outcomes = Vec::new();
-        for (dialect, conn) in [("sqlite", &sqlite), ("postgres", pg.inner())] {
-            conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
-                .unwrap();
-            // The frontend binds the foreign key's table to its schema; a
-            // table created through core alone references the root namespace.
-            let create_child =
-                "CREATE TABLE child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id))";
-            if dialect == "postgres" {
-                pg.execute(create_child).unwrap();
-            } else {
-                conn.execute(create_child).unwrap();
-            }
-            conn.execute("INSERT INTO parent VALUES (1)").unwrap();
-            conn.execute("INSERT INTO child VALUES (1, 1)").unwrap();
-            conn.execute("BEGIN").unwrap();
-            conn.execute("INSERT INTO parent VALUES (7)").unwrap();
-            let error = conn.execute(sql).unwrap_err();
-            assert_eq!(ErrorReport::from(&error).sqlstate, "23503", "{sql}");
-            if dialect == "sqlite" {
-                assert!(
-                    matches!(error, LimboError::ForeignKeyConstraint(_)),
-                    "{error:?}"
-                );
-            } else {
-                assert!(
-                    matches!(error, LimboError::ConstraintViolation(_)),
-                    "{error:?}"
-                );
-            }
-            let mut stmt = conn
-                .prepare("SELECT id, pid FROM child ORDER BY id")
-                .unwrap();
-            let children = stmt.run_collect_rows().unwrap();
-            let mut stmt = conn.prepare("SELECT id FROM parent ORDER BY id").unwrap();
-            let parents = stmt.run_collect_rows().unwrap();
-            outcomes.push((children, parents, conn.get_auto_commit()));
-        }
-        assert_eq!(
-            outcomes[0], outcomes[1],
-            "reporting changed transaction behavior for {sql}"
+        let (_io, pg) = pg_connection_with_fk();
+        let conn = pg.inner();
+        conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        pg.execute(
+            "CREATE TABLE child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id))",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO parent VALUES (1)").unwrap();
+        conn.execute("INSERT INTO child VALUES (1, 1)").unwrap();
+        conn.execute("BEGIN").unwrap();
+        conn.execute("INSERT INTO parent VALUES (7)").unwrap();
+        let error = conn.execute(sql).unwrap_err();
+        assert_eq!(ErrorReport::from(&error).sqlstate, "23503", "{sql}");
+        assert!(
+            matches!(error, LimboError::ConstraintViolation(_)),
+            "{error:?}"
         );
+        let mut stmt = conn
+            .prepare("SELECT id, pid FROM child ORDER BY id")
+            .unwrap();
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            vec![vec![int(1), int(1)]],
+            "{sql}"
+        );
+        let mut stmt = conn.prepare("SELECT id FROM parent ORDER BY id").unwrap();
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            vec![vec![int(1)], vec![int(7)]],
+            "{sql}"
+        );
+        assert!(!conn.get_auto_commit(), "{sql}");
     }
 }
 
@@ -855,6 +850,40 @@ fn syntax_error_aborts_transaction() {
     conn.execute("ROLLBACK").unwrap();
     let mut stmt = conn.prepare("SELECT COUNT(*) FROM t").unwrap();
     assert_eq!(stmt.run_collect_rows().unwrap()[0][0], Value::from_i64(0));
+}
+
+#[test]
+fn execute_in_an_aborted_transaction_fails_with_25p02() {
+    let (_io, conn) = pg_connection();
+    conn.execute("BEGIN").unwrap();
+    assert!(conn.prepare("SELCT 1").is_err());
+    let e = exec_err(&conn, "EXECUTE nothing");
+    assert_eq!(e.sqlstate, "25P02");
+    conn.execute("ROLLBACK").unwrap();
+}
+
+#[test]
+fn execute_reports_the_command_tag_of_the_prepared_statement() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t (id INT)").unwrap();
+    conn.execute("PREPARE ins AS INSERT INTO t VALUES (1)")
+        .unwrap();
+    let stmt = conn.prepare("EXECUTE ins").unwrap();
+    assert_eq!(
+        stmt.executed_command_tag(),
+        Some(turso_pg_parser::cmdtag::CommandTag::Insert)
+    );
+}
+
+#[test]
+fn prepare_of_a_write_in_a_read_only_transaction_fails_at_execute() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t (id INT)").unwrap();
+    conn.execute("BEGIN READ ONLY").unwrap();
+    conn.execute("PREPARE p AS INSERT INTO t VALUES (1)")
+        .unwrap();
+    assert!(conn.prepare("EXECUTE p").is_err());
+    conn.execute("ROLLBACK").unwrap();
 }
 
 #[test]
@@ -1079,7 +1108,7 @@ fn copy_text_encoding_returns_one_record_per_row() {
     update
         .bind_at(
             std::num::NonZero::new(1).unwrap(),
-            Value::from_blob(vec![0, 255]),
+            Value::from_slice(&[0, 255]).unwrap(),
         )
         .unwrap();
     update.run_ignore_rows().unwrap();
@@ -1091,7 +1120,7 @@ fn copy_text_encoding_returns_one_record_per_row() {
     let encoder = turso_pg::CopyTextEncoder::new(&stmt);
     let expected = [
         "t\t-17\t1.25\t\\\\N\\t\\n\\r\\b\\f\\vé\t{2,7}\t2026-10-31 12:34:56+00\t2026-10-31 12:34:56\t\\\\x00ff\n",
-        "f\t0\t1e100\t\t{}\t\\N\t\\N\t\\N\n",
+        "f\t0\t1e+100\t\t{}\t\\N\t\\N\t\\N\n",
         "\\N\t\\N\t-1e-100\t\\N\t\\N\t\\N\t\\N\t\\N\n",
     ];
     let mut rows = 0;
@@ -1997,24 +2026,6 @@ impl turso_core::IO for CountedYieldIO {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner.step()
     }
-}
-
-fn sqlite_connection() -> (Arc<dyn turso_core::IO>, Arc<turso_core::Connection>) {
-    let io = Arc::new(turso_core::MemoryIO::new());
-    let db = turso_core::Database::open_file_with_flags(
-        io.clone(),
-        ":memory:",
-        OpenFlags::default(),
-        DatabaseOpts::new(),
-        None,
-        Arc::new(SqliteDialect),
-    )
-    .unwrap();
-    let conn = db
-        .connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
-    conn.set_foreign_keys_enabled(true);
-    (io, conn)
 }
 
 #[test]

@@ -50,7 +50,7 @@ impl ScalarReturn for i64 {
 
 /// Stored as 0 or 1, like SQLite booleans.
 impl ScalarReturn for bool {
-    const TYPE: Option<ReturnType> = Some(ReturnType::Integer);
+    const TYPE: Option<ReturnType> = Some(ReturnType::Boolean);
 
     fn into_value(self) -> Value {
         Value::from_i64(self as i64)
@@ -218,6 +218,7 @@ impl PartialEq for AggregateState {
 pub enum FunctionArity {
     Exact(usize),
     OneOf(&'static [usize]),
+    AtLeast(usize),
     Variadic,
 }
 
@@ -226,6 +227,7 @@ impl FunctionArity {
         match self {
             Self::Exact(expected) => count == expected,
             Self::OneOf(counts) => counts.contains(&count),
+            Self::AtLeast(least) => count >= least,
             Self::Variadic => true,
         }
     }
@@ -236,6 +238,7 @@ impl FunctionArity {
             Self::OneOf(counts) => {
                 !counts.is_empty() && counts.iter().all(|count| i32::try_from(*count).is_ok())
             }
+            Self::AtLeast(count) => i32::try_from(count).is_ok(),
             Self::Variadic => true,
         };
         if !valid {
@@ -253,7 +256,7 @@ impl FunctionArity {
                 .iter()
                 .map(|count| i32::try_from(*count).expect("validated argument count"))
                 .collect(),
-            Self::Variadic => vec![-1],
+            Self::AtLeast(_) | Self::Variadic => vec![-1],
         }
     }
 }

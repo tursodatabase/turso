@@ -171,6 +171,152 @@ fn test_bootstrap_completes_interrupted_checkpoint_with_committed_wal() {
     assert_eq!(wal_len, 0);
 }
 
+/// Reads the database file, the WAL and the logical log; a missing file reads as `None`.
+fn read_db_files(db_path: &str) -> Vec<Option<Vec<u8>>> {
+    ["", "-wal", "-log"]
+        .iter()
+        .map(|suffix| std::fs::read(format!("{db_path}{suffix}")).ok())
+        .collect()
+}
+
+/// Opens `db_path` read-only with `opts`, returns the ids of table `t`, and checks that the
+/// open left the database file, the WAL and the logical log unchanged.
+fn read_only_open_ids(db_path: &str, opts: DatabaseOpts) -> turso_core::Result<Vec<i64>> {
+    let files_before = read_db_files(db_path);
+    let result = (|| {
+        let db = Database::open_file_with_flags(
+            Arc::new(PlatformIO::new().unwrap()),
+            db_path,
+            OpenFlags::default() | OpenFlags::ReadOnly,
+            opts,
+            None,
+            Arc::new(SqliteDialect),
+        )?;
+        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+        let ids = get_rows(&conn, "SELECT id FROM t ORDER BY id")
+            .iter()
+            .map(|row| row[0].as_int().unwrap())
+            .collect();
+        conn.close()?;
+        Ok(ids)
+    })();
+    assert_eq!(
+        read_db_files(db_path),
+        files_before,
+        "a read-only open must not change the database files"
+    );
+    result
+}
+
+/// What this test checks: a read-only open reads the committed WAL frames that a passive or
+/// automatic checkpoint leaves after a clean close, and replays the logical-log frames above
+/// the boundary those WAL frames store, without writing any file.
+/// Why this matters: the open used to fail with `Corrupt`, so a read-only open of such a
+/// database was impossible.
+#[test]
+fn test_read_only_open_reads_wal_left_by_passive_checkpoint() {
+    let passive = DatabaseOpts::new().with_experimental_mvcc_passive_checkpoint(true);
+    let cases: [(&str, &[i64]); 3] = [
+        (
+            "CREATE TABLE t(id INTEGER PRIMARY KEY);
+             INSERT INTO t VALUES (7);
+             PRAGMA wal_checkpoint(PASSIVE);",
+            &[7],
+        ),
+        (
+            "CREATE TABLE t(id INTEGER PRIMARY KEY);
+             INSERT INTO t VALUES (7);
+             PRAGMA wal_checkpoint(PASSIVE);
+             INSERT INTO t VALUES (8);",
+            &[7, 8],
+        ),
+        (
+            "PRAGMA mvcc_checkpoint_threshold = 1;
+             CREATE TABLE t(id INTEGER PRIMARY KEY);
+             INSERT INTO t VALUES (7);",
+            &[7],
+        ),
+    ];
+    for (setup, expected) in cases {
+        for read_only_opts in [passive, DatabaseOpts::new()] {
+            let mut db = MvccTestDbNoConn::new_with_random_db_passive();
+            let db_path = db.path().to_string();
+            {
+                let conn = db.connect();
+                conn.execute(setup).unwrap();
+                conn.close().unwrap();
+            }
+            db.close();
+            let wal_len = wal_path_for_db(&db_path).metadata().unwrap().len();
+            assert!(wal_len > 0, "the checkpoint must leave WAL frames");
+
+            let ids = read_only_open_ids(&db_path, read_only_opts)
+                .unwrap_or_else(|err| panic!("read-only open after {setup:?} failed: {err}"));
+            assert_eq!(ids, expected, "setup: {setup:?}");
+        }
+    }
+}
+
+/// What this test checks: a read-only open of a database whose TRUNCATE checkpoint stopped
+/// after its pager commit reads the WAL in place and skips the logical-log frames that the
+/// WAL already holds; a later read-write open still completes the checkpoint.
+/// Why this matters: replaying those frames again would duplicate rows, and a read-only open
+/// that changed the files could break the later recovery.
+#[test]
+fn test_read_only_open_after_interrupted_checkpoint_reads_wal_in_place() {
+    let mut db = MvccTestDbNoConn::new_with_random_db();
+    let db_path = db.path().to_string();
+    {
+        let conn = db.connect();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
+        conn.execute("INSERT INTO t VALUES (2, 'b')").unwrap();
+        advance_checkpoint_until_wal_has_commit_frame(db.get_mvcc_store(), &conn);
+        let log_file = db.get_mvcc_store().get_logical_log_file();
+        assert!(log_file.size().unwrap() > LOG_HDR_SIZE as u64);
+    }
+    db.close();
+
+    let ids = read_only_open_ids(&db_path, DatabaseOpts::new()).unwrap();
+    assert_eq!(ids, [1, 2]);
+
+    db.restart();
+    let conn = db.connect();
+    let rows = get_rows(&conn, "SELECT id FROM t ORDER BY id");
+    assert_eq!(rows.len(), 2);
+    let wal_len = wal_path_for_db(&db_path)
+        .metadata()
+        .map(|m| m.len())
+        .unwrap_or(0);
+    assert_eq!(
+        wal_len, 0,
+        "the read-write open must complete the checkpoint"
+    );
+}
+
+/// What this test checks: a read-only open of a database with committed WAL frames and a torn
+/// logical-log header fails with `Corrupt` and changes no file.
+/// Why this matters: reading the WAL in place must not skip the header check that a
+/// read-write open makes.
+#[test]
+fn test_read_only_open_rejects_torn_log_header_with_committed_wal() {
+    let mut db = MvccTestDbNoConn::new_with_random_db();
+    let db_path = db.path().to_string();
+    {
+        let conn = db.connect();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'x')").unwrap();
+        advance_checkpoint_until_wal_has_commit_frame(db.get_mvcc_store(), &conn);
+    }
+    overwrite_log_header_byte(&db_path, 0, 0x00);
+    db.close();
+
+    let err = read_only_open_ids(&db_path, DatabaseOpts::new()).unwrap_err();
+    assert!(matches!(err, LimboError::Corrupt(_)), "got {err:?}");
+}
+
 /// What this test checks: Checkpoint pager commit writes data pages and metadata row in the same WAL transaction.
 /// Why this matters: This is the atomicity mechanism replacing logical-log header checkpoint timestamps.
 #[test]
@@ -4530,10 +4676,10 @@ fn test_commit_without_tx() {
     );
 }
 
-/// Any ddl specially CREATE INDEX must cause SchemaUpdated errors on ongoing INSERTS because
-/// we shouldn't commit an insert without inserting rows to this new index that is being created.
-/// Here we test that case by injecting in the middle of CREATE INDEX's commit and then doing a
-/// regular concurrent insert that will not take into account new index.
+/// A CREATE INDEX that yields in its commit at `LogRecordPrepared` has an end timestamp, but
+/// it did not publish the new schema yet. An INSERT of a concurrent transaction then must not
+/// commit a row that the new index misses. The INSERT gets Busy, and after CREATE INDEX ends,
+/// the index holds every row.
 #[test]
 fn test_insert_in_middle_commit_of_create_index_returns_err() {
     let _ = tracing_subscriber::fmt::try_init();
@@ -4550,10 +4696,6 @@ fn test_insert_in_middle_commit_of_create_index_returns_err() {
     let conn_a = db.connect();
     let conn_b = db.connect();
 
-    // T1 (conn_a): CREATE INDEX, yielding at `LogRecordPrepared` — the
-    // point in the commit pipeline where `end_ts` has been assigned and the
-    // log record is built, but the global header and
-    // `last_committed_schema_change_ts` haven't been published yet.
     conn_a.set_yield_injector(Some(FixedYieldInjector::new([
         CommitYieldPoint::LogRecordPrepared.point(),
     ])));
@@ -4574,36 +4716,24 @@ fn test_insert_in_middle_commit_of_create_index_returns_err() {
         "CREATE INDEX should yield at CommitYieldPoint::LogRecordPrepared"
     );
 
-    // T2 (conn_b): start a new tx now — its begin_ts will be > T1's end_ts,
-    // but the global schema view still doesn't know about the new index `i`.
-    // The INSERT compiles its bytecode against the stale schema and emits
-    // IdxInsert ops only for the indexes the stale schema knows about.
     conn_b.execute("BEGIN CONCURRENT").unwrap();
-    conn_b.execute("INSERT INTO t VALUES (2, 20)").unwrap();
+    let insert = conn_b.execute("INSERT INTO t VALUES (2, 20)");
+    assert!(
+        matches!(insert, Err(LimboError::Busy)),
+        "an INSERT during the commit of CREATE INDEX returned {insert:?}"
+    );
+    conn_b.execute("ROLLBACK").unwrap();
 
-    // T1 finishes finalizing the CREATE INDEX. After this point, the global
-    // header carries the new schema_cookie and `last_committed_schema_change_ts`
-    // is bumped to T1's `end_ts`.
     create_idx.run_ignore_rows().unwrap();
     drop(create_idx);
-
-    // T2 commits. The schema-conflict check at `CommitState::Initial` compares
-    // `last_committed_schema_change_ts (= T1.end_ts) > tx_b.begin_ts (> T1.end_ts)`
-    // which is FALSE — so no conflict is raised and T2 commits cleanly, even
-    // though its writes never touched the new index.
-
-    let commit_result = conn_b.execute("COMMIT");
-
-    assert!(
-        matches!(
-            commit_result,
-            Err(LimboError::SchemaConflict | LimboError::SchemaUpdated)
-        ),
-        "BUG: tx_b's COMMIT returned {commit_result:?} but should have been \
-         aborted with SchemaConflict/SchemaUpdated. tx_b began with a stale \
-         schema (missing index `i`), so its INSERT silently skipped writing \
-         to that index. Allowing the commit leaves `i` permanently short the \
-         row tx_b wrote."
+    conn_b.execute("INSERT INTO t VALUES (2, 20)").unwrap();
+    assert_eq!(
+        get_rows(&conn_a, "PRAGMA integrity_check"),
+        vec![vec![Value::from_text("ok".to_string())]]
+    );
+    assert_eq!(
+        get_rows(&conn_a, "SELECT c FROM t INDEXED BY i ORDER BY c"),
+        vec![vec![Value::from_i64(10)], vec![Value::from_i64(20)]]
     );
 }
 
@@ -8736,20 +8866,7 @@ fn test_mvcc_encrypted_restart_without_key_fails_before_recovery() {
 
 #[cfg(feature = "conn_raw_api")]
 fn collect_mvcc_portable_change_bytes(conn: &Arc<Connection>) -> Vec<u8> {
-    let mv_store = conn
-        .mv_store()
-        .as_ref()
-        .expect("test database must be in MVCC mode")
-        .clone();
-    let io = conn.get_pager().io.clone();
-    let mut reader = StreamingLogicalLogReader::new(mv_store.get_logical_log_file(), None);
-    reader.read_header(&io).unwrap();
-
-    let mut portable_changes = Vec::new();
-    while let Some(frame) = io.block(|| reader.next_portable_changes()).unwrap() {
-        portable_changes.extend_from_slice(&frame.payload);
-    }
-    portable_changes
+    read_mvcc_portable_change_bytes(conn, None)
 }
 
 #[cfg(feature = "conn_raw_api")]
@@ -8757,19 +8874,70 @@ fn collect_mvcc_portable_change_bytes_with_encryption(
     conn: &Arc<Connection>,
     encryption_ctx: turso_core::EncryptionContext,
 ) -> Vec<u8> {
+    read_mvcc_portable_change_bytes(conn, Some(&encryption_ctx))
+}
+
+/// Concatenates the portable-change payloads of every complete frame in the
+/// connection's logical log.
+#[cfg(feature = "conn_raw_api")]
+fn read_mvcc_portable_change_bytes(
+    conn: &Arc<Connection>,
+    crypto: Option<&turso_core::EncryptionContext>,
+) -> Vec<u8> {
+    use turso_core::mvcc::persistent_storage::logical_log::frame_codec;
+    use turso_core::{Buffer, Completion};
+    const EXTENSION_TYPE_PORTABLE_CHANGES: u16 = 1;
+    const EXTENSION_RECORD_HEADER_SIZE: usize = 8;
+
     let mv_store = conn
         .mv_store()
         .as_ref()
         .expect("test database must be in MVCC mode")
         .clone();
     let io = conn.get_pager().io.clone();
-    let mut reader =
-        StreamingLogicalLogReader::new(mv_store.get_logical_log_file(), Some(encryption_ctx));
-    reader.read_header(&io).unwrap();
+    let file = mv_store.get_logical_log_file();
+    let size = file.size().unwrap() as usize;
+    if size < LOG_HDR_SIZE {
+        return Vec::new();
+    }
+    let buffer = Arc::new(Buffer::new_temporary(size));
+    let completion = Completion::new_read(buffer.clone(), |_| None);
+    io.wait_for_completion(file.pread(0, completion).unwrap())
+        .unwrap();
+    let log = &buffer.as_slice()[..size];
 
+    let header = frame_codec::validate_log_header(&log[..LOG_HDR_SIZE]).unwrap();
+    let mut source_crc = header.initial_crc();
+    let mut offset = LOG_HDR_SIZE;
+    let mut plaintext = Vec::new();
     let mut portable_changes = Vec::new();
-    while let Some(frame) = io.block(|| reader.next_portable_changes()).unwrap() {
-        portable_changes.extend_from_slice(&frame.payload);
+    while let Some(layout) = frame_codec::inspect_frame_prefix(&log[offset..], crypto).unwrap() {
+        let end = offset + layout.stored_size();
+        if end > log.len() {
+            break;
+        }
+        let frame = frame_codec::validate_frame_into(
+            &header,
+            offset as u64,
+            &log[offset..end],
+            source_crc,
+            crypto,
+            &mut plaintext,
+        )
+        .unwrap();
+        source_crc = frame.source_crc();
+        let mut records = frame.extension();
+        for _ in 0..layout.extension_records() {
+            let record_type = u16::from_le_bytes([records[0], records[1]]);
+            let len = u32::from_le_bytes(records[4..8].try_into().unwrap()) as usize;
+            let record_end = EXTENSION_RECORD_HEADER_SIZE + len;
+            if record_type == EXTENSION_TYPE_PORTABLE_CHANGES {
+                portable_changes
+                    .extend_from_slice(&records[EXTENSION_RECORD_HEADER_SIZE..record_end]);
+            }
+            records = &records[record_end..];
+        }
+        offset = end;
     }
     portable_changes
 }
@@ -9824,34 +9992,6 @@ fn test_drop_recreate_indexed_table_many_inserts_restart() {
             conn.close().unwrap();
         }
     }
-}
-
-/// What this test checks: CREATE TYPE (which writes to __turso_internal_types,
-/// not sqlite_schema) is visible to a second connection under MVCC.
-/// Why this matters: The commit phase must detect schema changes even when no
-/// rows are written to sqlite_schema. Without the fix, did_commit_schema_change
-/// stayed false and the second connection never reloaded the schema.
-#[test]
-fn test_create_type_visible_to_second_connection_under_mvcc() {
-    let db =
-        MvccTestDbNoConn::new_with_random_db_with_opts(DatabaseOpts::new().with_custom_types(true));
-
-    // conn1: define a custom type
-    let conn1 = db.connect();
-    conn1
-        .execute("CREATE TYPE my_uint(value any) BASE text ENCODE my_uint_enc(value) DECODE CAST(my_uint_dec(value) AS text)")
-        .unwrap();
-    conn1.close().unwrap();
-
-    // conn2: the type should be visible without reopening the database
-    let conn2 = db.connect();
-    let rows = get_rows(
-        &conn2,
-        "SELECT name FROM sqlite_turso_types WHERE name LIKE 'my_uint%'",
-    );
-    assert_eq!(rows.len(), 1, "CREATE TYPE should be visible to conn2");
-    assert_eq!(rows[0][0].to_string(), "my_uint(value any)");
-    conn2.close().unwrap();
 }
 
 /// Dropped roots that are still live roots must not be walked twice.
@@ -10943,118 +11083,10 @@ fn busy_from_log_tx_does_not_block_subsequent_commit_without_group_commit() {
 
 fn busy_from_log_tx_does_not_block_subsequent_commit(group_commit: bool) {
     use std::time::Duration;
-    use turso_core::io::FileSyncType;
     use turso_core::mvcc;
-    use turso_core::mvcc::database::{LogRecord, RowVersion};
-    use turso_core::mvcc::persistent_storage::logical_log::{LogHeader, OnSerializationComplete};
     use turso_core::mvcc::persistent_storage::DurableStorage;
-    use turso_core::storage::sqlite3_ondisk::DatabaseHeader;
-    use turso_core::EncryptionContext;
-    use turso_core::{CheckpointResult, File, Result, IO};
 
-    /// BusyOnLogTxStorage is a test double that can be stubbed to return [LimboError::Busy] from log_tx.
-    #[derive(Debug)]
-    struct BusyOnLogTxStorage {
-        inner: Arc<dyn DurableStorage>,
-        arm_log_tx_busy: AtomicBool,
-    }
-    impl BusyOnLogTxStorage {
-        fn new(inner: Arc<dyn DurableStorage>) -> Arc<Self> {
-            Arc::new(Self {
-                inner,
-                arm_log_tx_busy: AtomicBool::new(false),
-            })
-        }
-        fn arm(&self) {
-            self.arm_log_tx_busy.store(true, Ordering::Release);
-        }
-    }
-    impl DurableStorage for BusyOnLogTxStorage {
-        fn serialize_row_version(
-            &self,
-            log_record: &mut LogRecord,
-            row_id: &RowID,
-            row_version: &RowVersion,
-            portable_extension: Option<&[u8]>,
-        ) -> Result<()> {
-            self.inner
-                .serialize_row_version(log_record, row_id, row_version, portable_extension)
-        }
-        fn serialize_database_header(
-            &self,
-            log_record: &mut LogRecord,
-            header: &DatabaseHeader,
-        ) -> Result<()> {
-            self.inner.serialize_database_header(log_record, header)
-        }
-        fn log_tx(
-            &self,
-            m: LogRecord,
-            c: OnSerializationComplete<'_>,
-        ) -> Result<(Completion, u64)> {
-            if self.arm_log_tx_busy.swap(false, Ordering::AcqRel) {
-                return Err(LimboError::Busy);
-            }
-            self.inner.log_tx(m, c)
-        }
-        fn upgrade_header_for_log_tx(&self, m: &LogRecord) -> Result<Option<Completion>> {
-            self.inner.upgrade_header_for_log_tx(m)
-        }
-        fn sync(&self, t: FileSyncType) -> Result<Completion> {
-            self.inner.sync(t)
-        }
-        fn update_header(&self) -> Result<Completion> {
-            self.inner.update_header()
-        }
-        fn truncate(
-            &self,
-            checkpointed_through_ts: u64,
-        ) -> Result<(
-            Completion,
-            turso_core::mvcc::persistent_storage::LogicalLogTruncateOutcome,
-        )> {
-            self.inner.truncate(checkpointed_through_ts)
-        }
-        fn reset_to_fresh_header(&self) -> Result<Completion> {
-            self.inner.reset_to_fresh_header()
-        }
-        fn get_logical_log_file(&self) -> Arc<dyn File> {
-            self.inner.get_logical_log_file()
-        }
-        fn logical_log_offset(&self) -> u64 {
-            self.inner.logical_log_offset()
-        }
-        fn should_checkpoint(&self) -> bool {
-            self.inner.should_checkpoint()
-        }
-        fn set_checkpoint_threshold(&self, t: i64) {
-            self.inner.set_checkpoint_threshold(t)
-        }
-        fn checkpoint_threshold(&self) -> i64 {
-            self.inner.checkpoint_threshold()
-        }
-        fn advance_logical_log_offset_after_success(&self, b: u64) -> Result<()> {
-            self.inner.advance_logical_log_offset_after_success(b)
-        }
-        fn discard_pending_log_write(&self) -> Result<()> {
-            self.inner.discard_pending_log_write()
-        }
-        fn restore_logical_log_state_after_recovery(&self, o: u64, c: u32) {
-            self.inner.restore_logical_log_state_after_recovery(o, c)
-        }
-        fn set_header(&self, h: LogHeader) {
-            self.inner.set_header(h)
-        }
-        fn on_checkpoint_start(&self) -> Result<()> {
-            self.inner.on_checkpoint_start()
-        }
-        fn on_checkpoint_end(&self, r: Result<&CheckpointResult>) -> Result<()> {
-            self.inner.on_checkpoint_end(r)
-        }
-        fn encryption_ctx(&self) -> Option<EncryptionContext> {
-            self.inner.encryption_ctx()
-        }
-    }
+    use super::busy_log_storage::BusyOnLogTxStorage;
 
     fn drive_to_done_or_timeout(stmt: &mut Statement, budget: usize) {
         for _ in 0..budget {
@@ -11247,6 +11279,9 @@ fn logical_log_offset_advances_only_after_on_log_write_complete() {
             turso_core::mvcc::persistent_storage::LogicalLogTruncateOutcome,
         )> {
             self.inner.truncate(checkpointed_through_ts)
+        }
+        fn finish_truncate(&self) {
+            self.inner.finish_truncate()
         }
         fn reset_to_fresh_header(&self) -> Result<Completion> {
             self.inner.reset_to_fresh_header()
@@ -11622,6 +11657,58 @@ fn test_auto_rowid_after_negative_explicit_rowid_uses_next_negative() {
     assert_eq!(rows[0][1].to_string(), "manual");
     assert_eq!(rows[1][0].as_int().unwrap(), -4);
     assert_eq!(rows[1][1].to_string(), "auto");
+}
+
+/// An uncommitted explicit negative rowid of another transaction must raise the
+/// rowid allocator, as a positive rowid does. Otherwise automatic rowids reuse it.
+#[test]
+fn test_auto_rowid_skips_concurrent_uncommitted_negative_rowid() {
+    // The positive case passes. The negative case must behave the same way.
+    for (base, explicit) in [(10, 12), (-10, -8)] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let conn1 = db.connect();
+        let conn2 = db.connect();
+
+        conn1
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn1
+            .execute(format!("INSERT INTO t(id, v) VALUES({base}, 'base')"))
+            .unwrap();
+
+        conn2.execute("BEGIN CONCURRENT").unwrap();
+        conn2
+            .execute(format!(
+                "INSERT INTO t(id, v) VALUES({explicit}, 'explicit')"
+            ))
+            .unwrap();
+
+        conn1.execute("INSERT INTO t(v) VALUES('auto1')").unwrap();
+        conn1.execute("INSERT INTO t(v) VALUES('auto2')").unwrap();
+
+        let commit = conn2.execute("COMMIT");
+        let rows = get_rows(&conn1, "SELECT id, v FROM t ORDER BY id");
+        assert!(
+            commit.is_ok(),
+            "explicit rowid {explicit}: commit failed with {commit:?}, rows {rows:?}"
+        );
+        assert_eq!(rows.len(), 4, "{rows:?}");
+    }
+}
+
+/// When the only row has rowid i64::MIN, the next automatic rowid is i64::MIN + 1,
+/// as in SQLite.
+#[test]
+fn test_auto_rowid_after_min_rowid() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO t(id, v) VALUES(-9223372036854775808, 'min')")
+        .unwrap();
+    conn.execute("INSERT INTO t(v) VALUES('auto')").unwrap();
+    let rows = get_rows(&conn, "SELECT id FROM t WHERE v = 'auto'");
+    assert_eq!(rows[0][0].as_int(), Some(i64::MIN + 1), "{rows:?}");
 }
 
 /// A passive checkpoint must not panic when collecting or writing a user-data tombstone
@@ -13802,4 +13889,471 @@ fn test_mvcc_portable_changes_resolve_user_table_after_cross_connection_checkpoi
         objects.iter().any(|object| object.name == "items"),
         "DML-only portable frame should resolve user table after cross-connection checkpoint"
     );
+}
+
+/// The uniqueness check of `PRAGMA integrity_check` looks up each index entry (`Found`) and
+/// steps to the next entry (`Next`). Here the next entry of (-6, 13, 250) is (-4, 14, 17) in
+/// the MvStore, and the B-tree holds (-2, 1, 314). The step ended the bounded MvStore range
+/// of the lookup, and the cursor compared the heads before it positioned the MvStore again.
+/// So it skipped (-4, 14, 17) and returned (-2, 1, 314) twice: once after each lookup, which
+/// the check reported as a non-unique entry.
+#[test]
+fn integrity_check_steps_to_mvstore_entry_after_index_lookup() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    for sql in [
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT, k INTEGER, u INTEGER)",
+        "CREATE UNIQUE INDEX t_u ON t(u)",
+        "INSERT INTO t VALUES (313, 'v1', -8, 1)",
+        "INSERT OR REPLACE INTO t(v, k, u) VALUES ('v3', -2, 1)",
+        "CREATE UNIQUE INDEX t_ku ON t(k, u)",
+        "PRAGMA wal_checkpoint(TRUNCATE)",
+        "INSERT INTO t VALUES (250, 'v13', -6, 13)",
+        "INSERT INTO t VALUES (17, 'v14', -4, 14)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    assert_eq!(
+        get_rows(&conn, "PRAGMA integrity_check"),
+        vec![vec![Value::from_text("ok".to_string())]]
+    );
+}
+
+/// Yields once at `point`, the first time the point comes after `armed` is set.
+#[derive(Debug)]
+struct YieldOnceAt {
+    point: YieldPoint,
+    armed: AtomicBool,
+}
+
+impl YieldInjector for YieldOnceAt {
+    fn should_yield(&self, _instance_id: u64, _selection_key: u64, point: YieldPoint) -> bool {
+        point == self.point && self.armed.swap(false, Ordering::SeqCst)
+    }
+}
+
+/// Runs `scan` in a transaction over checkpointed rows 1..=20. After `rows_before_yield`
+/// rows, the scan yields at `point`, and at the yield the same transaction runs `write`.
+/// Returns the column `id_column` of each row of the scan.
+fn scan_with_own_write_at_step_yield(
+    rows_before_yield: usize,
+    point: YieldPoint,
+    mvcc_tail: &str,
+    write: &str,
+    scan: &str,
+    id_column: usize,
+) -> Vec<i64> {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    for sql in [
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, w INT)",
+        "CREATE INDEX tv ON t(v)",
+        "INSERT INTO t SELECT value, value, 0 FROM generate_series(1, 20)",
+        "PRAGMA wal_checkpoint(TRUNCATE)",
+        mvcc_tail,
+        "BEGIN",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let injector = Arc::new(YieldOnceAt {
+        point,
+        armed: AtomicBool::new(rows_before_yield == 0),
+    });
+    conn.set_yield_injector(Some(injector.clone()));
+    let mut ids = Vec::new();
+    let mut stmt = conn.prepare(scan).unwrap();
+    let mut write = Some(write);
+    loop {
+        match stmt.step().unwrap() {
+            StepResult::IO => stmt._io().step().unwrap(),
+            StepResult::Yield => conn.execute(write.take().unwrap()).unwrap(),
+            StepResult::Row => {
+                let row = stmt.row().unwrap();
+                ids.push(row.get_value(id_column).as_int().unwrap());
+                injector
+                    .armed
+                    .store(ids.len() == rows_before_yield, Ordering::SeqCst);
+            }
+            StepResult::Done => break,
+            other => panic!("unexpected step result {other:?}"),
+        }
+    }
+    assert!(write.is_none(), "the scan did not yield at {point:?}");
+    drop(stmt);
+    conn.set_yield_injector(None);
+    conn.execute("ROLLBACK").unwrap();
+    ids
+}
+
+/// A step checked whether the MvStore changed only before its `NextStart` yield. A write of
+/// the same transaction at that yield gave row 2 a new MvStore version after the MvStore
+/// head (row 20). After the yield, the B-tree head found row 2 shadowed, and the MvStore
+/// iterator had already passed it, so the scan skipped row 2.
+#[test]
+fn step_sees_own_write_made_at_yield() {
+    let point = CursorYieldPoint::NextStart.point();
+    let tail = "UPDATE t SET w = 5 WHERE id = 20";
+    let ids = scan_with_own_write_at_step_yield(
+        1,
+        point,
+        tail,
+        "UPDATE t SET w = 7 WHERE id = 2",
+        "SELECT id FROM t",
+        0,
+    );
+    assert_eq!(ids, (1..=20).collect::<Vec<_>>());
+    let ids = scan_with_own_write_at_step_yield(
+        1,
+        point,
+        "UPDATE t SET w = 5 WHERE id = 1",
+        "UPDATE t SET w = 7 WHERE id = 19",
+        "SELECT id FROM t ORDER BY id DESC",
+        0,
+    );
+    assert_eq!(ids, (1..=20).rev().collect::<Vec<_>>());
+    // The update rewrites the index entry of row 2 with the same key.
+    let ids = scan_with_own_write_at_step_yield(
+        1,
+        point,
+        "UPDATE t SET v = 20 WHERE id = 20",
+        "UPDATE t SET v = 2 WHERE id = 2",
+        "SELECT v, id FROM t INDEXED BY tv WHERE v > 0 ORDER BY v",
+        1,
+    );
+    assert_eq!(ids, (1..=20).collect::<Vec<_>>());
+    // The same write while the step waits for the B-tree.
+    let ids = scan_with_own_write_at_step_yield(
+        1,
+        CursorYieldPoint::AdvanceBtreeForwardProgress.point(),
+        tail,
+        "UPDATE t SET w = 7 WHERE id = 2",
+        "SELECT id FROM t",
+        0,
+    );
+    assert_eq!(ids, (1..=20).collect::<Vec<_>>());
+}
+
+/// The walk of `rewind` or `last` to the first row did not check whether the MvStore
+/// changed while it waited for the B-tree. A write of the same transaction at that yield
+/// gave the first B-tree row a new MvStore version, which the MvStore iterator had already
+/// passed, so the scan skipped the first row.
+#[test]
+fn edge_walk_sees_own_write_made_at_yield() {
+    let ids = scan_with_own_write_at_step_yield(
+        0,
+        CursorYieldPoint::AdvanceBtreeForwardProgress.point(),
+        "UPDATE t SET w = 5 WHERE id = 20",
+        "UPDATE t SET w = 7 WHERE id = 1",
+        "SELECT id FROM t",
+        0,
+    );
+    assert_eq!(ids, (1..=20).collect::<Vec<_>>());
+    let ids = scan_with_own_write_at_step_yield(
+        0,
+        CursorYieldPoint::AdvanceBtreeBackwardProgress.point(),
+        "UPDATE t SET w = 5 WHERE id = 1",
+        "UPDATE t SET w = 7 WHERE id = 20",
+        "SELECT id FROM t ORDER BY id DESC",
+        0,
+    );
+    assert_eq!(ids, (1..=20).rev().collect::<Vec<_>>());
+}
+
+/// Regression for #8447: `SAVEPOINT s; INSERT ...; COMMIT` where the COMMIT
+/// yields, then `ROLLBACK TO s` on the same connection. The rollback succeeded
+/// and undid the rows in memory after the commit had built its log record, so
+/// the table was empty until the database was reopened and recovery replayed
+/// the record. Other statements of the connection panicked on the committing
+/// transaction, or (BEGIN) made the paused COMMIT skip the commit. Now every
+/// other statement of the connection, including one started before the
+/// COMMIT, and `Connection::close`, fail with `StatementsInProgress` until the
+/// commit finishes, while other connections keep working.
+#[test]
+fn statements_of_a_connection_wait_for_its_yielded_commit() {
+    use CommitYieldPoint::*;
+    for point in [
+        CommitValidation,
+        WaitForDependencies,
+        BuildLogRecordStart,
+        LogRecordPrepared,
+        LogRecordMarkedWritten,
+        BeforeGlobalHeaderUpdate,
+        BeforeFinishCommittedTx,
+    ] {
+        let mut db = MvccTestDbNoConn::new_with_random_db();
+        let conn = db.connect();
+        conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+            .unwrap();
+        conn.execute("SAVEPOINT s").unwrap();
+        for i in 0..5 {
+            conn.execute(format!("INSERT INTO t VALUES ({i})")).unwrap();
+        }
+        let mut started_select = conn.prepare("SELECT x FROM t").unwrap();
+        assert!(matches!(started_select.step().unwrap(), StepResult::Row));
+
+        let injector = FixedYieldInjector::new([point.point()]);
+        conn.set_yield_injector(Some(injector.clone()));
+        let mut commit = conn.prepare("COMMIT").unwrap();
+        while !injector.is_empty() {
+            assert!(
+                matches!(commit.step().unwrap(), StepResult::Yield | StepResult::IO),
+                "COMMIT finished without reaching {point:?}"
+            );
+        }
+        conn.set_yield_injector(None);
+
+        for sql in [
+            "ROLLBACK TO s",
+            "SAVEPOINT q",
+            "RELEASE s",
+            "INSERT INTO t VALUES (99)",
+            "SELECT count(*) FROM t",
+            "BEGIN",
+            "ROLLBACK",
+            "COMMIT",
+        ] {
+            let result = conn.execute(sql);
+            assert!(
+                matches!(result, Err(LimboError::StatementsInProgress(_))),
+                "{sql} during a COMMIT paused at {point:?} returned {result:?}"
+            );
+        }
+        let result = started_select.step();
+        assert!(
+            matches!(result, Err(LimboError::StatementsInProgress(_))),
+            "a SELECT started before a COMMIT paused at {point:?} returned {result:?}"
+        );
+        let result = conn.close();
+        assert!(
+            matches!(result, Err(LimboError::StatementsInProgress(_))),
+            "close() during a COMMIT paused at {point:?} returned {result:?}"
+        );
+        // Another connection still reads. It sees the rows of the committing
+        // transaction and takes a commit dependency on it, so it can finish
+        // only after the COMMIT.
+        let other = db.connect();
+        let mut other_select = other.prepare("SELECT count(*) FROM t").unwrap();
+        assert!(matches!(other_select.step().unwrap(), StepResult::Row));
+        assert_eq!(
+            *other_select.row().unwrap().get_value(0),
+            Value::from_i64(5)
+        );
+
+        commit.run_ignore_rows().unwrap();
+        drop(commit);
+        drop(started_select);
+        assert!(other_select.run_collect_rows().unwrap().is_empty());
+        drop(other_select);
+        drop(other);
+        assert_eq!(
+            get_rows(&conn, "SELECT count(*) FROM t"),
+            vec![vec![Value::from_i64(5)]]
+        );
+        conn.execute("INSERT INTO t VALUES (5)").unwrap();
+        drop(conn);
+        db.restart();
+        assert_eq!(
+            get_rows(&db.connect(), "SELECT count(*) FROM t"),
+            vec![vec![Value::from_i64(6)]],
+            "reopened database after a COMMIT paused at {point:?}"
+        );
+    }
+}
+
+/// The statements of a connection may run again as soon as its unfinished
+/// COMMIT is dropped or has failed, even if the failed COMMIT statement is
+/// not reset.
+#[test]
+fn statements_of_a_connection_run_after_its_commit_is_dropped_or_fails() {
+    let mut db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+
+    conn.execute("SAVEPOINT s").unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    let injector = FixedYieldInjector::new([CommitYieldPoint::LogRecordPrepared.point()]);
+    conn.set_yield_injector(Some(injector.clone()));
+    let mut commit = conn.prepare("COMMIT").unwrap();
+    while !injector.is_empty() {
+        assert!(matches!(
+            commit.step().unwrap(),
+            StepResult::Yield | StepResult::IO
+        ));
+    }
+    conn.set_yield_injector(None);
+    drop(commit);
+    assert_eq!(
+        get_rows(&conn, "SELECT count(*) FROM t"),
+        vec![vec![Value::from_i64(0)]],
+        "dropping the COMMIT rolls its transaction back"
+    );
+
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO t VALUES (2)").unwrap();
+    conn.set_failure_injector(Some(FixedFailureInjector::new([(
+        CommitYieldPoint::AfterRemoveTx.point(),
+        LimboError::TxError("synthetic commit failure".to_string()),
+    )])));
+    let mut failed_commit = conn.prepare("COMMIT").unwrap();
+    assert!(failed_commit.run_ignore_rows().is_err());
+    conn.set_failure_injector(None);
+    conn.execute("INSERT INTO t VALUES (3)").unwrap();
+    drop(failed_commit);
+
+    drop(conn);
+    db.restart();
+    assert_eq!(
+        get_rows(&db.connect(), "SELECT count(*) FROM t WHERE x = 3"),
+        vec![vec![Value::from_i64(1)]]
+    );
+}
+
+/// `nextval()` commits its sequence row in a transaction of its own, which
+/// the connection holds instead of the user's transaction until that commit
+/// ends. While that commit yields, the other statements of the connection
+/// wait like they do for the connection's own COMMIT.
+#[test]
+fn statements_of_a_connection_wait_for_a_yielded_nextval_commit() {
+    let mut db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    conn.execute("CREATE SEQUENCE seq").unwrap();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("BEGIN CONCURRENT").unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+
+    let injector = FixedYieldInjector::new([CommitYieldPoint::LogRecordPrepared.point()]);
+    conn.set_yield_injector(Some(injector.clone()));
+    let mut nextval = conn.prepare("SELECT nextval('seq')").unwrap();
+    while !injector.is_empty() {
+        assert!(matches!(
+            nextval.step().unwrap(),
+            StepResult::Yield | StepResult::IO
+        ));
+    }
+    conn.set_yield_injector(None);
+    for sql in [
+        "SELECT count(*) FROM t",
+        "INSERT INTO t VALUES (2)",
+        "COMMIT",
+    ] {
+        let result = conn.execute(sql);
+        assert!(
+            matches!(result, Err(LimboError::StatementsInProgress(_))),
+            "{sql} during a paused nextval() commit returned {result:?}"
+        );
+    }
+    assert_eq!(
+        nextval.run_collect_rows().unwrap(),
+        vec![vec![Value::from_i64(1)]]
+    );
+    drop(nextval);
+    conn.execute("INSERT INTO t VALUES (2)").unwrap();
+    conn.execute("COMMIT").unwrap();
+
+    drop(conn);
+    db.restart();
+    let conn = db.connect();
+    assert_eq!(
+        get_rows(&conn, "SELECT x FROM t"),
+        vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]]
+    );
+    assert_eq!(
+        get_rows(&conn, "SELECT nextval('seq')"),
+        vec![vec![Value::from_i64(2)]]
+    );
+}
+
+/// With `mvcc_checkpoint_threshold = 0` a COMMIT runs an auto-checkpoint
+/// after it has removed its transaction. While that checkpoint yields, the
+/// other statements of the connection wait. Without an attached database, an
+/// INSERT run then returned Ok and was lost, and every later write got Busy.
+/// With an attached MVCC database, which the COMMIT commits after the
+/// checkpoint, a ROLLBACK run then removed the attached transaction, and the
+/// COMMIT still returned Ok without the attached rows.
+#[test]
+fn statements_of_a_connection_wait_for_the_auto_checkpoint_of_its_commit() {
+    for with_attached in [false, true] {
+        for point in [
+            CheckpointYieldPoint::BeforeAcquireLock,
+            CheckpointYieldPoint::BeforePagerCommit,
+        ] {
+            let opts = DatabaseOpts::new().with_attach(true);
+            let mut db = MvccTestDbNoConn::new_with_random_db_with_opts(opts);
+            let aux_dir = tempfile::TempDir::new().unwrap();
+            let aux_path = aux_dir.path().join("aux.db");
+            let attach = format!("ATTACH '{}' AS aux", aux_path.to_str().unwrap());
+            let table = if with_attached { "aux.u" } else { "t" };
+            let conn = db.connect();
+            if with_attached {
+                conn.execute(&attach).unwrap();
+                conn.execute("PRAGMA aux.journal_mode = 'experimental_mvcc'")
+                    .unwrap();
+                conn.execute("CREATE TABLE aux.u (x INTEGER PRIMARY KEY)")
+                    .unwrap();
+            }
+            conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+                .unwrap();
+            conn.execute("PRAGMA mvcc_checkpoint_threshold = 0")
+                .unwrap();
+            conn.execute("BEGIN").unwrap();
+            conn.execute("INSERT INTO t VALUES (0)").unwrap();
+            if with_attached {
+                conn.execute("INSERT INTO aux.u VALUES (0), (1), (2), (3), (4)")
+                    .unwrap();
+            }
+
+            let injector = FixedYieldInjector::new([point.point()]);
+            conn.set_yield_injector(Some(injector.clone()));
+            let mut commit = conn.prepare("COMMIT").unwrap();
+            while !injector.is_empty() {
+                assert!(
+                    matches!(commit.step().unwrap(), StepResult::Yield | StepResult::IO),
+                    "COMMIT finished without reaching {point:?}"
+                );
+            }
+            conn.set_yield_injector(None);
+
+            for sql in [
+                "BEGIN".to_string(),
+                "ROLLBACK".to_string(),
+                format!("INSERT INTO {table} VALUES (51)"),
+                format!("SELECT count(*) FROM {table}"),
+            ] {
+                let result = conn.execute(&sql);
+                assert!(
+                    matches!(result, Err(LimboError::StatementsInProgress(_))),
+                    "{sql} during a COMMIT paused at {point:?} (attached: {with_attached}) returned {result:?}"
+                );
+            }
+            commit.run_ignore_rows().unwrap();
+            drop(commit);
+            let expected = if with_attached { 5 } else { 1 };
+            assert_eq!(
+                get_rows(&conn, &format!("SELECT count(*) FROM {table}")),
+                vec![vec![Value::from_i64(expected)]]
+            );
+            conn.execute(format!("INSERT INTO {table} VALUES (52)"))
+                .unwrap();
+            drop(conn);
+
+            db.restart();
+            let conn = db.connect();
+            if with_attached {
+                conn.execute(&attach).unwrap();
+                conn.execute("PRAGMA aux.journal_mode = 'experimental_mvcc'")
+                    .unwrap();
+            }
+            assert_eq!(
+                get_rows(&conn, "SELECT count(*) FROM t"),
+                vec![vec![Value::from_i64(if with_attached { 1 } else { 2 })]]
+            );
+            assert_eq!(
+                get_rows(&conn, &format!("SELECT count(*) FROM {table}")),
+                vec![vec![Value::from_i64(expected + 1)]],
+                "reopened database after a COMMIT paused at {point:?} (attached: {with_attached})"
+            );
+        }
+    }
 }

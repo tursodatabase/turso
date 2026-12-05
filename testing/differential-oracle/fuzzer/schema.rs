@@ -565,19 +565,20 @@ impl SchemaIntrospector {
                 DataType::TextArray
             };
         }
+        // The affinity rules of SQLite, in the order SQLite applies them.
+        // ANY is the untyped column type of a STRICT table.
         if upper.contains("INT") {
             DataType::Integer
-        } else if upper.contains("REAL")
-            || upper.contains("FLOA")
-            || upper.contains("DOUB")
-            || upper.contains("NUMERIC")
-        {
-            DataType::Real
-        } else if upper.contains("BLOB") || upper.is_empty() {
-            DataType::Blob
-        } else {
-            // TEXT affinity for everything else (CHAR, CLOB, TEXT, VARCHAR, etc.)
+        } else if upper.contains("CHAR") || upper.contains("CLOB") || upper.contains("TEXT") {
             DataType::Text
+        } else if upper.contains("BLOB") {
+            DataType::Blob
+        } else if upper.is_empty() || upper == "ANY" {
+            DataType::Any
+        } else if upper.contains("REAL") || upper.contains("FLOA") || upper.contains("DOUB") {
+            DataType::Real
+        } else {
+            DataType::Numeric
         }
     }
 }
@@ -624,6 +625,15 @@ mod tests {
         assert!(matches!(
             SchemaIntrospector::parse_type("BLOB"),
             DataType::Blob
+        ));
+        assert!(matches!(SchemaIntrospector::parse_type(""), DataType::Any));
+        assert!(matches!(
+            SchemaIntrospector::parse_type("DECIMAL(10,2)"),
+            DataType::Numeric
+        ));
+        assert!(matches!(
+            SchemaIntrospector::parse_type("BOOLEAN"),
+            DataType::Numeric
         ));
     }
 

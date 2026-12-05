@@ -2,11 +2,7 @@
 //! functions' code.
 
 use crate::dialect::ScalarFuncContext;
-use crate::functions::datetime::{
-    exec_date, exec_date_diff, exec_date_minus, exec_date_plus, exec_datetime_full, exec_julianday,
-    exec_strftime, exec_time, exec_timediff, exec_unixepoch,
-};
-use crate::functions::datetime_input::exec_temporal_encode;
+use crate::functions::datetime::exec_date_time_function;
 use crate::functions::math::{exec_gcd, exec_lcm};
 use crate::functions::printf::exec_printf;
 use crate::functions::string::{exec_lpad, exec_repeat, exec_rpad};
@@ -14,22 +10,20 @@ use crate::info;
 #[cfg(feature = "json")]
 use crate::json;
 use crate::namespace::{mangle_name, NamespaceId};
-use crate::numeric::decimal::{
-    bigdecimal_to_blob, blob_to_bigdecimal, check_numeric_limits, format_numeric,
-    numeric_from_value, validate_precision_scale, MAX_FRACTION_DIGITS,
-};
+use crate::numeric::decimal::Decimal;
 use crate::numeric::Numeric;
 use crate::stats::StatAccum;
 use crate::translate::roles;
 use crate::types::AsValueRef;
 use crate::vdbe::array::{
-    compute_array_length_at_dim, exec_array_append, exec_array_cat, exec_array_contains,
+    compute_array_length_at_dim, compute_array_lower_at_dim, compute_array_upper_at_dim,
+    compute_cardinality, exec_array_append, exec_array_cat, exec_array_contains,
     exec_array_contains_all, exec_array_overlap, exec_array_position, exec_array_prepend,
     exec_array_remove, exec_array_slice, exec_array_to_string, exec_string_to_array,
 };
+use crate::vdbe::value::{sqlite_bytes_prefix, SqliteUtf8Chars};
 use crate::vdbe::{registers_to_ref_values, Register};
 use crate::{LimboError, Value, ValueRef};
-use bigdecimal::Zero;
 use branches::{mark_unlikely, unlikely};
 use std::borrow::Cow;
 use std::sync::atomic::Ordering;
@@ -62,18 +56,14 @@ use crate::function::{AggFunc, Func, MathFunc, ScalarFunc, VectorFunc, WindowFun
 /// surface regardless of the frontend dialect.
 pub fn resolve_builtin_function(name: &str, arg_count: usize) -> crate::Result<Option<Func>> {
     let func = resolve_builtin_function_name(name, arg_count)?;
-    // Reject scalar calls whose argument count is not in `arities()`.
-    if let Some(Func::Scalar(srf)) = &func {
-        let arities = srf.arities();
-        if !arities.contains(&-1) && !arities.contains(&(arg_count as i32)) {
-            crate::bail_parse_error!("wrong number of arguments to function {}()", name)
-        }
+    if func.as_ref().is_some_and(|func| !func.takes(arg_count)) {
+        crate::bail_parse_error!("wrong number of arguments to function {}()", name)
     }
     Ok(func)
 }
 
 /// Resolves a built-in function by name without checking the argument count
-/// of scalar functions.
+/// of a function that is not an aggregate or a window function.
 pub(crate) fn resolve_builtin_function_name(
     name: &str,
     arg_count: usize,
@@ -116,7 +106,7 @@ pub(crate) fn resolve_builtin_function_name(
             }
             Ok(Some(Func::Agg(AggFunc::Min)))
         }
-        "nullif" if arg_count == 2 => Ok(Some(Func::Scalar(ScalarFunc::Nullif))),
+        "nullif" => Ok(Some(Func::Scalar(ScalarFunc::Nullif))),
         "string_agg" => {
             if arg_count != 2 {
                 crate::bail_parse_error!("wrong number of arguments to function {}()", name)
@@ -218,18 +208,8 @@ pub(crate) fn resolve_builtin_function_name(
         "json_group_object" => Ok(Some(Func::Agg(AggFunc::JsonGroupObject))),
         "char" | "chr" => Ok(Some(Func::Scalar(ScalarFunc::Char))),
         "coalesce" => Ok(Some(Func::Scalar(ScalarFunc::Coalesce))),
-        "concat" => {
-            if arg_count == 0 {
-                crate::bail_parse_error!("wrong number of arguments to function {}()", name)
-            }
-            Ok(Some(Func::Scalar(ScalarFunc::Concat)))
-        }
-        "concat_ws" => {
-            if arg_count < 2 {
-                crate::bail_parse_error!("wrong number of arguments to function {}()", name)
-            }
-            Ok(Some(Func::Scalar(ScalarFunc::ConcatWs)))
-        }
+        "concat" => Ok(Some(Func::Scalar(ScalarFunc::Concat))),
+        "concat_ws" => Ok(Some(Func::Scalar(ScalarFunc::ConcatWs))),
         "changes" => Ok(Some(Func::Scalar(ScalarFunc::Changes))),
         "total_changes" => Ok(Some(Func::Scalar(ScalarFunc::TotalChanges))),
         "glob" => Ok(Some(Func::Scalar(ScalarFunc::Glob))),
@@ -395,7 +375,6 @@ pub(crate) fn resolve_builtin_function_name(
         "fts_highlight" => Ok(Some(Func::Fts(FtsFunc::Highlight))),
         // Test type functions (for custom type system testing)
         "test_uint_encode" => Ok(Some(Func::Scalar(ScalarFunc::TestUintEncode))),
-        "test_uint_decode" => Ok(Some(Func::Scalar(ScalarFunc::TestUintDecode))),
         #[cfg(feature = "test_helper")]
         "test_nondet_counter" => Ok(Some(Func::Scalar(ScalarFunc::TestNondetCounter))),
         "string_reverse" | "reverse" => Ok(Some(Func::Scalar(ScalarFunc::StringReverse))),
@@ -407,26 +386,17 @@ pub(crate) fn resolve_builtin_function_name(
         // Built-in type support functions
         "boolean_to_int" => Ok(Some(Func::Scalar(ScalarFunc::BooleanToInt))),
         "int_to_boolean" => Ok(Some(Func::Scalar(ScalarFunc::IntToBoolean))),
-        "validate_ipaddr" => Ok(Some(Func::Scalar(ScalarFunc::ValidateIpAddr))),
-        "temporal_encode" => Ok(Some(Func::Scalar(ScalarFunc::TemporalEncode))),
-        "numeric_encode" => Ok(Some(Func::Scalar(ScalarFunc::NumericEncode))),
+        "enum_invalid_label" => Ok(Some(Func::Scalar(ScalarFunc::EnumInvalidLabel))),
         "numeric_fit" => Ok(Some(Func::Scalar(ScalarFunc::NumericFit))),
-        "numeric_decode" => Ok(Some(Func::Scalar(ScalarFunc::NumericDecode))),
-        "numeric_add" => Ok(Some(Func::Scalar(ScalarFunc::NumericAdd))),
-        "numeric_sub" => Ok(Some(Func::Scalar(ScalarFunc::NumericSub))),
-        "numeric_mul" => Ok(Some(Func::Scalar(ScalarFunc::NumericMul))),
-        "numeric_div" => Ok(Some(Func::Scalar(ScalarFunc::NumericDiv))),
-        "numeric_mod" => Ok(Some(Func::Scalar(ScalarFunc::NumericMod))),
-        "numeric_neg" => Ok(Some(Func::Scalar(ScalarFunc::NumericNeg))),
-        "date_plus" => Ok(Some(Func::Scalar(ScalarFunc::DatePlus))),
-        "date_minus" => Ok(Some(Func::Scalar(ScalarFunc::DateMinus))),
-        "date_diff" => Ok(Some(Func::Scalar(ScalarFunc::DateDiff))),
         // Array construction / element access (desugared from syntax)
         "array" => Ok(Some(Func::Scalar(ScalarFunc::Array))),
         "array_element" => Ok(Some(Func::Scalar(ScalarFunc::ArrayElement))),
         "array_set_element" => Ok(Some(Func::Scalar(ScalarFunc::ArraySetElement))),
         // Array functions
-        "array_length" | "array_upper" => Ok(Some(Func::Scalar(ScalarFunc::ArrayLength))),
+        "array_length" => Ok(Some(Func::Scalar(ScalarFunc::ArrayLength))),
+        "cardinality" => Ok(Some(Func::Scalar(ScalarFunc::Cardinality))),
+        "array_lower" => Ok(Some(Func::Scalar(ScalarFunc::ArrayLower))),
+        "array_upper" => Ok(Some(Func::Scalar(ScalarFunc::ArrayUpper))),
         "array_append" => Ok(Some(Func::Scalar(ScalarFunc::ArrayAppend))),
         "array_prepend" => Ok(Some(Func::Scalar(ScalarFunc::ArrayPrepend))),
         "array_cat" => Ok(Some(Func::Scalar(ScalarFunc::ArrayCat))),
@@ -503,9 +473,12 @@ pub fn call_builtin_scalar(
             if matches!(pattern_value, Value::Null) || matches!(match_value, Value::Null) {
                 return Ok(Value::Null);
             }
-            let pattern_cow = text_or_cast_to_text(pattern_value)?;
-            let match_cow = text_or_cast_to_text(match_value)?;
-            let matches = Value::exec_glob(&pattern_cow, &match_cow)?;
+            let matches = match (pattern_value, match_value) {
+                (Value::Text(pattern), Value::Text(text)) => {
+                    Value::exec_glob(pattern.as_str(), text.as_str())?
+                }
+                _ => exec_glob_converted(pattern_value, match_value)?,
+            };
             Ok(Value::from_i64(matches as i64))
         }
         ScalarFunc::Instr => Ok(match args[0].get_value().exec_instr(args[1].get_value()) {
@@ -525,8 +498,9 @@ pub fn call_builtin_scalar(
                 if matches!(escape_value, Value::Null) {
                     return Ok(Value::Null);
                 }
-                let escape_cow = text_or_cast_to_text(escape_value)?;
-                let mut chars = escape_cow.chars();
+                // Like SQLite, count the characters before the first NUL only.
+                let escape_bytes = like_operand_bytes(escape_value)?;
+                let mut chars = SqliteUtf8Chars::new(sqlite_bytes_prefix(&escape_bytes));
                 let c = chars.next();
                 if c.is_none() || chars.next().is_some() {
                     return Err(LimboError::SqlError(
@@ -537,7 +511,7 @@ pub fn call_builtin_scalar(
             }
             let matches = match (pattern_value, match_value) {
                 (Value::Text(pattern), Value::Text(text)) => {
-                    Value::exec_like(pattern.as_str(), text.as_str(), escape_char)?
+                    Value::exec_like(pattern.as_str(), text.as_str(), text_escape(escape_char))?
                 }
                 _ => exec_like_converted(pattern_value, match_value, escape_char)?,
             };
@@ -720,26 +694,26 @@ pub fn call_builtin_scalar(
                 length_value.map(|x| x.get_value()),
             )?)
         }
-        ScalarFunc::Date => Ok(exec_date(context.clock, registers_to_ref_values(args))),
-        ScalarFunc::Time => Ok(exec_time(context.clock, registers_to_ref_values(args))),
-        ScalarFunc::TimeDiff => {
-            if args.len() != 2 {
-                return Ok(Value::Null);
+        ScalarFunc::Date
+        | ScalarFunc::Time
+        | ScalarFunc::DateTime
+        | ScalarFunc::JulianDay
+        | ScalarFunc::UnixEpoch
+        | ScalarFunc::StrfTime
+        | ScalarFunc::TimeDiff => {
+            let (value, not_pure) =
+                exec_date_time_function(func, context.clock, registers_to_ref_values(args));
+            match context.pure_call {
+                // The text of SQLite's sqlite3NotPureFunc.
+                Some(place) if not_pure => Err(LimboError::SqlError(format!(
+                    "non-deterministic use of {func}() in {place}"
+                ))),
+                _ => Ok(value),
             }
-            Ok(exec_timediff(
-                context.clock,
-                [args[0].get_value(), args[1].get_value()],
-            ))
         }
         ScalarFunc::TotalChanges => Ok(Value::from_i64(
             connection.total_changes.load(Ordering::SeqCst),
         )),
-        ScalarFunc::DateTime => Ok(exec_datetime_full(
-            context.clock,
-            registers_to_ref_values(args),
-        )),
-        ScalarFunc::JulianDay => Ok(exec_julianday(context.clock, registers_to_ref_values(args))),
-        ScalarFunc::UnixEpoch => Ok(exec_unixepoch(context.clock, registers_to_ref_values(args))),
         ScalarFunc::SqliteVersion => Ok(Value::build_text(execute_sqlite_version())),
         ScalarFunc::SqliteSourceId => Ok(Value::build_text(format!(
             "{} {}",
@@ -754,7 +728,6 @@ pub fn call_builtin_scalar(
                 args[2].get_value(),
             )?)
         }
-        ScalarFunc::StrfTime => Ok(exec_strftime(context.clock, registers_to_ref_values(args))),
         ScalarFunc::Printf => exec_printf(args),
         ScalarFunc::TableColumnsJsonArray => {
             assert_eq!(args.len(), 1);
@@ -1016,13 +989,6 @@ pub fn call_builtin_scalar(
                 }
             })
         }
-        ScalarFunc::TestUintDecode => {
-            check_arg_count(args, 1)?;
-            Ok(match args[0].get_value() {
-                Value::Null => Value::Null,
-                other => other.clone(),
-            })
-        }
         ScalarFunc::StringReverse => {
             check_arg_count(args, 1)?;
             Ok(match args[0].get_value() {
@@ -1068,35 +1034,7 @@ pub fn call_builtin_scalar(
         }
         ScalarFunc::BooleanToInt => {
             check_arg_count(args, 1)?;
-            Ok(match args[0].get_value() {
-                Value::Null => Value::Null,
-                Value::Numeric(Numeric::Integer(i)) => match *i {
-                    0 => Value::from_i64(0),
-                    1 => Value::from_i64(1),
-                    _ => {
-                        return Err(LimboError::Constraint(format!(
-                            "invalid input for type boolean: \"{i}\""
-                        )));
-                    }
-                },
-                Value::Text(t) => {
-                    let v = &t.value;
-                    match v.to_ascii_lowercase().as_str() {
-                        "true" | "t" | "yes" | "on" | "1" => Value::from_i64(1),
-                        "false" | "f" | "no" | "off" | "0" => Value::from_i64(0),
-                        _ => {
-                            return Err(LimboError::Constraint(format!(
-                                "invalid input for type boolean: \"{v}\""
-                            )));
-                        }
-                    }
-                }
-                other => {
-                    return Err(LimboError::Constraint(format!(
-                        "invalid input for type boolean: \"{other}\""
-                    )));
-                }
-            })
+            exec_boolean_to_int(args[0].get_value())
         }
         ScalarFunc::IntToBoolean => {
             check_arg_count(args, 1)?;
@@ -1106,132 +1044,22 @@ pub fn call_builtin_scalar(
                 _ => Value::build_text("true".to_string()),
             })
         }
-        ScalarFunc::ValidateIpAddr => {
-            check_arg_count(args, 1)?;
-            Ok(match args[0].get_value() {
-                Value::Null => Value::Null,
-                Value::Text(t) => {
-                    let v = &t.value;
-                    v.parse::<std::net::IpAddr>().map_err(|_| {
-                        LimboError::Constraint(format!("invalid input for type inet: \"{v}\""))
-                    })?;
-                    args[0].get_value().clone()
-                }
-                other => {
-                    return Err(LimboError::Constraint(format!(
-                        "invalid input for type inet: \"{other}\""
-                    )));
-                }
-            })
-        }
-        ScalarFunc::NumericEncode => {
-            check_arg_count(args, 1)?;
-            Ok(match args[0].get_value() {
-                Value::Null => Value::Null,
-                other => {
-                    let bd = numeric_from_value(other)?;
-                    Value::from_blob(bigdecimal_to_blob(&bd))
-                }
-            })
-        }
-        ScalarFunc::TemporalEncode => {
+        ScalarFunc::EnumInvalidLabel => {
             check_arg_count(args, 2)?;
-            exec_temporal_encode(args[0].get_value(), args[1].get_value())
+            Err(LimboError::InvalidEnumLabel(Box::new(
+                crate::error::InvalidEnumLabel {
+                    type_name: args[1].get_value().to_string(),
+                    label: args[0].get_value().to_string(),
+                },
+            )))
         }
         ScalarFunc::NumericFit => {
             check_arg_count(args, 3)?;
-            Ok(match args[0].get_value() {
-                Value::Null => Value::Null,
-                Value::Blob(stored) => {
-                    let bd = blob_to_bigdecimal(stored)?;
-                    let (
-                        Value::Numeric(Numeric::Integer(precision)),
-                        Value::Numeric(Numeric::Integer(scale)),
-                    ) = (args[1].get_value(), args[2].get_value())
-                    else {
-                        return Err(LimboError::Constraint(
-                            "numeric_fit: precision and scale must be integers".to_string(),
-                        ));
-                    };
-                    let fitted = validate_precision_scale(&bd, *precision, *scale)?;
-                    Value::from_blob(bigdecimal_to_blob(&fitted))
-                }
-                other => {
-                    return Err(LimboError::InternalError(format!(
-                        "numeric_fit expects a stored numeric, got {}",
-                        other.value_type()
-                    )));
-                }
-            })
-        }
-        ScalarFunc::NumericDecode => {
-            check_arg_count(args, 1)?;
-            Ok(match args[0].get_value() {
-                Value::Null => Value::Null,
-                Value::Blob(b) => Value::build_text(format_numeric(&blob_to_bigdecimal(b)?)),
-                other => {
-                    return Err(LimboError::Constraint(format!(
-                        "numeric_decode: expected blob, got \"{other}\""
-                    )));
-                }
-            })
-        }
-        ScalarFunc::NumericAdd
-        | ScalarFunc::NumericSub
-        | ScalarFunc::NumericMul
-        | ScalarFunc::NumericDiv
-        | ScalarFunc::NumericMod => {
-            check_arg_count(args, 2)?;
-            let lhs_val = args[0].get_value();
-            let rhs_val = args[1].get_value();
-            Ok(match (lhs_val, rhs_val) {
-                (Value::Null, _) | (_, Value::Null) => Value::Null,
-                _ => {
-                    let a = numeric_from_value(lhs_val)?;
-                    let b = numeric_from_value(rhs_val)?;
-                    let (a_scale, b_scale) =
-                        (a.fractional_digit_count(), b.fractional_digit_count());
-                    let res = match func {
-                        ScalarFunc::NumericAdd => (a + b).with_scale(a_scale.max(b_scale)),
-                        ScalarFunc::NumericSub => (a - b).with_scale(a_scale.max(b_scale)),
-                        ScalarFunc::NumericMul => (a * b).with_scale_round(
-                            (a_scale + b_scale).min(MAX_FRACTION_DIGITS),
-                            bigdecimal::RoundingMode::HalfUp,
-                        ),
-                        ScalarFunc::NumericDiv | ScalarFunc::NumericMod => {
-                            if b.is_zero() {
-                                return Err(LimboError::Constraint("division by zero".to_string()));
-                            }
-                            if matches!(func, ScalarFunc::NumericDiv) {
-                                a / b
-                            } else {
-                                (a % b).with_scale(a_scale.max(b_scale))
-                            }
-                        }
-                        _ => unreachable!(),
-                    };
-                    check_numeric_limits(&res)?;
-                    Value::build_text(format_numeric(&res))
-                }
-            })
-        }
-        ScalarFunc::NumericNeg => {
-            check_arg_count(args, 1)?;
-            Ok(match args[0].get_value() {
-                Value::Null => Value::Null,
-                val => Value::build_text(format_numeric(&-numeric_from_value(val)?)),
-            })
-        }
-        ScalarFunc::DatePlus | ScalarFunc::DateMinus | ScalarFunc::DateDiff => {
-            check_arg_count(args, 2)?;
-            let lhs = args[0].get_value();
-            let rhs = args[1].get_value();
-            match func {
-                ScalarFunc::DatePlus => exec_date_plus(context.clock, lhs, rhs),
-                ScalarFunc::DateMinus => exec_date_minus(context.clock, lhs, rhs),
-                ScalarFunc::DateDiff => exec_date_diff(context.clock, lhs, rhs),
-                _ => unreachable!(),
-            }
+            exec_numeric_fit(
+                args[0].get_value(),
+                args[1].get_value(),
+                args[2].get_value(),
+            )
         }
         ScalarFunc::ArrayAppend => {
             check_arg_count(args, 2)?;
@@ -1275,6 +1103,21 @@ pub fn call_builtin_scalar(
                     None => Value::Null,
                 },
             )
+        }
+        ScalarFunc::Cardinality => {
+            check_arg_count(args, 2)?;
+            let dimensions = args[1].get_value().as_int().unwrap_or(1);
+            Ok(compute_cardinality(args[0].get_value(), dimensions)
+                .map_or(Value::Null, Value::from_i64))
+        }
+        ScalarFunc::ArrayLower | ScalarFunc::ArrayUpper => {
+            check_arg_count(args, 2)?;
+            let dim = args[1].get_value().as_int().unwrap_or(0);
+            let bound = match func {
+                ScalarFunc::ArrayLower => compute_array_lower_at_dim(args[0].get_value(), dim),
+                _ => compute_array_upper_at_dim(args[0].get_value(), dim),
+            };
+            Ok(bound.map_or(Value::Null, Value::from_i64))
         }
         ScalarFunc::ArraySlice => {
             check_arg_count(args, 3)?;
@@ -1325,14 +1168,69 @@ pub fn call_builtin_scalar(
     }
 }
 
-fn text_or_cast_to_text(value: &Value) -> crate::Result<Cow<'_, str>> {
-    match value {
-        Value::Text(s) => Ok(Cow::Borrowed(s.as_str())),
-        v => match v.exec_cast("TEXT")? {
-            Value::Text(s) => Ok(Cow::Owned(s.to_string())),
-            _ => unreachable!("Cast to TEXT should yield Text"),
+/// The stored form of a boolean: 1 or 0 for an integer or a text that is a
+/// boolean, and an error for another value.
+pub(crate) fn exec_boolean_to_int(value: &Value) -> crate::Result<Value> {
+    Ok(match value {
+        Value::Null => Value::Null,
+        Value::Numeric(Numeric::Integer(i)) => match *i {
+            0 => Value::from_i64(0),
+            1 => Value::from_i64(1),
+            _ => {
+                return Err(LimboError::Constraint(format!(
+                    "invalid input for type boolean: \"{i}\""
+                )));
+            }
         },
-    }
+        Value::Text(t) => {
+            let v = &t.value;
+            match v.to_ascii_lowercase().as_str() {
+                "true" | "t" | "yes" | "on" | "1" => Value::from_i64(1),
+                "false" | "f" | "no" | "off" | "0" => Value::from_i64(0),
+                _ => {
+                    return Err(LimboError::Constraint(format!(
+                        "invalid input for type boolean: \"{v}\""
+                    )));
+                }
+            }
+        }
+        other => {
+            return Err(LimboError::Constraint(format!(
+                "invalid input for type boolean: \"{other}\""
+            )));
+        }
+    })
+}
+
+/// The stored numeric `value` rounded to `scale`, or an error when it has
+/// more digits than `precision` allows.
+pub(crate) fn exec_numeric_fit(
+    value: &Value,
+    precision: &Value,
+    scale: &Value,
+) -> crate::Result<Value> {
+    Ok(match value {
+        Value::Null => Value::Null,
+        Value::Blob(stored) => {
+            let value = Decimal::from_blob(stored)?;
+            let (
+                Value::Numeric(Numeric::Integer(precision)),
+                Value::Numeric(Numeric::Integer(scale)),
+            ) = (precision, scale)
+            else {
+                return Err(LimboError::Constraint(
+                    "numeric_fit: precision and scale must be integers".to_string(),
+                ));
+            };
+            Value::from_blob(value.fit(*precision, *scale)?.to_blob())
+        }
+        other => {
+            return Err(LimboError::InternalError(format!(
+                "numeric_fit expects a stored numeric, got {}",
+                other.value_type()
+            )));
+        }
+    })
 }
 
 /// LIKE with an operand that is not TEXT: both are converted to TEXT first.
@@ -1340,11 +1238,48 @@ fn text_or_cast_to_text(value: &Value) -> crate::Result<Cow<'_, str>> {
 fn exec_like_converted(
     pattern_value: &Value,
     match_value: &Value,
-    escape_char: Option<char>,
+    escape_char: Option<u32>,
 ) -> crate::Result<bool> {
-    let pattern_cow = text_or_cast_to_text(pattern_value)?;
-    let match_cow = text_or_cast_to_text(match_value)?;
-    Value::exec_like(&pattern_cow, &match_cow, escape_char)
+    let pattern = like_operand_bytes(pattern_value)?;
+    let text = like_operand_bytes(match_value)?;
+    match (std::str::from_utf8(&pattern), std::str::from_utf8(&text)) {
+        (Ok(pattern), Ok(text)) => Value::exec_like(pattern, text, text_escape(escape_char)),
+        _ => Value::exec_like_bytes(&pattern, &text, escape_char),
+    }
+}
+
+/// GLOB with an operand that is not TEXT: both are converted to TEXT first.
+#[inline(never)]
+fn exec_glob_converted(pattern_value: &Value, match_value: &Value) -> crate::Result<bool> {
+    let pattern = like_operand_bytes(pattern_value)?;
+    let text = like_operand_bytes(match_value)?;
+    match (std::str::from_utf8(&pattern), std::str::from_utf8(&text)) {
+        (Ok(pattern), Ok(text)) => Value::exec_glob(pattern, text),
+        _ => Value::exec_glob_bytes(&pattern, &text),
+    }
+}
+
+/// The bytes that LIKE and GLOB match for an operand. A BLOB keeps its bytes,
+/// which can be invalid UTF-8, because SQLite reads them with its own
+/// character rules (see `Value::exec_like_bytes`). CAST would make one U+FFFD
+/// for each byte of an invalid sequence and so change how many characters
+/// `_` and `?` see.
+fn like_operand_bytes(value: &Value) -> crate::Result<Cow<'_, [u8]>> {
+    match value {
+        Value::Text(s) => Ok(Cow::Borrowed(s.as_str().as_bytes())),
+        Value::Blob(b) => Ok(Cow::Borrowed(b.as_slice())),
+        v => match v.exec_cast("TEXT")? {
+            Value::Text(s) => Ok(Cow::Owned(s.as_str().as_bytes().to_vec())),
+            _ => unreachable!("Cast to TEXT should yield Text"),
+        },
+    }
+}
+
+/// The ESCAPE character for a pattern that is valid UTF-8. A value that is not
+/// a `char` (above U+10FFFF) cannot occur in such a pattern, so it has no
+/// effect there.
+fn text_escape(escape: Option<u32>) -> Option<char> {
+    escape.and_then(char::from_u32)
 }
 
 fn check_arg_count(args: &[Register], expected: usize) -> crate::Result<()> {

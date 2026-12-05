@@ -22,6 +22,10 @@ env:
   # Keeps file and line numbers in backtraces but drops the rest of the
   # debug info, which makes the Rust cache entries smaller.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # Compiles the `turso_macros::spec` specs; a spec that fails panics. Jobs
+  # put these flags in CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS, not in
+  # RUSTFLAGS, because RUSTFLAGS replaces the rustflags of .cargo/config.toml.
+  SPEC_RUSTFLAGS: --cfg anodized_panic --cfg anodized_discard_specs
 
 jobs:
   license-check:
@@ -197,6 +201,12 @@ jobs:
           LOCAL_SYNC_SERVER_DIR: "1"
         run: cargo nextest run -p turso --all-features --locked --no-fail-fast -E 'test(/^sync::/)' --no-tests=fail --failure-output=final
         timeout-minutes: 20
+      - name: Test encrypted sync through Rust SDK
+        if: runner.os == 'Linux' && matrix.suite == 'extra'
+        run: |
+          cargo build --locked -p turso --example sync_encryption_e2e --all-features
+          python3 testing/cli_tests/sync_encryption.py
+        timeout-minutes: 10
       - name: Test doctests
         if: matrix.suite == 'extra'
         env:
@@ -256,6 +266,34 @@ jobs:
       - name: Test integrity_check corruption and short reads (no checksum feature because it interferes with the test)
         run: cargo nextest run -p core_tester --locked --no-fail-fast -E 'test(integrity_check) | test(short_read)' --failure-output=final
         timeout-minutes: 5
+
+  # Runs the core unit and integration tests with the specs on, so a test
+  # that breaks a spec fails.
+  spec-tests:
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Setup mold linker
+        uses: "./.github/shared/setup-mold"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v1-rust-specs"
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+      - name: Test turso_core and core_tester with specs
+        # The `*_cost_scaling` tests count the work of queries on growing data.
+        # With the specs on, they use half of the CPU time of this job. Other
+        # tests run the same specs on smaller data, and the test job runs
+        # these tests without specs.
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ${{ env.SPEC_RUSTFLAGS }}
+          NEXTEST_PROFILE: ci
+        run: cargo nextest run -p turso_core -p core_tester --locked --no-fail-fast -E 'not binary(fuzz_tests) and not binary(pending_byte_tests) and not test(/_cost_scaling/)' --failure-output=final
+        timeout-minutes: 35
 
   build-windows-arm64-cli:
     # Stays on GitHub-hosted: Blacksmith Windows images lack the MSVC ARM64
@@ -351,6 +389,48 @@ jobs:
       - name: Run conn_raw_api-gated core tests
         run: cargo nextest run -p turso_core --features conn_raw_api --locked --no-fail-fast --failure-output=final
 
+  synctest:
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Setup mold linker
+        uses: "./.github/shared/setup-mold"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v1-rust-synctest"
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: useblacksmith/setup-node@v5
+        with:
+          node-version: 24
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: testing/synctest/drivers/go/go.sum
+      - name: Build tursodb and synctest
+        run: cargo build --locked --bin tursodb --bin synctest
+      - name: Run sync scenarios (rust)
+        run: target/debug/synctest run testing/synctest/tests
+      - name: Build the JavaScript driver
+        working-directory: bindings/javascript
+        run: |
+          node .yarn/releases/yarn-4.9.2.cjs install
+          node .yarn/releases/yarn-4.9.2.cjs workspace @tursodatabase/database-common build
+          node .yarn/releases/yarn-4.9.2.cjs workspace @tursodatabase/sync-common build
+          cd sync/packages/native
+          npx napi build --platform --esm --manifest-path ../../Cargo.toml --output-dir .
+          npm exec tsc
+      - name: Run sync scenarios (js)
+        run: target/debug/synctest run --runner js testing/synctest/tests
+      - name: Build the Go driver
+        run: |
+          cargo build --locked -p turso_sync_sdk_kit
+          go -C testing/synctest/drivers/go build -o ../../../../target/synctest-go-driver .
+      - name: Run sync scenarios (go)
+        run: target/debug/synctest run --runner go testing/synctest/tests
+
   # stress-nondeterminism-check:
   #   runs-on: blacksmith-4vcpu-ubuntu-2404
   #   timeout-minutes: 15
@@ -385,11 +465,26 @@ jobs:
       - name: Clippy
         run: |
           cargo clippy --workspace --all-features --all-targets --locked --exclude memory-benchmark -- --deny=warnings
+      - name: Clippy with specs
+        # A normal build does not compile the `turso_macros::spec` specs.
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ${{ env.SPEC_RUSTFLAGS }}
+          CARGO_TARGET_DIR: target-anodized
+        run: |
+          cargo clippy -p turso_core --all-targets --locked -- --deny=warnings
+      - name: ast-grep rules
+        run: |
+          npm install --global @ast-grep/cli@0.51.3
+          scripts/lint/gen-funnel-rules.sh --check
+          scripts/lint/run.sh
 
   simulator:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 35
     strategy:
+      # Each profile tests different code, so a failure in one profile must not
+      # cancel the others.
+      fail-fast: false
       matrix:
         profile:
           - name: default
@@ -404,6 +499,11 @@ jobs:
           - name: Faultless
             iterations: 10
             args: "--maximum-tests 1000 --min-tick 10 --max-tick 50 --profile faultless --io-backend=memory"
+          # The default backend, not memory: it rejects an operation with a
+          # fault when it is issued, as `UnixFile::truncate` does.
+          - name: MvccSingleConnection
+            iterations: 10
+            args: "--maximum-tests 1000 --min-tick 10 --max-tick 50 --profile mvcc_single_connection --io-backend=default"
           - name: SavepointStress
             iterations: 5
             args: "--maximum-tests 1000 --min-tick 10 --max-tick 50 --profile savepoint_stress --io-backend=memory"
@@ -419,6 +519,32 @@ jobs:
           - name: Differential
             iterations: 10
             args: "--maximum-tests 1000 --differential --io-backend=memory"
+          # Swarm testing: each iteration picks its statement mix, properties,
+          # faults, connection count, I/O backend, I/O latency and clock ticks
+          # from its seed, so the job gives none of these flags. The log shows
+          # the picked settings, and the same seed repeats the run. Pull requests
+          # use the seeds 1 to `iterations`, which pass on main, so a failure
+          # on a pull request comes from its change. All other runs (pushes
+          # to main and manual runs) use random seeds to try new settings.
+          # There, a failure is a bug to investigate, and it does not block
+          # an unrelated pull request.
+          - name: Swarm
+            iterations: 100
+            args: "--maximum-tests 1000 --swarm"
+            swarm: true
+          # These profiles build the simulator with the specs on.
+          - name: default (specs)
+            iterations: 10
+            args: "--maximum-tests 1000 --min-tick 10 --max-tick 50 --io-backend=memory"
+            specs: true
+          - name: InsertHeavySpill (specs)
+            iterations: 5
+            args: "--maximum-tests 1000 --min-tick 10 --max-tick 50 --profile write_heavy_spill --io-backend=memory"
+            specs: true
+          - name: MvccSingleConnection (specs)
+            iterations: 10
+            args: "--maximum-tests 1000 --min-tick 10 --max-tick 50 --profile mvcc_single_connection --io-backend=default"
+            specs: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -426,28 +552,40 @@ jobs:
         uses: "./.github/shared/setup-mold"
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: "v1-rust"
+          prefix-key: ${{ matrix.profile.specs && 'v1-rust-specs' || 'v1-rust' }}
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The simulator profile (Cargo.toml) optimizes the code but keeps
       # debug assertions; simulations run about ten times faster than with
       # the dev profile.
       - name: Build simulator
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ${{ matrix.profile.specs && env.SPEC_RUSTFLAGS || '' }}
         run: cargo build -p limbo_sim --bin limbo_sim --locked --profile simulator
       - name: Simulator ${{ matrix.profile.name }}
         env:
           SIM_ARGS: ${{ matrix.profile.args }}
+          REPRO_ENV: ${{ matrix.profile.specs && format('RUSTFLAGS="{0}" ', env.SPEC_RUSTFLAGS) || '' }}
+          FIXED_SEEDS: ${{ github.event_name == 'pull_request' && matrix.profile.swarm || false }}
         run: |
           set -euo pipefail
+          # The step picks the seed, so that a failed iteration can print it
+          # even if the simulator stops before it prints the seed.
           seq 1 ${{ matrix.profile.iterations }} | xargs -P 4 -n 1 bash -c '
             i="$1"
             log="sim-run-$i.log"
             read -r -a args <<< "$SIM_ARGS"
-            if ./target/simulator/limbo_sim "${args[@]}" >"$log" 2>&1; then
-              echo "iteration $i ok: $(grep -m1 "^seed: " "$log")"
+            if [ "$FIXED_SEEDS" = true ]; then
+              seed="$i"
             else
-              echo "iteration $i FAILED:"
+              seed=$(od -An -N8 -tu8 /dev/urandom | tr -d " ")
+            fi
+            if ./target/simulator/limbo_sim "${args[@]}" --seed "$seed" >"$log" 2>&1; then
+              echo "iteration $i ok: seed: $seed"
+            else
+              echo "iteration $i FAILED (seed: $seed):"
               cat "$log"
+              echo "Reproduce with: ${REPRO_ENV}cargo run -p limbo_sim --profile simulator -- $SIM_ARGS --seed $seed"
               exit 255
             fi
           ' _
@@ -667,6 +805,10 @@ jobs:
           - label: nightly
             version: "nightly-2025-12-17"
             rustflags: "--cfg nightly"
+          # Builds with the specs on (SPEC_RUSTFLAGS at the top of this file).
+          - label: specs
+            version: "1.88.0"
+            rustflags: "--cfg anodized_panic --cfg anodized_discard_specs"
     steps:
       - uses: actions/checkout@v4
       - name: Setup Rust toolchain
@@ -706,6 +848,10 @@ jobs:
           - label: nightly
             version: "nightly-2025-12-17"
             rustflags: "--cfg nightly"
+          # Builds with the specs on (SPEC_RUSTFLAGS at the top of this file).
+          - label: specs
+            version: "1.88.0"
+            rustflags: "--cfg anodized_panic --cfg anodized_discard_specs"
     steps:
       - uses: actions/checkout@v4
       - name: Setup Rust toolchain
@@ -808,6 +954,23 @@ jobs:
             iterations: 50
             args: "--mode fast --enable-mvcc --swarm"
             swarm: true
+        # Runs a few profiles with the binary that has the specs on.
+        include:
+          - toolchain: specs
+            profile:
+              name: in-process
+              iterations: 25
+              args: "--mode fast --reopen-probability 0.001"
+          - toolchain: specs
+            profile:
+              name: in-process-mvcc
+              iterations: 25
+              args: "--mode fast --reopen-probability 0.01 --enable-mvcc --allocation-fault-probability 0.01"
+          - toolchain: specs
+            profile:
+              name: btree-rebalance
+              iterations: 5
+              args: "--mode btree-rebalance --allocation-fault-probability 0"
     steps:
       - uses: actions/checkout@v4
       - name: Download turso_whopper
@@ -821,7 +984,7 @@ jobs:
         env:
           WHOPPER_ARGS: ${{ matrix.profile.args }}
           FIXED_SEEDS: ${{ github.event_name == 'pull_request' && matrix.profile.swarm || false }}
-          REPRO_CARGO: ${{ matrix.toolchain == 'nightly' && 'RUSTFLAGS="--cfg nightly" cargo +nightly-2025-12-17' || 'cargo' }}
+          REPRO_CARGO: ${{ matrix.toolchain == 'nightly' && 'RUSTFLAGS="--cfg nightly" cargo +nightly-2025-12-17' || matrix.toolchain == 'specs' && format('RUSTFLAGS="{0}" cargo', env.SPEC_RUSTFLAGS) || 'cargo' }}
         run: |
           # A single whopper run drives its connections serially (one blocking
           # step at a time), so it only keeps about one core busy. Run

@@ -5,7 +5,7 @@
 
 use std::fmt::{self, Display, Formatter, Write as _};
 
-use turso_parser::ast::SortOrder;
+use crate::ast::SortOrder;
 
 use crate::{
     schema::Index,
@@ -26,10 +26,10 @@ pub struct EqpTable {
 
 impl EqpTable {
     pub(crate) fn from_joined(table: &JoinedTable) -> Self {
-        let name = table.table.get_name();
+        let name = table.table.legacy_name();
         Self {
-            name: name.to_string(),
             alias: (name != table.identifier).then(|| table.identifier.clone()),
+            name,
         }
     }
 
@@ -265,6 +265,12 @@ pub enum EqpDetail {
     RightJoin {
         table: EqpTable,
     },
+    /// Fill the in-memory table of a FROM clause subquery or CTE before the
+    /// query reads it. The plan of the subquery's body is below this step.
+    Materialize {
+        cte_id: Option<usize>,
+        name: String,
+    },
     /// Materialize the build side of a hash join into an in-memory table.
     HashBuild {
         table: EqpTable,
@@ -370,6 +376,7 @@ impl Display for EqpDetail {
             Self::IndexMethod { method, .. } => write!(f, "QUERY INDEX METHOD {method}"),
             Self::HashJoin { table, .. } => write!(f, "HASH JOIN {}", table.name_with_alias()),
             Self::RightJoin { table } => write!(f, "RIGHT-JOIN {}", table.identifier()),
+            Self::Materialize { name, .. } => write!(f, "MATERIALIZE {name}"),
             Self::HashBuild { table, .. } => write!(
                 f,
                 "MATERIALIZE hash build input for {}",
@@ -473,7 +480,7 @@ pub(crate) fn seek_constraint_parts(index: Option<&Index>, seek_def: &SeekDef) -
 
 fn eqp_index(index: &Index, covering: bool) -> EqpIndex {
     EqpIndex {
-        name: index.name.clone(),
+        name: index.name.as_str().to_string(),
         covering,
         ephemeral: index.ephemeral,
     }
@@ -563,7 +570,7 @@ pub(crate) fn eqp_detail_for_table_op(
                 .map(|b| {
                     b.index
                         .as_ref()
-                        .map(|i| i.name.clone())
+                        .map(|i| i.name.as_str().to_string())
                         .unwrap_or_else(|| "PRIMARY KEY".to_string())
                 })
                 .collect(),
@@ -830,6 +837,13 @@ impl EqpDetail {
                 obj.str("type", "right_join");
                 Self::write_table_fields(&mut obj, table, None, None);
             }
+            Self::Materialize { cte_id, name } => {
+                obj.str("type", "materialize");
+                if let Some(cte_id) = cte_id {
+                    obj.num("cte_id", *cte_id);
+                }
+                obj.str("name", name);
+            }
             Self::HashBuild { table, estimate } => {
                 obj.str("type", "hash_build");
                 Self::write_table_fields(&mut obj, table, None, None);
@@ -933,7 +947,7 @@ pub fn program_plan_json(program: &Program) -> String {
     let nodes = top.key("nodes");
     nodes.push('[');
     let mut first = true;
-    for (insn, _) in &program.insns {
+    for insn in &program.insns {
         let Insn::Explain { p1, p2, detail } = insn else {
             continue;
         };

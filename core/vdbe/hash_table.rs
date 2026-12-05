@@ -4,9 +4,9 @@ use crate::turso_assert;
 use crate::types::IOResultOr;
 use crate::{
     error::LimboError,
-    io::{Buffer, Completion, TempFile, IO},
+    io::{Buffer, Completion, File, TempFile, IO},
     io_yield_one, return_if_io,
-    storage::sqlite3_ondisk::{read_varint, read_varint_partial, varint_len, write_varint},
+    storage::sqlite3_ondisk::{read_varint, read_varint_partial, varint_len, write_varint_to_vec},
     sync::{
         atomic::{self, AtomicUsize},
         Arc, RwLock,
@@ -55,16 +55,6 @@ fn hash_join_key<V: AsValueRef>(key_values: &[V], collations: &[CollationSeq]) -
     hasher.finish()
 }
 
-/// Normalize signed zero so 0.0 and -0.0 hash the same.
-#[inline]
-pub(crate) const fn normalized_f64_bits(f: f64) -> u64 {
-    if f == 0.0 {
-        0.0f64.to_bits()
-    } else {
-        f.to_bits()
-    }
-}
-
 /// Check if any of the key values is NULL.
 /// Rows with NULL join keys should be skipped in hash joins since NULL != NULL in SQL.
 fn has_null_key(key_values: &[Value]) -> bool {
@@ -84,7 +74,7 @@ fn keys_equal<V: AsValueRef>(key1: &[Value], key2: &[V], collations: &[Collation
     }
     turso_assert_eq!(key1.len(), collations.len());
     for ((v1, v2), collation) in key1.iter().zip(key2.iter()).zip(collations) {
-        if !values_equal(v1.as_ref(), v2.as_value_ref(), *collation) {
+        if !values_equal(v1.as_ref(), v2.as_value_ref(), collation) {
             return false;
         }
     }
@@ -93,7 +83,7 @@ fn keys_equal<V: AsValueRef>(key1: &[Value], key2: &[V], collations: &[Collation
 
 /// Check if two values are equal, using the specified collation for text comparison.
 /// NOTE: In SQL, NULL = NULL evaluates to NULL (falsy), so this returns false for NULL comparisons.
-fn values_equal(v1: ValueRef, v2: ValueRef, collation: CollationSeq) -> bool {
+fn values_equal(v1: ValueRef, v2: ValueRef, collation: &CollationSeq) -> bool {
     match (v1, v2) {
         // NULL = NULL is false in SQL (actually NULL, which is falsy)
         (ValueRef::Null, _) | (_, ValueRef::Null) => false,
@@ -235,99 +225,39 @@ impl HashEntry {
             + self.payload_values.iter().map(Self::value_serialized_size).sum::<usize>()
     }
 
-    /// Serialize this entry directly to a slice, returns bytes written.
-    /// The caller must ensure the slice is large enough (use serialized_size()).
-    fn serialize_to_slice(&self, buf: &mut [u8]) -> usize {
-        let mut offset = 0;
-
-        // Write hash and rowid
-        buf[offset..offset + 8].copy_from_slice(&self.hash.to_le_bytes());
-        offset += 8;
-        buf[offset..offset + 8].copy_from_slice(&self.rowid.to_le_bytes());
-        offset += 8;
-
-        // Write number of keys and key values
-        offset += write_varint(&mut buf[offset..], self.key_values.len() as u64);
-        for value in &self.key_values {
-            offset += Self::serialize_value_to_slice(value, &mut buf[offset..]);
-        }
-
-        // Write number of payload values and payload values
-        offset += write_varint(&mut buf[offset..], self.payload_values.len() as u64);
-        for value in &self.payload_values {
-            offset += Self::serialize_value_to_slice(value, &mut buf[offset..]);
-        }
-
-        offset
-    }
-
-    /// Helper to serialize a single Value directly to a slice. Returns bytes written.
-    #[inline]
-    fn serialize_value_to_slice(value: &Value, buf: &mut [u8]) -> usize {
-        let mut offset = 0;
-        match value {
-            Value::Null => {
-                buf[offset] = NULL_HASH;
-                offset += 1;
-            }
-            Value::Numeric(Numeric::Integer(i)) => {
-                buf[offset] = INT_HASH;
-                offset += 1;
-                buf[offset..offset + 8].copy_from_slice(&i.to_le_bytes());
-                offset += 8;
-            }
-            Value::Numeric(Numeric::Float(f)) => {
-                buf[offset] = FLOAT_HASH;
-                offset += 1;
-                buf[offset..offset + 8].copy_from_slice(&f64::from(*f).to_le_bytes());
-                offset += 8;
-            }
-            Value::Text(t) => {
-                buf[offset] = TEXT_HASH;
-                offset += 1;
-                let bytes = t.as_str().as_bytes();
-                offset += write_varint(&mut buf[offset..], bytes.len() as u64);
-                buf[offset..offset + bytes.len()].copy_from_slice(bytes);
-                offset += bytes.len();
-            }
-            Value::Blob(b) => {
-                buf[offset] = BLOB_HASH;
-                offset += 1;
-                offset += write_varint(&mut buf[offset..], b.len() as u64);
-                buf[offset..offset + b.len()].copy_from_slice(b);
-                offset += b.len();
-            }
-        }
-        offset
-    }
-
     /// Serialize this entry to bytes for disk storage.
     /// Format: [hash:8][rowid:8][num_keys:varint][keys...][num_payload:varint][payload...]
     /// Each value is: [type:1][len:varint (for text/blob)][data]
-    fn serialize(&self, buf: &mut Vec<u8>) -> Result<()> {
+    fn serialize(&self, buf: &mut std::vec::Vec<u8>) -> Result<()> {
         buf.try_reserve(self.serialized_size())?;
+        self.append_to(buf);
+        Ok(())
+    }
+
+    /// Appends the bytes of [Self::serialize] to `buf`. The caller reserves
+    /// [Self::serialized_size] bytes of `buf` first, so that the append does
+    /// not allocate. `buf` is a `std::vec::Vec` because the spilled bytes go
+    /// into a [Buffer], and on `--cfg nightly` builds the `Vec` of
+    /// `crate::alloc` has another allocator.
+    fn append_to(&self, buf: &mut std::vec::Vec<u8>) {
         buf.extend_from_slice(&self.hash.to_le_bytes());
         buf.extend_from_slice(&self.rowid.to_le_bytes());
 
         // Write number of keys and key values
-        let varint_buf = &mut [0u8; 9];
-        let len = write_varint(varint_buf, self.key_values.len() as u64);
-        buf.extend_from_slice(&varint_buf[..len]);
+        write_varint_to_vec(self.key_values.len() as u64, buf);
         for value in &self.key_values {
-            Self::serialize_value(value, buf, varint_buf);
+            Self::serialize_value(value, buf);
         }
 
         // Write number of payload values and payload values
-        let len = write_varint(varint_buf, self.payload_values.len() as u64);
-        buf.extend_from_slice(&varint_buf[..len]);
+        write_varint_to_vec(self.payload_values.len() as u64, buf);
         for value in &self.payload_values {
-            Self::serialize_value(value, buf, varint_buf);
+            Self::serialize_value(value, buf);
         }
-        Ok(())
     }
 
     /// Helper to serialize a single Value to bytes.
-    fn serialize_value(value: &Value, buf: &mut Vec<u8>, varint_buf: &mut [u8; 9]) {
+    fn serialize_value(value: &Value, buf: &mut std::vec::Vec<u8>) {
         match value {
             Value::Null => {
                 buf.push(NULL_HASH);
@@ -343,14 +273,12 @@ impl HashEntry {
             Value::Text(t) => {
                 buf.push(TEXT_HASH);
                 let bytes = t.as_str().as_bytes();
-                let len = write_varint(varint_buf, bytes.len() as u64);
-                buf.extend_from_slice(&varint_buf[..len]);
+                write_varint_to_vec(bytes.len() as u64, buf);
                 buf.extend_from_slice(bytes);
             }
             Value::Blob(b) => {
                 buf.push(BLOB_HASH);
-                let len = write_varint(varint_buf, b.len() as u64);
-                buf.extend_from_slice(&varint_buf[..len]);
+                write_varint_to_vec(b.len() as u64, buf);
                 buf.extend_from_slice(b);
             }
         }
@@ -672,6 +600,43 @@ impl SpilledPartition {
     fn current_chunk(&self) -> Option<&SpillChunk> {
         self.chunks.get(self.current_chunk_idx)
     }
+
+    /// Start to read the current chunk from `file` into `read_buffer`.
+    fn read_current_chunk(&self, file: &Arc<dyn File>) -> Result<Completion> {
+        let chunk = self.current_chunk().expect("chunk to read must exist");
+        self.io_state.set(SpillIOState::WaitingForRead);
+        let io_state = self.io_state.clone();
+        let buffer_len = self.buffer_len.clone();
+        let read_buffer_ref = self.read_buffer.clone();
+        let read_complete =
+            Box::new(
+                move |res: Result<(Arc<Buffer>, i32), CompletionError>| match res {
+                    Ok((buf, bytes_read)) => {
+                        tracing::trace!(
+                            "Completed read of spilled partition chunk: bytes_read={}",
+                            bytes_read
+                        );
+                        let mut persistent_buf = read_buffer_ref.write();
+                        persistent_buf.clear();
+                        persistent_buf.extend_from_slice(&buf.as_slice()[..bytes_read as usize]);
+                        buffer_len.store(bytes_read as usize, atomic::Ordering::Release);
+                        io_state.set(SpillIOState::ReadComplete);
+                        None
+                    }
+                    Err(e) => {
+                        mark_unlikely();
+                        tracing::error!("Error reading spilled partition chunk: {e:?}");
+                        io_state.set(SpillIOState::Error);
+                        None
+                    }
+                },
+            );
+        let read_buffer = Arc::new(Buffer::new_temporary(chunk.size_bytes));
+        file.pread(
+            chunk.file_offset,
+            Completion::new_read(read_buffer, read_complete),
+        )
+    }
 }
 
 /// In-memory partition buffer for grace hash join.
@@ -740,6 +705,8 @@ impl Default for HashTableConfig {
     }
 }
 
+/// Partition buffers and the temp file of one side of a spilled hash table.
+/// The build side and the probe side of a grace hash join each have one.
 struct SpillState {
     /// In-memory partition buffers for grace hash join.
     /// When spilling is triggered, entries are partitioned by hash before writing.
@@ -844,58 +811,145 @@ impl SpillState {
             .iter()
             .find(|p| p.partition_idx == logical_idx)
     }
+
+    /// Write the buffers of the given partitions to the temp file in one I/O operation,
+    /// add one chunk to each partition that had entries, and clear their buffers.
+    /// Calls `on_chunk` for each partition after its new chunk is added.
+    /// Returns the pending write and the memory that the cleared buffers used.
+    fn spill(
+        &mut self,
+        partition_indices: &[usize],
+        mut on_chunk: impl FnMut(&SpilledPartition),
+    ) -> Result<Option<(Completion, usize)>> {
+        struct PartitionMeta {
+            idx: usize,
+            num_entries: usize,
+            data_size: usize,
+            mem_freed: usize,
+            entry_sizes: Vec<usize>,
+        }
+
+        // Calculate the sizes first, so that the I/O buffer is allocated once.
+        let mut metas = Vec::try_with_capacity_ext(partition_indices.len())?;
+        let mut total_size = 0usize;
+        for &partition_idx in partition_indices {
+            let partition = &self.partition_buffers[partition_idx];
+            if partition.is_empty() {
+                continue;
+            }
+
+            let mut entry_sizes = Vec::try_with_capacity_ext(partition.entries.len())?;
+            let mut partition_size = 0usize;
+            for entry in &partition.entries {
+                let entry_size = entry.serialized_size();
+                entry_sizes
+                    .push_within_capacity(entry_size)
+                    .expect("entry sizes vector was preallocated");
+                partition_size += varint_len(entry_size as u64) + entry_size;
+            }
+
+            metas.try_push(PartitionMeta {
+                idx: partition_idx,
+                num_entries: partition.entries.len(),
+                data_size: partition_size,
+                mem_freed: partition.mem_used,
+                entry_sizes,
+            })?;
+            total_size += partition_size;
+        }
+
+        if metas.is_empty() {
+            return Ok(None);
+        }
+
+        // Serialize all partitions into a single I/O buffer. The entries are
+        // appended to a Vec that has room for all of them, so the buffer is not
+        // filled with zeros that the entries then overwrite.
+        let mut data = Vec::new();
+        data.try_reserve_exact(total_size)?;
+        let base_file_offset = self.next_spill_offset;
+        let mut total_mem_freed = 0usize;
+        let mut io_states = Vec::try_with_capacity_ext(metas.len())?;
+
+        for meta in &metas {
+            let file_offset = base_file_offset + data.len() as u64;
+            for (entry, &entry_size) in self.partition_buffers[meta.idx]
+                .entries
+                .iter()
+                .zip(meta.entry_sizes.iter())
+            {
+                write_varint_to_vec(entry_size as u64, &mut data);
+                record_distinct_key_on_disk(
+                    &mut self.distinct_key_places[meta.idx],
+                    entry.hash,
+                    base_file_offset + data.len() as u64,
+                    entry_size,
+                );
+                entry.append_to(&mut data);
+            }
+
+            self.partition_buffers[meta.idx].clear();
+            total_mem_freed += meta.mem_freed;
+
+            let partition = match self
+                .partitions
+                .iter()
+                .position(|p| p.partition_idx == meta.idx)
+            {
+                Some(pos) => &mut self.partitions[pos],
+                None => {
+                    self.partitions.try_push(SpilledPartition::new(meta.idx))?;
+                    self.partitions
+                        .last_mut()
+                        .expect("partition was just added")
+                }
+            };
+            if partition.state == PartitionState::Loaded {
+                partition.unload();
+            }
+            partition.add_chunk(file_offset, meta.data_size, meta.num_entries)?;
+            on_chunk(partition);
+            partition.io_state.set(SpillIOState::WaitingForWrite);
+            io_states.try_push(partition.io_state.clone())?;
+        }
+
+        turso_assert!(data.len() == total_size, "serialized size mismatch");
+
+        let write_complete = Box::new(move |res: Result<i32, crate::CompletionError>| match res {
+            Ok(_) => {
+                tracing::trace!("Successfully wrote {} spilled partitions", io_states.len());
+                for io_state in &io_states {
+                    io_state.set(SpillIOState::WriteComplete);
+                }
+            }
+            Err(e) => {
+                tracing::error!("Error writing spilled partitions to disk: {e:?}");
+                for io_state in &io_states {
+                    io_state.set(SpillIOState::Error);
+                }
+            }
+        });
+        let completion = Completion::new_write(write_complete);
+        let completion = self.temp_file.file.pwrite(
+            base_file_offset,
+            Arc::new(Buffer::new(data)),
+            completion,
+        )?;
+
+        self.next_spill_offset += total_size as u64;
+        Ok(Some((completion, total_mem_freed)))
+    }
 }
 
 /// Probe-side buffering/spilling state for grace hash join.
-/// Reuses the same serialization format and types as build-side spilling.
+/// Uses the same partitioning as the build side, so partition indices correspond,
+/// and a separate temp file.
 struct ProbeSpillState {
-    /// In-memory partition buffers for probe rows targeting spilled build partitions.
-    partition_buffers: Vec<PartitionBuffer>,
-    /// Spilled probe partition metadata.
-    partitions: Vec<SpilledPartition>,
-    /// Current file offset for next probe spill write.
-    next_spill_offset: u64,
-    /// Separate temp file for probe-side spills.
-    temp_file: TempFile,
-    /// Same partitioning as build side, so partition indices correspond.
-    partitioning: Partitioning,
+    spill: SpillState,
     /// Current memory used by probe buffers.
     mem_used: usize,
     /// Memory budget for probe-side buffers.
     mem_budget: usize,
-}
-
-impl ProbeSpillState {
-    fn new(
-        io: &Arc<dyn IO>,
-        temp_store: crate::TempStore,
-        partitioning: Partitioning,
-        mem_budget: usize,
-    ) -> Result<Self> {
-        Ok(Self {
-            partition_buffers: (0..partitioning.count)
-                .map(|_| PartitionBuffer::new())
-                .try_collect()?,
-            partitions: vec![],
-            next_spill_offset: 0,
-            temp_file: TempFile::with_temp_store(io, temp_store)?,
-            partitioning,
-            mem_used: 0,
-            mem_budget,
-        })
-    }
-
-    fn find_partition_mut(&mut self, logical_idx: usize) -> Option<&mut SpilledPartition> {
-        self.partitions
-            .iter_mut()
-            .find(|p| p.partition_idx == logical_idx)
-    }
-
-    fn find_partition(&self, logical_idx: usize) -> Option<&SpilledPartition> {
-        self.partitions
-            .iter()
-            .find(|p| p.partition_idx == logical_idx)
-    }
 }
 
 /// State for grace hash join partition-by-partition processing.
@@ -981,8 +1035,6 @@ pub struct HashTable {
     /// LRU of resident spilled partitions to cap memory for DISTINCT, grace,
     /// and unmatched-scan partition loads.
     loaded_partitions_lru: RefCell<VecDeque<usize>>,
-    /// Memory used by resident (loaded or in-memory) partitions
-    loaded_partitions_mem: usize,
     /// Temp storage mode (memory vs file) for spilled data
     temp_store: crate::TempStore,
     /// Whether to track matched entries (for FULL OUTER JOIN).
@@ -1012,15 +1064,9 @@ enum SpillAction {
     },
     WaitingForIO,
     NoChunks,
-    LoadChunk {
-        read_size: usize,
-        file_offset: u64,
-        io_state: Arc<AtomicSpillIOState>,
-        buffer_len: Arc<AtomicUsize>,
-        read_buffer_ref: Arc<RwLock<Vec<u8>>>,
-    },
+    /// A chunk read was started.
+    Read(Completion),
     Restart,
-    NotFound,
 }
 
 enum GraceProbeChunkAction {
@@ -1028,13 +1074,8 @@ enum GraceProbeChunkAction {
     ParseChunk {
         partition_idx: usize,
     },
-    LoadChunk {
-        read_size: usize,
-        file_offset: u64,
-        io_state: Arc<AtomicSpillIOState>,
-        buffer_len: Arc<AtomicUsize>,
-        read_buffer_ref: Arc<RwLock<Vec<u8>>>,
-    },
+    /// A chunk read was started.
+    Read(Completion),
     Restart,
     NoMoreChunks,
 }
@@ -1081,7 +1122,6 @@ impl HashTable {
             spill_state: None,
             current_spill_partition_idx: 0,
             loaded_partitions_lru: VecDeque::new().into(),
-            loaded_partitions_mem: 0,
             non_empty_buckets: vec![],
             temp_store: config.temp_store,
             track_matched: config.track_matched,
@@ -1498,7 +1538,6 @@ impl HashTable {
             self.probe_entry_idx = 0;
             self.current_spill_partition_idx = 0;
             self.loaded_partitions_lru.borrow_mut().clear();
-            self.loaded_partitions_mem = 0;
             self.non_empty_buckets.clear();
             self.probe_spill_state = None;
             self.grace_state = None;
@@ -1527,7 +1566,6 @@ impl HashTable {
         self.probe_entry_idx = 0;
         self.current_spill_partition_idx = 0;
         self.loaded_partitions_lru.borrow_mut().clear();
-        self.loaded_partitions_mem = 0;
         Ok(())
     }
 
@@ -1552,305 +1590,37 @@ impl HashTable {
         Ok(())
     }
 
-    /// Return the next partition which should be spilled to disk, for simplicity,
-    /// we always select the largest non-empty partition buffer.
-    fn next_partition_to_spill(&self, _required_free: usize) -> Option<usize> {
-        let spill_state = self.spill_state.as_ref()?;
-        spill_state
-            .partition_buffers
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| !p.is_empty())
-            .max_by_key(|(_, p)| p.mem_used)
-            .map(|(idx, _)| idx)
-    }
-
-    /// Spill the given partition buffer to disk and return the pending completion.
-    /// Uses single-pass serialization directly into the I/O buffer to avoid intermediate copies.
-    fn spill_partition(
-        &mut self,
-        partition_idx: usize,
-        metrics: Option<&mut HashJoinMetrics>,
-    ) -> Result<Option<Completion>> {
-        let mut metrics = metrics;
-        let spill_state = self.spill_state.as_mut().expect("Spill state must exist");
-        let partition = &spill_state.partition_buffers[partition_idx];
-        if partition.is_empty() {
-            return Ok(None);
-        }
-
-        // Phase 1: Calculate sizes and cache them to avoid recomputation
-        let num_entries = partition.entries.len();
-        let mut entry_sizes = Vec::try_with_capacity_ext(num_entries)?;
-        let mut total_size = 0usize;
-        for entry in &partition.entries {
-            let entry_size = entry.serialized_size();
-            entry_sizes
-                .push_within_capacity(entry_size)
-                .expect("entry sizes vector was preallocated");
-            total_size += varint_len(entry_size as u64) + entry_size;
-        }
-
-        // Allocate I/O buffer and serialize using cached sizes
-        let buffer = Buffer::new_temporary(total_size);
-        let buf = buffer.as_mut_slice();
-        let mut offset = 0;
-
-        let file_offset = spill_state.next_spill_offset;
-        for (entry, &entry_size) in partition.entries.iter().zip(entry_sizes.iter()) {
-            offset += write_varint(&mut buf[offset..], entry_size as u64);
-            record_distinct_key_on_disk(
-                &mut spill_state.distinct_key_places[partition_idx],
-                entry.hash,
-                file_offset + offset as u64,
-                entry_size,
-            );
-            offset += entry.serialize_to_slice(&mut buf[offset..]);
-        }
-
-        turso_assert!(offset == total_size, "serialized size mismatch");
-
-        let data_size = total_size;
-        let num_entries = spill_state.partition_buffers[partition_idx].entries.len();
-        let mem_freed = spill_state.partition_buffers[partition_idx].mem_used;
-
-        spill_state.partition_buffers[partition_idx].clear();
-
-        // Find existing partition or create new one
-        let io_state = if let Some(existing) = spill_state.find_partition_mut(partition_idx) {
-            if existing.state == PartitionState::Loaded {
-                self.loaded_partitions_mem =
-                    self.loaded_partitions_mem.saturating_sub(existing.unload());
-            }
-            existing.add_chunk(file_offset, data_size, num_entries)?;
-            if let Some(metrics) = metrics.as_deref_mut() {
-                metrics.spill_bytes_written =
-                    metrics.spill_bytes_written.saturating_add(data_size as u64);
-                metrics.spill_chunks = metrics.spill_chunks.saturating_add(1);
-                metrics.spill_max_chunks_per_partition = metrics
-                    .spill_max_chunks_per_partition
-                    .max(existing.chunks.len() as u64);
-                metrics.spill_max_partition_bytes = metrics
-                    .spill_max_partition_bytes
-                    .max(existing.total_size_bytes() as u64);
-            }
-            existing.io_state.clone()
-        } else {
-            let mut new_partition = SpilledPartition::new(partition_idx);
-            new_partition.add_chunk(file_offset, data_size, num_entries)?;
-            if let Some(metrics) = metrics {
-                metrics.spill_bytes_written =
-                    metrics.spill_bytes_written.saturating_add(data_size as u64);
-                metrics.spill_chunks = metrics.spill_chunks.saturating_add(1);
-                metrics.spill_max_chunks_per_partition = metrics
-                    .spill_max_chunks_per_partition
-                    .max(new_partition.chunks.len() as u64);
-                metrics.spill_max_partition_bytes = metrics
-                    .spill_max_partition_bytes
-                    .max(new_partition.total_size_bytes() as u64);
-            }
-            let io_state = new_partition.io_state.clone();
-            spill_state.partitions.try_push(new_partition)?;
-            io_state
-        };
-
-        io_state.set(SpillIOState::WaitingForWrite);
-
-        let buffer_ref = Arc::new(buffer);
-        let write_complete = Box::new(move |res: Result<i32, crate::CompletionError>| match res {
-            Ok(_) => {
-                tracing::trace!("Successfully wrote spilled partition to disk");
-                io_state.set(SpillIOState::WriteComplete);
-            }
-            Err(e) => {
-                tracing::error!("Error writing spilled partition to disk: {e:?}");
-                io_state.set(SpillIOState::Error);
-            }
-        });
-
-        let completion = Completion::new_write(write_complete);
-        let file = spill_state.temp_file.file.clone();
-        let completion = file.pwrite(file_offset, buffer_ref, completion)?;
-
-        // Update state
-        self.mem_used -= mem_freed;
-        spill_state.next_spill_offset += data_size as u64;
-        Ok(Some(completion))
-    }
-
-    /// Spill multiple partitions in a single I/O operation.
-    /// This batches the work to reduce syscall overhead when freeing large amounts of memory.
-    fn spill_multiple_partitions(
+    /// Spill the given build partition buffers to disk in one I/O operation and return
+    /// the pending completion.
+    fn spill_partitions(
         &mut self,
         partition_indices: &[usize],
-        metrics: Option<&mut HashJoinMetrics>,
+        mut metrics: Option<&mut HashJoinMetrics>,
     ) -> Result<Option<Completion>> {
-        let mut metrics = metrics;
-        if partition_indices.is_empty() {
-            return Ok(None);
-        }
-
-        // If only one partition, use the simpler single-partition path
-        if partition_indices.len() == 1 {
-            return self.spill_partition(partition_indices[0], metrics);
-        }
-
         let spill_state = self.spill_state.as_mut().expect("Spill state must exist");
-
-        // Phase 1: Calculate total size and per-partition metadata
-        struct PartitionMeta {
-            idx: usize,
-            num_entries: usize,
-            data_size: usize,
-            mem_freed: usize,
-            entry_sizes: Vec<usize>,
-        }
-
-        let mut metas = Vec::try_with_capacity_ext(partition_indices.len())?;
-        let mut total_size = 0usize;
-
-        for &partition_idx in partition_indices {
-            let partition = &spill_state.partition_buffers[partition_idx];
-            if partition.is_empty() {
-                continue;
+        let Some((completion, mem_freed)) = spill_state.spill(partition_indices, |partition| {
+            if let Some(metrics) = metrics.as_deref_mut() {
+                let chunk_size = partition
+                    .chunks
+                    .last()
+                    .expect("chunk was just added")
+                    .size_bytes;
+                metrics.spill_bytes_written = metrics
+                    .spill_bytes_written
+                    .saturating_add(chunk_size as u64);
+                metrics.spill_chunks = metrics.spill_chunks.saturating_add(1);
+                metrics.spill_max_chunks_per_partition = metrics
+                    .spill_max_chunks_per_partition
+                    .max(partition.chunks.len() as u64);
+                metrics.spill_max_partition_bytes = metrics
+                    .spill_max_partition_bytes
+                    .max(partition.total_size_bytes() as u64);
             }
-
-            let mut entry_sizes = Vec::try_with_capacity_ext(partition.entries.len())?;
-            let mut partition_size = 0usize;
-            for entry in &partition.entries {
-                let entry_size = entry.serialized_size();
-                entry_sizes
-                    .push_within_capacity(entry_size)
-                    .expect("entry sizes vector was preallocated");
-                partition_size += varint_len(entry_size as u64) + entry_size;
-            }
-
-            metas.try_push(PartitionMeta {
-                idx: partition_idx,
-                num_entries: partition.entries.len(),
-                data_size: partition_size,
-                mem_freed: partition.mem_used,
-                entry_sizes,
-            })?;
-            total_size += partition_size;
-        }
-
-        if metas.is_empty() {
+        })?
+        else {
             return Ok(None);
-        }
-
-        // Allocate single I/O buffer and serialize all partitions
-        let buffer = Buffer::new_temporary(total_size);
-        let buf = buffer.as_mut_slice();
-        let mut offset = 0;
-        let base_file_offset = spill_state.next_spill_offset;
-
-        // Track where each partition's data starts in the buffer
-        let mut partition_offsets = Vec::try_with_capacity_ext(metas.len())?;
-
-        for meta in &metas {
-            partition_offsets
-                .push_within_capacity(offset)
-                .expect("partition offsets vector was preallocated");
-            let partition = &spill_state.partition_buffers[meta.idx];
-
-            for (entry, &entry_size) in partition.entries.iter().zip(meta.entry_sizes.iter()) {
-                offset += write_varint(&mut buf[offset..], entry_size as u64);
-                record_distinct_key_on_disk(
-                    &mut spill_state.distinct_key_places[meta.idx],
-                    entry.hash,
-                    base_file_offset + offset as u64,
-                    entry_size,
-                );
-                offset += entry.serialize_to_slice(&mut buf[offset..]);
-            }
-        }
-
-        turso_assert!(offset == total_size, "serialized size mismatch");
-
-        // Update partition metadata and clear buffers
-        let mut total_mem_freed = 0usize;
-        let mut io_states = Vec::try_with_capacity_ext(metas.len())?;
-
-        for (meta, &partition_offset) in metas.iter().zip(partition_offsets.iter()) {
-            let file_offset = base_file_offset + partition_offset as u64;
-
-            spill_state.partition_buffers[meta.idx].clear();
-            total_mem_freed += meta.mem_freed;
-
-            // Find existing partition or create new one
-            let io_state = if let Some(existing) = spill_state.find_partition_mut(meta.idx) {
-                if existing.state == PartitionState::Loaded {
-                    self.loaded_partitions_mem =
-                        self.loaded_partitions_mem.saturating_sub(existing.unload());
-                }
-                existing.add_chunk(file_offset, meta.data_size, meta.num_entries)?;
-                if let Some(metrics) = metrics.as_deref_mut() {
-                    metrics.spill_bytes_written = metrics
-                        .spill_bytes_written
-                        .saturating_add(meta.data_size as u64);
-                    metrics.spill_chunks = metrics.spill_chunks.saturating_add(1);
-                    metrics.spill_max_chunks_per_partition = metrics
-                        .spill_max_chunks_per_partition
-                        .max(existing.chunks.len() as u64);
-                    metrics.spill_max_partition_bytes = metrics
-                        .spill_max_partition_bytes
-                        .max(existing.total_size_bytes() as u64);
-                }
-                existing.io_state.clone()
-            } else {
-                let mut new_partition = SpilledPartition::new(meta.idx);
-                new_partition.add_chunk(file_offset, meta.data_size, meta.num_entries)?;
-                if let Some(metrics) = metrics.as_deref_mut() {
-                    metrics.spill_bytes_written = metrics
-                        .spill_bytes_written
-                        .saturating_add(meta.data_size as u64);
-                    metrics.spill_chunks = metrics.spill_chunks.saturating_add(1);
-                    metrics.spill_max_chunks_per_partition = metrics
-                        .spill_max_chunks_per_partition
-                        .max(new_partition.chunks.len() as u64);
-                    metrics.spill_max_partition_bytes = metrics
-                        .spill_max_partition_bytes
-                        .max(new_partition.total_size_bytes() as u64);
-                }
-                let io_state = new_partition.io_state.clone();
-                spill_state.partitions.try_push(new_partition)?;
-                io_state
-            };
-
-            io_state.set(SpillIOState::WaitingForWrite);
-            io_states.try_push(io_state)?;
-        }
-
-        // Submit single I/O write
-        let buffer_ref = Arc::new(buffer);
-        let _buffer_ref_clone = buffer_ref.clone();
-        let write_complete = Box::new(move |res: Result<i32, crate::CompletionError>| match res {
-            Ok(_) => {
-                let _buf = _buffer_ref_clone.clone();
-                tracing::trace!(
-                    "Successfully wrote {} batched partitions to disk",
-                    io_states.len()
-                );
-                for io_state in &io_states {
-                    io_state.set(SpillIOState::WriteComplete);
-                }
-            }
-            Err(e) => {
-                tracing::error!("Error writing batched partitions to disk: {e:?}");
-                for io_state in &io_states {
-                    io_state.set(SpillIOState::Error);
-                }
-            }
-        });
-
-        let completion = Completion::new_write(write_complete);
-        let file = spill_state.temp_file.file.clone();
-        let completion = file.pwrite(base_file_offset, buffer_ref, completion)?;
-
-        // Update state
-        self.mem_used -= total_mem_freed;
-        spill_state.next_spill_offset += total_size as u64;
+        };
+        self.mem_used -= mem_freed;
         Ok(Some(completion))
     }
 
@@ -1893,7 +1663,7 @@ impl HashTable {
             return Ok(None);
         }
 
-        self.spill_multiple_partitions(&partitions_to_spill, metrics)
+        self.spill_partitions(&partitions_to_spill, metrics)
     }
 
     /// Convert a never-spilled partition buffer into in-memory buckets for probing.
@@ -1977,7 +1747,7 @@ impl HashTable {
             }
             for partition_idx in spill_targets {
                 if let Some(completion) =
-                    self.spill_partition(partition_idx, metrics.as_deref_mut())?
+                    self.spill_partitions(&[partition_idx], metrics.as_deref_mut())?
                 {
                     // Return I/O completion to caller, they will re-enter after completion
                     if !completion.finished() {
@@ -2432,6 +2202,7 @@ impl HashTable {
                     None => return Ok(IOResult::Done(())),
                 };
 
+                let file = spill_state.temp_file.file.clone();
                 let spilled = match spill_state.find_partition_mut(partition_idx) {
                     Some(p) => p,
                     None => return Ok(IOResult::Done(())),
@@ -2455,7 +2226,6 @@ impl HashTable {
                     match spilled.current_chunk() {
                         Some(chunk) => {
                             let read_size = chunk.size_bytes;
-                            let file_offset = chunk.file_offset;
                             let is_first_load = matches!(spilled.state, PartitionState::OnDisk)
                                 && spilled.current_chunk_idx == 0;
                             if is_first_load {
@@ -2479,19 +2249,8 @@ impl HashTable {
                                 }
                             } else {
                                 // Non-empty chunk, schedule a read for it.
-                                let buffer_len = spilled.buffer_len.clone();
-                                let read_buffer_ref = spilled.read_buffer.clone();
-
-                                spilled.io_state.set(SpillIOState::WaitingForRead);
                                 spilled.state = PartitionState::Loading;
-
-                                SpillAction::LoadChunk {
-                                    read_size,
-                                    file_offset,
-                                    io_state: spilled.io_state.clone(),
-                                    buffer_len,
-                                    read_buffer_ref,
-                                }
+                                SpillAction::Read(spilled.read_current_chunk(&file)?)
                             }
                         }
                         None => {
@@ -2513,9 +2272,6 @@ impl HashTable {
                     self.record_partition_resident(partition_idx, 0);
                     return Ok(IOResult::Done(()));
                 }
-                SpillAction::NotFound => {
-                    return Ok(IOResult::Done(()));
-                }
                 SpillAction::ParseChunk { partition_idx } => {
                     match self.parse_partition_chunk(partition_idx, metrics.as_deref_mut())? {
                         ParseChunkResult::MoreChunks => continue,
@@ -2534,39 +2290,7 @@ impl HashTable {
                     // so just loop again and recompute the next action.
                     continue;
                 }
-                SpillAction::LoadChunk {
-                    read_size,
-                    file_offset,
-                    io_state,
-                    buffer_len,
-                    read_buffer_ref,
-                } => {
-                    let read_buffer = Arc::new(Buffer::new_temporary(read_size));
-                    let read_complete = Box::new(
-                        move |res: Result<(Arc<Buffer>, i32), CompletionError>| match res {
-                            Ok((buf, bytes_read)) => {
-                                tracing::trace!(
-                                    "Completed read of spilled partition chunk: bytes_read={}",
-                                    bytes_read
-                                );
-                                let mut persistent_buf = read_buffer_ref.write();
-                                persistent_buf.clear();
-                                persistent_buf
-                                    .extend_from_slice(&buf.as_slice()[..bytes_read as usize]);
-                                buffer_len.store(bytes_read as usize, atomic::Ordering::Release);
-                                io_state.set(SpillIOState::ReadComplete);
-                                None
-                            }
-                            Err(e) => {
-                                tracing::error!("Error reading spilled partition chunk: {e:?}");
-                                io_state.set(SpillIOState::Error);
-                                None
-                            }
-                        },
-                    );
-                    let completion = Completion::new_read(read_buffer, read_complete);
-                    let spill_state = self.spill_state.as_ref().expect("spill state must exist");
-                    let c = spill_state.temp_file.file.pread(file_offset, completion)?;
+                SpillAction::Read(c) => {
                     if !c.finished() {
                         io_yield_one!(c);
                     }
@@ -2592,22 +2316,25 @@ impl HashTable {
                 metrics.load_bytes_read = metrics.load_bytes_read.saturating_add(data_len as u64);
             }
 
-            let data_guard = partition.read_buffer.read();
-            let data = &data_guard[..data_len];
-            let parse_buf = if partition.partial_entry.is_empty() {
-                data.iter().copied().try_collect()?
+            // The read of this chunk is complete, so no completion writes to
+            // the read buffer before the next read. The chunk is parsed where
+            // it is, without a copy, and the empty buffer goes back at the end.
+            let mut chunk = std::mem::replace(&mut *partition.read_buffer.write(), vec![]);
+            let combined;
+            let parse_buf: &[u8] = if partition.partial_entry.is_empty() {
+                &chunk[..data_len]
             } else {
-                let mut combined =
+                let data = &chunk[..data_len];
+                let mut buf =
                     Vec::try_with_capacity_ext(partition.partial_entry.len() + data.len())?;
-                combined.extend_from_slice(&partition.partial_entry);
-                combined.extend_from_slice(data);
-                combined
+                buf.extend_from_slice(&partition.partial_entry);
+                buf.extend_from_slice(data);
+                combined = buf;
+                &combined
             };
-            drop(data_guard);
 
             partition.partial_entry.clear();
             partition.buffer_len.store(0, atomic::Ordering::Release);
-            partition.read_buffer.write().clear();
             partition.io_state.set(SpillIOState::None);
 
             let mut offset = 0;
@@ -2647,6 +2374,8 @@ impl HashTable {
                 partition.parsed_entries += 1;
                 offset += total_needed;
             }
+            chunk.clear();
+            *partition.read_buffer.write() = chunk;
 
             partition.current_chunk_idx += 1;
 
@@ -2672,11 +2401,12 @@ impl HashTable {
                         .try_collect()?;
                 }
                 partition.state = PartitionState::Loaded;
-                partition.resident_mem = Self::partition_bucket_mem(&partition.buckets);
+                // `record_partition_resident` is the only place that sets `resident_mem`.
+                let resident_mem = Self::partition_bucket_mem(&partition.buckets);
                 // Release staging buffer to free memory now that buckets are built.
                 partition.buffer_len.store(0, atomic::Ordering::SeqCst);
                 partition.read_buffer.write().clear();
-                (false, partition.resident_mem)
+                (false, resident_mem)
             }
         };
 
@@ -2772,18 +2502,24 @@ impl HashTable {
     fn record_partition_resident(&mut self, partition_idx: usize, mem_used: usize) {
         if let Some(spill_state) = self.spill_state.as_mut() {
             if let Some(partition) = spill_state.find_partition_mut(partition_idx) {
-                self.loaded_partitions_mem = self
-                    .loaded_partitions_mem
-                    .saturating_sub(partition.resident_mem);
                 partition.resident_mem = mem_used;
-                self.loaded_partitions_mem += mem_used;
                 self.touch_partition_lru(partition_idx);
             }
         }
     }
 
+    /// Memory held by loaded spilled partitions, derived from the partitions
+    /// themselves. In-memory partitions are charged to `mem_used` instead and
+    /// have `resident_mem == 0`; `unload` zeroes it.
+    fn loaded_partitions_mem(&self) -> usize {
+        self.spill_state
+            .as_ref()
+            .map_or(0, |s| s.partitions.iter().map(|p| p.resident_mem).sum())
+    }
+
     fn evict_partitions_to_fit(&mut self, incoming_mem: usize, protect_idx: usize) {
-        while self.mem_used + self.loaded_partitions_mem + incoming_mem > self.mem_budget {
+        let mut loaded_mem = self.loaded_partitions_mem();
+        while self.mem_used + loaded_mem + incoming_mem > self.mem_budget {
             let Some(victim_idx) = self.next_evictable(protect_idx) else {
                 break;
             };
@@ -2797,7 +2533,7 @@ impl HashTable {
                 }
             }
 
-            self.loaded_partitions_mem = self.loaded_partitions_mem.saturating_sub(freed);
+            loaded_mem = loaded_mem.saturating_sub(freed);
         }
     }
 
@@ -2842,12 +2578,11 @@ impl HashTable {
 
         // Lazily initialize probe spill state on first call
         if self.probe_spill_state.is_none() {
-            self.probe_spill_state = Some(ProbeSpillState::new(
-                &self.io,
-                self.temp_store,
-                partitioning,
-                self.mem_budget / 2,
-            )?);
+            self.probe_spill_state = Some(ProbeSpillState {
+                spill: SpillState::new(&self.io, self.temp_store, partitioning)?,
+                mem_used: 0,
+                mem_budget: self.mem_budget / 2,
+            });
         }
 
         let hash = hash_join_key(&key_values, &self.collations);
@@ -2861,7 +2596,7 @@ impl HashTable {
             .as_mut()
             .expect("probe spill state just initialized");
 
-        probe_state.partition_buffers[partition_idx].insert(entry)?;
+        probe_state.spill.partition_buffers[partition_idx].insert(entry)?;
         probe_state.mem_used += entry_size;
 
         if let Some(metrics) = metrics {
@@ -2887,10 +2622,11 @@ impl HashTable {
     ) -> Result<Option<Completion>> {
         let probe_state = self
             .probe_spill_state
-            .as_mut()
+            .as_ref()
             .expect("probe spill state must exist");
 
         let largest_idx = probe_state
+            .spill
             .partition_buffers
             .iter()
             .enumerate()
@@ -2902,82 +2638,37 @@ impl HashTable {
             return Ok(None);
         };
 
-        Self::spill_probe_partition(probe_state, partition_idx, &self.io, metrics)
+        self.spill_probe_partition(partition_idx, metrics)
     }
 
     /// Spill a probe partition buffer to its temp file.
     fn spill_probe_partition(
-        probe_state: &mut ProbeSpillState,
+        &mut self,
         partition_idx: usize,
-        io: &Arc<dyn IO>,
-        metrics: Option<&mut HashJoinMetrics>,
+        mut metrics: Option<&mut HashJoinMetrics>,
     ) -> Result<Option<Completion>> {
-        let partition = &probe_state.partition_buffers[partition_idx];
-        if partition.is_empty() {
+        let probe_state = self
+            .probe_spill_state
+            .as_mut()
+            .expect("probe spill state must exist");
+        let Some((completion, mem_freed)) =
+            probe_state.spill.spill(&[partition_idx], |partition| {
+                if let Some(metrics) = metrics.as_deref_mut() {
+                    let chunk_size = partition
+                        .chunks
+                        .last()
+                        .expect("chunk was just added")
+                        .size_bytes;
+                    metrics.probe_spill_bytes_written = metrics
+                        .probe_spill_bytes_written
+                        .saturating_add(chunk_size as u64);
+                    metrics.probe_spill_chunks = metrics.probe_spill_chunks.saturating_add(1);
+                }
+            })?
+        else {
             return Ok(None);
-        }
-
-        // Calculate total serialized size
-        let mut total_size = 0usize;
-        let mut entry_sizes = Vec::try_with_capacity_ext(partition.entries.len())?;
-        for entry in &partition.entries {
-            let s = entry.serialized_size();
-            entry_sizes.try_push(s)?;
-            total_size += varint_len(s as u64) + s;
-        }
-
-        // Serialize into I/O buffer
-        let buffer = Buffer::new_temporary(total_size);
-        let buf = buffer.as_mut_slice();
-        let mut offset = 0;
-        for (entry, &entry_size) in partition.entries.iter().zip(entry_sizes.iter()) {
-            offset += write_varint(&mut buf[offset..], entry_size as u64);
-            offset += entry.serialize_to_slice(&mut buf[offset..]);
-        }
-        turso_assert!(offset == total_size, "serialized size mismatch");
-
-        let file_offset = probe_state.next_spill_offset;
-        let num_entries = partition.entries.len();
-        let mem_freed = partition.mem_used;
-
-        probe_state.partition_buffers[partition_idx].clear();
-
-        // Record chunk
-        let io_state = if let Some(existing) = probe_state.find_partition_mut(partition_idx) {
-            existing.add_chunk(file_offset, total_size, num_entries)?;
-            existing.io_state.clone()
-        } else {
-            let mut new_partition = SpilledPartition::new(partition_idx);
-            new_partition.add_chunk(file_offset, total_size, num_entries)?;
-            let io_state = new_partition.io_state.clone();
-            probe_state.partitions.try_push(new_partition)?;
-            io_state
         };
-
-        if let Some(metrics) = metrics {
-            metrics.probe_spill_bytes_written = metrics
-                .probe_spill_bytes_written
-                .saturating_add(total_size as u64);
-            metrics.probe_spill_chunks = metrics.probe_spill_chunks.saturating_add(1);
-        }
-
-        io_state.set(SpillIOState::WaitingForWrite);
-        let buffer_ref = Arc::new(buffer);
-        let write_complete = Box::new(move |res: Result<i32, crate::CompletionError>| match res {
-            Ok(_) => io_state.set(SpillIOState::WriteComplete),
-            Err(e) => {
-                tracing::error!("Error writing probe partition to disk: {e:?}");
-                io_state.set(SpillIOState::Error);
-            }
-        });
-
-        let completion = Completion::new_write(write_complete);
-        let file = probe_state.temp_file.file.clone();
-        let completion = file.pwrite(file_offset, buffer_ref, completion)?;
-
         probe_state.mem_used -= mem_freed;
-        probe_state.next_spill_offset += total_size as u64;
-        let _ = io;
         Ok(Some(completion))
     }
 
@@ -2994,31 +2685,26 @@ impl HashTable {
         };
 
         // Wait for any pending probe writes
-        for spilled in &probe_state.partitions {
+        for spilled in &probe_state.spill.partitions {
             if matches!(spilled.io_state.get(), SpillIOState::WaitingForWrite) {
                 io_yield_one!(Completion::new_yield());
             }
         }
 
         // Collect partition indices that need flushing
-        let partition_count = probe_state.partitioning.count;
+        let partition_count = probe_state.spill.partitioning.count;
         let mut flush_targets = vec![];
         for partition_idx in 0..partition_count {
-            if probe_state.partition_buffers[partition_idx].is_empty() {
+            if probe_state.spill.partition_buffers[partition_idx].is_empty() {
                 continue;
             }
-            if probe_state.find_partition(partition_idx).is_some() {
+            if probe_state.spill.find_partition(partition_idx).is_some() {
                 flush_targets.try_push(partition_idx)?;
             }
         }
 
         for partition_idx in flush_targets {
-            if let Some(c) = Self::spill_probe_partition(
-                self.probe_spill_state.as_mut().expect("probe state exists"),
-                partition_idx,
-                &self.io,
-                metrics.as_deref_mut(),
-            )? {
+            if let Some(c) = self.spill_probe_partition(partition_idx, metrics.as_deref_mut())? {
                 if !c.finished() {
                     io_yield_one!(c);
                 }
@@ -3061,13 +2747,8 @@ impl HashTable {
         });
 
         if let Some(probe_state) = self.probe_spill_state.as_mut() {
-            for partition in &mut probe_state.partitions {
-                partition.current_chunk_idx = 0;
-                partition.buffer_len.store(0, atomic::Ordering::Release);
-                partition.read_buffer.write().clear();
-                partition.partial_entry.clear();
-                partition.parsed_entries = 0;
-                partition.io_state.set(SpillIOState::None);
+            for partition in &mut probe_state.spill.partitions {
+                partition.unload();
             }
         }
 
@@ -3153,7 +2834,7 @@ impl HashTable {
                 return Ok(IOResult::Done(false));
             };
 
-            let Some(spilled) = probe_state.find_partition(partition_idx) else {
+            let Some(spilled) = probe_state.spill.find_partition(partition_idx) else {
                 return Ok(IOResult::Done(false));
             };
 
@@ -3191,7 +2872,6 @@ impl HashTable {
             }
         }
         self.loaded_partitions_lru.borrow_mut().clear();
-        self.loaded_partitions_mem = 0;
     }
 
     /// Load probe entries for a given partition into grace_state.probe_entries.
@@ -3208,7 +2888,7 @@ impl HashTable {
         };
 
         // First: check if there are in-memory entries for this partition
-        let buffer = &probe_state.partition_buffers[partition_idx];
+        let buffer = &probe_state.spill.partition_buffers[partition_idx];
         if !buffer.is_empty() {
             let grace = self.grace_state.as_mut().expect("grace state");
             grace.probe_entries.clone_from(&buffer.entries);
@@ -3216,7 +2896,7 @@ impl HashTable {
         }
 
         // Check if there are spill chunks
-        let Some(spilled) = probe_state.find_partition(partition_idx) else {
+        let Some(spilled) = probe_state.spill.find_partition(partition_idx) else {
             return Ok(IOResult::Done(()));
         };
         if spilled.chunks.is_empty() {
@@ -3232,7 +2912,9 @@ impl HashTable {
         loop {
             let action = {
                 let probe_state = self.probe_spill_state.as_mut().expect("probe spill state");
+                let file = probe_state.spill.temp_file.file.clone();
                 let spilled = probe_state
+                    .spill
                     .find_partition_mut(partition_idx)
                     .expect("probe partition must exist");
                 let io_state = spilled.io_state.get();
@@ -3253,16 +2935,7 @@ impl HashTable {
                             spilled.current_chunk_idx += 1;
                             GraceProbeChunkAction::Restart
                         }
-                        Some(chunk) => {
-                            spilled.io_state.set(SpillIOState::WaitingForRead);
-                            GraceProbeChunkAction::LoadChunk {
-                                read_size: chunk.size_bytes,
-                                file_offset: chunk.file_offset,
-                                io_state: spilled.io_state.clone(),
-                                buffer_len: spilled.buffer_len.clone(),
-                                read_buffer_ref: spilled.read_buffer.clone(),
-                            }
-                        }
+                        Some(_) => GraceProbeChunkAction::Read(spilled.read_current_chunk(&file)?),
                         None => GraceProbeChunkAction::NoMoreChunks,
                     }
                 }
@@ -3275,37 +2948,7 @@ impl HashTable {
                 GraceProbeChunkAction::ParseChunk { partition_idx } => {
                     return Ok(IOResult::Done(self.parse_grace_probe_chunk(partition_idx)?));
                 }
-                GraceProbeChunkAction::LoadChunk {
-                    read_size,
-                    file_offset,
-                    io_state,
-                    buffer_len,
-                    read_buffer_ref,
-                } => {
-                    let read_buffer = Arc::new(Buffer::new_temporary(read_size));
-                    let read_complete = Box::new(
-                        move |res: Result<(Arc<Buffer>, i32), CompletionError>| match res {
-                            Ok((buf, bytes_read)) => {
-                                let mut persistent_buf = read_buffer_ref.write();
-                                persistent_buf.clear();
-                                persistent_buf
-                                    .extend_from_slice(&buf.as_slice()[..bytes_read as usize]);
-                                buffer_len.store(bytes_read as usize, atomic::Ordering::Release);
-                                io_state.set(SpillIOState::ReadComplete);
-                                None
-                            }
-                            Err(e) => {
-                                mark_unlikely();
-                                tracing::error!("Error reading probe chunk: {e:?}");
-                                io_state.set(SpillIOState::Error);
-                                None
-                            }
-                        },
-                    );
-
-                    let completion = Completion::new_read(read_buffer, read_complete);
-                    let probe_state = self.probe_spill_state.as_ref().expect("probe spill state");
-                    let c = probe_state.temp_file.file.pread(file_offset, completion)?;
+                GraceProbeChunkAction::Read(c) => {
                     if !c.finished() {
                         io_yield_one!(c);
                     }
@@ -3320,6 +2963,7 @@ impl HashTable {
         let entries = {
             let probe_state = self.probe_spill_state.as_mut().expect("probe spill state");
             let partition = probe_state
+                .spill
                 .find_partition_mut(partition_idx)
                 .expect("probe partition must exist for parsing");
             let chunk = partition
@@ -3384,7 +3028,6 @@ impl HashTable {
         self.num_entries = 0;
         self.mem_used = 0;
         self.loaded_partitions_lru.borrow_mut().clear();
-        self.loaded_partitions_mem = 0;
         let _ = self.spill_state.take();
         self.probe_spill_state = None;
         self.grace_state = None;
@@ -3690,7 +3333,7 @@ mod hashtests {
             100,
         );
 
-        let mut buf = vec![];
+        let mut buf = std::vec::Vec::new();
         entry.serialize(&mut buf).unwrap();
 
         let (deserialized, consumed) = HashEntry::deserialize(&buf).unwrap();
@@ -3715,8 +3358,8 @@ mod hashtests {
     }
 
     #[test]
-    fn test_serialize_to_slice_matches_serialize() {
-        // Test that serialize_to_slice produces identical output to serialize
+    fn test_append_to_matches_serialize() {
+        // The spill paths append entries with append_to after other bytes
         let entry = HashEntry::new_with_payload(
             12345,
             vec![
@@ -3732,30 +3375,28 @@ mod hashtests {
             ],
         );
 
-        // Serialize using the Vec-based method
-        let mut vec_buf = vec![];
-        entry.serialize(&mut vec_buf).unwrap();
-
-        // Serialize using the slice-based method
+        let mut serialized = std::vec::Vec::new();
+        entry.serialize(&mut serialized).unwrap();
         let size = entry.serialized_size();
         assert_eq!(
             size,
-            vec_buf.len(),
+            serialized.len(),
             "serialized_size must match actual size"
         );
 
-        let mut slice_buf = vec![0u8; size];
-        let written = entry.serialize_to_slice(&mut slice_buf);
-        assert_eq!(written, size, "bytes written must match serialized_size");
-
-        // Both methods must produce identical output
+        let prefix = [0xAB, 0xCD, 0xEF];
+        let mut appended = prefix.to_vec();
+        appended.reserve_exact(size);
+        entry.append_to(&mut appended);
+        assert_eq!(&appended[..prefix.len()], &prefix);
         assert_eq!(
-            vec_buf, slice_buf,
-            "serialize and serialize_to_slice must produce identical output"
+            &appended[prefix.len()..],
+            &serialized[..],
+            "append_to must append the bytes of serialize"
         );
 
         // Verify the output is valid by deserializing
-        let (deserialized, consumed) = HashEntry::deserialize(&slice_buf).unwrap();
+        let (deserialized, consumed) = HashEntry::deserialize(&appended[prefix.len()..]).unwrap();
         assert_eq!(consumed, size);
         assert_eq!(deserialized.hash, entry.hash);
         assert_eq!(deserialized.rowid, entry.rowid);
@@ -3966,7 +3607,7 @@ mod hashtests {
         let mut ht = HashTable::new(config, io.clone()).unwrap();
 
         let entry = HashEntry::new(1, vec![Value::from_i64(1)], 7);
-        let mut buf = vec![];
+        let mut buf = std::vec::Vec::new();
         entry.serialize(&mut buf).unwrap();
         let truncated = &buf[..buf.len() - 1];
 
@@ -4070,13 +3711,13 @@ mod hashtests {
         let keys2 = vec![ValueRef::Text(TextRef::new("a\0y", TextSubtype::Text))];
         let keys3 = vec![ValueRef::Text(TextRef::new("a\0yz", TextSubtype::Text))];
 
-        assert!(values_equal(keys1[0], keys2[0], CollationSeq::NOCASE));
+        assert!(values_equal(keys1[0], keys2[0], &CollationSeq::NOCASE));
         assert_eq!(
             hash_join_key(&keys1, &nocase_coll),
             hash_join_key(&keys2, &nocase_coll)
         );
 
-        assert!(!values_equal(keys1[0], keys3[0], CollationSeq::NOCASE));
+        assert!(!values_equal(keys1[0], keys3[0], &CollationSeq::NOCASE));
         assert_ne!(
             hash_join_key(&keys1, &nocase_coll),
             hash_join_key(&keys3, &nocase_coll)
@@ -4091,14 +3732,14 @@ mod hashtests {
         let h2 = ValueRef::Text(TextRef::new("hello", TextSubtype::Text));
 
         // Binary: case / trailing spaces matter
-        assert!(!values_equal(h1, h2, CollationSeq::BINARY));
+        assert!(!values_equal(h1, h2, &CollationSeq::BINARY));
 
         // NOCASE: case-insensitive but trailing spaces still matter -> likely false
-        assert!(!values_equal(h1, h2, CollationSeq::NOCASE));
+        assert!(!values_equal(h1, h2, &CollationSeq::NOCASE));
 
         // RTRIM: ignore trailing spaces, but case is still significant
         let h3 = ValueRef::Text(TextRef::new("Hello", TextSubtype::Text));
-        assert!(values_equal(h1, h3, CollationSeq::RTRIM));
+        assert!(values_equal(h1, h3, &CollationSeq::RTRIM));
     }
 
     #[test]
@@ -4119,7 +3760,7 @@ mod hashtests {
     fn test_hash_entry_deserialization_truncated() {
         let entry = HashEntry::new(123, vec![Value::from_i64(1), Value::Text("abc".into())], 42);
 
-        let mut buf = vec![];
+        let mut buf = std::vec::Vec::new();
         entry.serialize(&mut buf).unwrap();
 
         // Cut off the buffer mid-entry
@@ -4135,7 +3776,7 @@ mod hashtests {
     #[test]
     fn test_hash_entry_deserialization_garbage_type_tag() {
         let entry = HashEntry::new(1, vec![Value::from_i64(10)], 7);
-        let mut buf = vec![];
+        let mut buf = std::vec::Vec::new();
         entry.serialize(&mut buf).unwrap();
 
         // Compute the exact offset of the *first* type tag.
@@ -4477,8 +4118,71 @@ mod hashtests {
         // We can't *guarantee* that without knowing exact sizes, but in practice
         // this test will detect regressions in the LRU bookkeeping.
         assert!(
-            !ht.is_partition_loaded(pa) || ht.loaded_partitions_mem <= ht.mem_budget,
+            !ht.is_partition_loaded(pa) || ht.loaded_partitions_mem() <= ht.mem_budget,
             "either partition A is evicted, or loaded memory is within budget"
+        );
+    }
+
+    #[test]
+    fn test_loaded_partitions_mem_counts_every_reloaded_partition() {
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            initial_buckets: 4,
+            mem_budget: 8 * 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Default,
+            track_matched: false,
+            partition_count: None,
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        insert_many_force_spill(&mut ht, 0, 4096);
+        let _ = ht.finalize_build(None).unwrap();
+        assert!(ht.has_spilled());
+
+        let mut partitions = Vec::new();
+        for k in 0..4096 {
+            let p = ht.partition_for_keys(&[Value::from_i64(k)]).unwrap();
+            if !partitions.contains(&p) {
+                partitions.push(p);
+            }
+        }
+        assert!(partitions.len() > 1);
+        let load_all = |ht: &mut HashTable| {
+            for &p in &partitions {
+                while let IOResult::IO(_) = ht.load_spilled_partition(p, None).unwrap() {}
+            }
+        };
+        let loaded_count = |ht: &HashTable| {
+            let spill_state = ht.spill_state.as_ref().unwrap();
+            spill_state
+                .partitions
+                .iter()
+                .filter(|p| matches!(p.state, PartitionState::Loaded))
+                .count()
+        };
+
+        // First pass with an unlimited budget: every partition stays resident.
+        ht.mem_budget = usize::MAX / 2;
+        load_all(&mut ht);
+        let total = ht.loaded_partitions_mem();
+        let resident = loaded_count(&ht);
+        assert!(
+            total > 0 && resident > 1,
+            "several partitions must be loaded"
+        );
+
+        // Reload everything with a budget that fits the total exactly. Each
+        // partition must be counted once, so nothing may be evicted.
+        ht.evict_all_loaded_partitions();
+        assert_eq!(ht.loaded_partitions_mem(), 0);
+        ht.mem_budget = ht.mem_used + total;
+        load_all(&mut ht);
+        assert_eq!(ht.loaded_partitions_mem(), total);
+        assert_eq!(
+            loaded_count(&ht),
+            resident,
+            "loading within the budget must not evict loaded partitions"
         );
     }
 
@@ -4781,7 +4485,7 @@ mod hashtests {
             ],
         );
 
-        let mut buf = vec![];
+        let mut buf = std::vec::Vec::new();
         entry.serialize(&mut buf).unwrap();
 
         let (deserialized, bytes_consumed) = HashEntry::deserialize(&buf).unwrap();
@@ -4821,7 +4525,7 @@ mod hashtests {
         assert!(entry.payload_values.is_empty());
 
         // Serialization should still work
-        let mut buf = vec![];
+        let mut buf = std::vec::Vec::new();
         entry.serialize(&mut buf).unwrap();
 
         let (deserialized, _) = HashEntry::deserialize(&buf).unwrap();
@@ -5455,5 +5159,47 @@ mod hashtests {
         expected_unmatched.sort_unstable();
         actual_unmatched.sort_unstable();
         assert_eq!(actual_unmatched, expected_unmatched);
+    }
+
+    #[test]
+    fn nan_representations_match_in_hash_joins_and_distinct() {
+        let config = HashTableConfig {
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            ..Default::default()
+        };
+        let mut join = HashTable::new(config.clone(), Arc::new(MemoryIO::new())).unwrap();
+        let mut distinct = HashTable::new(config, Arc::new(MemoryIO::new())).unwrap();
+        let canonical = Value::from_f64(f64::NAN);
+        let _ = join
+            .insert(vec![canonical.clone()], 7, vec![], None)
+            .unwrap();
+        let _ = join.finalize_build(None).unwrap();
+        for (index, bits) in [
+            0x7ff8_0000_0000_0000u64,
+            0xfff8_0000_0000_0001,
+            0x7ff0_0000_0000_0001,
+            0x7fff_ffff_ffff_ffff,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let value = Value::from_f64(f64::from_bits(bits));
+            assert_eq!(
+                hash_join_key(&[value.as_value_ref()], &[CollationSeq::BINARY]),
+                hash_join_key(&[canonical.as_value_ref()], &[CollationSeq::BINARY])
+            );
+            assert_eq!(
+                join.probe(vec![value.clone()], None)
+                    .unwrap()
+                    .unwrap()
+                    .rowid,
+                7
+            );
+            let inserted = distinct
+                .insert_distinct(&[value.clone()], &[value.as_value_ref()], None)
+                .unwrap();
+            assert!(matches!(inserted, IOResult::Done(v) if v == (index == 0)));
+        }
     }
 }

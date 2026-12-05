@@ -1973,3 +1973,16 @@ func TestFTS(t *testing.T) {
 		require.Greater(t, count, 0)
 	})
 }
+
+// A non-integer value written to an INTEGER PRIMARY KEY is SQLITE_MISMATCH in
+// SQLite, so the driver returns ErrTursoMismatch.
+func TestDatatypeMismatchError(t *testing.T) {
+	db := openMem(t)
+	_, err := db.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v INT)")
+	require.Nil(t, err)
+	_, err = db.Exec("INSERT INTO t VALUES (1, 1)")
+	require.Nil(t, err)
+	_, err = db.Exec("UPDATE t SET id = NULL")
+	require.ErrorIs(t, err, ErrTursoMismatch)
+	require.NotErrorIs(t, err, ErrTursoConstraint)
+}

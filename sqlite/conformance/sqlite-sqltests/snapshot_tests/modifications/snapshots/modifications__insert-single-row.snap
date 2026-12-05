@@ -25,14 +25,14 @@ addr  opcode         p1  p2  p3  p4              p5  comment
    6  Integer       100   6   0                   0  r[6]=100
    7  String8         0   7   0  Electronics      0  r[7]='Electronics'
    8  OpenWrite       0  11   0                   0  root=11; iDb=0
-   9  Affinity        3   5   0                   0  r[3..8] = D, B, E, D, B
-  10  NotNull         2  12   0                   0  r[2]!=NULL -> goto 12
-  11  Goto            0  14   0                   0
-  12  MustBeInt       2   0   0                   0
-  13  Goto            0  15   0                   0
-  14  NewRowid        1   2   0                   0  r[2]=rowid
-  15  HaltIfNull   1299   0   4  products.name    0
-  16  HaltIfNull   1299   0   5  products.price   0
+   9  NotNull         2  11   0                   0  r[2]!=NULL -> goto 11
+  10  Goto            0  13   0                   0
+  11  MustBeInt       2   0   0                   0
+  12  Goto            0  14   0                   0
+  13  NewRowid        1   2   0                   0  r[2]=rowid
+  14  HaltIfNull   1299   0   4  products.name    0
+  15  HaltIfNull   1299   0   5  products.price   0
+  16  Affinity        3   5   0                   0  r[3..8] = D, B, E, D, B
   17  NotExists       1  19   2                   0
   18  Halt         1555   0   0  products.id      0
   19  MakeRecord      3   5   8                   0  r[8]=mkrec(r[3..7])
@@ -40,7 +40,7 @@ addr  opcode         p1  p2  p3  p4              p5  comment
   21  Copy            2  10   0                   0  r[10]=r[2]
   22  MakeRecord      9   2  11                   0  r[11]=mkrec(r[9..10]); for idx_products_category
   23  IdxInsert       0  11   9                   2  key=r[11]
-  24  Insert          1   8   2  products         0  intkey=r[2] data=r[8]
+  24  Insert          1   8   2  products         8  intkey=r[2] data=r[8]
   25  Goto            0  26   0                   0
   26  Goto            0  27   0                   0
   27  Halt            0   0   0                   0

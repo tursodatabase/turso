@@ -215,8 +215,8 @@
 //!                ├─── Op₂ split across chunks 0 & 1 ───┤              │
 //!                                          ├── Op₅ split across chunks 1 & 2 ──┤
 //!
-//!   Op₂ starts in chunk 0, ends in chunk 1.  The reader uses a "carry buffer"
-//!   to accumulate the partial op across chunk boundaries before parsing.
+//!   Op₂ starts in chunk 0, ends in chunk 1.  The reader decrypts every chunk
+//!   of the frame into one plaintext buffer before parsing ops from it.
 //!
 //!             │                          │                       │
 //!             ▼                          ▼                       ▼
@@ -226,15 +226,14 @@
 //!       └───────────┴────┘         └───────────┴────┘     └───────────┴────┘
 //!        on-disk chunk blob         on-disk chunk blob     on-disk chunk blob
 //!
-//! Each chunk is encrypted independently with AEAD. The reader decrypts one chunk
-//! at a time. If an op is incomplete at the end of a chunk, the leftover bytes go
-//! into a carry buffer and are joined with bytes from the next decrypted chunk.
+//! Each chunk is encrypted independently with AEAD. The reader decrypts the chunks
+//! in order into one plaintext buffer, so an op that straddles a chunk boundary
+//! is contiguous when it is parsed.
 //! ```
 //!
 //! ## Non-goal
 //!
 //! Frame-level atomicity only: torn tails are discarded; partially written frames are not salvaged.
-#![allow(dead_code)]
 
 use crate::io::{FileSyncType, SharedBufferData};
 use crate::sync::Arc;
@@ -242,8 +241,8 @@ use crate::sync::RwLock;
 use crate::turso_assert;
 use crate::types::IOResultOr;
 use crate::{
-    alloc::{ConcurrentAllocator, TursoAllocator},
-    io::{CompletionGroup, ReadComplete},
+    alloc::ConcurrentAllocator,
+    io::{start_in_group, CompletionGroup, ReadComplete},
     io_yield_one,
     mvcc::database::{LogRecord, MVTableId, Row, RowID, RowKey, RowVersion, SortableIndexKey},
     return_if_io,
@@ -254,10 +253,13 @@ use crate::{
     util::IOExt as _,
     Buffer, Completion, CompletionError, LimboError, Result,
 };
+use turso_macros::spec;
 
 use crate::storage::encryption::EncryptionContext;
 use crate::File;
 
+#[cfg(feature = "conn_raw_api")]
+pub mod frame_codec;
 mod serializer;
 use serializer::EncryptedPayload;
 #[cfg(feature = "conn_raw_api")]
@@ -353,7 +355,6 @@ const TX_HEADER_SIZE: usize = TX_HEADER_SIZE_V2;
 pub(crate) const TX_EXT_HEADER_SIZE: usize =
     TX_HEADER_SIZE + 8 /* extension_size */ + 4 /* extension_record_count */ + 4 /* frame_flags */;
 const TX_TRAILER_SIZE: usize = 8; // crc32c(4) + END_MAGIC(4)
-const TX_MIN_FRAME_SIZE_V2: usize = TX_HEADER_SIZE_V2 + TX_TRAILER_SIZE; // 32
 const TX_MIN_FRAME_SIZE: usize = TX_HEADER_SIZE + TX_TRAILER_SIZE; // 32
 const TX_FRAME_FLAG_HAS_EXTENSION_BLOCK: u32 = 1 << 0;
 const EXTENSION_RECORD_HEADER_SIZE: usize = 8; // type(u16) + flags(u16) + len(u32)
@@ -582,6 +583,18 @@ fn derive_initial_crc(salt: u64) -> u32 {
     crc32c::crc32c(&salt.to_le_bytes())
 }
 
+/// A file operation that changes the log header, issued but not yet published
+/// to the in-memory log state.
+struct PendingHeaderChange {
+    /// Becomes `LogicalLog::header` once `completion` succeeded.
+    header: LogHeader,
+    /// The header write, or the truncate that empties the file.
+    completion: Completion,
+    /// `completion` truncates the file to zero bytes, so once it succeeded the
+    /// log holds no frames.
+    empties_log: bool,
+}
+
 #[cfg_attr(feature = "aristo-instr", derive(aristo::instrument::Inspect))]
 pub struct LogicalLog {
     pub file: Arc<dyn File>,
@@ -598,10 +611,9 @@ pub struct LogicalLog {
     /// doesn't corrupt the chain.
     #[cfg_attr(feature = "aristo-instr", inspect(name = "pending_running_crc"))]
     pending_running_crc: Option<u32>,
-    /// A header write whose result has not been looked at yet. Its header
-    /// becomes `header` once the write succeeded; see
-    /// `publish_finished_header_write`.
-    pending_header_write: Option<(LogHeader, Completion)>,
+    /// A header write or truncate whose result has not been looked at yet; see
+    /// `publish_finished_header_change`.
+    pending_header_change: Option<PendingHeaderChange>,
     encryption_ctx: Option<EncryptionContext>,
     /// Plaintext bytes per encrypted payload chunk. Production uses the fixed format constant;
     /// tests may override via `new_with_encrypted_payload_chunk_size_for_test`.
@@ -634,7 +646,7 @@ impl LogicalLog {
             header: None,
             running_crc: 0,
             pending_running_crc: None,
-            pending_header_write: None,
+            pending_header_change: None,
             encryption_ctx,
             encrypted_payload_chunk_size,
             max_appended_commit_ts: 0,
@@ -660,13 +672,9 @@ impl LogicalLog {
     }
 
     pub(crate) fn set_header(&mut self, header: LogHeader) {
-        self.finish_pending_header_write();
+        self.finish_pending_header_change();
         self.running_crc = derive_initial_crc(header.salt);
         self.header = Some(header);
-    }
-
-    pub(crate) fn header(&self) -> Option<&LogHeader> {
-        self.header.as_ref()
     }
 
     pub(crate) fn encryption_ctx(&self) -> Option<&EncryptionContext> {
@@ -680,13 +688,33 @@ impl LogicalLog {
     /// `advance_offset_immediately`: when true, the writer offset advances right
     /// after the pwrite (checkpoint path). When false, the offset stays behind
     /// until `advance_offset_after_success` is called (MVCC commit path).
+    #[spec(
+        requires: self.pending_running_crc.is_none(),
+        // A finished header write or truncate that the body publishes first can
+        // move the offset, so the offset is checked only when none was pending.
+        captures: [
+            self.offset as old_offset,
+            self.pending_header_change.is_some() as header_change_pending,
+        ],
+        ensures: |out| match out {
+            Ok((_, bytes)) if advance_offset_immediately => {
+                (header_change_pending || self.offset == old_offset + *bytes)
+                    && self.pending_running_crc.is_none()
+            }
+            Ok(_) => {
+                (header_change_pending || self.offset == old_offset)
+                    && self.pending_running_crc.is_some()
+            }
+            Err(_) => true,
+        },
+    )]
     fn frame_and_pwrite_tx(
         &mut self,
         mut tx: LogRecord,
         advance_offset_immediately: bool,
         on_serialization_complete: OnSerializationComplete<'_>,
     ) -> Result<(Completion, u64)> {
-        self.finish_pending_header_write();
+        self.finish_pending_header_change();
         let op_count = tx.op_count;
         let commit_ts = tx.tx_timestamp;
         self.max_appended_commit_ts = self.max_appended_commit_ts.max(commit_ts);
@@ -717,27 +745,26 @@ impl LogicalLog {
         let has_portable_changes = portable_changes_enabled;
 
         // 1. Ensure we have a log header object (created lazily on first write).
-        // New logs are always LML3, so a later portable frame never needs the
-        // header rewritten in place.
+        // The first frame of an empty log is always written under an LML3
+        // header, so a later portable frame never needs the header rewritten.
         let is_first_write = self.offset == 0;
         if is_first_write && self.header.is_none() {
             let header = LogHeader::new(&self.io);
             self.running_crc = derive_initial_crc(header.salt);
             self.header = Some(header);
         }
-        if portable_changes_enabled {
-            let header = self
-                .header
-                .as_mut()
-                .expect("log header must be set before writing");
-            if header.version == LOG_VERSION_V2 {
-                if !is_first_write {
-                    return Err(LimboError::InternalError(
-                        "portable logical changes require logical log header upgrade before append"
-                            .to_string(),
-                    ));
-                }
+        let header = self
+            .header
+            .as_mut()
+            .expect("log header must be set before writing");
+        if header.version == LOG_VERSION_V2 {
+            if is_first_write {
                 header.version = LOG_VERSION;
+            } else if portable_changes_enabled {
+                return Err(LimboError::InternalError(
+                    "portable logical changes require logical log header upgrade before append"
+                        .to_string(),
+                ));
             }
         }
         if has_portable_changes {
@@ -917,13 +944,16 @@ impl LogicalLog {
             false
         };
 
-        if !portable_changes_enabled || self.offset == 0 {
-            return Ok(None);
+        // A frame must not be written while a header write or truncate is in
+        // flight: its offset and CRC chain depend on whether that operation
+        // succeeds, and a truncate could cut it.
+        self.publish_finished_header_change();
+        if let Some(pending) = &self.pending_header_change {
+            return Ok(Some(pending.completion.clone()));
         }
 
-        self.publish_finished_header_write();
-        if let Some((_, c)) = &self.pending_header_write {
-            return Ok(Some(c.clone()));
+        if !portable_changes_enabled || self.offset == 0 {
+            return Ok(None);
         }
 
         let header = self.header.as_ref().ok_or_else(|| {
@@ -1009,8 +1039,12 @@ impl LogicalLog {
         group: Option<&mut CompletionGroup>,
     ) -> Result<Completion> {
         let (header, c) = self.write_header(header, group)?;
-        self.pending_header_write = Some((header, c.clone()));
-        self.publish_finished_header_write();
+        self.pending_header_change = Some(PendingHeaderChange {
+            header,
+            completion: c.clone(),
+            empties_log: false,
+        });
+        self.publish_finished_header_change();
         Ok(c)
     }
 
@@ -1041,39 +1075,41 @@ impl LogicalLog {
                 );
             }
         });
-        if let Some(group) = group {
-            group.add(&c);
-        }
-        let c = self.file.pwrite(0, buffer, c)?;
+        let c = start_in_group(group, c, |c| self.file.pwrite(0, buffer, c))?;
         Ok((header, c))
     }
 
     pub fn update_header(&mut self) -> Result<Completion> {
-        self.finish_pending_header_write();
+        self.finish_pending_header_change();
         let header = self.current_or_new_header()?;
         self.write_header_and_publish_on_success(header, None)
     }
 
     #[aristo::intent("the running CRC of the log is reseeded only after the truncate operation has completed durably", id = "aristos:logical_log_truncate_crc_reseed_after_completion", verify = "full")]
     fn truncate_to_zero(&mut self) -> Result<Completion> {
+        // The truncate supersedes a header write still in flight.
+        self.pending_header_change = None;
+        let mut header = self.current_or_new_header()?;
         // Regenerate salt so stale frames (from before truncation) cannot validate
         // against the new CRC chain.
-        self.publish_finished_header_write();
-        self.pending_header_write = None;
-        let mut header = self.current_or_new_header()?;
         header.salt = self.io.generate_random_number() as u64;
-        self.running_crc = derive_initial_crc(header.salt);
-        self.pending_running_crc = None;
-        self.header = Some(header);
+        header.version = LOG_VERSION;
 
         let completion = Completion::new_trunc(move |result| {
             if let Err(err) = result {
                 tracing::error!("logical_log_truncate failed: {}", err);
             }
         });
+        // The log keeps its offset, CRC chain and header until the truncate
+        // succeeded: if it fails, the file still holds the old frames and the
+        // next frame must be chained after them.
         let c = self.file.truncate(0, completion)?;
-        self.offset = 0;
-        self.max_appended_commit_ts = 0;
+        self.pending_header_change = Some(PendingHeaderChange {
+            header,
+            completion: c.clone(),
+            empties_log: true,
+        });
+        self.publish_finished_header_change();
         Ok(c)
     }
 
@@ -1085,6 +1121,7 @@ impl LogicalLog {
         checkpointed_through_ts: u64,
     ) -> Result<(Completion, super::LogicalLogTruncateOutcome)> {
         use super::LogicalLogTruncateOutcome;
+        self.publish_finished_header_change();
         if self.max_appended_commit_ts > checkpointed_through_ts {
             // Uncheckpointed frames remain — skip truncation.
             let c = Completion::new_trunc(|_| {});
@@ -1105,7 +1142,7 @@ impl LogicalLog {
     pub fn reset_to_fresh_header(&mut self) -> Result<Completion> {
         // Regenerate salt so stale frames from before the reset cannot validate
         // against this new CRC chain.
-        self.finish_pending_header_write();
+        self.finish_pending_header_change();
         let mut header = self.current_or_new_header()?;
         // The log is empty after the reset, so the CRC chain restarts from the
         // header salt: the current salt until the new header is written, the
@@ -1114,6 +1151,7 @@ impl LogicalLog {
         self.pending_running_crc = None;
         self.running_crc = derive_initial_crc(header.salt);
         header.salt = self.io.generate_random_number() as u64;
+        header.version = LOG_VERSION;
 
         let mut group = CompletionGroup::new(|_| {});
         let _header_c = self.write_header_and_publish_on_success(header, Some(&mut group))?;
@@ -1122,37 +1160,49 @@ impl LogicalLog {
                 tracing::error!("logical_log_truncate failed: {}", err);
             }
         });
-        group.add(&c);
-        let _truncate_c = self.file.truncate(LOG_HDR_SIZE as u64, c)?;
+        let _truncate_c = start_in_group(Some(&mut group), c, |c| {
+            self.file.truncate(LOG_HDR_SIZE as u64, c)
+        })?;
         Ok(group.build())
     }
 
-    /// Publishes a finished header write and checks that none is still in
-    /// flight. Used before the header is read or rewritten by a path that
-    /// never runs while a header write is in progress.
-    fn finish_pending_header_write(&mut self) {
-        self.publish_finished_header_write();
+    /// Publishes a finished header write or truncate and checks that none is
+    /// still in flight. Used before the header is read or rewritten by a path
+    /// that never runs while a header write or truncate is in progress.
+    fn finish_pending_header_change(&mut self) {
+        self.publish_finished_header_change();
         turso_assert!(
-            self.pending_header_write.is_none(),
-            "logical log header was used while a header write was in flight"
+            self.pending_header_change.is_none(),
+            "logical log header was used while a header write or truncate was in flight"
         );
     }
 
-    /// Makes the header of a finished, successful header write the in-memory
-    /// header. A failed write leaves the in-memory header as it was, so no
-    /// later frame is chained against a header the file never received. A
-    /// write still in flight stays pending.
+    /// Makes the header of a finished, successful header write or truncate the
+    /// in-memory header; a successful truncate also empties the log. A failed
+    /// operation leaves the log state as it was, so no later frame is chained
+    /// against a header or offset the file does not have. An operation still
+    /// in flight stays pending.
     #[aristo::intent("the in-memory log header is published only after the on-disk header pwrite has completed durably", id = "aristos:logical_log_header_publish_after_fsync", verify = "full")]
-    fn publish_finished_header_write(&mut self) {
-        let Some((header, c)) = self.pending_header_write.take() else {
+    pub fn publish_finished_header_change(&mut self) {
+        let Some(pending) = self.pending_header_change.take() else {
             return;
         };
-        if !c.finished() {
-            self.pending_header_write = Some((header, c));
+        if !pending.completion.finished() {
+            self.pending_header_change = Some(pending);
             return;
         }
-        if !c.succeeded() {
+        if !pending.completion.succeeded() {
             return;
+        }
+        let PendingHeaderChange {
+            header,
+            empties_log,
+            ..
+        } = pending;
+        if empties_log {
+            self.offset = 0;
+            self.pending_running_crc = None;
+            self.max_appended_commit_ts = 0;
         }
         if self.offset == 0 {
             // No frame is chained yet, so the CRC chain starts from this
@@ -1275,10 +1325,12 @@ fn decode_delete_portable_extension(extension: &[u8]) -> Result<DeletePortableEx
     Ok(decoded)
 }
 
+/// Validate all extension records and collect payloads of the requested type.
+/// With `wanted_type = None`, validate without collecting payload bytes.
 fn find_extension_payload(
     extension_block: &[u8],
     extension_record_count: u32,
-    wanted_type: u16,
+    wanted_type: Option<u16>,
 ) -> Result<Vec<u8>> {
     let mut offset = 0usize;
     let mut payload = Vec::new();
@@ -1318,7 +1370,7 @@ fn find_extension_payload(
                 "extension record payload is truncated".to_string(),
             ));
         }
-        if extension_type == wanted_type {
+        if Some(extension_type) == wanted_type {
             payload.extend_from_slice(&extension_block[payload_start..payload_end]);
         }
         offset = payload_end;
@@ -1544,20 +1596,6 @@ pub enum StreamingResult {
         header: DatabaseHeader,
         commit_ts: u64,
     },
-    Eof,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PortableChangeFrame {
-    pub end_offset: u64,
-    pub commit_ts: u64,
-    pub extension_record_count: u32,
-    pub payload: Vec<u8>,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum StreamingState {
-    NeedTransactionStart,
 }
 
 /// Phase of the in-progress transaction frame parse. Each phase corresponds to a
@@ -1737,7 +1775,6 @@ pub struct StreamingLogicalLogReader {
     /// boundary only once a frame is fully validated.
     frame_anchor: usize,
     file_size: usize,
-    state: StreamingState,
     /// Byte offset of the end of the last fully validated transaction frame. Used during
     /// recovery to set the writer offset so that torn-tail bytes are overwritten on next append.
     last_valid_offset: usize,
@@ -1748,8 +1785,6 @@ pub struct StreamingLogicalLogReader {
     /// Plaintext bytes per encrypted payload chunk. Production uses the fixed format constant;
     /// tests may override via `new_with_encrypted_payload_chunk_size_for_test`.
     encrypted_payload_chunk_size: usize,
-    #[cfg(test)]
-    pending_ops: std::collections::VecDeque<ParsedOp>,
     // Reused scratch buffer for decrypted chunk plaintext. Kept on the reader so encrypted
     // recovery can reuse the allocation across chunks and transaction frames.
     decrypt_scratch: Vec<u8>,
@@ -1782,17 +1817,22 @@ impl StreamingLogicalLogReader {
             buffer_offset: 0,
             frame_anchor: 0,
             file_size,
-            state: StreamingState::NeedTransactionStart,
             last_valid_offset: 0,
             running_crc: 0,
             encryption_ctx,
             encrypted_payload_chunk_size,
-            #[cfg(test)]
-            pending_ops: std::collections::VecDeque::new(),
             decrypt_scratch,
             in_flight_read: None,
             frame_in_progress: None,
         }
+    }
+
+    #[cfg(feature = "conn_raw_api")]
+    pub(crate) fn validate_encryption_key(mut self, io: &Arc<dyn crate::IO>) -> Result<()> {
+        if matches!(self.try_read_header(io)?, HeaderReadResult::Valid(_)) {
+            while io.block(|| self.next_frame())?.is_some() {}
+        }
+        Ok(())
     }
 
     pub fn new(file: Arc<dyn File>, encryption_ctx: Option<EncryptionContext>) -> Self {
@@ -1808,10 +1848,6 @@ impl StreamingLogicalLogReader {
         Self::new_internal(file, encryption_ctx, encrypted_payload_chunk_size)
     }
 
-    pub(crate) fn header(&self) -> Option<&LogHeader> {
-        self.header.as_ref()
-    }
-
     /// Returns the byte offset just past the last fully validated transaction frame.
     /// After recovery, the log writer should resume from this offset so any torn-tail
     /// bytes beyond it are overwritten by the next append.
@@ -1819,22 +1855,10 @@ impl StreamingLogicalLogReader {
         self.last_valid_offset
     }
 
-    #[cfg(test)]
-    pub fn has_pending_ops(&self) -> bool {
-        !self.pending_ops.is_empty()
-    }
-
     /// Returns the running CRC state after all validated frames. Used during recovery
     /// to hand off the chain state to the writer so it can continue appending.
     pub fn running_crc(&self) -> u32 {
         self.running_crc
-    }
-
-    fn tx_min_frame_size(&self) -> usize {
-        match self.header.as_ref().map(|header| header.version) {
-            Some(LOG_VERSION_V2) => TX_MIN_FRAME_SIZE_V2,
-            _ => TX_MIN_FRAME_SIZE,
-        }
     }
 
     pub fn read_header(&mut self, io: &Arc<dyn crate::IO>) -> Result<()> {
@@ -1948,180 +1972,45 @@ impl StreamingLogicalLogReader {
     /// Recovery needs the whole frame so it can decide which schema snapshot should decode each
     /// index op. Empty parsed frames are skipped, so callers that receive Some(frame) can
     /// rely on `frame` being non-empty.
+    #[spec(
+        maintains: self.last_valid_offset <= self.file_size.max(LOG_HDR_SIZE),
+        ensures: |out| match out {
+            Ok(IOResult::Done(Some(ops))) => ops
+                .first()
+                .is_some_and(|first| ops.iter().all(|op| op.commit_ts() == first.commit_ts())),
+            _ => true,
+        },
+    )]
     pub(crate) fn next_frame(&mut self) -> IOResultOr<Option<Vec<ParsedOp>>> {
         loop {
-            match self.state {
-                StreamingState::NeedTransactionStart => {
-                    // EOF fast-path, only meaningful when starting a fresh frame.
-                    // When a frame is in progress we must resume it regardless of
-                    // how few bytes remain from the latest checkpoint (e.g. only
-                    // the 8-byte trailer is left), so gate the guard on
-                    // `frame_in_progress.is_none()`. Rewind to the frame anchor
-                    // first so a mid-frame `buffer_offset` does not undercount
-                    // `remaining_bytes()`. `parse_next_transaction` rewinds again
-                    // (idempotent).
-                    if self.frame_in_progress.is_none() {
-                        self.buffer_offset = self.frame_anchor;
-                        if self.remaining_bytes() < TX_MIN_FRAME_SIZE {
-                            return Ok(IOResult::Done(None));
-                        }
-                    }
-
-                    let ops = match return_if_io!(self.parse_next_transaction()) {
-                        ParseResult::Frame(frame) => frame.ops,
-                        ParseResult::Eof | ParseResult::InvalidFrame => {
-                            return Ok(IOResult::Done(None));
-                        }
-                    };
-
-                    if ops.is_empty() {
-                        continue;
-                    }
-                    return Ok(IOResult::Done(Some(ops)));
+            // EOF fast-path, only meaningful when starting a fresh frame.
+            // When a frame is in progress we must resume it regardless of
+            // how few bytes remain from the latest checkpoint (e.g. only
+            // the 8-byte trailer is left), so gate the guard on
+            // `frame_in_progress.is_none()`. Rewind to the frame anchor
+            // first so a mid-frame `buffer_offset` does not undercount
+            // `remaining_bytes()`. `parse_next_transaction` rewinds again
+            // (idempotent).
+            if self.frame_in_progress.is_none() {
+                self.buffer_offset = self.frame_anchor;
+                if self.remaining_bytes() < TX_MIN_FRAME_SIZE {
+                    return Ok(IOResult::Done(None));
                 }
             }
-        }
-    }
 
-    /// Reads next record in log.
-    ///
-    /// This is a test-only version of [Self::next_frame], and it could eventually be replaced
-    /// in tests by [Self::next_frame], which didn't exist when [Self::next_record] was written.
-    #[cfg(test)]
-    pub fn next_record(
-        &mut self,
-        io: &Arc<dyn crate::IO>,
-        mut get_index_info: impl FnMut(MVTableId) -> Result<Arc<IndexInfo>>,
-    ) -> Result<StreamingResult> {
-        let mut get_index_info = |index_id, _op_kind| get_index_info(index_id);
-        self.file_size = self.file.size()? as usize;
-        if let Some(op) = self.pending_ops.pop_front() {
-            return self.parsed_op_to_streaming(op, &mut get_index_info);
-        }
-
-        loop {
-            match self.state {
-                StreamingState::NeedTransactionStart => {
-                    if self.remaining_bytes() < self.tx_min_frame_size() {
-                        return Ok(StreamingResult::Eof);
-                    }
-
-                    let ops = match io.block(|| self.parse_next_transaction())? {
-                        ParseResult::Frame(frame) => frame.ops,
-                        ParseResult::Eof | ParseResult::InvalidFrame => {
-                            return Ok(StreamingResult::Eof);
-                        }
-                    };
-
-                    if ops.is_empty() {
-                        continue;
-                    }
-                    self.pending_ops = ops.into();
-                    let op = self
-                        .pending_ops
-                        .pop_front()
-                        .expect("ops queue should not be empty");
-                    return self.parsed_op_to_streaming(op, &mut get_index_info);
+            let ops = match return_if_io!(self.parse_next_transaction()) {
+                ParseResult::Frame(frame) => frame.ops,
+                ParseResult::Eof | ParseResult::InvalidFrame => {
+                    return Ok(IOResult::Done(None));
                 }
-            }
-        }
-    }
-
-    /// Reads the next transaction frame and returns its portable logical-change
-    /// payload. This validates the LML3 frame envelope and chained CRC while
-    /// treating the recovery payload as opaque bytes.
-    ///
-    /// Empty payloads are returned because internal-only commits still
-    /// advance the logical-log offset even though clients have no operation to
-    /// apply.
-    pub fn next_portable_change_frame(&mut self) -> IOResultOr<Option<PortableChangeFrame>> {
-        self.file_size = self.file.size()? as usize;
-        match return_if_io!(self.parse_next_portable_changes_frame()) {
-            ParseResult::Frame(frame) => Ok(IOResult::Done(Some(PortableChangeFrame {
-                end_offset: frame.end_offset as u64,
-                commit_ts: frame.commit_ts,
-                extension_record_count: frame.extension_record_count,
-                payload: frame.portable_changes,
-            }))),
-            ParseResult::Eof | ParseResult::InvalidFrame => Ok(IOResult::Done(None)),
-        }
-    }
-
-    /// Reads the next portable logical-change payload, skipping internal-only
-    /// frames.
-    ///
-    /// Empty payloads are valid: internal-only commits still need recovery
-    /// log frames, but they do not produce client-visible logical operations.
-    pub fn next_portable_changes(&mut self) -> IOResultOr<Option<PortableChangeFrame>> {
-        loop {
-            let Some(frame) = return_if_io!(self.next_portable_change_frame()) else {
-                return Ok(IOResult::Done(None));
             };
-            if !frame.payload.is_empty() {
-                return Ok(IOResult::Done(Some(frame)));
+
+            if ops.is_empty() {
+                continue;
             }
+            return Ok(IOResult::Done(Some(ops)));
         }
     }
-
-    pub fn is_eof(&self) -> bool {
-        self.remaining_bytes() == 0
-    }
-
-    /// Parse as many complete ops as possible from decrypted plaintext, up to `op_count` and
-    /// starting at `start`.
-    /// Returns how many plaintext bytes were fully consumed into `parsed_ops`.
-    fn parse_decrypted_chunk_ops(
-        plaintext: &[u8],
-        start: usize,
-        parsed_ops: &mut Vec<ParsedOp>,
-        op_count: u32,
-        commit_ts: u64,
-    ) -> Result<usize> {
-        let mut consumed = 0usize;
-        while parsed_ops.len() < op_count as usize {
-            match try_parse_one_op_from_buf(&plaintext[start + consumed..], commit_ts)? {
-                Some((op, bytes_consumed)) => {
-                    consumed += bytes_consumed;
-                    parsed_ops.push(op);
-                }
-                None => break,
-            }
-        }
-        Ok(consumed)
-    }
-
-    fn carried_op_total_len_if_known(buf: &[u8]) -> Result<Option<usize>> {
-        // we need minimum of 6 bytes to read the length field
-        // 1 byte op tag + 1 byte flags + 4 bytes table id
-        if buf.len() < 6 {
-            return Ok(None);
-        }
-
-        match buf[0] {
-            OP_UPSERT_TABLE | OP_DELETE_TABLE | OP_UPSERT_INDEX | OP_DELETE_INDEX
-            | OP_UPDATE_HEADER => {}
-            tag => return Err(LimboError::Corrupt(format!("Unknown op tag: {tag}"))),
-        }
-
-        let Some((payload_len_u64, varint_bytes)) = read_varint_partial(&buf[6..])? else {
-            // we don't have enough data to read the varint
-            return Ok(None);
-        };
-        let payload_len = usize::try_from(payload_len_u64)
-            .map_err(|_| LimboError::Corrupt("payload_len overflows usize".into()))?;
-        let fixed = 6usize
-            .checked_add(varint_bytes)
-            .ok_or_else(|| LimboError::Corrupt("op header length overflow".into()))?;
-        let total = fixed
-            .checked_add(payload_len)
-            .ok_or_else(|| LimboError::Corrupt("op payload length overflow".into()))?;
-        Ok(Some(total))
-    }
-
-    // fixed 6-byte prelude + max 9-byte varint (payload_len)
-    // (prelude = 1 byte op tag + 1 byte flags + 4 bytes table_id)
-    // This is the maximum prefix length needed to determine total_len for a partial op.
-    const MAX_SERIALIZED_OP_PREFIX_LEN: usize = 15;
 
     /// given the chunk index, read the chunk off the disk and decrypt it
     fn read_and_decrypt_encrypted_chunk(
@@ -2173,13 +2062,7 @@ impl StreamingLogicalLogReader {
             let next_crc = crc32c::crc32c_append(running_crc, blob);
             let ciphertext = &blob[..plaintext_len + payload_ctx.tag_size];
             let nonce = &blob[plaintext_len + payload_ctx.tag_size..];
-            encryption_ctx
-                .decrypt_chunk_into(ciphertext, nonce, &aad, decrypt_scratch)
-                .map_err(|e| {
-                    LimboError::Corrupt(format!(
-                        "decrypt_chunk failed for chunk {chunk_index}: {e}"
-                    ))
-                })?;
+            encryption_ctx.decrypt_chunk_into(ciphertext, nonce, &aad, decrypt_scratch)?;
             (next_crc, decrypt_scratch.len())
         };
 
@@ -2193,240 +2076,6 @@ impl StreamingLogicalLogReader {
         Ok(IOResult::Done(EncryptedChunkReadResult::Ok {
             running_crc: next_crc,
         }))
-    }
-
-    /// Extend the carried partial op with enough bytes from the current plaintext chunk to decode
-    /// its total serialized length. Returns `Ok(None)` if this chunk still does not provide enough
-    /// prefix bytes and the caller must continue with the next chunk.
-    fn try_resolve_carried_encrypted_op_total_len(
-        carry: &mut Vec<u8>,
-        plaintext: &[u8],
-        plaintext_start: &mut usize,
-    ) -> Result<Option<usize>> {
-        loop {
-            if let Some(total_len) = Self::carried_op_total_len_if_known(carry)? {
-                return Ok(Some(total_len));
-            }
-
-            let available = plaintext.len().saturating_sub(*plaintext_start);
-            if available == 0 {
-                // i.e. no more bytes left in the current plaintext chunk to read more.
-                return Ok(None);
-            }
-
-            if carry.len() >= Self::MAX_SERIALIZED_OP_PREFIX_LEN {
-                return Err(LimboError::Corrupt(
-                    "carried encrypted op prefix could not resolve total length".into(),
-                ));
-            }
-
-            carry.push(plaintext[*plaintext_start]);
-            *plaintext_start += 1;
-        }
-    }
-
-    /// This is part of decryption of a chunk when reading the log file. `carry` contains the
-    /// partial op suffix from the previous chunk and `plaintext` is the current decrypted chunk.
-    /// Return `Ok(true)` when the carried op is completed and parsed; `Ok(false)` when more
-    /// chunk bytes are still needed.
-    fn try_finish_carried_encrypted_op(
-        carry: &mut Vec<u8>,
-        plaintext: &[u8],
-        plaintext_start: &mut usize,
-        parsed_ops: &mut Vec<ParsedOp>,
-        op_count: u32,
-        commit_ts: u64,
-    ) -> Result<bool> {
-        turso_assert!(!carry.is_empty());
-        turso_assert!(parsed_ops.len() < op_count as usize);
-
-        // lets try to parse the length of this op
-        let Some(carried_op_total_len) =
-            Self::try_resolve_carried_encrypted_op_total_len(carry, plaintext, plaintext_start)?
-        else {
-            return Ok(false);
-        };
-
-        // carry buffer must never have more than the op total length. it carries bytes from a
-        // previous chunk which is incomplete.
-        if carry.len() > carried_op_total_len {
-            return Err(LimboError::Corrupt(format!(
-                "carried encrypted op exceeded computed length: len={} total={carried_op_total_len}",
-                carry.len()
-            )));
-        }
-        // if the carry does not have enough bytes right now, then we consume from plaintext
-        // and try to parse. if not, we return so that next chunk can be read and decrypted.
-        // this scenario can happen when carry contains the prefix, but the op spans over current
-        // chunk and then on multiple chunks.
-        if carry.len() < carried_op_total_len {
-            let available = plaintext.len().saturating_sub(*plaintext_start);
-            if available == 0 {
-                return Ok(false);
-            }
-            let take = (carried_op_total_len - carry.len()).min(available);
-            carry.extend_from_slice(&plaintext[*plaintext_start..*plaintext_start + take]);
-            *plaintext_start += take;
-            if carry.len() < carried_op_total_len {
-                return Ok(false);
-            }
-        }
-
-        // carry must have the total data now and then we can parse
-        turso_assert!(carry.len() == carried_op_total_len);
-        match try_parse_one_op_from_buf(carry, commit_ts)? {
-            Some((op, bytes_consumed)) if bytes_consumed == carry.len() => {
-                parsed_ops.push(op);
-                carry.clear();
-                Ok(true)
-            }
-            Some((_, bytes_consumed)) => Err(LimboError::Corrupt(format!(
-                "carried encrypted op consumed {bytes_consumed} bytes but carry holds {}",
-                carry.len()
-            ))),
-            None => Err(LimboError::Corrupt(
-                "carried encrypted op remained incomplete after reaching computed length".into(),
-            )),
-        }
-    }
-
-    /// Parse an encrypted payload by reading and decrypting fixed-size plaintext chunks,
-    /// then incrementally parsing ops from the resulting plaintext.
-    /// Encrypted on-disk payload layout is a concatenation of chunk blobs:
-    /// ciphertext(chunk_plain_len + tag_size) | nonce(nonce_size), one blob per chunk.
-    fn parse_encrypted_payload(
-        &mut self,
-        op_count: u32,
-        payload_size: usize,
-        commit_ts: u64,
-        running_crc: u32,
-    ) -> IOResultOr<PayloadParseResult> {
-        let (nonce_size, tag_size) = {
-            let enc = self
-                .encryption_ctx
-                .as_ref()
-                .expect("encryption_ctx must be set for encrypted payload");
-            (enc.nonce_size(), enc.tag_size())
-        };
-        let salt = self
-            .header
-            .as_ref()
-            .expect("log header must be read before parsing")
-            .salt;
-        let payload_ctx = EncryptedPayloadReadContext {
-            payload_size,
-            op_count,
-            commit_ts,
-            salt,
-            nonce_size,
-            tag_size,
-        };
-        let mut running_crc = running_crc;
-        // carry contains the payload from previous chunk.
-        // it is possible that op might split between two chunks (or even multiple), in that case
-        // we need to keep the previous payload, then decrypt the next chunk. Only when we have the
-        // full payload, we parse it.
-        let mut carry = Vec::with_capacity(self.encrypted_payload_chunk_size);
-        // we allocate some space to keep a vector of parsed ops, we set the 1024 as upper bound
-        // size and extend the vector as required.
-        let mut parsed_ops = Vec::with_capacity((op_count as usize).min(1024));
-        let chunk_count =
-            encrypted_payload_chunk_count(payload_size, self.encrypted_payload_chunk_size);
-
-        for chunk_index in 0..chunk_count {
-            // lets decrypt the log file, chunk by chunk
-            running_crc = match return_if_io!(self.read_and_decrypt_encrypted_chunk(
-                &payload_ctx,
-                chunk_index,
-                running_crc,
-            )) {
-                EncryptedChunkReadResult::Ok { running_crc } => running_crc,
-                EncryptedChunkReadResult::Eof => {
-                    return Ok(IOResult::Done(PayloadParseResult::Eof));
-                }
-            };
-
-            let mut plaintext_start = 0usize;
-            let plaintext = self.decrypt_scratch.as_slice();
-
-            turso_assert!(
-                parsed_ops.len() <= op_count as usize,
-                "parsed_ops.len() exceeded declared op_count"
-            );
-            if !carry.is_empty() {
-                if parsed_ops.len() == op_count as usize {
-                    return Err(LimboError::Corrupt(format!(
-                        "encrypted payload has trailing carried bytes after parsing all {op_count} ops"
-                    )).into());
-                }
-                // carry holds the prefix of an op that was split by the previous chunk boundary.
-                // Try to finish that carried op using bytes from the current decrypted chunk.
-                // If this chunk still does not complete the op, keep it in carry and continue
-                // with the next chunk
-                match Self::try_finish_carried_encrypted_op(
-                    &mut carry,
-                    plaintext,
-                    &mut plaintext_start,
-                    &mut parsed_ops,
-                    op_count,
-                    commit_ts,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(e) => {
-                        return Err(LimboError::Corrupt(format!(
-                            "encrypted carried-op parse error: {e}"
-                        ))
-                        .into());
-                    }
-                }
-            }
-            // if we are here, then we have successfully emptied the carry
-            turso_assert!(
-                carry.is_empty(),
-                "carry must be empty before parsing fresh ops from the current decrypted chunk"
-            );
-
-            // we don't have any carry bytes, so lets just parse the plaintext
-            let consumed = Self::parse_decrypted_chunk_ops(
-                plaintext,
-                plaintext_start,
-                &mut parsed_ops,
-                op_count,
-                commit_ts,
-            )?;
-            plaintext_start += consumed;
-            if plaintext_start < plaintext.len() {
-                // IOW we still have some bytes left over, so lets add that to carry so that
-                // in the next iteration it is parsed.
-                // it is safe to add it to carry buffer since we have already asserted that it is
-                // empty
-                carry.extend_from_slice(&plaintext[plaintext_start..]);
-            }
-        }
-
-        // at this point, we must have parsed the full payload
-        if parsed_ops.len() != op_count as usize {
-            return Err(LimboError::Corrupt(format!(
-                "encrypted payload ended after {} parsed ops, expected {op_count}",
-                parsed_ops.len()
-            ))
-            .into());
-        }
-
-        // once we have parsed the full payload, carry must be empty
-        if !carry.is_empty() {
-            return Err(LimboError::Corrupt(format!(
-                "encrypted payload has {} trailing plaintext bytes after parsing all ops",
-                carry.len()
-            ))
-            .into());
-        }
-
-        Ok(IOResult::Done(PayloadParseResult::Ok(
-            parsed_ops,
-            running_crc,
-        )))
     }
 
     fn read_encrypted_plaintext(
@@ -2574,11 +2223,30 @@ impl StreamingLogicalLogReader {
             let payload_len = usize::try_from(payload_len)
                 .map_err(|e| LimboError::Corrupt(format!("payload_len overflows usize: {e}")))?;
 
-            let payload = match return_if_io!(self.try_consume_bytes(payload_len)) {
-                Some(bytes) => bytes,
-                None => return Ok(IOResult::Done(PayloadOutcome::Eof)),
+            let Some(payload_start) = return_if_io!(self.try_consume_buffered(payload_len)) else {
+                return Ok(IOResult::Done(PayloadOutcome::Eof));
             };
-            running_crc = crc32c::crc32c_append(running_crc, &payload);
+            // The payload of a table op starts with the varint of its rowid.
+            // Only the record after the varint is copied out of the buffer, so
+            // the record is not moved again to remove the rowid. An error of
+            // the varint is reported with the op below.
+            let (payload, table_rowid) = {
+                let buffer = self.buffer.read();
+                let bytes = &buffer[payload_start..payload_start + payload_len];
+                running_crc = crc32c::crc32c_append(running_crc, bytes);
+                if matches!(tag, OP_UPSERT_TABLE | OP_DELETE_TABLE) {
+                    let rowid = read_varint(bytes);
+                    let record_start = rowid
+                        .as_ref()
+                        .map_or(bytes.len(), |&(_, len)| len.min(bytes.len()));
+                    (
+                        crate::types::value_blob_from_slice(&bytes[record_start..])?,
+                        Some(rowid),
+                    )
+                } else {
+                    (crate::types::value_blob_from_slice(bytes)?, None)
+                }
+            };
 
             let (portable_extension, extension_total_bytes) = if has_portable_extension {
                 let (extension_len, extension_len_bytes, extension_len_bytes_len) =
@@ -2612,23 +2280,22 @@ impl StreamingLogicalLogReader {
             let parsed_op = match tag {
                 OP_UPSERT_TABLE => {
                     let table_id = table_id.expect("table op must carry table id");
-                    let (rowid_u64, rowid_len) = read_varint(&payload).map_err(|e| {
-                        LimboError::Corrupt(format!(
-                            "failed to read rowid varint in upsert op: {e}"
-                        ))
-                    })?;
+                    let (rowid_u64, rowid_len) = table_rowid
+                        .expect("the varint of the rowid of a table op is read")
+                        .map_err(|e| {
+                            LimboError::Corrupt(format!(
+                                "failed to read rowid varint in upsert op: {e}"
+                            ))
+                        })?;
                     let rowid_i64 = rowid_u64 as i64;
-                    if rowid_len > payload.len() {
+                    if rowid_len > payload_len {
                         return Err(LimboError::Corrupt(
                             "upsert op rowid varint extends beyond payload".to_string(),
                         )
                         .into());
                     }
-                    // The payload is a buffer of its own, so the rowid bytes
-                    // are removed in place instead of copying the record into
-                    // a new buffer.
-                    let mut record_bytes = payload;
-                    record_bytes.drain(..rowid_len);
+                    // The payload holds the record without the rowid.
+                    let record_bytes = payload;
                     let rowid = RowID::new(table_id, RowKey::Int(rowid_i64));
                     ParsedOp::UpsertTable {
                         table_id,
@@ -2640,22 +2307,22 @@ impl StreamingLogicalLogReader {
                 }
                 OP_DELETE_TABLE => {
                     let table_id = table_id.expect("table op must carry table id");
-                    let (rowid_u64, rowid_len) = read_varint(&payload).map_err(|e| {
-                        LimboError::Corrupt(format!(
-                            "failed to read rowid varint in delete op: {e}"
-                        ))
-                    })?;
-                    if rowid_len > payload.len() {
+                    let (rowid_u64, rowid_len) = table_rowid
+                        .expect("the varint of the rowid of a table op is read")
+                        .map_err(|e| {
+                            LimboError::Corrupt(format!(
+                                "failed to read rowid varint in delete op: {e}"
+                            ))
+                        })?;
+                    if rowid_len > payload_len {
                         return Err(LimboError::Corrupt(format!(
-                            "delete op rowid varint len {rowid_len} > payload len {}",
-                            payload.len()
+                            "delete op rowid varint len {rowid_len} > payload len {payload_len}"
                         ))
                         .into());
                     }
                     let rowid_i64 = rowid_u64 as i64;
-                    // See OP_UPSERT_TABLE: the rowid bytes are removed in place.
+                    // See OP_UPSERT_TABLE: the payload holds the record without the rowid.
                     let mut record_bytes = payload;
-                    record_bytes.drain(..rowid_len);
                     let mut pk_record_bytes = crate::alloc::vec![];
                     if !portable_extension.is_empty() {
                         let decoded = decode_delete_portable_extension(&portable_extension)?;
@@ -2750,7 +2417,7 @@ impl StreamingLogicalLogReader {
             if self.frame_in_progress.is_none() {
                 // Start a fresh frame at the current consume cursor.
                 self.buffer_offset = self.frame_anchor;
-                if self.remaining_bytes() < self.tx_min_frame_size() {
+                if self.remaining_bytes() < TX_MIN_FRAME_SIZE {
                     return Ok(IOResult::Done(ParseResult::Eof));
                 }
                 let frame_start = self.offset.saturating_sub(self.bytes_can_read());
@@ -2811,7 +2478,7 @@ impl StreamingLogicalLogReader {
                     let portable_changes = match find_extension_payload(
                         &bytes,
                         extension_record_count,
-                        EXTENSION_TYPE_PORTABLE_CHANGES,
+                        Some(EXTENSION_TYPE_PORTABLE_CHANGES),
                     ) {
                         Ok(payload) => payload,
                         Err(LimboError::Corrupt(msg)) => {
@@ -2960,13 +2627,7 @@ impl StreamingLogicalLogReader {
                 header_bytes[38],
                 header_bytes[39],
             ]);
-            if frame_flags & !TX_FRAME_FLAG_HAS_EXTENSION_BLOCK != 0 {
-                return Ok(IOResult::Done(HeaderParseOutcome::Invalid));
-            }
-            if extension_size == 0 && extension_record_count != 0 {
-                return Ok(IOResult::Done(HeaderParseOutcome::Invalid));
-            }
-            if extension_size > 0 && frame_flags & TX_FRAME_FLAG_HAS_EXTENSION_BLOCK == 0 {
+            if !valid_extension_header(extension_size as u64, extension_record_count, frame_flags) {
                 return Ok(IOResult::Done(HeaderParseOutcome::Invalid));
             }
             (extension_size, extension_record_count, frame_flags)
@@ -2998,12 +2659,21 @@ impl StreamingLogicalLogReader {
 
     /// Parse the payload phase, dispatching on encryption. The unencrypted path
     /// is the resumable per-op machine (`parse_streaming_payload`) that
-    /// checkpoints into `frame_in_progress`; the encrypted paths are parsed
-    /// wholesale from the payload start (rewind-and-rebuild from `frame_anchor`)
-    /// and store their result into `frame_in_progress` once complete. Corruption
+    /// checkpoints into `frame_in_progress`. The encrypted path decrypts the
+    /// whole frame body (`extension_block || recovery_payload`, encrypted as one
+    /// body) from the payload start (rewind-and-rebuild from `frame_anchor`) and
+    /// stores the result into `frame_in_progress` once complete. Corruption
     /// propagates as `Err(LimboError::Corrupt(..))` for the caller to map to an
     /// invalid frame.
     fn parse_payload_phase(&mut self) -> IOResultOr<PayloadOutcome> {
+        if self.encryption_ctx.is_some()
+            && matches!(
+                return_if_io!(self.validate_encrypted_frame_checksum()),
+                PayloadOutcome::Eof
+            )
+        {
+            return Ok(IOResult::Done(PayloadOutcome::Eof));
+        }
         let (payload_size, op_count, commit_ts, extension_size, extension_record_count, header_crc) = {
             let fip = self.frame_in_progress.as_ref().expect("frame in progress");
             (
@@ -3015,18 +2685,10 @@ impl StreamingLogicalLogReader {
                 fip.running_crc,
             )
         };
-        let encrypted_extension_size = if self.encryption_ctx.is_some() {
-            extension_size
-        } else {
-            0
-        };
-
-        if encrypted_extension_size > 0 {
-            let plaintext_size = payload_size
-                .checked_add(encrypted_extension_size)
-                .ok_or_else(|| {
-                    LimboError::Corrupt("encrypted plaintext size overflows usize".into())
-                })?;
+        if self.encryption_ctx.is_some() {
+            let plaintext_size = payload_size.checked_add(extension_size).ok_or_else(|| {
+                LimboError::Corrupt("encrypted plaintext size overflows usize".into())
+            })?;
             let Some((plaintext, running_crc)) = return_if_io!(self.read_encrypted_plaintext(
                 plaintext_size,
                 op_count,
@@ -3035,21 +2697,14 @@ impl StreamingLogicalLogReader {
             )) else {
                 return Ok(IOResult::Done(PayloadOutcome::Eof));
             };
-            let recovery_start = extension_size;
-            let recovery_end = recovery_start
-                .checked_add(payload_size)
-                .ok_or_else(|| LimboError::Corrupt("recovery payload offset overflow".into()))?;
+            let (extension_block, recovery_payload) = plaintext.split_at(extension_size);
             let portable_changes = find_extension_payload(
-                &plaintext[..extension_size],
+                extension_block,
                 extension_record_count,
-                EXTENSION_TYPE_PORTABLE_CHANGES,
+                Some(EXTENSION_TYPE_PORTABLE_CHANGES),
             )?;
-            let parsed_ops = parse_ops_from_plaintext(
-                &plaintext[recovery_start..recovery_end],
-                payload_size,
-                op_count,
-                commit_ts,
-            )?;
+            let parsed_ops =
+                parse_ops_from_plaintext(recovery_payload, payload_size, op_count, commit_ts)?;
             let fip = self.frame_in_progress.as_mut().expect("frame in progress");
             fip.parsed_ops = parsed_ops;
             fip.portable_changes = portable_changes;
@@ -3057,28 +2712,39 @@ impl StreamingLogicalLogReader {
             return Ok(IOResult::Done(PayloadOutcome::Ok));
         }
 
-        if self.encryption_ctx.is_some() {
-            let (parsed_ops, running_crc) = match self.parse_encrypted_payload(
-                op_count,
-                payload_size,
-                commit_ts,
-                header_crc,
-            )? {
-                IOResult::Done(PayloadParseResult::Ok(ops, crc)) => (ops, crc),
-                IOResult::Done(PayloadParseResult::Eof) => {
-                    return Ok(IOResult::Done(PayloadOutcome::Eof));
-                }
-                IOResult::IO(io) => return Ok(IOResult::IO(io)),
-            };
-            let fip = self.frame_in_progress.as_mut().expect("frame in progress");
-            fip.parsed_ops = parsed_ops;
-            fip.running_crc = running_crc;
-            return Ok(IOResult::Done(PayloadOutcome::Ok));
-        }
-
         // Unencrypted: resumable per-op machine that checkpoints into
         // `frame_in_progress` (parsed ops + CRC + byte count) as it goes.
         self.parse_streaming_payload()
+    }
+
+    fn validate_encrypted_frame_checksum(&mut self) -> IOResultOr<PayloadOutcome> {
+        let frame = self.frame_in_progress.as_ref().expect("frame in progress");
+        let plaintext_size = frame
+            .payload_size
+            .checked_add(frame.extension_size)
+            .ok_or_else(|| {
+                LimboError::Corrupt("encrypted plaintext size overflows usize".into())
+            })?;
+        if plaintext_size > self.remaining_bytes() {
+            return Ok(IOResult::Done(PayloadOutcome::Eof));
+        }
+        let header_crc = frame.running_crc;
+        let payload_size = self.encrypted_payload_on_disk_size(plaintext_size)?;
+        let Some(crc) = return_if_io!(self.consume_and_crc_bytes(payload_size, header_crc)) else {
+            return Ok(IOResult::Done(PayloadOutcome::Eof));
+        };
+        let Some(trailer) = return_if_io!(self.try_consume_fixed::<TX_TRAILER_SIZE>()) else {
+            return Ok(IOResult::Done(PayloadOutcome::Eof));
+        };
+        // Keep the payload buffered for decryption after its on-disk checksum verifies.
+        self.buffer_offset = self.frame_anchor;
+        if trailer[..4] != crc.to_le_bytes() || trailer[4..] != END_MAGIC.to_le_bytes() {
+            return Err(LimboError::Corrupt(
+                "invalid encrypted frame checksum or end marker".into(),
+            )
+            .into());
+        }
+        Ok(IOResult::Done(PayloadOutcome::Ok))
     }
 
     /// Commit the consume cursor as the new rewind point. Called once a unit
@@ -3093,6 +2759,10 @@ impl StreamingLogicalLogReader {
     /// it without advancing the chain — `last_valid_offset`/`running_crc` stay at
     /// the last fully committed frame. EOF is terminal for a recovery pass
     /// (`file_size` is fixed once recovery starts).
+    #[spec(
+        captures: self.last_valid_offset as old_offset,
+        ensures: self.last_valid_offset == old_offset,
+    )]
     fn abort_frame_eof(&mut self) -> IOResultOr<ParseResult> {
         self.frame_in_progress = None;
         Ok(IOResult::Done(ParseResult::Eof))
@@ -3102,6 +2772,11 @@ impl StreamingLogicalLogReader {
     /// Set `last_valid_offset` to the captured frame start so the writer
     /// overwrites the torn frame on the next append, and drop the frame without
     /// advancing the chain.
+    #[spec(
+        requires: self.frame_starts_at_last_valid_offset(),
+        captures: self.last_valid_offset as old_offset,
+        ensures: self.last_valid_offset == old_offset,
+    )]
     fn invalidate_frame(&mut self) -> IOResultOr<ParseResult> {
         let frame_start = self
             .frame_in_progress
@@ -3116,6 +2791,21 @@ impl StreamingLogicalLogReader {
     /// Commit a fully validated frame: advance `last_valid_offset` to the byte
     /// past the trailer, carry this frame's CRC as the seed for the next frame,
     /// and move the frame anchor past the trailer.
+    #[spec(
+        requires: self.frame_starts_at_last_valid_offset(),
+        captures: self.last_valid_offset as old_offset,
+        ensures: |out| {
+            self.last_valid_offset > old_offset
+                && self.last_valid_offset <= self.file_size
+                && match out {
+                    Ok(IOResult::Done(ParseResult::Frame(frame))) => {
+                        frame.end_offset == self.last_valid_offset
+                            && frame.ops.iter().all(|op| op.commit_ts() == frame.commit_ts)
+                    }
+                    _ => false,
+                }
+        },
+    )]
     fn commit_frame(&mut self) -> IOResultOr<ParseResult> {
         let fip = self.frame_in_progress.take().expect("frame in progress");
         self.last_valid_offset = self.offset.saturating_sub(self.bytes_can_read());
@@ -3129,6 +2819,16 @@ impl StreamingLogicalLogReader {
             commit_ts: fip.commit_ts,
             end_offset: self.last_valid_offset,
         })))
+    }
+
+    /// Spec helper: true when the frame in progress starts at the end of the
+    /// last valid frame. Frames follow each other with no gap, so a torn or
+    /// invalid frame is cut at the end of the last valid frame.
+    #[cfg(anodized_panic)]
+    fn frame_starts_at_last_valid_offset(&self) -> bool {
+        self.frame_in_progress
+            .as_ref()
+            .is_some_and(|frame| frame.frame_start == self.last_valid_offset)
     }
 
     fn consume_and_crc_bytes(
@@ -3172,245 +2872,6 @@ impl StreamingLogicalLogReader {
                 })?;
         }
         Ok(on_disk_size)
-    }
-
-    fn parse_next_portable_changes_frame(&mut self) -> IOResultOr<ParseResult> {
-        // See `parse_next_transaction`: rewind to the frame anchor so a mid-frame
-        // IO yield resumes correctly on re-entry.
-        self.buffer_offset = self.frame_anchor;
-        if self
-            .header
-            .as_ref()
-            .is_some_and(|h| h.version == LOG_VERSION_V2)
-        {
-            return Ok(IOResult::Done(ParseResult::Eof));
-        }
-        if self.remaining_bytes() < TX_MIN_FRAME_SIZE {
-            return Ok(IOResult::Done(ParseResult::Eof));
-        }
-        let frame_start = self.offset.saturating_sub(self.bytes_can_read());
-
-        let header = match return_if_io!(self.try_consume_frame_header(true)) {
-            FrameHeaderRead::Header(header) => header,
-            FrameHeaderRead::Eof => return Ok(IOResult::Done(ParseResult::Eof)),
-            FrameHeaderRead::BadMagic => {
-                self.last_valid_offset = frame_start;
-                return Ok(IOResult::Done(ParseResult::InvalidFrame));
-            }
-        };
-        let has_extension_header = header.has_extension_header();
-        let header_bytes = header.bytes();
-        let payload_size_u64 = u64::from_le_bytes([
-            header_bytes[4],
-            header_bytes[5],
-            header_bytes[6],
-            header_bytes[7],
-            header_bytes[8],
-            header_bytes[9],
-            header_bytes[10],
-            header_bytes[11],
-        ]);
-        let op_count = u32::from_le_bytes([
-            header_bytes[12],
-            header_bytes[13],
-            header_bytes[14],
-            header_bytes[15],
-        ]);
-        let commit_ts = u64::from_le_bytes([
-            header_bytes[16],
-            header_bytes[17],
-            header_bytes[18],
-            header_bytes[19],
-            header_bytes[20],
-            header_bytes[21],
-            header_bytes[22],
-            header_bytes[23],
-        ]);
-        let (extension_size_u64, extension_record_count, frame_flags) = if has_extension_header {
-            let extension_size_u64 = u64::from_le_bytes([
-                header_bytes[24],
-                header_bytes[25],
-                header_bytes[26],
-                header_bytes[27],
-                header_bytes[28],
-                header_bytes[29],
-                header_bytes[30],
-                header_bytes[31],
-            ]);
-            let extension_record_count = u32::from_le_bytes([
-                header_bytes[32],
-                header_bytes[33],
-                header_bytes[34],
-                header_bytes[35],
-            ]);
-            let frame_flags = u32::from_le_bytes([
-                header_bytes[36],
-                header_bytes[37],
-                header_bytes[38],
-                header_bytes[39],
-            ]);
-            if frame_flags & !TX_FRAME_FLAG_HAS_EXTENSION_BLOCK != 0 {
-                self.last_valid_offset = frame_start;
-                return Ok(IOResult::Done(ParseResult::InvalidFrame));
-            }
-            if extension_size_u64 == 0 && extension_record_count != 0 {
-                self.last_valid_offset = frame_start;
-                return Ok(IOResult::Done(ParseResult::InvalidFrame));
-            }
-            if extension_size_u64 > 0 && frame_flags & TX_FRAME_FLAG_HAS_EXTENSION_BLOCK == 0 {
-                self.last_valid_offset = frame_start;
-                return Ok(IOResult::Done(ParseResult::InvalidFrame));
-            }
-            (extension_size_u64, extension_record_count, frame_flags)
-        } else {
-            (0, 0, 0)
-        };
-
-        let payload_size = match usize::try_from(payload_size_u64) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!("payload_size overflows usize: {e}");
-                self.last_valid_offset = frame_start;
-                return Ok(IOResult::Done(ParseResult::InvalidFrame));
-            }
-        };
-        let extension_size = match usize::try_from(extension_size_u64) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!("extension_size overflows usize: {e}");
-                self.last_valid_offset = frame_start;
-                return Ok(IOResult::Done(ParseResult::InvalidFrame));
-            }
-        };
-
-        let running_crc = crc32c::crc32c_append(self.running_crc, header_bytes);
-        let encrypted_extension_size = if self.encryption_ctx.is_some() {
-            extension_size
-        } else {
-            0
-        };
-        let payload_on_disk_size = match self.encrypted_payload_on_disk_size(
-            payload_size
-                .checked_add(encrypted_extension_size)
-                .ok_or_else(|| {
-                    LimboError::Corrupt(
-                        "payload plus encrypted extension size overflows usize".to_string(),
-                    )
-                })?,
-        ) {
-            Ok(size) => size,
-            Err(LimboError::Corrupt(msg)) => {
-                tracing::warn!("corrupt payload size: {msg}");
-                self.last_valid_offset = frame_start;
-                return Ok(IOResult::Done(ParseResult::InvalidFrame));
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let (portable_changes, running_crc) = if encrypted_extension_size > 0 {
-            let plaintext_size = payload_size
-                .checked_add(encrypted_extension_size)
-                .ok_or_else(|| {
-                    LimboError::Corrupt("encrypted plaintext size overflows usize".into())
-                })?;
-            let Some((plaintext, running_crc)) = return_if_io!(self.read_encrypted_plaintext(
-                plaintext_size,
-                op_count,
-                commit_ts,
-                running_crc,
-            )) else {
-                return Ok(IOResult::Done(ParseResult::Eof));
-            };
-            let portable_changes = match find_extension_payload(
-                &plaintext[..extension_size],
-                extension_record_count,
-                EXTENSION_TYPE_PORTABLE_CHANGES,
-            ) {
-                Ok(payload) => payload,
-                Err(LimboError::Corrupt(msg)) => {
-                    tracing::warn!("corrupt extension block: {msg}");
-                    self.last_valid_offset = frame_start;
-                    return Ok(IOResult::Done(ParseResult::InvalidFrame));
-                }
-                Err(e) => return Err(e.into()),
-            };
-            (portable_changes, running_crc)
-        } else {
-            let (portable_changes, running_crc) = if extension_size > 0 {
-                match return_if_io!(self.try_consume_bytes(extension_size)) {
-                    Some(bytes) => {
-                        let running_crc = crc32c::crc32c_append(running_crc, &bytes);
-                        let portable_changes = match find_extension_payload(
-                            &bytes,
-                            extension_record_count,
-                            EXTENSION_TYPE_PORTABLE_CHANGES,
-                        ) {
-                            Ok(payload) => payload,
-                            Err(LimboError::Corrupt(msg)) => {
-                                tracing::warn!("corrupt extension block: {msg}");
-                                self.last_valid_offset = frame_start;
-                                return Ok(IOResult::Done(ParseResult::InvalidFrame));
-                            }
-                            Err(e) => return Err(e.into()),
-                        };
-                        (portable_changes, running_crc)
-                    }
-                    None => return Ok(IOResult::Done(ParseResult::Eof)),
-                }
-            } else {
-                (Vec::new(), running_crc)
-            };
-            let Some(running_crc) =
-                return_if_io!(self.consume_and_crc_bytes(payload_on_disk_size, running_crc))
-            else {
-                return Ok(IOResult::Done(ParseResult::Eof));
-            };
-            (portable_changes, running_crc)
-        };
-
-        let trailer_bytes = match return_if_io!(self.try_consume_fixed::<TX_TRAILER_SIZE>()) {
-            Some(bytes) => bytes,
-            None => return Ok(IOResult::Done(ParseResult::Eof)),
-        };
-        let crc32c_expected = u32::from_le_bytes([
-            trailer_bytes[0],
-            trailer_bytes[1],
-            trailer_bytes[2],
-            trailer_bytes[3],
-        ]);
-        let end_magic = u32::from_le_bytes([
-            trailer_bytes[4],
-            trailer_bytes[5],
-            trailer_bytes[6],
-            trailer_bytes[7],
-        ]);
-        if crc32c_expected != running_crc {
-            self.last_valid_offset = frame_start;
-            return Ok(IOResult::Done(ParseResult::InvalidFrame));
-        }
-        if end_magic != END_MAGIC {
-            self.last_valid_offset = frame_start;
-            return Ok(IOResult::Done(ParseResult::InvalidFrame));
-        }
-
-        self.last_valid_offset = self.offset.saturating_sub(self.bytes_can_read());
-        self.running_crc = running_crc;
-        self.frame_anchor = self.buffer_offset;
-        Ok(IOResult::Done(ParseResult::Frame(ParsedFrame {
-            ops: Vec::new(),
-            portable_changes,
-            extension_record_count,
-            frame_flags,
-            commit_ts,
-            end_offset: self.last_valid_offset,
-        })))
-    }
-
-    pub(crate) fn parsed_op_to_streaming(
-        &self,
-        parsed_op: ParsedOp,
-        get_index_info: &mut impl FnMut(MVTableId, IndexOpKind) -> Result<Arc<IndexInfo>>,
-    ) -> Result<StreamingResult> {
-        self.parsed_op_to_streaming_in(parsed_op, get_index_info, TursoAllocator)
     }
 
     pub(crate) fn parsed_op_to_streaming_in<A: ConcurrentAllocator>(
@@ -3506,16 +2967,27 @@ impl StreamingLogicalLogReader {
     }
 
     fn try_consume_bytes(&mut self, amount: usize) -> IOResultOr<Option<crate::ValueBlob>> {
+        let Some(start) = return_if_io!(self.try_consume_buffered(amount)) else {
+            return Ok(IOResult::Done(None));
+        };
+        let buffer = self.buffer.read();
+        let bytes = crate::types::value_blob_from_slice(&buffer[start..start + amount])?;
+        Ok(IOResult::Done(Some(bytes)))
+    }
+
+    /// Consumes the next `amount` bytes without a copy, and returns the
+    /// position of the first one in `buffer`. The position is valid until the
+    /// next read from the file, which can compact the buffer. Returns None
+    /// when fewer than `amount` bytes remain.
+    #[inline]
+    fn try_consume_buffered(&mut self, amount: usize) -> IOResultOr<Option<usize>> {
         if self.remaining_bytes() < amount {
             return Ok(IOResult::Done(None));
         }
         return_if_io!(self.read_more_data(amount));
-        let buffer = self.buffer.read();
         let start = self.buffer_offset;
-        let end = start + amount;
-        let bytes = crate::types::value_blob_from_slice(&buffer[start..end])?;
-        self.buffer_offset = end;
-        Ok(IOResult::Done(Some(bytes)))
+        self.buffer_offset = start + amount;
+        Ok(IOResult::Done(Some(start)))
     }
 
     /// Reads the header of a transaction frame into a stack buffer, without
@@ -3672,10 +3144,6 @@ impl StreamingLogicalLogReader {
         }
     }
 
-    fn get_buffer(&self) -> crate::sync::RwLockReadGuard<'_, Vec<u8>> {
-        self.buffer.read()
-    }
-
     /// Read at least `need` bytes from the logical log, issuing multiple
     /// reads if necessary. If at any point 0 bytes are read, that indicates
     /// corruption.
@@ -3803,22 +3271,14 @@ struct EncryptedPayloadReadContext {
     tag_size: usize,
 }
 
-/// Result of parsing just the payload portion of a transaction frame.
-/// Used by `parse_encrypted_payload` and `parse_streaming_payload` to communicate
-/// back to `parse_next_transaction` without duplicating control flow.
-///
-/// Corruption is signalled via `Err(LimboError::Corrupt(...))`, not a variant here.
-/// The caller (`parse_next_transaction`) catches those errors and converts them to
-/// `ParseResult::InvalidFrame` to preserve the WAL-prefix "stop scanning" semantics.
-enum PayloadParseResult {
-    /// Successfully parsed ops and updated running CRC.
-    Ok(Vec<ParsedOp>, u32),
-    /// Not enough bytes to complete the payload.
-    Eof,
+fn valid_extension_header(size: u64, count: u32, flags: u32) -> bool {
+    flags & !TX_FRAME_FLAG_HAS_EXTENSION_BLOCK == 0
+        && (size != 0 || count == 0)
+        && (size == 0 || flags & TX_FRAME_FLAG_HAS_EXTENSION_BLOCK != 0)
 }
 
 /// Result of reading and decrypting one encrypted chunk into `decrypt_scratch`.
-/// Corruption (decryption failure, length mismatch) is returned as
+/// Authentication failures propagate as errors; malformed lengths return
 /// `Err(LimboError::Corrupt(...))`.
 enum EncryptedChunkReadResult {
     Ok { running_crc: u32 },
@@ -3857,6 +3317,9 @@ pub(crate) enum ParsedOp {
         commit_ts: u64,
         btree_resident: bool,
     },
+    // Schema recovery (feature `conn_raw_api`) reads `record_bytes`, and
+    // `read_ops_for_testing` (feature `test_helper`) reads `pk_record_bytes`.
+    #[cfg_attr(not(feature = "test_helper"), allow(dead_code))]
     DeleteTable {
         rowid: RowID,
         record_bytes: crate::ValueBlob,
@@ -3897,6 +3360,20 @@ pub enum LogOpForTesting {
     UpdateHeader,
     /// Any operation that is not one of the above.
     Other,
+}
+
+impl ParsedOp {
+    /// Spec helper: the commit timestamp of the transaction that wrote this op.
+    #[cfg(anodized_panic)]
+    pub(crate) fn commit_ts(&self) -> u64 {
+        match self {
+            ParsedOp::UpsertTable { commit_ts, .. }
+            | ParsedOp::DeleteTable { commit_ts, .. }
+            | ParsedOp::UpsertIndex { commit_ts, .. }
+            | ParsedOp::DeleteIndex { commit_ts, .. }
+            | ParsedOp::UpdateHeader { commit_ts, .. } => *commit_ts,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -4221,6 +3698,77 @@ mod tests {
         }
         fn truncate(&self, len: u64, c: Completion) -> crate::Result<Completion> {
             self.inner.truncate(len, c)
+        }
+    }
+
+    /// Holds each truncate until the test finishes it with `finish_truncate`,
+    /// or fails it as soon as it is issued while `fail_on_issue` is set.
+    struct HeldTruncateFile {
+        inner: Arc<dyn crate::File>,
+        held: std::sync::Mutex<Option<(u64, Completion)>>,
+        fail_on_issue: std::sync::atomic::AtomicBool,
+    }
+
+    impl HeldTruncateFile {
+        fn new(inner: Arc<dyn crate::File>) -> Self {
+            Self {
+                inner,
+                held: std::sync::Mutex::new(None),
+                fail_on_issue: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn finish_truncate(&self, succeed: bool) {
+            let (len, c) = self.held.lock().unwrap().take().unwrap();
+            if succeed {
+                let inner_c = self.inner.truncate(len, Completion::new_trunc(|_| {}));
+                assert!(inner_c.unwrap().succeeded());
+                c.complete(0);
+            } else {
+                c.error(crate::CompletionError::IOError(
+                    std::io::ErrorKind::Other,
+                    "injected truncate failure",
+                ));
+            }
+        }
+    }
+
+    impl crate::File for HeldTruncateFile {
+        fn lock_file(&self, exclusive: bool) -> crate::Result<()> {
+            self.inner.lock_file(exclusive)
+        }
+        fn unlock_file(&self) -> crate::Result<()> {
+            self.inner.unlock_file()
+        }
+        fn pread(&self, pos: u64, c: Completion) -> crate::Result<Completion> {
+            self.inner.pread(pos, c)
+        }
+        fn pwrite(
+            &self,
+            pos: u64,
+            buffer: Arc<Buffer>,
+            c: Completion,
+        ) -> crate::Result<Completion> {
+            self.inner.pwrite(pos, buffer, c)
+        }
+        fn sync(
+            &self,
+            c: Completion,
+            sync_type: crate::io::FileSyncType,
+        ) -> crate::Result<Completion> {
+            self.inner.sync(c, sync_type)
+        }
+        fn size(&self) -> crate::Result<u64> {
+            self.inner.size()
+        }
+        fn truncate(&self, len: u64, c: Completion) -> crate::Result<Completion> {
+            if self.fail_on_issue.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::LimboError::InternalError(
+                    "injected truncate failure".to_string(),
+                ));
+            }
+            *self.held.lock().unwrap() = Some((len, c.clone()));
+            Ok(c)
         }
     }
 
@@ -5687,7 +5235,7 @@ mod tests {
 
         let mut reader = StreamingLogicalLogReader::new(file.clone(), None);
         reader.read_header(&io).unwrap();
-        let header = reader.header().unwrap();
+        let header = reader.header.as_ref().unwrap();
         assert_eq!(header.version, LOG_VERSION);
         // Verify the on-disk CRC matches a fresh computation over the header bytes
         let encoded = header.encode();
@@ -5787,7 +5335,7 @@ mod tests {
             reader.try_read_header(&io).unwrap(),
             HeaderReadResult::Valid(_)
         ));
-        let header = reader.header().unwrap();
+        let header = reader.header.as_ref().unwrap();
         assert_eq!(header.salt, salt_after);
 
         match io.block(|| reader.parse_next_transaction()) {
@@ -5972,6 +5520,352 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "conn_raw_api")]
+    #[test]
+    fn strict_frame_codec_matches_reader_for_empty_extension_blocks() {
+        use super::frame_codec::*;
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        for version in [LOG_VERSION_V2, LOG_VERSION] {
+            for flags in [0, super::TX_FRAME_FLAG_HAS_EXTENSION_BLOCK] {
+                let bytes = LogHeader::new_with_version(&io, version).encode();
+                let header = validate_log_header(&bytes).unwrap();
+                let mut frame = vec![0; TX_EXT_HEADER_SIZE];
+                frame[..4].copy_from_slice(&EXT_FRAME_MAGIC.to_le_bytes());
+                frame[16..24].copy_from_slice(&1u64.to_le_bytes());
+                frame[36..40].copy_from_slice(&flags.to_le_bytes());
+                let crc = crc32c::crc32c_append(header.initial_crc(), &frame);
+                frame.extend(crc.to_le_bytes());
+                frame.extend(END_MAGIC.to_le_bytes());
+                let file = open_test_file(&io, &format!("empty-extension-{version}-{flags}"));
+                let mut stored = bytes.to_vec();
+                stored.extend(&frame);
+                overwrite_file_bytes(file.clone(), &io, &stored);
+                let mut reader = StreamingLogicalLogReader::new(file, None);
+                reader.read_header(&io).unwrap();
+                let native = io.block(|| reader.parse_next_transaction()).unwrap();
+                let accepted = version != LOG_VERSION_V2;
+                assert_eq!(matches!(native, ParseResult::Frame(_)), accepted);
+                let mut output = Vec::new();
+                assert_eq!(
+                    validate_frame_into(
+                        &header,
+                        LOG_HDR_SIZE as u64,
+                        &frame,
+                        header.initial_crc(),
+                        None,
+                        &mut output,
+                    )
+                    .is_ok(),
+                    accepted,
+                    "version={version}, flags={flags}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "conn_raw_api")]
+    #[test]
+    fn strict_frame_codec_matches_native_writer() {
+        use super::frame_codec::*;
+        use crate::{CipherMode, EncryptionContext, EncryptionKey};
+
+        for cipher in [
+            CipherMode::Aes128Gcm,
+            CipherMode::Aes256Gcm,
+            CipherMode::Aegis128L,
+            CipherMode::Aegis128X2,
+            CipherMode::Aegis128X4,
+            CipherMode::Aegis256,
+            CipherMode::Aegis256X2,
+            CipherMode::Aegis256X4,
+        ] {
+            let key = if cipher.required_key_size() == 16 {
+                EncryptionKey::new_128([42; 16])
+            } else {
+                EncryptionKey::new_256([42; 32])
+            };
+            let crypto = EncryptionContext::new(cipher, &key, 4096).expect("crypto");
+            for portable in [false, true] {
+                let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+                let file = open_test_file(&io, "codec.db-log");
+                let mut log = LogicalLog::new(file.clone(), io.clone(), Some(crypto.clone()));
+                for size in [0, 100, 32768, 100_000] {
+                    let rows = if size == 0 {
+                        Vec::new()
+                    } else {
+                        vec![make_test_row_version(
+                            (-2).into(),
+                            size,
+                            &"x".repeat(size as usize),
+                            size as u64,
+                        )]
+                    };
+                    let mut tx =
+                        crate::mvcc::database::LogRecord::for_test(size as u64, &rows, None);
+                    tx.portable_changes_enabled = portable;
+                    io.wait_for_completion(log.log_tx(tx).expect("write"))
+                        .expect("complete write");
+                }
+                let stored = read_file_bytes(file, &io);
+                let header = validate_log_header(&stored[..LOG_HDR_SIZE]).expect("header");
+                let mut source_crc = header.initial_crc();
+                let mut wire_crc = source_crc;
+                let mut offset = LOG_HDR_SIZE;
+                let mut normalized = header.bytes().to_vec();
+                let mut output = Vec::new();
+                while offset < stored.len() {
+                    let layout = inspect_frame_prefix(&stored[offset..], Some(&crypto))
+                        .expect("layout")
+                        .expect("complete prefix");
+                    let end = offset + layout.stored_size();
+                    let frame = validate_frame_into(
+                        &header,
+                        offset as u64,
+                        &stored[offset..end],
+                        source_crc,
+                        Some(&crypto),
+                        &mut output,
+                    )
+                    .expect("frame");
+                    assert_eq!(frame.source_end(), end as u64);
+                    assert_eq!(frame.wire_size(), layout.wire_size());
+                    let keyless = inspect_frame_prefix_with_overhead(
+                        &stored[offset..],
+                        Some((cipher.tag_size(), cipher.nonce_size())),
+                    )
+                    .expect("keyless layout")
+                    .expect("complete header");
+                    assert_eq!(keyless.stored_size(), layout.stored_size());
+                    assert_eq!(keyless.wire_size(), frame.wire_size());
+                    assert_eq!(frame.extension().is_empty(), !portable);
+                    let wire = plaintext_wire_parts(&frame, wire_crc);
+                    normalized.extend_from_slice(wire.header);
+                    normalized.extend_from_slice(wire.body);
+                    normalized.extend_from_slice(&wire.trailer);
+                    wire_crc = wire.next_crc;
+                    source_crc = frame.source_crc();
+                    offset = end;
+                }
+                let plain_file = open_test_file(&io, "normalized.db-log");
+                overwrite_file_bytes(plain_file.clone(), &io, &normalized);
+                let mut reader = StreamingLogicalLogReader::new(plain_file, None);
+                reader.read_header(&io).expect("wire header");
+                for expected_ops in [0, 1, 1, 1] {
+                    let ParseResult::Frame(frame) = io
+                        .block(|| reader.parse_next_transaction())
+                        .expect("wire decode")
+                    else {
+                        panic!("expected complete wire frame");
+                    };
+                    assert_eq!(frame.ops.len(), expected_ops);
+                }
+                assert!(matches!(
+                    io.block(|| reader.parse_next_transaction())
+                        .expect("wire EOF"),
+                    ParseResult::Eof
+                ));
+            }
+        }
+    }
+
+    #[cfg(feature = "conn_raw_api")]
+    #[test]
+    fn strict_frame_codec_rejects_corruption_and_truncation() {
+        use super::frame_codec::*;
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let file = open_test_file(&io, "codec-corrupt.db-log");
+        let crypto = test_enc_ctx();
+        let mut tx = crate::mvcc::database::LogRecord::for_test(
+            10,
+            &[make_test_row_version(
+                (-2).into(),
+                1,
+                &"private".repeat(10_000),
+                10,
+            )],
+            None,
+        );
+        tx.portable_changes_enabled = true;
+        write_first_encrypted_tx(file.clone(), &io, &crypto, tx);
+        let stored = read_file_bytes(file, &io);
+        let header = validate_log_header(&stored[..LOG_HDR_SIZE]).expect("header");
+        let frame = &stored[LOG_HDR_SIZE..];
+        let mut output = Vec::new();
+        for length in [0, 3, 23, 39, 40, 32768, frame.len() - 1] {
+            assert!(validate_frame_into(
+                &header,
+                56,
+                &frame[..length],
+                header.initial_crc(),
+                Some(&crypto),
+                &mut output
+            )
+            .is_err());
+        }
+        let mut corrupt = frame.to_vec();
+        corrupt[TX_EXT_HEADER_SIZE] ^= 1;
+        assert!(validate_frame_into(
+            &header,
+            56,
+            &corrupt,
+            header.initial_crc(),
+            Some(&crypto),
+            &mut output
+        )
+        .is_err());
+        let trailer = corrupt.len() - TX_TRAILER_SIZE;
+        let crc = crc32c::crc32c_append(header.initial_crc(), &corrupt[..trailer]);
+        corrupt[trailer..trailer + 4].copy_from_slice(&crc.to_le_bytes());
+        let error = validate_frame_into(
+            &header,
+            56,
+            &corrupt,
+            header.initial_crc(),
+            Some(&crypto),
+            &mut output,
+        )
+        .expect_err("recomputed CRC must not bypass authentication");
+        assert!(error.to_string().contains("authentication"));
+        assert!(output.is_empty());
+        assert!(validate_frame_into(
+            &header,
+            56,
+            frame,
+            header.initial_crc(),
+            Some(&wrong_key_enc_ctx()),
+            &mut output
+        )
+        .is_err());
+        let mut other_header = stored[..LOG_HDR_SIZE].to_vec();
+        other_header[8] ^= 1;
+        other_header[52..].fill(0);
+        let crc = crc32c::crc32c(&other_header);
+        other_header[52..].copy_from_slice(&crc.to_le_bytes());
+        let other_header = validate_log_header(&other_header).expect("valid different salt");
+        assert!(validate_frame_into(
+            &other_header,
+            56,
+            frame,
+            header.initial_crc(),
+            Some(&crypto),
+            &mut output
+        )
+        .is_err());
+        let mut overflow = frame[..TX_EXT_HEADER_SIZE].to_vec();
+        overflow[4..12].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(inspect_frame_prefix(&overflow, Some(&crypto)).is_err());
+        assert!(inspect_frame_prefix(&overflow, None).is_err());
+    }
+
+    #[cfg(feature = "conn_raw_api")]
+    #[test]
+    fn strict_frame_codec_rejects_authenticated_malformed_extensions() {
+        use super::frame_codec::*;
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let file = open_test_file(&io, "malformed-extensions.db-log");
+        let crypto = test_enc_ctx();
+        let mut tx = crate::mvcc::database::LogRecord::for_test(
+            10,
+            &[make_test_row_version((-2).into(), 1, "portable", 10)],
+            None,
+        );
+        tx.portable_changes_enabled = true;
+        write_first_encrypted_tx(file.clone(), &io, &crypto, tx);
+        let stored = read_file_bytes(file, &io);
+        let log_header = validate_log_header(&stored[..LOG_HDR_SIZE]).unwrap();
+        let frame = &stored[LOG_HDR_SIZE..];
+        let mut plaintext = Vec::new();
+        let extension_size = validate_frame_into(
+            &log_header,
+            LOG_HDR_SIZE as u64,
+            frame,
+            log_header.initial_crc(),
+            Some(&crypto),
+            &mut plaintext,
+        )
+        .unwrap()
+        .extension()
+        .len();
+        assert!(extension_size >= EXTENSION_RECORD_HEADER_SIZE);
+
+        let encode = |header: &[u8], plaintext: &[u8]| {
+            let mut frame = header.to_vec();
+            let count = plaintext.len().div_ceil(ENCRYPTED_PAYLOAD_CHUNK_SIZE);
+            for (index, chunk) in plaintext.chunks(ENCRYPTED_PAYLOAD_CHUNK_SIZE).enumerate() {
+                let aad = build_encrypted_chunk_aad(
+                    u64::from_le_bytes(stored[8..16].try_into().unwrap()),
+                    (index + 1 == count).then_some(plaintext.len() as u64),
+                    u32::from_le_bytes(header[12..16].try_into().unwrap()),
+                    u64::from_le_bytes(header[16..24].try_into().unwrap()),
+                    index as u32,
+                );
+                let (ciphertext, nonce) = crypto.encrypt_chunk(chunk, &aad).unwrap();
+                frame.extend(ciphertext);
+                frame.extend(nonce);
+            }
+            let crc = crc32c::crc32c_append(log_header.initial_crc(), &frame);
+            frame.extend(crc.to_le_bytes());
+            frame.extend(END_MAGIC.to_le_bytes());
+            frame
+        };
+        for case in [
+            "unknown flags",
+            "missing flag",
+            "zero count",
+            "extra record",
+            "record flags",
+            "record length",
+            "trailing bytes",
+        ] {
+            let mut header = frame[..TX_EXT_HEADER_SIZE].to_vec();
+            let mut body = plaintext.clone();
+            let expected = match case {
+                "unknown flags" => {
+                    header[36..40].copy_from_slice(&2u32.to_le_bytes());
+                    "extension flags or count"
+                }
+                "missing flag" => {
+                    header[36..40].fill(0);
+                    "extension flags or count"
+                }
+                "zero count" => {
+                    header[32..36].fill(0);
+                    "extension flags or count"
+                }
+                "extra record" => {
+                    header[32..36].copy_from_slice(&2u32.to_le_bytes());
+                    "extension record header is truncated"
+                }
+                "record flags" => {
+                    body[2] = 1;
+                    "unsupported extension flags for type"
+                }
+                "record length" => {
+                    body[4..8].copy_from_slice(&(extension_size as u32).to_le_bytes());
+                    "extension record payload is truncated"
+                }
+                "trailing bytes" => {
+                    body[4..8].fill(0);
+                    "extension block has trailing bytes"
+                }
+                _ => unreachable!(),
+            };
+            let malformed = encode(&header, &body);
+            let mut output = vec![0xff];
+            let error = validate_frame_into(
+                &log_header,
+                LOG_HDR_SIZE as u64,
+                &malformed,
+                log_header.initial_crc(),
+                Some(&crypto),
+                &mut output,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(expected), "{case}: {error}");
+            assert!(output.is_empty(), "{case} exposed an invalid frame");
+        }
+    }
+
     fn test_enc_ctx() -> crate::storage::encryption::EncryptionContext {
         use crate::storage::encryption::{CipherMode, EncryptionKey};
         let key = EncryptionKey::Key128([0x42u8; 16]);
@@ -6050,12 +5944,12 @@ mod tests {
             IndexInfo::new(
                 [
                     crate::types::KeyInfo {
-                        sort_order: turso_parser::ast::SortOrder::Asc,
+                        sort_order: crate::ast::SortOrder::Asc,
                         collation: crate::translate::collate::CollationSeq::BINARY,
                         nulls_order: None,
                     },
                     crate::types::KeyInfo {
-                        sort_order: turso_parser::ast::SortOrder::Asc,
+                        sort_order: crate::ast::SortOrder::Asc,
                         collation: crate::translate::collate::CollationSeq::BINARY,
                         nulls_order: None,
                     },
@@ -6077,42 +5971,6 @@ mod tests {
     ) -> (RowID, crate::mvcc::database::RowVersion) {
         let row =
             Row::new_table_row(RowID::new(table_id, RowKey::Int(rowid)), &record_bytes).unwrap();
-        (
-            row.id,
-            crate::mvcc::database::RowVersion {
-                id: rowid as u64,
-                begin: crate::mvcc::database::PackedTs::pack(if is_delete {
-                    None
-                } else {
-                    Some(crate::mvcc::database::TxTimestampOrID::Timestamp(commit_ts))
-                }),
-                end: crate::mvcc::database::PackedTs::pack(if is_delete {
-                    Some(crate::mvcc::database::TxTimestampOrID::Timestamp(commit_ts))
-                } else {
-                    None
-                }),
-                data: row.data,
-                btree_resident: false,
-                materialized_at: crate::mvcc::database::WalPos::ORIGIN,
-            },
-        )
-    }
-
-    fn make_test_raw_index_row_version(
-        table_id: MVTableId,
-        rowid: i64,
-        payload_bytes: Vec<u8>,
-        commit_ts: u64,
-        is_delete: bool,
-    ) -> (RowID, crate::mvcc::database::RowVersion) {
-        let sortable_key = SortableIndexKey::new_from_payload_in(
-            &payload_bytes,
-            test_index_info(),
-            crate::alloc::TursoAllocator,
-        )
-        .unwrap();
-        let row_id = RowID::new(table_id, RowKey::Record(Arc::new(sortable_key)));
-        let row = Row::new_index_row(row_id);
         (
             row.id,
             crate::mvcc::database::RowVersion {
@@ -6490,6 +6348,10 @@ mod tests {
         }
     }
 
+    /// Longest op prefix that holds the op's total length: a 6-byte prelude
+    /// (tag, flags, table id) and a varint of at most 9 bytes.
+    const MAX_SERIALIZED_OP_PREFIX_LEN: usize = 15;
+
     fn assert_forced_upsert_carry_prefix_layout(
         short_filler: &(RowID, crate::mvcc::database::RowVersion),
         short_upsert: &(RowID, crate::mvcc::database::RowVersion),
@@ -6521,7 +6383,7 @@ mod tests {
         );
         turso_assert_less_than!(
             short_upsert_buf.len(),
-            StreamingLogicalLogReader::MAX_SERIALIZED_OP_PREFIX_LEN,
+            MAX_SERIALIZED_OP_PREFIX_LEN,
             "forced short carry upsert must remain below MAX_SERIALIZED_OP_PREFIX_LEN"
         );
 
@@ -6562,7 +6424,7 @@ mod tests {
             .unwrap();
         turso_assert_less_than!(
             short_upsert_buf.len(),
-            StreamingLogicalLogReader::MAX_SERIALIZED_OP_PREFIX_LEN,
+            MAX_SERIALIZED_OP_PREFIX_LEN,
             "forced short carry upsert must remain below MAX_SERIALIZED_OP_PREFIX_LEN"
         );
 
@@ -6995,15 +6857,118 @@ mod tests {
         );
     }
 
-    /// A log whose first write will use a version 2 (LML2) header, as logs
-    /// created by older versions do.
-    #[cfg(feature = "conn_raw_api")]
+    /// An empty log whose in-memory header is version 2 (LML2).
     fn lml2_logical_log(file: Arc<dyn crate::File>, io: &Arc<dyn crate::IO>) -> LogicalLog {
         let mut log = LogicalLog::new(file, io.clone(), None);
         let header = LogHeader::new_with_version(io, LOG_VERSION_V2);
         log.running_crc = derive_initial_crc(header.salt);
         log.header = Some(header);
         log
+    }
+
+    /// A log that holds `tx` under a version 2 (LML2) header, as logs created
+    /// by older versions do. The header keeps the salt that chains the frame.
+    fn non_empty_lml2_logical_log(
+        file: Arc<dyn crate::File>,
+        io: &Arc<dyn crate::IO>,
+        tx: crate::mvcc::database::LogRecord,
+    ) -> LogicalLog {
+        let mut log = LogicalLog::new(file, io.clone(), None);
+        let c = log.log_tx(tx).unwrap();
+        io.wait_for_completion(c).unwrap();
+        let mut header = log.header.clone().unwrap();
+        header.version = LOG_VERSION_V2;
+        let (header, c) = log.write_header(header, None).unwrap();
+        io.wait_for_completion(c).unwrap();
+        log.header = Some(header);
+        log
+    }
+
+    fn file_header_version(file: Arc<dyn crate::File>, io: &Arc<dyn crate::IO>) -> u8 {
+        let bytes = read_file_bytes(file, io);
+        LogHeader::decode(&bytes[..LOG_HDR_SIZE]).unwrap().version
+    }
+
+    fn test_tx(ts: u64, rowid: i64) -> crate::mvcc::database::LogRecord {
+        crate::mvcc::database::LogRecord::for_test(
+            ts,
+            &[make_test_row_version((-2).into(), rowid, "visible", ts)],
+            None,
+        )
+    }
+
+    /// What this test checks: the first frame of an empty log with an LML2
+    /// in-memory header is written under an LML3 header, even when it is not
+    /// portable.
+    #[test]
+    fn test_first_non_portable_write_upgrades_empty_lml2_log() {
+        init_tracing();
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let file = open_test_file(&io, "empty-lml2-first-write.db-log");
+        let mut log = lml2_logical_log(file.clone(), &io);
+        let c = log.log_tx(test_tx(10, 1)).unwrap();
+        io.wait_for_completion(c).unwrap();
+        assert_eq!(file_header_version(file, &io), LOG_VERSION);
+        assert_eq!(log.header.as_ref().unwrap().version, LOG_VERSION);
+    }
+
+    /// What this test checks: a non-portable append to a non-empty LML2 log
+    /// keeps the LML2 header.
+    #[test]
+    fn test_non_portable_append_keeps_non_empty_lml2_header() {
+        init_tracing();
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let file = open_test_file(&io, "non-empty-lml2-append.db-log");
+        let mut log = non_empty_lml2_logical_log(file.clone(), &io, test_tx(10, 1));
+        assert_eq!(file_header_version(file.clone(), &io), LOG_VERSION_V2);
+        let c = log.log_tx(test_tx(20, 2)).unwrap();
+        io.wait_for_completion(c).unwrap();
+        assert_eq!(file_header_version(file, &io), LOG_VERSION_V2);
+        assert_eq!(log.header.as_ref().unwrap().version, LOG_VERSION_V2);
+    }
+
+    /// What this test checks: after a truncate empties an LML2 log, the next
+    /// frame is written under an LML3 header, so a later portable frame
+    /// appends without a header rewrite.
+    #[cfg(feature = "conn_raw_api")]
+    #[test]
+    fn test_truncated_lml2_log_restarts_as_lml3() {
+        init_tracing();
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let file = open_test_file(&io, "truncated-lml2.db-log");
+        let mut log = non_empty_lml2_logical_log(file.clone(), &io, test_tx(10, 1));
+        let (c, _) = log.truncate(u64::MAX).unwrap();
+        io.wait_for_completion(c).unwrap();
+
+        let c = log.log_tx(test_tx(20, 2)).unwrap();
+        io.wait_for_completion(c).unwrap();
+        assert_eq!(file_header_version(file.clone(), &io), LOG_VERSION);
+
+        let mut portable_tx = test_tx(30, 3);
+        portable_tx.portable_changes_enabled = true;
+        portable_tx.portable_changes = crate::alloc::vec![0x1a, 0x00];
+        assert!(log
+            .upgrade_header_for_log_tx(&portable_tx)
+            .unwrap()
+            .is_none());
+        let c = log.log_tx(portable_tx).unwrap();
+        io.wait_for_completion(c).unwrap();
+        assert_eq!(file_header_version(file, &io), LOG_VERSION);
+    }
+
+    /// What this test checks: a fresh-header reset of an LML2 log leaves a
+    /// header-only file with an LML3 header.
+    #[test]
+    fn test_fresh_header_reset_of_lml2_log_writes_lml3_header() {
+        init_tracing();
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let file = open_test_file(&io, "reset-lml2.db-log");
+        let mut log = non_empty_lml2_logical_log(file.clone(), &io, test_tx(10, 1));
+        let c = log.reset_to_fresh_header().unwrap();
+        io.wait_for_completion(c).unwrap();
+        assert_eq!(file.size().unwrap(), LOG_HDR_SIZE as u64);
+        assert_eq!(file_header_version(file, &io), LOG_VERSION);
+        assert_eq!(log.header.as_ref().unwrap().version, LOG_VERSION);
     }
 
     #[cfg(feature = "conn_raw_api")]
@@ -7018,15 +6983,12 @@ mod tests {
                 false,
             )
             .unwrap();
-        let mut log = lml2_logical_log(file.clone(), &io);
-
         let tx = crate::mvcc::database::LogRecord::for_test(
             10,
             &[make_test_row_version((-2).into(), 1, "visible", 10)],
             None,
         );
-        let c = log.log_tx(tx).unwrap();
-        io.wait_for_completion(c).unwrap();
+        let mut log = non_empty_lml2_logical_log(file.clone(), &io, tx);
 
         let mut portable_tx = crate::mvcc::database::LogRecord::for_test(
             20,
@@ -7081,15 +7043,12 @@ mod tests {
             inner: inner.clone(),
             fail_header_write: std::sync::atomic::AtomicBool::new(false),
         });
-        let mut log = lml2_logical_log(file.clone(), &io);
-
         let tx = crate::mvcc::database::LogRecord::for_test(
             10,
             &[make_test_row_version((-2).into(), 1, "visible", 10)],
             None,
         );
-        let c = log.log_tx(tx).unwrap();
-        io.wait_for_completion(c).unwrap();
+        let mut log = non_empty_lml2_logical_log(file.clone(), &io, tx);
 
         let mut portable_tx = crate::mvcc::database::LogRecord::for_test(
             20,
@@ -7106,7 +7065,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(io.wait_for_completion(c).is_err());
-        assert_eq!(log.header().unwrap().version, LOG_VERSION_V2);
+        assert_eq!(log.header.as_ref().unwrap().version, LOG_VERSION_V2);
 
         file.fail_header_write
             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -7119,7 +7078,7 @@ mod tests {
             .upgrade_header_for_log_tx(&portable_tx)
             .unwrap()
             .is_none());
-        assert_eq!(log.header().unwrap().version, LOG_VERSION);
+        assert_eq!(log.header.as_ref().unwrap().version, LOG_VERSION);
 
         let bytes = read_file_bytes(inner, &io);
         let header = LogHeader::decode(&bytes[..LOG_HDR_SIZE]).unwrap();
@@ -7144,7 +7103,7 @@ mod tests {
         let c = log.update_header().unwrap();
         assert!(io.wait_for_completion(c).is_err());
         assert!(
-            log.header().is_none(),
+            log.header.as_ref().is_none(),
             "a header whose write failed must not be published"
         );
         assert_eq!(inner.size().unwrap(), 0);
@@ -7153,7 +7112,7 @@ mod tests {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         let c = log.update_header().unwrap();
         io.wait_for_completion(c).unwrap();
-        let published = log.header().unwrap().clone();
+        let published = log.header.as_ref().unwrap().clone();
         let bytes = read_file_bytes(inner, &io);
         let on_disk = LogHeader::decode(&bytes[..LOG_HDR_SIZE]).unwrap();
         assert_eq!(published.version, on_disk.version);
@@ -7184,13 +7143,13 @@ mod tests {
         );
         let c = log.log_tx(tx).unwrap();
         io.wait_for_completion(c).unwrap();
-        let before = log.header().unwrap().clone();
+        let before = log.header.as_ref().unwrap().clone();
 
         file.fail_header_write
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let c = log.reset_to_fresh_header().unwrap();
         assert!(io.wait_for_completion(c).is_err());
-        assert_eq!(log.header().unwrap().salt, before.salt);
+        assert_eq!(log.header.as_ref().unwrap().salt, before.salt);
         assert_eq!(log.offset, 0);
         assert_eq!(log.running_crc, derive_initial_crc(before.salt));
         let bytes = read_file_bytes(inner.clone(), &io);
@@ -7201,7 +7160,7 @@ mod tests {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         let c = log.reset_to_fresh_header().unwrap();
         io.wait_for_completion(c).unwrap();
-        let after = log.header().unwrap().clone();
+        let after = log.header.as_ref().unwrap().clone();
         assert_ne!(after.salt, before.salt);
         assert_eq!(log.running_crc, derive_initial_crc(after.salt));
         let bytes = read_file_bytes(inner, &io);
@@ -7211,69 +7170,163 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "conn_raw_api")]
+    fn commit_timestamps(file: Arc<dyn crate::File>, io: &Arc<dyn crate::IO>) -> Vec<u64> {
+        read_table_ops(file, io)
+            .into_iter()
+            .map(|op| match op {
+                ExpectedTableOp::Upsert { commit_ts, .. }
+                | ExpectedTableOp::Delete { commit_ts, .. } => commit_ts,
+            })
+            .collect()
+    }
+
+    /// What this test checks: a checkpoint truncate leaves the log offset, the
+    /// shadow offset, the running CRC and the header as they were until the
+    /// truncate succeeded, and a commit waits for it before writing its frame.
     #[test]
-    fn test_next_portable_change_frame_returns_empty_and_nonempty_lml3_frames() {
+    fn test_truncate_keeps_log_state_until_truncate_succeeds() {
+        use crate::mvcc::persistent_storage::{DurableStorage, LogicalLogTruncateOutcome, Storage};
         init_tracing();
         let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
-        let file = io
-            .open_file(
-                "sync-frame-empty-and-nonempty.db-log",
-                OpenFlags::Create,
-                false,
-            )
+        let inner = io
+            .open_file("held-truncate.db-log", OpenFlags::Create, false)
             .unwrap();
+        let file = Arc::new(HeldTruncateFile::new(inner.clone()));
+        let storage = Storage::new(file.clone(), io.clone(), None);
+        let commit = |commit_ts: u64| {
+            let tx = crate::mvcc::database::LogRecord::for_test(
+                commit_ts,
+                &[table_row_version(
+                    (-2).into(),
+                    commit_ts as i64,
+                    commit_ts,
+                    "row",
+                )],
+                None,
+            );
+            assert!(storage.upgrade_header_for_log_tx(&tx).unwrap().is_none());
+            let (c, bytes) = storage.log_tx(tx, None).unwrap();
+            io.wait_for_completion(c).unwrap();
+            storage
+                .advance_logical_log_offset_after_success(bytes)
+                .unwrap();
+        };
+        let log_state = || {
+            let log = storage.logical_log.read();
+            (
+                log.offset,
+                log.running_crc,
+                log.header.as_ref().unwrap().salt,
+            )
+        };
+
+        commit(10);
+        let before = log_state();
+
+        let (truncate_c, outcome) = storage.truncate(u64::MAX).unwrap();
+        assert_eq!(outcome, LogicalLogTruncateOutcome::Truncated);
+        assert!(!truncate_c.finished());
+        assert_eq!(log_state(), before);
+        assert_eq!(storage.logical_log_offset(), before.0);
+        let next_tx = crate::mvcc::database::LogRecord::for_test(
+            20,
+            &[table_row_version((-2).into(), 20, 20, "row")],
+            None,
+        );
+        let wait_c = storage.upgrade_header_for_log_tx(&next_tx).unwrap();
+        assert!(
+            wait_c.is_some_and(|c| !c.finished()),
+            "a commit must wait for a truncate in flight"
+        );
+
+        file.finish_truncate(true);
+        commit(20);
+        let (offset, running_crc, salt) = log_state();
+        assert_ne!(salt, before.2, "salt must change on truncation");
+        assert_eq!(storage.logical_log_offset(), offset);
+        assert_eq!(offset, inner.size().unwrap());
+        assert_ne!(running_crc, before.1);
+        assert_eq!(commit_timestamps(inner, &io), vec![20]);
+    }
+
+    /// What this test checks: a truncate whose completion fails leaves the log
+    /// state as it was, so the next frame is chained after the frames the file
+    /// still holds and recovery reads all of them.
+    #[test]
+    fn test_failed_truncate_keeps_log_state_and_frames() {
+        init_tracing();
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let inner = io
+            .open_file("failed-truncate.db-log", OpenFlags::Create, false)
+            .unwrap();
+        let file = Arc::new(HeldTruncateFile::new(inner.clone()));
         let mut log = LogicalLog::new(file.clone(), io.clone(), None);
 
-        let mut empty_sync_tx = crate::mvcc::database::LogRecord::for_test(
-            10,
-            &[make_test_row_version((-2).into(), 1, "internal", 10)],
-            None,
+        append_single_table_op_tx(&mut log, &io, (-2).into(), 1, 10, false, false, "a");
+        let before = (
+            log.offset,
+            log.running_crc,
+            log.header.as_ref().unwrap().salt,
         );
-        empty_sync_tx.portable_changes_enabled = true;
-        let c = log.log_tx(empty_sync_tx).unwrap();
-        io.wait_for_completion(c).unwrap();
 
-        let encoded_empty_logical_op = crate::alloc::vec![0x1a, 0x00];
-        let mut sync_tx = crate::mvcc::database::LogRecord::for_test(
-            20,
-            &[make_test_row_version((-2).into(), 2, "visible", 20)],
-            None,
+        let (c, _) = log.truncate(u64::MAX).unwrap();
+        file.finish_truncate(false);
+        assert!(io.wait_for_completion(c).is_err());
+        append_single_table_op_tx(&mut log, &io, (-2).into(), 2, 20, false, false, "b");
+
+        assert_eq!(log.header.as_ref().unwrap().salt, before.2);
+        assert!(log.offset > before.0);
+        assert_eq!(log.offset, inner.size().unwrap());
+        assert_eq!(commit_timestamps(inner.clone(), &io), vec![10, 20]);
+        // The frames are still checkpointed through 20, so the next truncate
+        // goes ahead.
+        let (c, outcome) = log.truncate(20).unwrap();
+        assert_eq!(
+            outcome,
+            crate::mvcc::persistent_storage::LogicalLogTruncateOutcome::Truncated
         );
-        sync_tx.portable_changes = encoded_empty_logical_op;
-        let c = log.log_tx(sync_tx).unwrap();
+        file.finish_truncate(true);
         io.wait_for_completion(c).unwrap();
+        append_single_table_op_tx(&mut log, &io, (-2).into(), 3, 30, false, false, "c");
+        assert_eq!(log.offset, inner.size().unwrap());
+        assert_eq!(commit_timestamps(inner, &io), vec![30]);
+    }
 
-        let mut reader = StreamingLogicalLogReader::new(file, None);
-        reader.read_header(&io).unwrap();
-        assert_eq!(reader.header().unwrap().version, LOG_VERSION);
-        // A portable-enabled writer marks an empty change set explicitly: the
-        // frame carries an extension record whose payload has the frame cursor
-        // and commit timestamp but no object map, so readers decode it into no
-        // logical ops instead of having to guess whether a plain frame predates
-        // portable changes.
-        let first = io
-            .block(|| reader.next_portable_change_frame())
-            .unwrap()
+    /// What this test checks: a truncate that the file rejects when it is
+    /// issued leaves the log state as it was, so the next frame is chained
+    /// after the frames the file still holds and recovery reads all of them.
+    #[test]
+    fn test_rejected_truncate_keeps_log_state_and_frames() {
+        init_tracing();
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let inner = io
+            .open_file("rejected-truncate.db-log", OpenFlags::Create, false)
             .unwrap();
-        assert_eq!(first.commit_ts, 10);
-        assert_eq!(first.extension_record_count, 1);
-        assert!(!first.payload.is_empty());
-        assert_eq!(first.end_offset, reader.last_valid_offset() as u64);
+        let file = Arc::new(HeldTruncateFile::new(inner.clone()));
+        let mut log = LogicalLog::new(file.clone(), io.clone(), None);
 
-        let second = io
-            .block(|| reader.next_portable_change_frame())
-            .unwrap()
-            .unwrap();
-        assert_eq!(second.commit_ts, 20);
-        assert_eq!(second.extension_record_count, 1);
-        assert!(!second.payload.is_empty());
-        assert_eq!(second.end_offset, reader.last_valid_offset() as u64);
+        append_single_table_op_tx(&mut log, &io, (-2).into(), 1, 10, false, false, "a");
+        let before = (
+            log.offset,
+            log.running_crc,
+            log.header.as_ref().unwrap().salt,
+        );
 
-        assert!(io
-            .block(|| reader.next_portable_change_frame())
-            .unwrap()
-            .is_none());
+        file.fail_on_issue
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(log.truncate(u64::MAX).is_err());
+        assert_eq!(
+            (
+                log.offset,
+                log.running_crc,
+                log.header.as_ref().unwrap().salt
+            ),
+            before
+        );
+
+        append_single_table_op_tx(&mut log, &io, (-2).into(), 2, 20, false, false, "b");
+        assert_eq!(log.offset, inner.size().unwrap());
+        assert_eq!(commit_timestamps(inner, &io), vec![10, 20]);
     }
 
     #[cfg(feature = "conn_raw_api")]
@@ -7332,31 +7385,6 @@ mod tests {
 
         let recovery_start = body_start + extension_size;
         assert_eq!(frame[recovery_start], OP_UPSERT_TABLE);
-    }
-
-    #[test]
-    fn test_next_portable_change_frame_does_not_advance_lml2_logs() {
-        init_tracing();
-        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
-        let file = io
-            .open_file("sync-frame-lml2.db-log", OpenFlags::Create, false)
-            .unwrap();
-
-        let mut header = LogHeader::new(&io);
-        header.version = LOG_VERSION_V2;
-        let buffer = Arc::new(Buffer::new(header.encode().to_vec()));
-        let c = Completion::new_write(|_| {});
-        io.wait_for_completion(file.pwrite(0, buffer, c).unwrap())
-            .unwrap();
-
-        let mut reader = StreamingLogicalLogReader::new(file, None);
-        reader.read_header(&io).unwrap();
-        assert_eq!(reader.last_valid_offset(), LOG_HDR_SIZE);
-        assert!(io
-            .block(|| reader.next_portable_change_frame())
-            .unwrap()
-            .is_none());
-        assert_eq!(reader.last_valid_offset(), LOG_HDR_SIZE);
     }
 
     #[test]
@@ -7501,10 +7529,11 @@ mod tests {
 
         let mut reader = StreamingLogicalLogReader::new(file, Some(enc_ctx));
         reader.read_header(&io).unwrap();
-        match io.block(|| reader.parse_next_transaction()).unwrap() {
-            ParseResult::InvalidFrame => {}
-            other => panic!("expected InvalidFrame after payload_size tamper, got {other:?}"),
-        }
+        // An overstated size can look incomplete when checksum validation runs first.
+        assert!(matches!(
+            io.block(|| reader.parse_next_transaction()).unwrap(),
+            ParseResult::InvalidFrame | ParseResult::Eof
+        ));
     }
 
     #[test]
@@ -7824,10 +7853,8 @@ mod tests {
             let mut reader = StreamingLogicalLogReader::new(file, Some(wrong_key_enc_ctx()));
             reader.read_header(&io).unwrap();
 
-            match io.block(|| reader.parse_next_transaction()).unwrap() {
-                ParseResult::InvalidFrame => {}
-                other => panic!("expected InvalidFrame with wrong key, got {other:?}"),
-            }
+            let error = io.block(|| reader.parse_next_transaction()).unwrap_err();
+            assert!(error.to_string().contains("decryption failed"), "{error}");
         }
 
         // ── Tampered TX header (commit_ts) ──

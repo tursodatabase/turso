@@ -134,7 +134,7 @@ impl ComparisonOp {
         &self,
         lhs: V1,
         rhs: V2,
-        collation: CollationSeq,
+        collation: &CollationSeq,
     ) -> crate::Result<bool> {
         let order = collation.compare_operands(lhs.as_value_ref(), rhs.as_value_ref())?;
         Ok(match self {
@@ -323,7 +323,7 @@ impl Value {
             Value::Numeric(Numeric::Integer(v)) => {
                 Value::from_i64(v.checked_abs().ok_or_else(|| LimboError::IntegerOverflow)?)
             }
-            Value::Numeric(Numeric::Float(non_nan)) => Value::from_f64(f64::from(*non_nan).abs()),
+            Value::Numeric(Numeric::Float(float)) => Value::from_f64(f64::from(*float).abs()),
             _ => {
                 let s = match self {
                     Value::Text(text) => std::borrow::Cow::Borrowed(text.as_str()),
@@ -407,12 +407,7 @@ impl Value {
                 if quotes == 0 {
                     quoted.push_str(text);
                 } else {
-                    for (i, part) in text.split('\'').enumerate() {
-                        if i > 0 {
-                            quoted.push_str("''");
-                        }
-                        quoted.push_str(part);
-                    }
+                    push_doubling_quotes(&mut quoted, text);
                 }
                 quoted.push('\'');
                 Value::build_text(quoted)
@@ -704,7 +699,7 @@ impl Value {
             _ => match ignored_chars {
                 None => match self.cast_text_ref() {
                     Some(text) => {
-                        let input = &text[0..text.find('\0').unwrap_or(text.len())];
+                        let input = sqlite_text_prefix(&text);
                         let mut bytes = crate::alloc::vec![0; input.len() / 2];
                         match hex::decode_to_slice(input, &mut bytes) {
                             Ok(()) => Value::from_blob(bytes),
@@ -1164,11 +1159,7 @@ impl Value {
             _ => unreachable!("Unexpected mathematical unary function {:?}", function),
         };
 
-        if result.is_nan() {
-            Value::Null
-        } else {
-            Value::from_f64(result)
-        }
+        Value::from_f64(result)
     }
 
     pub fn exec_math_binary(
@@ -1210,11 +1201,7 @@ impl Value {
             _ => unreachable!("Unexpected mathematical binary function {:?}", function),
         };
 
-        Ok(if result.is_nan() {
-            Value::Null
-        } else {
-            Value::from_f64(result)
-        })
+        Ok(Value::from_f64(result))
     }
 
     /// Mirrors SQLite's logFunc: log(X) calls log10 directly, and log(B,X)
@@ -1404,12 +1391,7 @@ impl Value {
     }
 
     pub fn exec_like(pattern: &str, text: &str, escape: Option<char>) -> Result<bool, LimboError> {
-        const MAX_LIKE_PATTERN_LENGTH: usize = 50000;
-        if pattern.len() > MAX_LIKE_PATTERN_LENGTH {
-            return Err(LimboError::SqlError(
-                "LIKE or GLOB pattern too complex".to_string(),
-            ));
-        }
+        check_like_pattern_length(pattern.as_bytes())?;
         let pattern = sqlite_text_prefix(pattern);
         let text = sqlite_text_prefix(text);
 
@@ -1443,8 +1425,15 @@ impl Value {
             }
         }
 
+        // SQLite reads U+FFFE and U+FFFF as U+FFFD. The byte comparisons of
+        // the fast paths below keep them, so a fast path is taken only when
+        // neither operand has them. The scan for them runs only when a fast
+        // path applies, so a pattern that needs pattern_compare does not pay
+        // for it.
+        let no_noncharacter = || !has_noncharacter(pattern) && !has_noncharacter(text);
+
         // 1. Exact match (no wildcards)
-        if !has_escape && !pattern.contains(['%', '_']) {
+        if !has_escape && !pattern.contains(['%', '_']) && no_noncharacter() {
             return Ok(pattern.eq_ignore_ascii_case(text));
         }
 
@@ -1452,6 +1441,7 @@ impl Value {
         if !has_escape
             && pattern.ends_with('%')
             && !pattern[..pattern.len() - 1].contains(['%', '_'])
+            && no_noncharacter()
         {
             let prefix = &pattern[..pattern.len() - 1];
             if text.len() >= prefix.len() && text.is_char_boundary(prefix.len()) {
@@ -1461,7 +1451,11 @@ impl Value {
         }
 
         // 3. Fast Path: '%abc' (Suffix)
-        if !has_escape && pattern.starts_with('%') && !pattern[1..].contains(['%', '_']) {
+        if !has_escape
+            && pattern.starts_with('%')
+            && !pattern[1..].contains(['%', '_'])
+            && no_noncharacter()
+        {
             let suffix = &pattern[1..];
             let start = text.len().wrapping_sub(suffix.len());
             if text.len() >= suffix.len() && text.is_char_boundary(start) {
@@ -1470,18 +1464,52 @@ impl Value {
             // Fall through to pattern_compare if boundary check fails (multi-byte UTF-8)
         }
 
-        Ok(pattern_compare(pattern, text, &LIKE_INFO, escape) == CompareResult::Match)
+        // For valid UTF-8, SqliteUtf8Chars gives the characters of str::chars,
+        // except that it reads U+FFFE and U+FFFF as U+FFFD, as SQLite does.
+        Ok(pattern_compare(
+            SqliteUtf8Chars::new(pattern.as_bytes()),
+            SqliteUtf8Chars::new(text.as_bytes()),
+            &LIKE_INFO,
+            escape.map(u32::from),
+        ) == CompareResult::Match)
+    }
+
+    /// LIKE with a pattern or text that is not valid UTF-8 (a BLOB operand).
+    /// The bytes are read as SQLite's sqlite3Utf8Read reads them (see
+    /// `SqliteUtf8Chars`), so a character can be any `u32`, also one above
+    /// U+10FFFF, and `escape` is such a character. There are no fast paths
+    /// that compare bytes, because different invalid byte sequences can be
+    /// the same character.
+    pub fn exec_like_bytes(
+        pattern: &[u8],
+        text: &[u8],
+        escape: Option<u32>,
+    ) -> Result<bool, LimboError> {
+        check_like_pattern_length(pattern)?;
+        Ok(pattern_compare(
+            SqliteUtf8Chars::new(sqlite_bytes_prefix(pattern)),
+            SqliteUtf8Chars::new(sqlite_bytes_prefix(text)),
+            &LIKE_INFO,
+            escape,
+        ) == CompareResult::Match)
+    }
+
+    /// GLOB with a pattern or text that is not valid UTF-8, read as
+    /// `exec_like_bytes` reads it.
+    pub fn exec_glob_bytes(pattern: &[u8], text: &[u8]) -> Result<bool, LimboError> {
+        check_like_pattern_length(pattern)?;
+        Ok(pattern_compare(
+            SqliteUtf8Chars::new(sqlite_bytes_prefix(pattern)),
+            SqliteUtf8Chars::new(sqlite_bytes_prefix(text)),
+            &GLOB_INFO,
+            None,
+        ) == CompareResult::Match)
     }
 
     pub fn exec_glob(pattern: &str, text: &str) -> Result<bool, LimboError> {
-        const MAX_GLOB_PATTERN_LENGTH: usize = 50000;
         const GLOB_CHARS: [char; 3] = ['*', '?', '['];
 
-        if pattern.len() > MAX_GLOB_PATTERN_LENGTH {
-            return Err(LimboError::SqlError(
-                "LIKE or GLOB pattern too complex".to_string(),
-            ));
-        }
+        check_like_pattern_length(pattern.as_bytes())?;
         let pattern = sqlite_text_prefix(pattern);
         let text = sqlite_text_prefix(text);
 
@@ -1494,13 +1522,20 @@ impl Value {
             return Ok(glob_ascii(pattern.as_bytes(), text.as_bytes()));
         }
 
+        // The fast paths below compare bytes, so they are taken only when
+        // neither operand has U+FFFE or U+FFFF (see exec_like).
+        let no_noncharacter = || !has_noncharacter(pattern) && !has_noncharacter(text);
+
         // 1. Exact match (no wildcards)
-        if !pattern.contains(GLOB_CHARS) {
+        if !pattern.contains(GLOB_CHARS) && no_noncharacter() {
             return Ok(pattern == text);
         }
 
         // 2. Fast Path: 'abc*' (Prefix)
-        if pattern.ends_with('*') && !pattern[..pattern.len() - 1].contains(GLOB_CHARS) {
+        if pattern.ends_with('*')
+            && !pattern[..pattern.len() - 1].contains(GLOB_CHARS)
+            && no_noncharacter()
+        {
             let prefix = &pattern[..pattern.len() - 1];
             if text.len() >= prefix.len() && text.is_char_boundary(prefix.len()) {
                 return Ok(&text[..prefix.len()] == prefix);
@@ -1509,7 +1544,7 @@ impl Value {
         }
 
         // 3. Fast Path: '*abc' (Suffix)
-        if pattern.starts_with('*') && !pattern[1..].contains(GLOB_CHARS) {
+        if pattern.starts_with('*') && !pattern[1..].contains(GLOB_CHARS) && no_noncharacter() {
             let suffix = &pattern[1..];
             let start = text.len().wrapping_sub(suffix.len());
             if text.len() >= suffix.len() && text.is_char_boundary(start) {
@@ -1518,7 +1553,13 @@ impl Value {
             // Fall through to pattern_compare if boundary check fails (multi-byte UTF-8)
         }
 
-        Ok(pattern_compare(pattern, text, &GLOB_INFO, None) == CompareResult::Match)
+        // See the end of exec_like.
+        Ok(pattern_compare(
+            SqliteUtf8Chars::new(pattern.as_bytes()),
+            SqliteUtf8Chars::new(text.as_bytes()),
+            &GLOB_INFO,
+            None,
+        ) == CompareResult::Match)
     }
 
     /// `compare` orders two values with the collation of the call.
@@ -1635,9 +1676,19 @@ impl Value {
             return Value::Null;
         };
 
+        // SQLite inserts the separator only after at least one byte of an
+        // earlier argument, so an empty leading argument does not start the
+        // result but an empty later one still gets a separator.
         let parts: SmallVec<[Cow<'_, str>; 8]> =
             registers.filter_map(Value::cast_text_ref).collect();
-        Value::build_text(parts.join(&separator))
+        // Everything before the first non-empty argument joins to an empty
+        // string, so joining from that argument on emits the same separators
+        // in one allocation.
+        let first_non_empty = parts
+            .iter()
+            .position(|part| !part.is_empty())
+            .unwrap_or(parts.len());
+        Value::build_text(parts[first_non_empty..].join(&separator))
     }
 
     pub fn exec_char<'a, T: Iterator<Item = &'a Self>>(values: T) -> Self {
@@ -1670,6 +1721,27 @@ impl Value {
     }
 }
 
+/// Append `text` to `out`, with each quote doubled.
+///
+/// Not inlined: `exec_quote` calls it only for text that has a quote, and
+/// the loop inlined into `exec_quote` made the quote of other text slower.
+#[inline(never)]
+fn push_doubling_quotes(out: &mut String, text: &str) {
+    // Each part ends with a quote, and the push after it adds the second
+    // quote. A quote is ASCII, so each part ends on a character boundary. On
+    // short text, this loop costs less than `split('\'')`, which searches
+    // for a char.
+    let mut start = 0;
+    for (i, byte) in text.bytes().enumerate() {
+        if byte == b'\'' {
+            out.push_str(&text[start..=i]);
+            out.push('\'');
+            start = i + 1;
+        }
+    }
+    out.push_str(&text[start..]);
+}
+
 /// `bytes` as upper-case hex digits, two for each byte, as `hex::encode_upper`
 /// writes them.
 fn hex_upper(bytes: &[u8]) -> String {
@@ -1679,12 +1751,32 @@ fn hex_upper(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn push_hex_upper(out: &mut String, bytes: &[u8]) {
-    const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
     for &byte in bytes {
-        out.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
-        out.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
+        // One `push_str` copies both digits. A `push` of each digit as a
+        // `char` tests the length of its UTF-8 form each time.
+        let start = usize::from(byte) * 2;
+        out.push_str(&HEX_PAIRS_UPPER[start..start + 2]);
     }
 }
+
+/// The upper-case hex digits of the 256 byte values, two for each value.
+const HEX_PAIRS_UPPER: &str = "\
+    000102030405060708090A0B0C0D0E0F\
+    101112131415161718191A1B1C1D1E1F\
+    202122232425262728292A2B2C2D2E2F\
+    303132333435363738393A3B3C3D3E3F\
+    404142434445464748494A4B4C4D4E4F\
+    505152535455565758595A5B5C5D5E5F\
+    606162636465666768696A6B6C6D6E6F\
+    707172737475767778797A7B7C7D7E7F\
+    808182838485868788898A8B8C8D8E8F\
+    909192939495969798999A9B9C9D9E9F\
+    A0A1A2A3A4A5A6A7A8A9AAABACADAEAF\
+    B0B1B2B3B4B5B6B7B8B9BABBBCBDBEBF\
+    C0C1C2C3C4C5C6C7C8C9CACBCCCDCECF\
+    D0D1D2D3D4D5D6D7D8D9DADBDCDDDEDF\
+    E0E1E2E3E4E5E6E7E8E9EAEBECEDEEEF\
+    F0F1F2F3F4F5F6F7F8F9FAFBFCFDFEFF";
 
 /// `text` without the spaces at its start when `left` is true and at its end
 /// when `right` is true, as `trim_start_matches(' ')` and
@@ -1838,6 +1930,35 @@ fn parse_n_hex(bytes: &[u8], n: usize) -> Result<u32> {
     Ok(v)
 }
 
+/// Whether `s` has U+FFFE or U+FFFF, which SQLite's LIKE and GLOB read as
+/// U+FFFD (see `SqliteUtf8Chars`).
+fn has_noncharacter(s: &str) -> bool {
+    // U+FFFE and U+FFFF are the bytes EF BF BE and EF BF BF. The search for
+    // EF alone is fast and is enough for most text.
+    let bytes = s.as_bytes();
+    bytes.contains(&0xEF)
+        && bytes
+            .windows(3)
+            .any(|w| w[0] == 0xEF && w[1] == 0xBF && w[2] & 0xFE == 0xBE)
+}
+
+/// The bytes before the first NUL, which ends a LIKE or GLOB operand in SQLite.
+pub(crate) fn sqlite_bytes_prefix(bytes: &[u8]) -> &[u8] {
+    &bytes[..first_nul(bytes).unwrap_or(bytes.len())]
+}
+
+/// SQLite's limit on the length in bytes of a LIKE or GLOB pattern
+/// (SQLITE_LIMIT_LIKE_PATTERN_LENGTH).
+fn check_like_pattern_length(pattern: &[u8]) -> Result<(), LimboError> {
+    const MAX_LIKE_PATTERN_LENGTH: usize = 50000;
+    if pattern.len() > MAX_LIKE_PATTERN_LENGTH {
+        return Err(LimboError::SqlError(
+            "LIKE or GLOB pattern too complex".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Result of LIKE pattern comparison.
 /// `NoWildcardMatch` signals an early abort when a literal after `%` cannot be found,
 /// allowing the algorithm to skip unnecessary backtracking.
@@ -1849,15 +1970,15 @@ enum CompareResult {
 }
 
 struct PatternInfo {
-    match_all: char,
-    match_one: char,
-    match_set: Option<char>,
+    match_all: u32,
+    match_one: u32,
+    match_set: Option<u32>,
     no_case: bool,
 }
 
 const LIKE_INFO: PatternInfo = PatternInfo {
-    match_all: '%',
-    match_one: '_',
+    match_all: '%' as u32,
+    match_one: '_' as u32,
     match_set: None,
     no_case: true,
 };
@@ -1934,9 +2055,9 @@ fn wildcard_ascii<const ANY: u8, const ONE: u8, const NO_CASE: bool, const HAS_E
 }
 
 const GLOB_INFO: PatternInfo = PatternInfo {
-    match_all: '*',
-    match_one: '?',
-    match_set: Some('['),
+    match_all: '*' as u32,
+    match_one: '?' as u32,
+    match_set: Some('[' as u32),
     no_case: false,
 };
 
@@ -1944,29 +2065,33 @@ const GLOB_INFO: PatternInfo = PatternInfo {
 /// Uses recursive descent with early termination via `NoWildcardMatch` to avoid
 /// exponential backtracking on patterns like `%a%a%a%...%b`.
 /// Ref: https://github.com/sqlite/sqlite/blob/master/src/func.c#L728
-fn pattern_compare(
-    pattern: &str,
-    text: &str,
+fn pattern_compare<P, T>(
+    pattern: P,
+    text: T,
     info: &PatternInfo,
-    escape: Option<char>,
-) -> CompareResult {
-    let mut p_indices = pattern.char_indices();
-    let mut t_indices = text.char_indices();
+    escape: Option<u32>,
+) -> CompareResult
+where
+    P: Iterator<Item = u32> + Clone,
+    T: Iterator<Item = u32> + Clone,
+{
+    let mut p_indices = pattern;
+    let mut t_indices = text;
 
     let mut p_curr = p_indices.next();
     let mut t_curr = t_indices.next();
 
     // Checkpoints for backtracking
-    let mut wildcard_p_iter: Option<std::str::CharIndices> = None;
-    let mut wildcard_t_iter: Option<std::str::CharIndices> = None;
+    let mut wildcard_p_iter: Option<P> = None;
+    let mut wildcard_t_iter: Option<T> = None;
 
     loop {
         match (p_curr, t_curr) {
-            (Some((_, p_char)), Some((_, t_char))) => {
+            (Some(p_char), Some(t_char)) => {
                 if p_char == info.match_all && Some(p_char) != escape {
                     // Consume consecutive match_alls
                     let mut next_p = p_indices.clone();
-                    while let Some((_, c)) = next_p.clone().next() {
+                    while let Some(c) = next_p.clone().next() {
                         if c == info.match_all && Some(c) != escape {
                             next_p.next();
                         } else {
@@ -1975,7 +2100,7 @@ fn pattern_compare(
                     }
 
                     let mut lookahead_p = next_p.clone();
-                    if let Some((_, next_char)) = lookahead_p.next() {
+                    if let Some(next_char) = lookahead_p.next() {
                         let is_wildcard = (next_char == info.match_all
                             && Some(next_char) != escape)
                             || (next_char == info.match_one && Some(next_char) != escape)
@@ -1992,7 +2117,7 @@ fn pattern_compare(
                             } else {
                                 // Scan remaining text
                                 let lookahead_t = t_indices.clone();
-                                for (_, t_c) in lookahead_t {
+                                for t_c in lookahead_t {
                                     if compare_chars(next_char, t_c, info.no_case) {
                                         found = true;
                                         break;
@@ -2032,35 +2157,35 @@ fn pattern_compare(
 
                     let mut next_c_opt = p_indices.next();
 
-                    if let Some((_, c2)) = next_c_opt {
-                        if c2 == '^' {
+                    if let Some(c2) = next_c_opt {
+                        if c2 == u32::from('^') {
                             invert = true;
                             next_c_opt = p_indices.next();
                         }
                     }
 
                     let mut c2_opt = next_c_opt;
-                    if let Some((_, c2)) = c2_opt {
-                        if c2 == ']' {
-                            if c == ']' {
+                    if let Some(c2) = c2_opt {
+                        if c2 == u32::from(']') {
+                            if c == u32::from(']') {
                                 seen = true;
                             }
                             c2_opt = p_indices.next();
                         }
                     }
 
-                    let mut prior_c: Option<char> = None;
+                    let mut prior_c: Option<u32> = None;
 
-                    while let Some((_, c2)) = c2_opt {
-                        if c2 == ']' {
+                    while let Some(c2) = c2_opt {
+                        if c2 == u32::from(']') {
                             break;
                         }
 
                         let mut is_range = false;
-                        if c2 == '-' && prior_c.is_some() {
+                        if c2 == u32::from('-') && prior_c.is_some() {
                             let lookahead = p_indices.clone().next();
-                            if let Some((_, c3)) = lookahead {
-                                if c3 != ']' {
+                            if let Some(c3) = lookahead {
+                                if c3 != u32::from(']') {
                                     is_range = true;
                                     let start = prior_c.unwrap();
                                     let end = c3;
@@ -2092,7 +2217,7 @@ fn pattern_compare(
                     }
                 } else {
                     let (expected_char, next_p_iter) = if Some(p_char) == escape {
-                        if let Some((_, literal)) = p_indices.next() {
+                        if let Some(literal) = p_indices.next() {
                             (literal, p_indices.clone())
                         } else {
                             return CompareResult::NoMatch;
@@ -2110,11 +2235,11 @@ fn pattern_compare(
                 }
             }
             (None, None) => return CompareResult::Match,
-            (Some((_, p_char)), None) if p_char == info.match_all && Some(p_char) != escape => {
+            (Some(p_char), None) if p_char == info.match_all && Some(p_char) != escape => {
                 let mut temp = p_indices.clone();
                 loop {
                     match temp.next() {
-                        Some((_, c)) if c == info.match_all && Some(c) != escape => continue,
+                        Some(c) if c == info.match_all && Some(c) != escape => continue,
                         None => return CompareResult::Match,
                         _ => break,
                     }
@@ -2140,11 +2265,66 @@ fn pattern_compare(
     }
 }
 
-fn compare_chars(p: char, t: char, no_case: bool) -> bool {
-    if no_case {
-        p.eq_ignore_ascii_case(&t)
-    } else {
-        p == t
+/// Whether the pattern character `p` matches the text character `t`. Like
+/// SQLite, LIKE folds the case of ASCII letters only.
+fn compare_chars(p: u32, t: u32, no_case: bool) -> bool {
+    p == t || (no_case && p < 0x80 && t < 0x80 && (p as u8).eq_ignore_ascii_case(&(t as u8)))
+}
+
+/// The characters of LIKE and GLOB operand bytes, read as SQLite's
+/// sqlite3Utf8Read reads them:
+/// - a byte below 0xC0 is one character with that code point, so a lone
+///   continuation byte 0x80..0xBF is U+0080..U+00BF;
+/// - a byte at or above 0xC0 starts a character that takes every
+///   continuation byte after it, and the character is U+FFFD when the value
+///   is below 0x80, a surrogate, or U+FFFE/U+FFFF.
+///
+/// A value above U+10FFFF stays as it is, so it is not equal to U+FFFD or to
+/// another such value. That is why a character is a `u32` and not a `char`.
+#[derive(Clone)]
+pub(crate) struct SqliteUtf8Chars<'a> {
+    bytes: std::slice::Iter<'a, u8>,
+}
+
+impl<'a> SqliteUtf8Chars<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes: bytes.iter(),
+        }
+    }
+}
+
+impl Iterator for SqliteUtf8Chars<'_> {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        /// The value bits of a lead byte at or above 0xC0 (SQLite's
+        /// sqlite3Utf8Trans1).
+        const LEAD_BITS: [u8; 64] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+            0x1c, 0x1d, 0x1e, 0x1f, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+            0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+            0x00, 0x01, 0x02, 0x03, 0x00, 0x01, 0x00, 0x00,
+        ];
+        let lead = *self.bytes.next()?;
+        if lead < 0xC0 {
+            return Some(u32::from(lead));
+        }
+        let mut c = u32::from(LEAD_BITS[usize::from(lead - 0xC0)]);
+        while let Some(&byte) = self.bytes.as_slice().first() {
+            if byte & 0xC0 != 0x80 {
+                break;
+            }
+            // SQLite's u32 drops the high bits of a long run of continuation
+            // bytes too.
+            c = (c << 6).wrapping_add(u32::from(byte & 0x3F));
+            self.bytes.next();
+        }
+        if c < 0x80 || c & 0xFFFF_F800 == 0xD800 || c & 0xFFFF_FFFE == 0xFFFE {
+            c = 0xFFFD;
+        }
+        Some(c)
     }
 }
 
@@ -3430,9 +3610,12 @@ mod tests {
             for text in words(b"abA", 4) {
                 let pattern_str = std::str::from_utf8(&pattern).unwrap();
                 let text_str = std::str::from_utf8(&text).unwrap();
-                let expected =
-                    super::pattern_compare(pattern_str, text_str, &super::LIKE_INFO, None)
-                        == super::CompareResult::Match;
+                let expected = super::pattern_compare(
+                    pattern_str.chars().map(u32::from),
+                    text_str.chars().map(u32::from),
+                    &super::LIKE_INFO,
+                    None,
+                ) == super::CompareResult::Match;
                 assert_eq!(
                     super::like_ascii(&pattern, &text),
                     expected,
@@ -3445,8 +3628,12 @@ mod tests {
                 );
                 // The patterns do not contain the escape character.
                 assert_eq!(
-                    super::pattern_compare(pattern_str, text_str, &super::LIKE_INFO, Some('\\'))
-                        == super::CompareResult::Match,
+                    super::pattern_compare(
+                        pattern_str.chars().map(u32::from),
+                        text_str.chars().map(u32::from),
+                        &super::LIKE_INFO,
+                        Some(u32::from('\\')),
+                    ) == super::CompareResult::Match,
                     expected,
                     "pattern_compare with escape: pattern {pattern_str:?}, text {text_str:?}"
                 );
@@ -3465,9 +3652,12 @@ mod tests {
             for text in words(b"aA%\\", 4) {
                 let pattern_str = std::str::from_utf8(&pattern).unwrap();
                 let text_str = std::str::from_utf8(&text).unwrap();
-                let expected =
-                    super::pattern_compare(pattern_str, text_str, &super::LIKE_INFO, Some('\\'))
-                        == super::CompareResult::Match;
+                let expected = super::pattern_compare(
+                    pattern_str.chars().map(u32::from),
+                    text_str.chars().map(u32::from),
+                    &super::LIKE_INFO,
+                    Some(u32::from('\\')),
+                ) == super::CompareResult::Match;
                 assert_eq!(
                     super::like_ascii_escaped(&pattern, &text, b'\\'),
                     expected,
@@ -3488,9 +3678,12 @@ mod tests {
             for text in words(b"abA", 4) {
                 let pattern_str = std::str::from_utf8(&pattern).unwrap();
                 let text_str = std::str::from_utf8(&text).unwrap();
-                let expected =
-                    super::pattern_compare(pattern_str, text_str, &super::GLOB_INFO, None)
-                        == super::CompareResult::Match;
+                let expected = super::pattern_compare(
+                    pattern_str.chars().map(u32::from),
+                    text_str.chars().map(u32::from),
+                    &super::GLOB_INFO,
+                    None,
+                ) == super::CompareResult::Match;
                 assert_eq!(
                     super::glob_ascii(&pattern, &text),
                     expected,
@@ -4274,5 +4467,50 @@ mod tests {
             allocated(Value::exec_replace(&input_str, &pattern_str, &replace_str,)),
             expected_str
         );
+    }
+
+    fn nan() -> Value {
+        Value::from_f64(f64::NAN)
+    }
+
+    #[test]
+    fn a_function_passes_on_a_nan_it_is_given() {
+        use crate::function::MathFunc;
+        assert!(nan().exec_abs().unwrap().is_nan());
+        assert!(nan().exec_round(None).is_nan());
+        for function in [
+            MathFunc::Sqrt,
+            MathFunc::Exp,
+            MathFunc::Ln,
+            MathFunc::Trunc,
+            MathFunc::Floor,
+            MathFunc::Sin,
+        ] {
+            assert!(nan().exec_math_unary(&function).is_nan(), "{function:?}");
+        }
+        assert!(nan().exec_math_log(None).is_nan());
+        assert!(nan()
+            .exec_math_binary(&Value::from_f64(2.0), &MathFunc::Pow, false)
+            .unwrap()
+            .is_nan());
+        assert!(Value::from_f64(2.0)
+            .exec_math_binary(&nan(), &MathFunc::Pow, false)
+            .unwrap()
+            .is_nan());
+    }
+
+    #[test]
+    fn a_function_that_makes_a_nan_leaves_dialect_rules_to_the_caller() {
+        use crate::function::MathFunc;
+        assert!(Value::from_f64(-1.0)
+            .exec_math_unary(&MathFunc::Sqrt)
+            .is_nan());
+        assert!(Value::from_f64(2.0)
+            .exec_math_unary(&MathFunc::Acos)
+            .is_nan());
+        assert!(Value::from_f64(-1.0)
+            .exec_math_binary(&Value::from_f64(0.5), &MathFunc::Pow, false)
+            .unwrap()
+            .is_nan());
     }
 }

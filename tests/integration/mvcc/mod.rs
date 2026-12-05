@@ -1,5 +1,10 @@
+mod busy_log_storage;
 mod checkpoint;
 mod concurrent_inserts;
+// The cursor work counters exist in debug builds only.
+#[cfg(debug_assertions)]
+mod cost_scaling;
+mod cursor_yield_sweep;
 mod database;
 mod group_commit;
 mod hermitage;
@@ -113,6 +118,10 @@ impl turso_core::mvcc::persistent_storage::DurableStorage for RecordingDurableSt
         turso_core::mvcc::persistent_storage::LogicalLogTruncateOutcome,
     )> {
         self.inner.truncate(checkpointed_through_ts)
+    }
+
+    fn finish_truncate(&self) {
+        self.inner.finish_truncate()
     }
 
     fn reset_to_fresh_header(&self) -> turso_core::Result<turso_core::Completion> {

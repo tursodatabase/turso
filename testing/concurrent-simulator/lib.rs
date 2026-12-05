@@ -18,12 +18,12 @@ use std::sync::Arc;
 use tracing::{debug, error, trace};
 #[cfg(target_os = "windows")]
 use turso_core::WindowsIOCP;
+use turso_core::ast::{ColumnConstraint, SortOrder};
 use turso_core::schema::SEQ_BACKING_TABLE_PREFIX;
 use turso_core::{
     CheckpointMode, CipherMode, ConnectOpts, Connection, Database, DatabaseOpts, EncryptionKey,
     EncryptionOpts, IO, LimboError, OpenFlags, Statement, Value,
 };
-use turso_parser::ast::{ColumnConstraint, SortOrder};
 use turso_sqlite::SqliteDialect;
 
 mod allocation_fault;
@@ -572,6 +572,8 @@ pub struct Stats {
     pub fts_checkpoints: usize,
     /// Same-connection checkpoint probes fired against suspended statements
     pub checkpoint_probes: usize,
+    /// Completed comparisons between the access paths of `scan_sim`
+    pub scan_checks: usize,
 }
 
 /// Result of a single simulation step.

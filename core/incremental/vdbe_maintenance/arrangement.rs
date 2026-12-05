@@ -1,5 +1,6 @@
 use super::consolidate::{consolidate_delta, ConsolidatedDelta};
 use super::members::emit_exact_value_record;
+use super::operator_table_and_index;
 use super::output::{DeltaSource, EmittedNodeOutput, NodeOutput};
 use super::plan::OperatorStateDef;
 use super::source::materialize_delta_source;
@@ -9,7 +10,6 @@ use super::stream::{
 };
 use super::MaintenanceInput;
 use crate::incremental::dag;
-use crate::namespace::NamespaceId;
 use crate::schema::Schema;
 use crate::translate::collate::CollationSeq;
 use crate::turso_assert;
@@ -56,22 +56,12 @@ fn emit_output_arrangement(
         "output arrangement must publish its planned identity, values, and weight"
     );
 
-    let table = schema
-        .get_btree_table(NamespaceId::ROOT, arrangement_table_name)
-        .ok_or_else(|| {
-            LimboError::InternalError(format!(
-                "output arrangement {arrangement_table_name} of materialized view {view_name} not found"
-            ))
-        })?;
-    let index = schema
-        .get_indices(NamespaceId::ROOT, arrangement_table_name)
-        .next()
-        .cloned()
-        .ok_or_else(|| {
-            LimboError::InternalError(format!(
-                "output arrangement {arrangement_table_name} of materialized view {view_name} has no index"
-            ))
-        })?;
+    let (table, index) = operator_table_and_index(
+        schema,
+        "output arrangement",
+        arrangement_table_name,
+        view_name,
+    )?;
     // [identity.., values.., binding rowids.., mult, exact]
     let expected_columns = identity_width + input.width + extra_binding_rowid_width + 2;
     if table.columns().len() != expected_columns {
@@ -123,8 +113,6 @@ fn emit_output_arrangement(
     let output_record_start = program.alloc_registers(output.record_width());
     let output_values_start = output_record_start + output.value_start;
     let output_weight_reg = output_record_start + output.weight_column;
-    let output_record_reg = program.alloc_register();
-    let output_rowid_reg = program.alloc_register();
 
     let end_label = program.allocate_label();
     let loop_label = program.allocate_label();
@@ -297,11 +285,7 @@ fn emit_output_arrangement(
         cursor: table_cursor,
         key_reg: arrangement_rowid_reg,
         record_reg: state_record_reg,
-        flag: InsertFlags(
-            InsertFlags::REQUIRE_SEEK
-                | InsertFlags::SKIP_LAST_ROWID
-                | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT,
-        ),
+        flag: InsertFlags(InsertFlags::REQUIRE_SEEK | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT),
         table_name: arrangement_table_name.to_string(),
     });
     // New rows need a primary-key index entry; replacing an existing table
@@ -317,7 +301,7 @@ fn emit_output_arrangement(
         start_reg: to_u32(lookup_start),
         count: to_u32(identity_width + 2),
         dest_reg: to_u32(index_record_reg),
-        index_name: Some(index.name.clone()),
+        index_name: Some(index.name.as_str().to_string()),
         affinity_str: None,
     });
     program.emit_insn(Insn::IdxInsert {
@@ -387,25 +371,7 @@ fn emit_output_arrangement(
         dst_reg: output_weight_reg,
         extra_amount: 0,
     });
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(output_record_start),
-        count: to_u32(output.record_width()),
-        dest_reg: to_u32(output_record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-    program.emit_insn(Insn::NewRowid {
-        cursor: output.cursor_id,
-        rowid_reg: output_rowid_reg,
-        prev_largest_reg: 0,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: output.cursor_id,
-        key_reg: output_rowid_reg,
-        record_reg: output_record_reg,
-        flag: InsertFlags::new().is_ephemeral_table_insert(),
-        table_name: String::new(),
-    });
+    output.emit_append(program, output_record_start);
 
     program.preassign_label_to_next_insn(next_label);
     program.emit_insn(Insn::Next {

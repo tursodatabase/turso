@@ -1,0 +1,140 @@
+@database :memory:
+
+test union-char {
+    select 'r'::"char" union select 'r' order by 1
+}
+expect {
+    r
+}
+
+test union-all-char {
+    select 'r'::"char" union all select 'rx' order by 1
+}
+expect {
+    r
+    r
+}
+
+test values-char {
+    select * from (values ('r'::"char"), ('rx')) v(a) order by 1
+}
+expect {
+    r
+    r
+}
+
+test array-char {
+    select array['r'::"char", 'r']
+}
+expect {
+    {r,r}
+}
+
+test array-two-char {
+    select array['r'::"char", 'rx']
+}
+expect {
+    {r,r}
+}
+
+test case-char {
+    select case when true then 'r'::"char" else 'rx' end
+}
+expect {
+    r
+}
+
+test case-else-first-char {
+    select case when false then 'r' else 'r'::"char" end
+}
+expect {
+    r
+}
+
+test coalesce-char {
+    select coalesce(null, 'r'::"char", 'r')
+}
+expect {
+    r
+}
+
+test coalesce-literal-first-char {
+    select coalesce('rx', 'r'::"char")
+}
+expect {
+    r
+}
+
+test greatest-char {
+    select greatest('r'::"char", 'rx')
+}
+expect {
+    r
+}
+
+test least-char {
+    select least('rx', 'r'::"char")
+}
+expect {
+    r
+}
+
+test nullif-char {
+    select nullif('r'::"char", 'r')
+}
+expect {
+
+}
+
+test intersect-char {
+    select 'r'::"char" intersect select 'r' order by 1
+}
+expect {
+    r
+}
+
+test except-char {
+    select 'r'::"char" except select 'rx' order by 1
+}
+expect {
+
+}
+
+test distinct-values-char {
+    select count(*) from (select distinct a from (values ('r'::"char"), ('r'), ('rx')) v(a)) s
+}
+expect {
+    1
+}
+
+test union-char-text {
+    select 'r'::"char" union select 'r'::text order by 1
+}
+@sqlstate 42804
+expect error {
+    UNION types "char" and text cannot be matched
+}
+
+test union-char-bpchar {
+    select 'r'::"char" union select 'r'::bpchar order by 1
+}
+@sqlstate 42804
+expect error {
+    UNION types "char" and character cannot be matched
+}
+
+test union-three {
+    select 'r'::"char" union select 'p' union select 'r' order by 1
+}
+expect {
+    p
+    r
+}
+
+test union-null-char {
+    select coalesce(a::text, 'null') from (select null::"char" a union select 'r') s order by 1
+}
+expect {
+    null
+    r
+}

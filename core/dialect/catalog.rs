@@ -2,22 +2,26 @@
 //! translation writes through, and what the dialect's bytecode tells the
 //! in-memory schema once the command is stored.
 
+use crate::ast::{self, Grantee, Privilege, RoleSpec};
 use crate::{
     namespace::{NamespaceId, NamespaceRef},
-    schema::{BTreeTable, Index, Schema},
+    schema::{load::LoadStep, BTreeTable, Index, Schema},
     translate::{
         emitter::Resolver,
         schema::{
             alloc_sqlite_schema_cursor, emit_open_sqlite_schema_cursor,
             open_sqlite_schema_for_write,
         },
+        sequence::emit_disk_read_nextval,
     },
     util::renamed_automatic_index_name,
-    vdbe::{builder::ProgramBuilder, insn::Insn},
-    Connection, LimboError, Result, Value,
+    vdbe::{
+        builder::ProgramBuilder,
+        insn::{Insn, TypeText},
+    },
+    Connection, LimboError, Result, Value, MAIN_DB_ID,
 };
 use std::{cell::Cell, sync::Arc};
-use turso_parser::ast::{self, Grantee, Privilege, RoleSpec};
 
 /// Where a dialect stores the objects of a database. DDL translation
 /// creates and fills the B-trees; the catalog stores what describes them.
@@ -45,6 +49,37 @@ pub trait Catalog: Send + Sync {
     ) -> Result<()> {
         let _ = (program, ctx);
         Err(statement.not_supported())
+    }
+
+    /// Whether this catalog stores the labels of enum types and gives their
+    /// ids, as PostgreSQL gives each label the oid of its `pg_enum` row. When
+    /// it does, a label in a statement has no id, and the statement calls
+    /// [`Catalog::emit_enum_labels`] while it runs.
+    fn provides_enum_label_ids(&self) -> bool {
+        false
+    }
+
+    /// Emits the bytecode that stores what `change` does to the labels of the
+    /// enum type `type_name`, in the transaction of the statement. It returns
+    /// the registers that hold the ids of the labels that `change` creates,
+    /// in the order of the labels. No id is ever given twice in one database.
+    fn emit_enum_labels(
+        &self,
+        program: &mut ProgramBuilder,
+        ctx: &CmdContext<'_>,
+        type_name: &str,
+        change: EnumLabelChange<'_>,
+    ) -> Result<Vec<usize>> {
+        let _ = (program, ctx, type_name, change);
+        Err(LimboError::InternalError(
+            "this catalog does not store the labels of enum types".to_string(),
+        ))
+    }
+
+    /// Steps that read this catalog's own tables while a schema is loaded.
+    /// The loader runs them after its own steps, at open and at reload.
+    fn load_steps(&self) -> Vec<Box<dyn LoadStep>> {
+        Vec::new()
     }
 }
 
@@ -80,6 +115,43 @@ impl<'a> CmdContext<'a> {
             sqlite_schema_cursor: Cell::new(SqliteSchemaCursor::Unallocated),
             sqlite_schema_rowid_reg: Cell::new(None),
         }
+    }
+
+    /// Emits the bytecode that takes the next value of the sequence `name`
+    /// of `namespace` in the main database, and returns the register that
+    /// holds the value.
+    ///
+    /// Under MVCC a statement that changes the schema makes its transaction
+    /// exclusive when it opens `sqlite_schema`, and that fails if another
+    /// transaction committed after this one began. The sequence commits a
+    /// transaction of its own when the outer one is not exclusive. So the
+    /// cursor of `sqlite_schema` is opened first: the outer transaction is
+    /// then exclusive, and the value is written in it. A rollback of that
+    /// transaction gives the value back, which is safe because no other
+    /// transaction can take a value in the meantime.
+    pub fn emit_sequence_nextval(
+        &self,
+        program: &mut ProgramBuilder,
+        namespace: NamespaceId,
+        name: &str,
+    ) -> Result<usize> {
+        let sequence = self.schema.get_sequence(namespace, name).ok_or_else(|| {
+            LimboError::InternalError(format!("the database has no sequence \"{name}\""))
+        })?;
+        self.sqlite_schema_cursor(program);
+        let value_reg = program.alloc_register();
+        emit_disk_read_nextval(
+            program,
+            self.resolver,
+            NamespaceRef {
+                database_id: MAIN_DB_ID,
+                id: namespace,
+            },
+            name,
+            sequence,
+            value_reg,
+        )?;
+        Ok(value_reg)
     }
 
     /// The statement's cursor for writing `sqlite_schema` of the database
@@ -171,10 +243,23 @@ pub enum CatalogCmd<'a> {
     AlterColumn(AlterColumn<'a>),
     AddColumn(AddColumn<'a>),
     DropColumn(DropColumn<'a>),
+    CreateTrigger(CreateTrigger<'a>),
+    DropTrigger(DropTrigger<'a>),
+    CreateVirtualTable(CreateVirtualTable<'a>),
+    CreateType(CreateType<'a>),
+    /// `ALTER TYPE` of an enum type stores the type again with its new
+    /// labels. The labels themselves are not dropped.
+    ReplaceType(CreateType<'a>),
+    DropType(DropType<'a>),
+    CreateSchema(CreateSchema<'a>),
+    DropSchema(DropSchema<'a>),
 }
 
 /// A new table. The statement has already emitted the creation of its
-/// B-tree and of the B-trees of its automatic indexes.
+/// B-tree and of the B-trees of its automatic indexes. `table` is the table
+/// that the statement creates, as the schema will hold it after loading it,
+/// with two differences: it has no root page yet, and its name still has the
+/// prefix of its namespace. Use `name` for the table's name.
 #[derive(Debug, Clone, Copy)]
 pub struct CreateTable<'a> {
     pub namespace: NamespaceId,
@@ -183,6 +268,7 @@ pub struct CreateTable<'a> {
     pub temporary: bool,
     pub if_not_exists: bool,
     pub body: &'a ast::CreateTableBody,
+    pub table: &'a BTreeTable,
     pub text: TableText<'a>,
     pub root_reg: usize,
     pub automatic_indexes: &'a [AutomaticIndex],
@@ -232,6 +318,9 @@ pub struct CreateIndex<'a> {
     pub written_name: &'a ast::Name,
     pub table: &'a str,
     pub written_table: &'a ast::Name,
+    /// The name of the table as its CREATE statement wrote it. The row of
+    /// the index stores it in tbl_name, as in SQLite.
+    pub declared_table: &'a str,
     pub statement: &'a ast::Stmt,
     pub root_reg: usize,
 }
@@ -326,7 +415,7 @@ impl<'a> RenameTable<'a> {
     pub fn renamed_automatic_indexes(&self) -> impl Iterator<Item = (&'a str, String)> + '_ {
         self.indexes.iter().filter_map(|index| {
             let new_name = renamed_automatic_index_name(
-                &index.name,
+                index.name.as_str(),
                 self.stored_old_name,
                 self.stored_new_name,
             )?;
@@ -401,6 +490,74 @@ pub struct DropColumn<'a> {
     pub name: &'a str,
     pub table: &'a BTreeTable,
     pub statement: &'a str,
+}
+
+/// A new trigger on `table`. A trigger of the temp database can be on a
+/// table of another database, so the table comes with its own database.
+/// `name` and `table` are the names as the statement wrote them.
+#[derive(Debug, Clone, Copy)]
+pub struct CreateTrigger<'a> {
+    pub namespace: NamespaceId,
+    pub name: &'a str,
+    pub table_namespace: NamespaceRef,
+    pub table: &'a str,
+    pub sql: &'a str,
+}
+
+/// A trigger that the statement drops.
+#[derive(Debug, Clone, Copy)]
+pub struct DropTrigger<'a> {
+    pub namespace: NamespaceId,
+    pub name: &'a str,
+}
+
+/// A new virtual table of the main database. It has no B-tree: its module
+/// stores it.
+#[derive(Debug, Clone, Copy)]
+pub struct CreateVirtualTable<'a> {
+    pub name: &'a str,
+    pub sql: &'a str,
+}
+
+/// A new custom type or domain of the main database. `sql` is the
+/// statement that creates it, as the engine stores it.
+#[derive(Debug, Clone, Copy)]
+pub struct CreateType<'a> {
+    pub name: &'a str,
+    pub sql: &'a TypeText,
+}
+
+/// What a statement does to the labels of an enum type.
+#[derive(Debug, Clone, Copy)]
+pub enum EnumLabelChange<'a> {
+    /// `CREATE TYPE`: these labels, in this order.
+    Create { labels: &'a [&'a str] },
+    /// `ALTER TYPE ... ADD VALUE`: `label` at `position` of the labels that
+    /// the type has afterwards, counting from 0.
+    Add { label: &'a str, position: usize },
+    /// `ALTER TYPE ... RENAME VALUE`.
+    Rename { from: &'a str, to: &'a str },
+}
+
+/// A custom type or domain that the statement drops.
+#[derive(Debug, Clone, Copy)]
+pub struct DropType<'a> {
+    pub name: &'a str,
+}
+
+/// A new namespace of the main database, with the id that it gets.
+#[derive(Debug, Clone, Copy)]
+pub struct CreateSchema<'a> {
+    pub id: NamespaceId,
+    pub name: &'a str,
+}
+
+/// A namespace that the statement drops. The statement has dropped its
+/// objects already.
+#[derive(Debug, Clone, Copy)]
+pub struct DropSchema<'a> {
+    pub id: NamespaceId,
+    pub name: &'a str,
 }
 
 /// A statement about roles, ownership, privileges or row-level security.

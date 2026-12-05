@@ -15,6 +15,7 @@ cargo fmt
 cargo clippy --workspace --all-features --all-targets -- --deny=warnings
 make -C sqlite/conformance run-rust ARGS='--snapshot-filter __never__'   # runs the .sqltest tests
 scripts/diff.sh "SQL"   # runs the SQL in sqlite3 and in tursodb and prints PASS, or FAIL with a diff
+scripts/new-definitions.sh   # lists the functions and types that the branch adds or removes
 ```
 
 `scripts/diff.sh` exits with status 0 when it prints FAIL too. Read its output to see
@@ -35,17 +36,39 @@ A release build takes several times longer than a debug build and doubles the si
   .sqltest test.
 - Databases and sidecar files that older Turso versions wrote open in newer versions,
   except for files written by features listed in `docs/sql-reference/experimental-features.mdx`.
+- The PostgreSQL frontend and all PostgreSQL-specific code have no backward-compatibility
+  guarantee. A change can break databases, catalog tables, SQL behavior or APIs that only
+  the PostgreSQL frontend uses. Do not add migration code or compatibility shims for them,
+  and do not report such breaks as problems in reviews.
 - If a change alters SQL or CLI behavior that users can see, update the matching page in
   `docs/sql-reference/` in the same commit.
 - `bindings/rust` and `serverless/rust` have the same public API. When you change the API
   of one, make the same change to the other in the same commit.
 - When behavior differs between the SQLite frontend and the PostgreSQL frontend, add a
   method to the `Dialect` trait in `core/dialect/`. The default implementation
-  matches SQLite. `PostgresDialect` overrides it.
+  matches SQLite. `PostgresDialect` overrides it. A method that accepts or refuses a
+  statement goes in the `DialectChecks` trait instead and returns `Result<()>`, not a
+  `bool`. `DialectChecks` has no defaults, so each dialect decides each check.
+  `scripts/lint/run.sh` refuses a default in `DialectChecks` and a `Dialect` default
+  that only returns `Ok(())`. It cannot see a check written as a `bool`. The role and
+  privilege methods of `Dialect` are older and still have defaults; do not copy them.
 - Put PostgreSQL code in `postgres/`.
 - If the PostgreSQL frontend cannot execute a statement exactly as PostgreSQL does,
   return an error with SQLSTATE 0A000 (feature_not_supported).
+- When code hand-codes a PostgreSQL rule because Turso lacks the PostgreSQL facility
+  that holds it, put a `FIXME(pg-<facility>):` comment at the place that decides.
+  The comment says which rule the code hand-codes and what would replace it.
+  `FIXME(pg-catalog)` marks code that a lookup in pg_type, pg_cast, pg_proc or
+  pg_operator, or an expression tree that carries PostgreSQL types, would replace.
+  For a different missing facility, reuse a tag from `rg 'FIXME\(pg-'` or start a
+  new one, such as `FIXME(pg-search-path)`. Check each PostgreSQL fact in the
+  comment against PostgreSQL itself, for example with a catalog query.
 - For an impossible state, use an assertion.
+- When a function has a precondition, a postcondition or an invariant that a comment
+  states, write it as a spec with `#[turso_macros::spec(requires: .., ensures: ..)]`.
+  Specs run only with `RUSTFLAGS="--cfg anodized_panic --cfg anodized_discard_specs"`.
+  A spec must not change state. Put `#[cfg(anodized_panic)]` on a helper that only specs
+  call.
 - Index inserts, deletes and conflict resolution happen in the same order as in SQLite.
   Compare the `EXPLAIN` output of both.
 - A new third-party dependency gets its license file in `licenses/` and an entry in
@@ -56,9 +79,15 @@ A release build takes several times longer than a debug build and doubles the si
 
 ## Writing code and text
 
-- Use literal words instead of metaphors. Write "a statement that needs a table", not
-  "a bootstrap-safe statement".
+- In comments, documentation, and PRs, use simple English (ASD-STE100 without the dictionary).
+- If a rule can be checked on the syntax tree, write an ast-grep rule in `scripts/lint/rules/`
+  instead of a rule in this file. Put shared matchers in `scripts/lint/utils/`. Use dylint only
+  when the rule needs type information. Run the rules with `scripts/lint/run.sh`.
 - In a file, place each function below the functions that call it.
+- Before you open a pull request, run `scripts/new-definitions.sh`. For each new
+  definition, search for an existing function or type that does the same job, and use it
+  instead. Inline a new function that has one caller if its name does not make the
+  caller easier to read.
 - A comment explains why the code does something. A comment on a function or field
   describes that function or field.
 
@@ -69,13 +98,19 @@ imperative mood, with no period at the end. Example:
 `core/mvcc: preserve B-tree cleanup markers in commit logs`.
 In the commit body, explain why the change is needed.
 
-Split a pull request into several commits, one commit per logical step.
-
-A pull request description leaves out the test plan, the names of added tests and test
-counts. CI shows them.
+Split a pull request into several commits, one commit per logical step. If the PR hasn't been reviewed by a human
+yet, amend or rebase your commits to keep a clear history.
 
 In GitHub Actions (`.github/workflows/claude.yml`) a run has a turn limit. Push work in
 progress so that another run can continue it.
 
 Topic guides are in `.claude/skills/<name>/SKILL.md`: testing, debugging, async-io-model,
 transaction-correctness, mvcc, yield-injections, cdc, differential-fuzzer, memory-benchmark.
+
+A PR description has the four sections of `.github/pull_request_template.md`: Background, Problem,
+Solution and Results. Read the comment at the top of the template before you write the description. The
+comment says what each section contains. Do not copy the comment into the description. When addressing
+PR comments, indicate clearly in a footer that you're an agent.
+
+Address comments from Autofixer, our review bot, and iterate with it. Often, maintainers will only
+consider a PR once Autofixer is happy with it.

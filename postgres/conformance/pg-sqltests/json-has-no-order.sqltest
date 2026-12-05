@@ -1,0 +1,31 @@
+# json has no ordering operator, so a json column cannot be sorted or indexed.
+
+@database :memory:
+
+test json-column-cannot-be-sorted {
+    CREATE TABLE docs (id integer PRIMARY KEY, body json);
+    INSERT INTO docs VALUES (1, '{"a":1}');
+    SELECT body FROM docs ORDER BY body;
+}
+expect error {}
+
+test json-column-cannot-be-indexed {
+    CREATE TABLE docs (id integer PRIMARY KEY, body json);
+    CREATE INDEX docs_body ON docs (body);
+}
+expect error {}
+
+test column-of-a-domain-over-json-cannot-be-sorted {
+    CREATE DOMAIN json_doc AS json;
+    CREATE TABLE docs (id integer PRIMARY KEY, body json_doc);
+    INSERT INTO docs VALUES (1, '{"a":1}');
+    SELECT body FROM docs ORDER BY body;
+}
+expect error {}
+
+test column-of-a-domain-over-json-cannot-be-indexed {
+    CREATE DOMAIN json_doc AS json;
+    CREATE TABLE docs (id integer PRIMARY KEY, body json_doc);
+    CREATE INDEX docs_body ON docs (body);
+}
+expect error {}

@@ -69,6 +69,31 @@ pub fn sqlstate_error(
     }))
 }
 
+/// PostgreSQL's `feature_not_supported` error, reading "`what` is not
+/// supported".
+pub fn not_supported(what: impl std::fmt::Display) -> LimboError {
+    sqlstate_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        format!("{what} is not supported"),
+        None,
+    )
+}
+
+/// Like `sqlstate_error`, with the HINT `hint`: how to get the same result in
+/// a way that tursopg supports.
+pub fn sqlstate_error_with_hint(
+    sqlstate: &'static str,
+    message: impl Into<String>,
+    hint: impl Into<String>,
+) -> LimboError {
+    LimboError::Dialect(Box::new(DialectError {
+        code: sqlstate,
+        message: message.into(),
+        detail: None,
+        hint: Some(hint.into()),
+    }))
+}
+
 const DROP_CASCADE_HINT: &str = "Use DROP ... CASCADE to drop the dependent objects too.";
 
 /// The error of a DROP of several objects that `error` refused because other
@@ -85,8 +110,6 @@ pub fn several_dropped_objects_have_dependents(error: LimboError) -> LimboError 
     }))
 }
 
-/// The engine error for SQL that `turso_pg_parser::parse` refuses, which
-/// keeps the SQLSTATE that the parser gave it.
 /// The error of a DROP that names a relation of another kind than the one
 /// it drops, with the DROP statement that removes that kind.
 pub fn wrong_relation_kind(name: &str, expected_kind: &str, kind: &str) -> LimboError {
@@ -101,11 +124,20 @@ pub fn wrong_relation_kind(name: &str, expected_kind: &str, kind: &str) -> Limbo
     }))
 }
 
+/// The engine error for SQL that `turso_pg_parser` refuses, which keeps the
+/// SQLSTATE and the HINT that the parser gave it.
 pub fn sql_parse_error(error: turso_pg_parser::ParseError) -> LimboError {
     match error {
-        turso_pg_parser::ParseError::Sqlstate { sqlstate, message } => {
-            sqlstate_error(sqlstate, message, None)
-        }
+        turso_pg_parser::ParseError::Sqlstate {
+            sqlstate,
+            message,
+            hint,
+        } => LimboError::Dialect(Box::new(DialectError {
+            code: sqlstate,
+            message,
+            detail: None,
+            hint,
+        })),
         other => LimboError::ParseError(other.to_string()),
     }
 }
@@ -164,6 +196,13 @@ impl From<&LimboError> for ErrorReport {
             );
             report.detail = Some(refusal.dependents.join("\n"));
             report.hint = Some(DROP_CASCADE_HINT.into());
+        }
+        if let LimboError::InvalidEnumLabel(invalid) = error {
+            report.message = format!(
+                "invalid input value for enum {}: \"{}\"",
+                turso_pg_parser::quote_identifier(&invalid.type_name),
+                invalid.label
+            );
         }
         if let LimboError::PermissionDenied(denial) = error {
             report.message = permission_denied_message(denial);
@@ -293,15 +332,24 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
             }
         },
         LimboError::ForeignKeyConstraint(_) => SQLSTATE_FK_VIOLATION,
+        LimboError::Constraint(msg) if msg.starts_with("invalid input for type boolean") => {
+            SQLSTATE_INVALID_TEXT_REPRESENTATION
+        }
         LimboError::Constraint(_) => SQLSTATE_INTEGRITY_CONSTRAINT_VIOLATION,
         LimboError::LexerError(_) => SQLSTATE_SYNTAX_ERROR,
         LimboError::ParseError(msg) => parse_error_sqlstate(msg),
+        LimboError::UndefinedColumn(_) => SQLSTATE_UNDEFINED_COLUMN,
         LimboError::SqlError(msg) => sql_error_sqlstate(msg),
         LimboError::PlanningError(_) => SQLSTATE_SYNTAX_OR_ACCESS_VIOLATION,
         LimboError::DivisionByZero => SQLSTATE_DIVISION_BY_ZERO,
-        LimboError::InvalidTextRepresentation(_) => SQLSTATE_INVALID_TEXT_REPRESENTATION,
-        LimboError::IntegerOverflow => SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+        LimboError::InvalidTextRepresentation(_) | LimboError::InvalidEnumLabel(_) => {
+            SQLSTATE_INVALID_TEXT_REPRESENTATION
+        }
+        LimboError::IntegerOverflow | LimboError::NumberOutOfRange(_) => {
+            SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE
+        }
         LimboError::TooBig => SQLSTATE_STRING_DATA_RIGHT_TRUNCATION,
+        LimboError::ArrayBoundTooLarge { .. } => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
         LimboError::InvalidDate(_)
         | LimboError::InvalidTime(_)
         | LimboError::InvalidModifier(_) => SQLSTATE_INVALID_DATETIME_FORMAT,
@@ -312,9 +360,9 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
             SQLSTATE_INVALID_TEXT_REPRESENTATION
         }
         LimboError::NullValue => SQLSTATE_NULL_VALUE_NOT_ALLOWED,
-        LimboError::InvalidColumnType | LimboError::InvalidBlobSize(_) => {
-            SQLSTATE_DATATYPE_MISMATCH
-        }
+        LimboError::InvalidColumnType
+        | LimboError::InvalidBlobSize(_)
+        | LimboError::DatatypeMismatch => SQLSTATE_DATATYPE_MISMATCH,
         LimboError::SequenceExhausted { .. } => SQLSTATE_SEQUENCE_LIMIT_EXCEEDED,
         LimboError::TxError(msg) => tx_error_sqlstate(msg),
         LimboError::NoActiveTransaction { .. } => SQLSTATE_NO_ACTIVE_SQL_TRANSACTION,
@@ -339,6 +387,10 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::Dialect(error) => error.code,
         LimboError::PermissionDenied(_) => SQLSTATE_INSUFFICIENT_PRIVILEGE,
         LimboError::DependentObjects(_) => SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
+        LimboError::UndefinedObject { .. } => SQLSTATE_UNDEFINED_OBJECT,
+        LimboError::WrongObjectType(_) | LimboError::InvalidFunctionType { .. } => {
+            SQLSTATE_WRONG_OBJECT_TYPE
+        }
         _ => SQLSTATE_INTERNAL_ERROR,
     }
 }
@@ -352,8 +404,22 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
 /// example a table named "no such table". A role is not a relation, so a
 /// duplicate role has its own SQLSTATE.
 fn parse_error_sqlstate(msg: &str) -> &'static str {
-    if (msg.starts_with("cannot drop column") && msg.contains(": referenced in VIEW "))
+    if msg.starts_with("enum label \"") && msg.ends_with("\" already exists") {
+        SQLSTATE_DUPLICATE_OBJECT
+    } else if msg.starts_with('"') && msg.ends_with("\" is not an existing enum label") {
+        SQLSTATE_INVALID_PARAMETER_VALUE
+    } else if msg.starts_with("type ") && msg.ends_with(" is not an enum") {
+        SQLSTATE_WRONG_OBJECT_TYPE
+    } else if msg.starts_with("no such type: ") {
+        SQLSTATE_UNDEFINED_OBJECT
+    } else if msg.starts_with("cannot rename value ")
+        || msg.starts_with("cannot index an expression of enum type ")
+        || msg.contains(" cannot be a key: the elements of an array of an enum type")
+    {
+        SQLSTATE_FEATURE_NOT_SUPPORTED
+    } else if (msg.starts_with("cannot drop column") && msg.contains(": referenced in VIEW "))
         || msg.starts_with("cannot drop type")
+        || msg.starts_with("cannot drop built-in type: ")
         || (msg.starts_with("cannot change column \"") && msg.contains("\" because policy \""))
         || (msg.starts_with("error in table ")
             && msg.contains(" after drop column: no such column"))
@@ -374,12 +440,30 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         || msg.starts_with("no such view")
         || msg.contains("table not found")
         || msg.starts_with("no such object")
+        || (msg.starts_with("table ") && msg.contains(" is not in FROM clause"))
     {
         SQLSTATE_UNDEFINED_TABLE
-    } else if msg.contains("no such column") || msg.contains("column not found") {
+    } else if msg.contains("no such column")
+        || msg.contains("column not found")
+        || msg.starts_with("cannot join using column ")
+    {
         SQLSTATE_UNDEFINED_COLUMN
     } else if msg.contains("no such function") || msg.contains("no such window") {
         SQLSTATE_UNDEFINED_FUNCTION
+    } else if msg.starts_with("cannot cast type ") {
+        SQLSTATE_CANNOT_COERCE
+    } else if msg == turso_core::GENERATION_EXPRESSION_NOT_IMMUTABLE
+        || msg == turso_core::INDEX_EXPRESSION_NOT_IMMUTABLE
+        || msg == turso_core::INDEX_PREDICATE_NOT_IMMUTABLE
+    {
+        // FIXME(pg-catalog): HACK. Raised for a timestamp compared with a timestamptz in a
+        // schema expression; delete together with timestamp_compared_with_timestamptz.
+        SQLSTATE_INVALID_OBJECT_DEFINITION
+    } else if msg.starts_with("cannot compare type ") {
+        // tursopg refuses comparisons that PostgreSQL may run, and it does not know
+        // which ones. PostgreSQL itself reports 42883 for some of these, so this
+        // code differs from 42883 only where PostgreSQL also refuses.
+        SQLSTATE_FEATURE_NOT_SUPPORTED
     } else if msg.contains("already exists") {
         SQLSTATE_DUPLICATE_TABLE
     } else if msg.starts_with("ambiguous column name") || msg.ends_with("\" is ambiguous") {
@@ -404,15 +488,11 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         && msg.ends_with("\" does not exist")
     {
         SQLSTATE_UNDEFINED_TABLE
-    } else if msg.starts_with("role \"") && msg.ends_with("\" does not exist") {
-        SQLSTATE_UNDEFINED_OBJECT
     } else if msg.starts_with('"')
         && (msg.contains("\" is not a") || msg.ends_with("\" is an index"))
     {
         SQLSTATE_WRONG_OBJECT_TYPE
-    } else if msg.starts_with("cannot change owner of sequence \"")
-        || msg.starts_with("cannot change ownership of identity sequence")
-    {
+    } else if msg.starts_with("cannot change ownership of identity sequence") {
         SQLSTATE_FEATURE_NOT_SUPPORTED
     } else if msg.starts_with("column \"") && msg.ends_with("\" does not exist") {
         SQLSTATE_UNDEFINED_COLUMN
@@ -426,9 +506,7 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         SQLSTATE_FEATURE_NOT_SUPPORTED
     } else if msg == "sequence must have same owner as table it is linked to" {
         SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE
-    } else if (msg.starts_with("schema \"") && msg.ends_with("\" does not exist"))
-        || msg == "no schema has been selected to create in"
-    {
+    } else if msg == "no schema has been selected to create in" {
         SQLSTATE_INVALID_SCHEMA_NAME
     } else if msg.contains("query_only mode") {
         SQLSTATE_READ_ONLY_SQL_TRANSACTION
@@ -494,13 +572,7 @@ fn sql_error_sqlstate(msg: &str) -> &'static str {
 /// The SQLSTATE of a RAISE. The translator and the types of the engine check
 /// values with RAISE, and PostgreSQL gives these checks their own SQLSTATE.
 fn raise_sqlstate(msg: &str) -> &'static str {
-    if msg.starts_with("invalid input value for enum ") {
-        SQLSTATE_INVALID_TEXT_REPRESENTATION
-    } else if msg == "integer out of range for smallint" {
-        SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE
-    } else if msg == "value too long for varchar" {
-        SQLSTATE_STRING_DATA_RIGHT_TRUNCATION
-    } else if msg.starts_with("cannot call ") || msg.ends_with(" must be an array of objects") {
+    if msg.starts_with("cannot call ") || msg.ends_with(" must be an array of objects") {
         SQLSTATE_INVALID_PARAMETER_VALUE
     } else {
         SQLSTATE_RAISE_EXCEPTION
@@ -590,6 +662,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parser_hint_reaches_the_error_report() {
+        let error = sql_parse_error(turso_pg_parser::ParseError::Sqlstate {
+            sqlstate: SQLSTATE_FEATURE_NOT_SUPPORTED,
+            message: "x is not supported".into(),
+            hint: Some("Use y.".into()),
+        });
+        let report = ErrorReport::from(&error);
+        assert_eq!(report.sqlstate, SQLSTATE_FEATURE_NOT_SUPPORTED);
+        assert_eq!(report.message, "x is not supported");
+        assert_eq!(report.hint.as_deref(), Some("Use y."));
+    }
+
+    #[test]
     fn sqlstate_covers_errors_that_sql_alone_cannot_trigger() {
         for (e, code) in [
             (LimboError::Interrupt, SQLSTATE_QUERY_CANCELED),
@@ -630,6 +715,14 @@ mod tests {
                 SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
             ),
             (
+                LimboError::NumberOutOfRange("x".to_string()),
+                SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+            ),
+            (
+                LimboError::UndefinedColumn("c".to_string()),
+                SQLSTATE_UNDEFINED_COLUMN,
+            ),
+            (
                 LimboError::ForeignKeyConstraint("fk".to_string()),
                 SQLSTATE_FK_VIOLATION,
             ),
@@ -651,7 +744,15 @@ mod tests {
         for (msg, code) in [
             ("no such table: t", SQLSTATE_UNDEFINED_TABLE),
             ("no such view: v", SQLSTATE_UNDEFINED_TABLE),
+            (
+                "table t is not in FROM clause — cross-database column references require the table to be explicitly joined",
+                SQLSTATE_UNDEFINED_TABLE,
+            ),
             ("no such column: c", SQLSTATE_UNDEFINED_COLUMN),
+            (
+                "cannot join using column c - column not present in both tables",
+                SQLSTATE_UNDEFINED_COLUMN,
+            ),
             ("no such function: f", SQLSTATE_UNDEFINED_FUNCTION),
             ("table t already exists", SQLSTATE_DUPLICATE_TABLE),
             ("relation \"t\" already exists", SQLSTATE_DUPLICATE_TABLE),
@@ -697,7 +798,7 @@ mod tests {
             ("\"t\" is not an index", SQLSTATE_WRONG_OBJECT_TYPE),
             ("\"t_x\" is an index", SQLSTATE_WRONG_OBJECT_TYPE),
             (
-                "cannot change owner of sequence \"s\"",
+                "cannot change ownership of identity sequence",
                 SQLSTATE_FEATURE_NOT_SUPPORTED,
             ),
             (
@@ -758,7 +859,6 @@ mod tests {
                 SQLSTATE_GENERATED_ALWAYS,
             ),
             ("sequence \"s.q\" does not exist", SQLSTATE_UNDEFINED_TABLE),
-            ("schema \"s\" does not exist", SQLSTATE_INVALID_SCHEMA_NAME),
             (
                 "no schema has been selected to create in",
                 SQLSTATE_INVALID_SCHEMA_NAME,

@@ -44,6 +44,7 @@ create_exception!(turso, DatabaseFull, PyException, "database is full");
 create_exception!(turso, NotAdb, PyException, "not a database`");
 create_exception!(turso, Corrupt, PyException, "database corrupted");
 create_exception!(turso, IoError, PyException, "I/O error");
+create_exception!(turso, Mismatch, PyException, "datatype mismatch");
 
 pub(crate) fn turso_error_to_py_err(err: TursoError) -> PyErr {
     match err {
@@ -58,6 +59,7 @@ pub(crate) fn turso_error_to_py_err(err: TursoError) -> PyErr {
         rsapi::TursoError::NotAdb(message) => NotAdb::new_err(message),
         rsapi::TursoError::Corrupt(message) => Corrupt::new_err(message),
         rsapi::TursoError::IoError(kind, op) => IoError::new_err(format!("{op}: {kind:?}")),
+        rsapi::TursoError::Mismatch(message) => Mismatch::new_err(message),
     }
 }
 

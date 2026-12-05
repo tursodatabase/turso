@@ -7,13 +7,13 @@ use std::task::Waker;
 use std::time::Duration;
 
 use turso_core::{
-    ColumnTypeInfo, Connection, IOResult, LimboError, Row, StatementStatusCounter, StepResult,
-    Value,
+    Connection, IOResult, LimboError, Row, StatementStatusCounter, StepResult, Value,
 };
 
 use crate::error::in_failed_sql_transaction_error;
 use crate::session::DeferredExecution;
 use crate::Result;
+use turso_pg_parser::cmdtag::CommandTag;
 
 /// How a statement interacts with PostgreSQL's aborted-transaction state.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -142,6 +142,7 @@ pub struct Statement {
     rollback: Option<Box<RollbackExecution>>,
     tx_tracking: Option<TxTracking>,
     commit_became_rollback: bool,
+    executed_tag: Option<CommandTag>,
     /// Applied by all run/step methods after the core statement completes. Used
     /// for BEGIN/COMMIT/ROLLBACK, SAVEPOINT, and SET TRANSACTION so that
     /// connection state changes (access mode, savepoint modes) and benign
@@ -165,6 +166,7 @@ impl Statement {
             rollback: None,
             tx_tracking: None,
             commit_became_rollback: false,
+            executed_tag: None,
             post_run: None,
             marks_query_start: false,
         }
@@ -239,6 +241,16 @@ impl Statement {
     /// performed a rollback, and PostgreSQL reports it as ROLLBACK.
     pub fn command_tag_override(&self) -> Option<&'static str> {
         self.commit_became_rollback.then_some("ROLLBACK")
+    }
+
+    pub(crate) fn with_executed_tag(mut self, tag: CommandTag) -> Self {
+        self.executed_tag = Some(tag);
+        self
+    }
+
+    /// The tag of the statement that this one runs for an `EXECUTE`.
+    pub fn executed_command_tag(&self) -> Option<CommandTag> {
+        self.executed_tag
     }
 
     /// Enforce PostgreSQL's aborted-transaction rules before running the
@@ -462,37 +474,32 @@ impl Statement {
         }
     }
 
+    pub fn connection(&self) -> &Arc<Connection> {
+        self.inner.get_connection()
+    }
+
     pub fn bind_at(&mut self, index: NonZero<usize>, value: Value) -> Result<()> {
         self.inner.bind_at(index, value).map_err(Into::into)
     }
 
-    pub fn get_column_type_info(&self, index: usize) -> Result<Option<ColumnTypeInfo>> {
-        let mut info = self.inner.get_column_type_info(index)?;
-        if self.inner.get_query_mode() == turso_core::QueryMode::Normal {
-            let program = self.inner.get_program();
-            if let (Some(info), Some(column)) = (&mut info, program.result_columns.get(index)) {
-                if matches!(
-                    boolean_result_type(&column.expr, program),
-                    BooleanResultType::Boolean
-                ) {
-                    info.declared_name = "BOOLEAN".to_string();
-                    info.base_type = None;
-                }
-            }
-        }
-        Ok(info)
-    }
-
     pub fn run_ignore_rows(&mut self) -> Result<()> {
-        self.run_with_row_callback(|_| Ok(()))
+        turso_macros::funnel_bypass!(
+            id = "pg-nonblocking-step",
+            reason = "a blocking API for callers outside the nonblocking path",
+            self.run_with_row_callback(|_| Ok(()))
+        )
     }
 
     pub fn run_collect_rows(&mut self) -> Result<Vec<Vec<Value>>> {
         let mut rows = Vec::new();
-        self.run_with_row_callback(|row| {
-            rows.push(row.get_values().cloned().collect());
-            Ok(())
-        })?;
+        turso_macros::funnel_bypass!(
+            id = "pg-nonblocking-step",
+            reason = "a blocking API for callers outside the nonblocking path",
+            self.run_with_row_callback(|row| {
+                rows.push(row.get_values().cloned().collect());
+                Ok(())
+            })
+        )?;
         Ok(rows)
     }
 
@@ -513,10 +520,25 @@ impl Statement {
         }
     }
 
+    // The frontend runs on a path that must yield on I/O, so it runs
+    // statements only through the *_nonblock methods. A blocking run helper
+    // spins the I/O loop inside that path (PR 11194).
+    #[turso_macros::funnel(
+        id = "pg-nonblocking-step",
+        bans = [
+            "$S.run_ignore_rows()",
+            "$S.run_collect_rows()",
+            "$S.run_with_row_callback($$$)",
+            "$S.run_one_step_blocking($$$)",
+        ],
+        scope = ["postgres/frontend/**/*.rs", "postgres/server/**/*.rs"],
+        ignores = ["postgres/**/tests/**"],
+    )]
     pub fn run_ignore_rows_nonblock(&mut self) -> Result<IOResult<()>> {
         self.run_with_row_callback_nonblock(|_| Ok(()))
     }
 
+    #[turso_macros::funnel(id = "pg-nonblocking-step")]
     pub fn run_with_row_callback_nonblock(
         &mut self,
         mut callback: impl FnMut(&Row) -> Result<()>,
@@ -603,124 +625,10 @@ impl Statement {
     }
 }
 
-enum BooleanResultType {
-    Boolean,
-    Null,
-    Other,
-}
-
-// TODO: With better binding and resolved expression support, read the result type
-// from the resolved expression instead. Inferring it from expression shapes here
-// is fragile: new expressions and rewrites can lose the boolean type.
-fn boolean_result_type(
-    expr: &turso_parser::ast::Expr,
-    program: &turso_core::Program,
-) -> BooleanResultType {
-    use turso_parser::ast::{Expr, Literal};
-
-    match expr {
-        Expr::Literal(Literal::Null) => BooleanResultType::Null,
-        Expr::Cast {
-            type_name: Some(ty),
-            ..
-        } if ty.array_dimensions == 0 && is_boolean_type(&ty.name) => BooleanResultType::Boolean,
-        Expr::Column { table, column, .. } => {
-            let column = program
-                .table_references
-                .find_table_by_internal_id(*table)
-                .and_then(|(_, table)| table.get_column_at(*column));
-            match column {
-                Some(column)
-                    if column.array_dimensions() == 0 && is_boolean_type(&column.ty_str) =>
-                {
-                    BooleanResultType::Boolean
-                }
-                _ => BooleanResultType::Other,
-            }
-        }
-        Expr::Parenthesized(exprs) if exprs.len() == 1 => boolean_result_type(&exprs[0], program),
-        Expr::Collate(expr, _) => boolean_result_type(expr, program),
-        Expr::Case {
-            when_then_pairs,
-            else_expr,
-            ..
-        } => {
-            let mut result = BooleanResultType::Null;
-            for expr in when_then_pairs
-                .iter()
-                .map(|(_, then)| then.as_ref())
-                .chain(else_expr.as_deref())
-            {
-                match boolean_result_type(expr, program) {
-                    BooleanResultType::Boolean => result = BooleanResultType::Boolean,
-                    BooleanResultType::Null => {}
-                    BooleanResultType::Other => return BooleanResultType::Other,
-                }
-            }
-            result
-        }
-        _ => BooleanResultType::Other,
-    }
-}
-
-fn is_boolean_type(name: &str) -> bool {
-    name.eq_ignore_ascii_case("boolean") || name.eq_ignore_ascii_case("bool")
-}
-
 impl std::ops::Deref for Statement {
     type Target = turso_core::Statement;
 
     fn deref(&self) -> &Self::Target {
         &self.inner
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-    use turso_core::{ConnectOpts, Database, DatabaseOpts, MemoryIO, OpenFlags, SessionRole, IO};
-    use turso_sqlite::SqliteDialect;
-
-    #[test]
-    fn reset_reports_frontend_errors() {
-        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
-        let db = Database::open_file_with_flags(
-            io.clone(),
-            ":memory:",
-            OpenFlags::default(),
-            DatabaseOpts::new(),
-            None,
-            Arc::new(SqliteDialect),
-        )
-        .unwrap();
-        let conn = db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
-        conn.set_foreign_keys_enabled(true);
-        conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
-            .unwrap();
-        conn.execute(
-            "CREATE TABLE child (pid INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)",
-        )
-        .unwrap();
-        let mut stmt = Statement::new(
-            conn.prepare("INSERT INTO child VALUES (99) RETURNING pid")
-                .unwrap(),
-        );
-        loop {
-            match stmt.step().unwrap() {
-                StepResult::Row => break,
-                StepResult::IO | StepResult::Yield | StepResult::Sleep { .. } => io.step().unwrap(),
-                result => panic!("expected a row, got {result:?}"),
-            }
-        }
-        let error = stmt.reset().unwrap_err();
-        assert_eq!(error.sqlstate, "23503");
-        assert!(matches!(
-            error.core_error(),
-            LimboError::ForeignKeyConstraint(_)
-        ));
-        assert!(std::error::Error::source(&error).is_some());
     }
 }

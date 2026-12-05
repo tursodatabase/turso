@@ -1,11 +1,11 @@
 use std::sync::{Arc, Weak};
 
+use crate::ast;
 use crate::namespace::NamespaceId;
 use crate::types::IOResultOr;
 use rustc_hash::FxHashMap as HashMap;
 #[cfg(any(test, injected_yields))]
 use strum::EnumCount;
-use turso_parser::ast;
 
 use crate::{
     mvcc::cursor::MvccCursorType,
@@ -758,11 +758,11 @@ pub(crate) fn open_table_cursor(
         )));
     };
     let root_page = table.get_root_page()?;
-    let cursor = Box::new(BTreeCursor::new_table(
+    let cursor = BTreeCursor::new_table_boxed(
         pager,
         btree_root_page(connection, database_id, root_page),
         table.columns().len(),
-    ));
+    );
     promote_to_mvcc_cursor(
         connection,
         database_id,

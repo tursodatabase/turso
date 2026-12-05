@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashSet, VecDeque};
 
+use crate::ast::{self, SortOrder};
 use crate::types::IOResultOr;
-use turso_parser::ast::{self, SortOrder};
 
 use crate::numeric::Numeric;
 use crate::{
@@ -38,99 +38,45 @@ pub struct VectorSparseInvertedIndexMethodAttachment {
     patterns: Vec<ast::Select>,
 }
 
-#[derive(Debug)]
-pub enum VectorSparseInvertedIndexInsertState {
-    Init,
-    Prepare {
-        vector: Option<Vector<'static>>,
-        sum: f64,
-        rowid: i64,
-        idx: usize,
-    },
-    SeekInverted {
-        vector: Option<Vector<'static>>,
-        sum: f64,
-        key: Option<ImmutableRecord>,
-        rowid: i64,
-        idx: usize,
-    },
-    InsertInverted {
-        vector: Option<Vector<'static>>,
-        sum: f64,
-        key: Option<ImmutableRecord>,
-        rowid: i64,
-        idx: usize,
-    },
-    SeekStats {
-        vector: Option<Vector<'static>>,
-        sum: f64,
-        key: Option<ImmutableRecord>,
-        rowid: i64,
-        idx: usize,
-    },
-    ReadStats {
-        vector: Option<Vector<'static>>,
-        sum: f64,
-        rowid: i64,
-        idx: usize,
-    },
-    UpdateStats {
-        vector: Option<Vector<'static>>,
-        sum: f64,
-        key: Option<ImmutableRecord>,
-        rowid: i64,
-        idx: usize,
-    },
+/// Whether a [`RowWrite`] adds a row to the backing indexes or removes it.
+#[derive(Debug, Clone, Copy)]
+enum RowWriteKind {
+    Insert,
+    Delete,
 }
 
+/// An insert or a delete of one row in the backing indexes. It writes the
+/// inverted index row and the stats row of one component of the row's sparse
+/// vector at a time.
 #[derive(Debug)]
-pub enum VectorSparseInvertedIndexDeleteState {
-    Init,
-    Prepare {
-        vector: Option<Vector<'static>>,
-        sum: f64,
-        rowid: i64,
-        idx: usize,
-    },
-    SeekInverted {
-        vector: Option<Vector<'static>>,
-        sum: f64,
-        key: Option<ImmutableRecord>,
-        rowid: i64,
-        idx: usize,
-    },
-    NextInverted {
-        vector: Option<Vector<'static>>,
-        sum: f64,
-        rowid: i64,
-        idx: usize,
-    },
-    DeleteInverted {
-        vector: Option<Vector<'static>>,
-        sum: f64,
-        rowid: i64,
-        idx: usize,
-    },
-    SeekStats {
-        vector: Option<Vector<'static>>,
-        sum: f64,
-        key: Option<ImmutableRecord>,
-        rowid: i64,
-        idx: usize,
-    },
-    ReadStats {
-        vector: Option<Vector<'static>>,
-        sum: f64,
-        rowid: i64,
-        idx: usize,
-    },
-    UpdateStats {
-        vector: Option<Vector<'static>>,
-        sum: f64,
-        key: Option<ImmutableRecord>,
-        rowid: i64,
-        idx: usize,
-    },
+struct RowWrite {
+    vector: Vector<'static>,
+    /// The sum of the components of `vector`.
+    sum: f64,
+    rowid: i64,
+    /// The index in `vector` of the component that the write is at.
+    idx: usize,
+    /// The key or row that `step` seeks or writes.
+    key: ImmutableRecord,
+    step: RowWriteStep,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RowWriteStep {
+    /// Seek `key` in the inverted index.
+    SeekInverted,
+    /// Insert `key` into the inverted index.
+    InsertInverted,
+    /// Move to the next inverted index row, which is the row to delete.
+    NextInverted,
+    /// Delete the inverted index row at the cursor.
+    DeleteInverted,
+    /// Seek `key` in the stats index.
+    SeekStats,
+    /// Read the stats row at the cursor and make the changed row.
+    ReadStats,
+    /// Write the stats row `key` and move to the next component.
+    UpdateStats,
 }
 
 #[derive(Debug, PartialEq)]
@@ -224,72 +170,62 @@ fn parse_inverted_index_row(record: Option<&ImmutableRecord>) -> Result<Componen
     })
 }
 
+/// A search that `query_start` runs.
 #[derive(Debug)]
-enum VectorSparseInvertedIndexSearchState {
-    Init,
-    CollectComponentsSeek {
-        sum: f64,
-        vector: Option<Vector<'static>>,
-        idx: usize,
-        components: Option<Vec<(ComponentStat, f32)>>,
-        limit: i64,
-        key: Option<ImmutableRecord>,
-    },
-    CollectComponentsRead {
-        sum: f64,
-        vector: Option<Vector<'static>>,
-        idx: usize,
-        components: Option<Vec<(ComponentStat, f32)>>,
-        limit: i64,
-    },
-    Seek {
-        sum: f64,
-        components: Option<VecDeque<ComponentStat>>,
-        collected: Option<HashSet<i64>>,
-        distances: Option<BTreeSet<(FloatOrd, i64)>>,
-        limit: i64,
-        key: Option<ImmutableRecord>,
-        sum_threshold: Option<f64>,
-        component: Option<u32>,
-    },
-    Read {
-        sum: f64,
-        components: Option<VecDeque<ComponentStat>>,
-        collected: Option<HashSet<i64>>,
-        distances: Option<BTreeSet<(FloatOrd, i64)>>,
-        limit: i64,
-        sum_threshold: Option<f64>,
+struct Search {
+    /// The query vector.
+    vector: Vector<'static>,
+    /// The sum of the components of `vector`.
+    sum: f64,
+    limit: i64,
+    /// The stats rows of the query components found so far, with the value
+    /// of each component in the query.
+    query_components: Vec<(ComponentStat, f32)>,
+    /// The components whose inverted index rows are not read yet, in the
+    /// order of the scan.
+    components: VecDeque<ComponentStat>,
+    /// The rowids found in the inverted index.
+    collected: HashSet<i64>,
+    /// The smallest distances found, at most `limit` of them, with their rowids.
+    distances: BTreeSet<(FloatOrd, i64)>,
+    /// The rowids found in the rows of the current component, whose
+    /// distance is not computed yet.
+    current: VecDeque<i64>,
+    step: SearchStep,
+}
+
+#[derive(Debug)]
+enum SearchStep {
+    /// Make the stats key of query component `idx`.
+    CollectComponent { idx: usize },
+    /// Seek `key`, the stats key of query component `idx`.
+    SeekComponentStats { idx: usize, key: ImmutableRecord },
+    /// Read the stats row of query component `idx` at the cursor.
+    ReadComponentStats { idx: usize },
+    /// Start the read of the inverted index rows of the next component.
+    NextComponent,
+    /// Seek `key`, the first inverted index key of `component`.
+    SeekComponent {
+        key: ImmutableRecord,
         component: u32,
-        current: Option<Vec<i64>>,
-    },
-    Next {
-        sum: f64,
-        components: Option<VecDeque<ComponentStat>>,
-        collected: Option<HashSet<i64>>,
-        distances: Option<BTreeSet<(FloatOrd, i64)>>,
-        limit: i64,
         sum_threshold: Option<f64>,
+    },
+    /// Read the inverted index row at the cursor.
+    ReadRow {
         component: u32,
-        current: Option<Vec<i64>>,
+        sum_threshold: Option<f64>,
     },
-    EvaluateSeek {
-        sum: f64,
-        components: Option<VecDeque<ComponentStat>>,
-        collected: Option<HashSet<i64>>,
-        distances: Option<BTreeSet<(FloatOrd, i64)>>,
-        limit: i64,
-        current: Option<VecDeque<i64>>,
-        rowid: Option<i64>,
+    /// Move to the next inverted index row.
+    NextRow {
+        component: u32,
+        sum_threshold: Option<f64>,
     },
-    EvaluateRead {
-        sum: f64,
-        components: Option<VecDeque<ComponentStat>>,
-        collected: Option<HashSet<i64>>,
-        distances: Option<BTreeSet<(FloatOrd, i64)>>,
-        limit: i64,
-        current: Option<VecDeque<i64>>,
-        rowid: i64,
-    },
+    /// Start the distance computation for the next rowid in `current`.
+    NextCandidate,
+    /// Seek `rowid` in the table.
+    SeekCandidate { rowid: i64 },
+    /// Compute the distance of the table row at the cursor.
+    ReadCandidate { rowid: i64 },
 }
 
 #[derive(Debug, PartialEq)]
@@ -308,9 +244,9 @@ pub struct VectorSparseInvertedIndexMethodCursor {
     stats_cursor: Option<Box<dyn CursorTrait>>,
     main_btree: Option<Box<dyn CursorTrait>>,
     pending_store_ops: VecDeque<BackingStoreOp>,
-    insert_state: VectorSparseInvertedIndexInsertState,
-    delete_state: VectorSparseInvertedIndexDeleteState,
-    search_state: VectorSparseInvertedIndexSearchState,
+    insert_state: Option<RowWrite>,
+    delete_state: Option<RowWrite>,
+    search_state: Option<Search>,
     search_result: VecDeque<(i64, f64)>,
 }
 
@@ -389,9 +325,9 @@ impl VectorSparseInvertedIndexMethodCursor {
             main_btree: None,
             pending_store_ops: VecDeque::new(),
             search_result: VecDeque::new(),
-            insert_state: VectorSparseInvertedIndexInsertState::Init,
-            delete_state: VectorSparseInvertedIndexDeleteState::Init,
-            search_state: VectorSparseInvertedIndexSearchState::Init,
+            insert_state: None,
+            delete_state: None,
+            search_state: None,
         }
     }
 
@@ -514,258 +450,13 @@ impl IndexMethodCursor for VectorSparseInvertedIndexMethodCursor {
                 LimboError::InternalError("stats cursor must be opened".to_string()).into(),
             );
         };
-        loop {
-            tracing::debug!("insert_state: {:?}", self.insert_state);
-            match &mut self.insert_state {
-                VectorSparseInvertedIndexInsertState::Init => {
-                    let Some(vector) = values[0].get_value().to_blob() else {
-                        return Err(LimboError::InternalError(
-                            "first value must be sparse vector".to_string(),
-                        )
-                        .into());
-                    };
-                    let vector = Vector::from_slice_owned(vector)?;
-                    if !matches!(vector.vector_type, VectorType::Float32Sparse) {
-                        return Err(LimboError::InternalError(
-                            "first value must be sparse vector".to_string(),
-                        )
-                        .into());
-                    }
-                    let Some(rowid) = values[1].get_value().as_int() else {
-                        return Err(LimboError::InternalError(
-                            "second value must be i64 rowid".to_string(),
-                        )
-                        .into());
-                    };
-                    let sum = vector.as_f32_sparse().values.iter().sum::<f32>() as f64;
-                    self.insert_state = VectorSparseInvertedIndexInsertState::Prepare {
-                        vector: Some(vector),
-                        sum,
-                        rowid,
-                        idx: 0,
-                    }
-                }
-                VectorSparseInvertedIndexInsertState::Prepare {
-                    vector,
-                    sum,
-                    rowid,
-                    idx,
-                } => {
-                    let Some(v) = vector.as_ref() else {
-                        return Err(LimboError::InternalError(
-                            "vector must be present in Prepare state".to_string(),
-                        )
-                        .into());
-                    };
-                    if *idx == v.as_f32_sparse().idx.len() {
-                        self.insert_state = VectorSparseInvertedIndexInsertState::Init;
-                        return Ok(IOResult::Done(()));
-                    }
-                    let position = v.as_f32_sparse().idx[*idx];
-                    let key = ImmutableRecord::from_values(
-                        &[
-                            Value::from_i64(position as i64),
-                            Value::from_f64(*sum),
-                            Value::from_i64(*rowid),
-                        ],
-                        3,
-                    )?;
-                    tracing::debug!(
-                        "insert_state: seek: component={}, sum={}, rowid={}",
-                        position,
-                        *sum,
-                        *rowid,
-                    );
-                    self.insert_state = VectorSparseInvertedIndexInsertState::SeekInverted {
-                        vector: vector.take(),
-                        sum: *sum,
-                        idx: *idx,
-                        rowid: *rowid,
-                        key: Some(key),
-                    };
-                }
-                VectorSparseInvertedIndexInsertState::SeekInverted {
-                    vector,
-                    sum,
-                    rowid,
-                    idx,
-                    key,
-                } => {
-                    let Some(k) = key.as_ref() else {
-                        return Err(LimboError::InternalError(
-                            "key must be present in SeekInverted state".to_string(),
-                        )
-                        .into());
-                    };
-                    let result = return_if_io!(inverted_cursor.seek(
-                        SeekKey::IndexKey(k.as_record_ref()),
-                        SeekOp::GE { eq_only: true }
-                    ));
-                    tracing::debug!("insert_state: seek: result={:?}", result);
-                    self.insert_state = VectorSparseInvertedIndexInsertState::InsertInverted {
-                        vector: vector.take(),
-                        sum: *sum,
-                        idx: *idx,
-                        rowid: *rowid,
-                        key: key.take(),
-                    };
-                }
-                VectorSparseInvertedIndexInsertState::InsertInverted {
-                    vector,
-                    sum,
-                    rowid,
-                    idx,
-                    key,
-                } => {
-                    let Some(k) = key.as_ref() else {
-                        return Err(LimboError::InternalError(
-                            "key must be present in InsertInverted state".to_string(),
-                        )
-                        .into());
-                    };
-                    return_if_io!(inverted_cursor.insert(&BTreeKey::IndexKey(k.as_record_ref())));
-
-                    let Some(v) = vector.as_ref() else {
-                        return Err(LimboError::InternalError(
-                            "vector must be present in InsertInverted state".to_string(),
-                        )
-                        .into());
-                    };
-                    let position = v.as_f32_sparse().idx[*idx];
-                    let key = ImmutableRecord::from_values(&[Value::from_i64(position as i64)], 1)?;
-                    self.insert_state = VectorSparseInvertedIndexInsertState::SeekStats {
-                        vector: vector.take(),
-                        sum: *sum,
-                        idx: *idx,
-                        rowid: *rowid,
-                        key: Some(key),
-                    };
-                }
-                VectorSparseInvertedIndexInsertState::SeekStats {
-                    vector,
-                    sum,
-                    key,
-                    rowid,
-                    idx,
-                } => {
-                    let Some(k) = key.as_ref() else {
-                        return Err(LimboError::InternalError(
-                            "key must be present in SeekStats state".to_string(),
-                        )
-                        .into());
-                    };
-                    let result = return_if_io!(stats_cursor.seek(
-                        SeekKey::IndexKey(k.as_record_ref()),
-                        SeekOp::GE { eq_only: true },
-                    ));
-                    match result {
-                        SeekResult::Found => {
-                            self.insert_state = VectorSparseInvertedIndexInsertState::ReadStats {
-                                vector: vector.take(),
-                                sum: *sum,
-                                idx: *idx,
-                                rowid: *rowid,
-                            };
-                        }
-                        SeekResult::NotFound | SeekResult::TryAdvance => {
-                            let Some(v) = vector.as_ref() else {
-                                return Err(LimboError::InternalError(
-                                    "vector must be present in SeekStats state".to_string(),
-                                )
-                                .into());
-                            };
-                            let position = v.as_f32_sparse().idx[*idx];
-                            let value = v.as_f32_sparse().values[*idx] as f64;
-                            tracing::debug!(
-                                "update stats(insert): {} (cnt={}, min={}, max={})",
-                                position,
-                                1,
-                                value,
-                                value,
-                            );
-                            let key = ImmutableRecord::from_values(
-                                &[
-                                    Value::from_i64(position as i64),
-                                    Value::from_i64(1),
-                                    Value::from_f64(value),
-                                    Value::from_f64(value),
-                                ],
-                                4,
-                            )?;
-                            self.insert_state = VectorSparseInvertedIndexInsertState::UpdateStats {
-                                vector: vector.take(),
-                                sum: *sum,
-                                idx: *idx,
-                                rowid: *rowid,
-                                key: Some(key),
-                            };
-                        }
-                    }
-                }
-                VectorSparseInvertedIndexInsertState::ReadStats {
-                    vector,
-                    sum,
-                    rowid,
-                    idx,
-                } => {
-                    let record = return_if_io!(stats_cursor.record());
-                    let component = parse_stat_row(record)?;
-                    let Some(v) = vector.as_ref() else {
-                        return Err(LimboError::InternalError(
-                            "vector must be present in ReadStats state".to_string(),
-                        )
-                        .into());
-                    };
-                    let position = v.as_f32_sparse().idx[*idx];
-                    let value = v.as_f32_sparse().values[*idx] as f64;
-                    tracing::debug!(
-                        "update stats(insert): {} (cnt={}, min={}, max={})",
-                        position,
-                        component.cnt + 1,
-                        value.min(component.min),
-                        value.max(component.max),
-                    );
-                    let key = ImmutableRecord::from_values(
-                        &[
-                            Value::from_i64(position as i64),
-                            Value::from_i64(component.cnt + 1),
-                            Value::from_f64(value.min(component.min)),
-                            Value::from_f64(value.max(component.max)),
-                        ],
-                        4,
-                    )?;
-                    self.insert_state = VectorSparseInvertedIndexInsertState::UpdateStats {
-                        vector: vector.take(),
-                        sum: *sum,
-                        idx: *idx,
-                        rowid: *rowid,
-                        key: Some(key),
-                    };
-                }
-                VectorSparseInvertedIndexInsertState::UpdateStats {
-                    vector,
-                    sum,
-                    key,
-                    rowid,
-                    idx,
-                } => {
-                    let Some(k) = key.as_ref() else {
-                        return Err(LimboError::InternalError(
-                            "key must be present in UpdateStats state".to_string(),
-                        )
-                        .into());
-                    };
-                    return_if_io!(stats_cursor.insert(&BTreeKey::IndexKey(k.as_record_ref())));
-
-                    self.insert_state = VectorSparseInvertedIndexInsertState::Prepare {
-                        vector: vector.take(),
-                        sum: *sum,
-                        idx: *idx + 1,
-                        rowid: *rowid,
-                    };
-                }
-            }
-        }
+        write_row(
+            &mut self.insert_state,
+            RowWriteKind::Insert,
+            values,
+            inverted_cursor,
+            stats_cursor,
+        )
     }
 
     fn delete(&mut self, values: &[Register]) -> IOResultOr<()> {
@@ -777,267 +468,13 @@ impl IndexMethodCursor for VectorSparseInvertedIndexMethodCursor {
                 LimboError::InternalError("stats cursor must be opened".to_string()).into(),
             );
         };
-        loop {
-            tracing::debug!("delete_state: {:?}", self.delete_state);
-            match &mut self.delete_state {
-                VectorSparseInvertedIndexDeleteState::Init => {
-                    let Some(vector) = values[0].get_value().to_blob() else {
-                        return Err(LimboError::InternalError(
-                            "first value must be sparse vector".to_string(),
-                        )
-                        .into());
-                    };
-                    let vector = Vector::from_slice_owned(vector)?;
-                    if !matches!(vector.vector_type, VectorType::Float32Sparse) {
-                        return Err(LimboError::InternalError(
-                            "first value must be sparse vector".to_string(),
-                        )
-                        .into());
-                    }
-                    let Some(rowid) = values[1].get_value().as_int() else {
-                        return Err(LimboError::InternalError(
-                            "second value must be i64 rowid".to_string(),
-                        )
-                        .into());
-                    };
-                    let sum = vector.as_f32_sparse().values.iter().sum::<f32>() as f64;
-                    self.delete_state = VectorSparseInvertedIndexDeleteState::Prepare {
-                        vector: Some(vector),
-                        sum,
-                        rowid,
-                        idx: 0,
-                    }
-                }
-                VectorSparseInvertedIndexDeleteState::Prepare {
-                    vector,
-                    sum,
-                    rowid,
-                    idx,
-                } => {
-                    let Some(v) = vector.as_ref() else {
-                        return Err(LimboError::InternalError(
-                            "vector must be present in Prepare state".to_string(),
-                        )
-                        .into());
-                    };
-                    if *idx == v.as_f32_sparse().idx.len() {
-                        self.delete_state = VectorSparseInvertedIndexDeleteState::Init;
-                        return Ok(IOResult::Done(()));
-                    }
-                    let position = v.as_f32_sparse().idx[*idx];
-                    let key = ImmutableRecord::from_values(
-                        &[
-                            Value::from_i64(position as i64),
-                            Value::from_f64(*sum),
-                            Value::from_i64(*rowid),
-                        ],
-                        3,
-                    )?;
-                    self.delete_state = VectorSparseInvertedIndexDeleteState::SeekInverted {
-                        vector: vector.take(),
-                        idx: *idx,
-                        sum: *sum,
-                        rowid: *rowid,
-                        key: Some(key),
-                    };
-                }
-                VectorSparseInvertedIndexDeleteState::SeekInverted {
-                    vector,
-                    sum,
-                    rowid,
-                    idx,
-                    key,
-                } => {
-                    let component_idx = vector
-                        .as_ref()
-                        .and_then(|v| v.as_f32_sparse().idx.get(*idx).copied())
-                        .ok_or_else(|| {
-                            LimboError::InternalError(
-                                "vector must be present in SeekInverted state".to_string(),
-                            )
-                        })?;
-                    tracing::debug!(
-                        "delete_state: seek: component={}, sum={}, rowid={}",
-                        component_idx,
-                        *sum,
-                        *rowid,
-                    );
-                    let Some(k) = key.as_ref() else {
-                        return Err(LimboError::InternalError(
-                            "key must be present in SeekInverted state".to_string(),
-                        )
-                        .into());
-                    };
-                    let result = return_if_io!(cursor.seek(
-                        SeekKey::IndexKey(k.as_record_ref()),
-                        SeekOp::GE { eq_only: true },
-                    ));
-                    match result {
-                        SeekResult::Found => {
-                            self.delete_state =
-                                VectorSparseInvertedIndexDeleteState::DeleteInverted {
-                                    vector: vector.take(),
-                                    sum: *sum,
-                                    idx: *idx,
-                                    rowid: *rowid,
-                                };
-                        }
-                        SeekResult::TryAdvance => {
-                            self.delete_state =
-                                VectorSparseInvertedIndexDeleteState::NextInverted {
-                                    vector: vector.take(),
-                                    sum: *sum,
-                                    idx: *idx,
-                                    rowid: *rowid,
-                                };
-                        }
-                        SeekResult::NotFound => {
-                            return Err(LimboError::Corrupt(
-                                "inverted index corrupted".to_string(),
-                            )
-                            .into());
-                        }
-                    }
-                }
-                VectorSparseInvertedIndexDeleteState::NextInverted {
-                    vector,
-                    sum,
-                    rowid,
-                    idx,
-                } => {
-                    return_if_io!(cursor.next());
-                    if !cursor.has_record() {
-                        return Err(
-                            LimboError::Corrupt("inverted index corrupted".to_string()).into()
-                        );
-                    }
-                    self.delete_state = VectorSparseInvertedIndexDeleteState::DeleteInverted {
-                        vector: vector.take(),
-                        sum: *sum,
-                        idx: *idx,
-                        rowid: *rowid,
-                    };
-                }
-                VectorSparseInvertedIndexDeleteState::DeleteInverted {
-                    vector,
-                    sum,
-                    rowid,
-                    idx,
-                } => {
-                    return_if_io!(cursor.delete());
-                    let Some(v) = vector.as_ref() else {
-                        return Err(LimboError::InternalError(
-                            "vector must be present in DeleteInverted state".to_string(),
-                        )
-                        .into());
-                    };
-                    let position = v.as_f32_sparse().idx[*idx];
-                    let key = ImmutableRecord::from_values(&[Value::from_i64(position as i64)], 1)?;
-                    self.delete_state = VectorSparseInvertedIndexDeleteState::SeekStats {
-                        vector: vector.take(),
-                        sum: *sum,
-                        idx: *idx,
-                        rowid: *rowid,
-                        key: Some(key),
-                    };
-                }
-                VectorSparseInvertedIndexDeleteState::SeekStats {
-                    vector,
-                    sum,
-                    key,
-                    rowid,
-                    idx,
-                } => {
-                    let Some(k) = key.as_ref() else {
-                        return Err(LimboError::InternalError(
-                            "key must be present in SeekStats state".to_string(),
-                        )
-                        .into());
-                    };
-                    let result = return_if_io!(stats_cursor.seek(
-                        SeekKey::IndexKey(k.as_record_ref()),
-                        SeekOp::GE { eq_only: true },
-                    ));
-                    match result {
-                        SeekResult::Found => {
-                            self.delete_state = VectorSparseInvertedIndexDeleteState::ReadStats {
-                                vector: vector.take(),
-                                sum: *sum,
-                                idx: *idx,
-                                rowid: *rowid,
-                            };
-                        }
-                        SeekResult::NotFound | SeekResult::TryAdvance => {
-                            return Err(LimboError::Corrupt(
-                                "stats index corrupted: can't find component row".to_string(),
-                            )
-                            .into());
-                        }
-                    }
-                }
-                VectorSparseInvertedIndexDeleteState::ReadStats {
-                    vector,
-                    sum,
-                    rowid,
-                    idx,
-                } => {
-                    let record = return_if_io!(stats_cursor.record());
-                    let component = parse_stat_row(record)?;
-                    let Some(v) = vector.as_ref() else {
-                        return Err(LimboError::InternalError(
-                            "vector must be present in ReadStats state".to_string(),
-                        )
-                        .into());
-                    };
-                    let position = v.as_f32_sparse().idx[*idx];
-                    tracing::debug!(
-                        "update stats(delete): {} (cnt={}, min={}, max={})",
-                        position,
-                        component.cnt - 1,
-                        component.min,
-                        component.max,
-                    );
-                    let key = ImmutableRecord::from_values(
-                        &[
-                            Value::from_i64(position as i64),
-                            Value::from_i64(component.cnt - 1),
-                            Value::from_f64(component.min),
-                            Value::from_f64(component.max),
-                        ],
-                        4,
-                    )?;
-                    self.delete_state = VectorSparseInvertedIndexDeleteState::UpdateStats {
-                        vector: vector.take(),
-                        sum: *sum,
-                        idx: *idx,
-                        rowid: *rowid,
-                        key: Some(key),
-                    };
-                }
-                VectorSparseInvertedIndexDeleteState::UpdateStats {
-                    vector,
-                    sum,
-                    key,
-                    rowid,
-                    idx,
-                } => {
-                    let Some(k) = key.as_ref() else {
-                        return Err(LimboError::InternalError(
-                            "key must be present in UpdateStats state".to_string(),
-                        )
-                        .into());
-                    };
-                    return_if_io!(stats_cursor.insert(&BTreeKey::IndexKey(k.as_record_ref())));
-
-                    self.delete_state = VectorSparseInvertedIndexDeleteState::Prepare {
-                        vector: vector.take(),
-                        sum: *sum,
-                        idx: *idx + 1,
-                        rowid: *rowid,
-                    };
-                }
-            }
-        }
+        write_row(
+            &mut self.delete_state,
+            RowWriteKind::Delete,
+            values,
+            cursor,
+            stats_cursor,
+        )
     }
 
     fn query_start(&mut self, values: &[Register]) -> IOResultOr<bool> {
@@ -1050,64 +487,18 @@ impl IndexMethodCursor for VectorSparseInvertedIndexMethodCursor {
         let Some(main) = &mut self.main_btree else {
             return Err(LimboError::InternalError("cursor must be opened".to_string()).into());
         };
+        let search = match &mut self.search_state {
+            Some(search) => search,
+            search @ None => search.insert(Search::start(values)?),
+        };
         loop {
-            tracing::debug!("query_state: {:?}", self.search_state);
-            match &mut self.search_state {
-                VectorSparseInvertedIndexSearchState::Init => {
-                    let Some(vector) = values[1].get_value().to_blob() else {
-                        return Err(LimboError::InternalError(
-                            "first value must be sparse vector".to_string(),
-                        )
-                        .into());
-                    };
-                    let Some(limit) = values[2].get_value().as_int() else {
-                        return Err(LimboError::InternalError(
-                            "second value must be i64 limit parameter".to_string(),
-                        )
-                        .into());
-                    };
-                    let vector = Vector::from_slice_owned(vector)?;
-                    if !matches!(vector.vector_type, VectorType::Float32Sparse) {
-                        return Err(LimboError::InternalError(
-                            "first value must be sparse vector".to_string(),
-                        )
-                        .into());
-                    }
-                    let sparse = vector.as_f32_sparse();
-                    let sum = sparse.values.iter().sum::<f32>() as f64;
-                    self.search_state =
-                        VectorSparseInvertedIndexSearchState::CollectComponentsSeek {
-                            sum,
-                            vector: Some(vector),
-                            idx: 0,
-                            components: Some(Vec::new()),
-                            key: None,
-                            limit,
-                        };
-                }
-                VectorSparseInvertedIndexSearchState::CollectComponentsSeek {
-                    sum,
-                    vector,
-                    idx,
-                    components,
-                    limit,
-                    key,
-                } => {
-                    let Some(v) = vector.as_ref() else {
-                        return Err(LimboError::InternalError(
-                            "vector must be present in CollectComponentsSeek state".to_string(),
-                        )
-                        .into());
-                    };
-                    let p = &v.as_f32_sparse().idx[*idx..];
-                    if p.is_empty() && key.is_none() {
-                        let Some(mut components) = components.take() else {
-                            return Err(LimboError::InternalError(
-                                "components must be present in CollectComponentsSeek state"
-                                    .to_string(),
-                            )
-                            .into());
-                        };
+            tracing::debug!("query_state: {:?}", search);
+            match &search.step {
+                SearchStep::CollectComponent { idx } => {
+                    let idx = *idx;
+                    let query = search.vector.as_f32_sparse();
+                    if idx == query.idx.len() {
+                        let mut components = std::mem::take(&mut search.query_components);
                         match self.scan_order {
                             ScanOrder::DatasetFrequencyAsc => {
                                 // order by cnt ASC in order to check low-cardinality components first
@@ -1120,406 +511,171 @@ impl IndexMethodCursor for VectorSparseInvertedIndexMethodCursor {
                             }
                         }
                         let take = (components.len() as f64 * self.scan_portion).ceil() as usize;
-                        let components = components
-                            .into_iter()
-                            .take(take)
-                            .map(|(c, _)| c)
-                            .collect::<Vec<_>>();
+                        search.components =
+                            components.into_iter().take(take).map(|(c, _)| c).collect();
 
                         tracing::debug!(
                             "query_start: components: {:?}, delta: {}, scan_portion: {}, scan_order: {:?}",
-                            components,
+                            search.components,
                             self.delta,
                             self.scan_portion,
                             self.scan_order,
                         );
-                        self.search_state = VectorSparseInvertedIndexSearchState::Seek {
-                            sum: *sum,
-                            components: Some(components.into()),
-                            collected: Some(HashSet::default()),
-                            distances: Some(BTreeSet::new()),
-                            limit: *limit,
-                            key: None,
-                            component: None,
-                            sum_threshold: None,
-                        };
+                        search.step = SearchStep::NextComponent;
                         continue;
                     }
-                    if key.is_none() {
-                        let Some(v) = vector.as_ref() else {
-                            return Err(LimboError::InternalError(
-                                "vector must be present in CollectComponentsSeek state".to_string(),
-                            )
-                            .into());
-                        };
-                        let position = v.as_f32_sparse().idx[*idx];
-                        *key = Some(ImmutableRecord::from_values(
-                            &[Value::from_i64(position as i64)],
-                            1,
-                        )?);
-                    }
-                    let Some(k) = key.as_ref() else {
-                        return Err(LimboError::InternalError(
-                            "key must be present in CollectComponentsSeek state".to_string(),
-                        )
-                        .into());
-                    };
+                    let key =
+                        ImmutableRecord::from_values(&[Value::from_i64(query.idx[idx] as i64)], 1)?;
+                    search.step = SearchStep::SeekComponentStats { idx, key };
+                }
+                SearchStep::SeekComponentStats { idx, key } => {
                     let result = return_if_io!(stats.seek(
-                        SeekKey::IndexKey(k.as_record_ref()),
+                        SeekKey::IndexKey(key.as_record_ref()),
                         SeekOp::GE { eq_only: true },
                     ));
-                    match result {
-                        SeekResult::Found => {
-                            self.search_state =
-                                VectorSparseInvertedIndexSearchState::CollectComponentsRead {
-                                    sum: *sum,
-                                    vector: vector.take(),
-                                    idx: *idx,
-                                    components: components.take(),
-                                    limit: *limit,
-                                };
-                        }
+                    search.step = match result {
+                        SeekResult::Found => SearchStep::ReadComponentStats { idx: *idx },
                         SeekResult::NotFound | SeekResult::TryAdvance => {
-                            self.search_state =
-                                VectorSparseInvertedIndexSearchState::CollectComponentsSeek {
-                                    sum: *sum,
-                                    components: components.take(),
-                                    vector: vector.take(),
-                                    idx: *idx + 1,
-                                    limit: *limit,
-                                    key: None,
-                                };
+                            SearchStep::CollectComponent { idx: *idx + 1 }
+                        }
+                    };
+                }
+                SearchStep::ReadComponentStats { idx } => {
+                    let idx = *idx;
+                    let record = return_if_io!(stats.record());
+                    let value = search.vector.as_f32_sparse().values[idx];
+                    let component = parse_stat_row(record)?;
+                    search.query_components.push((component, value));
+                    search.step = SearchStep::CollectComponent { idx: idx + 1 };
+                }
+                SearchStep::NextComponent => {
+                    let Some(component) = search.components.front() else {
+                        self.search_result =
+                            search.distances.iter().map(|(d, i)| (*i, d.0)).collect();
+                        // The next query_start on this cursor, for the next
+                        // outer row of a correlated subquery, starts a new search.
+                        self.search_state = None;
+                        return Ok(IOResult::Done(!self.search_result.is_empty()));
+                    };
+                    let position = component.position;
+                    // we estimate jaccard distance with the following approach:
+                    // J = min(L, M1 + M2 + ... + Mr) / (Q + N - min(L, M1 + M2 + ... + Mr))
+                    // so we want J > best + delta; define M1 + M2 + ... + Mr = M
+                    // J = min(L, M) / (Q + L - min(L, M)) > best + delta
+                    // we need to consider two cases:
+                    // 1. L < M: J = L / (Q + L - L) > best + delta => L > (best + delta) * Q
+                    // 2. L > M: J = M / (Q + L - M) > best + delta => M > (best + delta) * (Q + L - M) => L < M / (best + delta) - (Q - M)
+                    // so we have two intervals: [(best + delta) * Q .. M] and [M .. M / (best + delta) - (Q - M)]
+                    // to simplify code for now we will pick upper bound from second range if it is not degenerate, otherwise check first range
+                    let m = search
+                        .components
+                        .iter()
+                        .map(|c| c.max)
+                        .sum::<f64>()
+                        .min(search.sum);
+                    let mut sum_threshold = None;
+                    if search.distances.len() >= search.limit as usize {
+                        if let Some((max_threshold, _)) = search.distances.last() {
+                            let best = 1.0 - max_threshold.0;
+                            let delta = self.delta;
+                            let q = search.sum;
+
+                            if best > 0.0 {
+                                let first_range_l = (best + delta) * q;
+                                let second_range_r = m / (best + delta) - (q - m);
+                                if m <= second_range_r {
+                                    sum_threshold = Some(second_range_r);
+                                } else if first_range_l <= m {
+                                    sum_threshold = Some(m);
+                                } else {
+                                    sum_threshold = Some(-1.0);
+                                }
+                                tracing::debug!(
+                                    "sum_threshold={:?}, max_threshold={}, remained_sum={}, sum={}, components={:?}",
+                                    sum_threshold,
+                                    best,
+                                    m,
+                                    search.sum,
+                                    search.components
+                                );
+                            }
                         }
                     }
-                }
-                VectorSparseInvertedIndexSearchState::CollectComponentsRead {
-                    sum,
-                    vector,
-                    idx,
-                    components,
-                    limit,
-                } => {
-                    let record = return_if_io!(stats.record());
-                    let Some(v) = vector.as_ref() else {
-                        return Err(LimboError::InternalError(
-                            "vector must be present in CollectComponentsRead state".to_string(),
-                        )
-                        .into());
+                    search.components.pop_front();
+                    let key = ImmutableRecord::from_values(&[Value::from_i64(position as i64)], 1)?;
+                    search.step = SearchStep::SeekComponent {
+                        key,
+                        component: position,
+                        sum_threshold,
                     };
-                    let value = v.as_f32_sparse().values[*idx];
-                    let component = parse_stat_row(record)?;
-                    let Some(comps) = components.as_mut() else {
-                        return Err(LimboError::InternalError(
-                            "components must be present in CollectComponentsRead state".to_string(),
-                        )
-                        .into());
-                    };
-                    comps.push((component, value));
-                    self.search_state =
-                        VectorSparseInvertedIndexSearchState::CollectComponentsSeek {
-                            sum: *sum,
-                            components: components.take(),
-                            vector: vector.take(),
-                            idx: *idx + 1,
-                            limit: *limit,
-                            key: None,
-                        };
                 }
-                VectorSparseInvertedIndexSearchState::Seek {
-                    sum,
-                    components,
-                    collected,
-                    distances,
-                    limit,
+                SearchStep::SeekComponent {
                     key,
                     component,
                     sum_threshold,
                 } => {
-                    let Some(c) = components.as_ref() else {
-                        return Err(LimboError::InternalError(
-                            "components must be present in Seek state".to_string(),
-                        )
-                        .into());
-                    };
-                    if c.is_empty() && key.is_none() {
-                        let Some(distances) = distances.take() else {
-                            return Err(LimboError::InternalError(
-                                "distances must be present in Seek state".to_string(),
-                            )
-                            .into());
-                        };
-                        self.search_result = distances.iter().map(|(d, i)| (*i, d.0)).collect();
-                        return Ok(IOResult::Done(!self.search_result.is_empty()));
-                    }
-                    if key.is_none() {
-                        // we estimate jaccard distance with the following approach:
-                        // J = min(L, M1 + M2 + ... + Mr) / (Q + N - min(L, M1 + M2 + ... + Mr))
-                        // so we want J > best + delta; define M1 + M2 + ... + Mr = M
-                        // J = min(L, M) / (Q + L - min(L, M)) > best + delta
-                        // we need to consider two cases:
-                        // 1. L < M: J = L / (Q + L - L) > best + delta => L > (best + delta) * Q
-                        // 2. L > M: J = M / (Q + L - M) > best + delta => M > (best + delta) * (Q + L - M) => L < M / (best + delta) - (Q - M)
-                        // so we have two intervals: [(best + delta) * Q .. M] and [M .. M / (best + delta) - (Q - M)]
-                        // to simplify code for now we will pick upper bound from second range if it is not degenerate, otherwise check first range
-                        let m = c.iter().map(|c| c.max).sum::<f64>().min(*sum);
-                        let Some(dists) = distances.as_ref() else {
-                            return Err(LimboError::InternalError(
-                                "distances must be present in Seek state".to_string(),
-                            )
-                            .into());
-                        };
-                        if dists.len() >= *limit as usize {
-                            if let Some((max_threshold, _)) = dists.last() {
-                                let best = 1.0 - max_threshold.0;
-                                let delta = self.delta;
-                                let q = *sum;
-
-                                if best > 0.0 {
-                                    let first_range_l = (best + delta) * q;
-                                    let second_range_r = m / (best + delta) - (q - m);
-                                    if m <= second_range_r {
-                                        *sum_threshold = Some(second_range_r);
-                                    } else if first_range_l <= m {
-                                        *sum_threshold = Some(m);
-                                    } else {
-                                        *sum_threshold = Some(-1.0);
-                                    }
-                                    tracing::debug!(
-                                        "sum_threshold={:?}, max_threshold={}, remained_sum={}, sum={}, components={:?}",
-                                        sum_threshold,
-                                        best,
-                                        m,
-                                        sum,
-                                        c
-                                    );
-                                }
-                            }
-                        }
-                        let Some(comps) = components.as_mut() else {
-                            return Err(LimboError::InternalError(
-                                "components must be present in Seek state".to_string(),
-                            )
-                            .into());
-                        };
-                        let Some(c) = comps.pop_front() else {
-                            return Err(LimboError::InternalError(
-                                "components queue must not be empty in Seek state".to_string(),
-                            )
-                            .into());
-                        };
-                        *key = Some(ImmutableRecord::from_values(
-                            &[Value::from_i64(c.position as i64)],
-                            1,
-                        )?);
-                        *component = Some(c.position);
-                    }
-                    let Some(k) = key.as_ref() else {
-                        return Err(LimboError::InternalError(
-                            "key must be present in Seek state".to_string(),
-                        )
-                        .into());
-                    };
                     let result = return_if_io!(inverted.seek(
-                        SeekKey::IndexKey(k.as_record_ref()),
+                        SeekKey::IndexKey(key.as_record_ref()),
                         SeekOp::GE { eq_only: false },
                     ));
-                    match result {
-                        SeekResult::Found => {
-                            let Some(comp) = component.take() else {
-                                return Err(LimboError::InternalError(
-                                    "component must be present in Seek state".to_string(),
-                                )
-                                .into());
-                            };
-                            self.search_state = VectorSparseInvertedIndexSearchState::Read {
-                                sum: *sum,
-                                components: components.take(),
-                                collected: collected.take(),
-                                distances: distances.take(),
-                                current: Some(Vec::new()),
-                                limit: *limit,
-                                sum_threshold: sum_threshold.take(),
-                                component: comp,
-                            };
-                        }
-                        SeekResult::TryAdvance | SeekResult::NotFound => {
-                            let Some(comp) = component.take() else {
-                                return Err(LimboError::InternalError(
-                                    "component must be present in Seek state".to_string(),
-                                )
-                                .into());
-                            };
-                            self.search_state = VectorSparseInvertedIndexSearchState::Next {
-                                sum: *sum,
-                                components: components.take(),
-                                collected: collected.take(),
-                                distances: distances.take(),
-                                current: Some(Vec::new()),
-                                limit: *limit,
-                                sum_threshold: sum_threshold.take(),
-                                component: comp,
-                            };
-                        }
-                    }
+                    let (component, sum_threshold) = (*component, *sum_threshold);
+                    search.step = match result {
+                        SeekResult::Found => SearchStep::ReadRow {
+                            component,
+                            sum_threshold,
+                        },
+                        SeekResult::TryAdvance | SeekResult::NotFound => SearchStep::NextRow {
+                            component,
+                            sum_threshold,
+                        },
+                    };
                 }
-                VectorSparseInvertedIndexSearchState::Read {
-                    sum,
-                    components,
-                    collected,
-                    distances,
-                    limit,
-                    sum_threshold,
+                SearchStep::ReadRow {
                     component,
-                    current,
+                    sum_threshold,
                 } => {
+                    let (component, sum_threshold) = (*component, *sum_threshold);
                     let record = return_if_io!(inverted.record());
                     let row = parse_inverted_index_row(record)?;
-                    if row.position != *component
-                        || (sum_threshold.is_some()
-                            && row.sum
-                                > sum_threshold.ok_or_else(|| {
-                                    LimboError::InternalError(
-                                        "sum_threshold must be present when checked".to_string(),
-                                    )
-                                })?)
+                    if row.position != component
+                        || sum_threshold.is_some_and(|threshold| row.sum > threshold)
                     {
-                        let Some(mut current) = current.take() else {
-                            return Err(LimboError::InternalError(
-                                "current must be present in Read state".to_string(),
-                            )
-                            .into());
-                        };
-                        current.sort_unstable();
-
-                        self.search_state = VectorSparseInvertedIndexSearchState::EvaluateSeek {
-                            sum: *sum,
-                            components: components.take(),
-                            collected: collected.take(),
-                            distances: distances.take(),
-                            limit: *limit,
-                            current: Some(current.into()),
-                            rowid: None,
-                        };
+                        search.current.make_contiguous().sort_unstable();
+                        search.step = SearchStep::NextCandidate;
                         continue;
                     }
-                    let Some(coll) = collected.as_mut() else {
-                        return Err(LimboError::InternalError(
-                            "collected must be present in Read state".to_string(),
-                        )
-                        .into());
-                    };
-                    if coll.insert(row.rowid) {
-                        let Some(curr) = current.as_mut() else {
-                            return Err(LimboError::InternalError(
-                                "current must be present in Read state".to_string(),
-                            )
-                            .into());
-                        };
-                        curr.push(row.rowid);
+                    if search.collected.insert(row.rowid) {
+                        search.current.push_back(row.rowid);
                     }
-
-                    self.search_state = VectorSparseInvertedIndexSearchState::Next {
-                        sum: *sum,
-                        components: components.take(),
-                        collected: collected.take(),
-                        distances: distances.take(),
-                        limit: *limit,
-                        sum_threshold: *sum_threshold,
-                        component: *component,
-                        current: current.take(),
+                    search.step = SearchStep::NextRow {
+                        component,
+                        sum_threshold,
                     };
                 }
-                VectorSparseInvertedIndexSearchState::Next {
-                    sum,
-                    components,
-                    collected,
-                    distances,
-                    limit,
-                    sum_threshold,
+                SearchStep::NextRow {
                     component,
-                    current,
+                    sum_threshold,
                 } => {
+                    let (component, sum_threshold) = (*component, *sum_threshold);
                     return_if_io!(inverted.next());
                     if !inverted.has_record() {
-                        let Some(mut current) = current.take() else {
-                            return Err(LimboError::InternalError(
-                                "current must be present in Next state".to_string(),
-                            )
-                            .into());
-                        };
-                        current.sort_unstable();
-
-                        self.search_state = VectorSparseInvertedIndexSearchState::EvaluateSeek {
-                            sum: *sum,
-                            components: components.take(),
-                            collected: collected.take(),
-                            distances: distances.take(),
-                            limit: *limit,
-                            current: Some(current.into()),
-                            rowid: None,
-                        };
+                        search.current.make_contiguous().sort_unstable();
+                        search.step = SearchStep::NextCandidate;
                     } else {
-                        self.search_state = VectorSparseInvertedIndexSearchState::Read {
-                            sum: *sum,
-                            components: components.take(),
-                            collected: collected.take(),
-                            distances: distances.take(),
-                            limit: *limit,
-                            sum_threshold: *sum_threshold,
-                            component: *component,
-                            current: current.take(),
+                        search.step = SearchStep::ReadRow {
+                            component,
+                            sum_threshold,
                         };
                     }
                 }
-                VectorSparseInvertedIndexSearchState::EvaluateSeek {
-                    sum,
-                    components,
-                    collected,
-                    distances,
-                    limit,
-                    current,
-                    rowid,
-                } => {
-                    let Some(c) = current.as_ref() else {
-                        return Err(LimboError::InternalError(
-                            "current must be present in EvaluateSeek state".to_string(),
-                        )
-                        .into());
+                SearchStep::NextCandidate => {
+                    search.step = match search.current.pop_front() {
+                        Some(rowid) => SearchStep::SeekCandidate { rowid },
+                        None => SearchStep::NextComponent,
                     };
-                    if c.is_empty() && rowid.is_none() {
-                        self.search_state = VectorSparseInvertedIndexSearchState::Seek {
-                            sum: *sum,
-                            components: components.take(),
-                            collected: collected.take(),
-                            distances: distances.take(),
-                            limit: *limit,
-                            component: None,
-                            key: None,
-                            sum_threshold: None,
-                        };
-                        continue;
-                    }
-                    if rowid.is_none() {
-                        let Some(curr) = current.as_mut() else {
-                            return Err(LimboError::InternalError(
-                                "current must be present in EvaluateSeek state".to_string(),
-                            )
-                            .into());
-                        };
-                        *rowid = Some(curr.pop_front().ok_or_else(|| {
-                            LimboError::InternalError(
-                                "current queue must not be empty in EvaluateSeek state".to_string(),
-                            )
-                        })?);
-                    }
-
-                    let Some(rid) = rowid.as_ref() else {
-                        return Err(LimboError::InternalError(
-                            "rowid must be present in EvaluateSeek state".to_string(),
-                        )
-                        .into());
-                    };
-                    let rowid = *rid;
+                }
+                SearchStep::SeekCandidate { rowid } => {
+                    let rowid = *rowid;
                     let k = SeekKey::TableRowId(rowid);
                     let result = return_if_io!(main.seek(k, SeekOp::GE { eq_only: true }));
                     if !matches!(result, SeekResult::Found) {
@@ -1529,25 +685,10 @@ impl IndexMethodCursor for VectorSparseInvertedIndexMethodCursor {
                         )
                         .into());
                     };
-                    self.search_state = VectorSparseInvertedIndexSearchState::EvaluateRead {
-                        sum: *sum,
-                        components: components.take(),
-                        collected: collected.take(),
-                        distances: distances.take(),
-                        limit: *limit,
-                        current: current.take(),
-                        rowid,
-                    };
+                    search.step = SearchStep::ReadCandidate { rowid };
                 }
-                VectorSparseInvertedIndexSearchState::EvaluateRead {
-                    sum,
-                    components,
-                    collected,
-                    distances,
-                    limit,
-                    current,
-                    rowid,
-                } => {
+                SearchStep::ReadCandidate { rowid } => {
+                    let rowid = *rowid;
                     let record = return_if_io!(main.record());
                     if let Some(record) = record {
                         let column_idx = self.configuration.columns[0].pos_in_table;
@@ -1583,27 +724,12 @@ impl IndexMethodCursor for VectorSparseInvertedIndexMethodCursor {
                             arg.as_f32_sparse()
                         );
                         let distance = operations::jaccard::vector_distance_jaccard(&data, &arg)?;
-                        let Some(dists) = distances.as_mut() else {
-                            return Err(LimboError::InternalError(
-                                "distances must be present in EvaluateRead state".to_string(),
-                            )
-                            .into());
-                        };
-                        dists.insert((FloatOrd(distance), *rowid));
-                        if dists.len() > *limit as usize {
-                            let _ = dists.pop_last();
+                        search.distances.insert((FloatOrd(distance), rowid));
+                        if search.distances.len() > search.limit as usize {
+                            let _ = search.distances.pop_last();
                         }
                     }
-
-                    self.search_state = VectorSparseInvertedIndexSearchState::EvaluateSeek {
-                        sum: *sum,
-                        components: components.take(),
-                        collected: collected.take(),
-                        distances: distances.take(),
-                        limit: *limit,
-                        current: current.take(),
-                        rowid: None,
-                    };
+                    search.step = SearchStep::NextCandidate;
                 }
             }
         }
@@ -1632,5 +758,227 @@ impl IndexMethodCursor for VectorSparseInvertedIndexMethodCursor {
     fn query_next(&mut self) -> IOResultOr<bool> {
         let _ = self.search_result.pop_front();
         Ok(IOResult::Done(!self.search_result.is_empty()))
+    }
+}
+
+/// Writes the row in `values` (the sparse vector and the rowid) to the
+/// backing indexes, or removes it, continuing the write in `state`.
+fn write_row(
+    state: &mut Option<RowWrite>,
+    kind: RowWriteKind,
+    values: &[Register],
+    inverted_cursor: &mut Box<dyn CursorTrait>,
+    stats_cursor: &mut Box<dyn CursorTrait>,
+) -> IOResultOr<()> {
+    if state.is_none() {
+        *state = RowWrite::start(values, kind)?;
+    }
+    while let Some(write) = state {
+        tracing::debug!("{:?}: {:?}", kind, write);
+        match write.step {
+            RowWriteStep::SeekInverted => {
+                let result = return_if_io!(inverted_cursor.seek(
+                    SeekKey::IndexKey(write.key.as_record_ref()),
+                    SeekOp::GE { eq_only: true },
+                ));
+                write.step = match (kind, result) {
+                    (RowWriteKind::Insert, _) => RowWriteStep::InsertInverted,
+                    (RowWriteKind::Delete, SeekResult::Found) => RowWriteStep::DeleteInverted,
+                    (RowWriteKind::Delete, SeekResult::TryAdvance) => RowWriteStep::NextInverted,
+                    (RowWriteKind::Delete, SeekResult::NotFound) => {
+                        return Err(
+                            LimboError::Corrupt("inverted index corrupted".to_string()).into()
+                        );
+                    }
+                };
+            }
+            RowWriteStep::InsertInverted => {
+                return_if_io!(
+                    inverted_cursor.insert(&BTreeKey::IndexKey(write.key.as_record_ref()))
+                );
+                write.key =
+                    ImmutableRecord::from_values(&[Value::from_i64(write.position() as i64)], 1)?;
+                write.step = RowWriteStep::SeekStats;
+            }
+            RowWriteStep::NextInverted => {
+                return_if_io!(inverted_cursor.next());
+                if !inverted_cursor.has_record() {
+                    return Err(LimboError::Corrupt("inverted index corrupted".to_string()).into());
+                }
+                write.step = RowWriteStep::DeleteInverted;
+            }
+            RowWriteStep::DeleteInverted => {
+                return_if_io!(inverted_cursor.delete());
+                write.key =
+                    ImmutableRecord::from_values(&[Value::from_i64(write.position() as i64)], 1)?;
+                write.step = RowWriteStep::SeekStats;
+            }
+            RowWriteStep::SeekStats => {
+                let result = return_if_io!(stats_cursor.seek(
+                    SeekKey::IndexKey(write.key.as_record_ref()),
+                    SeekOp::GE { eq_only: true },
+                ));
+                match (kind, result) {
+                    (_, SeekResult::Found) => write.step = RowWriteStep::ReadStats,
+                    (RowWriteKind::Insert, SeekResult::NotFound | SeekResult::TryAdvance) => {
+                        let value = write.value();
+                        write.key = write.stats_row(1, value, value)?;
+                        write.step = RowWriteStep::UpdateStats;
+                    }
+                    (RowWriteKind::Delete, SeekResult::NotFound | SeekResult::TryAdvance) => {
+                        return Err(LimboError::Corrupt(
+                            "stats index corrupted: can't find component row".to_string(),
+                        )
+                        .into());
+                    }
+                }
+            }
+            RowWriteStep::ReadStats => {
+                let record = return_if_io!(stats_cursor.record());
+                let component = parse_stat_row(record)?;
+                let value = write.value();
+                write.key = match kind {
+                    RowWriteKind::Insert => write.stats_row(
+                        component.cnt + 1,
+                        value.min(component.min),
+                        value.max(component.max),
+                    )?,
+                    RowWriteKind::Delete => {
+                        write.stats_row(component.cnt - 1, component.min, component.max)?
+                    }
+                };
+                write.step = RowWriteStep::UpdateStats;
+            }
+            RowWriteStep::UpdateStats => {
+                return_if_io!(stats_cursor.insert(&BTreeKey::IndexKey(write.key.as_record_ref())));
+                write.idx += 1;
+                match write.vector.as_f32_sparse().idx.get(write.idx) {
+                    Some(&position) => {
+                        write.key = inverted_index_key(position, write.sum, write.rowid)?;
+                        write.step = RowWriteStep::SeekInverted;
+                    }
+                    None => *state = None,
+                }
+            }
+        }
+    }
+    Ok(IOResult::Done(()))
+}
+
+impl RowWrite {
+    /// Starts the write of the row in `values`. Returns `None` when the
+    /// vector has no components, because then there is nothing to write.
+    fn start(values: &[Register], kind: RowWriteKind) -> Result<Option<Self>> {
+        let Some(vector) = values[0].get_value().to_blob() else {
+            return Err(LimboError::InternalError(
+                "first value must be sparse vector".to_string(),
+            ));
+        };
+        let vector = Vector::from_slice_owned(vector)?;
+        if !matches!(vector.vector_type, VectorType::Float32Sparse) {
+            return Err(LimboError::InternalError(
+                "first value must be sparse vector".to_string(),
+            ));
+        }
+        let Some(rowid) = values[1].get_value().as_int() else {
+            return Err(LimboError::InternalError(
+                "second value must be i64 rowid".to_string(),
+            ));
+        };
+        let sum = vector.as_f32_sparse().values.iter().sum::<f32>() as f64;
+        if matches!(kind, RowWriteKind::Insert) && sum.is_nan() {
+            return Err(LimboError::InvalidArgument(
+                "sparse vector index: the sum of the components is NaN".to_string(),
+            ));
+        }
+        let Some(&position) = vector.as_f32_sparse().idx.first() else {
+            return Ok(None);
+        };
+        let key = inverted_index_key(position, sum, rowid)?;
+        Ok(Some(Self {
+            vector,
+            sum,
+            rowid,
+            idx: 0,
+            key,
+            step: RowWriteStep::SeekInverted,
+        }))
+    }
+
+    /// The position of the current component.
+    fn position(&self) -> u32 {
+        self.vector.as_f32_sparse().idx[self.idx]
+    }
+
+    /// The value of the current component.
+    fn value(&self) -> f64 {
+        self.vector.as_f32_sparse().values[self.idx] as f64
+    }
+
+    /// The stats row of the current component.
+    fn stats_row(&self, cnt: i64, min: f64, max: f64) -> Result<ImmutableRecord> {
+        tracing::debug!(
+            "update stats: {} (cnt={}, min={}, max={})",
+            self.position(),
+            cnt,
+            min,
+            max,
+        );
+        ImmutableRecord::from_values(
+            &[
+                Value::from_i64(self.position() as i64),
+                Value::from_i64(cnt),
+                Value::from_f64(min),
+                Value::from_f64(max),
+            ],
+            4,
+        )
+    }
+}
+
+/// The inverted index key of component `position` of the row `rowid`.
+fn inverted_index_key(position: u32, sum: f64, rowid: i64) -> Result<ImmutableRecord> {
+    ImmutableRecord::from_values(
+        &[
+            Value::from_i64(position as i64),
+            Value::from_f64(sum),
+            Value::from_i64(rowid),
+        ],
+        3,
+    )
+}
+
+impl Search {
+    /// Starts the search for the query in `values`: the sparse vector is
+    /// `values[1]` and the limit is `values[2]`.
+    fn start(values: &[Register]) -> Result<Self> {
+        let Some(vector) = values[1].get_value().to_blob() else {
+            return Err(LimboError::InternalError(
+                "first value must be sparse vector".to_string(),
+            ));
+        };
+        let Some(limit) = values[2].get_value().as_int() else {
+            return Err(LimboError::InternalError(
+                "second value must be i64 limit parameter".to_string(),
+            ));
+        };
+        let vector = Vector::from_slice_owned(vector)?;
+        if !matches!(vector.vector_type, VectorType::Float32Sparse) {
+            return Err(LimboError::InternalError(
+                "first value must be sparse vector".to_string(),
+            ));
+        }
+        let sum = vector.as_f32_sparse().values.iter().sum::<f32>() as f64;
+        Ok(Self {
+            vector,
+            sum,
+            limit,
+            query_components: Vec::new(),
+            components: VecDeque::new(),
+            collected: HashSet::default(),
+            distances: BTreeSet::new(),
+            current: VecDeque::new(),
+            step: SearchStep::CollectComponent { idx: 0 },
+        })
     }
 }

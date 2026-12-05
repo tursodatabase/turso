@@ -17,6 +17,93 @@ use turso_ext::{ConstraintOp, ResultCode, VTabCursor, VTabModule, VTable};
 use turso_sqlite::SqliteDialect;
 
 #[test]
+fn native_nan_results_are_null_before_sql_consumes_them() {
+    let conn = connection(
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .extension_function(
+                ExternalFunc::new_native_scalar(
+                    "raw_nan".into(),
+                    FunctionArity::Exact(0),
+                    false,
+                    RawNan,
+                )
+                .unwrap(),
+            )
+            .extension_function(
+                ExternalFunc::new_native_scalar(
+                    "typed_nan".into(),
+                    FunctionArity::Exact(0),
+                    false,
+                    TypedNan,
+                )
+                .unwrap(),
+            ),
+    );
+    assert_eq!(
+        conn.prepare("SELECT raw_nan() IS NULL, typed_nan() IS NULL, coalesce(abs(raw_nan()), 7)")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        vec![vec![
+            Value::from_i64(1),
+            Value::from_i64(1),
+            Value::from_i64(7)
+        ]]
+    );
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    conn.execute("CREATE INDEX t_x ON t(x)").unwrap();
+    conn.execute("INSERT INTO t VALUES (raw_nan()), (typed_nan())")
+        .unwrap();
+    assert_eq!(
+        conn.prepare("SELECT count(*) FROM t INDEXED BY t_x WHERE x IS NULL")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        vec![vec![Value::from_i64(2)]]
+    );
+    conn.execute("DELETE FROM t WHERE x IS NULL").unwrap();
+    assert_eq!(
+        conn.prepare("PRAGMA integrity_check")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        vec![vec![Value::build_text("ok")]]
+    );
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RawNan;
+impl ScalarFunction for RawNan {
+    type Call = Self;
+    fn create_call(&self) -> Result<Self> {
+        Ok(*self)
+    }
+}
+impl ScalarCall for RawNan {
+    type Output = Value;
+    fn step(&mut self, _context: &ScalarFuncContext<'_>, _args: &[Register]) -> IOResultOr<Value> {
+        Ok(IOResult::Done(Value::Numeric(Numeric::Float(
+            turso_core::Double::new(f64::NAN),
+        ))))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TypedNan;
+impl ScalarFunction for TypedNan {
+    type Call = Self;
+    fn create_call(&self) -> Result<Self> {
+        Ok(*self)
+    }
+}
+impl ScalarCall for TypedNan {
+    type Output = f64;
+    fn step(&mut self, _context: &ScalarFuncContext<'_>, _args: &[Register]) -> IOResultOr<f64> {
+        Ok(IOResult::Done(f64::NAN))
+    }
+}
+
+#[test]
 fn native_scalar_accepts_only_declared_argument_counts() {
     for arity in [
         FunctionArity::OneOf(&[]),
@@ -129,7 +216,8 @@ fn native_scalar_borrows_the_same_registers_across_io() {
         io: &io,
         clock: &io,
         statement_times: &statement_times,
-        collation: CollationSeq::BINARY,
+        collation: &CollationSeq::BINARY,
+        pure_call: None,
     };
     let value = finish(&queue, || {
         function.func.call_scalar(&mut state, &context, &args)
@@ -509,7 +597,7 @@ fn native_scalar_helper_queries_release_nested_trigger_state_on_cancellation() {
                     _ => unreachable!(),
                 }
                 assert!(!conn.is_nested_stmt(), "{mode}: {explicit}: {cancellation}");
-                assert!(conn.executing_triggers.read().is_empty());
+                assert!(conn.executing_triggers.is_empty());
                 // An I/O error rolls back the whole transaction, like SQLite
                 // on SQLITE_IOERR, so the explicit transaction (and its 503
                 // row) is already gone and COMMIT has nothing to commit.
@@ -1073,7 +1161,7 @@ fn abort_releases_nested_trigger_calls_and_restores_trigger_state() {
         .unwrap();
         let mut stmt = conn.prepare("INSERT INTO parent VALUES (7)").unwrap();
         assert!(matches!(stmt.step().unwrap(), StepResult::IO));
-        assert_eq!(conn.executing_triggers.read().len(), 2);
+        assert_eq!(conn.executing_triggers.len(), 2);
         assert_eq!(conn.last_insert_rowid(), 97);
         if fail_completion {
             queue
@@ -1089,7 +1177,7 @@ fn abort_releases_nested_trigger_calls_and_restores_trigger_state() {
             stmt.reset().unwrap();
         }
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
-        assert!(conn.executing_triggers.read().is_empty());
+        assert!(conn.executing_triggers.is_empty());
         assert_eq!(conn.last_insert_rowid(), 7);
         assert!(conn
             .prepare("SELECT id FROM parent")
@@ -1208,7 +1296,7 @@ fn live_aggregate_accumulators_cannot_be_copied() {
         Value::from_i64(17),
         Value::build_text("aggregate payload"),
     ]));
-    let external = Register::Aggregate(AggContext::External(ExternalAggState {
+    let external = Register::Aggregate(AggContext::External(Box::new(ExternalAggState {
         context: 0,
         state: std::ptr::null_mut(),
         argc: 2,
@@ -1216,7 +1304,7 @@ fn live_aggregate_accumulators_cannot_be_copied() {
         finalize_fn: unused_aggregate_finalize,
         aggregate_destructor: None,
         value_destructor: None,
-    }));
+    })));
     for source in [&builtin, &external, &original] {
         assert!(catch_unwind(AssertUnwindSafe(|| source.try_clone())).is_err());
         let mut destination = Register::Value(Value::from_i64(97));
@@ -1363,11 +1451,7 @@ fn native_module_creation_and_reload_receive_sql_arguments_as_core_values() {
                 "create virtual table reloaded using argument_module{args}"
             )),
             &conn.syms.read(),
-            &mut turso_core::alloc::vec![],
-            &mut turso_core::HashMap::default(),
-            &mut turso_core::HashMap::default(),
-            &mut turso_core::HashMap::default(),
-            &mut turso_core::HashMap::default(),
+            &mut turso_core::schema::UnbuiltViewsAndIndexes::default(),
             &|_| None,
             &SqliteDialect,
         )
@@ -1779,6 +1863,57 @@ fn native_writes_yield_and_keep_existing_transaction_callbacks() {
     assert_eq!(*rows.lock(), vec![(1, 14)]);
     conn.execute("DROP TABLE store").unwrap();
     assert_eq!(events.lock().last(), Some(&"destroy"));
+}
+
+#[test]
+fn native_insert_returning_writes_and_returns_every_row() {
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let rows = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+        "native_store",
+        VTabKind::VirtualTable,
+        RowsModule {
+            queue: queue.clone(),
+            rows: rows.clone(),
+            events: events.clone(),
+            writable: true,
+        },
+    ));
+    conn.execute("CREATE VIRTUAL TABLE store USING native_store")
+        .unwrap();
+    let mut insert = conn
+        .prepare("INSERT INTO store(value) VALUES (13), (27) RETURNING value, rowid")
+        .unwrap();
+    assert_eq!(
+        collect(&mut insert, &queue),
+        vec![
+            vec![Value::from_i64(13), Value::from_i64(-1)],
+            vec![Value::from_i64(27), Value::from_i64(-1)],
+        ]
+    );
+    assert_eq!(*rows.lock(), vec![(1, 13), (2, 27)]);
+}
+
+#[test]
+fn native_insert_select_from_same_table_passes_values_without_affinity() {
+    let rows = Arc::new(Mutex::new(Vec::new()));
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+        "text_store",
+        VTabKind::VirtualTable,
+        TextStoreModule { rows: rows.clone() },
+    ));
+    conn.execute("CREATE VIRTUAL TABLE store USING text_store")
+        .unwrap();
+    conn.execute("INSERT INTO store VALUES ('a')").unwrap();
+    // The SELECT reads the table the INSERT writes to, so the rows go through
+    // a temporary table, which must not apply the TEXT affinity of `value`.
+    conn.execute("INSERT INTO store SELECT 5 FROM store")
+        .unwrap();
+    assert_eq!(
+        *rows.lock(),
+        vec![Value::build_text("a"), Value::from_i64(5)]
+    );
 }
 
 #[test]
@@ -2643,6 +2778,107 @@ impl TableUpdate for RowsUpdate {
     }
 }
 
+/// A writable module with one TEXT column that stores the values it receives
+/// unchanged.
+#[derive(Clone, Debug)]
+struct TextStoreModule {
+    rows: Arc<Mutex<Vec<Value>>>,
+}
+
+impl VirtualTableModule for TextStoreModule {
+    type Table = TextStoreTable;
+
+    fn schema(&self, _args: &[Value]) -> Result<String> {
+        Ok("CREATE TABLE x(value TEXT)".into())
+    }
+
+    fn create(&self, _args: &[Value]) -> Result<Self::Table> {
+        Ok(TextStoreTable {
+            rows: self.rows.clone(),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct TextStoreTable {
+    rows: Arc<Mutex<Vec<Value>>>,
+}
+
+impl VirtualTable for TextStoreTable {
+    type Cursor = TextStoreCursor;
+
+    fn open(&self, _connection: Arc<Connection>) -> Result<Self::Cursor> {
+        Ok(TextStoreCursor {
+            rows: self.rows.lock().clone(),
+            index: 0,
+        })
+    }
+
+    fn best_index(
+        &self,
+        _constraints: &[ConstraintInfo],
+        _order_by: &[OrderByInfo],
+    ) -> Result<IndexInfo, ResultCode> {
+        Ok(IndexInfo::default())
+    }
+
+    fn readonly(&self) -> bool {
+        false
+    }
+
+    fn create_update(&mut self, args: Vec<Value>) -> Result<Box<dyn TableUpdate>> {
+        Ok(Box::new(TextStoreUpdate {
+            args,
+            rows: self.rows.clone(),
+        }))
+    }
+}
+
+struct TextStoreCursor {
+    rows: Vec<Value>,
+    index: usize,
+}
+
+impl VirtualTableCursor for TextStoreCursor {
+    fn filter(
+        &mut self,
+        _args: &[Value],
+        _idx_str: Option<&str>,
+        _idx_num: i32,
+    ) -> IOResultOr<bool> {
+        self.index = 0;
+        Ok(IOResult::Done(!self.rows.is_empty()))
+    }
+
+    fn next(&mut self) -> IOResultOr<bool> {
+        self.index += 1;
+        Ok(IOResult::Done(self.index < self.rows.len()))
+    }
+
+    fn column(&mut self, column: usize) -> IOResultOr<Value> {
+        assert_eq!(column, 0);
+        Ok(IOResult::Done(self.rows[self.index].clone()))
+    }
+
+    fn rowid(&self) -> i64 {
+        self.index as i64 + 1
+    }
+}
+
+struct TextStoreUpdate {
+    args: Vec<Value>,
+    rows: Arc<Mutex<Vec<Value>>>,
+}
+
+impl TableUpdate for TextStoreUpdate {
+    fn step(&mut self) -> IOResultOr<Option<i64>> {
+        assert_eq!(self.args[0], Value::Null, "only INSERT is supported");
+        let mut rows = self.rows.lock();
+        rows.push(self.args[2].clone());
+        Ok(IOResult::Done(Some(rows.len() as i64)))
+    }
+}
+
 fn integer(value: &Value) -> i64 {
     let Value::Numeric(Numeric::Integer(value)) = value else {
         panic!("expected integer, got {value:?}");
@@ -2920,7 +3156,8 @@ fn declared_return_type_of_extension_functions_matches_what_they_return() {
             })
             .1;
         let expected = match return_type {
-            ReturnType::Integer => "integer",
+            // A function that answers a condition returns the integer 1 or 0.
+            ReturnType::Integer | ReturnType::Boolean => "integer",
             ReturnType::Real => "real",
             ReturnType::Text => "text",
             ReturnType::Blob => "blob",

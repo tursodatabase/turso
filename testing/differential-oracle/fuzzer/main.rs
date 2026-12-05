@@ -80,6 +80,16 @@ struct Args {
     /// defining query.
     #[arg(long, conflicts_with = "mvcc")]
     ivm: bool,
+
+    /// Do not run each SELECT again on Turso after stepping part of it and
+    /// resetting it.
+    #[arg(long)]
+    no_reexecution_check: bool,
+
+    /// Do not run `PRAGMA integrity_check` after committed writes and at the
+    /// end of the run.
+    #[arg(long)]
+    no_integrity_check: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -290,6 +300,8 @@ fn run_single_inner(args: &Args) -> Result<differential_fuzzer::SimStats> {
         recursive_cte_focus: args.recursive_cte_focus,
         weight_profile: args.profile,
         ivm: args.ivm,
+        reexecution_check: !args.no_reexecution_check,
+        integrity_check: !args.no_integrity_check,
     };
 
     tracing::info!("Starting differential_fuzzer with config: {:?}", config);

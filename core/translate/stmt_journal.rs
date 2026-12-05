@@ -16,18 +16,22 @@
 //!
 //! - **mayAbort**: the statement may fail mid-execution with an ABORT (e.g.
 //!   constraint violation, FK violation, RAISE(ABORT) in a trigger). If a
-//!   multi-write statement can never abort, partial rollback is moot.
+//!   multi-write statement can never abort, partial rollback is moot. The
+//!   analysis here covers the statement's own constraints; the program
+//!   builder adds function calls, halts that raise an ABORT error (such as
+//!   RAISE(ABORT) or a window frame offset check) and trigger bodies that
+//!   may abort as it emits them (`ProgramBuilder::may_abort`).
 //!
 //! Both flags default to `true` (conservative). Each DML translate path calls
 //! into this module to set them to `false` when safe.
 
+use crate::ast::{ResolveType, TriggerEvent};
 use crate::namespace::NamespaceRef;
 use crate::translate::emitter::Resolver;
 use crate::translate::plan::{ColumnMask, DeletePlan, DmlSafetyReason, UpdatePlan};
 use crate::translate::trigger_exec::has_triggers_including_temp;
 use crate::vdbe::builder::ProgramBuilder;
 use crate::{sync::Arc, Connection, Result};
-use turso_parser::ast::{ResolveType, TriggerEvent};
 
 /// Check whether any DDL-level constraint (IPK or index) uses REPLACE.
 pub(crate) fn any_index_or_ipk_has_replace(
@@ -63,11 +67,9 @@ fn table_has_fks(
     table_name: &str,
 ) -> bool {
     connection.foreign_keys_enabled()
-        && (resolver.with_schema(namespace.database_id, |s| {
-            s.has_child_fks(namespace.id, table_name)
-        }) || resolver.with_schema(namespace.database_id, |s| {
-            s.any_resolved_fks_referencing(namespace.id, table_name)
-        }))
+        && resolver.with_schema(namespace.database_id, |s| {
+            s.has_foreign_keys(namespace.id, table_name)
+        })
 }
 
 /// Check whether a table has dependent incremental materialized views.
@@ -168,10 +170,10 @@ pub(crate) fn set_insert_stmt_journal_flags(
     let (index_modes, has_index_method): (Vec<(Option<ResolveType>, bool)>, bool) = resolver
         .with_schema(namespace.database_id, |s| {
             (
-                s.get_indices(namespace.id, &table.name)
+                s.get_indices(namespace.id, table.name.as_str())
                     .map(|idx| (idx.on_conflict, idx.unique))
                     .collect(),
-                s.get_indices(namespace.id, &table.name)
+                s.get_indices(namespace.id, table.name.as_str())
                     .any(|idx| idx.index_method.is_some()),
             )
         });
@@ -181,7 +183,8 @@ pub(crate) fn set_insert_stmt_journal_flags(
         table.rowid_alias_conflict_clause,
         index_modes.iter().map(|(oc, _)| *oc),
     );
-    let has_materialized_views = table_has_materialized_views(resolver, namespace, &table.name);
+    let has_materialized_views =
+        table_has_materialized_views(resolver, namespace, table.name.as_str());
     let has_check = !table.check_constraints.is_empty();
     // Multi-row AUTOINCREMENT inserts taint `may_abort` even when no
     // constraint clause is declared on the table: `op_sequence_compute_next`
@@ -202,8 +205,9 @@ pub(crate) fn set_insert_stmt_journal_flags(
     // expression error strikes mid-statement; the statement needs a savepoint
     // to undo the row. SQLite gets the same effect because it implements
     // RETURNING as an internal trigger.
-    let may_abort = has_triggers
-        || has_returning
+    // A trigger body that may abort marks the builder when it is compiled
+    // (see ProgramBuilder::mark_may_abort), so triggers are not listed here.
+    let may_abort = has_returning
         || has_materialized_views
         || has_index_method
         || has_fks
@@ -267,7 +271,12 @@ pub(crate) fn set_update_stmt_journal_flags(
         &btree_table,
         connection,
     );
-    let has_fks = table_has_fks(connection, resolver, namespace, btree_table.name.as_str());
+    let has_fks = table_has_fks(
+        connection,
+        resolver,
+        namespace,
+        &btree_table.name.to_ascii_lowercase(),
+    );
 
     let or_conflict = plan.or_conflict.unwrap_or(ResolveType::Abort);
     let has_statement_conflict = plan.or_conflict.is_some();
@@ -316,9 +325,9 @@ pub(crate) fn set_update_stmt_journal_flags(
         || !btree_table.unique_sets.is_empty()
         || plan.indexes_to_update.iter().any(|idx| idx.unique);
 
-    // RETURNING evaluates after the row write; see set_insert_stmt_journal_flags.
-    let may_abort = has_triggers
-        || has_returning
+    // RETURNING evaluates after the row write, and triggers mark the builder
+    // themselves; see set_insert_stmt_journal_flags.
+    let may_abort = has_returning
         || has_materialized_views
         || has_index_method
         || has_fks
@@ -335,6 +344,35 @@ pub(crate) fn set_update_stmt_journal_flags(
         );
     program.set_may_abort(may_abort);
     Ok(())
+}
+
+/// Whether an UPDATE checks a foreign key: it assigns a child key column of the table,
+/// or it may change a parent key that another table references (sqlite3FkRequired).
+pub(crate) fn update_checks_fks(
+    connection: &Connection,
+    resolver: &Resolver,
+    plan: &UpdatePlan,
+    btree_table: &crate::schema::BTreeTable,
+    updated_cols: &ColumnMask,
+) -> Result<bool> {
+    if !connection.foreign_keys_enabled() {
+        return Ok(false);
+    }
+    let affected_cols = btree_table.columns_affected_by_update(updated_cols)?;
+    if btree_table
+        .foreign_keys
+        .iter()
+        .any(|fk| fk.child_key_assigned(btree_table, &affected_cols))
+    {
+        return Ok(true);
+    }
+    let parent_fks = crate::translate::fkeys::affected_parent_fks_for_update(
+        resolver,
+        btree_table,
+        updated_cols,
+        plan.target_table.namespace,
+    )?;
+    Ok(!parent_fks.is_empty())
 }
 
 /// Set multi_write / may_abort for DELETE statements.
@@ -355,7 +393,7 @@ pub(crate) fn set_delete_stmt_journal_flags(
         connection,
         resolver,
         target_table.namespace,
-        btree_table.name.as_str(),
+        &btree_table.name.to_ascii_lowercase(),
     );
 
     // After rowset rewriting (for triggers/safety), the target table op is reset to a
@@ -376,10 +414,10 @@ pub(crate) fn set_delete_stmt_journal_flags(
     }
 
     // DELETE has no ON CONFLICT clause, so NOT NULL/CHECK/UNIQUE don't apply —
-    // only triggers (RAISE(ABORT)), FK violations, a RETURNING expression, or
-    // materialized-view maintenance (both evaluated after the row is deleted)
-    // can abort.
-    if !has_triggers && !has_returning && !has_materialized_views && !has_index_method && !has_fks {
+    // only FK violations, a RETURNING expression, or materialized-view
+    // maintenance (both evaluated after the row is deleted) can abort. A
+    // trigger body that may abort marks the builder itself.
+    if !has_returning && !has_materialized_views && !has_index_method && !has_fks {
         program.set_may_abort(false);
     }
     Ok(())

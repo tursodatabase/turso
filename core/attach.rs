@@ -1,6 +1,7 @@
 //! ATTACH and DETACH: open a database on the connection and give it a
 //! namespace, or remove both.
 
+use crate::ast::{Expr, Literal};
 use crate::function::{Func, ScalarFunc};
 #[cfg(feature = "fs")]
 use crate::io::{MemoryIO, IO};
@@ -9,7 +10,6 @@ use crate::storage::journal_mode;
 #[cfg(feature = "fs")]
 use crate::sync::atomic::Ordering;
 use crate::sync::Arc;
-use crate::translate::collate::CollationSeq;
 use crate::translate::{
     emitter::Resolver,
     expr::{sanitize_string, translate_expr},
@@ -23,7 +23,6 @@ use crate::{is_memory_like, DatabaseOpts, EncryptionKey, IOResult};
 use crate::{
     turso_assert, Connection, Database, LimboError, Pager, Result, MAIN_DB_ID, TEMP_DB_ID,
 };
-use turso_parser::ast::{Expr, Literal};
 
 /// Translate ATTACH statement
 pub fn translate_attach(
@@ -34,6 +33,7 @@ pub fn translate_attach(
     program: &mut ProgramBuilder,
     connection: Arc<Connection>,
 ) -> Result<()> {
+    connection.dialect_ref().checks().validate_attach()?;
     if !connection.experimental_attach_enabled() {
         return Err(crate::LimboError::ParseError(
             "ATTACH is an experimental feature. Enable with --experimental-attach flag".to_string(),
@@ -120,13 +120,9 @@ pub fn translate_attach(
     // Call sqlite_attach function
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: arg_reg,
-        dest: arg_reg + 3, // Result register (not used but required)
-        func: crate::function::FuncCtx {
-            func: Func::Scalar(ScalarFunc::Attach),
-            arg_count: 3,
-            collation: CollationSeq::BINARY,
-        },
+        start_reg: crate::vdbe::insn::to_u32(arg_reg),
+        dest: crate::vdbe::insn::to_u32(arg_reg + 3), // Result register (not used but required)
+        func: crate::function::FuncCtx::new(Func::Scalar(ScalarFunc::Attach), 3),
     });
 
     Ok(())
@@ -139,6 +135,7 @@ pub fn translate_detach(
     program: &mut ProgramBuilder,
     connection: Arc<Connection>,
 ) -> Result<()> {
+    connection.dialect_ref().checks().validate_attach()?;
     if !connection.experimental_attach_enabled() {
         return Err(crate::LimboError::ParseError(
             "DETACH is an experimental feature. Enable with --experimental-attach flag".to_string(),
@@ -183,13 +180,9 @@ pub fn translate_detach(
     // Call sqlite_detach function
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: arg_reg,
-        dest: arg_reg + 1, // Result register (not used but required)
-        func: crate::function::FuncCtx {
-            func: Func::Scalar(ScalarFunc::Detach),
-            arg_count: 1,
-            collation: CollationSeq::BINARY,
-        },
+        start_reg: crate::vdbe::insn::to_u32(arg_reg),
+        dest: crate::vdbe::insn::to_u32(arg_reg + 1), // Result register (not used but required)
+        func: crate::function::FuncCtx::new(Func::Scalar(ScalarFunc::Detach), 1),
     });
 
     Ok(())
@@ -446,6 +439,7 @@ impl Connection {
         reserved_space: Option<u8>,
         state: &mut AttachDatabaseState,
     ) -> IOResultOr<()> {
+        self.dialect_ref().checks().validate_attach()?;
         loop {
             match state {
                 AttachDatabaseState::Start => {
@@ -614,6 +608,15 @@ impl Connection {
                     };
                 }
                 AttachDatabaseState::Publish { alias, db, pager } => {
+                    // Another statement on this connection can attach the same
+                    // alias while this one waits for I/O after the check in
+                    // `Start`, so check again before publishing.
+                    if self.is_attached(alias) {
+                        return Err(LimboError::InvalidArgument(format!(
+                            "database {alias} is already in use"
+                        ))
+                        .into());
+                    }
                     self.has_non_main_pagers.store(true, Ordering::Release);
                     let database_id = self
                         .attached_databases
@@ -635,6 +638,7 @@ impl Connection {
 
     // Detach a database by alias name
     pub(crate) fn detach_database(&self, alias: &str) -> Result<()> {
+        self.dialect_ref().checks().validate_attach()?;
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }

@@ -1,0 +1,177 @@
+@database :memory:
+
+test modifier-on-int-column {
+    create table t (a int(3))
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "\("
+}
+
+test modifier-on-text-column {
+    create table t (a text(5))
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "text"
+}
+
+test modifier-on-uuid-column {
+    create table t (a uuid(2))
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "uuid"
+}
+
+test modifier-on-bool-column {
+    create table t (a boolean(1))
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "\("
+}
+
+test modifier-on-quoted-char-column {
+    create table t (a "char"(2))
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "char"
+}
+
+test modifier-on-date-column {
+    create table t (a date(2))
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "date"
+}
+
+test modifier-on-int-in-add-column {
+    create table t (b int); alter table t add column a bigint(3)
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "\("
+}
+
+test modifier-on-int-in-a-cast {
+    select 1::int(3)
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "\("
+}
+
+test modifier-on-text-in-a-cast {
+    select 'a'::text(3)
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "text"
+}
+
+test modifier-on-quoted-char-in-a-cast {
+    select 'a'::"char"(2)
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "char"
+}
+
+test modifier-on-varchar-column-is-allowed {
+    create table t (a varchar(5)); insert into t values ('abcdef')
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(5\)
+}
+
+test modifier-on-char-n-column-is-allowed {
+    create table t (a char(3)); insert into t values ('abcd')
+}
+@sqlstate 22001
+expect error {
+    value too long for type character\(3\)
+}
+
+test modifier-on-numeric-column-is-allowed {
+    create table t (a numeric(5, 2)); insert into t values (1234.5)
+}
+@sqlstate 22003
+expect error {
+    numeric field overflow
+}
+
+test modifier-on-text-array-column {
+    create table t (a text(3)[])
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "text\[\]"
+}
+
+test modifier-on-int4-array-column {
+    create table t (a int4(3)[])
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "int4\[\]"
+}
+
+test modifier-on-uuid-array-column {
+    create table t (a uuid(2)[])
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "uuid\[\]"
+}
+
+test modifier-on-text-array-cast {
+    select 'a'::text(3)[]
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "text\[\]"
+}
+
+test modifier-on-int4-array-cast {
+    select '1'::int4(3)[]
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "int4\[\]"
+}
+
+test modifier-on-text-two-dimensional-array {
+    create table t (a text(3)[][])
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "text\[\]"
+}
+
+test modifier-on-text-domain {
+    create domain d as text(3)
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "text"
+}
+
+test modifier-on-text-array-domain {
+    create domain d as text(3)[]
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "text\[\]"
+}
+
+test modifier-on-text-alter-column {
+    create table t (a int); alter table t alter column a type text(3)
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "text"
+}

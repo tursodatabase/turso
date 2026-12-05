@@ -1,0 +1,39 @@
+@database :memory:
+
+# PostgreSQL refuses an aggregate in the SET values of UPDATE, also with a
+# FROM clause (parse_agg.c, EXPR_KIND_UPDATE_SOURCE). SQLite computes such an
+# aggregate over all the joined rows. The SQLite tests are in
+# sqlite/conformance/sqlite-sqltests/update-from.sqltest.
+
+setup data {
+    CREATE TABLE t (a int, b int);
+    CREATE TABLE u (k int, v int);
+    INSERT INTO t VALUES (1, 2), (2, 3);
+    INSERT INTO u VALUES (1, 10), (1, 20), (2, 30);
+}
+
+@setup data
+test update-from-direct-aggregate-is-refused {
+    UPDATE t SET b = max(u.v) FROM u WHERE u.k = t.a;
+}
+@sqlstate 42803
+expect error {
+}
+
+@setup data
+test update-from-subquery-aggregate-of-from-column-is-refused {
+    UPDATE t SET b = (SELECT max(u.v)) FROM u WHERE u.k = t.a;
+}
+@sqlstate 42803
+expect error {
+}
+
+@setup data
+test update-from-aggregate-in-subquery-with-from-is-allowed {
+    UPDATE t SET b = (SELECT max(x.v) FROM u AS x WHERE x.k = t.a) FROM u WHERE u.k = t.a;
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    1|20
+    2|30
+}

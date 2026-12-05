@@ -25,7 +25,7 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
             }
             1
         }
-        Expr::Register { .. } => 1,
+        Expr::Register { .. } | Expr::AggregateOfEnclosingQuery { .. } => 1,
         Expr::Case {
             base,
             when_then_pairs,
@@ -160,7 +160,7 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
             }
             1
         }
-        Expr::Variable(_) => 1,
+        Expr::Parameter(_) => 1,
         Expr::SubqueryResult { query_type, .. } => match query_type {
             SubqueryType::Exists { .. } => 1,
             SubqueryType::In { .. } => 1,

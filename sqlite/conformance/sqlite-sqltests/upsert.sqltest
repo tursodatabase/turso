@@ -225,6 +225,184 @@ expect {
 }
 
 @cross-check-integrity
+test upsert-do-update-set-subqueries {
+    CREATE TABLE p (sku TEXT PRIMARY KEY, qty, price);
+    CREATE TABLE prices (sku, price);
+    INSERT INTO prices VALUES ('a', 9), ('b', 4);
+    INSERT INTO p VALUES ('a', 1, 0);
+    INSERT INTO p(sku, qty) VALUES ('a', 2)
+      ON CONFLICT(sku) DO UPDATE SET qty = qty + excluded.qty,
+        price = (SELECT price FROM prices WHERE prices.sku = excluded.sku);
+    SELECT * FROM p;
+    INSERT INTO p VALUES ('a', 0, 0)
+      ON CONFLICT(sku) DO UPDATE SET price = (SELECT max(price) FROM prices) + 1;
+    SELECT * FROM p;
+}
+expect {
+    a|3|9
+    a|3|10
+}
+
+# An uncorrelated subquery runs once, at the first conflict: after row 3 is
+# inserted and before row 4 is.
+@cross-check-integrity
+test upsert-do-update-set-subquery-runs-once {
+    CREATE TABLE s1 (id INTEGER PRIMARY KEY, c);
+    INSERT INTO s1 VALUES (1, 0), (2, 0);
+    INSERT INTO s1 VALUES (3, 0), (1, 0), (4, 0), (2, 0)
+      ON CONFLICT(id) DO UPDATE SET c = (SELECT count(*) FROM s1);
+    SELECT * FROM s1;
+}
+expect {
+    1|3
+    2|3
+    3|0
+    4|0
+}
+
+@cross-check-integrity
+test upsert-do-update-set-subqueries-read-each-row {
+    CREATE TABLE s2 (id INTEGER PRIMARY KEY, c, d);
+    CREATE TABLE s2x (x);
+    INSERT INTO s2x VALUES (1), (2), (5);
+    INSERT INTO s2 VALUES (1, 0, 0), (2, 0, 0);
+    INSERT INTO s2 VALUES (1, 5, 0), (2, 105, 0)
+      ON CONFLICT(id) DO UPDATE SET c = (SELECT (SELECT excluded.c) + 100),
+        d = (SELECT count(*) FROM s2x WHERE x > s2.id);
+    SELECT * FROM s2;
+}
+expect {
+    1|105|2
+    2|205|1
+}
+
+# The subquery that reads excluded runs for each conflict, and the count inside
+# it still runs once: row 2 gets the count from the first conflict.
+@cross-check-integrity
+test upsert-do-update-subquery-in-one-that-reads-excluded-runs-once {
+    CREATE TABLE s3 (id INTEGER PRIMARY KEY, c);
+    INSERT INTO s3 VALUES (1, 0), (2, 0);
+    INSERT INTO s3 VALUES (3, 0), (1, 100), (4, 0), (2, 200)
+      ON CONFLICT(id) DO UPDATE SET c = (SELECT excluded.c + (SELECT count(*) FROM s3));
+    SELECT * FROM s3;
+}
+expect {
+    1|103
+    2|203
+    3|0
+    4|0
+}
+
+@cross-check-integrity
+test upsert-do-update-subquery-names-target-by-alias {
+    CREATE TABLE ta (id INTEGER PRIMARY KEY, c);
+    INSERT INTO ta VALUES (1, 10);
+    INSERT INTO ta AS a VALUES (1, 5)
+      ON CONFLICT(id) DO UPDATE SET c = (SELECT a.c + a.rowid + excluded.rowid * 100);
+    SELECT * FROM ta;
+}
+expect {
+    1|111
+}
+
+@cross-check-integrity
+test upsert-do-update-subquery-table-aliased-excluded {
+    CREATE TABLE te (id INTEGER PRIMARY KEY, c);
+    CREATE TABLE o (c);
+    INSERT INTO o VALUES (77);
+    INSERT INTO te VALUES (1, 0);
+    INSERT INTO te VALUES (1, 5)
+      ON CONFLICT(id) DO UPDATE SET c = (SELECT excluded.c FROM o AS excluded) + excluded.c;
+    SELECT * FROM te;
+}
+expect {
+    1|82
+}
+
+@cross-check-integrity
+test upsert-do-update-subquery-reads-cte {
+    CREATE TABLE tc (id INTEGER PRIMARY KEY, c);
+    INSERT INTO tc VALUES (1, 0);
+    WITH k AS (SELECT 42 AS v)
+    INSERT INTO tc VALUES (1, 5) ON CONFLICT(id) DO UPDATE SET c = (SELECT v FROM k);
+    SELECT * FROM tc;
+}
+expect {
+    1|42
+}
+
+@cross-check-integrity
+test upsert-do-update-set-row-value-subquery {
+    CREATE TABLE rv (id INTEGER PRIMARY KEY, c);
+    CREATE TABLE rvx (x);
+    INSERT INTO rvx VALUES (1), (2), (5);
+    INSERT INTO rv VALUES (1, 'a');
+    INSERT INTO rv VALUES (1, 'q')
+      ON CONFLICT(id) DO UPDATE SET (id, c) = (SELECT 10, max(x) FROM rvx);
+    SELECT * FROM rv;
+}
+expect {
+    10|5
+}
+
+@cross-check-integrity
+test upsert-do-update-where-subqueries {
+    CREATE TABLE w1 (id INTEGER PRIMARY KEY, c);
+    CREATE TABLE w1x (x);
+    INSERT INTO w1x VALUES (1), (2), (5);
+    INSERT INTO w1 VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd');
+    INSERT INTO w1 VALUES (1, 'z') ON CONFLICT(id) DO UPDATE SET c = excluded.c
+      WHERE (SELECT max(x) FROM w1x) > 3;
+    INSERT INTO w1 VALUES (2, 5), (3, 6) ON CONFLICT(id) DO UPDATE SET c = 'e'
+      WHERE EXISTS (SELECT 1 FROM w1x WHERE x = excluded.c);
+    INSERT INTO w1 VALUES (4, 2) ON CONFLICT(id) DO UPDATE SET c = 'i'
+      WHERE excluded.c IN (SELECT x FROM w1x);
+    SELECT * FROM w1;
+}
+expect {
+    1|z
+    2|e
+    3|c
+    4|i
+}
+
+# The subquery runs once, so the update of row 1 does not stop the update of
+# row 2.
+@cross-check-integrity
+test upsert-do-update-where-subquery-runs-once {
+    CREATE TABLE w2 (id INTEGER PRIMARY KEY, c);
+    INSERT INTO w2 VALUES (1, 0), (2, 0);
+    INSERT INTO w2 VALUES (1, 0), (2, 0) ON CONFLICT(id) DO UPDATE SET c = c + 1
+      WHERE (SELECT count(*) FROM w2 WHERE c > 0) < 1;
+    SELECT * FROM w2;
+}
+expect {
+    1|1
+    2|1
+}
+
+@cross-check-integrity
+test upsert-do-update-subqueries-in-trigger {
+    CREATE TABLE tg (id INTEGER PRIMARY KEY, c);
+    CREATE TABLE tgx (x);
+    CREATE TABLE tglog (k);
+    INSERT INTO tgx VALUES (1), (2), (5);
+    INSERT INTO tg VALUES (1, 'a'), (2, 'b');
+    CREATE TRIGGER tglog_ai AFTER INSERT ON tglog BEGIN
+      INSERT INTO tg VALUES (new.k, 'q')
+        ON CONFLICT(id) DO UPDATE SET c = (SELECT max(x) FROM tgx WHERE x <= new.k)
+        WHERE EXISTS (SELECT 1 FROM tgx WHERE x = new.k);
+    END;
+    INSERT INTO tglog VALUES (7), (1), (2);
+    SELECT * FROM tg;
+}
+expect {
+    1|1
+    2|2
+    7|q
+}
+
+@cross-check-integrity
 test upsert-rowid-in-set {
     CREATE TABLE rid (id INTEGER PRIMARY KEY, name);
     INSERT INTO rid VALUES (5,'foo');
@@ -1264,35 +1442,40 @@ expect {
 }
 
 # With an upsert clause that does not target the rowid, the INTEGER PRIMARY
-# KEY ON CONFLICT REPLACE check runs right after the upsert target indexes,
-# before the other indexes: the old row is deleted before `a` is checked.
+# KEY ON CONFLICT REPLACE check still runs after all other constraint checks,
+# so an IGNORE or ABORT on another index fires before the old row is deleted.
+# SQLite 3.50.4 checks the rowid right after the upsert target indexes. When a
+# later IGNORE then skips the row, it has removed the old row's index entries
+# but kept the row, so integrity_check fails (see
+# upsert-do-nothing-rowid-replace-runs-after-other-index-ignore). The tests of
+# this order follow SQLite 3.54.1, the first release that defers the rowid check.
 @cross-check-integrity
-test upsert-rowid-replace-runs-before-other-index-ignore {
+@skip-if sqlite "SQLite 3.50.4 checks the rowid REPLACE before the other indexes; SQLite 3.54.1 defers it"
+test upsert-rowid-replace-runs-after-other-index-ignore {
     CREATE TABLE u(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, a UNIQUE ON CONFLICT IGNORE, b UNIQUE, n);
     INSERT INTO u VALUES(0,0,0,0);
     INSERT INTO u VALUES(0,0,4,0) ON CONFLICT(b) DO UPDATE SET n=n+1;
     SELECT * FROM u;
 }
 expect {
-    0|0|4|0
+    0|0|0|0
 }
 
+# Follows SQLite 3.54.1, which defers the rowid REPLACE (see above).
 @cross-check-integrity
-test upsert-rowid-replace-runs-before-other-index-abort {
+@skip-if sqlite "SQLite 3.50.4 checks the rowid REPLACE before the other indexes; SQLite 3.54.1 defers it"
+test upsert-rowid-replace-runs-after-other-index-abort {
     CREATE TABLE u(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, a UNIQUE, b UNIQUE, n);
     INSERT INTO u VALUES(0,0,0,0);
     INSERT INTO u VALUES(0,0,4,0) ON CONFLICT(b) DO UPDATE SET n=n+1;
-    SELECT * FROM u;
 }
-expect {
-    0|0|4|0
+expect error {
+    UNIQUE constraint failed: u.a
 }
 
-# The rowid REPLACE delete has already run when `a` conflicts with another row
-# and IGNORE skips the new row. The foreign key makes SQLite delete the whole
-# old row; without one it removes only the old row's index entries, which
-# leaves its indexes out of step with the table.
+# Follows SQLite 3.54.1, which defers the rowid REPLACE (see above).
 @cross-check-integrity
+@skip-if sqlite "SQLite 3.50.4 checks the rowid REPLACE before the other indexes; SQLite 3.54.1 defers it"
 test upsert-rowid-replace-then-other-index-ignore-on-other-row {
     PRAGMA foreign_keys=ON;
     CREATE TABLE u(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, a UNIQUE ON CONFLICT IGNORE, b UNIQUE, n);
@@ -1305,6 +1488,513 @@ test upsert-rowid-replace-then-other-index-ignore-on-other-row {
 }
 expect {
     0|0|0|0
+    1|1|1|1
     2|2|2|2
-    NULL
+    1
+}
+
+# Follows SQLite 3.54.1. SQLite 3.50.4 removes row 2's index entries and then
+# skips the new row on the IGNORE of b, so integrity_check fails.
+@cross-check-integrity
+@skip-if sqlite "SQLite 3.50.4 checks the rowid REPLACE before the other indexes; SQLite 3.54.1 defers it"
+test upsert-do-nothing-rowid-replace-runs-after-other-index-ignore {
+    CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b UNIQUE ON CONFLICT IGNORE, c UNIQUE);
+    INSERT INTO t VALUES (1,'x',1),(2,'y',2);
+    INSERT INTO t VALUES (2,'x',3) ON CONFLICT(c) DO NOTHING;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    1|x|1
+    2|y|2
+}
+
+# The deferred rowid REPLACE deletes the old row when no other constraint
+# stops the new row.
+@cross-check-integrity
+test upsert-do-nothing-deferred-rowid-replace-replaces-row {
+    CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b UNIQUE ON CONFLICT IGNORE, c UNIQUE);
+    INSERT INTO t VALUES (1,'x',1),(2,'y',2);
+    INSERT INTO t VALUES (2,'z',3) ON CONFLICT(c) DO NOTHING;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    1|x|1
+    2|z|3
+}
+
+# An INTEGER PRIMARY KEY is stored only as the rowid, with NULL in its record
+# slot. The last bytes of the page are the only cell: payload size, rowid,
+# header size, serial type 0 (NULL) for id, then the serial type of v
+# (8 = constant 0, 9 = constant 1).
+@backend cli
+@skip-if sqlite "the sqlite3 build used by the tests has no sqlite_dbpage"
+@skip-if mvcc "MVCC keeps the updated row out of the B-tree until a checkpoint"
+test upsert-do-update-stores-rowid-alias-as-null {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER);
+    INSERT INTO t VALUES(7, 0);
+    INSERT INTO t VALUES(7, 0) ON CONFLICT(id) DO UPDATE SET v = v + 1;
+    SELECT hex(substr(data, -6)) FROM sqlite_dbpage WHERE pgno = 2;
+}
+expect {
+    000307030009
+}
+
+@backend cli
+@skip-if sqlite "the sqlite3 build used by the tests has no sqlite_dbpage"
+@skip-if mvcc "MVCC keeps the updated row out of the B-tree until a checkpoint"
+test upsert-do-update-on-other-index-stores-rowid-alias-as-null {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER UNIQUE);
+    INSERT INTO t VALUES(7, 0);
+    INSERT INTO t VALUES(8, 0) ON CONFLICT(v) DO UPDATE SET v = v + 1;
+    SELECT hex(substr(data, -6)) FROM sqlite_dbpage WHERE pgno = 2;
+}
+expect {
+    000307030009
+}
+
+@backend cli
+@skip-if sqlite "the sqlite3 build used by the tests has no sqlite_dbpage"
+@skip-if mvcc "MVCC keeps the updated row out of the B-tree until a checkpoint"
+test upsert-do-update-set-rowid-alias-stores-null {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER);
+    CREATE TABLE c(x INTEGER REFERENCES t(id) ON UPDATE CASCADE);
+    INSERT INTO t VALUES(7, 0);
+    INSERT INTO c VALUES(7);
+    INSERT INTO t VALUES(7, 0) ON CONFLICT(id) DO UPDATE SET id = 9;
+    SELECT hex(substr(data, -6)) FROM sqlite_dbpage WHERE pgno = 2;
+    SELECT x FROM c;
+}
+expect {
+    000309030008
+    9
+}
+
+# With the rowid alias slot of the new row NULL in the record, triggers,
+# RETURNING, generated columns and indexes still read the new rowid.
+@cross-check-integrity
+test upsert-do-update-rowid-alias-seen-by-triggers-and-returning {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER, g AS (id * 2));
+    CREATE INDEX t_v_id ON t(v, id);
+    CREATE TABLE log(o, n, r, g);
+    CREATE TRIGGER tb BEFORE UPDATE ON t BEGIN INSERT INTO log VALUES(old.id, new.id, new.rowid, new.g); END;
+    CREATE TRIGGER ta AFTER UPDATE ON t BEGIN INSERT INTO log VALUES(old.id, new.id, new.rowid, new.g); END;
+    INSERT INTO t(id, v) VALUES(7, 0);
+    INSERT INTO t(id, v) VALUES(7, 0) ON CONFLICT(id) DO UPDATE SET v = v + 1 RETURNING id, rowid, g, v;
+    INSERT INTO t(id, v) VALUES(7, 0) ON CONFLICT(id) DO UPDATE SET id = 30 RETURNING id, rowid, g, v;
+    SELECT * FROM log;
+    SELECT id, v FROM t INDEXED BY t_v_id WHERE v >= 0;
+}
+expect {
+    7|7|14|1
+    30|30|60|1
+    7|7|7|14
+    7|7|7|14
+    7|30|30|60
+    7|30|30|60
+    30|1
+}
+
+@requires strict "uses STRICT tables"
+test upsert-excluded-reads-the-integer-primary-key-of-a-strict-table {
+    CREATE TABLE s(id INTEGER PRIMARY KEY, v INT UNIQUE, w TEXT) STRICT;
+    INSERT INTO s VALUES (1, 10, 'a'), (2, 20, 'b');
+    INSERT INTO s VALUES (1, 11, 'c') ON CONFLICT(id) DO UPDATE SET w = excluded.w || excluded.v || excluded.id;
+    INSERT INTO s(v, w) VALUES (20, 'd') ON CONFLICT(v) DO UPDATE SET w = excluded.w || excluded.id || excluded.rowid;
+    SELECT * FROM s ORDER BY id;
+}
+expect {
+    1|10|c111
+    2|20|d33
+}
+
+test upsert-excluded-reads-the-generated-rowid {
+    CREATE TABLE s(id INTEGER PRIMARY KEY, v INT UNIQUE, w TEXT);
+    INSERT INTO s VALUES (1, 10, 'a');
+    INSERT INTO s(v, w) VALUES (10, 'b') ON CONFLICT(v) DO UPDATE SET w = excluded.w || excluded.id || excluded.rowid;
+    SELECT * FROM s;
+}
+expect {
+    1|10|b22
+}
+
+@cross-check-integrity
+test upsert-excluded-reads-a-column-named-rowid {
+    CREATE TABLE p(a INTEGER PRIMARY KEY, rowid TEXT);
+    INSERT INTO p VALUES (1, 'x');
+    INSERT INTO p VALUES (1, 'y') ON CONFLICT DO UPDATE SET rowid = excluded.rowid;
+    SELECT * FROM p;
+}
+expect {
+    1|y
+}
+
+@cross-check-integrity
+test upsert-do-update-reads-a-column-named-oid {
+    CREATE TABLE p(a INTEGER PRIMARY KEY, oid TEXT, b TEXT);
+    INSERT INTO p VALUES (1, 'x', 'b');
+    INSERT INTO p VALUES (1, 'y', 'c') ON CONFLICT DO UPDATE SET oid = excluded.oid || p.oid || oid, b = excluded.rowid || p._rowid_ || rowid;
+    SELECT * FROM p;
+}
+expect {
+    1|yxx|111
+}
+
+# `excluded` is a row in registers (SQLite's NC_UUpsert), so an aggregate over
+# it belongs to the subquery, in SET and in the DO UPDATE WHERE.
+@cross-check-integrity
+test upsert-subquery-aggregates-excluded-row {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x, y);
+    INSERT INTO u VALUES (1, 5), (2, 6);
+    INSERT INTO t VALUES (1, 99) ON CONFLICT(a) DO UPDATE SET b = (SELECT sum(excluded.b));
+    INSERT INTO t VALUES (2, 99) ON CONFLICT(a) DO UPDATE SET b = (SELECT sum(excluded.b) FROM u);
+    INSERT INTO t VALUES (1, 7) ON CONFLICT(a) DO UPDATE SET b = 0 WHERE (SELECT sum(excluded.b)) > 50;
+    SELECT * FROM t;
+}
+expect {
+    1|99
+    2|198
+}
+
+@cross-check-integrity
+test upsert-excluded-no-such-column {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    INSERT INTO t VALUES (1, 99) ON CONFLICT(a) DO UPDATE SET b = excluded.nope;
+}
+expect error {
+    no such column: excluded.nope
+}
+
+# The conflicting row is the UPDATE target, so an aggregate over it in a
+# subquery is a misuse, as in SQLite.
+@cross-check-integrity
+test upsert-subquery-aggregate-of-target-row-misuse {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    INSERT INTO t VALUES (1, 99) ON CONFLICT(a) DO UPDATE SET b = (SELECT sum(t.b));
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@cross-check-integrity
+test upsert-subquery-aggregate-of-target-and-excluded-misuse {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    INSERT INTO t VALUES (1, 99) ON CONFLICT(a) DO UPDATE SET b = (SELECT sum(excluded.b + t.b));
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@cross-check-integrity
+test upsert-aggregate-in-set-misuse {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    INSERT INTO t VALUES (1, 99) ON CONFLICT(a) DO UPDATE SET b = sum(excluded.b);
+}
+expect error {
+    misuse of aggregate function sum()
+}
+
+# SQLite binds a DO UPDATE only when it can run (sqlite3UpsertDoUpdate). Here
+# the INSERT does not give the rowid and the table has no other unique key, so
+# none of these errors is raised.
+@cross-check-integrity
+test upsert-unreachable-do-update-is-not-bound {
+    CREATE TABLE t(a, b INTEGER PRIMARY KEY);
+    INSERT INTO t(a) VALUES (1) ON CONFLICT DO UPDATE SET a = (SELECT nosuch);
+    INSERT INTO t(a) VALUES (2) ON CONFLICT DO UPDATE SET a = nosuchfunc(1);
+    INSERT INTO t(a) VALUES (3) ON CONFLICT DO UPDATE SET a = sum(1);
+    SELECT * FROM t;
+}
+expect {
+    1|1
+    2|2
+    3|3
+}
+
+# The INSERT gives the rowid, so the DO UPDATE can run and is bound.
+@cross-check-integrity
+test upsert-reachable-do-update-is-bound {
+    CREATE TABLE t(a, b INTEGER PRIMARY KEY);
+    INSERT INTO t VALUES (1, 1) ON CONFLICT DO UPDATE SET a = (SELECT nosuch);
+}
+expect error {
+    no such column: nosuch
+}
+
+# SQLite reads `excluded.x` from a register with no collation (resolve.c
+# lookupName, EXCLUDED_TABLE_NUMBER). The collation of the other operand
+# decides, or BINARY when it has none. This holds in subqueries too.
+@cross-check-integrity
+test upsert-excluded-has-no-collation {
+    CREATE TABLE t(a INT UNIQUE, b TEXT COLLATE NOCASE, c INT, d TEXT);
+    INSERT INTO t VALUES (1, 'x', 0, 'X'), (2, 'x', 0, 'X'), (3, 'x', 0, 'X'), (4, 'x', 0, 'X'), (5, 'x', 0, 'X');
+    INSERT INTO t VALUES (1, 'X', 0, '') ON CONFLICT(a) DO UPDATE SET c = 1 WHERE excluded.b = t.b;
+    INSERT INTO t VALUES (2, 'x', 0, '') ON CONFLICT(a) DO UPDATE SET c = 1 WHERE excluded.b = t.d;
+    INSERT INTO t VALUES (3, 'X', 0, '') ON CONFLICT(a) DO UPDATE SET c = 1 WHERE excluded.b = 'x';
+    INSERT INTO t VALUES (4, 'x', 0, '') ON CONFLICT(a) DO UPDATE SET c = 1 WHERE (SELECT 1 WHERE excluded.b = t.d);
+    INSERT INTO t VALUES (5, 'X', 0, '') ON CONFLICT(a) DO UPDATE SET c = (SELECT 1 WHERE excluded.b = 'x');
+    SELECT a, c FROM t;
+}
+expect {
+    1|1
+    2|0
+    3|0
+    4|0
+    5|
+}
+
+# `excluded.x` has no affinity either, so (SELECT excluded.c) and '5' compare
+# without a conversion.
+@cross-check-integrity
+test upsert-excluded-has-no-affinity {
+    CREATE TABLE t(a INT UNIQUE, b, c INT);
+    INSERT INTO t VALUES (7, '3', 3);
+    INSERT INTO t VALUES (7, '3', 5) ON CONFLICT(a) DO UPDATE SET c = (SELECT excluded.c) = '5';
+    SELECT c FROM t;
+}
+expect {
+    0
+}
+
+# SQLite binds the SET values of a DO UPDATE before its WHERE (update.c
+# sqlite3Update), so the first unknown name in SET is reported.
+@cross-check-integrity
+test upsert-do-update-binds-set-before-where {
+    CREATE TABLE c(k INTEGER PRIMARY KEY, n INT);
+    INSERT INTO c VALUES (1, 2) ON CONFLICT DO UPDATE SET n = nosuch1 WHERE nosuch2;
+}
+expect error {
+    no such column: nosuch1
+}
+
+# `excluded` is found only by an unqualified table name (resolve.c lookupName).
+@cross-check-integrity
+test upsert-database-qualified-excluded {
+    CREATE TABLE c(k INTEGER PRIMARY KEY, s TEXT, n INT);
+    INSERT INTO c VALUES (1, 'a', 2);
+    INSERT INTO c VALUES (1, 'a', 7) ON CONFLICT DO UPDATE SET n = main.excluded.n;
+}
+expect error {
+    no such column: main.excluded.n
+}
+
+# The SET value and the RETURNING value are both read from the stored row, and
+# `excluded.b` has no collation in both cases.
+@cross-check-integrity
+test upsert-excluded-has-no-collation-returning {
+    CREATE TABLE d(a INT UNIQUE, b TEXT COLLATE NOCASE, c);
+    INSERT INTO d VALUES (1, 'a', 9);
+    INSERT INTO d VALUES (1, 'a', 9) ON CONFLICT(a) DO UPDATE SET c = excluded.b = 'A' RETURNING c;
+    SELECT c FROM d;
+}
+expect {
+    0
+    0
+}
+
+# SQLite codes the RETURNING clause again at each place that writes a row
+# (trigger.c codeReturningTrigger): on the insert path and in each DO UPDATE
+# arm. Each copy has its own cursors, so a hash join in a RETURNING subquery
+# builds its own hash table in the DO UPDATE arm.
+setup upsert_returning_join {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b, c UNIQUE);
+    CREATE TABLE u(x);
+    CREATE TABLE w(p);
+    INSERT INTO t VALUES (1, 10, 100), (2, 20, 200);
+    INSERT INTO u VALUES (1), (2);
+    INSERT INTO w VALUES (1), (2), (3);
+}
+
+@setup upsert_returning_join
+@cross-check-integrity
+test upsert-do-update-returning-subquery-join {
+    INSERT INTO t VALUES (1, 0, NULL) ON CONFLICT DO UPDATE SET b = excluded.b
+    RETURNING (SELECT count(*) FROM u, w WHERE w.p = u.x);
+}
+expect {
+    2
+}
+
+@setup upsert_returning_join
+@cross-check-integrity
+test upsert-do-update-returning-subquery-left-join {
+    INSERT INTO t VALUES (1, 0, NULL) ON CONFLICT DO UPDATE SET b = excluded.b
+    RETURNING (SELECT count(*) FROM u LEFT JOIN w ON w.p = u.x + 0);
+}
+expect {
+    2
+}
+
+@setup upsert_returning_join
+@cross-check-integrity
+test upsert-do-update-and-insert-returning-subquery-join {
+    INSERT INTO t VALUES (1, 0, NULL), (5, 0, NULL) ON CONFLICT DO UPDATE SET b = excluded.b
+    RETURNING a, (SELECT count(*) FROM u, w WHERE w.p = u.x);
+}
+expect {
+    1|2
+    5|2
+}
+
+@setup upsert_returning_join
+@cross-check-integrity
+test upsert-two-do-update-arms-returning-subquery-join {
+    INSERT INTO t VALUES (9, 1, 200), (2, 2, NULL)
+    ON CONFLICT(c) DO UPDATE SET b = excluded.b
+    ON CONFLICT DO UPDATE SET b = -excluded.b
+    RETURNING a, b, (SELECT count(*) FROM u, w WHERE w.p = u.x);
+}
+expect {
+    2|1|2
+    2|-2|2
+}
+
+@setup upsert_returning_join
+@cross-check-integrity
+test upsert-insert-select-do-update-returning-subquery-join {
+    INSERT INTO t SELECT x, 7, NULL FROM u WHERE true ON CONFLICT DO UPDATE SET b = excluded.b
+    RETURNING a, (SELECT count(*) FROM u, w WHERE w.p = u.x);
+}
+expect {
+    1|2
+    2|2
+}
+
+
+# The conflict target is bound like any other name of the statement
+# (upsert.c sqlite3UpsertAnalyzeTarget), so `rowid` names the rowid.
+@cross-check-integrity
+test upsert-target-rowid {
+    CREATE TABLE r(a INT, b INT);
+    INSERT INTO r VALUES (1, 2) ON CONFLICT(rowid) DO NOTHING;
+    INSERT INTO r(rowid, a, b) VALUES (1, 5, 6) ON CONFLICT(rowid) DO UPDATE SET b = excluded.b;
+    SELECT rowid, a, b FROM r;
+}
+expect {
+    1|1|6
+}
+
+@cross-check-integrity
+test upsert-target-unknown-qualifier {
+    CREATE TABLE q(a INT UNIQUE, b INT);
+    INSERT INTO q VALUES (1, 2);
+    INSERT INTO q VALUES (1, 3) ON CONFLICT(x.a) DO UPDATE SET b = 9;
+}
+expect error {
+    no such column: x\.a
+}
+
+# With an alias, the target names the table only by the alias.
+@cross-check-integrity
+test upsert-target-alias-qualifier {
+    CREATE TABLE q(a INT UNIQUE, b INT);
+    INSERT INTO q VALUES (1, 2);
+    INSERT INTO q AS x VALUES (1, 3) ON CONFLICT(x.a) DO UPDATE SET b = 9;
+    SELECT a, b FROM q;
+}
+expect {
+    1|9
+}
+
+@cross-check-integrity
+test upsert-target-table-name-hidden-by-alias {
+    CREATE TABLE q(a INT UNIQUE, b INT);
+    INSERT INTO q AS x VALUES (1, 3) ON CONFLICT(q.a) DO UPDATE SET b = 9;
+}
+expect error {
+    no such column: q\.a
+}
+
+@cross-check-integrity
+test upsert-target-no-such-column {
+    CREATE TABLE q(a INT UNIQUE, b INT);
+    INSERT INTO q VALUES (1, 3) ON CONFLICT(zz) DO NOTHING;
+}
+expect error {
+    no such column: zz
+}
+
+@cross-check-integrity
+test upsert-target-qualified-expression-index {
+    CREATE TABLE e(v TEXT, b INT);
+    CREATE UNIQUE INDEX e_lower ON e(lower(v));
+    INSERT INTO e VALUES ('A', 1);
+    INSERT INTO e VALUES ('a', 2) ON CONFLICT(lower(e.v)) DO UPDATE SET b = 9;
+    SELECT v, b FROM e;
+}
+expect {
+    A|9
+}
+
+@cross-check-integrity
+test upsert-target-qualified-partial-index-where {
+    CREATE TABLE p(a INT, b INT, c INT);
+    CREATE UNIQUE INDEX p_a ON p(a) WHERE b > 0;
+    INSERT INTO p VALUES (1, 1, 0);
+    INSERT INTO p VALUES (1, 1, 5) ON CONFLICT(p.a) WHERE p.b > 0 DO UPDATE SET c = excluded.c;
+    SELECT a, b, c FROM p;
+}
+expect {
+    1|1|5
+}
+
+# SQLite binds the names of a subquery in the target before it looks for an
+# index (upsert.c sqlite3UpsertAnalyzeTarget).
+@cross-check-integrity
+test upsert-target-subquery-no-such-column {
+    CREATE TABLE q(a INT UNIQUE, b INT);
+    INSERT INTO q VALUES (1, 2) ON CONFLICT((SELECT nosuch)) DO NOTHING;
+}
+expect error {
+    no such column: nosuch
+}
+
+@cross-check-integrity
+test upsert-target-where-subquery-no-such-column {
+    CREATE TABLE q(a INT UNIQUE, b INT);
+    INSERT INTO q VALUES (1, 2) ON CONFLICT(a) WHERE (SELECT nosuch) DO NOTHING;
+}
+expect error {
+    no such column: nosuch
+}
+
+# No index key has a subquery, so the target matches no index.
+@cross-check-integrity
+test upsert-target-subquery {
+    CREATE TABLE q(a INT UNIQUE, b INT);
+    INSERT INTO q VALUES (1, 2) ON CONFLICT((SELECT a)) DO NOTHING;
+}
+expect error {
+    ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
+}
+
+# The WHERE of the target is compared only with the WHERE of a partial index,
+# so a unique index without one matches.
+@cross-check-integrity
+test upsert-target-where-subquery {
+    CREATE TABLE q(a INT UNIQUE, b INT);
+    INSERT INTO q VALUES (1, 2);
+    INSERT INTO q VALUES (1, 3) ON CONFLICT(a) WHERE (SELECT 1) DO UPDATE SET b = excluded.b;
+    SELECT a, b FROM q;
+}
+expect {
+    1|3
+}
+
+# A subquery in the target can name the CTEs of the INSERT.
+@cross-check-integrity
+test upsert-target-where-subquery-cte {
+    CREATE TABLE q(a INT UNIQUE, b INT);
+    INSERT INTO q VALUES (1, 2);
+    WITH c(x) AS (SELECT 1) INSERT INTO q VALUES (1, 4) ON CONFLICT(a) WHERE (SELECT x FROM c) DO UPDATE SET b = excluded.b;
+    SELECT a, b FROM q;
+}
+expect {
+    1|4
 }

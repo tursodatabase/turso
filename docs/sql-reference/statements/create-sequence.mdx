@@ -66,7 +66,7 @@ SELECT nextval('counter');
 
 On the first call, `nextval()` returns the `START` value. Each subsequent call increments by `INCREMENT BY`.
 
-Sequence persistence under WAL mode is transactional: the sequence backing-table update is committed or rolled back with the transaction that called `nextval()`. Under MVCC mode (`journal_mode=experimental_mvcc`) inside `BEGIN CONCURRENT`, the backing-table write is autonomous and survives an outer `ROLLBACK` (postgres-like). For BEGIN / BEGIN IMMEDIATE / autocommit, the inner write is bundled with the outer and rolls back with it (SQLite-like).
+Sequence persistence under WAL mode is transactional: the sequence backing-table update is committed or rolled back with the transaction that called `nextval()`. Under MVCC mode (`journal_mode=mvcc`) inside `BEGIN CONCURRENT`, the backing-table write is autonomous and survives an outer `ROLLBACK` (postgres-like). For BEGIN / BEGIN IMMEDIATE / autocommit, the inner write is bundled with the outer and rolls back with it (SQLite-like).
 
 Turso does not guarantee gap-free sequences, and it also does not guarantee PostgreSQL-style permanent burning of values from rolled-back transactions in WAL mode or under an exclusive (BEGIN IMMEDIATE / BEGIN DEFERRED) MVCC outer.
 
@@ -230,7 +230,7 @@ another connection is already writing, `SELECT nextval(...)` will return
 which uses a process-local allocator and writes the committed watermark with
 the table insert.
 
-In **MVCC mode** (`journal_mode=experimental_mvcc`), `nextval()` inside a
+In **MVCC mode** (`journal_mode=mvcc`), `nextval()` inside a
 `BEGIN CONCURRENT` outer wraps the backing-table write in an autonomous inner
 transaction that commits immediately and independently of the outer's eventual
 commit or rollback. This lets multiple concurrent `BEGIN CONCURRENT` callers

@@ -23,14 +23,14 @@ addr  opcode         p1  p2  p3  p4             p5  comment
    6  String8         0   6   0  Widget          0  r[6]='Widget'
    7  OpenWrite       0  10   0                  0  root=10; iDb=0
    8  OpenWrite       1   9   0                  0  root=9; iDb=0
-   9  Affinity        3   4   0                  0  r[3..7] = D, B, B, B
-  10  NotNull         2  12   0                  0  r[2]!=NULL -> goto 12
-  11  Goto            0  14   0                  0
-  12  MustBeInt       2   0   0                  0
-  13  Goto            0  15   0                  0
-  14  NewRowid        2   2   0                  0  r[2]=rowid
-  15  HaltIfNull   1299   0   4  items.sku       0
-  16  HaltIfNull   1299   0   5  items.barcode   0
+   9  NotNull         2  11   0                  0  r[2]!=NULL -> goto 11
+  10  Goto            0  13   0                  0
+  11  MustBeInt       2   0   0                  0
+  12  Goto            0  14   0                  0
+  13  NewRowid        2   2   0                  0  r[2]=rowid
+  14  HaltIfNull   1299   0   4  items.sku       0
+  15  HaltIfNull   1299   0   5  items.barcode   0
+  16  Affinity        3   4   0                  0  r[3..7] = D, B, B, B
   17  NotExists       2  19   2                  0
   18  Halt         1555   0   0  items.id        0
   19  Copy            5   8   0                  0  r[8]=r[5]
@@ -52,7 +52,7 @@ addr  opcode         p1  p2  p3  p4             p5  comment
   35  Copy            2  16   0                  0  r[16]=r[2]
   36  MakeRecord     15   2  17                  0  r[17]=mkrec(r[15..16]); for sqlite_autoindex_items_1
   37  IdxInsert       1  17  15                  2  key=r[17]
-  38  Insert          2   7   2  items           0  intkey=r[2] data=r[7]
+  38  Insert          2   7   2  items           8  intkey=r[2] data=r[7]
   39  Goto            0  40   0                  0
   40  Goto            0  41   0                  0
   41  Halt            0   0   0                  0

@@ -3325,11 +3325,7 @@ pub unsafe extern "C" fn sqlite3_complete(sql: *const ffi::c_char) -> ffi::c_int
     if sql.is_null() {
         return 0;
     }
-    let s = CStr::from_ptr(sql).to_bytes();
-    s.iter()
-        .rev()
-        .find(|&&b| !b.is_ascii_whitespace())
-        .map_or(0, |&b| (b == b';') as ffi::c_int)
+    turso_parser::complete::is_complete_statement(CStr::from_ptr(sql).to_bytes()) as ffi::c_int
 }
 
 #[no_mangle]
@@ -3757,10 +3753,9 @@ fn limbo_err_code(err: &LimboError) -> i32 {
         LimboError::NotADB => SQLITE_NOTADB,
         // A Raise is a constraint error that carries its own conflict
         // resolution, and SQLite reports it as SQLITE_CONSTRAINT.
-        LimboError::Constraint(_)
-        | LimboError::ConstraintViolation(_)
-        | LimboError::ForeignKeyConstraint(_)
-        | LimboError::Raise(..) => SQLITE_CONSTRAINT,
+        LimboError::ForeignKeyConstraint(_) | LimboError::Raise(..) => SQLITE_CONSTRAINT,
+        err if err.is_constraint_failure() => SQLITE_CONSTRAINT,
+        LimboError::DatatypeMismatch => SQLITE_MISMATCH,
         LimboError::DatabaseFull | LimboError::SequenceExhausted { .. } => SQLITE_FULL,
         LimboError::TableLocked => SQLITE_LOCKED,
         LimboError::ReadOnly => SQLITE_READONLY,

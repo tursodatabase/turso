@@ -1,6 +1,44 @@
 use crate::common::TempDatabase;
 use turso_core::{Numeric, StepResult, Value};
 
+#[test]
+fn postgres_cannot_attach_a_sqlite_database() {
+    use std::sync::Arc;
+    use turso_core::{ConnectOpts, Database, DatabaseOpts, OpenOptions, SessionRole};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sqlite.db");
+    {
+        let sqlite = rusqlite::Connection::open(&path).unwrap();
+        sqlite
+            .execute_batch(
+                "CREATE TABLE t(a REAL, b INTEGER); CREATE INDEX t_a ON t(a); \
+             INSERT INTO t VALUES (1, 1), (2, 2), (3, 3);",
+            )
+            .unwrap();
+    }
+    let before = std::fs::read(&path).unwrap();
+    let db = Database::open(
+        Arc::new(turso_core::MemoryIO::new()),
+        ":memory:",
+        OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+            .db_opts(DatabaseOpts::new().with_attach(true)),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute(format!("ATTACH '{}' AS aux", path.display()))
+        .expect_err("a PostgreSQL connection must not attach a SQLite file");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    let integrity: String = sqlite
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+    assert_eq!(sqlite.execute("DELETE FROM t WHERE b = 1", []).unwrap(), 1);
+}
+
 #[turso_macros::test(mvcc)]
 fn test_postgres_ctes_ignore_search_path(db: TempDatabase) {
     let conn = db.connect_postgres();
@@ -798,6 +836,60 @@ fn foreign_key_references_table_of_schema(db: TempDatabase) {
     assert!(conn.execute("INSERT INTO app.children VALUES (2)").is_err());
 }
 
+#[turso_macros::test(mvcc)]
+fn foreign_key_to_a_uuid_key_of_another_schema_is_enforced(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.pragma_update("foreign_keys", "ON").unwrap();
+    conn.execute("CREATE SCHEMA auth").unwrap();
+    conn.execute("CREATE TABLE auth.users (id uuid PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE profiles (id uuid PRIMARY KEY REFERENCES auth.users (id))")
+        .unwrap();
+    conn.execute("INSERT INTO auth.users VALUES ('11111111-1111-1111-1111-111111111111')")
+        .unwrap();
+
+    conn.execute("INSERT INTO profiles VALUES ('11111111-1111-1111-1111-111111111111')")
+        .unwrap();
+    let no_parent = conn
+        .execute("INSERT INTO profiles VALUES ('22222222-2222-2222-2222-222222222222')")
+        .unwrap_err();
+    assert_eq!(no_parent.sqlstate, "23503");
+    let has_child = conn.execute("DELETE FROM auth.users").unwrap_err();
+    assert_eq!(has_child.sqlstate, "23503");
+}
+
+/// The foreign key check of CREATE TABLE runs before the check that each
+/// key names a column of the table. In PostgreSQL syntax a key can come
+/// before the columns, so it can name a column that the table does not have.
+#[turso_macros::test]
+fn foreign_key_to_a_table_with_a_key_on_a_missing_column_is_an_error(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE t (a int, UNIQUE (nosuch), b int REFERENCES t (a))",
+        "CREATE TABLE t (a int, b int, PRIMARY KEY (nosuch), c int REFERENCES t)",
+    ] {
+        assert!(conn.execute(sql).is_err(), "{sql} was accepted");
+    }
+}
+
+#[turso_macros::test]
+fn create_table_with_one_invalid_foreign_key_creates_nothing(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE p (id int PRIMARY KEY)").unwrap();
+    // GIVEN a valid foreign key and an invalid one WHEN CREATE TABLE runs THEN it fails on the invalid one
+    let error = conn
+        .execute("CREATE TABLE c (a int REFERENCES p (id), b int REFERENCES nosuch (id))")
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "42P01");
+    // THEN no table c exists, and the name is free
+    assert_eq!(
+        conn.execute("SELECT * FROM c").unwrap_err().sqlstate,
+        "42P01"
+    );
+    conn.execute("CREATE TABLE c (a int REFERENCES p (id))")
+        .unwrap();
+}
+
 #[turso_macros::test]
 fn renaming_a_column_updates_the_foreign_keys_of_that_table_only(db: TempDatabase) {
     let conn = db.connect_postgres();
@@ -1173,7 +1265,7 @@ fn test_postgres_add_column_with_a_default_of_the_wrong_type_fails(db: TempDatab
     assert!(
         error
             .to_string()
-            .contains("cannot store TEXT value in INTEGER column"),
+            .contains("column \"n\" is of type integer but default expression is of type text"),
         "{error}"
     );
     assert!(conn.query("SELECT n FROM t").is_err());
@@ -1881,16 +1973,16 @@ fn test_postgres_window_avg_partition(db: TempDatabase) {
     }
 }
 
-// PostgreSQL rejects `1e308::float8 * 10` as an overflow, so its results
-// below come from the same rows written with 'Infinity'::float8. NaN is
-// returned as NULL.
+// PostgreSQL rejects `1e308::float8 * 10` as an overflow, so the rows are
+// written with 'Infinity'::float8. A frame with both positive and negative
+// infinity produces NaN.
 #[turso_macros::test(mvcc)]
 fn test_postgres_window_sum_avg_are_finite_after_infinite_values_leave_frame(db: TempDatabase) {
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE t (n int, x float8)").unwrap();
     conn.execute(
-        "INSERT INTO t VALUES (1, 1e308::float8 * 10), (2, 1), (3, 2), (4, 4), \
-         (5, -1e308::float8 * 10), (6, 1e308::float8 * 10), (7, 8)",
+        "INSERT INTO t VALUES (1, 'Infinity'::float8), (2, 1), (3, 2), (4, 4), \
+         (5, '-Infinity'::float8), (6, 'Infinity'::float8), (7, 8)",
     )
     .unwrap();
 
@@ -1914,7 +2006,7 @@ fn test_postgres_window_sum_avg_are_finite_after_infinite_values_leave_frame(db:
             "3|3.0|1.5",
             "4|6.0|3.0",
             "5|-Inf|-Inf",
-            "6||",
+            "6|NaN|NaN",
             "7|Inf|Inf",
         ]
     );
@@ -2114,25 +2206,28 @@ fn test_postgres_network_types(db: TempDatabase) {
     };
     let row = rows.row().unwrap();
 
-    let Value::Text(inet) = row.get_value(0) else {
-        panic!("expected text for inet");
+    let Value::Blob(inet) = row.get_value(0) else {
+        panic!("expected bytes for inet");
     };
-    assert_eq!(inet.as_str(), "127.0.0.1");
+    assert_eq!(inet.as_slice(), [2, 32, 127, 0, 0, 1]);
 
-    let Value::Text(cidr) = row.get_value(1) else {
-        panic!("expected text for cidr");
+    let Value::Blob(cidr) = row.get_value(1) else {
+        panic!("expected bytes for cidr");
     };
-    assert_eq!(cidr.as_str(), "192.168.100.128/25");
+    assert_eq!(cidr.as_slice(), [2, 25, 192, 168, 100, 128]);
 
-    let Value::Text(macaddr) = row.get_value(2) else {
-        panic!("expected text for macaddr");
+    let Value::Blob(macaddr) = row.get_value(2) else {
+        panic!("expected bytes for macaddr");
     };
-    assert_eq!(macaddr.as_str(), "08:00:2b:01:02:03");
+    assert_eq!(macaddr.as_slice(), [0x08, 0x00, 0x2b, 0x01, 0x02, 0x03]);
 
-    let Value::Text(macaddr8) = row.get_value(3) else {
-        panic!("expected text for macaddr8");
+    let Value::Blob(macaddr8) = row.get_value(3) else {
+        panic!("expected bytes for macaddr8");
     };
-    assert_eq!(macaddr8.as_str(), "08:00:2b:01:02:03:04:05");
+    assert_eq!(
+        macaddr8.as_slice(),
+        [0x08, 0x00, 0x2b, 0x01, 0x02, 0x03, 0x04, 0x05]
+    );
 }
 
 // =====================================================================
@@ -2429,7 +2524,7 @@ fn test_postgres_enum_create_and_use(db: TempDatabase) {
 
     // Select and verify
     let mut rows = conn
-        .query("SELECT name, current_mood FROM people ORDER BY name")
+        .query("SELECT name, current_mood::text FROM people ORDER BY name")
         .unwrap()
         .unwrap();
 
@@ -2492,6 +2587,26 @@ fn test_postgres_enum_if_not_exists(db: TempDatabase) {
 }
 
 #[turso_macros::test(mvcc)]
+fn test_postgres_enum_array_next_to_a_parameter_is_refused(db: TempDatabase) {
+    let conn = db.connect_postgres();
+
+    conn.execute("CREATE TYPE mood AS ENUM ('happy', 'sad')")
+        .unwrap();
+    conn.execute("CREATE TABLE t (id int, ms mood[])").unwrap();
+
+    for sql in [
+        "SELECT id FROM t WHERE ms = $1",
+        "SELECT id FROM t WHERE $1 = ANY(ms)",
+        "SELECT array_append(ms, $1) FROM t",
+    ] {
+        match conn.prepare(sql) {
+            Ok(_) => panic!("{sql} was accepted"),
+            Err(error) => assert_eq!(error.sqlstate, "0A000", "{sql}: {error}"),
+        }
+    }
+}
+
+#[turso_macros::test(mvcc)]
 fn test_postgres_enum_null(db: TempDatabase) {
     let conn = db.connect_postgres();
 
@@ -2508,7 +2623,7 @@ fn test_postgres_enum_null(db: TempDatabase) {
 
     // Verify NULL round-trips
     let mut rows = conn
-        .query("SELECT name, m FROM people ORDER BY name")
+        .query("SELECT name, m::text FROM people ORDER BY name")
         .unwrap()
         .unwrap();
 
@@ -2591,7 +2706,7 @@ fn test_postgres_enum_update(db: TempDatabase) {
     conn.execute("UPDATE jobs SET s = 'done' WHERE id = 1")
         .unwrap();
     let mut rows = conn
-        .query("SELECT s FROM jobs WHERE id = 1")
+        .query("SELECT s::text FROM jobs WHERE id = 1")
         .unwrap()
         .unwrap();
     let StepResult::Row = rows.step().unwrap() else {
@@ -2624,7 +2739,7 @@ fn test_postgres_enum_group_by(db: TempDatabase) {
         .unwrap();
 
     let mut rows = conn
-        .query("SELECT d, COUNT(*) FROM employees GROUP BY d ORDER BY d")
+        .query("SELECT d::text, COUNT(*) FROM employees GROUP BY d ORDER BY d")
         .unwrap()
         .unwrap();
 
@@ -2659,7 +2774,7 @@ fn test_postgres_enum_distinct(db: TempDatabase) {
         .unwrap();
 
     let mut rows = conn
-        .query("SELECT DISTINCT t FROM accounts ORDER BY t")
+        .query("SELECT DISTINCT t::text FROM accounts ORDER BY 1")
         .unwrap()
         .unwrap();
 
@@ -2742,7 +2857,7 @@ fn test_postgres_enum_label_with_spaces(db: TempDatabase) {
 
     conn.execute("INSERT INTO logs VALUES ('sign up')").unwrap();
 
-    let mut rows = conn.query("SELECT e FROM logs").unwrap().unwrap();
+    let mut rows = conn.query("SELECT e::text FROM logs").unwrap().unwrap();
     let StepResult::Row = rows.step().unwrap() else {
         panic!("expected row");
     };
@@ -3677,7 +3792,7 @@ fn test_postgres_select_now_and_uuid(db: TempDatabase) {
     let conn = db.connect_postgres();
 
     // SELECT now()
-    let mut stmt = conn.prepare("SELECT now()").unwrap();
+    let mut stmt = conn.prepare("SELECT now()::text").unwrap();
     let StepResult::Row = stmt.step().unwrap() else {
         panic!("expected row");
     };
@@ -3693,13 +3808,13 @@ fn test_postgres_select_now_and_uuid(db: TempDatabase) {
     drop(stmt);
 
     // SELECT gen_random_uuid()
-    let mut stmt = conn.prepare("SELECT gen_random_uuid()").unwrap();
+    let mut stmt = conn.prepare("SELECT gen_random_uuid()::text").unwrap();
     let StepResult::Row = stmt.step().unwrap() else {
         panic!("expected row");
     };
     let row = stmt.row().unwrap();
     let Value::Text(uuid) = row.get_value(0) else {
-        panic!("expected text from gen_random_uuid()");
+        panic!("expected text from gen_random_uuid()::text");
     };
     assert_eq!(
         uuid.value.split('-').count(),
@@ -3998,7 +4113,7 @@ fn test_pg_input_error_info_float_overflow(db: TempDatabase) {
     let row = rows.row().unwrap();
     assert_eq!(
         row.get_value(0).to_string(),
-        "value \"1e400\" is out of range for type real"
+        "\"1e400\" is out of range for type real"
     );
     assert_eq!(row.get_value(1).to_string(), "22003");
     drop(rows);
@@ -4014,7 +4129,7 @@ fn test_pg_input_error_info_float_overflow(db: TempDatabase) {
     let row = rows.row().unwrap();
     assert_eq!(
         row.get_value(0).to_string(),
-        "value \"1e4000\" is out of range for type double precision"
+        "\"1e4000\" is out of range for type double precision"
     );
     assert_eq!(row.get_value(1).to_string(), "22003");
     drop(rows);
@@ -4191,9 +4306,10 @@ fn test_pg_input_error_info_extended_types(db: TempDatabase) {
         panic!("expected row");
     };
     let row = rows.row().unwrap();
+    // PostgreSQL's message names no text; its DETAIL names the token.
     assert_eq!(
         row.get_value(0).to_string(),
-        "invalid input syntax for type json: \"not json\""
+        "invalid input syntax for type json"
     );
     assert_eq!(row.get_value(1).to_string(), "22P02");
     drop(rows);
@@ -4209,20 +4325,19 @@ fn test_pg_input_error_info_extended_types(db: TempDatabase) {
     assert_eq!(rows.row().unwrap().get_value(0).to_string(), "1");
     drop(rows);
 
-    // unknown type: error
+    // unknown type: the statement fails, as in PostgreSQL
     let mut rows = conn
         .query("SELECT message, sql_error_code FROM pg_input_error_info('x', 'nonexistent_type')")
         .unwrap()
         .unwrap();
-    let StepResult::Row = rows.step().unwrap() else {
-        panic!("expected row");
-    };
-    let row = rows.row().unwrap();
-    assert_eq!(
-        row.get_value(0).to_string(),
-        "type \"nonexistent_type\" does not exist"
+    let error = rows.step().unwrap_err();
+    assert_eq!(error.sqlstate, "42704", "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("type \"nonexistent_type\" does not exist"),
+        "{error}"
     );
-    assert_eq!(row.get_value(1).to_string(), "42704");
     drop(rows);
 
     // oid: valid
@@ -4567,8 +4682,9 @@ fn test_postgres_unnamed_index_keeps_its_name_after_reprepare(db: TempDatabase) 
 fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabase) {
     let conn = db.connect_postgres();
     conn.execute("CREATE SCHEMA app").unwrap();
-    conn.execute("CREATE TABLE app.t1 (x int)").unwrap();
-    conn.execute("CREATE TABLE public.t2 (x int)").unwrap();
+    conn.execute("CREATE TABLE app.t1 (x int UNIQUE)").unwrap();
+    conn.execute("CREATE TABLE public.t2 (x int UNIQUE)")
+        .unwrap();
     // main names a database of the engine, not a schema.
     let error = conn
         .execute("CREATE TABLE main.t3 (x int)")
@@ -4582,7 +4698,7 @@ fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabas
 
     let mut rows = conn
         .inner()
-        .prepare_internal("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB '__turso_internal_*' AND name NOT IN ('sqlite_sequence', 'pg_description') ORDER BY name")
+        .prepare_internal("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB '__turso_internal_*' AND name NOT IN ('sqlite_sequence', 'pg_description', 'pg_enum', 'pg_class') ORDER BY name")
         .unwrap();
     let mut stored = Vec::new();
     while let StepResult::Row = rows.step().unwrap() {
@@ -4594,11 +4710,11 @@ fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabas
         [
             (
                 "__turso_ns1_t2".to_string(),
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns1_t2 (x int)".to_string()
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns1_t2 (x int UNIQUE)".to_string()
             ),
             (
                 "__turso_ns2_t1".to_string(),
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2_t1 (x int)".to_string()
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2_t1 (x int UNIQUE)".to_string()
             ),
             (
                 "__turso_ns2_t4".to_string(),
@@ -4606,4 +4722,47 @@ fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabas
             ),
         ]
     );
+}
+
+#[turso_macros::test(mvcc)]
+fn test_postgres_oid_param_is_read_as_oid(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (o oid)").unwrap();
+    conn.execute("INSERT INTO t VALUES (4294967295)").unwrap();
+
+    let count = |sql: &str, value: Value| {
+        let mut stmt = conn.prepare(sql).unwrap();
+        stmt.bind_at(std::num::NonZero::new(1).unwrap(), value)
+            .unwrap();
+        stmt.run_collect_rows()
+    };
+    let one = vec![vec![Value::from_i64(1)]];
+    let none = vec![vec![Value::from_i64(0)]];
+    for sql in [
+        "SELECT count(*) FROM t WHERE o = $1",
+        "SELECT count(*) FROM t WHERE $1 = o",
+        "SELECT count(*) FROM t WHERE o IN ($1)",
+    ] {
+        for value in [
+            Value::from_i64(-1),
+            Value::from_i64(4294967295),
+            Value::from_text("-1".to_owned()),
+            Value::from_text("4294967295".to_owned()),
+        ] {
+            assert_eq!(
+                count(sql, value.clone()).unwrap(),
+                one,
+                "{sql} with {value:?}"
+            );
+        }
+    }
+    assert_eq!(
+        count("SELECT count(*) FROM t WHERE o > $1", Value::from_i64(-1)).unwrap(),
+        none
+    );
+    assert!(count(
+        "SELECT count(*) FROM t WHERE o = $1",
+        Value::from_i64(4294967296)
+    )
+    .is_err());
 }

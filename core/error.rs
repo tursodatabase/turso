@@ -74,6 +74,14 @@ pub struct DialectError {
     pub hint: Option<String>,
 }
 
+/// A text that is not a label of an enum type. `type_name` is the name of
+/// the type without quotes.
+#[derive(Debug, Clone)]
+pub struct InvalidEnumLabel {
+    pub type_name: String,
+    pub label: String,
+}
+
 /// A DROP that was refused because other objects depend on what it drops.
 #[derive(Debug, Clone)]
 pub struct DependentObjects {
@@ -82,6 +90,26 @@ pub struct DependentObjects {
     /// One description of each dependent object, such as
     /// `view v depends on table t`.
     pub dependents: Vec<String>,
+}
+
+/// A DROP of one kind of object that named an object of another kind.
+#[derive(Debug, Clone)]
+pub struct WrongObjectType {
+    /// The name of the object.
+    pub name: String,
+    /// The kind of the object, such as `type`.
+    pub kind: &'static str,
+    /// The kind of object that the DROP expects, such as `domain`.
+    pub expected: &'static str,
+}
+
+/// A clause of a function call that only an aggregate or a window function
+/// takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateClause {
+    OrderBy,
+    Filter,
+    Over,
 }
 
 #[derive(Debug, Clone, Error, miette::Diagnostic)]
@@ -108,11 +136,23 @@ pub enum LimboError {
     SequenceExhausted { name: String, ascending: bool },
     #[error("{0}")]
     ParseError(String),
+    /// A statement names a column that its table does not have. The message
+    /// is the one that SQLite gives.
+    #[error("{0}")]
+    UndefinedColumn(String),
+    /// A call gives function `name` a clause that a function of its type
+    /// does not take, such as ORDER BY to a function that is not an
+    /// aggregate. The message is the one that SQLite gives.
+    #[error("{}", invalid_function_type_message(.name, .clause))]
+    InvalidFunctionType {
+        name: String,
+        clause: AggregateClause,
+    },
     /// Boxed: the parser error is ~96 bytes inline and would dominate
     /// `LimboError`'s size, which rides in every hot-path `Result`.
     #[error(transparent)]
     #[diagnostic(transparent)]
-    LexerError(#[from] Box<turso_parser::error::Error>),
+    LexerError(#[from] Box<crate::ast::error::Error>),
     #[error("Conversion error: {0}")]
     ConversionError(String),
     #[error("Env variable error: {0}")]
@@ -149,6 +189,12 @@ pub enum LimboError {
     PermissionDenied(Box<crate::security::permission::PermissionDenied>),
     #[error("{0}")]
     Constraint(String),
+    /// A value has the wrong type for where it is used, such as a non-integer
+    /// value for an INTEGER PRIMARY KEY or a LIMIT. This is SQLITE_MISMATCH,
+    /// not a constraint violation, so a statement's conflict clause (such as
+    /// OR ROLLBACK or OR FAIL) does not apply to it.
+    #[error("datatype mismatch")]
+    DatatypeMismatch,
     #[error("{}", .0.message)]
     ConstraintViolation(Box<ConstraintViolation>),
     #[error("{0}")]
@@ -158,7 +204,7 @@ pub enum LimboError {
     /// An error that halts the statement with its own resolve type (RAISE, a
     /// constraint-level ON CONFLICT clause, or a trigger step's OR clause).
     #[error("{1}")]
-    Raise(turso_parser::ast::ResolveType, Box<LimboError>),
+    Raise(crate::ast::ResolveType, Box<LimboError>),
     #[error("RaiseIgnore")]
     RaiseIgnore,
     #[error("Extension error: {0}")]
@@ -169,8 +215,17 @@ pub enum LimboError {
     DivisionByZero,
     #[error("invalid input syntax for type numeric: \"{0}\"")]
     InvalidTextRepresentation(String),
+    /// A text that is not a label of an enum type.
+    #[error("invalid input value for enum {}: \"{}\"", crate::util::quote_identifier(&.0.type_name), .0.label)]
+    InvalidEnumLabel(Box<InvalidEnumLabel>),
+    /// A number does not fit its type, such as a numeric with too many digits.
+    #[error("{0}")]
+    NumberOutOfRange(String),
     #[error("string or blob too big")]
     TooBig,
+    /// An array has a bound that does not fit its 32-bit subscripts.
+    #[error("array {which} bound is too large: {bound}")]
+    ArrayBoundTooLarge { which: &'static str, bound: i64 },
     #[error("database table is locked")]
     TableLocked,
     #[error("attempt to write a readonly database")]
@@ -235,6 +290,14 @@ pub enum LimboError {
     Dialect(Box<DialectError>),
     #[error("cannot drop {} because other objects depend on it: {}", .0.dropped, .0.dependents.join(", "))]
     DependentObjects(Box<DependentObjects>),
+    /// A statement named an object that does not exist. `kind` is the kind
+    /// of object the statement expects, such as `type` or `domain`.
+    #[error("no such {kind}: {name}")]
+    UndefinedObject { kind: &'static str, name: String },
+    /// A DROP of one kind of object, such as `domain`, named an object of
+    /// another kind, such as `type`.
+    #[error("{} is a {}, not a {}. Use DROP {} instead", .0.name, .0.kind, .0.expected, .0.kind.to_ascii_uppercase())]
+    WrongObjectType(Box<WrongObjectType>),
 }
 
 impl LimboError {
@@ -261,7 +324,7 @@ macro_rules! boxed_from {
 }
 boxed_from!(crate::alloc::TryReserveError);
 boxed_from!(std::collections::TryReserveError);
-boxed_from!(turso_parser::error::Error);
+boxed_from!(crate::ast::error::Error);
 boxed_from!(CompletionError);
 boxed_from!(CacheError);
 boxed_from!(bumpalo::AllocErr);
@@ -273,8 +336,8 @@ impl From<Box<LimboError>> for LimboError {
     }
 }
 
-impl From<turso_parser::error::Error> for LimboError {
-    fn from(err: turso_parser::error::Error) -> Self {
+impl From<crate::ast::error::Error> for LimboError {
+    fn from(err: crate::ast::error::Error) -> Self {
         LimboError::LexerError(Box::new(err))
     }
 }
@@ -284,10 +347,8 @@ impl LimboError {
     /// shell appends after a runtime error message ("... (19)").
     pub fn sqlite_result_code(&self) -> i32 {
         match self {
-            Self::Constraint(_)
-            | Self::ConstraintViolation(_)
-            | Self::ForeignKeyConstraint(_)
-            | Self::Raise(..) => 19,
+            Self::ForeignKeyConstraint(_) | Self::Raise(..) => 19,
+            error if error.is_constraint_failure() => 19,
             Self::Busy | Self::BusySnapshot | Self::StatementsInProgress(_) => 5,
             Self::TableLocked => 6,
             Self::ReadOnly => 8,
@@ -297,6 +358,7 @@ impl LimboError {
             Self::CompletionError(CompletionError::IOError(_, "open")) => 14,
             Self::SchemaUpdated | Self::SchemaConflict => 17,
             Self::TooBig => 18,
+            Self::DatatypeMismatch => 20,
             Self::PermissionDenied(_) => 23,
             Self::NotADB => 26,
             Self::BlobHandleExpired => 4,
@@ -315,6 +377,16 @@ impl LimboError {
             _ => return self.sqlite_result_code(),
         };
         code as i32
+    }
+}
+
+fn invalid_function_type_message(name: &str, clause: &AggregateClause) -> String {
+    match clause {
+        AggregateClause::OrderBy => {
+            format!("ORDER BY may not be used with non-aggregate {name}()")
+        }
+        AggregateClause::Filter => format!("FILTER may not be used with non-aggregate {name}()"),
+        AggregateClause::Over => format!("{name}() may not be used as a window function"),
     }
 }
 
@@ -546,6 +618,19 @@ impl LimboError {
             )),
             error => error,
         }
+    }
+
+    /// Whether the error is a failed constraint or a value that a type
+    /// refuses, which the conflict clause of the statement handles.
+    pub fn is_constraint_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::Constraint(_)
+                | Self::ConstraintViolation(_)
+                | Self::InvalidTextRepresentation(_)
+                | Self::NumberOutOfRange(_)
+                | Self::DivisionByZero
+        )
     }
 
     pub(crate) fn is_foreign_key_constraint(&self) -> bool {

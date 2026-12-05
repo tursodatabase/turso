@@ -178,3 +178,41 @@ fn field_weights_reject_non_finite_and_non_positive_values() {
         "accepted invalid weights: {accepted:?}"
     );
 }
+
+/// A LIMIT value that an FTS pattern cannot coerce to an integer is a datatype mismatch, as for a
+/// plain LIMIT, and not a constraint error.
+#[test]
+fn fts_limit_that_is_not_an_integer_is_a_datatype_mismatch() {
+    let conn = documents_in_categories();
+    for sql in [
+        "SELECT id FROM docs WHERE fts_match(body, 'hello') LIMIT 'abc'",
+        "SELECT id FROM docs WHERE fts_match(body, 'hello') LIMIT 2.5",
+    ] {
+        let err = conn
+            .prepare(sql)
+            .unwrap()
+            .run_collect_rows()
+            .expect_err(sql);
+        assert!(
+            matches!(err, LimboError::DatatypeMismatch),
+            "{sql}: expected a datatype mismatch, got {err:?}"
+        );
+    }
+}
+
+/// MATCH takes no ESCAPE clause. SQLite rejects `col MATCH 'q' ESCAPE 'z'`, so the rewrite to
+/// fts_match() must not drop the ESCAPE and run the query.
+#[test]
+fn fts_match_with_escape_is_an_error() {
+    let conn = documents_in_categories();
+    for sql in [
+        "SELECT id FROM docs WHERE body MATCH 'hello' ESCAPE 'z'",
+        "SELECT id FROM docs WHERE body NOT MATCH 'hello' ESCAPE 'z'",
+    ] {
+        let err = conn.prepare(sql).expect_err(sql);
+        assert!(
+            matches!(&err, LimboError::ParseError(msg) if msg == "wrong number of arguments to function MATCH()"),
+            "{sql}: expected a parse error, got {err:?}"
+        );
+    }
+}

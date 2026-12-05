@@ -1,3 +1,4 @@
+use crate::ast;
 use crate::namespace::NamespaceId;
 use crate::schema::Schema;
 use crate::storage::btree::BTreeCursor;
@@ -11,7 +12,6 @@ use crate::{Connection, Result, Value};
 use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
-use turso_parser::ast;
 
 #[derive(Debug)]
 pub struct BtreeDumpTable;
@@ -120,11 +120,8 @@ impl BtreeDumpCursor {
 
     /// Look up the root page for a given name (index first, then table).
     fn find_root_page(&self, name: &str) -> Option<i64> {
-        // Search indexes first (indexes are stored by table name, so iterate all)
-        for index in self.schema.indexes(NamespaceId::ROOT) {
-            if index.name.eq_ignore_ascii_case(name) {
-                return Some(index.root_page);
-            }
+        if let Some(index) = self.schema.get_index_by_name(NamespaceId::ROOT, name) {
+            return Some(index.root_page);
         }
         // Then search tables
         if let Some(table) = self.schema.get_table(NamespaceId::ROOT, name) {

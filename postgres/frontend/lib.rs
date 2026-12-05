@@ -1,30 +1,44 @@
+#![forbid(unsafe_code)]
+
 mod acl;
 mod auth_functions;
 mod auth_members;
+mod cast_planning;
+mod casts;
 mod catalog;
+mod catalog_table;
+mod catalog_writer;
 mod classes;
 mod copy;
 mod deparse;
 mod descriptions;
+mod enum_labels;
 mod error;
+mod function_choice;
 mod functions;
+mod oids;
 mod open;
+mod operators;
 mod options;
 mod pg_type;
 mod policies;
+mod procs;
 mod roles;
+mod schema_init;
 mod schema_state;
 mod session;
 mod settings;
 mod statement;
 mod text;
-mod unique_index;
+mod text_functions;
+mod typing;
 mod unnest;
 
 pub use catalog::PostgresDialect;
 pub use copy::CopyTextEncoder;
 pub use error::{sql_parse_error, sqlstate_error, Error, ErrorReport, Result};
 pub use open::{open_database_async, OpenDatabaseState};
+pub use pg_type::type_input;
 pub use session::PgConnection as Connection;
 pub use session::{
     open_database, open_database_with_io, split_statements, tursopg_database_opts, PgConnection,

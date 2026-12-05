@@ -73,6 +73,24 @@ pub enum PyRemoteEncryptionCipher {
     Aegis256X4,
 }
 
+#[pymethods]
+impl PyRemoteEncryptionCipher {
+    #[getter]
+    fn cipher_name(&self) -> &'static str {
+        match self {
+            Self::Aes256Gcm => "aes256gcm",
+            Self::Aes128Gcm => "aes128gcm",
+            Self::ChaCha20Poly1305 => "chacha20poly1305",
+            Self::Aegis128L => "aegis128l",
+            Self::Aegis128X2 => "aegis128x2",
+            Self::Aegis128X4 => "aegis128x4",
+            Self::Aegis256 => "aegis256",
+            Self::Aegis256X2 => "aegis256x2",
+            Self::Aegis256X4 => "aegis256x4",
+        }
+    }
+}
+
 impl PyRemoteEncryptionCipher {
     /// Returns the total reserved bytes as required by the server
     pub fn reserved_bytes(&self) -> usize {
@@ -178,7 +196,12 @@ pub fn py_turso_sync_new(
         path: db_config.path.clone(),
         experimental_features: db_config.experimental_features.clone(),
         async_io: true, // we will drive IO externally which is especially important for partial sync
-        encryption: None,
+        encryption: db_config.encryption.as_ref().map(|config| {
+            turso_sdk_kit::rsapi::EncryptionOpts {
+                cipher: config.cipher.clone(),
+                hexkey: config.hexkey.clone(),
+            }
+        }),
         vfs: IoBackend::Default,
         io: None,
         db_file: None,
@@ -191,6 +214,12 @@ pub fn py_turso_sync_new(
         .map(|c| c.reserved_bytes())
         .or(sync_config.reserved_bytes);
     let sync_config = rsapi::TursoDatabaseSyncConfig {
+        cipher: sync_config
+            .remote_encryption_cipher
+            .filter(|_| {
+                db_config.encryption.is_some() || sync_config.remote_encryption_key.is_some()
+            })
+            .map(|cipher| cipher.cipher_name().to_string()),
         path: sync_config.path.clone(),
         remote_url: sync_config.remote_url.clone(),
         client_name: sync_config.client_name.clone(),
@@ -225,6 +254,7 @@ pub fn py_turso_sync_new(
         pull_bytes_threshold: sync_config.pull_bytes_threshold,
         pull_parallel_requests: None,
         logical_mvcc_pull: sync_config.logical_mvcc_pull,
+        busy_timeout_ms: None,
     };
     let database =
         TursoDatabaseSync::<Vec<u8>>::new(db_config, sync_config).map_err(turso_error_to_py_err)?;
@@ -362,18 +392,20 @@ impl PyTursoAsyncOperation {
     pub fn take_result(&self, py: Python) -> PyResult<PyTursoAsyncOperationResult> {
         let result = self.operation.take_result();
         match result {
-            Ok(TursoAsyncOperationResult::Changes { changes }) => Ok(PyTursoAsyncOperationResult {
-                kind: PyTursoAsyncOperationResultKind::Changes,
-                changes: Some(pyo3::Py::new(
-                    py,
-                    PyTursoSyncDatabaseChanges {
-                        changes: Some(changes),
-                    },
-                )?),
-                connection: None,
-                stats: None,
-            }),
-            Ok(TursoAsyncOperationResult::Connection { connection }) => {
+            Some(TursoAsyncOperationResult::Changes { changes }) => {
+                Ok(PyTursoAsyncOperationResult {
+                    kind: PyTursoAsyncOperationResultKind::Changes,
+                    changes: Some(pyo3::Py::new(
+                        py,
+                        PyTursoSyncDatabaseChanges {
+                            changes: Some(changes),
+                        },
+                    )?),
+                    connection: None,
+                    stats: None,
+                })
+            }
+            Some(TursoAsyncOperationResult::Connection { connection }) => {
                 Ok(PyTursoAsyncOperationResult {
                     kind: PyTursoAsyncOperationResultKind::Connection,
                     changes: None,
@@ -381,7 +413,7 @@ impl PyTursoAsyncOperation {
                     stats: None,
                 })
             }
-            Ok(TursoAsyncOperationResult::Stats { stats }) => Ok(PyTursoAsyncOperationResult {
+            Some(TursoAsyncOperationResult::Stats { stats }) => Ok(PyTursoAsyncOperationResult {
                 kind: PyTursoAsyncOperationResultKind::Stats,
                 changes: None,
                 connection: None,
@@ -399,8 +431,7 @@ impl PyTursoAsyncOperation {
                     },
                 )?),
             }),
-            // The only possible error is Misuse in case when operation doesn't have any result
-            Err(..) => Ok(PyTursoAsyncOperationResult {
+            None => Ok(PyTursoAsyncOperationResult {
                 kind: PyTursoAsyncOperationResultKind::No,
                 changes: None,
                 connection: None,

@@ -1,5 +1,4 @@
-//! Comments, PostgreSQL's `pg_description` rows, in the `pg_description`
-//! table of the main database: one row per comment that `COMMENT ON` stored.
+//! Comments, PostgreSQL's `pg_description` catalog.
 //!
 //! A row names its object as PostgreSQL does: `objoid` is the oid of the
 //! object, `classoid` the oid of the catalog that lists it, and `objsubid`
@@ -7,102 +6,99 @@
 //! and schemas have comments. `COMMENT ON` any other kind of object is
 //! refused.
 //!
-//! Nothing in memory holds these rows. `COMMENT ON` writes them with
-//! statements of the engine in the user's transaction, and
-//! `obj_description` and `col_description` are queries on the table.
-//! A statement that drops a relation or a column deletes its comments in
-//! its own bytecode, and one that drops a schema is followed by an engine
-//! statement that does.
+//! `pg_description` is a catalog table (see [`crate::catalog_table`]): a
+//! stored table `pg_description`, which holds what statements wrote, with
+//! an overlay of the same name that returns the built-in comments of
+//! PostgreSQL, which are in the binary, and the stored rows. `COMMENT ON`
+//! writes stored rows with statements of the engine in the user's
+//! transaction. A statement that drops a relation or a column
+//! deletes its comments in its own bytecode, and one that drops a schema is
+//! followed by an engine statement that does.
+//!
+//! A statement does not change a built-in comment: `COMMENT ON` a built-in
+//! object, such as the schema `public`, is refused. Objects that users
+//! create have oids from `FirstNormalObjectId` on, so their comments never
+//! have the key of a built-in comment.
 
 use std::sync::Arc;
 
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::{RelationKind, Schema};
 use turso_core::{
-    to_u32, CmpInsFlags, CollationSeq, Connection, CursorType, InsertFlags, Insn, ProgramBuilder,
-    RegisterOrLiteral, Result, MAIN_DB_ID,
+    CmpInsFlags, CollationSeq, Connection, Insn, ProgramBuilder, Result, Value, MAIN_DB_ID,
 };
 use turso_pg_parser::sqlstate::{
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INVALID_SCHEMA_NAME,
-    SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE,
+    SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_TABLE,
+    SQLSTATE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_parser::translator::{
     is_catalog_table_name, PgCommentObject, PgCommentOnStmt, PG_CLASS_OID, PG_NAMESPACE_OID,
 };
 
-use crate::catalog::{key_constraint_names, namespace_oid, PUBLIC_NAMESPACE_OID};
-use crate::classes::{class_catalog, RelationClass};
-use crate::error::sqlstate_error;
+use crate::catalog::namespace_oid;
+use crate::catalog_table::Catalog;
+use crate::catalog_writer::{CatalogWriter, Duplicates};
+use crate::classes::{class_catalog, RelationClass, FIRST_NORMAL_OBJECT_ID};
+use crate::error::{not_supported, sqlstate_error};
 use crate::roles::schema_roles;
 use crate::session::relation_lookup_namespaces;
-
-pub(crate) const DESCRIPTION_TABLE_NAME: &str = "pg_description";
 
 const OBJOID_COLUMN: usize = 0;
 const CLASSOID_COLUMN: usize = 1;
 const OBJSUBID_COLUMN: usize = 2;
-const DESCRIPTION_COLUMN: usize = 3;
-const DESCRIPTION_COLUMN_COUNT: usize = 4;
 
-/// Whether `name` in the root namespace is a catalog table that this
-/// frontend stores. Every role reads such a table and no user statement
-/// writes it.
-pub(crate) fn is_stored_catalog_table(namespace: NamespaceId, name: &str) -> bool {
-    namespace.is_root() && name.eq_ignore_ascii_case(DESCRIPTION_TABLE_NAME)
+/// The catalog table `pg_description`.
+fn descriptions() -> &'static Catalog {
+    crate::catalog_table::catalog::<turso_pg_catalog::PgDescription>()
 }
 
-/// The statements that create the table, with the comment that PostgreSQL
-/// gives the public schema. None when `schema` has the table.
-pub(crate) fn initialize_statements(schema: &Schema) -> Vec<String> {
-    if schema
-        .get_btree_table(NamespaceId::ROOT, DESCRIPTION_TABLE_NAME)
-        .is_some()
-    {
-        return Vec::new();
-    }
-    let public_schema = DescribedObject {
-        objoid: PUBLIC_NAMESPACE_OID,
-        classoid: PG_NAMESPACE_OID,
-        objsubid: 0,
-    };
-    vec![
-        format!(
-            "CREATE TABLE {DESCRIPTION_TABLE_NAME} \
-             (objoid INTEGER, classoid INTEGER, objsubid INTEGER, description TEXT)"
-        ),
-        public_schema.insert_statement("standard public schema"),
-    ]
-}
-
-/// The engine statements that `stmt` runs: they replace the comment of its
-/// object, or delete it.
+/// The engine statements that `stmt` runs: they delete the comment of its
+/// object, and insert the new one.
 pub(crate) fn comment_statements(
     conn: &Arc<Connection>,
     stmt: &PgCommentOnStmt,
 ) -> Result<Vec<String>> {
     let object = described_object(conn, &stmt.object)?;
+    if object.objoid < FIRST_NORMAL_OBJECT_ID {
+        return Err(not_supported("COMMENT ON a built-in object"));
+    }
     let mut statements = vec![object.delete_statement()];
     if let Some(comment) = &stmt.comment {
-        statements.push(object.insert_statement(comment));
+        statements.push(descriptions().insert_statement(&[
+            Value::from_i64(object.objoid),
+            Value::from_i64(object.classoid),
+            Value::from_i64(object.objsubid),
+            Value::from_text(comment.clone()),
+        ])?);
     }
     Ok(statements)
 }
 
-/// The engine statement that deletes the comment of the schema `namespace`
-/// of `schema`, which the running statement drops. None when the database
-/// has no table of comments, which only happens outside the frontend's own
-/// open path, such as a core-level open for tests.
-pub(crate) fn delete_schema_comment_statement(
+/// The engine statements that remove the comment of the schema `namespace`
+/// of `schema`, which the running statement drops.
+///
+/// The built-in comment of a built-in schema, such as `public`, stays: a
+/// statement does not change a built-in row.
+///
+/// A database without the stored table has no stored comments, and the
+/// statements are none. Only an open outside the frontend's own open path,
+/// such as a core-level open in a test, gives such a database.
+pub(crate) fn delete_schema_comment_statements(
     schema: &Schema,
     namespace: NamespaceId,
-) -> Option<String> {
-    schema.get_btree_table(NamespaceId::ROOT, DESCRIPTION_TABLE_NAME)?;
+) -> Result<Vec<String>> {
+    if schema
+        .get_btree_table(NamespaceId::ROOT, descriptions().name())
+        .is_none()
+    {
+        return Ok(Vec::new());
+    }
     let comment = DescribedObject {
         objoid: namespace_oid(schema, namespace),
         classoid: PG_NAMESPACE_OID,
         objsubid: 0,
     };
-    Some(comment.delete_statement())
+    Ok(vec![comment.delete_statement()])
 }
 
 /// What `pg_description` names an object by.
@@ -113,29 +109,9 @@ struct DescribedObject {
 }
 
 impl DescribedObject {
+    /// The engine statement that deletes the stored comment of the object.
     fn delete_statement(&self) -> String {
-        let Self {
-            objoid,
-            classoid,
-            objsubid,
-        } = self;
-        format!(
-            "DELETE FROM {DESCRIPTION_TABLE_NAME} \
-             WHERE objoid = {objoid} AND classoid = {classoid} AND objsubid = {objsubid}"
-        )
-    }
-
-    fn insert_statement(&self, comment: &str) -> String {
-        let Self {
-            objoid,
-            classoid,
-            objsubid,
-        } = self;
-        format!(
-            "INSERT INTO {DESCRIPTION_TABLE_NAME} (objoid, classoid, objsubid, description) \
-             VALUES ({objoid}, {classoid}, {objsubid}, '{}')",
-            comment.replace('\'', "''")
-        )
+        descriptions().delete_statement(&[self.objoid, self.classoid, self.objsubid])
     }
 }
 
@@ -177,14 +153,10 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
                 _ => None,
             };
             let Some(stored_table) = stored_table else {
-                return Err(sqlstate_error(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
-                    format!(
-                        "COMMENT ON COLUMN of {} is not supported",
-                        class.relkind.with_article()
-                    ),
-                    None,
-                ));
+                return Err(not_supported(format!(
+                    "COMMENT ON COLUMN of {}",
+                    class.relkind.with_article()
+                )));
             };
             let Some((position, _)) = stored_table.get_column(column) else {
                 return Err(sqlstate_error(
@@ -207,17 +179,9 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
                 .filter(|namespace| !namespace.is_database())
             else {
                 if crate::catalog::namespace_exists(conn, &folded_name) {
-                    return Err(sqlstate_error(
-                        SQLSTATE_FEATURE_NOT_SUPPORTED,
-                        format!("COMMENT ON SCHEMA {name} is not supported"),
-                        None,
-                    ));
+                    return Err(not_supported(format!("COMMENT ON SCHEMA {name}")));
                 }
-                return Err(sqlstate_error(
-                    SQLSTATE_INVALID_SCHEMA_NAME,
-                    format!("schema \"{name}\" does not exist"),
-                    None,
-                ));
+                return Err(crate::session::undefined_schema(name));
             };
             if !conn.current_role_is_superuser() {
                 return Err(sqlstate_error(
@@ -232,11 +196,7 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
                 objsubid: 0,
             })
         }
-        PgCommentObject::Unsupported(kind) => Err(sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
-            format!("COMMENT ON {kind} is not supported"),
-            None,
-        )),
+        PgCommentObject::Unsupported(kind) => Err(not_supported(format!("COMMENT ON {kind}"))),
     }
 }
 
@@ -250,11 +210,7 @@ fn find_relation<'a>(
 ) -> Result<(NamespaceId, &'a RelationClass)> {
     if let Some(schema_name) = schema_name {
         if !crate::catalog::namespace_exists(conn, &schema_name.to_lowercase()) {
-            return Err(sqlstate_error(
-                SQLSTATE_INVALID_SCHEMA_NAME,
-                format!("schema \"{schema_name}\" does not exist"),
-                None,
-            ));
+            return Err(crate::session::undefined_schema(schema_name));
         }
     }
     let classes = class_catalog(schema);
@@ -269,18 +225,10 @@ fn find_relation<'a>(
         .find_map(|namespace| Some((*namespace, classes?.get_by_name(*namespace, &folded_name)?)))
         .ok_or_else(|| {
             if is_catalog_relation(schema_name, name) {
-                return sqlstate_error(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
-                    "COMMENT ON a system catalog relation is not supported".to_string(),
-                    None,
-                );
+                return not_supported("COMMENT ON a system catalog relation");
             }
             if is_constraint_index(schema, &namespaces, &folded_name) {
-                return sqlstate_error(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
-                    "COMMENT ON the index of a constraint is not supported".to_string(),
-                    None,
-                );
+                return not_supported("COMMENT ON the index of a constraint");
             }
             let name = match schema_name {
                 Some(schema_name) => format!("{schema_name}.{name}"),
@@ -308,14 +256,11 @@ fn is_constraint_index(schema: &Schema, namespaces: &[NamespaceId], name: &str) 
     let Some(classes) = class_catalog(schema) else {
         return false;
     };
-    classes
-        .classes()
-        .filter(|class| {
-            class.relkind == RelationKind::Table && namespaces.contains(&class.relnamespace)
-        })
-        .filter_map(|class| schema.get_btree_table(class.relnamespace, &class.relname))
-        .flat_map(|table| key_constraint_names(&table))
-        .any(|constraint| constraint.eq_ignore_ascii_case(name))
+    classes.classes().any(|class| {
+        class.relkind == RelationKind::Index
+            && namespaces.contains(&class.relnamespace)
+            && class.relname.eq_ignore_ascii_case(name)
+    })
 }
 
 /// Fails unless the current role has the privileges of the owner of
@@ -355,122 +300,70 @@ pub(crate) fn emit_delete_comments(
     schema: &Schema,
     oid: i64,
     dropped: Dropped,
-) {
-    let Some(table) = schema.get_btree_table(NamespaceId::ROOT, DESCRIPTION_TABLE_NAME) else {
-        return;
+) -> Result<()> {
+    // A database that the frontend never opened writable has no stored
+    // table, and so no comments.
+    let Some(writer) = CatalogWriter::open(program, schema, descriptions())? else {
+        return Ok(());
     };
-    let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(Arc::clone(&table)));
-    program.emit_insn(Insn::OpenWrite {
-        cursor_id,
-        root_page: RegisterOrLiteral::Literal(table.root_page),
-        db: MAIN_DB_ID,
-    });
     let objoid_reg = program.alloc_register();
     program.emit_int(oid, objoid_reg);
     let classoid_reg = program.alloc_register();
     program.emit_int(PG_CLASS_OID, classoid_reg);
 
-    let loop_end = program.allocate_label();
-    program.emit_insn(Insn::Rewind {
-        cursor_id,
-        pc_if_empty: loop_end,
-    });
-    let loop_start = program.allocate_label();
-    program.preassign_label_to_next_insn(loop_start);
-    let next = program.allocate_label();
-
-    let row_reg = program.alloc_registers(DESCRIPTION_COLUMN_COUNT);
-    for (column, expected_reg) in [(OBJOID_COLUMN, objoid_reg), (CLASSOID_COLUMN, classoid_reg)] {
-        program.emit_column_or_rowid(cursor_id, column, row_reg + column);
-        program.emit_insn(Insn::Ne {
-            lhs: row_reg + column,
-            rhs: expected_reg,
-            target_pc: next,
-            flags: CmpInsFlags::default().jump_if_null(),
-            collation: CollationSeq::for_internal_values(),
-        });
-    }
-    match dropped {
-        Dropped::Relation => emit_delete_current_row(program, cursor_id),
-        Dropped::Column(number) => {
-            let number_reg = program.alloc_register();
-            program.emit_int(number, number_reg);
-            let objsubid_reg = row_reg + OBJSUBID_COLUMN;
-            program.emit_column_or_rowid(cursor_id, OBJSUBID_COLUMN, objsubid_reg);
-            program.emit_insn(Insn::Lt {
-                lhs: objsubid_reg,
-                rhs: number_reg,
+    writer.for_each_row(program, |program, row, next| {
+        for (column, expected_reg) in [(OBJOID_COLUMN, objoid_reg), (CLASSOID_COLUMN, classoid_reg)]
+        {
+            program.emit_insn(Insn::Ne {
+                lhs: row.column(column),
+                rhs: expected_reg,
                 target_pc: next,
                 flags: CmpInsFlags::default().jump_if_null(),
                 collation: CollationSeq::for_internal_values(),
             });
-            let later_column = program.allocate_label();
-            program.emit_insn(Insn::Gt {
-                lhs: objsubid_reg,
-                rhs: number_reg,
-                target_pc: later_column,
-                flags: CmpInsFlags::default(),
-                collation: CollationSeq::for_internal_values(),
-            });
-            emit_delete_current_row(program, cursor_id);
-            program.emit_insn(Insn::Goto { target_pc: next });
-
-            program.preassign_label_to_next_insn(later_column);
-            program.emit_insn(Insn::AddImm {
-                register: objsubid_reg,
-                value: -1,
-            });
-            program.emit_column_or_rowid(
-                cursor_id,
-                DESCRIPTION_COLUMN,
-                row_reg + DESCRIPTION_COLUMN,
-            );
-            emit_replace_current_row(program, cursor_id, row_reg);
         }
-    }
+        let Dropped::Column(number) = dropped else {
+            writer.delete(program, row);
+            return;
+        };
+        let objsubid_reg = row.column(OBJSUBID_COLUMN);
+        let number_reg = program.alloc_register();
+        program.emit_int(number, number_reg);
+        program.emit_insn(Insn::Lt {
+            lhs: objsubid_reg,
+            rhs: number_reg,
+            target_pc: next,
+            flags: CmpInsFlags::default().jump_if_null(),
+            collation: CollationSeq::for_internal_values(),
+        });
+        let later_column = program.allocate_label();
+        program.emit_insn(Insn::Gt {
+            lhs: objsubid_reg,
+            rhs: number_reg,
+            target_pc: later_column,
+            flags: CmpInsFlags::default(),
+            collation: CollationSeq::for_internal_values(),
+        });
+        writer.delete(program, row);
+        program.emit_insn(Insn::Goto { target_pc: next });
 
-    program.preassign_label_to_next_insn(next);
-    program.emit_insn(Insn::Next {
-        cursor_id,
-        pc_if_next: loop_start,
-        fullscan: false,
-        is_index: false,
+        // A later column gets the number before its own. The new key can
+        // be equal to the key of a row that the loop has not reached. That
+        // row gets a new key too, or is deleted, before the statement ends,
+        // so the new key is added without a check for a duplicate.
+        program.preassign_label_to_next_insn(later_column);
+        writer.update(
+            program,
+            row,
+            &[OBJSUBID_COLUMN],
+            Duplicates::Allow,
+            |program| {
+                program.emit_insn(Insn::AddImm {
+                    register: objsubid_reg,
+                    value: -1,
+                });
+            },
+        );
     });
-    program.preassign_label_to_next_insn(loop_end);
-}
-
-fn emit_delete_current_row(program: &mut ProgramBuilder, cursor_id: usize) {
-    // Marked as part of an update so that changes() does not count it.
-    program.emit_insn(Insn::Delete {
-        cursor_id,
-        table_name: DESCRIPTION_TABLE_NAME.to_string(),
-        is_part_of_update: true,
-    });
-}
-
-/// Writes the columns in the registers from `row_reg` over the row the
-/// cursor is on.
-fn emit_replace_current_row(program: &mut ProgramBuilder, cursor_id: usize, row_reg: usize) {
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(row_reg),
-        count: to_u32(DESCRIPTION_COLUMN_COUNT),
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-    let rowid_reg = program.alloc_register();
-    program.emit_insn(Insn::RowId {
-        cursor_id,
-        dest: rowid_reg,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: cursor_id,
-        key_reg: rowid_reg,
-        record_reg,
-        flag: InsertFlags::new()
-            .skip_last_rowid()
-            .skip_all_change_counts(),
-        table_name: DESCRIPTION_TABLE_NAME.to_string(),
-    });
+    Ok(())
 }

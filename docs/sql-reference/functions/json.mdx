@@ -29,6 +29,15 @@ Many JSON functions accept a **path** argument that identifies a specific elemen
 
 Path arguments must begin with `$`. If a path does not match any element, functions generally return `NULL`.
 
+As in SQLite, each step of a path is read only when it is applied to an element, so a malformed step is an error only if the steps before it find an element. A `[` step finds nothing in an element that is not an array.
+
+```sql
+SELECT json_extract('{"a": 1}', '$[-1]');
+-- NULL: the root is not an array
+SELECT json_extract('[1, 2, 3]', '$[-1]');
+-- error: bad JSON path: '$[-1]'
+```
+
 ```sql
 SELECT json_extract('{"a": {"b": [10, 20, 30]}}', '$.a.b[1]');
 -- 20
@@ -101,7 +110,7 @@ SELECT json_array();
 
 ### json_object / jsonb_object
 
-Creates a JSON object from alternating label/value pairs. When called with `*`, expands all columns of the row into label/value pairs using column names as keys.
+Creates a JSON object from alternating label/value pairs. When called with `*`, expands the columns that `SELECT *` would return into label/value pairs using column names as keys, so a column joined with `USING` or `NATURAL` appears once.
 
 ```sql
 json_object(label1, value1, label2, value2, ...)
@@ -275,6 +284,26 @@ SELECT '{"count":42}' ->> '$.count';
 -- 42
 ```
 
+Through the PostgreSQL frontend, `-` deletes from a jsonb value, as in PostgreSQL. `jsonb - text` deletes a field of an object, or the string elements of an array that are equal to the text: `'{"a":1,"b":2}'::jsonb - 'a'` is `{"b": 2}`. `jsonb - integer` deletes the element at an index of an array, and a negative index counts from the end. `jsonb - text[]` deletes each element of the text array.
+
+The right operand is a text, an integer or a text array, and another type, such as a boolean, fails with SQLSTATE 42883. `-` on a scalar fails with SQLSTATE 22023, and `jsonb - integer` on an object fails with SQLSTATE 22023 too. A call of the function `jsonb_delete` by name fails with SQLSTATE 42883, because the PostgreSQL frontend cannot check the types of its arguments as PostgreSQL does.
+
+Through the PostgreSQL frontend, `->` and `->>` work as in PostgreSQL. The right operand is the name of a field or the index of an array element, not a JSON path: `'{"$.a":1}'::jsonb ->> '$.a'` is `1`. A negative index counts from the end of the array. If an object has two fields with the same name, the last one counts. `->>` returns text: `'{"n":2}'::jsonb ->> 'n'` is the text `2`, a number is written as jsonb writes it (`'{"n":1e2}'::jsonb ->> 'n'` is `100`), and a JSON boolean is `true` or `false`. A JSON null is NULL. A `CREATE INDEX` or a stored generated column that uses `->` or `->>` fails with SQLSTATE 0A000.
+
+Through the PostgreSQL frontend, `@>` and `<@` compare jsonb values as in PostgreSQL: `'{"a":1,"b":2}'::jsonb @> '{"a":1}'` is true, and `a <@ b` is `b @> a`. An object contains an object when it has each field of that object, with a value that contains the value of the field. An array contains an array when each element of that array is contained by one of its elements, in any order. Only at the top level does an array also contain a scalar that is one of its elements. Numbers compare by value, so `1.5` equals `1.50`. If an object has two fields with the same name, the last one counts. An index expression and a stored generated column use the array function for `@>` and `<@`, which returns NULL for jsonb values. [Array Functions](/docs/sql-reference/functions/array) describes `@>` and `<@` for arrays.
+
+Through the PostgreSQL frontend, `#>` and `#>>` find the value at a path, as in PostgreSQL. The right operand is a text array: `'{"a":{"b":[1,2]}}'::jsonb #>> '{a,b,1}'` is `2`. Each element of the path is the name of a field of an object, or the index of an element of an array. An index is a decimal integer, and a negative index counts from the end of the array. A path to no value, or a path with a NULL element, gives NULL. The empty path `'{}'` gives the whole document.
+
+`->` and `#>` return the value with the type of the document, json or jsonb, and `->>` and `#>>` return the value as text. The functions `jsonb_extract_path(json, key, ...)` and `jsonb_extract_path_text(json, key, ...)` take the elements of the path as more arguments.
+
+Through the PostgreSQL frontend, `?`, `?|` and `?&` test the keys at the top level of a jsonb value, as in PostgreSQL. A key is the name of a field of an object, or a string element of an array. Thus `'{"a":1}'::jsonb ? 'a'` and `'["a",1]'::jsonb ? 'a'` are true, but `'["a",1]'::jsonb ? '1'` is false.
+
+`?|` is true when the value has one of the keys of a text array, and `?&` is true when the value has all of them. Thus `'{"a":1}'::jsonb ?| '{a,b}'` is true, and `'{"a":1}'::jsonb ?& '{a,b}'` is false. A NULL element of the array does not count. The functions `jsonb_exists`, `jsonb_exists_any` and `jsonb_exists_all` do the same tests. A `CREATE INDEX` or a stored generated column that uses `#>`, `#>>`, `?`, `?|` or `?&` fails with SQLSTATE 0A000.
+
+Through the PostgreSQL frontend, `to_json(value)` and `to_jsonb(value)` give a value as JSON, as in PostgreSQL. The type of the value decides the JSON: a number is a JSON number, a boolean is `true` or `false`, an array is a JSON array, a json or jsonb value is the value itself, and a value of another type is a JSON string of its text. Thus `to_json(ARRAY[1,2])` is `[1,2]` and `to_json('a'::text)` is `"a"`. `to_jsonb` gives a jsonb value. A string literal without a type, as in `to_json('a')`, fails with SQLSTATE 42804.
+
+Through the PostgreSQL frontend, a cast to `json[]` or `jsonb[]` reads each element as json or jsonb input, as in PostgreSQL. Thus `'{"[1]","x"}'::json[]` and `'{"[1]","x"}'::jsonb[]` fail with SQLSTATE 22P02.
+
 ### json_type
 
 Returns the type of a JSON value as a string: `"null"`, `"true"`, `"false"`, `"integer"`, `"real"`, `"text"`, `"array"`, or `"object"`.
@@ -443,11 +472,13 @@ Returns a pretty-printed (indented) representation of a JSON document.
 
 ```sql
 json_pretty(json_text)
+json_pretty(json_text, indent)
 ```
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `json_text` | TEXT or BLOB | A JSON document |
+| `indent` | TEXT | Optional. The text to use for each level of indentation. The default is four spaces. |
 
 **Returns:** TEXT -- the formatted JSON string with indentation.
 

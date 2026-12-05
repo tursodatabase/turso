@@ -1,4 +1,4 @@
-use crate::schema::{BTreeTable, Column, ColumnLayout, ColumnsTopologicalSort, GeneratedType};
+use crate::schema::{BTreeTable, Column, ColumnLayout, ColumnsTopologicalSort};
 use crate::translate::expr::{
     emit_custom_type_encode_columns, emit_stored_column, maybe_apply_affinity, translate_expr,
     translate_expr_no_constant_opt, NoConstantOptReason,
@@ -30,6 +30,7 @@ pub(crate) fn emit_row_from_cursor(
     }
     let dml_ctx = DmlColumnContext::from_column_reg_mapping(
         columns.iter().zip(column_regs.iter().copied()),
+        None,
         DmlRowForm::Stored,
     );
     compute_virtual_columns(
@@ -113,13 +114,14 @@ fn emit_generated_columns(
     };
     resolver.with_self_table_context(program, Some(&ctx), |program, _| {
         for (idx, column) in columns.iter() {
-            let expr = match column.generated_type() {
-                GeneratedType::Virtual { expr, .. } => expr,
-                GeneratedType::Stored { expr, .. } if which == GeneratedColumns::All => expr,
-                GeneratedType::Stored { .. } | GeneratedType::NotGenerated => continue,
+            let Some(expr) = column
+                .bound_generated_expr()
+                .filter(|_| column.is_virtual_generated() || which == GeneratedColumns::All)
+            else {
+                continue;
             };
             let target_reg = dml_ctx.to_column_reg(idx);
-            let stores_value = column.is_virtual_generated() && dml_ctx.holds_stored_value(idx);
+            let stores_value = dml_ctx.holds_stored_value(idx);
             if stores_value
                 && resolver
                     .schema()
@@ -138,8 +140,17 @@ fn emit_generated_columns(
             } else {
                 translate_expr(program, None, expr, target_reg, resolver)?;
             }
+            let source = crate::translate::expr::expr_type::cast_source_of(
+                expr,
+                &crate::translate::expr::expr_type::TypeEnv::new(None, resolver),
+                resolver.schema(),
+            );
             if stores_value {
-                emit_virtual_column_store(program, resolver, column, target_reg, table)?;
+                emit_virtual_column_store(program, resolver, column, target_reg, table, source)?;
+            } else {
+                emit_generated_column_assignment_cast(
+                    program, resolver, column, target_reg, table, source,
+                )?;
             }
             program.emit_column_affinity(target_reg, column.affinity());
         }
@@ -160,19 +171,37 @@ pub(crate) fn emit_virtual_column_store(
     column: &Column,
     reg: usize,
     table: &BTreeTable,
+    source: crate::dialect::CastSource,
 ) -> Result<()> {
     if !table.is_strict {
         return Ok(());
     }
+    emit_generated_column_assignment_cast(program, resolver, column, reg, table, source)?;
     emit_custom_type_encode_columns(
         program,
         resolver,
         std::slice::from_ref(column),
         reg,
         None,
-        &table.name,
+        &table.name.to_ascii_lowercase(),
         &ColumnLayout::Identity { column_count: 1 },
     )
+}
+
+/// Converts the value of a generated column's expression in `reg` to the type
+/// of the column, as the dialect does a cast on assignment.
+fn emit_generated_column_assignment_cast(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    column: &Column,
+    reg: usize,
+    table: &BTreeTable,
+    source: crate::dialect::CastSource,
+) -> Result<()> {
+    if !table.is_strict {
+        return Ok(());
+    }
+    super::new_values::emit_assignment_cast(program, resolver, column, reg, &|| source.clone())
 }
 
 /// Whether the statement sets a column that has a custom type or is an array. Its ENCODE,
