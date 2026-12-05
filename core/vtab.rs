@@ -33,6 +33,32 @@ pub struct VirtualTable {
     // Whether this virtual table is safe to use from within triggers and views.
     // Corresponds to SQLite's SQLITE_VTAB_INNOCUOUS flag.
     pub innocuous: bool,
+    /// For a table of the schema made by a module, how each connection
+    /// connects it, and the table object of each connection.
+    pub(crate) connector: Option<Arc<Connector>>,
+}
+
+/// Like the VTable list of a table in SQLite (`Table.u.vtab.p`), each
+/// connection that uses the table has its own table object, made when it
+/// first uses the table. The list lives as long as the table of the schema.
+pub(crate) struct Connector {
+    module_name: String,
+    module: Arc<crate::ext::VTabImpl>,
+    args: Vec<Value>,
+    /// The table object of each connection, by `Connection::vtab_owner_id`.
+    objects: crate::sync::Mutex<Vec<(u64, Arc<VirtualTable>)>>,
+}
+
+impl std::fmt::Debug for Connector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Connector")
+            .field("module_name", &self.module_name)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) fn next_vtab_id() -> u64 {
+    VTAB_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
 impl VirtualTable {
@@ -83,6 +109,7 @@ impl VirtualTable {
             vtab_id: 0,
             is_droppable: false,
             innocuous: true,
+            connector: None,
         })
     }
 
@@ -133,6 +160,7 @@ impl VirtualTable {
             vtab_id: 0,
             is_droppable: false,
             innocuous: module.is_some_and(|module| module.implementation.innocuous()),
+            connector: None,
         };
         Ok(Arc::new(vtab))
     }
@@ -164,8 +192,12 @@ impl VirtualTable {
         syms: &SymbolTable,
     ) -> crate::Result<Arc<VirtualTable>> {
         let module = syms.vtab_modules.get(module_name);
+        let connect_args = args.clone();
+        // This object gives the columns and plans the queries. Statements of
+        // a connection use the object that `connected` gives.
         let (vtab_type, schema) =
             crate::ext::create_virtual_table(module_name, module, args, VTabKind::VirtualTable)?;
+        let module = module.expect("create_virtual_table fails without the module");
         let (columns, strict) = Self::resolve_columns(dialect, schema)?;
         let vtab = VirtualTable {
             name: tbl_name.unwrap_or(module_name).to_owned(),
@@ -173,11 +205,56 @@ impl VirtualTable {
             strict,
             kind: VTabKind::VirtualTable,
             vtab_type,
-            vtab_id: VTAB_ID_COUNTER.fetch_add(1, Ordering::Acquire),
+            vtab_id: next_vtab_id(),
             is_droppable: true,
-            innocuous: module.is_some_and(|module| module.implementation.innocuous()),
+            innocuous: module.implementation.innocuous(),
+            connector: Some(Arc::new(Connector {
+                module_name: module_name.to_owned(),
+                module: module.clone(),
+                args: connect_args,
+                objects: crate::sync::Mutex::new(Vec::new()),
+            })),
         };
         Ok(Arc::new(vtab))
+    }
+
+    /// The table object of `conn` for this table. The first call of a
+    /// connection connects the table, as SQLite's sqlite3VtabCallConnect
+    /// does. A table that no module made, such as a table-valued function,
+    /// is its own object.
+    pub(crate) fn connected(self: &Arc<Self>, conn: &Connection) -> crate::Result<Arc<Self>> {
+        let Some(connector) = &self.connector else {
+            return Ok(self.clone());
+        };
+        let mut objects = connector.objects.lock();
+        if let Some((_, object)) = objects.iter().find(|(id, _)| *id == conn.vtab_owner_id) {
+            return Ok(object.clone());
+        }
+        let (vtab_type, _) = crate::ext::create_virtual_table(
+            &connector.module_name,
+            Some(&connector.module),
+            connector.args.clone(),
+            VTabKind::VirtualTable,
+        )?;
+        let object = Arc::new(VirtualTable {
+            vtab_type,
+            vtab_id: next_vtab_id(),
+            connector: None,
+            ..(**self).clone()
+        });
+        objects.push((conn.vtab_owner_id, object.clone()));
+        Ok(object)
+    }
+
+    /// Drops the table object of the connection `owner`, so its next use
+    /// connects again.
+    pub(crate) fn disconnect(&self, owner: u64) {
+        if let Some(connector) = &self.connector {
+            let mut objects = connector.objects.lock();
+            if let Some(pos) = objects.iter().position(|(id, _)| *id == owner) {
+                objects.swap_remove(pos);
+            }
+        }
     }
 
     pub(crate) fn resolve_columns(
@@ -519,11 +596,13 @@ pub(crate) struct ExtVirtualTable {
 }
 static VTAB_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-impl Clone for ExtVirtualTable {
-    fn clone(&self) -> Self {
-        Self {
-            implementation: self.implementation.clone(),
-            table_ptr: AtomicPtr::new(self.table_ptr.load(Ordering::SeqCst)),
+/// Like SQLite's sqlite3VtabUnlock, the last reference to a table object
+/// disconnects it. A destroyed object has no pointer left to free.
+impl Drop for ExtVirtualTable {
+    fn drop(&mut self) {
+        let table = self.table_ptr.swap(std::ptr::null_mut(), Ordering::SeqCst);
+        if !table.is_null() {
+            unsafe { (self.implementation.disconnect)(table) };
         }
     }
 }
@@ -563,7 +642,10 @@ impl ExtVirtualTable {
 
     /// Accepts a pointer connection that owns the VTable, that the module
     /// can optionally use to query the other tables.
-    pub(crate) fn open(&self, conn: Arc<Connection>) -> crate::Result<ExtVirtualTableCursor> {
+    pub(crate) fn open(
+        self: &Arc<Self>,
+        conn: Arc<Connection>,
+    ) -> crate::Result<ExtVirtualTableCursor> {
         // we need a Weak<Connection> to upgrade and call from the extension.
         let weak = Arc::downgrade(&conn);
         let weak_box = Box::into_raw(Box::new(weak));
@@ -582,7 +664,7 @@ impl ExtVirtualTable {
         }) else {
             return Err(LimboError::ExtensionError("Open returned null".to_string()));
         };
-        ExtVirtualTableCursor::new(cursor, ext_conn_ptr, self.implementation.clone())
+        ExtVirtualTableCursor::new(cursor, ext_conn_ptr, self.clone())
     }
 
     pub(crate) fn update(&self, args: &[Value]) -> crate::Result<Option<i64>> {
@@ -610,9 +692,11 @@ impl ExtVirtualTable {
     }
 
     pub(crate) fn destroy(&self) -> crate::Result<()> {
-        let rc = unsafe {
-            (self.implementation.destroy)(self.table_ptr.load(Ordering::SeqCst) as *const c_void)
-        };
+        // The module frees the object in xDestroy, so Drop must not
+        // disconnect it.
+        let table = self.table_ptr.swap(std::ptr::null_mut(), Ordering::SeqCst);
+        assert!(!table.is_null(), "a virtual table object is destroyed once");
+        let rc = unsafe { (self.implementation.destroy)(table as *const c_void) };
         match rc {
             ResultCode::OK => Ok(()),
             _ => Err(LimboError::ExtensionError(rc.to_string())),
@@ -660,7 +744,8 @@ pub struct ExtVirtualTableCursor {
     // the core `[Connection]` pointer the vtab module needs to
     // query other internal tables.
     conn_ptr: Option<NonNull<turso_ext::Conn>>,
-    implementation: Arc<VTabModuleImpl>,
+    /// The table object of the cursor, kept until the cursor closes.
+    table: Arc<ExtVirtualTable>,
 }
 
 // SAFETY: Extension provider must guarantee Send + Sync on their side
@@ -673,17 +758,17 @@ impl ExtVirtualTableCursor {
     fn new(
         cursor: NonNull<c_void>,
         conn_ptr: NonNull<turso_ext::Conn>,
-        implementation: Arc<VTabModuleImpl>,
+        table: Arc<ExtVirtualTable>,
     ) -> crate::Result<Self> {
         Ok(Self {
             cursor,
             conn_ptr: Some(conn_ptr),
-            implementation,
+            table,
         })
     }
 
     pub(crate) fn rowid(&self) -> i64 {
-        unsafe { (self.implementation.rowid)(self.cursor.as_ptr()) }
+        unsafe { (self.table.implementation.rowid)(self.cursor.as_ptr()) }
     }
 
     #[tracing::instrument(skip(self))]
@@ -707,7 +792,7 @@ impl ExtVirtualTableCursor {
             .map(|s| s.as_ptr())
             .unwrap_or(std::ptr::null_mut());
         let rc = unsafe {
-            (self.implementation.filter)(
+            (self.table.implementation.filter)(
                 self.cursor.as_ptr(),
                 arg_count as i32,
                 ext_args.as_ptr(),
@@ -728,12 +813,13 @@ impl ExtVirtualTableCursor {
     }
 
     pub(crate) fn column(&self, column: usize) -> crate::Result<Value> {
-        let val = unsafe { (self.implementation.column)(self.cursor.as_ptr(), column as u32) };
+        let val =
+            unsafe { (self.table.implementation.column)(self.cursor.as_ptr(), column as u32) };
         Value::from_ffi(val)
     }
 
     pub(crate) fn next(&self) -> crate::Result<bool> {
-        let rc = unsafe { (self.implementation.next)(self.cursor.as_ptr()) };
+        let rc = unsafe { (self.table.implementation.next)(self.cursor.as_ptr()) };
         match rc {
             ResultCode::OK => Ok(true),
             ResultCode::EOF => Ok(false),
@@ -752,7 +838,7 @@ impl Drop for ExtVirtualTableCursor {
                 let _ = unsafe { Box::from_raw(conn._ctx as *mut Weak<Connection>) };
             }
         }
-        let result = unsafe { (self.implementation.close)(self.cursor.as_ptr()) };
+        let result = unsafe { (self.table.implementation.close)(self.cursor.as_ptr()) };
         if !result.is_ok() {
             tracing::error!("Failed to close virtual table cursor");
         }

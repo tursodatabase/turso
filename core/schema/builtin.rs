@@ -69,6 +69,7 @@ fn pragma_tables() -> crate::Result<&'static [(String, Arc<Table>)]> {
                 vtab_id: 0,
                 is_droppable: false,
                 innocuous: true,
+                connector: None,
             };
             Ok((vtab.name.clone(), Arc::new(Table::Virtual(Arc::new(vtab)))))
         })

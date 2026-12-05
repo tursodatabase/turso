@@ -1517,7 +1517,9 @@ pub fn op_vopen(
     // after VOpen starts a new scan, so an internal cursor from an earlier run
     // is kept with its buffers, as SQLite's OP_VOpen keeps an open cursor.
     if !matches!(slot, Some(Cursor::Virtual(cursor)) if cursor.is_internal()) {
-        let cursor = virtual_table.open(connection.clone())?;
+        let cursor = virtual_table
+            .connected(connection)?
+            .open(connection.clone())?;
         slot.replace(Cursor::Virtual(cursor));
     }
     state.pc += 1;
@@ -1672,7 +1674,9 @@ pub fn op_vupdate(
             unreachable!("sqlite_dbpage writes require cli_only feature");
         }
     } else {
-        virtual_table.update(&argv, &mut state.extension_state)
+        virtual_table
+            .connected(connection)?
+            .update(&argv, &mut state.extension_state)
     };
     // Like SQLite's OP_VUpdate, an INSERT (argv[0] is NULL) sets
     // last_insert_rowid() to the rowid the module returns, and every write
@@ -1736,8 +1740,7 @@ pub fn op_vdestroy(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(VDestroy { db, table_name }, insn);
-    // The table object is in the schema until the DROP removes its row, as
-    // the schema load made it.
+    // The table is in the schema until the DROP removes its row.
     let vtab = connection.with_schema(*db, |schema| {
         schema
             .get_table(NamespaceId::ROOT, table_name)
@@ -1750,7 +1753,15 @@ pub fn op_vdestroy(
         ))
         .into());
     };
-    vtab.destroy()?;
+    let object = vtab.connected(connection)?;
+    let destroyed = object.destroy();
+    // The module frees the object in xDestroy, also when xDestroy fails, so
+    // nothing may use the object again: COMMIT and ROLLBACK skip it, and the
+    // next use connects again. Like the separate schemas of SQLite's
+    // connections, other connections keep their objects.
+    connection.vtab_txn_states.write().remove(&object.id());
+    vtab.disconnect(connection.vtab_owner_id);
+    destroyed?;
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -1767,6 +1778,7 @@ pub fn op_vbegin(
     let (_, CursorType::VirtualTable(vtab)) = &program.cursor_ref[*cursor_id] else {
         panic!("VBegin on non-virtual table cursor");
     };
+    let vtab = vtab.connected(connection)?;
     let mut states = connection.vtab_txn_states.write();
     // Begin only once per table object in a transaction. The map keeps the
     // object, so COMMIT and ROLLBACK reach it even if a later schema load
@@ -1783,7 +1795,7 @@ pub fn op_vrename(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    _connection: &Arc<Connection>,
+    connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
@@ -1797,7 +1809,7 @@ pub fn op_vrename(
     let (_, CursorType::VirtualTable(vtab)) = &program.cursor_ref[*cursor_id] else {
         panic!("VRename on non-virtual table cursor");
     };
-    vtab.rename(&name)?;
+    vtab.connected(connection)?.rename(&name)?;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -5840,6 +5852,11 @@ pub fn op_savepoint(
             // I/O.
             if let Some(info) = frame_info {
                 *conn.schema.write() = info.main_schema_snapshot;
+                // SQLite loads the schema again here, which connects each
+                // virtual table again.
+                conn.schema
+                    .read()
+                    .disconnect_virtual_tables(conn.vtab_owner_id);
                 if let Some(temp_db) = conn.temp.database.read().as_ref() {
                     match info.temp_schema_snapshot {
                         Some(snap) => *temp_db.db.schema.lock() = snap,
