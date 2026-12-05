@@ -3791,9 +3791,10 @@ mod tests {
     type TestEncryption = (crate::storage::encryption::EncryptionContext, usize);
 
     /// Decodes `log` with the decoder only, with no file and no IO. Each
-    /// answer to a request of the decoder has at most `feed_size()` bytes,
-    /// and at least one byte. Also checks that each request is for bytes
-    /// that the log has and that the decoder does not have.
+    /// answer to a request of the decoder has at most `feed_size()` bytes.
+    /// A size of 0 gives an empty feed, as a read at the end of a file
+    /// does. Also checks that each request is for bytes that the log has
+    /// and that the decoder does not have.
     fn decode_log_without_io(
         log: &[u8],
         encryption: Option<&TestEncryption>,
@@ -3831,7 +3832,7 @@ mod tests {
                         assert_eq!(start, decoder.offset, "request does not continue the log");
                         assert!(request.len > 0, "request for no bytes");
                         assert!(start + request.len <= log.len(), "request past the log end");
-                        let len = feed_size().clamp(1, request.len);
+                        let len = feed_size().min(request.len);
                         decoder.feed(&log[start..start + len]);
                     }
                     Err(err) => {
@@ -3887,63 +3888,127 @@ mod tests {
         }
     }
 
-    /// Writes one transaction for each entry of `txs`. An op is a rowid and
-    /// a number that sets the length of the row text. Some rows are longer
-    /// than a read of the decoder and than an encrypted chunk.
-    fn write_prop_log(txs: &[Vec<(i64, u16)>], encryption: Option<&TestEncryption>) -> Vec<u8> {
-        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
-        let file = open_test_file(&io, "logical_log_prop_decode_source");
-        let mut log = match encryption {
+    type PropTx = Vec<(i64, u16)>;
+
+    /// A generated log and what its writer put in it.
+    struct PropLog {
+        bytes: Vec<u8>,
+        /// The frames, in the form that the decoder returns them.
+        frames: Vec<Vec<ParsedOp>>,
+        /// The offset of the end of each frame.
+        frame_ends: Vec<usize>,
+    }
+
+    impl PropLog {
+        /// The offset of the first byte of frame `index`. With an index of
+        /// the number of frames, the end of the log.
+        fn frame_start(&self, index: usize) -> usize {
+            match index {
+                0 => LOG_HDR_SIZE,
+                _ => self.frame_ends[index - 1],
+            }
+        }
+    }
+
+    /// Keeps a generated list of transactions small and removes the empty
+    /// transactions, because the writer and the decoder skip them.
+    fn prop_txs(txs: Vec<PropTx>) -> Vec<PropTx> {
+        txs.into_iter()
+            .take(6)
+            .map(|ops| ops.into_iter().take(5).collect::<Vec<_>>())
+            .filter(|ops| !ops.is_empty())
+            .collect()
+    }
+
+    fn open_prop_log(
+        file: Arc<dyn crate::File>,
+        io: &Arc<dyn crate::IO>,
+        encryption: Option<&TestEncryption>,
+    ) -> LogicalLog {
+        match encryption {
             Some((enc_ctx, chunk_size)) => LogicalLog::new_with_payload_chunk_size(
-                file.clone(),
+                file,
                 io.clone(),
                 Some(enc_ctx.clone()),
                 *chunk_size,
             ),
-            None => LogicalLog::new(file.clone(), io.clone(), None),
-        };
+            None => LogicalLog::new(file, io.clone(), None),
+        }
+    }
+
+    /// Appends one transaction for each entry of `txs`. An op is an upsert
+    /// of a rowid, and a number sets the length of the row text. Some rows
+    /// are longer than a read of the decoder and than an encrypted chunk.
+    /// Returns the frames as the decoder must return them, and the offset
+    /// of the end of each frame.
+    fn append_prop_txs(
+        log: &mut LogicalLog,
+        io: &Arc<dyn crate::IO>,
+        txs: &[PropTx],
+        first_commit_ts: u64,
+    ) -> (Vec<Vec<ParsedOp>>, Vec<usize>) {
+        let mut frames = Vec::new();
+        let mut frame_ends = Vec::new();
         for (tx_index, ops) in txs.iter().enumerate() {
-            let commit_ts = (tx_index + 1) as u64;
-            let row_versions: Vec<_> = ops
-                .iter()
-                .map(|(rowid, text_len)| {
-                    let text_len = match text_len % 8 {
-                        0 => 5000 + (*text_len as usize % 4000),
-                        _ => *text_len as usize % 300,
-                    };
-                    make_test_row_version((-2).into(), *rowid, &"x".repeat(text_len), commit_ts)
-                })
-                .collect();
+            let commit_ts = first_commit_ts + tx_index as u64;
+            let mut frame = Vec::new();
+            let mut row_versions = Vec::new();
+            for (rowid, text_len) in ops {
+                let text_len = match text_len % 8 {
+                    0 => 5000 + (*text_len as usize % 4000),
+                    _ => *text_len as usize % 300,
+                };
+                let (row_id, row_version) =
+                    make_test_row_version((-2).into(), *rowid, &"x".repeat(text_len), commit_ts);
+                frame.push(ParsedOp::UpsertTable {
+                    table_id: (-2).into(),
+                    rowid: row_id.clone(),
+                    record_bytes: crate::types::value_blob_from_slice(
+                        row_version.data.as_ref().unwrap(),
+                    )
+                    .expect(crate::alloc::ALLOC_ERR_MSG),
+                    commit_ts,
+                    btree_resident: false,
+                });
+                row_versions.push((row_id, row_version));
+            }
             let tx = crate::mvcc::database::LogRecord::for_test(commit_ts, &row_versions, None);
             let c = log.log_tx(tx).unwrap();
             io.wait_for_completion(c).unwrap();
+            frames.push(frame);
+            frame_ends.push(log.offset as usize);
         }
-        read_file_to_vec(&file)
+        (frames, frame_ends)
+    }
+
+    fn write_prop_log(txs: &[PropTx], encryption: Option<&TestEncryption>) -> PropLog {
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let file = open_test_file(&io, "logical_log_prop_decode_source");
+        let mut log = open_prop_log(file.clone(), &io, encryption);
+        let (frames, frame_ends) = append_prop_txs(&mut log, &io, txs, 1);
+        PropLog {
+            bytes: read_file_to_vec(&file),
+            frames,
+            frame_ends,
+        }
     }
 
     /// Checks one generated log. See the two properties below.
     fn check_decode_does_not_depend_on_feed_sizes(
-        txs: Vec<Vec<(i64, u16)>>,
+        txs: Vec<PropTx>,
         feed_sizes: Vec<u16>,
         flips: Vec<(u32, u8)>,
         truncate_at: Option<u32>,
         encryption: Option<TestEncryption>,
     ) {
-        let txs: Vec<Vec<(i64, u16)>> = txs
-            .into_iter()
-            .take(6)
-            .map(|ops| ops.into_iter().take(5).collect::<Vec<_>>())
-            .filter(|ops| !ops.is_empty())
-            .collect();
         let encryption = encryption.as_ref();
-        let mut log = write_prop_log(&txs, encryption);
+        let written = write_prop_log(&prop_txs(txs), encryption);
+        let mut log = written.bytes;
 
         let whole = decode_log_without_io(&log, encryption, || usize::MAX);
-        if !txs.is_empty() {
-            assert_eq!(whole.error, None);
-            assert_eq!(whole.frames.len(), txs.len());
-            assert_eq!(whole.last_valid_offset, log.len());
-        }
+        assert_eq!(whole.error, None);
+        assert_eq!(whole.frames, written.frames, "the decoder changed a frame");
+        assert_eq!(whole.last_valid_offset, log.len());
 
         if let Some(truncate_at) = truncate_at {
             log.truncate(truncate_at as usize % (log.len() + 1));
@@ -3958,7 +4023,7 @@ mod tests {
         let whole = decode_log_without_io(&log, encryption, || usize::MAX);
         let mut feed_sizes = feed_sizes.into_iter().cycle();
         let in_pieces = decode_log_without_io(&log, encryption, || {
-            feed_sizes.next().map_or(1, |size| size as usize)
+            feed_sizes.next().map_or(1, |size| (size as usize).max(1))
         });
         assert_eq!(in_pieces, whole, "the feed sizes changed the result");
         let byte_by_byte = decode_log_without_io(&log, encryption, || 1);
@@ -3975,7 +4040,7 @@ mod tests {
     /// read returns, also when the tail of the log is torn or corrupt.
     #[quickcheck]
     fn prop_decoder_result_does_not_depend_on_feed_sizes(
-        txs: Vec<Vec<(i64, u16)>>,
+        txs: Vec<PropTx>,
         feed_sizes: Vec<u16>,
         flips: Vec<(u32, u8)>,
         truncate_at: Option<u32>,
@@ -3986,7 +4051,7 @@ mod tests {
     /// The same property for an encrypted log with small payload chunks.
     #[quickcheck]
     fn prop_encrypted_decoder_result_does_not_depend_on_feed_sizes(
-        txs: Vec<Vec<(i64, u16)>>,
+        txs: Vec<PropTx>,
         feed_sizes: Vec<u16>,
         flips: Vec<(u32, u8)>,
         truncate_at: Option<u32>,
@@ -3999,6 +4064,325 @@ mod tests {
             truncate_at,
             Some(encryption),
         );
+    }
+
+    /// How a generated log is damaged before recovery.
+    #[derive(Debug, Clone, Copy)]
+    enum PropDamage {
+        /// The log ends at this offset, as after a torn write.
+        Truncate(usize),
+        /// The byte at this offset is changed with this mask.
+        Flip(usize, u8),
+        /// The bytes from this offset to the end of the log are zero, as in
+        /// a file that was made longer before its data was written.
+        ZeroTail(usize),
+        /// The bytes from this offset to the end of the log are random.
+        RandomTail(usize, u64),
+        /// This number of bytes at this offset are random.
+        RandomRange(usize, usize, u64),
+        /// This number of zero bytes follow the last frame.
+        AppendZeros(usize),
+        /// This number of random bytes follow the last frame.
+        AppendRandom(usize, u64),
+        /// The frame with this index is in the log two times.
+        DuplicateFrame(usize),
+        /// The frame with this index is not in the log.
+        DropFrame(usize),
+        /// The frame with this index and the next frame are exchanged.
+        SwapFrames(usize),
+    }
+
+    /// The generated numbers that select a [`PropDamage`].
+    type PropDamageSeed = (u8, u32, u16, u64);
+
+    impl PropDamage {
+        /// Makes a damage for `log` from generated numbers. Returns `None`
+        /// when the log is empty.
+        fn new(log: &PropLog, (kind, position, len, seed): PropDamageSeed) -> Option<Self> {
+            if log.bytes.is_empty() {
+                return None;
+            }
+            let offset = position as usize % log.bytes.len();
+            let len = len as usize % 9000 + 1;
+            let frame = position as usize % log.frame_ends.len();
+            Some(match kind % 10 {
+                0 => Self::Truncate(offset),
+                1 => Self::Flip(offset, (seed as u8).max(1)),
+                2 => Self::ZeroTail(offset),
+                3 => Self::RandomTail(offset, seed),
+                4 => Self::RandomRange(offset, len, seed),
+                5 => Self::AppendZeros(len),
+                6 => Self::AppendRandom(len, seed),
+                7 => Self::DuplicateFrame(frame),
+                8 => Self::DropFrame(frame),
+                _ => Self::SwapFrames(frame),
+            })
+        }
+
+        fn apply(self, log: &PropLog) -> Vec<u8> {
+            let mut bytes = log.bytes.clone();
+            let random = |bytes: &mut [u8], seed: u64| ChaCha8Rng::seed_from_u64(seed).fill(bytes);
+            let frame = |index: usize| log.frame_start(index)..log.frame_ends[index];
+            match self {
+                Self::Truncate(len) => bytes.truncate(len),
+                Self::Flip(offset, mask) => bytes[offset] ^= mask,
+                Self::ZeroTail(offset) => bytes[offset..].fill(0),
+                Self::RandomTail(offset, seed) => random(&mut bytes[offset..], seed),
+                Self::RandomRange(offset, len, seed) => {
+                    let end = (offset + len).min(bytes.len());
+                    random(&mut bytes[offset..end], seed);
+                }
+                Self::AppendZeros(len) => bytes.resize(bytes.len() + len, 0),
+                Self::AppendRandom(len, seed) => {
+                    let end = bytes.len();
+                    bytes.resize(end + len, 0);
+                    random(&mut bytes[end..], seed);
+                }
+                Self::DuplicateFrame(index) => {
+                    let copy = bytes[frame(index)].to_vec();
+                    let end = log.frame_ends[index];
+                    bytes.splice(end..end, copy);
+                }
+                Self::DropFrame(index) => {
+                    bytes.drain(frame(index));
+                }
+                Self::SwapFrames(index) => {
+                    if index + 1 < log.frame_ends.len() {
+                        let first = bytes[frame(index)].to_vec();
+                        let second = bytes[frame(index + 1)].to_vec();
+                        let start = log.frame_start(index);
+                        bytes.truncate(start);
+                        bytes.extend(second);
+                        bytes.extend(first);
+                        bytes.extend(&log.bytes[log.frame_ends[index + 1]..]);
+                    }
+                }
+            }
+            bytes
+        }
+    }
+
+    /// Decodes a damaged log and checks that the result is exactly the
+    /// frames before the first byte that the damage changed. Returns the
+    /// damaged bytes and the result, or `None` when the damage is in the
+    /// log header.
+    fn decode_damaged_prop_log(
+        written: &PropLog,
+        damage: PropDamage,
+        encryption: Option<&TestEncryption>,
+    ) -> Option<(Vec<u8>, DecodedLog)> {
+        let log = damage.apply(written);
+        // A damage can write the bytes that were there. The first byte that
+        // is different is where the damage starts.
+        let damage_start = std::iter::zip(&log, &written.bytes)
+            .position(|(damaged, original)| damaged != original)
+            .unwrap_or_else(|| log.len().min(written.bytes.len()));
+        let decoded = decode_log_without_io(&log, encryption, || usize::MAX);
+        if damage_start < LOG_HDR_SIZE {
+            assert!(
+                !decoded.header.starts_with("Ok(Valid"),
+                "a damaged header was accepted: {damage:?}"
+            );
+            assert!(decoded.frames.is_empty());
+            return None;
+        }
+
+        // The frames that end at or before the damage are whole.
+        let whole_frames = written
+            .frame_ends
+            .iter()
+            .filter(|end| **end <= damage_start)
+            .count();
+        assert_eq!(
+            decoded.frames,
+            written.frames[..whole_frames],
+            "{damage:?} did not leave exactly the frames before it"
+        );
+        assert_eq!(decoded.error, None, "{damage:?}");
+        let prefix_end = written.frame_start(whole_frames);
+        assert_eq!(decoded.last_valid_offset, prefix_end, "{damage:?}");
+        let prefix = decode_log_without_io(&written.bytes[..prefix_end], encryption, || usize::MAX);
+        assert_eq!(decoded.running_crc, prefix.running_crc, "{damage:?}");
+        Some((log, decoded))
+    }
+
+    /// Checks one generated log. See the two properties below.
+    fn check_recovery_of_damaged_log(
+        txs: Vec<PropTx>,
+        new_txs: Vec<PropTx>,
+        damage: PropDamageSeed,
+        encryption: Option<TestEncryption>,
+    ) {
+        let encryption = encryption.as_ref();
+        let written = write_prop_log(&prop_txs(txs), encryption);
+        let Some(damage) = PropDamage::new(&written, damage) else {
+            return;
+        };
+        let Some((damaged, decoded)) = decode_damaged_prop_log(&written, damage, encryption) else {
+            return;
+        };
+
+        // Continue the log as recovery does: the writer starts at the last
+        // valid offset with the CRC of the last valid frame. The new commit
+        // timestamps are not in the first log, so a new frame is never
+        // equal to a frame that the damage removed.
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let file = open_test_file(&io, "logical_log_prop_recovered");
+        overwrite_file_bytes(file.clone(), &io, &damaged);
+        let mut log = open_prop_log(file.clone(), &io, encryption);
+        log.set_header(LogHeader::decode(&damaged[..LOG_HDR_SIZE]).unwrap());
+        log.offset = decoded.last_valid_offset as u64;
+        log.running_crc = decoded.running_crc;
+        let (new_frames, new_frame_ends) = append_prop_txs(&mut log, &io, &prop_txs(new_txs), 1000);
+
+        let continued = decode_log_without_io(&read_file_to_vec(&file), encryption, || usize::MAX);
+        let mut expected_frames = decoded.frames;
+        expected_frames.extend(new_frames);
+        assert_eq!(continued.frames, expected_frames, "{damage:?}");
+        assert_eq!(continued.error, None, "{damage:?}");
+        assert_eq!(
+            continued.last_valid_offset,
+            new_frame_ends
+                .last()
+                .copied()
+                .unwrap_or(decoded.last_valid_offset),
+            "{damage:?}"
+        );
+    }
+
+    /// What this property checks: when a log has a damage, the decoder
+    /// returns exactly the frames before the damage, and no error. See
+    /// [`PropDamage`] for the types of damage. Its last valid offset and its CRC are
+    /// those of the end of these frames. When the writer continues from
+    /// that offset and CRC, the decoder returns these frames and then the
+    /// new frames, and no bytes of the old tail.
+    /// Why this matters: recovery must keep each transaction before a torn
+    /// or corrupt tail, must not replay a damaged or stale frame, and must
+    /// leave the log in a state that the writer can append to.
+    #[quickcheck]
+    fn prop_recovery_keeps_exactly_the_frames_before_damage(
+        txs: Vec<PropTx>,
+        new_txs: Vec<PropTx>,
+        damage: PropDamageSeed,
+    ) {
+        check_recovery_of_damaged_log(txs, new_txs, damage, None);
+    }
+
+    /// The same property for an encrypted log with small payload chunks.
+    #[quickcheck]
+    fn prop_encrypted_recovery_keeps_exactly_the_frames_before_damage(
+        txs: Vec<PropTx>,
+        new_txs: Vec<PropTx>,
+        damage: PropDamageSeed,
+    ) {
+        let encryption = (test_enc_ctx(), 2 * 1024);
+        check_recovery_of_damaged_log(txs, new_txs, damage, Some(encryption));
+    }
+
+    /// What this property checks: bytes of one frame are changed, and then
+    /// the CRC of that frame and of each later frame is made correct again.
+    /// Thus the CRC does not find the change, and the decoder must find a
+    /// bad field with its own checks. The decoder must not panic. It must
+    /// return the frames before the changed frame as they were written.
+    /// Its result must not depend on the feed sizes or on the IO.
+    /// Why this matters: a log from a writer with a defect, or a log that
+    /// an attacker made, can have a correct CRC and bad content. Recovery
+    /// must refuse it or decode it, and must not crash or read a frame in
+    /// two different ways.
+    #[quickcheck]
+    fn prop_decoder_accepts_or_refuses_bad_frame_with_correct_crc(
+        txs: Vec<PropTx>,
+        changes: Vec<(u32, u8)>,
+        frame: u8,
+        feed_sizes: Vec<u16>,
+    ) {
+        let written = write_prop_log(&prop_txs(txs), None);
+        if written.frames.is_empty() {
+            return;
+        }
+        let frame = frame as usize % written.frames.len();
+        let frame_start = written.frame_start(frame);
+        let crc_start = written.frame_ends[frame] - TX_TRAILER_SIZE;
+        let mut log = written.bytes.clone();
+        for (position, value) in changes.into_iter().take(3) {
+            log[frame_start + position as usize % (crc_start - frame_start)] = value;
+        }
+        // The CRC of a frame is the seed of the CRC of the next frame.
+        let mut crc = decode_log_without_io(&log[..frame_start], None, || usize::MAX).running_crc;
+        for index in frame..written.frames.len() {
+            let crc_start = written.frame_ends[index] - TX_TRAILER_SIZE;
+            crc = crc32c::crc32c_append(crc, &log[written.frame_start(index)..crc_start]);
+            log[crc_start..crc_start + 4].copy_from_slice(&crc.to_le_bytes());
+        }
+
+        let whole = decode_log_without_io(&log, None, || usize::MAX);
+        assert!(whole.frames.len() >= frame);
+        assert_eq!(whole.frames[..frame], written.frames[..frame]);
+        assert!(whole.last_valid_offset >= frame_start);
+        if log == written.bytes {
+            assert_eq!(whole.frames, written.frames);
+        }
+
+        let mut feed_sizes = feed_sizes.into_iter().cycle();
+        let in_pieces = decode_log_without_io(&log, None, || {
+            feed_sizes.next().map_or(1, |size| (size as usize).max(1))
+        });
+        assert_eq!(in_pieces, whole, "the feed sizes changed the result");
+        let with_io = decode_log_with_io(&log, None);
+        assert_eq!(with_io, whole, "the reader with IO changed the result");
+    }
+
+    /// Checks one generated log. See the two properties below.
+    fn check_empty_feed_stops_decode(
+        txs: Vec<PropTx>,
+        feeds_before_empty: u8,
+        encryption: Option<TestEncryption>,
+    ) {
+        let encryption = encryption.as_ref();
+        let written = write_prop_log(&prop_txs(txs), encryption);
+        let mut feeds = 0usize;
+        let mut fed_empty = false;
+        let decoded = decode_log_without_io(&written.bytes, encryption, || {
+            feeds += 1;
+            match feeds > feeds_before_empty as usize {
+                true => {
+                    fed_empty = true;
+                    0
+                }
+                false => 600,
+            }
+        });
+        if !fed_empty {
+            assert_eq!(decoded.frames, written.frames);
+            return;
+        }
+        // The decoder asked for bytes, so at least one frame was not
+        // complete when the file ended.
+        assert!(decoded.frames.len() < written.frames.len());
+        assert_eq!(decoded.frames, written.frames[..decoded.frames.len()]);
+        assert_eq!(
+            decoded.last_valid_offset,
+            written.frame_start(decoded.frames.len())
+        );
+    }
+
+    /// What this property checks: when a read returns no bytes before the
+    /// end of the log, the decode stops. The decoder returns only whole
+    /// frames from before that read, and its last valid offset is the end
+    /// of these frames.
+    /// Why this matters: a file that is shorter than its reported size must
+    /// not make recovery wait for bytes without end or replay a partial
+    /// frame.
+    #[quickcheck]
+    fn prop_empty_feed_stops_decode(txs: Vec<PropTx>, feeds_before_empty: u8) {
+        check_empty_feed_stops_decode(txs, feeds_before_empty, None);
+    }
+
+    /// The same property for an encrypted log with small payload chunks.
+    #[quickcheck]
+    fn prop_encrypted_empty_feed_stops_decode(txs: Vec<PropTx>, feeds_before_empty: u8) {
+        let encryption = (test_enc_ctx(), 2 * 1024);
+        check_empty_feed_stops_decode(txs, feeds_before_empty, Some(encryption));
     }
 
     /// What this property checks: Streaming varint decode returns the original value for encoded inputs.
