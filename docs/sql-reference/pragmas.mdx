@@ -380,6 +380,10 @@ PRAGMA cache_spill = 0;    -- disable
 PRAGMA cache_spill = 1;    -- enable
 ```
 
+The value is read as a boolean, as described under [Syntax](#syntax), with one
+difference: a value that is not a boolean, for example `-1` or `abc`, enables spilling.
+Only `-0` disables it. Turso has no spill size, so the read form returns `0` or `1`.
+
 ### synchronous
 
 Controls the fsync behavior for durability guarantees.
