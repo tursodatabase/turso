@@ -177,7 +177,8 @@ fn record_values(record: &[u8]) -> Vec<crate::types::Value> {
     ValueIterator::new(record)
         .unwrap()
         .map(|value| value.unwrap().to_owned().unwrap())
-        .collect()
+        .try_collect()
+        .unwrap()
 }
 
 /// Makes `record` the record of `values`. `record` keeps its allocation for the
@@ -249,10 +250,18 @@ impl Partitioning {
 /// changes. It has about one bucket per entry. The slots of bucket `b` are
 /// `slots[starts[b]..starts[b + 1]]`, in the order of their entries, so the
 /// rows that match one probe key come out in insertion order.
-#[derive(Default)]
 struct BucketIndex {
     starts: Vec<u32>,
     slots: Vec<BucketSlot>,
+}
+
+impl Default for BucketIndex {
+    fn default() -> Self {
+        Self {
+            starts: vec![],
+            slots: vec![],
+        }
+    }
 }
 
 /// The hash of an entry and its position in the list of entries. A probe
@@ -323,11 +332,19 @@ const NO_ENTRY: u32 = u32::MAX;
 /// Finds the entry with a key while a DISTINCT adds entries. Different keys have
 /// the same hash only rarely, so each hash maps to its last entry, and each entry
 /// links to the entry before it with the same hash.
-#[derive(Default)]
 struct DistinctIndex {
     last_with_hash: HashMap<u64, u32>,
     /// For each entry, the entry added before it with the same hash, or `NO_ENTRY`.
     previous_with_hash: Vec<u32>,
+}
+
+impl Default for DistinctIndex {
+    fn default() -> Self {
+        Self {
+            last_with_hash: HashMap::default(),
+            previous_with_hash: vec![],
+        }
+    }
 }
 
 impl DistinctIndex {
@@ -377,8 +394,13 @@ impl DistinctIndex {
 
 /// One bit per entry, set when a probe matched the entry. Outer joins use it to
 /// find the build rows that no probe matched.
-#[derive(Default)]
 struct MatchedBits(Vec<u64>);
+
+impl Default for MatchedBits {
+    fn default() -> Self {
+        Self(vec![])
+    }
+}
 
 impl MatchedBits {
     fn new(num_entries: usize) -> Result<Self> {
@@ -407,12 +429,21 @@ impl MatchedBits {
 /// Rows in chunks of bytes, so that adding a row never moves the rows before
 /// it. A growing `Vec` copies all rows when it grows, and for a moment holds the
 /// old and the new copy. A row longer than a chunk gets a chunk of its own.
-#[derive(Default)]
 struct RowArena {
     chunks: Vec<Vec<u8>>,
     spans: Vec<RowSpan>,
     /// The memory that the budget counts for the rows, see [RowArena::mem_used].
     mem_used: usize,
+}
+
+impl Default for RowArena {
+    fn default() -> Self {
+        Self {
+            chunks: vec![],
+            spans: vec![],
+            mem_used: 0,
+        }
+    }
 }
 
 /// Where the bytes of one row are in a [RowArena].
@@ -458,37 +489,47 @@ impl RowArena {
     /// Adds `row`, and encodes its records in place.
     fn push_new<K: AsValueRef, P: AsValueRef>(&mut self, row: &NewRow<K, P>) -> Result<()> {
         let keys_len = u32::try_from(row.keys_size.total()).map_err(|_| LimboError::TooBig)?;
-        let chunk = self.chunk_for_row(row.len())?;
-        chunk.extend_from_slice(&row.hash.to_le_bytes());
-        chunk.extend_from_slice(&row.rowid.to_le_bytes());
-        chunk.extend_from_slice(&keys_len.to_le_bytes());
-        append_record(row.keys, row.keys_size, chunk)?;
-        append_record(row.payload, row.payload_size, chunk)?;
-        Ok(())
+        let len = row.len();
+        self.write_row(len, |chunk| {
+            chunk.extend_from_slice(&row.hash.to_le_bytes());
+            chunk.extend_from_slice(&row.rowid.to_le_bytes());
+            chunk.extend_from_slice(&keys_len.to_le_bytes());
+            append_record(row.keys, row.keys_size, chunk)?;
+            append_record(row.payload, row.payload_size, chunk)?;
+            Ok(())
+        })
     }
 
     /// Adds a row with `hash`, `rowid`, a key record and a payload record.
     fn push(&mut self, hash: u64, rowid: i64, keys: &[u8], payload: &[u8]) -> Result<()> {
         let keys_len = u32::try_from(keys.len()).map_err(|_| LimboError::TooBig)?;
-        let chunk = self.chunk_for_row(ROW_HEADER_LEN + keys.len() + payload.len())?;
-        chunk.extend_from_slice(&hash.to_le_bytes());
-        chunk.extend_from_slice(&rowid.to_le_bytes());
-        chunk.extend_from_slice(&keys_len.to_le_bytes());
-        chunk.extend_from_slice(keys);
-        chunk.extend_from_slice(payload);
-        Ok(())
+        let len = ROW_HEADER_LEN + keys.len() + payload.len();
+        self.write_row(len, |chunk| {
+            chunk.extend_from_slice(&hash.to_le_bytes());
+            chunk.extend_from_slice(&rowid.to_le_bytes());
+            chunk.extend_from_slice(&keys_len.to_le_bytes());
+            chunk.extend_from_slice(keys);
+            chunk.extend_from_slice(payload);
+            Ok(())
+        })
     }
 
     /// Adds a row from its stored bytes, for example from a spill file.
     fn push_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         HashRow::from_disk(bytes)?;
-        self.chunk_for_row(bytes.len())?.extend_from_slice(bytes);
-        Ok(())
+        self.write_row(bytes.len(), |chunk| {
+            chunk.extend_from_slice(bytes);
+            Ok(())
+        })
     }
 
-    /// Records the span of a new row of `len` bytes, and returns the chunk that
-    /// the caller appends exactly those bytes to.
-    fn chunk_for_row(&mut self, len: usize) -> Result<&mut Vec<u8>> {
+    /// Reserves room for a row of `len` bytes, runs `write` to append those bytes,
+    /// and commits the `RowSpan` and memory count only if writing succeeds.
+    fn write_row(
+        &mut self,
+        len: usize,
+        write: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
         let fits = self
             .chunks
             .last()
@@ -498,15 +539,23 @@ impl RowArena {
                 .try_push(Vec::try_with_capacity_ext(len.max(ROW_CHUNK_BYTES))?)?;
         }
         let chunk_index = self.chunks.len() - 1;
-        let chunk = &mut self.chunks[chunk_index];
         let too_big = |_| LimboError::TooBig;
-        self.spans.try_push(RowSpan {
+        let start = self.chunks[chunk_index].len();
+        let span = RowSpan {
             chunk: u32::try_from(chunk_index).map_err(too_big)?,
-            start: u32::try_from(chunk.len()).map_err(too_big)?,
+            start: u32::try_from(start).map_err(too_big)?,
             len: u32::try_from(len).map_err(too_big)?,
-        })?;
+        };
+        self.spans.try_reserve(1)?;
+        let chunk = &mut self.chunks[chunk_index];
+        if let Err(err) = write(chunk) {
+            chunk.truncate(start);
+            return Err(err);
+        }
+        turso_assert_eq!(chunk.len() - start, len);
+        self.spans.push(span);
         self.mem_used += len;
-        Ok(chunk)
+        Ok(())
     }
 
     fn len(&self) -> usize {
@@ -560,7 +609,7 @@ impl RowArena {
             let chunk_index = span.chunk as usize;
             // Rows fill the chunks in order, so no later row is in an earlier chunk.
             for chunk in &mut chunks[first_live_chunk..chunk_index] {
-                *chunk = Vec::new();
+                *chunk = vec![];
             }
             first_live_chunk = chunk_index;
             let start = span.start as usize;
@@ -949,7 +998,7 @@ impl SpillState {
         // Write all partitions into a single I/O buffer. A row is stored as the
         // same bytes in memory and on disk, so it is copied without encoding. The
         // buffer has room for all rows, so it is not first filled with zeros.
-        let mut data = Vec::new();
+        let mut data = std::vec::Vec::new();
         data.try_reserve_exact(total_size)?;
         let base_file_offset = self.next_spill_offset;
         let mut total_mem_freed = 0usize;
@@ -1199,7 +1248,7 @@ impl HashTable {
             probe_slots: 0..0,
             probe_match: None,
             probe_keys: None,
-            keys_scratch: Vec::new(),
+            keys_scratch: vec![],
             current_probe_hash: None,
             spill_state: None,
             current_spill_partition_idx: 0,
@@ -1291,7 +1340,7 @@ impl HashTable {
         let row_size = row.len();
 
         // Check if we would exceed memory budget
-        if self.mem_used + row_size > self.mem_budget {
+        if row_size > self.mem_budget.saturating_sub(self.mem_used) {
             if self.spill_state.is_none() {
                 tracing::debug!(
                     "Hash table memory budget exceeded (used: {}, budget: {}), spilling to disk",
@@ -1446,7 +1495,7 @@ impl HashTable {
             return Ok(IOResult::Done(false));
         }
 
-        if self.mem_used + row_size > self.mem_budget {
+        if row_size > self.mem_budget.saturating_sub(self.mem_used) {
             if self.spill_state.is_none() {
                 let partition_count = self.choose_partition_count(row_size);
                 let partitioning = Partitioning::new(partition_count);
@@ -1590,29 +1639,22 @@ impl HashTable {
 
     /// Clear all entries and reset spill state.
     pub fn clear(&mut self) -> Result<()> {
-        if self.num_entries == 0 && self.spill_state.is_none() {
-            self.state = HashTableState::Building;
-            self.probe_keys = None;
-            self.current_probe_hash = None;
-            self.probe_slots = 0..0;
-            self.probe_match = None;
-            self.current_spill_partition_idx = 0;
-            self.loaded_partitions_lru.borrow_mut().clear();
-            self.probe_spill_state = None;
-            self.grace_state = None;
-            return Ok(());
+        if self.num_entries != 0 || self.spill_state.is_some() {
+            // Spilled partitions go with the spill state. The rows in memory are
+            // cleared without freeing their first chunk, so that a DISTINCT that runs
+            // again, for example in a correlated subquery, does not allocate it again.
+            self.spill_state = None;
+            self.rows.clear();
+            self.index = BucketIndex::default();
+            self.num_entries = 0;
+            self.mem_used = 0;
         }
-
-        // Spilled partitions go with the spill state. The rows in memory are
-        // cleared without freeing their first chunk, so that a DISTINCT that runs
-        // again, for example in a correlated subquery, does not allocate it again.
-        self.spill_state = None;
-        self.rows.clear();
-        self.index = BucketIndex::default();
+        // Always run DistinctIndex::clear() so an oversized map from an earlier
+        // run is freed after a subsequent empty run instead of leaking capacity.
         self.distinct_index.clear();
-
-        self.num_entries = 0;
-        self.mem_used = 0;
+        self.matched = MatchedBits::default();
+        self.unmatched_scan_entry = 0;
+        self.unmatched_scan_partition = 0;
         self.state = HashTableState::Building;
         self.probe_keys = None;
         self.current_probe_hash = None;
@@ -1620,6 +1662,8 @@ impl HashTable {
         self.probe_match = None;
         self.current_spill_partition_idx = 0;
         self.loaded_partitions_lru.borrow_mut().clear();
+        self.probe_spill_state = None;
+        self.grace_state = None;
         Ok(())
     }
 
@@ -1853,7 +1897,7 @@ impl HashTable {
     /// Keeps the probe keys for `next_match`, as a record in the allocation that
     /// the last probe left.
     fn set_probe_keys<V: AsValueRef>(&mut self, probe_keys: &[V]) -> Result<()> {
-        let mut record = self.probe_keys.take().unwrap_or_default();
+        let mut record = self.probe_keys.take().unwrap_or_else(|| vec![]);
         build_record(&mut record, probe_keys)?;
         self.probe_keys = Some(record);
         Ok(())
@@ -3107,7 +3151,7 @@ mod hashtests {
         ];
 
         let collations = vec![CollationSeq::BINARY, CollationSeq::BINARY];
-        let key1 = key1.iter().map(Value::as_ref).collect::<Vec<_>>();
+        let key1: Vec<_> = key1.iter().map(Value::as_ref).try_collect().unwrap();
         assert!(keys_equal(&key1, &key2, &collations));
         assert!(!keys_equal(&key1, &key3, &collations));
     }
@@ -3451,7 +3495,7 @@ mod hashtests {
         };
         let mut ht = HashTable::new(config, io.clone()).unwrap();
 
-        let mut record = Vec::new();
+        let mut record = vec![];
         build_record(&mut record, &[Value::from_i64(1)]).unwrap();
         let mut rows = RowArena::default();
         rows.push(1, 7, &record, EMPTY_RECORD).unwrap();
@@ -3597,7 +3641,7 @@ mod hashtests {
         use crate::types::{TextRef, TextSubtype};
 
         let key1 = vec![Value::Text("Hello".into())];
-        let key1 = key1.iter().map(Value::as_ref).collect::<Vec<_>>();
+        let key1: Vec<_> = key1.iter().map(Value::as_ref).try_collect().unwrap();
         let key2 = vec![ValueRef::Text(TextRef::new("hello", TextSubtype::Text))];
 
         // Binary: not equal
@@ -3809,7 +3853,7 @@ mod hashtests {
         let collations = [CollationSeq::BINARY];
         for key in 0..11 {
             let key_values = [Value::from_i64(key)];
-            let mut key_record = Vec::new();
+            let mut key_record = vec![];
             build_record(&mut key_record, &key_values).unwrap();
             assert_eq!(
                 ht.distinct_index
@@ -3862,12 +3906,12 @@ mod hashtests {
         }
 
         ht.begin_unmatched_scan();
-        let mut unmatched = Vec::new();
+        let mut unmatched = vec![];
         while let Some(entry) = ht.next_unmatched() {
             unmatched.push(entry.rowid);
         }
         unmatched.sort_unstable();
-        let odd_keys: Vec<i64> = (1..2000).step_by(2).collect();
+        let odd_keys: Vec<i64> = (1..2000).step_by(2).try_collect().unwrap();
         assert_eq!(unmatched, odd_keys);
     }
 
@@ -4130,7 +4174,7 @@ mod hashtests {
         let _ = ht.finalize_build(None).unwrap();
         assert!(ht.has_spilled());
 
-        let mut partitions = Vec::new();
+        let mut partitions = vec![];
         for k in 0..4096 {
             let p = ht.partition_for_keys(&[Value::from_i64(k)]).unwrap();
             if !partitions.contains(&p) {
@@ -4927,7 +4971,7 @@ mod hashtests {
             other => panic!("unexpected spill load result: {other:?}"),
         }
 
-        let mut unmatched_rowids = Vec::new();
+        let mut unmatched_rowids = vec![];
         while let Some(entry) = ht.next_unmatched() {
             unmatched_rowids.push(entry.rowid);
         }
@@ -5050,7 +5094,7 @@ mod hashtests {
         );
 
         ht.begin_unmatched_scan();
-        let mut actual_unmatched = Vec::new();
+        let mut actual_unmatched = vec![];
         while let Some(entry) = ht.next_unmatched() {
             actual_unmatched.push(entry.rowid);
         }
@@ -5100,18 +5144,267 @@ mod hashtests {
     }
 
     #[test]
+    fn test_clear_resets_grace_and_matched_state_after_spilled_join() {
+        // Given a spilled outer-join hash table in grace processing with buffered probe rows and matched marks
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            mem_budget: 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Default,
+            track_matched: true,
+            partition_count: Some(4),
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        for key in 0..200 {
+            let k = [Value::from_i64(key)];
+            while let IOResult::IO(_) = ht.insert(&k, key, NO_PAYLOAD, None).unwrap() {}
+        }
+        while let IOResult::IO(_) = ht.finalize_build(None).unwrap() {}
+        assert!(ht.has_spilled());
+
+        for key in 0..200 {
+            let probe_key = [Value::from_i64(key)];
+            let partition_idx = ht.partition_for_keys(&probe_key).unwrap();
+            if !ht.is_partition_loaded(partition_idx) {
+                while let IOResult::IO(_) = ht.buffer_probe_row(&probe_key, key, None).unwrap() {}
+            } else if ht
+                .probe_partition(partition_idx, &probe_key, None)
+                .unwrap()
+                .is_some()
+            {
+                ht.mark_current_matched();
+            }
+        }
+        while let IOResult::IO(_) = ht.finalize_probe_spill(None).unwrap() {}
+        assert!(ht.grace_begin().unwrap());
+        assert!(ht.has_grace_partitions());
+
+        // When clear resets the table and a small in-memory build is inserted and finalized
+        ht.clear().unwrap();
+        for key in 10..15 {
+            let k = [Value::from_i64(key)];
+            while let IOResult::IO(_) = ht.insert(&k, key * 10, NO_PAYLOAD, None).unwrap() {}
+        }
+        while let IOResult::IO(_) = ht.finalize_build(None).unwrap() {}
+
+        // Then grace state is cleared and unmatched scan emits every new build row in insertion order
+        assert!(!ht.has_spilled());
+        assert!(!ht.has_grace_partitions());
+        assert!(ht.grace_state.is_none());
+        let mut unmatched = vec![];
+        while let Some(row) = ht.next_unmatched() {
+            unmatched.push(row.rowid);
+        }
+        assert_eq!(unmatched, vec![100, 110, 120, 130, 140]);
+    }
+
+    #[test]
+    fn test_distinct_clear_frees_oversized_map_after_empty_run() {
+        // Given a DISTINCT hash table grown to 2000 keys, cleared once, and left empty for one run
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            mem_budget: usize::MAX,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Memory,
+            track_matched: false,
+            partition_count: None,
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        for key in 0..2000 {
+            assert!(insert_distinct_i64(&mut ht, key));
+        }
+        let peak_capacity = ht.distinct_index.last_with_hash.capacity();
+        assert!(peak_capacity >= 2000);
+        ht.clear().unwrap();
+
+        // When clear runs again after an empty run with zero insertions
+        ht.clear().unwrap();
+
+        // Then the oversized map is freed and subsequent inserts treat every key as new
+        assert_eq!(ht.distinct_index.last_with_hash.capacity(), 0);
+        for key in 0..20 {
+            assert!(insert_distinct_i64(&mut ht, key));
+            assert!(!insert_distinct_i64(&mut ht, key));
+        }
+    }
+
+    #[test]
+    fn test_probe_partition_miss_and_null_reset_probe_cursor() {
+        // Given a loaded spilled partition with duplicate keys where probe_partition matched the first row
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            mem_budget: 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Default,
+            track_matched: true,
+            partition_count: Some(4),
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        for i in 0..200 {
+            let key = if i < 2 { 42 } else { i + 1000 };
+            let k = [Value::from_i64(key)];
+            while let IOResult::IO(_) = ht.insert(&k, i, NO_PAYLOAD, None).unwrap() {}
+        }
+        while let IOResult::IO(_) = ht.finalize_build(None).unwrap() {}
+        assert!(ht.has_spilled());
+
+        let dup_key = [Value::from_i64(42)];
+        let dup_partition = ht.partition_for_keys(&dup_key).unwrap();
+        while let IOResult::IO(_) = ht.load_spilled_partition(dup_partition, None).unwrap() {}
+
+        let first = ht
+            .probe_partition(dup_partition, &dup_key, None)
+            .unwrap()
+            .expect("first duplicate row must match");
+        assert_eq!(first.rowid, 0);
+
+        // When probe_partition misses on an absent key in the same partition
+        let missing_key = (10_000i64..20_000)
+            .map(|k| [Value::from_i64(k)])
+            .find(|k| ht.partition_for_keys(k).unwrap() == dup_partition)
+            .expect("found absent key in target partition");
+        assert!(ht
+            .probe_partition(dup_partition, &missing_key, None)
+            .unwrap()
+            .is_none());
+
+        // Then probe_slots and probe_match are reset so next_match returns None
+        assert!(ht.probe_slots.is_empty());
+        assert!(ht.probe_match.is_none());
+        assert!(ht.next_match().unwrap().is_none());
+
+        // When probe_partition matches again and then receives a NULL key
+        assert!(ht
+            .probe_partition(dup_partition, &dup_key, None)
+            .unwrap()
+            .is_some());
+        assert!(ht
+            .probe_partition(dup_partition, &[Value::Null], None)
+            .unwrap()
+            .is_none());
+
+        // Then probe_slots and probe_match are reset again
+        assert!(ht.probe_slots.is_empty());
+        assert!(ht.probe_match.is_none());
+    }
+
+    #[test]
+    fn test_distinct_clear_after_growth_reaccepts_all_keys() {
+        // Given a DISTINCT hash table grown to 2000 keys across multiple map resizes
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            mem_budget: usize::MAX,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Memory,
+            track_matched: false,
+            partition_count: None,
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        for key in 0..2000 {
+            assert!(insert_distinct_i64(&mut ht, key));
+        }
+
+        // When clear resets the table and the same 2000 keys are inserted twice
+        ht.clear().unwrap();
+
+        // Then every key is accepted on the first pass and rejected on the second pass
+        for key in 0..2000 {
+            assert!(
+                insert_distinct_i64(&mut ht, key),
+                "key {key} missing after clear"
+            );
+        }
+        for key in 0..2000 {
+            assert!(
+                !insert_distinct_i64(&mut ht, key),
+                "key {key} inserted twice after clear"
+            );
+        }
+    }
+
+    #[test]
+    fn test_row_arena_and_indexes_boundary_sizes() {
+        // Given row counts spanning word boundaries (64), arena chunk edges (64 KiB), and empty/tiny tables
+        let sizes = [0usize, 1, 2, 15, 16, 17, 63, 64, 65, 1023, 1024, 1025, 3000];
+        for &count in &sizes {
+            // When building an outer-join hash table and a DISTINCT hash table of exact size `count`
+            let io = Arc::new(MemoryIO::new());
+            let mut join_ht = HashTable::new(
+                HashTableConfig {
+                    mem_budget: usize::MAX,
+                    num_keys: 1,
+                    collations: vec![CollationSeq::BINARY],
+                    temp_store: crate::TempStore::Memory,
+                    track_matched: true,
+                    partition_count: None,
+                },
+                io.clone(),
+            )
+            .unwrap();
+            let mut distinct_ht = HashTable::new(
+                HashTableConfig {
+                    mem_budget: usize::MAX,
+                    num_keys: 1,
+                    collations: vec![CollationSeq::BINARY],
+                    temp_store: crate::TempStore::Memory,
+                    track_matched: false,
+                    partition_count: None,
+                },
+                io,
+            )
+            .unwrap();
+            for i in 0..count {
+                let k = i as i64;
+                let key = [Value::from_i64(k)];
+                let _ = join_ht.insert(&key, k, NO_PAYLOAD, None).unwrap();
+                assert!(insert_distinct_i64(&mut distinct_ht, k));
+            }
+            let _ = join_ht.finalize_build(None).unwrap();
+
+            // Then every boundary position matches, marks, unmatches, and deduplicates accurately
+            let mut expected_unmatched = vec![];
+            for i in 0..count {
+                let k = i as i64;
+                assert!(!insert_distinct_i64(&mut distinct_ht, k));
+                let matched = join_ht.probe(&[Value::from_i64(k)], None).unwrap();
+                assert_eq!(matched.map(|row| row.rowid), Some(k));
+                // Leave exact boundary positions unmatched to stress word/chunk edges.
+                if matches!(i, 0 | 63 | 64 | 65 | 1023 | 1024 | 1025) || i + 1 == count {
+                    expected_unmatched.push(k);
+                } else {
+                    join_ht.mark_current_matched();
+                }
+                assert!(join_ht.next_match().unwrap().is_none());
+            }
+            assert!(join_ht
+                .probe(&[Value::from_i64(count as i64 + 1)], None)
+                .unwrap()
+                .is_none());
+
+            join_ht.begin_unmatched_scan();
+            let mut actual_unmatched = vec![];
+            while let Some(row) = join_ht.next_unmatched() {
+                actual_unmatched.push(row.rowid);
+            }
+            assert_eq!(actual_unmatched, expected_unmatched, "size={count}");
+        }
+    }
+
+    #[test]
     fn test_hash_join_differential_oracle_in_memory_and_spilled() {
-        // Given adversarial join workloads covering collations, NULLs, numeric equivalence, and payloads
+        // Given adversarial multi-column datasets with skew, NULLs, int/float equivalence, and collations
         let configs = [
-            (usize::MAX, vec![CollationSeq::BINARY], false),
-            (usize::MAX, vec![CollationSeq::NOCASE], true),
+            (usize::MAX, vec![CollationSeq::BINARY], true),
+            (2048, vec![CollationSeq::BINARY], true),
             (
                 usize::MAX,
-                vec![CollationSeq::BINARY, CollationSeq::RTRIM],
+                vec![CollationSeq::BINARY, CollationSeq::NOCASE],
                 true,
             ),
-            (2048, vec![CollationSeq::BINARY], false),
-            (3072, vec![CollationSeq::NOCASE], true),
             (3072, vec![CollationSeq::BINARY, CollationSeq::RTRIM], true),
         ];
 
@@ -5135,71 +5428,84 @@ mod hashtests {
             )
             .unwrap();
 
-            let num_build = 320usize;
-            let mut build_rows: Vec<(Vec<Value>, i64)> = vec![];
-
-            // When inserting build rows, finalizing, probing across two probe passes, and scanning unmatched rows
-            for rowid in 0..num_build as i64 {
-                let keys: Vec<Value> = (0..collations.len())
-                    .map(|k| gen_adversarial_value(&mut rng, k))
-                    .try_collect()
-                    .unwrap();
-                let payload = if *with_payload {
-                    vec![Value::from_i64(rowid * 3)]
-                } else {
-                    vec![]
-                };
-                while let IOResult::IO(_) = ht.insert(&keys, rowid, &payload, None).unwrap() {}
-                build_rows.push((keys, rowid));
-            }
-            while let IOResult::IO(_) = ht.finalize_build(None).unwrap() {}
-
-            for pass in 0..2 {
-                if pass > 0 {
-                    ht.begin_probe_pass();
+            // Run two full build/probe/re-probe cycles separated by clear().
+            for cycle in 0..2 {
+                if cycle > 0 {
+                    ht.clear().unwrap();
                 }
-                let mut oracle_matched = vec![false; build_rows.len()];
-                for _ in 0..200 {
-                    let probe_keys: Vec<Value> = (0..collations.len())
+                let num_build = if cycle == 0 { 320 } else { 140 };
+                let mut build_rows: Vec<(Vec<Value>, i64)> = vec![];
+
+                // When inserting build rows, finalizing, probing across two probe passes, and scanning unmatched rows
+                for rowid in 0..num_build as i64 {
+                    let keys: Vec<Value> = (0..collations.len())
                         .map(|k| gen_adversarial_value(&mut rng, k))
                         .try_collect()
                         .unwrap();
-                    let actual = probe_all_rowids(&mut ht, &probe_keys, *with_payload);
-                    let mut expected = vec![];
-                    if !has_null_key(&probe_keys) {
-                        let probe_refs: smallvec::SmallVec<[ValueRef; 4]> =
-                            probe_keys.iter().map(Value::as_ref).collect();
-                        for (idx, (bkeys, rowid)) in build_rows.iter().enumerate() {
-                            let build_refs: smallvec::SmallVec<[ValueRef; 4]> =
-                                bkeys.iter().map(Value::as_ref).collect();
-                            if keys_equal(&build_refs, &probe_refs, collations) {
-                                expected.push(*rowid);
-                                oracle_matched[idx] = true;
+                    let payload = if *with_payload {
+                        vec![Value::from_i64(rowid * 3)]
+                    } else {
+                        vec![]
+                    };
+                    while let IOResult::IO(_) = ht.insert(&keys, rowid, &payload, None).unwrap() {}
+                    build_rows.push((keys, rowid));
+                }
+                while let IOResult::IO(_) = ht.finalize_build(None).unwrap() {}
+
+                for pass in 0..2 {
+                    if pass > 0 {
+                        ht.begin_probe_pass();
+                    }
+                    let mut oracle_matched = vec![false; build_rows.len()];
+                    for _ in 0..200 {
+                        let probe_keys: Vec<Value> = (0..collations.len())
+                            .map(|k| gen_adversarial_value(&mut rng, k))
+                            .try_collect()
+                            .unwrap();
+                        let actual = probe_all_rowids(&mut ht, &probe_keys, *with_payload);
+                        let mut expected = vec![];
+                        if !has_null_key(&probe_keys) {
+                            let probe_refs: SmallVec<[ValueRef; 4]> =
+                                probe_keys.iter().map(Value::as_ref).collect();
+                            for (idx, (bkeys, rowid)) in build_rows.iter().enumerate() {
+                                let build_refs: SmallVec<[ValueRef; 4]> =
+                                    bkeys.iter().map(Value::as_ref).collect();
+                                if keys_equal(&build_refs, &probe_refs, collations) {
+                                    expected.push(*rowid);
+                                    oracle_matched[idx] = true;
+                                }
                             }
                         }
+                        // Then every probe matches the exact same rowids in exact insertion order
+                        assert_eq!(
+                            actual, expected,
+                            "case={case_idx} cycle={cycle} pass={pass} probe={probe_keys:?}"
+                        );
                     }
-                    // Then every probe matches the exact same rowids in exact insertion order
-                    assert_eq!(
-                        actual, expected,
-                        "case={case_idx} pass={pass} probe={probe_keys:?}"
-                    );
-                }
 
-                // Then the unmatched scan emits every build row that no probe matched
-                let mut actual_unmatched = collect_all_unmatched_rowids(&mut ht);
-                let mut expected_unmatched: Vec<i64> = build_rows
-                    .iter()
-                    .enumerate()
-                    .filter(|(idx, _)| !oracle_matched[*idx])
-                    .map(|(_, (_, rowid))| *rowid)
-                    .try_collect()
-                    .unwrap();
-                actual_unmatched.sort_unstable();
-                expected_unmatched.sort_unstable();
-                assert_eq!(
-                    actual_unmatched, expected_unmatched,
-                    "unmatched set mismatch case={case_idx} pass={pass}"
-                );
+                    // Then the unmatched scan emits every build row that no probe matched
+                    let mut actual_unmatched = collect_all_unmatched_rowids(&mut ht);
+                    let mut expected_unmatched: Vec<i64> = build_rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(idx, _)| !oracle_matched[*idx])
+                        .map(|(_, (_, rowid))| *rowid)
+                        .try_collect()
+                        .unwrap();
+                    if !ht.has_spilled() {
+                        assert_eq!(
+                            actual_unmatched, expected_unmatched,
+                            "in-memory unmatched order mismatch case={case_idx} cycle={cycle} pass={pass}"
+                        );
+                    } else {
+                        actual_unmatched.sort_unstable();
+                        expected_unmatched.sort_unstable();
+                        assert_eq!(
+                            actual_unmatched, expected_unmatched,
+                            "spilled unmatched set mismatch case={case_idx} cycle={cycle} pass={pass}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -5255,7 +5561,7 @@ mod hashtests {
                         })
                         .try_collect()
                         .unwrap();
-                    let key_refs: smallvec::SmallVec<[ValueRef; 4]> =
+                    let key_refs: SmallVec<[ValueRef; 4]> =
                         key_values.iter().map(Value::as_ref).collect();
                     let actual = loop {
                         if let IOResult::Done(inserted) =
@@ -5265,23 +5571,140 @@ mod hashtests {
                         }
                     };
                     let already_seen = oracle_seen.iter().any(|seen| {
-                        let seen_refs: smallvec::SmallVec<[ValueRef; 4]> =
+                        let seen_refs: SmallVec<[ValueRef; 4]> =
                             seen.iter().map(Value::as_ref).collect();
                         keys_equal_distinct(&seen_refs, &key_refs, collations)
                     });
                     let expected = !already_seen;
+                    if expected {
+                        oracle_seen.push(key_values.clone());
+                    }
                     // Then insert_distinct agrees with the reference oracle on every single row
                     assert_eq!(
                         actual, expected,
                         "case={case_idx} burst={burst_idx} step={step} keys={key_values:?}"
                     );
-                    drop(key_refs);
-                    if expected {
-                        oracle_seen.push(key_values);
-                    }
                 }
             }
         }
+    }
+
+    /// Deterministic PRNG for adversarial randomized differential tests.
+    struct XorShift64(u64);
+
+    impl XorShift64 {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn gen_range(&mut self, upper: usize) -> usize {
+            (self.next() as usize) % upper
+        }
+    }
+
+    fn gen_adversarial_value(rng: &mut XorShift64, kind: usize) -> Value {
+        match kind {
+            // Numeric domain with hot duplicates, int/float equivalence, and NULLs.
+            0 => match rng.gen_range(20) {
+                0 => Value::Null,
+                1..=4 => Value::from_i64(7),
+                5 => Value::from_f64(7.0),
+                6 => Value::from_i64(0),
+                7 => Value::from_f64(-0.0),
+                8..=13 => Value::from_i64(rng.gen_range(25) as i64 - 12),
+                14..=16 => Value::from_f64((rng.gen_range(25) as i64 - 12) as f64),
+                _ => Value::from_i64(rng.gen_range(400) as i64),
+            },
+            // Text domain with case variants, trailing spaces, embedded NUL, and NULLs.
+            _ => match rng.gen_range(16) {
+                0 => Value::Null,
+                1..=3 => Value::Text("HotKey".into()),
+                4..=5 => Value::Text("hotkey  ".into()),
+                6 => Value::Text("HOTKEY".into()),
+                7 => Value::Text("a\0b".into()),
+                8 => Value::Text("A\0c".into()),
+                _ => {
+                    let id = rng.gen_range(60);
+                    let s = match rng.gen_range(4) {
+                        0 => format!("Key_{id}"),
+                        1 => format!("key_{id}"),
+                        2 => format!("Key_{id}   "),
+                        _ => format!("KEY_{id}"),
+                    };
+                    Value::Text(s.into())
+                }
+            },
+        }
+    }
+
+    fn probe_all_rowids(ht: &mut HashTable, probe_keys: &[Value], with_payload: bool) -> Vec<i64> {
+        let mut rowids = vec![];
+        if ht.has_spilled() {
+            if has_null_key(probe_keys) {
+                return rowids;
+            }
+            let partition_idx = ht.partition_for_keys(probe_keys).unwrap();
+            if !ht.is_partition_loaded(partition_idx) {
+                while let IOResult::IO(_) = ht.load_spilled_partition(partition_idx, None).unwrap()
+                {
+                }
+            }
+            if let Some(row) = ht.probe_partition(partition_idx, probe_keys, None).unwrap() {
+                if with_payload {
+                    assert_eq!(row.payload_values(), vec![Value::from_i64(row.rowid * 3)]);
+                }
+                rowids.push(row.rowid);
+                ht.mark_current_matched();
+                while let Some(next) = ht.next_match().unwrap() {
+                    if with_payload {
+                        assert_eq!(next.payload_values(), vec![Value::from_i64(next.rowid * 3)]);
+                    }
+                    rowids.push(next.rowid);
+                    ht.mark_current_matched();
+                }
+            }
+        } else if let Some(row) = ht.probe(probe_keys, None).unwrap() {
+            if with_payload {
+                assert_eq!(row.payload_values(), vec![Value::from_i64(row.rowid * 3)]);
+            }
+            rowids.push(row.rowid);
+            ht.mark_current_matched();
+            while let Some(next) = ht.next_match().unwrap() {
+                if with_payload {
+                    assert_eq!(next.payload_values(), vec![Value::from_i64(next.rowid * 3)]);
+                }
+                rowids.push(next.rowid);
+                ht.mark_current_matched();
+            }
+        }
+        rowids
+    }
+
+    fn collect_all_unmatched_rowids(ht: &mut HashTable) -> Vec<i64> {
+        ht.begin_unmatched_scan();
+        let mut unmatched = vec![];
+        loop {
+            if let Some(row) = ht.next_unmatched() {
+                unmatched.push(row.rowid);
+                continue;
+            }
+            if ht.has_spilled() {
+                if let Some(pidx) = ht.unmatched_scan_current_partition() {
+                    if !ht.is_partition_loaded(pidx) {
+                        while let IOResult::IO(_) = ht.load_spilled_partition(pidx, None).unwrap() {
+                        }
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        unmatched
     }
 
     #[test]
@@ -5535,129 +5958,5 @@ mod hashtests {
             distinct_yields > 0,
             "spilled DISTINCT must yield on MemoryYieldIO"
         );
-    }
-
-    /// Deterministic PRNG for adversarial randomized differential tests.
-    struct XorShift64(u64);
-
-    impl XorShift64 {
-        fn next(&mut self) -> u64 {
-            let mut x = self.0;
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            self.0 = x;
-            x
-        }
-
-        fn gen_range(&mut self, upper: usize) -> usize {
-            (self.next() as usize) % upper
-        }
-    }
-
-    fn gen_adversarial_value(rng: &mut XorShift64, kind: usize) -> Value {
-        match kind {
-            // Numeric domain with hot duplicates, int/float equivalence, and NULLs.
-            0 => match rng.gen_range(20) {
-                0 => Value::Null,
-                1..=4 => Value::from_i64(7),
-                5 => Value::from_f64(7.0),
-                6 => Value::from_i64(0),
-                7 => Value::from_f64(-0.0),
-                8..=13 => Value::from_i64(rng.gen_range(25) as i64 - 12),
-                14..=16 => Value::from_f64((rng.gen_range(25) as i64 - 12) as f64),
-                _ => Value::from_i64(rng.gen_range(400) as i64),
-            },
-            // Text domain with case variants, trailing spaces, embedded NUL, and NULLs.
-            _ => match rng.gen_range(16) {
-                0 => Value::Null,
-                1..=3 => Value::Text("HotKey".into()),
-                4..=5 => Value::Text("hotkey  ".into()),
-                6 => Value::Text("HOTKEY".into()),
-                7 => Value::Text("a\0b".into()),
-                8 => Value::Text("A\0c".into()),
-                _ => {
-                    let id = rng.gen_range(60);
-                    let s = match rng.gen_range(4) {
-                        0 => format!("Key_{id}"),
-                        1 => format!("key_{id}"),
-                        2 => format!("Key_{id}   "),
-                        _ => format!("KEY_{id}"),
-                    };
-                    Value::Text(s.into())
-                }
-            },
-        }
-    }
-
-    fn probe_all_rowids(ht: &mut HashTable, probe_keys: &[Value], with_payload: bool) -> Vec<i64> {
-        let mut rowids = vec![];
-        if ht.has_spilled() {
-            if has_null_key(probe_keys) {
-                return rowids;
-            }
-            let partition_idx = ht.partition_for_keys(probe_keys).unwrap();
-            if !ht.is_partition_loaded(partition_idx) {
-                while let IOResult::IO(_) = ht.load_spilled_partition(partition_idx, None).unwrap()
-                {
-                }
-            }
-            if let Some(entry) = ht.probe_partition(partition_idx, probe_keys, None).unwrap() {
-                if with_payload {
-                    assert_eq!(
-                        entry.payload_values(),
-                        vec![Value::from_i64(entry.rowid * 3)]
-                    );
-                }
-                rowids.push(entry.rowid);
-                ht.mark_current_matched();
-                while let Some(next) = ht.next_match().unwrap() {
-                    if with_payload {
-                        assert_eq!(next.payload_values(), vec![Value::from_i64(next.rowid * 3)]);
-                    }
-                    rowids.push(next.rowid);
-                    ht.mark_current_matched();
-                }
-            }
-        } else if let Some(entry) = ht.probe(probe_keys, None).unwrap() {
-            if with_payload {
-                assert_eq!(
-                    entry.payload_values(),
-                    vec![Value::from_i64(entry.rowid * 3)]
-                );
-            }
-            rowids.push(entry.rowid);
-            ht.mark_current_matched();
-            while let Some(next) = ht.next_match().unwrap() {
-                if with_payload {
-                    assert_eq!(next.payload_values(), vec![Value::from_i64(next.rowid * 3)]);
-                }
-                rowids.push(next.rowid);
-                ht.mark_current_matched();
-            }
-        }
-        rowids
-    }
-
-    fn collect_all_unmatched_rowids(ht: &mut HashTable) -> Vec<i64> {
-        ht.begin_unmatched_scan();
-        let mut unmatched = vec![];
-        loop {
-            if let Some(entry) = ht.next_unmatched() {
-                unmatched.push(entry.rowid);
-                continue;
-            }
-            if ht.has_spilled() {
-                if let Some(pidx) = ht.unmatched_scan_current_partition() {
-                    if !ht.is_partition_loaded(pidx) {
-                        while let IOResult::IO(_) = ht.load_spilled_partition(pidx, None).unwrap() {
-                        }
-                        continue;
-                    }
-                }
-            }
-            break;
-        }
-        unmatched
     }
 }
