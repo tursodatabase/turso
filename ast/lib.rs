@@ -1529,9 +1529,13 @@ pub struct GroupBy {
 ///
 /// Two Names are equal if they refer to the same identifier, regardless of
 /// quoting style (e.g. `ABORT` and `"ABORT"` are the same identifier).
+/// The source position is not part of the identity either.
 #[derive(Clone, Debug, Eq)]
 pub struct Name {
     quote: Option<char>,
+    /// 0, or the byte offset of the name token (a quote or `[` included) plus
+    /// one, set by a parser for ALTER TABLE. It fills padding next to `quote`.
+    pos: u32,
     value: String,
 }
 
@@ -1589,6 +1593,7 @@ impl Name {
         Self {
             value: s,
             quote: None,
+            pos: 0,
         }
     }
     /// Parse name from the bytes (e.g. handle quoting and handle escaped quotes)
@@ -1599,6 +1604,7 @@ impl Name {
         Self {
             value: String::new(),
             quote: None,
+            pos: 0,
         }
     }
     /// Create a name parsed from a bracket-quoted identifier (`[name]`),
@@ -1607,6 +1613,7 @@ impl Name {
         Self {
             value: s,
             quote: Some('['),
+            pos: 0,
         }
     }
     /// Parse name from the string (e.g. handle quoting and handle escaped quotes)
@@ -1630,6 +1637,7 @@ impl Name {
             Name {
                 value: s,
                 quote: Some(bytes[0] as char),
+                pos: 0,
             }
         } else if bytes[0] == b'[' {
             assert!(s.len() >= 2);
@@ -1638,6 +1646,17 @@ impl Name {
         } else {
             Name::exact(s.to_string())
         }
+    }
+
+    /// Return the name with its source position set (see the `pos` field).
+    pub const fn with_pos(mut self, pos: u32) -> Self {
+        self.pos = pos;
+        self
+    }
+
+    /// Return the source position of the name token (see the `pos` field).
+    pub const fn pos(&self) -> u32 {
+        self.pos
     }
 
     /// Return string value of the name

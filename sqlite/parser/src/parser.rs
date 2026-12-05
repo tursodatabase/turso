@@ -220,6 +220,9 @@ pub struct Parser<'a> {
     /// brackets, function call, CAST or CASE. A `NOT NULL` found there is the
     /// domain's NOT NULL clause, so it ends the expression
     domain_default_ends_at_not_null: bool,
+    /// Set by [`Parser::new_for_rename`], like SQLite's PARSE_MODE_RENAME.
+    /// Other parses keep position 0, so no AST carries positions into another text.
+    record_name_pos: bool,
 }
 
 /// Maximum query expression depth, our equivalent of SQLite's
@@ -260,6 +263,16 @@ impl<'a> Parser<'a> {
             query_nesting_depth: 0,
             last_expr_height: 0,
             domain_default_ends_at_not_null: false,
+            record_name_pos: false,
+        }
+    }
+
+    /// Make a parser that records the source position of each name token
+    /// (see `Name::pos`), for ALTER TABLE RENAME.
+    pub fn new_for_rename(input: &'a [u8]) -> Self {
+        Self {
+            record_name_pos: true,
+            ..Self::new(input)
         }
     }
 
@@ -870,7 +883,7 @@ impl<'a> Parser<'a> {
             }
         }
         let tok = eat_expect!(self, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW);
-        Ok(Name::from_bytes(tok.as_bytes()))
+        Ok(self.name_from_token(tok.as_bytes()))
     }
 
     /// After `peek()` returned `TK_LBRACKET`, report whether the brackets are
@@ -885,6 +898,8 @@ impl<'a> Parser<'a> {
     fn parse_bracket_quoted_name(&mut self) -> Result<Name> {
         eat_assert!(self, TK_LBRACKET);
         let start = self.lexer.offset;
+        // The token starts at the `[`, one byte before `start`.
+        let pos = self.name_pos(start - 1);
         let rest = &self.lexer.input[start..];
         let end_pos = rest
             .iter()
@@ -894,7 +909,7 @@ impl<'a> Parser<'a> {
         let name = String::from_utf8_lossy(raw).into_owned();
         // Advance lexer past the closing `]`
         self.lexer.offset = start + end_pos + 1;
-        Ok(Name::bracketed(name))
+        Ok(Name::bracketed(name).with_pos(pos))
     }
 
     fn parse_transopt(&mut self) -> Result<Option<Name>> {
@@ -2177,7 +2192,7 @@ impl<'a> Parser<'a> {
                         // height into this node's height.
                         self.last_expr_height += 1;
                         return Ok(Box::new(Expr::FunctionCallStar {
-                            name: Name::from_bytes(name),
+                            name: self.name_from_token(name),
                             filter_over,
                             schema_expr: Default::default(),
                         }));
@@ -2198,7 +2213,7 @@ impl<'a> Parser<'a> {
                         clause_height = clause_height.max(self.last_expr_height);
                         self.last_expr_height = 1 + clause_height;
                         return Ok(Box::new(Expr::FunctionCall {
-                            name: Name::from_bytes(name),
+                            name: self.name_from_token(name),
                             distinctness: distinct,
                             args: exprs,
                             order_by,
@@ -2230,13 +2245,13 @@ impl<'a> Parser<'a> {
         if let Some(second_name) = second_name {
             if let Some(third_name) = third_name {
                 Ok(Box::new(Expr::DoublyQualified(
-                    Name::from_bytes(name),
+                    self.name_from_token(name),
                     second_name,
                     third_name,
                 )))
             } else {
                 Ok(Box::new(Expr::Qualified(
-                    Name::from_bytes(name),
+                    self.name_from_token(name),
                     second_name,
                 )))
             }
@@ -2250,7 +2265,7 @@ impl<'a> Parser<'a> {
                 b"false" => {
                     Ok(Box::new(Expr::Literal(Literal::False)))
                 }
-                _ => Ok(Box::new(Expr::Id(Name::from_bytes(name)))),
+                _ => Ok(Box::new(Expr::Id(self.name_from_token(name)))),
             })
         }
     }
@@ -2721,7 +2736,28 @@ impl<'a> Parser<'a> {
             return Ok(Some(self.parse_bracket_quoted_name()?));
         }
         let tok = eat_expect!(self, TK_ID, TK_STRING);
-        Ok(Some(Name::from_bytes(tok.as_bytes())))
+        Ok(Some(self.name_from_token(tok.as_bytes())))
+    }
+
+    /// Make a name from an identifier token that is a slice of the input.
+    fn name_from_token(&self, token: &[u8]) -> Name {
+        let offset = (token.as_ptr() as usize).wrapping_sub(self.lexer.input.as_ptr() as usize);
+        Name::from_bytes(token).with_pos(self.name_pos(offset))
+    }
+
+    /// The `Name::pos` of the name token at byte `offset`, or 0 when the
+    /// parser does not record positions.
+    fn name_pos(&self, offset: usize) -> u32 {
+        if !self.record_name_pos {
+            return 0;
+        }
+        assert!(
+            offset < self.lexer.input.len(),
+            "name token is not in the parser input"
+        );
+        // Positions are offset + 1 so that 0 can mean "no position". SQLite limits
+        // SQL text to 1,000,000,000 bytes by default, so a schema row always fits.
+        u32::try_from(offset + 1).expect("SQL text for a rename is longer than u32::MAX bytes")
     }
 
     fn parse_sort_order(&mut self) -> Result<Option<SortOrder>> {
@@ -5684,6 +5720,95 @@ fn list_with_first<T>(first: T) -> Vec<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name position must not make the AST nodes larger.
+    #[test]
+    fn test_name_and_expr_size() {
+        let name = std::mem::size_of::<Name>();
+        let expr = std::mem::size_of::<Expr>();
+        println!("size_of::<Name>() = {name}, size_of::<Expr>() = {expr}");
+        assert_eq!(name, 32);
+        assert_eq!(expr, 128);
+    }
+
+    /// Parse one SELECT and return its result column expressions and FROM table.
+    fn parse_select_for_test(sql: &str, for_rename: bool) -> (Vec<Expr>, QualifiedName) {
+        let mut parser = if for_rename {
+            Parser::new_for_rename(sql.as_bytes())
+        } else {
+            Parser::new(sql.as_bytes())
+        };
+        let Some(Cmd::Stmt(Stmt::Select(select))) = parser.next_cmd().unwrap() else {
+            panic!("not a SELECT");
+        };
+        let OneSelect::Select { columns, from, .. } = select.body.select else {
+            panic!("not a simple SELECT");
+        };
+        let exprs = columns
+            .into_iter()
+            .map(|column| match column {
+                ResultColumn::Expr(expr, _) => *expr,
+                ResultColumn::TableStar(name) => Expr::Id(name),
+                ResultColumn::Star => panic!("unexpected *"),
+            })
+            .collect();
+        let SelectTable::Table(table, _, _) = *from.unwrap().select else {
+            panic!("FROM is not a table");
+        };
+        (exprs, table)
+    }
+
+    /// The names in `exprs` and `table`, in source order.
+    fn names_of<'a>(exprs: &'a [Expr], table: &'a QualifiedName) -> Vec<&'a Name> {
+        let mut names = vec![];
+        for expr in exprs {
+            match expr {
+                Expr::Id(name) => names.push(name),
+                Expr::Qualified(a, b) => names.extend([a, b]),
+                Expr::DoublyQualified(a, b, c) => names.extend([a, b, c]),
+                Expr::Collate(inner, collation) => {
+                    let Expr::FunctionCall { name, args, .. } = inner.as_ref() else {
+                        panic!("expected a function call");
+                    };
+                    let Expr::Id(arg) = args[0].as_ref() else {
+                        panic!("expected a name");
+                    };
+                    names.extend([name, arg, collation]);
+                }
+                other => panic!("unexpected expression {other:?}"),
+            }
+        }
+        names.extend([table.namespace.as_ref().unwrap(), &table.name]);
+        names
+    }
+
+    #[test]
+    fn test_rename_parser_records_name_positions() {
+        let sql = r#"SELECT a, "b c", [d e], `f`, x.g, main.y."h", [z].*, upper(k) COLLATE nocase FROM main.[t]"#;
+        let (exprs, table) = parse_select_for_test(sql, true);
+        let names = names_of(&exprs, &table);
+        let texts = [
+            "a", "\"b c\"", "[d e]", "`f`", "x", "g", "main", "y", "\"h\"", "[z]", "upper", "k",
+            "nocase", "main", "[t]",
+        ];
+        assert_eq!(names.len(), texts.len());
+        for (name, text) in names.iter().zip(texts) {
+            assert!(name.pos() != 0 && sql[name.pos() as usize - 1..].starts_with(text));
+        }
+        // The value of a name does not change because of its position.
+        assert_eq!(names[1].as_str(), "b c");
+        assert_eq!(names[2].as_str(), "d e");
+        assert_eq!(*names[0], Name::exact("a".to_string()));
+    }
+
+    #[test]
+    fn test_normal_parser_records_no_name_positions() {
+        let sql = r#"SELECT a, "b", [c], `d`, x.e, main.y.f, [z].* FROM main.t"#;
+        let (exprs, table) = parse_select_for_test(sql, false);
+        let names = names_of(&exprs, &table);
+        assert_eq!(names.len(), 12);
+        assert!(names.iter().all(|name| name.pos() == 0));
+    }
 
     #[test]
     fn test_offset() {
