@@ -336,6 +336,31 @@ test table-check-of-a-string-constant-that-is-not-a-boolean {
 @sqlstate 22P02
 expect error {invalid input syntax for type boolean: "abc"}
 
+test table-check-of-an-enum-value {
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE t (m mood, CHECK (m));
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type mood}
+
+test table-check-of-an-array-value {
+    CREATE TABLE t (ia int[], CHECK (ia));
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type integer\[\]}
+
+test table-check-with-an-integer-argument-of-and {
+    CREATE TABLE t (i int, b boolean, CHECK (i AND b));
+}
+@sqlstate 42804
+expect error {argument of AND must be type boolean, not type integer}
+
+test table-column-check-with-an-integer-argument-of-not {
+    CREATE TABLE t (i int CHECK (NOT i));
+}
+@sqlstate 42804
+expect error {argument of NOT must be type boolean, not type integer}
+
 test table-delete-row-with-numeric-expression-index {
     CREATE TABLE prices (id int PRIMARY KEY, val numeric(10,2));
     CREATE INDEX prices_doubled ON prices ((val * 2));
