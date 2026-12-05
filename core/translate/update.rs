@@ -2,7 +2,7 @@ use crate::sync::Arc;
 use rustc_hash::FxHashMap as HashMap;
 
 use crate::alloc::TursoIteratorExt;
-use crate::ast::{self, Expr};
+use crate::ast::{self, Expr, TriggerEvent, TriggerTime};
 use crate::namespace::NamespaceRef;
 use crate::schema::{ColDef, Column, Type, EXPR_INDEX_SENTINEL, ROWID_SENTINEL};
 use crate::security::policy::Command;
@@ -11,6 +11,7 @@ use crate::translate::expr::{bind_names_and_subqueries, BindScope, QueryBindCont
 use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::plan::{ColumnMask, Operation};
 use crate::translate::planner::ROWID_STRS;
+use crate::translate::trigger_exec::{columns_set_by_triggers, get_triggers_including_temp};
 use crate::translate::{roles, row_security};
 use crate::{
     bail_parse_error,
@@ -527,12 +528,32 @@ fn prepare_update_plan(
         resolver,
     )?;
 
+    let columns_set_by_triggers = match table.btree() {
+        Some(btree) => {
+            let set_column_names: Vec<ast::Name> = set_clauses
+                .iter()
+                .flat_map(|set| set.column_names.iter().cloned())
+                .collect();
+            let before_triggers = get_triggers_including_temp(
+                resolver,
+                namespace,
+                TriggerEvent::Update,
+                TriggerTime::Before,
+                Some(&set_column_names),
+                &btree,
+                connection,
+            );
+            columns_set_by_triggers(&before_triggers, &btree, resolver.catalog.dialect.as_ref())?
+        }
+        None => ColumnMask::default(),
+    };
     let indexes_to_update = collect_indexes_to_update(
         &table,
         &table_name,
         namespace,
         columns,
         &set_clauses,
+        &columns_set_by_triggers,
         &mut read_scope_tables,
         resolver,
     )?;
@@ -623,6 +644,7 @@ fn prepare_update_plan(
         returning: (!result_columns.is_empty()).then_some(result_columns),
         contains_constant_false_condition: false,
         indexes_to_update,
+        columns_set_by_triggers,
         write_set_plan,
         cdc_update_alter_statement: None,
         non_from_clause_subqueries,
@@ -886,12 +908,17 @@ fn compose_update_set_clause(existing: &mut UpdateSetClause, expr: Box<Expr>) {
     existing.expr = expr;
 }
 
+/// The indexes that an UPDATE must change: the indexes that read a column
+/// that the SET clauses or the BEFORE triggers (`columns_set_by_triggers`)
+/// change.
+#[allow(clippy::too_many_arguments)]
 fn collect_indexes_to_update(
     table: &Table,
     table_name: &str,
     namespace: NamespaceRef,
     columns: &[crate::schema::Column],
     set_clauses: &[UpdateSetClause],
+    columns_set_by_triggers: &ColumnMask,
     read_scope_tables: &mut TableReferences,
     resolver: &Resolver,
 ) -> crate::Result<Vec<Arc<crate::schema::Index>>> {
@@ -909,7 +936,14 @@ fn collect_indexes_to_update(
         set.column_index == ROWID_SENTINEL || columns[set.column_index].is_rowid_alias()
     });
     let updated_cols: Option<ColumnMask> = (!rowid_alias_used)
-        .then(|| set_clauses.iter().map(|set| set.column_index).try_collect())
+        .then(|| -> crate::Result<ColumnMask> {
+            let mut updated: ColumnMask = set_clauses
+                .iter()
+                .map(|set| set.column_index)
+                .try_collect()?;
+            updated.union_with(columns_set_by_triggers)?;
+            Ok(updated)
+        })
         .transpose()?;
     let affected_cols = match (table.btree(), updated_cols.as_ref()) {
         (Some(bt), Some(updated)) => Some(bt.columns_affected_by_update(updated)?),
