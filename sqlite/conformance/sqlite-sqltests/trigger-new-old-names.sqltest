@@ -1,0 +1,504 @@
+@database :memory:
+@requires-file trigger "trigger tests require trigger support"
+
+# In a trigger, a qualified name new.x or old.x reads the trigger row only
+# when no FROM item of the same query level has the column, as in SQLite's
+# lookupName: a table, alias or CTE named new or old with the column wins.
+# If the trigger row does not have the column, the search goes on to the
+# enclosing queries. A name with a database qualifier never reads the row.
+
+setup schema {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b, c);
+    CREATE TABLE log(x, y);
+    CREATE TABLE one(k);
+    INSERT INTO one VALUES(0);
+}
+
+setup new-table {
+    CREATE TABLE new(b, z);
+    INSERT INTO new VALUES('tbl_b', 'tbl_z');
+}
+
+@setup schema
+@setup new-table
+test trigger-names-table-new-wins-over-new-row {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log SELECT new.b, 1 FROM new;
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    SELECT * FROM log;
+}
+expect {
+    tbl_b|1
+}
+
+@setup schema
+@setup new-table
+test trigger-names-new-row-lacks-column-outer-table-has-it {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log SELECT (SELECT new.z FROM one), 2 FROM new;
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    SELECT * FROM log;
+}
+expect {
+    tbl_z|2
+}
+
+@setup schema
+@setup new-table
+test trigger-names-nested-from-subquery-sees-outer-table {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log SELECT (SELECT v FROM (SELECT new.z AS v FROM one)), 9 FROM new;
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    SELECT * FROM log;
+}
+expect {
+    tbl_z|9
+}
+
+@setup schema
+test trigger-names-main-qualifier-does-not-name-new-row {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log SELECT main.new.b, 3;
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+}
+expect error {
+    no such column: main\.new\.b
+}
+
+@setup schema
+@setup new-table
+test trigger-names-main-qualifier-names-table-new {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log SELECT main.new.b, 3 FROM new;
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    SELECT * FROM log;
+}
+expect {
+    tbl_b|3
+}
+
+@setup schema
+@setup new-table
+test trigger-names-main-qualifier-names-table-new-not-in-from {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log SELECT main.new.b, 3;
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+}
+expect error {
+    no such column: main\.new\.b
+}
+
+@setup schema
+@setup new-table
+test trigger-names-when-main-qualifier-names-table-new-not-in-from {
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN main.new.b = 'row_b' BEGIN
+      INSERT INTO log VALUES(1, 1);
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+}
+expect error {
+    no such column: main\.new\.b
+}
+
+@setup schema
+test trigger-names-temp-qualifier-does-not-name-new-row {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log SELECT temp.new.b, 1;
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+}
+expect error {
+    no such column: temp\.new\.b
+}
+
+@setup schema
+test trigger-names-when-main-qualifier-does-not-name-new-row {
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN main.new.b = 'row_b' BEGIN
+      INSERT INTO log VALUES(1, 1);
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+}
+expect error {
+    no such column: main\.new\.b
+}
+
+@setup schema
+test trigger-names-new-in-delete-trigger {
+    CREATE TRIGGER tr AFTER DELETE ON t BEGIN
+      INSERT INTO log SELECT new.b, 5;
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    DELETE FROM t;
+}
+expect error {
+    no such column: new\.b
+}
+
+@setup schema
+test trigger-names-old-in-insert-trigger {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log SELECT old.b, 5;
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+}
+expect error {
+    no such column: old\.b
+}
+
+@setup schema
+test trigger-names-old-in-insert-trigger-when {
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN old.b IS NULL BEGIN
+      INSERT INTO log VALUES(1, 5);
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+}
+expect error {
+    no such column: old\.b
+}
+
+@setup schema
+@setup new-table
+test trigger-names-when-subquery-from-table-new {
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN (SELECT new.b FROM new) = 'tbl_b' BEGIN
+      INSERT INTO log VALUES(1, 6);
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    SELECT * FROM log;
+}
+expect {
+    1|6
+}
+
+@setup schema
+@setup new-table
+test trigger-names-when-subquery-table-new-has-column {
+    CREATE TRIGGER tr AFTER INSERT ON t
+    WHEN (SELECT count(*) FROM new WHERE new.z = 'tbl_z') = 1 BEGIN
+      INSERT INTO log VALUES(1, 1);
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    SELECT * FROM log;
+}
+expect {
+    1|1
+}
+
+@setup schema
+test trigger-names-update-from-subquery-alias-new {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      UPDATE log SET y = new.b FROM (SELECT 1 AS b) AS new;
+    END;
+    INSERT INTO log VALUES(1, 2);
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    SELECT * FROM log;
+}
+expect {
+    1|1
+}
+
+@setup schema
+test trigger-names-alias-new-over-other-table {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log SELECT new.x, new.y FROM log AS new;
+    END;
+    INSERT INTO log VALUES('lx', 'ly');
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    SELECT * FROM log;
+}
+expect {
+    lx|ly
+    lx|ly
+}
+
+@setup schema
+@setup new-table
+test trigger-names-delete-from-table-new {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      DELETE FROM new WHERE new.b = 'tbl_b';
+      INSERT INTO log SELECT count(*), 0 FROM new;
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    SELECT * FROM log;
+}
+expect {
+    0|0
+}
+
+@setup schema
+@setup new-table
+test trigger-names-update-table-new {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      UPDATE new SET z = new.b;
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    SELECT * FROM new;
+}
+expect {
+    tbl_b|tbl_b
+}
+
+@setup schema
+@setup new-table
+test trigger-names-upsert-on-table-new {
+    CREATE UNIQUE INDEX nb ON new(b);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO new VALUES('tbl_b', 'q')
+        ON CONFLICT(b) DO UPDATE SET z = new.z || '+' || new.c;
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    SELECT * FROM new;
+}
+expect {
+    tbl_b|tbl_z+row_c
+}
+
+@setup schema
+test trigger-names-upsert-target-new-row {
+    CREATE UNIQUE INDEX li ON log(x);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log VALUES(new.b, 1) ON CONFLICT(new.b) DO NOTHING;
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+}
+expect error {
+    ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
+}
+
+@setup schema
+test trigger-names-cte-named-new {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log WITH new(b) AS (SELECT 'cte_b') SELECT new.b, 9 FROM new;
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    SELECT * FROM log;
+}
+expect {
+    cte_b|9
+}
+
+@setup schema
+@setup new-table
+test trigger-names-rowid-of-table-new-in-delete-trigger {
+    CREATE TRIGGER tr AFTER DELETE ON t BEGIN
+      INSERT INTO log SELECT new.rowid, 1 FROM new;
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    DELETE FROM t;
+    SELECT * FROM log;
+}
+expect {
+    1|1
+}
+
+@setup schema
+@setup new-table
+test trigger-names-view-reads-new-row {
+    CREATE VIEW v AS SELECT new.c AS q FROM new;
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log SELECT q, 1 FROM v;
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    SELECT * FROM log;
+}
+expect {
+    row_c|1
+}
+
+# The rowid of a table in a parenthesized join is an implicit rowid, so the
+# trigger row wins over it, as it wins over the rowid of a plain FROM item.
+@setup schema
+@setup new-table
+test trigger-names-parenthesized-join-rowid-insert-trigger {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log SELECT new.rowid, new.b FROM (one JOIN new ON 1);
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    SELECT * FROM log;
+}
+expect {
+    5|tbl_b
+}
+
+@setup schema
+@setup new-table
+test trigger-names-parenthesized-join-rowid-delete-trigger {
+    CREATE TRIGGER tr AFTER DELETE ON t BEGIN
+      INSERT INTO log SELECT new.rowid, new.b FROM (one JOIN new ON 1);
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    DELETE FROM t;
+    SELECT * FROM log;
+}
+expect {
+    1|tbl_b
+}
+
+@setup schema
+@setup new-table
+test trigger-names-parenthesized-join-column-lacks {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log SELECT new.c, new.z FROM (one JOIN new ON 1);
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    SELECT * FROM log;
+}
+expect {
+    row_c|tbl_z
+}
+
+@setup schema
+@setup new-table
+test trigger-names-nested-trigger-body-table-new {
+    CREATE TABLE t2(p, q);
+    CREATE TRIGGER tr2 AFTER INSERT ON t2 BEGIN
+      INSERT INTO log SELECT new.p, new.b FROM new;
+    END;
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO t2 VALUES(new.b, new.c);
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    SELECT * FROM log;
+}
+expect {
+    row_b|tbl_b
+}
+
+@setup schema
+test trigger-names-table-old-in-delete-trigger {
+    CREATE TABLE old(b);
+    INSERT INTO old VALUES('tbl_old');
+    CREATE TRIGGER tr AFTER DELETE ON t BEGIN
+      INSERT INTO log SELECT old.b, (SELECT old.c FROM old) FROM old;
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    DELETE FROM t;
+    SELECT * FROM log;
+}
+expect {
+    tbl_old|row_c
+}
+
+# A FROM item without a declared column only offers its implicit rowid. Two
+# such FROM items named new do not make new.rowid ambiguous, because the
+# trigger row is looked at before implicit rowids.
+@setup schema
+test trigger-names-two-implicit-rowids-named-new-read-row {
+    INSERT INTO log VALUES(0, 0);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log SELECT new.rowid, 1 FROM log AS new, log AS new;
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    SELECT * FROM log;
+}
+expect {
+    0|0
+    5|1
+}
+
+@setup schema
+test trigger-names-two-implicit-rowids-in-parenthesized-join-read-row {
+    INSERT INTO log VALUES(0, 0);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log SELECT new.rowid, 2 FROM (log AS new CROSS JOIN log AS new);
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    SELECT * FROM log;
+}
+expect {
+    0|0
+    5|2
+}
+
+@setup schema
+test trigger-names-two-implicit-rowids-in-subquery-read-row {
+    INSERT INTO log VALUES(0, 0);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log SELECT (SELECT new.rowid FROM log AS new, one AS new), 3;
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    SELECT * FROM log;
+}
+expect {
+    0|0
+    5|3
+}
+
+@setup schema
+test trigger-names-implicit-rowids-of-using-join-read-row {
+    INSERT INTO log VALUES(0, 0);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log SELECT new.rowid, 4 FROM log AS new JOIN log AS new USING(x);
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    SELECT * FROM log;
+}
+expect {
+    0|0
+    5|4
+}
+
+# A WITHOUT ROWID FROM item has no rowid, so new.rowid reads the trigger row.
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@setup schema
+test trigger-names-without-rowid-table-new-row-rowid {
+    CREATE TABLE new(b PRIMARY KEY) WITHOUT ROWID;
+    INSERT INTO new VALUES('tbl_b');
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log SELECT new.rowid, new.b FROM new;
+    END;
+    INSERT INTO t VALUES(5, 'row_b', 'row_c');
+    SELECT * FROM log;
+}
+expect {
+    5|tbl_b
+}
+
+# A WITHOUT ROWID trigger row has no rowid, but SQLite still counts it as a
+# possible rowid match, so new.rowid is ambiguous with the implicit rowid of
+# a FROM item named new.
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test trigger-names-without-rowid-trigger-row-rowid-ambiguous {
+    CREATE TABLE t(a PRIMARY KEY, b) WITHOUT ROWID;
+    CREATE TABLE new(b);
+    CREATE TABLE log(x, y);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log SELECT new.rowid, new.b FROM new;
+    END;
+    INSERT INTO t VALUES(1, 2);
+}
+expect error {
+    ambiguous column name: new\.rowid
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test trigger-names-without-rowid-trigger-row-rowid-ambiguous-in-subquery {
+    CREATE TABLE t(a PRIMARY KEY, b) WITHOUT ROWID;
+    CREATE TABLE new(b);
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log SELECT (SELECT new.rowid) FROM new;
+    END;
+    INSERT INTO t VALUES(1, 2);
+}
+expect error {
+    ambiguous column name: new\.rowid
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test trigger-names-without-rowid-trigger-row-rowid-no-from {
+    CREATE TABLE t(a PRIMARY KEY, b) WITHOUT ROWID;
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log SELECT new.rowid;
+    END;
+    INSERT INTO t VALUES(1, 2);
+}
+expect error {
+    no such column: new\.rowid
+}

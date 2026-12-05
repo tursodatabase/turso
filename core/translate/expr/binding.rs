@@ -14,6 +14,7 @@ use crate::translate::plan::{
 };
 use crate::translate::planner::{add_aggregate, link_window_function};
 use crate::translate::select::aggregate_call_name;
+use crate::translate::trigger_exec::{TriggerColumn, TriggerRowMatch, TriggerRows};
 use crate::AggregateClause;
 
 /// What the names of one clause of a SELECT can name besides the tables of the
@@ -57,6 +58,12 @@ pub struct BindScope<'a> {
     pub(crate) hides_enclosing_queries: bool,
     /// The CTEs that a FROM clause in this clause can name.
     pub(crate) ctes: Option<&'a CteScope<'a>>,
+    /// The NEW and OLD rows of the trigger, which a qualified name such as
+    /// `new.x` can read. Only the trigger code sets them, for a statement in
+    /// a trigger body and for its WHEN clause. [BindScope::root] keeps them,
+    /// so every clause of the statement can read them. A scope made from
+    /// [BindScope::default] cannot read them.
+    pub(crate) trigger_rows: Option<&'a TriggerRows>,
 
     // Inputs: what the clause is and what it allows.
     /// The clause, which decides when the subqueries in it are evaluated.
@@ -230,12 +237,14 @@ pub(crate) struct SubqueryOuterReads {
 impl BindScope<'_> {
     /// The scope of the clause without its clause-specific fields: what a
     /// name in any clause of a query here can find besides the tables of the
-    /// query. These are the CTEs of the WITH clauses around it. A statement
-    /// entry point takes such a scope, and a scope that starts again in the
-    /// middle of a statement starts from it.
+    /// query. These are the CTEs of the WITH clauses around it and the NEW
+    /// and OLD rows of a trigger. A statement entry point takes such a
+    /// scope, and a scope that starts again in the middle of a statement
+    /// starts from it.
     pub(crate) fn root(&self) -> BindScope<'_> {
         BindScope {
             ctes: self.ctes,
+            trigger_rows: self.trigger_rows,
             ..BindScope::default()
         }
     }
@@ -311,16 +320,35 @@ impl BindScope<'_> {
 /// reference against a single candidate table whose identifier already
 /// matches `<tbl>`.
 #[derive(Debug, Clone, Copy)]
-pub(super) enum QualifiedMatch {
-    /// `<id>` named a real column on the candidate table.
+pub(crate) enum QualifiedMatch {
+    /// `<id>` named a column on the candidate table.
     Column {
         col_idx: usize,
         is_rowid_alias: bool,
+        /// The column is the rowid of a table in a parenthesized join, and
+        /// the table does not declare it as a column.
+        implicit_rowid: bool,
     },
     /// `<id>` named the rowid (`rowid`/`oid`/`_rowid_`) of a btree.
     /// There is no column index — the result must become an
     /// `Expr::RowId`, not an `Expr::Column`.
     RowId,
+}
+
+impl QualifiedMatch {
+    /// Whether the match is a rowid that its table does not declare as a
+    /// column. Such a match is used only when no declared column and no
+    /// column of the NEW or OLD row matches (SQLite: resolve.c lookupName).
+    fn is_implicit_rowid(self) -> bool {
+        matches!(
+            self,
+            QualifiedMatch::RowId
+                | QualifiedMatch::Column {
+                    implicit_rowid: true,
+                    ..
+                }
+        )
+    }
 }
 
 /// Resolve `<id>` against a single table reference.
@@ -333,10 +361,9 @@ pub(super) enum QualifiedMatch {
 /// Returns:
 ///   * `Ok(Some(Column { .. }))` — `<id>` is a real column on `table`.
 ///   * `Ok(Some(RowId))` — `<id>` is a rowid alias on a rowid btree.
-///   * `Ok(None)` — `<id>` is not present on this ref.
-///   * `Err(_)` — `<id>` is a rowid alias but the btree has no rowid
-///     (definitively invalid; reported as "no such column: <id>" per SQLite).
-pub(super) fn resolve_qualified_on_ref(
+///   * `Ok(None)` — `<id>` is not present on this ref. A WITHOUT ROWID
+///     table has no rowid, so a rowid name is not present on it.
+pub(crate) fn resolve_qualified_on_ref(
     table: &Table,
     internal_id: TableInternalId,
     normalized_id: &str,
@@ -350,15 +377,13 @@ pub(super) fn resolve_qualified_on_ref(
         return Ok(Some(QualifiedMatch::Column {
             col_idx,
             is_rowid_alias: col.is_rowid_alias(),
+            implicit_rowid: false,
         }));
     }
 
     match table {
         Table::BTree(btree) => {
-            if parse_row_id(normalized_id, internal_id, || false)?.is_some() {
-                if !btree.has_rowid {
-                    crate::bail_parse_error!("no such column: {}", normalized_id);
-                }
+            if btree.has_rowid && parse_row_id(normalized_id, internal_id, || false)?.is_some() {
                 return Ok(Some(QualifiedMatch::RowId));
             }
         }
@@ -382,12 +407,14 @@ enum QualifiedTableMatch {
     NoColumn,
     /// The qualifier and column both match this table reference.
     Found(QualifiedMatch),
+    /// No declared column matches, but this many implicit rowids of tables
+    /// in a parenthesized join do. It holds one of them.
+    ImplicitRowids(QualifiedMatch, usize),
     /// More than one column in this table reference matches the name.
     Ambiguous,
 }
 
 /// The result of searching the current scope and its parent scopes.
-#[derive(Clone, Copy)]
 enum QualifiedNameMatch {
     /// No visible query scope contains the requested table.
     NoTable,
@@ -395,6 +422,8 @@ enum QualifiedNameMatch {
     NoColumn,
     /// One visible column matches the requested name.
     Found(TableInternalId, QualifiedMatch),
+    /// The name reads a column of the NEW or OLD row of a trigger.
+    TriggerRow(TriggerColumn),
     /// More than one visible column matches the requested name.
     Ambiguous,
 }
@@ -1197,11 +1226,18 @@ fn bind_node(
             // In SQLite, a qualifier without the requested column does
             // not hide a matching column in an outer scope.
             tracing::debug!("bind_and_rewrite_expr({:?}, {:?})", tbl, id);
-            let Some(referenced_tables) = referenced_tables else {
-                crate::bail_parse_error!("no such column: {}.{}", tbl.as_str(), id.as_str());
-            };
             let normalized_table_name = normalize_ident(tbl.as_str());
             let normalized_id = normalize_ident(id.as_str());
+            let Some(referenced_tables) = referenced_tables else {
+                // A clause without tables, such as LIMIT, can still read the trigger row.
+                if let TriggerRowMatch::Found(column) =
+                    trigger_row_column(scope, None, &normalized_table_name, &normalized_id)?
+                {
+                    *expr = read_trigger_column(scope, column);
+                    return Ok(WalkControl::Continue);
+                }
+                crate::bail_parse_error!("no such column: {}.{}", tbl.as_str(), id.as_str());
+            };
 
             let qualified_match = resolve_qualified_name(
                 referenced_tables,
@@ -1260,6 +1296,9 @@ fn bind_node(
                         kind.refuse_qualified(column, &format!("{tbl}.{id}"))?;
                     }
                     bind_qualified_name(expr, referenced_tables, table_id, column)
+                }
+                QualifiedNameMatch::TriggerRow(column) => {
+                    *expr = read_trigger_column(scope, column)
                 }
                 QualifiedNameMatch::Ambiguous => crate::bail_parse_error!(
                     "ambiguous column name: {}.{}",
@@ -1344,6 +1383,9 @@ fn bind_node(
                         col_name_str
                     ),
                     QualifiedNameMatch::NoTable => {}
+                    QualifiedNameMatch::TriggerRow(_) => crate::turso_assert_unreachable!(
+                        "a name with a database qualifier never names a trigger row"
+                    ),
                 }
             }
 
@@ -1380,12 +1422,22 @@ fn bind_node(
                             };
                             referenced_tables.mark_column_used(tbl_id, col_idx);
                             resolved_as_db_table_col = true;
-                        } else {
-                            // Table exists in database but not in FROM clause
+                        } else if resolver
+                            .catalog
+                            .dialect
+                            .unknown_qualifier_is_missing_table()
+                        {
                             return Err(LimboError::ParseError(format!(
                                 "table {normalized_tbl_name} is not in FROM clause — \
                                  cross-database column references require the table to be explicitly joined"
                             )));
+                        } else {
+                            crate::bail_parse_error!(
+                                "no such column: {}.{}.{}",
+                                db_name_str,
+                                tbl_name_str,
+                                col_name_str
+                            );
                         }
                     }
                 }
@@ -2553,9 +2605,9 @@ pub(in crate::translate) fn lookup_unqualified_column(
             }
     });
     match pick_parenthesized_join_column(candidates) {
-        Ok(Some(column_index)) => ColumnLookup::Found(column_index),
+        Ok(Some((column_index, 1))) => ColumnLookup::Found(column_index),
         Ok(None) => ColumnLookup::Missing,
-        Err(()) => ColumnLookup::Ambiguous,
+        Ok(Some(_)) | Err(()) => ColumnLookup::Ambiguous,
     }
 }
 
@@ -2574,7 +2626,7 @@ fn resolve_qualified_name(
         .dialect
         .qualified_column_uses_nearest_table_only();
     let mut table_found = false;
-    let mut found = None;
+    let mut level = LevelMatches::default();
     for joined_table in table_references.joined_tables() {
         if excluded.contains(&joined_table.internal_id) {
             continue;
@@ -2594,36 +2646,37 @@ fn resolve_qualified_name(
             table_name,
             column_name,
         )?;
-        match candidate {
-            QualifiedTableMatch::NoTable => continue,
-            QualifiedTableMatch::NoColumn => table_found = true,
-            QualifiedTableMatch::Ambiguous => return Ok(QualifiedNameMatch::Ambiguous),
-            QualifiedTableMatch::Found(column) => {
-                table_found = true;
-                if found.is_some() {
-                    let duplicate_is_merged = matches!(column, QualifiedMatch::Column { .. })
-                        && joined_table
-                            .join_info
-                            .as_ref()
-                            .is_some_and(|join| join.merges_column(column_name));
-                    if !duplicate_is_merged {
-                        return Ok(QualifiedNameMatch::Ambiguous);
-                    }
-                } else {
-                    found = Some((joined_table.internal_id, column));
-                }
-            }
-        }
+        let merged = |column| {
+            matches!(column, QualifiedMatch::Column { .. })
+                && joined_table
+                    .join_info
+                    .as_ref()
+                    .is_some_and(|join| join.merges_column(column_name))
+        };
+        table_found |= level.add(joined_table.internal_id, candidate, merged);
     }
-    if let Some((table_id, column)) = found {
-        return Ok(QualifiedNameMatch::Found(table_id, column));
+    if let Some(found) = level.column_match() {
+        return Ok(found);
+    }
+    // A declared column of a FROM item wins over a column of the NEW or OLD
+    // row, and a column of the NEW or OLD row wins over an implicit rowid.
+    // The trigger rows are the same at each query level, so one lookup here,
+    // before the outer queries, is sufficient (SQLite: resolve.c lookupName).
+    let trigger_row_lacks_column =
+        match trigger_row_column(scope, namespace, table_name, column_name)? {
+            TriggerRowMatch::Found(column) => return Ok(QualifiedNameMatch::TriggerRow(column)),
+            TriggerRowMatch::NoColumn => true,
+            TriggerRowMatch::NoRow => false,
+        };
+    if let Some(found) = level.rowid_match(trigger_row_lacks_column) {
+        return Ok(found);
     }
     if table_found && use_nearest_table_only {
         return Ok(QualifiedNameMatch::NoColumn);
     }
 
     let mut nearest_scope = None;
-    let mut ambiguous = false;
+    let mut level = LevelMatches::default();
     let queries_named = scope.queries_named();
     for outer_ref in table_references.outer_query_refs() {
         if outer_ref.scope_depth >= queries_named
@@ -2655,35 +2708,122 @@ fn resolve_qualified_name(
         }
         if nearest_scope.is_none_or(|scope| outer_ref.scope_depth < scope) {
             nearest_scope = Some(outer_ref.scope_depth);
-            found = None;
-            ambiguous = false;
+            level = LevelMatches::default();
         }
-        match candidate {
-            QualifiedTableMatch::Ambiguous => ambiguous = true,
-            QualifiedTableMatch::Found(column) if found.is_some() => {
-                let duplicate_is_merged = matches!(
-                    column,
-                    QualifiedMatch::Column { col_idx, .. }
-                        if outer_ref_merges_column(outer_ref, col_idx)
-                );
-                ambiguous |= !duplicate_is_merged;
-            }
-            QualifiedTableMatch::Found(column) => {
-                found = Some((outer_ref.internal_id, column));
-            }
-            QualifiedTableMatch::NoTable | QualifiedTableMatch::NoColumn => {}
-        }
+        let merged = |column| {
+            matches!(
+                column,
+                QualifiedMatch::Column { col_idx, .. } if outer_ref_merges_column(outer_ref, col_idx)
+            )
+        };
+        level.add(outer_ref.internal_id, candidate, merged);
     }
 
-    if ambiguous {
-        Ok(QualifiedNameMatch::Ambiguous)
-    } else if let Some((table_id, column)) = found {
-        Ok(QualifiedNameMatch::Found(table_id, column))
+    if let Some(found) = level
+        .column_match()
+        .or_else(|| level.rowid_match(trigger_row_lacks_column))
+    {
+        Ok(found)
     } else if table_found || nearest_scope.is_some() {
         Ok(QualifiedNameMatch::NoColumn)
     } else {
         Ok(QualifiedNameMatch::NoTable)
     }
+}
+
+/// The matches of a qualified name in the FROM items of one query level.
+/// An implicit rowid is used only when no declared column and no column of
+/// the NEW or OLD row matches (SQLite: resolve.c lookupName, cnt and cntTab).
+#[derive(Default)]
+struct LevelMatches {
+    /// The first declared column that matches.
+    column: Option<(TableInternalId, QualifiedMatch)>,
+    /// Two declared columns that USING or NATURAL does not merge match.
+    ambiguous: bool,
+    /// The last implicit rowid that matches.
+    rowid: Option<(TableInternalId, QualifiedMatch)>,
+    /// The number of implicit rowids that match.
+    rowid_count: usize,
+}
+
+impl LevelMatches {
+    /// Add the match in the FROM item `table_id`. `merged` tells whether
+    /// USING or NATURAL merges a declared column with the same column of an
+    /// earlier FROM item. Returns whether the qualifier names the FROM item.
+    fn add(
+        &mut self,
+        table_id: TableInternalId,
+        candidate: QualifiedTableMatch,
+        merged: impl FnOnce(QualifiedMatch) -> bool,
+    ) -> bool {
+        match candidate {
+            QualifiedTableMatch::NoTable => return false,
+            QualifiedTableMatch::NoColumn => {}
+            QualifiedTableMatch::Ambiguous => self.ambiguous = true,
+            QualifiedTableMatch::ImplicitRowids(column, count) => {
+                self.rowid = Some((table_id, column));
+                self.rowid_count += count;
+            }
+            QualifiedTableMatch::Found(column) if column.is_implicit_rowid() => {
+                self.rowid = Some((table_id, column));
+                self.rowid_count += 1;
+            }
+            QualifiedTableMatch::Found(column) if self.column.is_none() => {
+                self.column = Some((table_id, column));
+            }
+            QualifiedTableMatch::Found(column) => self.ambiguous |= !merged(column),
+        }
+        true
+    }
+
+    /// The result when a declared column matches.
+    fn column_match(&self) -> Option<QualifiedNameMatch> {
+        if self.ambiguous {
+            return Some(QualifiedNameMatch::Ambiguous);
+        }
+        let (table_id, column) = self.column?;
+        Some(QualifiedNameMatch::Found(table_id, column))
+    }
+
+    /// The result when only implicit rowids match. `trigger_row_lacks_column`
+    /// tells that the qualifier also names a NEW or OLD row that does not have
+    /// the column. That row counts as one more rowid match, so the name can
+    /// become ambiguous.
+    fn rowid_match(&self, trigger_row_lacks_column: bool) -> Option<QualifiedNameMatch> {
+        let (table_id, column) = self.rowid?;
+        if self.rowid_count + usize::from(trigger_row_lacks_column) > 1 {
+            return Some(QualifiedNameMatch::Ambiguous);
+        }
+        Some(QualifiedNameMatch::Found(table_id, column))
+    }
+}
+
+/// Look up column `column_name` of the NEW or OLD row that `table_name`
+/// names. A name with a database qualifier, such as `main.new.x`, never reads
+/// a trigger row, and neither does a name in a scope without
+/// [BindScope::trigger_rows].
+fn trigger_row_column(
+    scope: &BindScope<'_>,
+    namespace: Option<NamespaceRef>,
+    table_name: &str,
+    column_name: &str,
+) -> Result<TriggerRowMatch> {
+    if namespace.is_some() {
+        return Ok(TriggerRowMatch::NoRow);
+    }
+    match scope.trigger_rows {
+        Some(rows) => rows.lookup(table_name, column_name),
+        None => Ok(TriggerRowMatch::NoRow),
+    }
+}
+
+/// The expression that reads `column` of the trigger row: a register or a
+/// parameter of the trigger body program.
+fn read_trigger_column(scope: &BindScope<'_>, column: TriggerColumn) -> Expr {
+    scope
+        .trigger_rows
+        .expect("a name binds to a trigger column only when the trigger rows are set")
+        .read(column)
 }
 
 /// Whether `<tbl>` in `<tbl>.<col>` names the FROM item `table_reference_name`.
@@ -2768,11 +2908,16 @@ fn match_qualified_name_in_table(
         let Ok(column) = pick_parenthesized_join_column(candidates) else {
             return Ok(QualifiedTableMatch::Ambiguous);
         };
-        if let Some(col_idx) = column {
-            return Ok(QualifiedTableMatch::Found(QualifiedMatch::Column {
+        if let Some((col_idx, count)) = column {
+            let column = QualifiedMatch::Column {
                 col_idx,
                 is_rowid_alias: table.columns()[col_idx].is_rowid_alias(),
-            }));
+                implicit_rowid: join_columns[col_idx].source.is_rowid(),
+            };
+            return Ok(match count {
+                1 => QualifiedTableMatch::Found(column),
+                _ => QualifiedTableMatch::ImplicitRowids(column, count),
+            });
         }
         if table_found && !qualifier_names_table {
             return Ok(QualifiedTableMatch::NoColumn);
@@ -2790,25 +2935,26 @@ fn match_qualified_name_in_table(
     )
 }
 
-/// A real column wins over an implicit rowid. Two real columns, or two
-/// implicit rowids without a real column, make the name ambiguous.
+/// A declared column wins over an implicit rowid, and two declared columns
+/// make the name ambiguous. Returns the column and the number of matches of
+/// its kind: 1 for a declared column, or the number of implicit rowids.
 fn pick_parenthesized_join_column<'a>(
     candidates: impl Iterator<Item = (usize, &'a ParenthesizedJoinColumn)>,
-) -> std::result::Result<Option<usize>, ()> {
+) -> std::result::Result<Option<(usize, usize)>, ()> {
     let mut real_column = None;
     let mut rowid_column = None;
-    let mut rowid_is_ambiguous = false;
+    let mut rowid_count = 0;
     for (column_index, join_column) in candidates {
         if join_column.source.is_rowid() {
-            rowid_is_ambiguous |= rowid_column.replace(column_index).is_some();
+            rowid_column = Some(column_index);
+            rowid_count += 1;
         } else if real_column.replace(column_index).is_some() {
             return Err(());
         }
     }
-    if real_column.is_none() && rowid_is_ambiguous {
-        return Err(());
-    }
-    Ok(real_column.or(rowid_column))
+    Ok(real_column
+        .map(|column_index| (column_index, 1))
+        .or_else(|| rowid_column.map(|column_index| (column_index, rowid_count))))
 }
 
 /// Replace a qualified name with its bound column and record the read.
@@ -2822,6 +2968,7 @@ fn bind_qualified_name(
         QualifiedMatch::Column {
             col_idx,
             is_rowid_alias,
+            ..
         } => {
             *expr = Expr::Column {
                 database: None,

@@ -908,9 +908,6 @@ fn finish_select_plan(
                         Some(ast::As::ImplicitColumnName(name)) => {
                             (None, Some(name.as_str().to_string()), written_name)
                         }
-                        Some(ast::As::ReplacedColumnName(name)) => {
-                            (None, None, Some(name.as_str().to_string()))
-                        }
                         None => (None, None, written_name),
                     };
                     plan.result_columns.push(ResultSetColumn {
