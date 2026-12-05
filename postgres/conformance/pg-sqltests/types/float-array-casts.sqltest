@@ -1,0 +1,32 @@
+# A cast to an array of float4 or float8 reads each element as a float and
+# prints it as a float: a whole number has no fraction, as in `{1.5,2}`.
+
+@database :memory:
+
+test float8-array-cast-of-text {
+    SELECT '{1.5,2}'::float8[];
+}
+expect {
+    {1.5,2}
+}
+
+test float4-array-cast-of-text {
+    SELECT '{1.25,2}'::float4[];
+}
+expect {
+    {1.25,2}
+}
+
+test float-array-cast-of-integers {
+    SELECT ARRAY[1,2]::float8[], ARRAY[3,4]::float4[];
+}
+expect {
+    {1,2}|{3,4}
+}
+
+test real-and-double-precision-array-casts {
+    SELECT '{1.5}'::real[], '{2}'::double precision[];
+}
+expect {
+    {1.5}|{2}
+}

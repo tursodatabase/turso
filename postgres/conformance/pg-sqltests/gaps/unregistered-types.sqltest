@@ -1,0 +1,161 @@
+# Known tursopg gaps against PostgreSQL: types that tursopg does not have
+#
+# PostgreSQL has these types. tursopg has no type for them, so a cast to one
+# and a column of one fail with 0A000 instead of working. Each test with a
+# `@compat-gap` label has PostgreSQL 18's answer in its default `expect` block
+# and tursopg's answer in its `expect @tursopg` block. When a type gets
+# registered, the run fails with "gap fixed": then delete only `@compat-gap`
+# and the `expect @tursopg` block, and keep the test.
+
+@database :memory:
+
+@compat-gap "type:money"
+test cast-to-money {
+    SELECT 1::money;
+}
+expect {
+    $1.00
+}
+@sqlstate 0A000
+expect @tursopg error {
+    casts of type money are not supported
+}
+
+@compat-gap "type:xml"
+test cast-to-xml {
+    SELECT '<a/>'::xml;
+}
+expect {
+    <a/>
+}
+@sqlstate 0A000
+expect @tursopg error {
+    casts of type xml are not supported
+}
+
+@compat-gap "type:point"
+test cast-to-point {
+    SELECT '(1,2)'::point;
+}
+expect {
+    (1,2)
+}
+@sqlstate 0A000
+expect @tursopg error {
+    casts of type point are not supported
+}
+
+@compat-gap "type:tsvector"
+test cast-to-tsvector {
+    SELECT 'a:1'::tsvector;
+}
+expect {
+    'a':1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    casts of type tsvector are not supported
+}
+
+@compat-gap "type:tsquery"
+test cast-to-tsquery {
+    SELECT 'a'::tsquery;
+}
+expect {
+    'a'
+}
+@sqlstate 0A000
+expect @tursopg error {
+    casts of type tsquery are not supported
+}
+
+@compat-gap "type:bit"
+test cast-to-bit {
+    SELECT '1'::bit;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a type modifier in a cast is not supported
+}
+
+@compat-gap "type:money"
+test column-of-money {
+    CREATE TABLE col_money (a money);
+    SELECT count(*) FROM col_money;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    type "money" is not supported
+}
+
+@compat-gap "type:xml"
+test column-of-xml {
+    CREATE TABLE col_xml (a xml);
+    SELECT count(*) FROM col_xml;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    type "xml" is not supported
+}
+
+@compat-gap "type:point"
+test column-of-point {
+    CREATE TABLE col_point (a point);
+    SELECT count(*) FROM col_point;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    type "point" is not supported
+}
+
+@compat-gap "type:regnamespace"
+test column-of-regnamespace {
+    CREATE TABLE col_regnamespace (a regnamespace);
+    SELECT count(*) FROM col_regnamespace;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    type "regnamespace" is not supported
+}
+
+@compat-gap "type:tsvector"
+test column-of-tsvector {
+    CREATE TABLE col_tsvector (a tsvector);
+    SELECT count(*) FROM col_tsvector;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    type "tsvector" is not supported
+}
+
+@compat-gap "type:bit"
+test column-of-bit {
+    CREATE TABLE col_bit (a bit(3));
+    SELECT count(*) FROM col_bit;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    type "bit" is not supported
+}
+

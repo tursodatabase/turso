@@ -499,13 +499,13 @@ pub(crate) fn takes_no_type_modifier(name: &str) -> bool {
 
 /// Whether `typname` is a type of `pg_catalog` in PostgreSQL that tursopg
 /// has no pg_type row for, or the array of one.
-fn only_postgres_has_type(typname: &str) -> bool {
+pub(crate) fn only_postgres_has_type(typname: &str) -> bool {
     let element = typname.strip_prefix('_').unwrap_or(typname);
     TYPES_ONLY_POSTGRES_HAS.contains(&typname) || TYPES_ONLY_POSTGRES_HAS.contains(&element)
 }
 
 /// FIXME(pg-catalog): These are the types of `pg_catalog` in PostgreSQL 18 that have no row in `BUILT_IN_TYPES`, so that a name of one is refused as not supported and not as a type that does not exist. A name leaves this list when its type gets a row.
-const TYPES_ONLY_POSTGRES_HAS: [&str; 73] = [
+const TYPES_ONLY_POSTGRES_HAS: [&str; 72] = [
     "timetz",
     "point",
     "lseg",
@@ -528,7 +528,6 @@ const TYPES_ONLY_POSTGRES_HAS: [&str; 73] = [
     "xid",
     "cid",
     "xml",
-    "macaddr8",
     "aclitem",
     "refcursor",
     "txid_snapshot",
