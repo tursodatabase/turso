@@ -2732,7 +2732,8 @@ fn engine_statement(sql: String) -> DeferredStatement {
 
 /// The DROP statements that `stmt` runs, one for each relation: the
 /// relations it names, and with CASCADE the views that read them. A relation
-/// is dropped after the views among them that read it.
+/// is dropped after the views that read it and the dropped tables that
+/// reference it by a foreign key.
 fn drop_relations_commands(
     conn: &Arc<Connection>,
     stmt: &PgDropRelationsStmt,
@@ -2856,11 +2857,22 @@ fn foreign_key_from_outside(schema: &Schema, dropped: &[Relation]) -> Option<(St
 }
 
 /// `relations` in an order in which they can be dropped: each one after the
-/// views that depend on it in pg_depend. With `with_dependents` those views
-/// are all in the result; otherwise only the ones among `relations` are.
+/// views that depend on it in pg_depend, and each table after the tables among
+/// `relations` whose foreign keys reference it. With `with_dependents` those
+/// views are all in the result; otherwise only the ones among `relations` are.
 fn in_drop_order(schema: &Schema, relations: &[Relation], with_dependents: bool) -> Vec<Relation> {
-    let mut order: Vec<Relation> = Vec::new();
-    for relation in relations {
+    fn visit(
+        schema: &Schema,
+        index: usize,
+        relations: &[Relation],
+        with_dependents: bool,
+        visited: &mut [bool],
+        order: &mut Vec<Relation>,
+    ) {
+        if std::mem::replace(&mut visited[index], true) {
+            return;
+        }
+        let relation = &relations[index];
         for dependent in crate::catalog::relation_dependents(schema, relation.0, &relation.1) {
             let DependentObject::View { namespace, name } = dependent.object;
             let view = (namespace, name);
@@ -2868,11 +2880,47 @@ fn in_drop_order(schema: &Schema, relations: &[Relation], with_dependents: bool)
                 order.push(view);
             }
         }
+        for (child_index, child) in relations.iter().enumerate() {
+            if child_index != index && table_references(schema, child, relation) {
+                visit(
+                    schema,
+                    child_index,
+                    relations,
+                    with_dependents,
+                    visited,
+                    order,
+                );
+            }
+        }
         if !order.contains(relation) {
             order.push(relation.clone());
         }
     }
+
+    let mut visited = vec![false; relations.len()];
+    let mut order = Vec::new();
+    for index in 0..relations.len() {
+        visit(
+            schema,
+            index,
+            relations,
+            with_dependents,
+            &mut visited,
+            &mut order,
+        );
+    }
     order
+}
+
+/// Whether table `child` has a foreign key referencing table `parent`.
+fn table_references(schema: &Schema, child: &Relation, parent: &Relation) -> bool {
+    schema
+        .get_btree_table(child.0, &child.1)
+        .is_some_and(|table| {
+            table.foreign_keys.iter().any(|fk| {
+                fk.parent_namespace == parent.0 && fk.parent_table.eq_ignore_ascii_case(&parent.1)
+            })
+        })
 }
 
 /// The statement that drops view `view`, when its namespace has a name.
