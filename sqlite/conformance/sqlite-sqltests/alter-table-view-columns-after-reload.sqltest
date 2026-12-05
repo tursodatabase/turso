@@ -1,0 +1,63 @@
+@database :memory:
+
+# After ALTER TABLE, a view that reads the altered table, directly or through
+# another view, has the columns that its SQL gives with the new table. SQLite
+# loads the whole schema again after ALTER TABLE, so the view columns change
+# in the same connection, not only after the database is opened again.
+
+test rename-column-changes-columns-of-view-of-view {
+    CREATE TABLE t(a);
+    CREATE VIEW v1 AS SELECT a FROM t;
+    CREATE VIEW v2 AS SELECT * FROM v1;
+    ALTER TABLE t RENAME COLUMN a TO b;
+    SELECT name FROM pragma_table_info('v2');
+}
+expect {
+    b
+}
+
+test drop-column-removes-column-of-star-view {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT * FROM t;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    a
+    c
+}
+
+test drop-column-removes-column-of-view-of-star-view {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v1 AS SELECT * FROM t;
+    CREATE VIEW v2 AS SELECT * FROM v1;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT name FROM pragma_table_info('v2');
+}
+expect {
+    a
+    c
+}
+
+test add-column-adds-column-to-star-view {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT * FROM t;
+    ALTER TABLE t ADD COLUMN b DEFAULT 7;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    a
+    b
+}
+
+test add-column-adds-column-to-view-of-star-view {
+    CREATE TABLE t(a);
+    CREATE VIEW v1 AS SELECT * FROM t;
+    CREATE VIEW v2 AS SELECT * FROM v1;
+    ALTER TABLE t ADD COLUMN b DEFAULT 7;
+    SELECT name FROM pragma_table_info('v2');
+}
+expect {
+    a
+    b
+}
