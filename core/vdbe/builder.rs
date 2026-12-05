@@ -445,6 +445,7 @@ impl ProgramBuilderFlags {
     const WRITES_STORED_VALUES: u16 = 1 << 10;
     const HIDES_CONSTRAINT_VALUES: u16 = 1 << 11;
     const READS_DATABASE_FILE: u16 = 1 << 12;
+    const CHECKS_EXISTING_ROWS: u16 = 1 << 13;
 
     const fn new(is_subprogram: bool) -> Self {
         let mut new = Self(0);
@@ -572,6 +573,19 @@ impl ProgramBuilderFlags {
     #[inline]
     pub const fn set_hides_constraint_values(&mut self, v: bool) {
         self.set(Self::HIDES_CONSTRAINT_VALUES, v)
+    }
+
+    #[inline]
+    /// When set, the statement checks constraints against the rows that a
+    /// table already has, as ALTER TABLE ADD CONSTRAINT, CREATE INDEX and
+    /// REINDEX do. The statement writes no new row, so a row that breaks a
+    /// constraint was in the table before.
+    pub const fn checks_existing_rows(self) -> bool {
+        self.get(Self::CHECKS_EXISTING_ROWS)
+    }
+    #[inline]
+    pub const fn set_checks_existing_rows(&mut self, v: bool) {
+        self.set(Self::CHECKS_EXISTING_ROWS, v)
     }
 
     #[inline]
@@ -2835,6 +2849,7 @@ impl ProgramBuilder {
             )),
             is_multi_write: self.flags.is_multi_write(),
             hides_constraint_values: self.flags.hides_constraint_values(),
+            checks_existing_rows: self.flags.checks_existing_rows(),
             trigger: self.trigger.take(),
             is_subprogram: self.flags.is_subprogram(),
             has_materialized_views: self.has_materialized_views,

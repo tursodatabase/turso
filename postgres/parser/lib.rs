@@ -159,7 +159,9 @@ pub fn parse(sql: &str) -> Result<ParseResult, ParseError> {
     pg_query::parse(sql, pg_query::ParserOptions::DEFAULT).map_err(parse_error)
 }
 
-/// Parses a stored table definition without truncating engine relation names.
+/// Parses a CREATE TABLE or ALTER TABLE statement without truncating the
+/// engine names of its relations: the stored text of a table, or a statement
+/// whose foreign keys name their tables by engine name.
 pub fn parse_stored_table(sql: &str) -> Result<ParseResult, ParseError> {
     let mut parsed = parse(sql)?;
     for raw in &mut parsed.protobuf.stmts {
@@ -170,6 +172,10 @@ pub fn parse_stored_table(sql: &str) -> Result<ParseResult, ParseError> {
     Ok(parsed)
 }
 
+/// Restores the engine names of the relations of `node` that pg_query cut.
+/// It visits each node that `collect_foreign_key_tables` visits, because a
+/// session writes an engine name at each foreign key table that
+/// `foreign_key_tables` finds.
 fn restore_stored_relation_names(
     sql: &str,
     node: &mut pg_query::protobuf::Node,
@@ -178,6 +184,13 @@ fn restore_stored_relation_names(
         Some(NodeEnum::CreateStmt(create)) => {
             (create.relation.as_mut(), &mut create.table_elts[..])
         }
+        Some(NodeEnum::AlterTableStmt(alter)) => (None, &mut alter.cmds[..]),
+        Some(NodeEnum::AlterTableCmd(cmd)) => (
+            None,
+            cmd.def
+                .as_deref_mut()
+                .map_or(&mut [][..], std::slice::from_mut),
+        ),
         Some(NodeEnum::ColumnDef(column)) => (None, &mut column.constraints[..]),
         Some(NodeEnum::Constraint(constraint)) => (constraint.pktable.as_mut(), &mut [][..]),
         _ => return Ok(()),
@@ -322,6 +335,15 @@ pub fn name_create_index(sql: &str, location: usize, name: &str) -> String {
     sql
 }
 
+/// `sql` with `CONSTRAINT name` before the constraint without a name that
+/// an ALTER TABLE ADD CONSTRAINT statement adds, which starts at byte offset
+/// `location`.
+pub fn name_added_constraint(sql: &str, location: usize, name: &str) -> String {
+    let mut sql = sql.to_string();
+    sql.insert_str(location, &format!("CONSTRAINT {} ", quote_identifier(name)));
+    sql
+}
+
 /// `sql`, a CREATE TABLE statement, with its serial or identity column
 /// `column` written out with its sequence `sequence`, the name the stored
 /// text gives it. A serial column becomes what `serial` stands for: the
@@ -443,11 +465,9 @@ pub fn create_table_name(parse_result: &ParseResult) -> Option<(Option<String>, 
 }
 
 /// The schema, if the statement names one, and name of the table being
-/// altered, when the statement is `ALTER TABLE t ADD COLUMN`. Returns None
-/// for all other statements.
-pub fn alter_table_add_column_table(
-    parse_result: &ParseResult,
-) -> Option<(Option<String>, String)> {
+/// altered, when the statement is `ALTER TABLE t ADD COLUMN` or `ALTER TABLE
+/// t ADD CONSTRAINT`. Returns None for all other statements.
+pub fn alter_table_add_table(parse_result: &ParseResult) -> Option<(Option<String>, String)> {
     use pg_query::protobuf::node::Node;
     use pg_query::protobuf::AlterTableType;
     use pg_query::NodeRef;
@@ -461,7 +481,10 @@ pub fn alter_table_add_column_table(
     let Some(Node::AlterTableCmd(cmd)) = &cmd.node else {
         return None;
     };
-    if AlterTableType::try_from(cmd.subtype).ok()? != AlterTableType::AtAddColumn {
+    if !matches!(
+        AlterTableType::try_from(cmd.subtype).ok()?,
+        AlterTableType::AtAddColumn | AlterTableType::AtAddConstraint
+    ) {
         return None;
     }
     Some((
@@ -1019,6 +1042,22 @@ mod tests {
                 == 1
         );
         assert!(foreign_key_tables(&parse("CREATE TABLE t (a int)").unwrap()).is_empty());
+    }
+
+    #[test]
+    fn parse_stored_table_keeps_long_foreign_key_tables_of_alter_table() {
+        // The engine name of a table has its namespace in front of the name,
+        // so it can have more bytes than PostgreSQL's limit of 63.
+        let name = format!("__turso_ns1_{}", "p".repeat(60));
+        for sql in [
+            format!("ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES {name} (id)"),
+            format!("ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES \"{name}\""),
+            format!("ALTER TABLE t ADD COLUMN a int REFERENCES {name}"),
+        ] {
+            let tables = foreign_key_tables(&parse_stored_table(&sql).unwrap());
+            let names: Vec<&str> = tables.iter().map(|table| table.name.as_str()).collect();
+            assert_eq!(names, [name.as_str()], "{sql}");
+        }
     }
 
     #[test]

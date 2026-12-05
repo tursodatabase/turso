@@ -1669,6 +1669,9 @@ pub enum AlterTableBody {
     },
     /// `DROP COLUMN`
     DropColumn(Name), // TODO distinction between DROP and DROP COLUMN
+    /// `ADD [CONSTRAINT name] constraint`: a new table constraint. A frontend
+    /// translates its own ADD CONSTRAINT into this.
+    AddConstraint(NamedTableConstraint),
     /// `OWNER TO`: the relation's new owning role. Not SQLite syntax; a
     /// frontend with roles translates its own OWNER TO into this.
     OwnerTo {

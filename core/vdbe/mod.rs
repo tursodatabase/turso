@@ -2359,6 +2359,10 @@ pub struct PreparedProgram {
     /// values of the row or key that broke them; see
     /// `crate::vdbe::builder::ProgramBuilderFlags::hides_constraint_values`.
     pub hides_constraint_values: bool,
+    /// Whether the statement checks constraints against the rows that a
+    /// table already has; see
+    /// `crate::vdbe::builder::ProgramBuilderFlags::checks_existing_rows`.
+    pub checks_existing_rows: bool,
     /// If this Program is a trigger subprogram, a ref to the trigger is stored here.
     pub trigger: Option<Arc<Trigger>>,
     /// Whether this program is a subprogram (trigger or FK action) that runs within a parent statement.
