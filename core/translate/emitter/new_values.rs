@@ -92,9 +92,8 @@ pub(crate) fn emit_input_conversion(
         return Ok(());
     }
     let affinities = table
-        .columns()
-        .iter()
-        .filter(|column| !column.is_virtual_generated())
+        .columns_in_record_order()?
+        .into_iter()
         .map(|column| column.affinity());
     if affinities
         .clone()

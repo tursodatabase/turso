@@ -1350,6 +1350,9 @@ pub fn emit_cdc_patch_record(
     Some(record_reg)
 }
 
+/// Builds a record from the registers that start at `start_reg`, with the
+/// affinity of `cols`. `cols` are in the order of the registers, which for a
+/// table row is [BTreeTable::columns_in_record_order].
 pub(super) fn emit_make_record<'a>(
     program: &mut ProgramBuilder,
     cols: impl IntoIterator<Item = &'a Column>,

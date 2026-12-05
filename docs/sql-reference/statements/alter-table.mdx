@@ -210,6 +210,7 @@ A column cannot be dropped if any of the following conditions are true:
 | The column is named in a `FOREIGN KEY (...)` table constraint of the table | Unknown column in foreign key definition |
 | The table has only one column | Cannot drop the last remaining column |
 | The column appears in a trigger or view | Cannot drop column referenced by trigger or view |
+| The table is a `WITHOUT ROWID` table and the column is not a virtual generated column | ALTER TABLE that rewrites the rows of WITHOUT ROWID tables is not supported |
 
 A `CHECK` or `REFERENCES` constraint in the definition of the dropped column is dropped with the column.
 
@@ -263,6 +264,8 @@ ALTER TABLE t ALTER COLUMN id TO k TEXT;
 Use `RENAME COLUMN` to rename such a column. A `PRIMARY KEY` or `UNIQUE` constraint written after the columns, such as `PRIMARY KEY (a)`, is kept, but a column in a table-level `PRIMARY KEY` cannot change between `INTEGER` and another type.
 
 A `STORED` generated column cannot be altered, and neither can a column that a `STORED` column reads, directly or through other generated columns.
+
+On a `WITHOUT ROWID` table, ALTER COLUMN returns an error when it must rewrite the stored rows, for example to convert the values to a new type.
 
 ### Example
 
