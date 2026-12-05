@@ -137,9 +137,8 @@ fn drop_of_the_parent_table_is_accepted_after_drop_of_the_child_table(db: TempDa
 }
 
 // E-120: DROP SCHEMA CASCADE of the schema of a referenced table
-// tursopg: drops `auth.users` and keeps the foreign key. After that, an
-// insert into `profiles` fails with SQLSTATE 23503 and the message
-// foreign key mismatch - "profiles" referencing "users"
+// tursopg: SQLSTATE 0A000, DROP SCHEMA ... CASCADE is not supported when a
+// table in another schema references a table of the schema.
 // PostgreSQL: drops the foreign key with the table. `profiles` keeps its
 // rows, accepts the insert, and `pg_constraint` has no foreign key.
 #[turso_macros::test]
@@ -150,10 +149,12 @@ fn gap_e_120_tursopg_returns_wrong_result_drop_schema_cascade_of_the_schema_of_t
     let conn = connect_to_users_and_profiles(&db);
 
     // WHEN: the schema `auth` is dropped with `CASCADE`.
-    conn.execute("DROP SCHEMA auth CASCADE").unwrap();
+    let error = conn.execute("DROP SCHEMA auth CASCADE").unwrap_err();
 
-    // THEN: `profiles` keeps its row, but its foreign key stays and refuses
-    // new rows.
+    // THEN: the statement is refused, and the schema, its table and the
+    // foreign key stay.
+    assert_eq!(error.sqlstate, "0A000");
+    assert_eq!(rows(&conn, "SELECT count(*) FROM auth.users"), "2");
     assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "10|1");
     assert_eq!(
         rows(
@@ -162,14 +163,7 @@ fn gap_e_120_tursopg_returns_wrong_result_drop_schema_cascade_of_the_schema_of_t
         ),
         "1"
     );
-    let error = conn
-        .execute("INSERT INTO profiles VALUES (11, 99)")
-        .unwrap_err();
-    assert_eq!(error.sqlstate, "23503");
-    assert_eq!(
-        error.message,
-        r#"foreign key mismatch - "profiles" referencing "users""#
-    );
+    conn.execute("INSERT INTO profiles VALUES (11, 2)").unwrap();
 }
 
 #[turso_macros::test]

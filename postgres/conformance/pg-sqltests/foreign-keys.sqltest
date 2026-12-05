@@ -610,3 +610,31 @@ test fk-parent-update-keeping-key-accepted {
 expect {
     1|new
 }
+
+# PostgreSQL drops the foreign key of the table outside the schema. tursopg
+# cannot drop a foreign key, so it refuses instead of leaving a foreign key
+# pointing to a dropped table.
+@skip-if postgres "PostgreSQL drops the foreign key that references the schema"
+test fk-drop-schema-referenced-from-other-schema {
+    DROP SCHEMA IF EXISTS fk_ref CASCADE;
+    CREATE SCHEMA fk_ref;
+    CREATE TABLE fk_ref.accounts (id int PRIMARY KEY);
+    CREATE TABLE settings (id int PRIMARY KEY REFERENCES fk_ref.accounts(id));
+    DROP SCHEMA fk_ref CASCADE;
+}
+@sqlstate 0A000
+expect error {}
+
+test fk-drop-schema-with-references-inside {
+    DROP SCHEMA IF EXISTS fk_inside CASCADE;
+    CREATE SCHEMA fk_inside;
+    CREATE TABLE fk_inside.parent (id int PRIMARY KEY);
+    CREATE TABLE fk_inside.child (pid int REFERENCES fk_inside.parent(id));
+    INSERT INTO fk_inside.parent VALUES (1);
+    INSERT INTO fk_inside.child VALUES (1);
+    DROP SCHEMA fk_inside CASCADE;
+    SELECT count(*) FROM pg_namespace WHERE nspname = 'fk_inside';
+}
+expect {
+    0
+}
