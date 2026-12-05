@@ -339,6 +339,16 @@ pub(super) enum QualifiedMatch {
     RowId,
 }
 
+impl QualifiedMatch {
+    /// The column index, or `None` for the rowid.
+    fn col_idx(self) -> Option<usize> {
+        match self {
+            Self::Column { col_idx, .. } => Some(col_idx),
+            Self::RowId => None,
+        }
+    }
+}
+
 /// Resolve `<id>` against a single table reference.
 ///
 /// The caller is responsible for:
@@ -1012,11 +1022,15 @@ fn bind_window_call(
         resolver,
     )?;
     if let Some(frame) = frame {
+        // SQLite drops the rename tokens of a frame bound
+        // (sqlite3WindowOffsetExpr, window.c:1165-1171).
+        let mark = resolver.name_use_mark();
         for bound in std::iter::once(&mut frame.start).chain(frame.end.as_mut()) {
             if let ast::FrameBound::Preceding(e) | ast::FrameBound::Following(e) = bound {
                 bind_expr(binding, e, &components_scope, resolver)?;
             }
         }
+        resolver.forget_name_uses_since(mark);
     }
     if binding.error.is_some() {
         return Ok(());
@@ -1283,6 +1297,7 @@ fn bind_node(
             let Some(referenced_tables) = referenced_tables else {
                 crate::bail_parse_error!("no such column: {}", id.as_str());
             };
+            let pos = (0, id.pos());
             let normalized_id = normalize_ident(resolver.schema().ident_rules(), id.as_str());
 
             let alias = find_result_column_by_alias(
@@ -1300,6 +1315,7 @@ fn bind_node(
                     // FULL JOIN can make the merged value read several table columns.
                     for (table_id, column_index) in resolved_column.source_columns {
                         referenced_tables.mark_column_used(table_id, column_index);
+                        resolver.note_use(referenced_tables, table_id, pos, Some(column_index));
                     }
                     return Ok(WalkControl::Continue);
                 }
@@ -1316,6 +1332,8 @@ fn bind_node(
                             if !btree.has_rowid {
                                 crate::bail_parse_error!("no such column: {}", id.as_str());
                             }
+                            let table_id = joined_tables[0].internal_id;
+                            resolver.note_use(referenced_tables, table_id, pos, None);
                             *expr = row_id_expr;
                             return Ok(WalkControl::Continue);
                         }
@@ -1373,6 +1391,11 @@ fn bind_node(
                 *expr = resolved_column.expr;
                 for (table_id, column_index) in resolved_column.source_columns {
                     referenced_tables.mark_column_used(table_id, column_index);
+                    // A copy of an alias value has the names of the query
+                    // that defines the alias, not this name.
+                    if alias.is_none() {
+                        resolver.note_use(referenced_tables, table_id, pos, Some(column_index));
+                    }
                 }
                 if let Some((alias_scope, depth)) = alias {
                     copy_subqueries_of_alias_value(
@@ -1442,6 +1465,7 @@ fn bind_node(
             let normalized_table_name =
                 normalize_ident(resolver.schema().ident_rules(), tbl.as_str());
             let normalized_id = normalize_ident(resolver.schema().ident_rules(), id.as_str());
+            let pos = (tbl.pos(), id.pos());
 
             let qualified_match = resolve_qualified_name(
                 referenced_tables,
@@ -1483,6 +1507,7 @@ fn bind_node(
                         m.type_def,
                     )?;
                     referenced_tables.mark_column_used(m.table_id, m.col_idx);
+                    resolver.note_use(referenced_tables, m.table_id, (0, pos.0), Some(m.col_idx));
                     return Ok(WalkControl::Continue);
                 }
                 if resolver
@@ -1499,6 +1524,7 @@ fn bind_node(
                     if let Some(kind) = scope.self_reference {
                         kind.refuse_qualified(column, &format!("{tbl}.{id}"))?;
                     }
+                    resolver.note_use(referenced_tables, table_id, pos, column.col_idx());
                     bind_qualified_name(expr, referenced_tables, table_id, column)
                 }
                 QualifiedNameMatch::Ambiguous => crate::bail_parse_error!(
@@ -1522,6 +1548,7 @@ fn bind_node(
             let col_name_str = col_name.as_str().to_string();
             let tbl_name_clone = tbl_name.clone();
             let db_name_clone = db_name.clone();
+            let (db_pos, pos) = (db_name.pos(), (tbl_name.pos(), col_name.pos()));
 
             let Some(referenced_tables) = referenced_tables else {
                 crate::bail_parse_error!(
@@ -1567,6 +1594,7 @@ fn bind_node(
                                 &format!("{db_name_str}.{tbl_name_str}.{col_name_str}"),
                             )?;
                         }
+                        resolver.note_use(referenced_tables, table_id, pos, column.col_idx());
                         bind_qualified_name(expr, referenced_tables, table_id, column);
                         return Ok(WalkControl::Continue);
                     }
@@ -1618,6 +1646,7 @@ fn bind_node(
                             .filter(|(tbl_id, _)| !excluded.contains(tbl_id));
 
                         if let Some((tbl_id, _)) = matching_tbl {
+                            resolver.note_use(referenced_tables, tbl_id, pos, Some(col_idx));
                             *expr = Expr::Column {
                                 database: None,
                                 table: tbl_id,
@@ -1671,6 +1700,12 @@ fn bind_node(
                                 type_def.unwrap(),
                             )?;
                             referenced_tables.mark_column_used(tbl_id, col_idx);
+                            resolver.note_use(
+                                referenced_tables,
+                                tbl_id,
+                                (db_pos, pos.0),
+                                Some(col_idx),
+                            );
                             return Ok(WalkControl::Continue);
                         } else {
                             // Column exists but is not a struct/union type
@@ -1698,6 +1733,7 @@ fn bind_node(
                 )? {
                     *expr = nested_expr;
                     referenced_tables.mark_column_used(tbl_id, col_idx);
+                    resolver.note_use(referenced_tables, tbl_id, (0, db_pos), Some(col_idx));
                 } else {
                     return Err(LimboError::ParseError(format!(
                         "no such column: {db_name_str}.{tbl_name_str}.{col_name_str}"
@@ -1713,6 +1749,45 @@ fn bind_node(
         _ => {}
     }
     Ok(WalkControl::Continue)
+}
+
+impl Resolver<'_> {
+    /// Reports to a rename the qualifier at `pos.0` and the column name at
+    /// `pos.1` (0 when there is none), which resolved to the table `table_id`
+    /// and its `column`. With `None` the column is the rowid, which SQLite binds
+    /// as the INTEGER PRIMARY KEY. An alias qualifier does not name the table.
+    fn note_use(
+        &self,
+        tables: &TableReferences,
+        table_id: TableInternalId,
+        pos: (u32, u32),
+        column: Option<usize>,
+    ) {
+        if pos == (0, 0) {
+            return;
+        }
+        let (namespace, table, has_alias) = match tables.find_joined_table_by_internal_id(table_id)
+        {
+            Some(t) => (t.namespace, &t.table, t.has_alias),
+            None => {
+                let t = tables
+                    .find_outer_query_ref_by_internal_id(table_id)
+                    .expect("a name resolved to a table that the query does not have");
+                (t.namespace, &t.table, t.has_alias)
+            }
+        };
+        if !has_alias {
+            self.note_name_use(pos.0, namespace, table, None);
+        }
+        let column = column.or_else(|| match table {
+            Table::BTree(btree) => btree.get_rowid_alias_column().map(|(column, _)| column),
+            // Only a B-tree table has a column that is the rowid.
+            Table::Virtual(_) | Table::FromClauseSubquery(_) | Table::RecursiveCteInput(_) => None,
+        });
+        if column.is_some() {
+            self.note_name_use(pos.1, namespace, table, column);
+        }
+    }
 }
 
 /// Expands the * of a call of a function that takes each column of the
@@ -2199,10 +2274,16 @@ fn bind_subquery(
             rhs,
             args,
         } => {
+            let mut rhs = *rhs;
+            // SQLite's parser builds this FROM clause with
+            // sqlite3SrcListAppend, which, unlike sqlite3SrcListAppendFromTerm
+            // (build.c:5074), keeps no rename token. So RENAME TO does not
+            // change this name.
+            rhs.name = rhs.name.with_pos(0);
             let table = if args.is_empty() {
-                ast::SelectTable::Table(*rhs, None, None)
+                ast::SelectTable::Table(rhs, None, None)
             } else {
-                ast::SelectTable::TableCall(*rhs, args, None)
+                ast::SelectTable::TableCall(rhs, args, None)
             };
             let select = ast::Select {
                 with: None,

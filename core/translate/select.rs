@@ -417,6 +417,9 @@ pub(crate) fn bind_select_plan_from_arms(
             connection,
         )?
     };
+    if let Some(cte_scope) = &cte_scope {
+        cte_scope.bind_unused_for_rename(resolver, program, connection);
+    }
     Ok(plan)
 }
 
@@ -779,6 +782,7 @@ fn finish_select_plan(
             .dialect
             .exists_drops_result_columns(&exists_query);
     let mut named_windows: Vec<NamedWindowDef> = Vec::with_capacity(window_clause.len());
+    let unused_named_windows: Vec<NamedWindowDef>;
     {
         trace_stack!("bind_windows");
         for window_def in window_clause.iter() {
@@ -874,7 +878,9 @@ fn finish_select_plan(
         // last window with its name. An earlier one is never resolved.
         // A scan from the end keeps that window, and removes its name.
         named_windows.reverse();
-        named_windows.retain(|named_window| used_names.remove(&named_window.name));
+        (named_windows, unused_named_windows) = named_windows
+            .into_iter()
+            .partition(|named_window| used_names.remove(&named_window.name));
         named_windows.reverse();
     }
     let query = QueryBindContext::select(named_windows);
@@ -990,6 +996,26 @@ fn finish_select_plan(
             program,
             connection,
         )?;
+        // A rename binds the windows that no call uses after the WHERE
+        // clause, as SQLite's resolveSelectStep (resolve.c:1997-2006) does.
+        let unused_named_windows = unused_named_windows.into_iter();
+        for window in unused_named_windows.filter(|_| resolver.binds_for_rename()) {
+            let mut bound = window
+                .bound
+                .expect("a window that no call uses keeps its terms");
+            let terms = bound.partition_by.iter_mut();
+            for expr in terms.chain(bound.order_by.iter_mut().map(|(expr, _, _)| expr)) {
+                let tables = Some(&mut plan.table_references);
+                bind_names_and_subqueries(
+                    expr,
+                    tables,
+                    &where_scope,
+                    resolver,
+                    program,
+                    connection,
+                )?;
+            }
+        }
         // SQLite adds table-function arguments after ON and WHERE terms.
         // Some virtual tables select the last constraint for a hidden column.
         append_vtab_predicates_to_where_clause(
@@ -2220,52 +2246,57 @@ fn resolve_compound_order_by_expr(
         _ => {}
     }
 
+    let rules = resolver.schema().ident_rules();
+    let name = match expr {
+        ast::Expr::Id(name) => Some(normalize_ident(rules, name.as_str())),
+        _ => None,
+    };
+    let is_name = |n: Option<&str>| n.is_some_and(|n| Some(normalize_ident(rules, n)) == name);
+    // The index that a bare name matched in an earlier arm.
+    let mut by_name = None;
     for plan in all_plans {
-        if let ast::Expr::Id(name) = expr {
-            let normalized_name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
-            for (index, result_column) in plan.result_columns.iter().enumerate() {
-                if let Some(alias) = &result_column.alias {
-                    if normalize_ident(resolver.schema().ident_rules(), alias) == normalized_name {
-                        return Ok((index, None));
-                    }
-                }
-            }
-            for (index, result_column) in plan.result_columns.iter().enumerate() {
-                if let Some(column_name) = result_column.name(&plan.table_references) {
-                    if normalize_ident(resolver.schema().ident_rules(), column_name)
-                        == normalized_name
-                    {
-                        return Ok((index, None));
-                    }
-                }
-            }
-        }
-
-        // A result column holds a planned subquery, which a new copy of the
-        // subquery never equals.
-        if expr_contains_subquery(expr) {
-            continue;
+        // A term that matches an AS name is not bound, as in SQLite
+        // (resolveAsName). After a match by name, an arm only gives the names
+        // that a rename changes.
+        let columns = plan.result_columns.iter();
+        if let Some(index) = columns.clone().position(|c| is_name(c.alias.as_deref())) {
+            return Ok((by_name.unwrap_or(index), None));
         }
         // A bind error means only that the term is not an expression of this
         // arm. SQLite suppresses the error too (resolveOrderByTermToExprList
         // sets db->suppressErr) and tries the next arm, and reports that the
-        // term matches no column when no arm matches.
+        // term matches no column when no arm matches. A result column holds a
+        // planned subquery, which a new copy of the subquery never equals.
+        let mark = resolver.name_use_mark();
         let mut bound_expr = expr.clone();
         let mut table_references = plan.table_references.clone();
-        if bind_and_rewrite_expr(&mut bound_expr, Some(&mut table_references), root, resolver)
-            .is_err()
-        {
-            continue;
+        let bound = !expr_contains_subquery(expr)
+            && bind_and_rewrite_expr(&mut bound_expr, Some(&mut table_references), root, resolver)
+                .is_ok();
+        let matched = columns
+            .clone()
+            .position(|c| bound && exprs_are_equivalent(&bound_expr, &c.expr));
+        // SQLite binds the term for a rename only in the arm where it matches
+        // (resolveCompoundOrderBy, resolve.c:1636-1641).
+        if matched.is_none() {
+            resolver.forget_name_uses_since(mark);
         }
-        if let Some(index) = plan
-            .result_columns
-            .iter()
-            .position(|result_column| exprs_are_equivalent(&bound_expr, &result_column.expr))
-        {
-            return Ok((index, None));
+        // Unlike SQLite, a bare name also matches the name of a result column.
+        // A rename then goes on to the arm where SQLite matches the term.
+        by_name = by_name.or_else(|| {
+            columns
+                .clone()
+                .position(|c| is_name(c.name(&plan.table_references)))
+        });
+        if let Some(index) = by_name.or(matched) {
+            if matched.is_some() || !resolver.binds_for_rename() {
+                return Ok((index, None));
+            }
         }
     }
-
+    if let Some(index) = by_name {
+        return Ok((index, None));
+    }
     crate::bail_parse_error!(
         "{} ORDER BY term does not match any column in the result set",
         ordinal(term_number)

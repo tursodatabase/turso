@@ -272,6 +272,8 @@ struct CteDefinition {
     /// True while the body is planned. A FROM clause that names the CTE then
     /// is a circular reference, like SQLite's `Cte.zCteErr`.
     being_bound: Cell<bool>,
+    /// True when the body was planned at least one time.
+    planned: Cell<bool>,
     /// While the recursive queries of a recursive CTE are planned: the table
     /// that holds the rows of the previous step, which every use of the name
     /// reads, as SQLite's recursive reference shares the `Cte`'s table.
@@ -317,6 +319,7 @@ impl<'a> CteScope<'a> {
                 materialize_hint: cte.materialized == Materialized::Yes,
                 references_itself,
                 being_bound: Cell::new(false),
+                planned: Cell::new(false),
                 recursive_input: RefCell::new(None),
             });
         }
@@ -325,6 +328,44 @@ impl<'a> CteScope<'a> {
             outer,
             outer_tables: outer_query_refs.iter().map(|r| r.internal_id).collect(),
         })
+    }
+
+    /// Plans the body of each CTE of this scope that the query did not use,
+    /// when a rename binds, as SQLite's renameWalkWith (alter.c:842-851). It
+    /// binds each body with an empty NameContext, so no outer query is
+    /// visible. An error does not fail the rename, because renameColumnFunc
+    /// has already decided the result when the walk runs (alter.c:1567-1571).
+    /// The names found before the error are kept. After it, SQLite's walk
+    /// goes on, and each later sqlite3SelectPrep still expands the FROM
+    /// clauses but resolves no names, because `pParse->nErr` is set
+    /// (select.c:6555-6557). So only the tables of the FROM clauses count then.
+    /// SQLite walks outer CTEs before nested ones and compound arms from right
+    /// to left; Turso binds a nested unused CTE when it plans its subquery.
+    /// So after an error the two can bind different later bodies.
+    pub(crate) fn bind_unused_for_rename(
+        &self,
+        resolver: &Resolver,
+        program: &mut ProgramBuilder,
+        connection: &Arc<crate::Connection>,
+    ) {
+        // Planning one body can plan another CTE that it reads.
+        for definition in self.definitions.iter().filter(|d| !d.planned.get()) {
+            let cte_failed = resolver.name_uses.borrow().as_ref().map(|u| u.cte_failed);
+            match cte_failed {
+                None => return,
+                Some(true) => note_tables_after_error(&definition.select, resolver),
+                Some(false) => {
+                    let empty = BindScope::default();
+                    if plan_cte(definition, self, &empty, &[], resolver, program, connection)
+                        .is_err()
+                    {
+                        if let Some(uses) = resolver.name_uses.borrow_mut().as_mut() {
+                            uses.cte_failed = true;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The nearest CTE named `name`, and the scope that defines it. Like
@@ -342,6 +383,100 @@ impl<'a> CteScope<'a> {
             scope = scope.outer?;
         }
     }
+}
+
+/// Reports the tables that SQLite finds in an unused CTE body after an earlier
+/// body failed to bind. The error empties SQLite's list of CTEs
+/// (sqlite3ErrorMsg), and searchWith is not called while `pParse->nErr` is set
+/// (select.c resolveFromTermToCte), so each FROM name is a table name. The
+/// walk of the rename calls renameWalkWith for each WITH clause in the body,
+/// also in an expression, so the CTE bodies of these clauses are expanded too.
+fn note_tables_after_error(select: &Select, resolver: &Resolver) {
+    note_expanded_tables(select, resolver);
+    let mut nested = NestedWithBodies { resolver };
+    // The visitor returns no error.
+    let _ = crate::util::visit_select(select, &mut nested);
+}
+
+/// Expands each CTE body of each WITH clause that the walk finds.
+struct NestedWithBodies<'r, 'a> {
+    resolver: &'r Resolver<'a>,
+}
+
+impl crate::util::AstVisitor for NestedWithBodies<'_, '_> {
+    fn expr(&mut self, _expr: &Expr) -> Result<WalkControl> {
+        Ok(WalkControl::Continue)
+    }
+
+    fn enter_with(&mut self, with: &With) {
+        for cte in &with.ctes {
+            note_expanded_tables(&cte.select, self.resolver);
+        }
+    }
+}
+
+/// Reports the tables that SQLite's selectExpander finds in `select` while
+/// `pParse->nErr` is set. The walk starts at the last compound arm, and
+/// selectExpander returns WRC_Abort after the FROM clause of that arm, so the
+/// other arms are not expanded.
+fn note_expanded_tables(select: &Select, resolver: &Resolver) {
+    let last = select
+        .body
+        .compounds
+        .last()
+        .map_or(&select.body.select, |compound| &compound.select);
+    if let ast::OneSelect::Select {
+        from: Some(from), ..
+    } = last
+    {
+        note_expanded_from(from, resolver);
+    }
+}
+
+/// Reports the tables of `from` that SQLite's selectExpander looks up while
+/// `pParse->nErr` is set. Returns false where selectExpander stops: at a table
+/// that is not found, and after a subquery, whose own expansion stops.
+fn note_expanded_from(from: &FromClause, resolver: &Resolver) -> bool {
+    let first = std::iter::once((&*from.select, true));
+    let joined = from.joins.iter().map(|join| (&*join.table, false));
+    for (table, is_first) in first.chain(joined) {
+        let goes_on = match table {
+            ast::SelectTable::Table(name, _, _) | ast::SelectTable::TableCall(name, _, _) => {
+                note_table(name, resolver)
+            }
+            ast::SelectTable::Select { select, .. } => {
+                note_expanded_tables(select, resolver);
+                false
+            }
+            // SQLite's parser (parse.y, seltablist) puts the tables of a
+            // parenthesized FROM in the outer FROM when it is first and has no
+            // alias, or when it has one table. Otherwise it makes a subquery.
+            ast::SelectTable::Sub(inner, alias) => {
+                let inline = (is_first && alias.is_none()) || inner.joins.is_empty();
+                note_expanded_from(inner, resolver) && inline
+            }
+        };
+        if !goes_on {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reports the table that `name` names, as sqlite3LocateTableItem finds it.
+/// Returns false when no table has the name.
+fn note_table(name: &QualifiedName, resolver: &Resolver) -> bool {
+    let Ok(namespace) = resolver.resolve_queried_table(name) else {
+        return false;
+    };
+    let table = resolver.with_schema(namespace.database_id, |schema| {
+        schema.get_table(namespace.id, name.name.as_str())
+    });
+    let Some(table) = table else {
+        return false;
+    };
+    resolver.note_name_use(name.name.pos(), namespace, &table, None);
+    true
 }
 
 /// Counts references to a recursive CTE's own name the way SQLite's name
@@ -632,6 +767,7 @@ fn plan_cte(
         &visible_outer_query_refs
     };
     cte_definition.being_bound.set(true);
+    cte_definition.planned.set(true);
     let cte_query_plan = if cte_definition.references_itself {
         prepare_recursive_cte_plan(
             cte_definition,
@@ -776,7 +912,14 @@ fn prepare_recursive_cte_plan(
         QueryDestination::placeholder_for_subquery(),
         connection,
         false,
-    );
+    )
+    .inspect(|_| {
+        // While the input table is set, so that a CTE body that reads the
+        // recursive CTE can be planned.
+        if let Some(ctes) = &ctes {
+            ctes.bind_unused_for_rename(resolver, program, connection);
+        }
+    });
     cte_definition.recursive_input.replace(None);
 
     finish_recursive_cte_plan(
@@ -1632,6 +1775,7 @@ fn parse_table(
         schema.get_table(namespace.id, table_name.as_str())
     });
     if let Some(table) = table {
+        resolver.note_name_use(table_name.pos(), namespace, &table, None);
         return add_schema_table(
             table_references,
             resolver,
@@ -2509,8 +2653,9 @@ fn expand_result_columns(
                 resolver.schema().ident_rules(),
                 table_references,
                 &mut expanded,
-                name.as_str(),
+                &name,
                 long_names,
+                resolver,
             )?,
             ResultColumn::Expr(..) => expanded.push(column),
         }
@@ -2644,11 +2789,23 @@ fn expand_table_star(
     rules: &dyn crate::schema::ident::IdentRules,
     table_references: &mut TableReferences,
     out_columns: &mut Vec<ResultColumn>,
-    table_name: &str,
+    name: &ast::Name,
     long_names: bool,
+    resolver: &Resolver,
 ) -> crate::Result<()> {
+    let table_name = name.as_str();
     if !append_table_star(rules, table_references, out_columns, table_name, long_names)? {
         crate::bail_parse_error!("no such table: {}", table_name);
+    }
+    // An alias does not name the table, so a rename does not change it. A
+    // second table with the name made append_table_star fail.
+    let normalized_name = crate::util::normalize_ident(rules, table_name);
+    if let Some(table) = table_references.joined_tables().iter().find(|table| {
+        table.table.parenthesized_join_columns().is_none()
+            && !table.has_alias
+            && alias_or_stored_name(table) == normalized_name
+    }) {
+        resolver.note_name_use(name.pos(), table.namespace, &table.table, None);
     }
     Ok(())
 }
