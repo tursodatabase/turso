@@ -5197,6 +5197,7 @@ pub fn op_transaction_inner(
                             &begin_w_tx_res,
                             Err(err) if matches!(**err, LimboError::Busy | LimboError::BusySnapshot)
                         ) {
+                            state.upgrading_to_write = false;
                             // We failed to upgrade to write transaction so put the transaction into its original state.
                             // That is, if the transaction had not started, end the read transaction so that next time we
                             // start a new one.
@@ -5230,8 +5231,10 @@ pub fn op_transaction_inner(
                             conn.set_tx_state(TransactionState::PendingUpgrade {
                                 has_read_txn: matches!(current_state, TransactionState::Read),
                             });
+                            state.upgrading_to_write = true;
                             return Ok(state.suspend_on_io(io));
                         }
+                        state.upgrading_to_write = false;
                     }
                 }
 
