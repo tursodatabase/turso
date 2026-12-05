@@ -3,6 +3,7 @@
 // This module translates pg_query's PostgreSQL AST into Turso's SQL AST
 // representation, handling the semantic differences between PostgreSQL and SQLite.
 
+use crate::create_function::{reject_pseudo_type, TypeUse};
 use crate::functions::{
     datetime_result_type, is_operator_function_of_time, is_system_column, pg_func, Immutability,
 };
@@ -1421,7 +1422,11 @@ impl PostgreSQLTranslator {
                 if col_def.raw_default.is_some() {
                     return Err(ParseError::not_supported("ALTER COLUMN TYPE ... USING"));
                 }
-                self.translate_column_def(col_def, &name)?;
+                let named_def = pg_query::protobuf::ColumnDef {
+                    colname: cmd.name.clone(),
+                    ..(**col_def).clone()
+                };
+                self.translate_column_def(&named_def, &name)?;
                 return Err(ParseError::not_supported(
                     "ALTER TABLE ... ALTER COLUMN ... TYPE",
                 ));
@@ -3369,7 +3374,7 @@ impl PostgreSQLTranslator {
                     ParseError::internal_error(format!("column {} missing type", col_def.colname))
                 })?;
                 let is_json = matches!(
-                    extract_type_name_from_typename(type_name)?
+                    extract_type_name_from_typename(type_name, TypeUse::Column(&col_def.colname))?
                         .to_lowercase()
                         .as_str(),
                     "json" | "jsonb"
@@ -3791,7 +3796,8 @@ impl PostgreSQLTranslator {
                     .ok_or_else(|| ParseError::internal_error("TypeCast missing type name"))?;
                 if !pg_type_name.typmods.is_empty() && !takes_modifier_in_cast(pg_type_name) {
                     let error = ParseError::not_supported("a type modifier in a cast");
-                    let written = extract_type_name_from_typename(pg_type_name).ok();
+                    let written =
+                        extract_type_name_from_typename(pg_type_name, TypeUse::Expression).ok();
                     let hint = match written.as_deref().map(str::to_ascii_lowercase).as_deref() {
                         Some("varchar") => Some("Use substr(x, 1, n)."),
                         _ => None,
@@ -3805,15 +3811,19 @@ impl PostgreSQLTranslator {
                         None => error,
                     });
                 }
-                if extract_type_name_from_typename(pg_type_name)?.eq_ignore_ascii_case("int8") {
+                if extract_type_name_from_typename(pg_type_name, TypeUse::Expression)?
+                    .eq_ignore_ascii_case("int8")
+                {
                     expr = Box::new(int8_cast_operand(arg, *expr));
                 }
                 let mut type_name = pg_type_name_to_ast_type(pg_type_name)?;
                 let modifiers = type_name_integer_typmods(pg_type_name)?;
-                let params =
-                    map_pg_type(&extract_type_name_from_typename(pg_type_name)?, &modifiers)
-                        .map(|mapping| mapping.type_params)
-                        .unwrap_or_default();
+                let params = map_pg_type(
+                    &extract_type_name_from_typename(pg_type_name, TypeUse::Expression)?,
+                    &modifiers,
+                )
+                .map(|mapping| mapping.type_params)
+                .unwrap_or_default();
                 type_name.size = type_size_of_modifiers(&params);
                 Ok(ast::Expr::Cast {
                     expr,
@@ -6205,7 +6215,7 @@ impl PostgreSQLTranslator {
             .type_name
             .as_ref()
             .ok_or_else(|| ParseError::internal_error("CREATE DOMAIN missing base type"))?;
-        let pg_type = extract_type_name_from_typename(type_name_node)?;
+        let pg_type = extract_type_name_from_typename(type_name_node, TypeUse::DomainBase)?;
         if !type_name_node.typmods.is_empty() {
             let error =
                 ParseError::not_supported(format!("a type modifier on {pg_type} in CREATE DOMAIN"));
@@ -8347,7 +8357,7 @@ fn non_decimal_literal_as_decimal(literal: &str) -> Option<String> {
 fn pg_type_name_to_ast_type(
     type_name: &pg_query::protobuf::TypeName,
 ) -> Result<ast::Type, ParseError> {
-    let pg_type = supported_type_name(type_name)?;
+    let pg_type = supported_type_name(type_name, TypeUse::Expression)?;
     let is_array = !type_name.array_bounds.is_empty();
 
     let name = match (pg_type.to_uppercase().as_str(), is_array) {
@@ -8407,8 +8417,9 @@ fn pg_type_name_to_ast_type(
 
 fn extract_type_name_from_typename(
     type_name: &pg_query::protobuf::TypeName,
+    type_use: TypeUse<'_>,
 ) -> Result<String, ParseError> {
-    let mut name = supported_type_name(type_name)?;
+    let mut name = supported_type_name(type_name, type_use)?;
     if !type_name.array_bounds.is_empty() {
         for _ in &type_name.array_bounds {
             name.push_str("[]");
@@ -8420,9 +8431,13 @@ fn extract_type_name_from_typename(
 /// The type name without its schema and array bounds, or an error if tursopg
 /// does not support the type. Casts, typed literals, column types and domains
 /// all read their type name here.
-fn supported_type_name(type_name: &pg_query::protobuf::TypeName) -> Result<String, ParseError> {
+fn supported_type_name(
+    type_name: &pg_query::protobuf::TypeName,
+    type_use: TypeUse<'_>,
+) -> Result<String, ParseError> {
     let name = object_name(&type_name.names, is_default_schema, "type")?;
     check_type_is_supported(&name, type_name.array_bounds.len())?;
+    reject_pseudo_type(type_name, type_use)?;
     Ok(name)
 }
 
@@ -8491,7 +8506,7 @@ fn extract_type_name(col_def: &pg_query::protobuf::ColumnDef) -> Result<String, 
         .type_name
         .as_ref()
         .ok_or_else(|| ParseError::internal_error("column missing type"))?;
-    extract_type_name_from_typename(type_name)
+    extract_type_name_from_typename(type_name, TypeUse::Column(&col_def.colname))
 }
 
 /// Extract integer type modifiers from a column definition.
@@ -8531,7 +8546,7 @@ fn type_name_integer_typmods(
 /// COERCE, or whose CAST conversion, takes the length or the digits.
 fn takes_modifier_in_cast(type_name: &pg_query::protobuf::TypeName) -> bool {
     type_name.array_bounds.is_empty()
-        && extract_type_name_from_typename(type_name)
+        && extract_type_name_from_typename(type_name, TypeUse::Expression)
             .ok()
             .is_some_and(|name| {
                 ["varchar", "bpchar", "numeric"]

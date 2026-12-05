@@ -7,8 +7,9 @@
 use crate::cmdtag::CommandTag;
 use crate::names::{extract_key_columns, is_default_schema, object_name};
 use crate::sqlstate::{
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_FUNCTION_DEFINITION,
-    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_OBJECT,
+    SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED,
+    SQLSTATE_INVALID_FUNCTION_DEFINITION, SQLSTATE_INVALID_PARAMETER_VALUE,
+    SQLSTATE_INVALID_TABLE_DEFINITION, SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_OBJECT,
 };
 use crate::{FunctionTypeUse, ParseError};
 use pg_query::protobuf::{
@@ -508,6 +509,41 @@ enum TypeClass {
         schema: Option<String>,
         name: String,
     },
+}
+
+/// What a type name is read for. A pseudo-type is valid in an expression,
+/// as in `x::void`, and invalid where a value of the type would be stored.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TypeUse<'a> {
+    Expression,
+    /// The type of the column with this name.
+    Column(&'a str),
+    DomainBase,
+}
+
+/// Refuses a pseudo-type or a polymorphic type where `type_use` stores values
+/// of it, with the error that PostgreSQL gives.
+pub(crate) fn reject_pseudo_type(
+    type_name: &TypeName,
+    type_use: TypeUse<'_>,
+) -> Result<(), ParseError> {
+    if matches!(type_use, TypeUse::Expression) {
+        return Ok(());
+    }
+    let (TypeClass::Pseudo(name) | TypeClass::Polymorphic(name)) = classify_type(type_name)? else {
+        return Ok(());
+    };
+    Err(match type_use {
+        TypeUse::Expression => unreachable!("an expression is accepted above"),
+        TypeUse::Column(column) => ParseError::sqlstate(
+            SQLSTATE_INVALID_TABLE_DEFINITION,
+            format!("column \"{column}\" has pseudo-type {name}"),
+        ),
+        TypeUse::DomainBase => ParseError::sqlstate(
+            SQLSTATE_DATATYPE_MISMATCH,
+            format!("\"{name}\" is not a valid base type for a domain"),
+        ),
+    })
 }
 
 fn classify_type(type_name: &TypeName) -> Result<TypeClass, ParseError> {
