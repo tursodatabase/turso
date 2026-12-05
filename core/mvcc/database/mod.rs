@@ -2296,6 +2296,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         drop(tx);
         mvcc_store.rewrite_live_versions_for_committed_tx(owner_tx, end_ts);
         if let Some(tx) = mvcc_store.txs.get(&owner_tx) {
+            // Release transactions that read this waiter speculatively while
+            // it was Preparing, as `FinalizeCommit` and
+            // `cleanup_dropped_commit` do. Without this, `remove_tx` drops a
+            // non-empty `commit_dep_set` and its dependents wait forever.
+            mvcc_store.notify_committed_dependents(tx.value());
             mvcc_store.unlock_commit_lock_if_held(tx.value());
             mvcc_store.publish_committed_tx(tx.value(), end_ts);
         }
