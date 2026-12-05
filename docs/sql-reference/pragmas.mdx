@@ -16,6 +16,18 @@ PRAGMA pragma-name = value;
 PRAGMA pragma-name(value);
 ```
 
+As in SQLite, the value can be a number, a name or a quoted string.
+
+- An integer PRAGMA (for example `user_version`, `cache_size` or `busy_timeout`) reads
+  the leading digits of the value after an optional sign, or the hexadecimal digits after
+  `0x`. So `'5x'` is 5 and `8.192e3` is 8. A value that does not start with a number, a
+  negative hexadecimal value, and a number that does not fit in a 32-bit signed integer
+  read as 0.
+- A boolean PRAGMA (for example `query_only` or `foreign_keys`) is enabled by `ON`, `TRUE`
+  or `YES` (case-insensitively), and by a value that starts with a digit when its integer
+  value, read as above, modulo 256 is not 0. Any other value disables it, for example
+  `0.5`, `256`, `4294967297` and `-1`.
+
 ## Database Metadata
 
 ### database_list
@@ -411,7 +423,8 @@ PRAGMA busy_timeout = 5000;   -- 5 seconds
 
 ### query_only
 
-When enabled, prevents any changes to the database.
+When enabled, prevents any changes to the database. The value is read as a boolean, as
+[Syntax](#syntax) describes.
 
 ```sql
 PRAGMA query_only = 1;    -- enable read-only mode
@@ -422,8 +435,8 @@ PRAGMA query_only = 0;    -- disable read-only mode
 
 Legacy SQLite naming pragmas, kept for compatibility. Each is a per-connection boolean.
 As in SQLite, `full_column_names` is off by default and `short_column_names` is on by
-default. The read form returns `0` or `1`. A write enables the flag for `ON`, `TRUE`,
-`YES` (case-insensitively) or any positive number, and disables it for anything else.
+default. The read form returns `0` or `1`. A write reads its value as a boolean, as
+[Syntax](#syntax) describes.
 
 ```sql
 PRAGMA full_column_names;      -- 0

@@ -1515,29 +1515,6 @@ pub fn parse_string(expr: &Expr) -> Result<String> {
     }
 }
 
-#[allow(unused)]
-pub fn parse_pragma_bool(expr: &Expr) -> Result<bool> {
-    const TRUE_VALUES: &[&str] = &["yes", "true", "on"];
-    const FALSE_VALUES: &[&str] = &["no", "false", "off"];
-    if let Ok(number) = parse_signed_number(expr) {
-        if let Value::Numeric(crate::numeric::Numeric::Integer(x @ (0 | 1))) = number {
-            return Ok(x != 0);
-        }
-    } else if let Expr::Name(name) = expr {
-        let ident = normalize_ident(name.as_str());
-        if TRUE_VALUES.contains(&ident.as_str()) {
-            return Ok(true);
-        }
-        if FALSE_VALUES.contains(&ident.as_str()) {
-            return Ok(false);
-        }
-    }
-    Err(LimboError::InvalidArgument(
-        "boolean pragma value must be either 0|1 integer or yes|true|on|no|false|off token"
-            .to_string(),
-    ))
-}
-
 /// Extract column name from an expression (e.g., for SELECT clauses).
 /// Like SQLite's sqlite3ColumnsFromExprList(), it looks through parentheses
 /// and COLLATE, so `(x)` and `x COLLATE nocase` are named x.
@@ -3807,23 +3784,6 @@ pub mod tests {
             parse_numeric_literal("-9223372036854775809").unwrap(),
             Value::from_f64(-9.223_372_036_854_776e18)
         );
-    }
-
-    #[test]
-    fn test_parse_pragma_bool() {
-        assert!(parse_pragma_bool(&Expr::Literal(Literal::Numeric("1".into()))).unwrap(),);
-        assert!(parse_pragma_bool(&Expr::Name(Name::exact("true".into()))).unwrap(),);
-        assert!(parse_pragma_bool(&Expr::Name(Name::exact("on".into()))).unwrap(),);
-        assert!(parse_pragma_bool(&Expr::Name(Name::exact("yes".into()))).unwrap(),);
-
-        assert!(!parse_pragma_bool(&Expr::Literal(Literal::Numeric("0".into()))).unwrap(),);
-        assert!(!parse_pragma_bool(&Expr::Name(Name::exact("false".into()))).unwrap(),);
-        assert!(!parse_pragma_bool(&Expr::Name(Name::exact("off".into()))).unwrap(),);
-        assert!(!parse_pragma_bool(&Expr::Name(Name::exact("no".into()))).unwrap(),);
-
-        assert!(parse_pragma_bool(&Expr::Name(Name::exact("nono".into()))).is_err());
-        assert!(parse_pragma_bool(&Expr::Name(Name::exact("10".into()))).is_err());
-        assert!(parse_pragma_bool(&Expr::Name(Name::exact("-1".into()))).is_err());
     }
 
     #[test]
