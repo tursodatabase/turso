@@ -13,10 +13,8 @@ pub(crate) const HEADER: &str = "\
 // Do not edit. To change this file, run postgres/catalog/update.sh or
 // `cargo run -p turso_pg_catalog_gen`.
 
-use turso_core::Value;
-
-use crate::builtin_rows::{value, Array, CatalogRow, CatalogRows, Vector};
-use crate::builtin_catalog::{CatalogTable, BuiltinRows, BuiltinCatalog};
+use crate::builtin_rows::{put, Array, CatalogRow, CatalogRows, Vector};
+use crate::builtin_catalog::{CatalogTable, BuiltinRows, BuiltinCatalog, RowSink};
 use crate::Oid;
 ";
 
@@ -198,8 +196,8 @@ fn emit_builtin_catalog(
     code.push_str(&format!(
         "
 impl CatalogRow for {struct_name} {{
-    fn write_values(&self, out: &mut Vec<Value>) {{
-        out.extend([{values}]);
+    fn write_values(&self, out: &mut dyn RowSink) {{
+        {values};
     }}
 }}
 
@@ -221,7 +219,7 @@ impl CatalogTable for {struct_name} {{
     const ROWS: &'static dyn BuiltinRows = {table_name}_CATALOG.rows;
 }}
 ",
-        values = values.join(", "),
+        values = values.join("; "),
         key_columns = key_columns.join(", "),
         column_types = column_types.join(", "),
     ));

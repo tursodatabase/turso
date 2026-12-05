@@ -47,16 +47,19 @@ pub type Oid = u32;
 mod generated;
 mod builtin_catalog;
 mod builtin_rows;
+#[cfg(test)]
+mod cell;
 mod float_out;
 mod text_out;
 
-pub use builtin_catalog::{BuiltinCatalog, BuiltinRows, CatalogTable};
+pub use builtin_catalog::{BuiltinCatalog, BuiltinRows, CatalogTable, RowSink};
 pub use float_out::{float4_text, float8_text, float_numeric_text};
 pub use generated::*;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cell::Cell;
 
     #[test]
     fn the_generated_file_is_what_the_generator_writes() {
@@ -138,20 +141,18 @@ mod tests {
     }
 
     /// The value of `value` in the form of the generator.
-    fn sql_value(value: &turso_core::Value) -> turso_pg_catalog_gen::SqlValue {
-        use turso_core::{Numeric, Value};
+    fn sql_value(value: &Cell) -> turso_pg_catalog_gen::SqlValue {
         use turso_pg_catalog_gen::SqlValue;
         match value {
-            Value::Null => SqlValue::Null,
-            Value::Numeric(Numeric::Integer(integer)) => SqlValue::Integer(*integer),
-            Value::Numeric(Numeric::Float(real)) => SqlValue::Real(f64::from(*real)),
-            Value::Text(text) => SqlValue::Text(text.as_str().to_string()),
-            Value::Blob(_) => panic!("a built-in row writes no blob"),
+            Cell::Null => SqlValue::Null,
+            Cell::Integer(integer) => SqlValue::Integer(*integer),
+            Cell::Real(real) => SqlValue::Real(*real),
+            Cell::Text(text) => SqlValue::Text(text.clone()),
         }
     }
 
     /// The built-in rows of `table`, as they write themselves.
-    fn catalog_rows(table: &BuiltinCatalog) -> Vec<Vec<turso_core::Value>> {
+    fn catalog_rows(table: &BuiltinCatalog) -> Vec<Vec<Cell>> {
         (0..table.rows.len())
             .map(|index| {
                 let mut row = Vec::new();
@@ -295,7 +296,6 @@ mod tests {
 
     #[test]
     fn known_builtin_rows_have_their_values() {
-        use turso_core::Value;
         let table = |name: &str| BUILTIN_CATALOGS.iter().find(|t| t.name == name).unwrap();
         let row = |name: &str, rowid: i64| {
             let table = table(name);
@@ -303,8 +303,8 @@ mod tests {
             table.rows.row(table.rows.find(rowid).unwrap(), &mut row);
             row
         };
-        let text = |text: &str| Value::from_text(text.to_string());
-        let int = Value::from_i64;
+        let text = |text: &str| Cell::text(text);
+        let int = Cell::Integer;
 
         let bool_type = row("pg_type", 16);
         assert_eq!(bool_type[1], text("bool"));
@@ -318,7 +318,7 @@ mod tests {
         assert_eq!(bool_type[column("pg_type", "typbyval")], int(1));
         assert_eq!(bool_type[column("pg_type", "typcategory")], text("B"));
         assert_eq!(bool_type[column("pg_type", "typinput")], int(1242));
-        assert_eq!(bool_type[column("pg_type", "typacl")], Value::Null);
+        assert_eq!(bool_type[column("pg_type", "typacl")], Cell::Null);
 
         assert_eq!(
             row("pg_cast", 10000),
@@ -337,7 +337,7 @@ mod tests {
         );
         assert_eq!(
             regexp_replace[column("pg_proc", "procost")],
-            Value::from_f64(1.0)
+            Cell::Real(1.0)
         );
         // A function without arguments has an empty oidvector.
         let now = row("pg_proc", 1299);
