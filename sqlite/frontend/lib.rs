@@ -7,9 +7,9 @@
 mod typing;
 
 use std::{ops::Range, sync::Arc};
-use turso_core::dialect::{CastSource, TypeRef};
-use turso_core::schema::{ForeignKeyTargetProblem, TypeDef};
-use turso_core::{ast, Dialect, DialectChecks, DialectTyping, Result};
+use turso_core::dialect::{CastSource, TableRemoval, TypeRef};
+use turso_core::schema::{ForeignKeyTargetProblem, Schema, TypeDef};
+use turso_core::{ast, Connection, Dialect, DialectChecks, DialectTyping, NamespaceId, Result};
 use turso_parser::{lexer::Lexer, parser::Parser, token::TokenType};
 
 pub use turso_core::dialect::{SQLITE_VERSION, SQLITE_VERSION_NUMBER};
@@ -189,6 +189,17 @@ impl DialectChecks for SqliteDialect {
     }
 
     fn check_index_key_type(&self, _column_type: &TypeRef, _base_type: &TypeRef) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_table_removal(
+        &self,
+        _removal: TableRemoval,
+        _connection: &Connection,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &str,
+    ) -> Result<()> {
         Ok(())
     }
 }

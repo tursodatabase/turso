@@ -1,4 +1,5 @@
 use crate::ast::{self, Expr, QualifiedName, RefAct, ResultColumn, TriggerEvent, With};
+use crate::dialect::TableRemoval;
 use crate::namespace::NamespaceRef;
 use crate::schema::Table;
 use crate::security::policy::Command;
@@ -158,6 +159,17 @@ pub fn plan_delete(
             privilege,
             reads_target_columns,
         )?;
+        if truncate {
+            resolver.with_schema(target.namespace.database_id, |schema| {
+                connection.dialect().checks().check_table_removal(
+                    TableRemoval::Truncate,
+                    connection,
+                    schema,
+                    target.namespace.id,
+                    &lowercase_name,
+                )
+            })?;
+        }
         roles::hide_constraint_values_from_role_without_select(
             program,
             resolver,

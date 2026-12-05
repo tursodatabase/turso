@@ -638,3 +638,100 @@ test fk-drop-schema-with-references-inside {
 expect {
     0
 }
+
+test fk-drop-referenced-table {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES parent(id) ON DELETE CASCADE);
+    DROP TABLE parent;
+}
+@sqlstate 2BP01
+expect error {cannot drop table parent because other objects depend on it}
+
+test fk-drop-referenced-table-if-exists {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES parent(id));
+    DROP TABLE IF EXISTS parent;
+}
+@sqlstate 2BP01
+expect error {cannot drop table parent because other objects depend on it}
+
+test fk-truncate-referenced-table {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES parent(id) ON DELETE CASCADE);
+    INSERT INTO parent VALUES (1);
+    INSERT INTO child VALUES (1);
+    TRUNCATE parent;
+}
+@sqlstate 0A000
+expect error {cannot truncate a table referenced in a foreign key constraint}
+
+test fk-drop-child-then-parent {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES parent(id));
+    INSERT INTO parent VALUES (1);
+    INSERT INTO child VALUES (1);
+    DROP TABLE child;
+    DROP TABLE parent;
+    CREATE TABLE parent (id int);
+    SELECT count(*) FROM parent;
+}
+expect {
+    0
+}
+
+test fk-drop-parent-and-child-in-one-statement {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (id int PRIMARY KEY, pid int REFERENCES parent(id));
+    CREATE TABLE grandchild (cid int REFERENCES child(id));
+    DROP TABLE parent, child, grandchild;
+    SELECT count(*) FROM pg_class WHERE relname IN ('parent', 'child', 'grandchild');
+}
+expect {
+    0
+}
+
+test fk-drop-several-tables-refuses-when-outside-fk-references-one {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES parent(id));
+    CREATE TABLE other (id int);
+    DROP TABLE other, parent;
+}
+@sqlstate 2BP01
+expect error {cannot drop desired object\(s\) because other objects depend on them}
+
+test fk-self-reference-truncate-and-drop {
+    CREATE TABLE t (id int PRIMARY KEY, parent int REFERENCES t(id));
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    TRUNCATE t;
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    DROP TABLE t;
+    CREATE TABLE t (id int);
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+test fk-drop-table-same-name-in-other-schema-is-not-blocked {
+    DROP SCHEMA IF EXISTS fk_other CASCADE;
+    CREATE SCHEMA fk_other;
+    CREATE TABLE fk_other.p (id int PRIMARY KEY);
+    CREATE TABLE fk_other.c (pid int REFERENCES fk_other.p(id));
+    CREATE TABLE p (id int PRIMARY KEY);
+    DROP TABLE p;
+    SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'fk_other' AND c.relname = 'p';
+}
+expect {
+    1
+}
+
+test fk-delete-all-still-allowed-when-truncate-refused {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES parent(id));
+    INSERT INTO parent VALUES (1);
+    DELETE FROM parent;
+    SELECT count(*) FROM parent;
+}
+expect {
+    0
+}

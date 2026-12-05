@@ -15,8 +15,8 @@ use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
         ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
-        ForeignKeyOrder, FunctionInfo, ResultAliases, ScalarFuncContext, Visibility, Volatility,
-        POSTGRES_TABLE_SQL_PREFIX,
+        ForeignKeyOrder, FunctionInfo, ResultAliases, ScalarFuncContext, TableRemoval, Visibility,
+        Volatility, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
@@ -26,9 +26,9 @@ use turso_core::{
     },
     security::policy::RowPolicy,
     security::roles::RoleId,
-    text_array_literal, walk_expr_mut, Connection, Dialect, DialectChecks, DialectTyping, Func,
-    IOResult, LimboError, NamespaceId, NamespaceRef, OpenOptions, Register, Result, ScalarFunc,
-    Statement, Value, WalkControl, MAIN_DB_ID,
+    text_array_literal, walk_expr_mut, Connection, Dialect, DialectChecks, DialectError,
+    DialectTyping, Func, IOResult, LimboError, NamespaceId, NamespaceRef, OpenOptions, Register,
+    Result, ScalarFunc, Statement, Value, WalkControl, MAIN_DB_ID,
 };
 use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
@@ -1056,6 +1056,91 @@ impl DialectChecks for PostgresDialect {
             format!("data type {shown} has no default operator class for access method \"btree\""),
             None,
         ))
+    }
+
+    fn check_table_removal(
+        &self,
+        removal: TableRemoval,
+        connection: &Connection,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &str,
+    ) -> Result<()> {
+        let dropped_namespace = connection.namespace_being_dropped();
+        let mut referencing = Vec::new();
+        for child_namespace in schema.namespace_ids() {
+            if dropped_namespace == Some(child_namespace) {
+                continue;
+            }
+            for child in schema.tables(child_namespace) {
+                let Table::BTree(btree) = child.as_ref() else {
+                    continue;
+                };
+                if child_namespace == namespace && btree.name.is(table) {
+                    continue;
+                }
+                for fk in &btree.foreign_keys {
+                    if fk.parent_namespace == namespace && fk.parent_table.is(table) {
+                        referencing.push((child_namespace, btree.as_ref(), fk.as_ref()));
+                    }
+                }
+            }
+        }
+        if referencing.is_empty() {
+            return Ok(());
+        }
+        let classes = crate::classes::class_catalog(schema);
+        let class_oid = |ns: NamespaceId, name: &str| {
+            classes
+                .and_then(|catalog| catalog.get_by_name(ns, name))
+                .map_or(i64::MAX, |class| class.oid)
+        };
+        referencing.sort_by(|(a_ns, a_tbl, a_fk), (b_ns, b_tbl, b_fk)| {
+            class_oid(*a_ns, a_tbl.name.as_str())
+                .cmp(&class_oid(*b_ns, b_tbl.name.as_str()))
+                .then_with(|| a_ns.cmp(b_ns))
+                .then_with(|| a_tbl.name.as_str().cmp(b_tbl.name.as_str()))
+                .then_with(|| a_fk.decl_order.cmp(&b_fk.decl_order))
+        });
+        match removal {
+            TableRemoval::DropTable => {
+                let target = relation_name(connection, schema, namespace, table);
+                let dependents = referencing
+                    .into_iter()
+                    .map(|(child_namespace, child_table, fk)| {
+                        let child_name = child_table.name.as_str();
+                        let constraint = fk.constraint_name.clone().unwrap_or_else(|| {
+                            let declared =
+                                declared_relation_name(schema, child_namespace, child_name);
+                            format!("{declared}_{}_fkey", fk.child_columns.join("_"))
+                        });
+                        let child = relation_name(connection, schema, child_namespace, child_name);
+                        format!(
+                            "constraint {constraint} on table {child} depends on table {target}"
+                        )
+                    })
+                    .collect();
+                Err(LimboError::dependent_objects(
+                    format!("table {target}"),
+                    dependents,
+                ))
+            }
+            TableRemoval::Truncate => {
+                let (child_namespace, child_table, _) = referencing[0];
+                let child =
+                    declared_relation_name(schema, child_namespace, child_table.name.as_str());
+                let target = declared_relation_name(schema, namespace, table);
+                Err(LimboError::Dialect(Box::new(DialectError {
+                    code: SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    message: "cannot truncate a table referenced in a foreign key constraint"
+                        .into(),
+                    detail: Some(format!("Table \"{child}\" references \"{target}\".")),
+                    hint: Some(format!(
+                        "Truncate table \"{child}\" at the same time, or use TRUNCATE ... CASCADE."
+                    )),
+                })))
+            }
+        }
     }
 }
 
@@ -5818,12 +5903,7 @@ pub(crate) fn relation_name(
 ) -> String {
     let class = crate::classes::class_catalog(schema)
         .and_then(|catalog| catalog.get_by_name(namespace, name));
-    let declared_name = match class {
-        Some(class) => class.relname.clone(),
-        None => schema
-            .get_btree_table(namespace, name)
-            .map_or_else(|| name.to_string(), |table| table.name.as_str().to_string()),
-    };
+    let declared_name = declared_relation_name(schema, namespace, name);
     // The name alone finds this relation when the exact lookup of the name
     // does, as the cast to regclass does it.
     if class
@@ -5836,6 +5916,19 @@ pub(crate) fn relation_name(
         quote_identifier(schema_name_of(schema, namespace)),
         quote_identifier(&declared_name)
     )
+}
+
+/// The bare name of relation `name` of `namespace`, as it was declared.
+fn declared_relation_name(schema: &Schema, namespace: NamespaceId, name: &str) -> String {
+    crate::classes::class_catalog(schema)
+        .and_then(|catalog| catalog.get_by_name(namespace, name))
+        .map(|class| class.relname.clone())
+        .or_else(|| {
+            schema
+                .get_btree_table(namespace, name)
+                .map(|table| table.name.as_str().to_string())
+        })
+        .unwrap_or_else(|| name.to_string())
 }
 
 /// The oid of the relation that the name `name`, written without a schema,
