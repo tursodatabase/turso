@@ -272,7 +272,7 @@ macro_rules! built_in_types {
 /// another type without reading its text, such as point, xml or money, and a
 /// type that it refuses as the type of a column, such as time,
 /// has no row.
-pub(crate) static BUILT_IN_TYPES: [BuiltInType; 37] = built_in_types! {
+pub(crate) static BUILT_IN_TYPES: [BuiltInType; 38] = built_in_types! {
     (16, "bool", "B", true, 1, true, "c", "p", 1000, ",", Support::Registered(&boolean::Boolean), InformationSchemaFacts::None),
     (17, "bytea", "U", false, -1, false, "i", "x", 1001, ",", Support::Registered(&bytea::Bytea), InformationSchemaFacts::None),
     (18, "char", "Z", false, 1, true, "c", "p", 1002, ",", Support::Registered(&byte_char::ByteChar), InformationSchemaFacts::None),
@@ -309,6 +309,7 @@ pub(crate) static BUILT_IN_TYPES: [BuiltInType; 37] = built_in_types! {
     (1700, "numeric", "N", false, -1, false, "i", "m", 1231, ",", Support::Registered(&NumericType), InformationSchemaFacts::Numeric),
     (2205, "regclass", "N", false, 4, true, "i", "p", 2210, ",", Support::Registered(&oid_alias::OidAlias::RegClass), InformationSchemaFacts::None),
     (2206, "regtype", "N", false, 4, true, "i", "p", 2211, ",", Support::Registered(&oid_alias::OidAlias::RegType), InformationSchemaFacts::None),
+    (705, "unknown", "X", false, -2, false, "c", "p", 0, ",", Support::Pseudo(FormatName::Plain("unknown")), InformationSchemaFacts::None),
     (2277, "anyarray", "P", false, -1, false, "d", "x", 0, ",", Support::Pseudo(FormatName::Plain("anyarray")), InformationSchemaFacts::None),
     (2278, "void", "P", false, 4, true, "i", "p", 0, ",", Support::Pseudo(FormatName::Plain("void")), InformationSchemaFacts::None),
     (2283, "anyelement", "P", false, 4, true, "i", "p", 0, ",", Support::Pseudo(FormatName::Plain("anyelement")), InformationSchemaFacts::None),
@@ -505,7 +506,7 @@ fn only_postgres_has_type(typname: &str) -> bool {
 }
 
 /// FIXME(pg-catalog): These are the types of `pg_catalog` in PostgreSQL 18 that have no row in `BUILT_IN_TYPES`, so that a name of one is refused as not supported and not as a type that does not exist. A name leaves this list when its type gets a row.
-const TYPES_ONLY_POSTGRES_HAS: [&str; 73] = [
+const TYPES_ONLY_POSTGRES_HAS: [&str; 72] = [
     "timetz",
     "point",
     "lseg",
@@ -572,7 +573,6 @@ const TYPES_ONLY_POSTGRES_HAS: [&str; 73] = [
     "anymultirange",
     "anycompatiblemultirange",
     "anycompatiblerange",
-    "unknown",
     "int4range",
     "numrange",
     "tsrange",
