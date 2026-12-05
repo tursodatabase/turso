@@ -1,0 +1,82 @@
+# Regression test for https://github.com/tursodatabase/turso/issues/13221
+# The -> and ->> operators must reject an empty path (including empty or
+# NUL-prefixed text/blob paths) with "bad JSON path: ''", matching SQLite.
+
+@database :memory:
+
+test json-arrow-empty-path-errors {
+    SELECT '{"a":1}' -> '';
+}
+expect error {
+    bad JSON path: ''$
+}
+
+test json-arrow-empty-path-errors-even-with-empty-key {
+    SELECT '{"":1}' -> '';
+}
+expect error {
+    bad JSON path: ''$
+}
+
+test json-arrow-shift-empty-path-errors {
+    SELECT '{"a":1}' ->> '';
+}
+expect error {
+    bad JSON path: ''$
+}
+
+test json-arrow-shift-empty-path-errors-even-with-empty-key {
+    SELECT '{"":1}' ->> '';
+}
+expect error {
+    bad JSON path: ''$
+}
+
+test jsonb-arrow-empty-path-errors {
+    SELECT jsonb('{"":1}') -> '';
+}
+expect error {
+    bad JSON path: ''$
+}
+
+test json-arrow-empty-blob-path-errors {
+    SELECT '{"a":1}' -> x'';
+}
+expect error {
+    bad JSON path: ''$
+}
+
+test json-arrow-nul-blob-path-errors {
+    SELECT '{"a":1}' -> x'00';
+}
+expect error {
+    bad JSON path: ''$
+}
+
+test json-arrow-nul-prefixed-text-path-errors {
+    SELECT '{"a":1}' -> (char(0) || 'a');
+}
+expect error {
+    bad JSON path: ''$
+}
+
+test json-arrow-null-value-with-empty-path-returns-null {
+    SELECT NULL -> '', NULL ->> '';
+}
+expect {
+    |
+}
+
+test json-arrow-malformed-json-with-empty-path-reports-malformed {
+    SELECT 'malformed' -> '';
+}
+expect error {
+    malformed JSON
+}
+
+test json-arrow-quoted-empty-key-still-works {
+    SELECT '{"":1}' -> '$.""', '{"":1}' ->> '$.""';
+}
+expect {
+    1|1
+}

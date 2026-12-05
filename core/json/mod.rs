@@ -941,7 +941,9 @@ pub(crate) fn json_path_text(path: ValueRef<'_>) -> Option<Cow<'_, str>> {
 }
 
 fn json_path_from_text(text: &str, strict: bool) -> crate::Result<JsonPath<'_>> {
-    if strict || text.starts_with('$') {
+    // SQLite rejects an empty path for -> and ->> too, even when the object
+    // contains an empty key (which must be addressed as '$.""').
+    if strict || text.starts_with('$') || text.is_empty() {
         return json_path(text);
     }
     Ok(JsonPath {
