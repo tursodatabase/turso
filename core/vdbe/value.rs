@@ -1304,19 +1304,6 @@ impl Value {
 
     #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::Concat)]
     pub fn exec_concat(&self, rhs: &Value) -> Result<Value> {
-        if let (Value::Blob(lhs), Value::Blob(rhs)) = (self, rhs) {
-            if lhs.len() + rhs.len() > Self::MAX_BLOB_LENGTH as usize {
-                return Err(LimboError::TooBig);
-            }
-            let mut blob =
-                <crate::ValueBlob as crate::alloc::TursoTryWithCapacityExt>::try_with_capacity_ext(
-                    lhs.len() + rhs.len(),
-                )?;
-            blob.extend_from_slice(lhs);
-            blob.extend_from_slice(rhs);
-            return Ok(Value::Blob(blob));
-        }
-
         // Two TEXT operands, the usual case, need no conversion.
         if let (Value::Text(lhs), Value::Text(rhs)) = (self, rhs) {
             return join_text(lhs.as_str(), rhs.as_str());
@@ -1333,8 +1320,7 @@ impl Value {
 
     /// The TEXT result of `self || rhs`, written into `dest`, which keeps its
     /// buffer when the buffer is large enough. Returns false, and leaves
-    /// `dest` as it was, when the result is not TEXT: two BLOBs give a BLOB,
-    /// and a NULL operand gives NULL.
+    /// `dest` as it was, when either operand is NULL.
     #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::Concat)]
     pub fn exec_concat_into(&self, rhs: &Value, dest: &mut Text) -> Result<bool> {
         let mut lhs_integer = None;
@@ -1348,11 +1334,12 @@ impl Value {
         Ok(true)
     }
 
-    /// The operands of `self || rhs` as text, or `None` when the result is
-    /// not TEXT: two BLOBs give a BLOB, and a NULL operand gives NULL. The
-    /// text of an integer operand goes into `lhs_integer` or `rhs_integer`.
-    /// [Self::exec_concat] and [Self::exec_concat_into] get their operands
-    /// from this function, so the rules for the operands of `||` are here.
+    /// The operands of `self || rhs` as text, or `None` when either operand
+    /// is NULL. In SQLite, `||` always converts both operands (including
+    /// BLOBs) to TEXT. The text of an integer operand goes into `lhs_integer`
+    /// or `rhs_integer`. [Self::exec_concat] and [Self::exec_concat_into] get
+    /// their operands from this function, so the rules for the operands of
+    /// `||` are here.
     #[inline(always)]
     fn concat_text_operands<'a>(
         &'a self,
@@ -1360,9 +1347,6 @@ impl Value {
         lhs_integer: &'a mut Option<IntegerText>,
         rhs_integer: &'a mut Option<IntegerText>,
     ) -> Option<(Cow<'a, str>, Cow<'a, str>)> {
-        if let (Value::Blob(_), Value::Blob(_)) = (self, rhs) {
-            return None;
-        }
         let lhs = text_of_operand(self, lhs_integer)?;
         let rhs = text_of_operand(rhs, rhs_integer)?;
         Some((lhs, rhs))
@@ -2349,11 +2333,11 @@ mod tests {
     }
 
     #[test]
-    fn exec_concat_builds_blob_fallibly() {
-        let lhs = blob(&[1, 2]);
-        let rhs = blob(&[3, 4]);
+    fn exec_concat_joins_blobs_as_text() {
+        let lhs = blob(b"ab");
+        let rhs = blob(b"cd");
 
-        assert_eq!(lhs.exec_concat(&rhs).unwrap(), blob(&[1, 2, 3, 4]));
+        assert_eq!(lhs.exec_concat(&rhs).unwrap(), Value::build_text("abcd"));
     }
 
     #[test]
@@ -2429,7 +2413,6 @@ mod tests {
             for rhs in &values {
                 let expected = match (lhs, rhs) {
                     (Value::Null, _) | (_, Value::Null) => Value::Null,
-                    (Value::Blob(l), Value::Blob(r)) => blob(&[&l[..], &r[..]].concat()),
                     _ => Value::build_text(format!("{lhs}{rhs}")),
                 };
                 assert_eq!(
