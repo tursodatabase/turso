@@ -2218,6 +2218,22 @@ mod tests {
         /// Complete the oldest pending pread with a short read. Returns false if
         /// nothing is pending (a stall — the reader expected more IO).
         fn step(&self) -> bool {
+            self.step_with(self.max_read)
+        }
+
+        /// Completes the oldest pending pread with an error. Returns false
+        /// if nothing is pending.
+        fn fail_step(&self) -> bool {
+            let Some((_, c)) = self.pending.lock().unwrap().pop_front() else {
+                return false;
+            };
+            c.error(crate::error::CompletionError::Aborted);
+            true
+        }
+
+        /// Completes the oldest pending pread with at most `max_read` bytes.
+        /// Returns false if nothing is pending.
+        fn step_with(&self, max_read: usize) -> bool {
             let Some((pos, c)) = self.pending.lock().unwrap().pop_front() else {
                 return false;
             };
@@ -2225,7 +2241,7 @@ mod tests {
             let read = c.as_read();
             let cap = read.buf().len();
             let avail = self.data.len().saturating_sub(pos);
-            let n = cap.min(self.max_read).min(avail);
+            let n = cap.min(max_read).min(avail);
             if n > 0 {
                 read.buf().as_mut_slice()[..n].copy_from_slice(&self.data[pos..pos + n]);
             }
@@ -2443,16 +2459,10 @@ mod tests {
         encryption: Option<(crate::storage::encryption::EncryptionContext, usize)>,
     ) -> (Vec<ParsedOp>, usize) {
         let slow = Arc::new(SlowReadFile::new(data, max_read));
-        let file: Arc<dyn crate::File> = slow.clone();
-        let mut reader = match encryption {
-            Some((ctx, chunk_size)) => {
-                StreamingLogicalLogReader::new_with_payload_chunk_size(file, Some(ctx), chunk_size)
-            }
-            None => StreamingLogicalLogReader::new(file, None),
-        };
+        let mut reader = prop_reader(slow.clone(), encryption.as_ref());
         let mut peak = 0usize;
 
-        // Header (read in one shot; max_read must exceed LOG_HDR_SIZE).
+        // Header.
         loop {
             match reader.try_read_header_nonblock().unwrap() {
                 IOResult::Done(HeaderReadResult::Valid(_)) => break,
@@ -3806,14 +3816,7 @@ mod tests {
         let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
         let file = open_test_file(&io, "logical_log_prop_decode_with_io");
         overwrite_file_bytes(file.clone(), &io, log);
-        let mut reader = match encryption {
-            Some((enc_ctx, chunk_size)) => StreamingLogicalLogReader::new_with_payload_chunk_size(
-                file,
-                Some(enc_ctx.clone()),
-                *chunk_size,
-            ),
-            None => StreamingLogicalLogReader::new(file, None),
-        };
+        let mut reader = prop_reader(file, encryption);
         let mut frames = Vec::new();
         let mut error = None;
         let header = reader.try_read_header(&io);
@@ -3836,6 +3839,102 @@ mod tests {
             last_valid_offset: reader.last_valid_offset(),
             running_crc: reader.running_crc(),
         }
+    }
+
+    fn prop_reader(
+        file: Arc<dyn crate::File>,
+        encryption: Option<&TestEncryption>,
+    ) -> StreamingLogicalLogReader {
+        match encryption {
+            Some((enc_ctx, chunk_size)) => StreamingLogicalLogReader::new_with_payload_chunk_size(
+                file,
+                Some(enc_ctx.clone()),
+                *chunk_size,
+            ),
+            None => StreamingLogicalLogReader::new(file, None),
+        }
+    }
+
+    /// What a read of [`decode_log_with_slow_io`] does.
+    enum SlowRead {
+        /// The read returns at most this number of bytes.
+        Bytes(usize),
+        /// The read fails.
+        Fail,
+    }
+
+    /// Decodes `log` with the reader that does IO, from a file whose reads
+    /// are never complete when they are issued. `next_read` says what each
+    /// read does. After a read that failed, the reader must return an error
+    /// one time and then continue. Returns the result and the number of
+    /// errors.
+    fn decode_log_with_slow_io(
+        log: &[u8],
+        encryption: Option<&TestEncryption>,
+        mut next_read: impl FnMut() -> SlowRead,
+    ) -> (DecodedLog, usize) {
+        let slow = Arc::new(SlowReadFile::new(log.to_vec(), usize::MAX));
+        let mut reader = prop_reader(slow.clone(), encryption);
+        let mut read_errors = 0usize;
+        let mut failed = false;
+        // Runs one call of the reader to its end.
+        macro_rules! drive {
+            ($call:expr) => {
+                loop {
+                    match $call {
+                        Ok(IOResult::Done(value)) => {
+                            assert!(!failed, "the reader hid the error of a read");
+                            break Ok(value);
+                        }
+                        Ok(IOResult::IO(_)) => {
+                            assert!(!failed, "the reader waits on a read that failed");
+                            match next_read() {
+                                SlowRead::Bytes(len) => {
+                                    assert!(slow.step_with(len.max(1)), "the reader issued no read")
+                                }
+                                SlowRead::Fail => {
+                                    assert!(slow.fail_step(), "the reader issued no read");
+                                    failed = true;
+                                }
+                            }
+                        }
+                        Err(err) if failed => {
+                            assert!(
+                                matches!(*err, crate::LimboError::CompletionError(_)),
+                                "{err}"
+                            );
+                            failed = false;
+                            read_errors += 1;
+                        }
+                        Err(err) => break Err(err.to_string()),
+                    }
+                }
+            };
+        }
+        let mut frames = Vec::new();
+        let mut error = None;
+        let header: std::result::Result<HeaderReadResult, String> =
+            drive!(reader.try_read_header_nonblock());
+        if matches!(header, Ok(HeaderReadResult::Valid(_))) {
+            loop {
+                match drive!(reader.next_frame()) {
+                    Ok(Some(frame)) => frames.push(frame),
+                    Ok(None) => break,
+                    Err(err) => {
+                        error = Some(err);
+                        break;
+                    }
+                }
+            }
+        }
+        let decoded = DecodedLog {
+            header: format!("{header:?}"),
+            frames,
+            error,
+            last_valid_offset: reader.last_valid_offset(),
+            running_crc: reader.running_crc(),
+        };
+        (decoded, read_errors)
     }
 
     type PropTx = Vec<(i64, u16)>;
@@ -3980,12 +4079,34 @@ mod tests {
         assert_eq!(byte_by_byte, whole, "feeds of one byte changed the result");
         let with_io = decode_log_with_io(&log, encryption);
         assert_eq!(with_io, whole, "the reader with IO changed the result");
+        // Each read is short, and each seventh read fails.
+        let mut reads = 0usize;
+        let mut failed_reads = 0usize;
+        let (with_slow_io, read_errors) = decode_log_with_slow_io(&log, encryption, || {
+            reads += 1;
+            if reads % 7 == 0 {
+                failed_reads += 1;
+                return SlowRead::Fail;
+            }
+            SlowRead::Bytes(feed_sizes.next().map_or(1, |size| size as usize))
+        });
+        assert_eq!(
+            with_slow_io, whole,
+            "short and failed reads changed the result"
+        );
+        assert_eq!(
+            read_errors, failed_reads,
+            "the reader hid the error of a read"
+        );
     }
 
     /// What this property checks: the decoder gives the same frames, the
     /// same error, the same last valid offset and the same CRC for each way
     /// to split the bytes of a log into feeds. The reader that does IO gives
-    /// that result too. The log can be truncated and can have changed bytes.
+    /// that result too, also when its reads are not complete at once, are
+    /// short, or fail and are issued again. The reader returns the error of
+    /// each read that failed. The log can be truncated and can have changed
+    /// bytes.
     /// Why this matters: recovery must not depend on how many bytes each
     /// read returns, also when the tail of the log is torn or corrupt.
     #[quickcheck]
@@ -4257,13 +4378,7 @@ mod tests {
         for (position, value) in changes.into_iter().take(3) {
             log[frame_start + position as usize % (crc_start - frame_start)] = value;
         }
-        // The CRC of a frame is the seed of the CRC of the next frame.
-        let mut crc = decode_log_without_io(&log[..frame_start], None, || usize::MAX).running_crc;
-        for index in frame..written.frames.len() {
-            let crc_start = written.frame_ends[index] - TX_TRAILER_SIZE;
-            crc = crc32c::crc32c_append(crc, &log[written.frame_start(index)..crc_start]);
-            log[crc_start..crc_start + 4].copy_from_slice(&crc.to_le_bytes());
-        }
+        reseal_prop_frames(&mut log, &written, frame);
 
         let whole = decode_log_without_io(&log, None, || usize::MAX);
         assert!(whole.frames.len() >= frame);
@@ -4280,6 +4395,216 @@ mod tests {
         assert_eq!(in_pieces, whole, "the feed sizes changed the result");
         let with_io = decode_log_with_io(&log, None);
         assert_eq!(with_io, whole, "the reader with IO changed the result");
+    }
+
+    /// Makes the CRC of frame `first` of `log`, and of each later frame,
+    /// correct again. `written` gives the offsets of the frames.
+    fn reseal_prop_frames(log: &mut [u8], written: &PropLog, first: usize) {
+        // The CRC of a frame is the seed of the CRC of the next frame.
+        let prefix = &log[..written.frame_start(first)];
+        let mut crc = decode_log_without_io(prefix, None, || usize::MAX).running_crc;
+        for index in first..written.frames.len() {
+            let crc_start = written.frame_ends[index] - TX_TRAILER_SIZE;
+            crc = crc32c::crc32c_append(crc, &log[written.frame_start(index)..crc_start]);
+            log[crc_start..crc_start + 4].copy_from_slice(&crc.to_le_bytes());
+        }
+    }
+
+    /// What this test checks: one field of a frame gets a value that the
+    /// format does not permit, and the CRC of the frame is made correct
+    /// again. The decoder must refuse the frame for each such field, and
+    /// must return the frames before it.
+    /// Why this matters: the CRC does not protect against a writer with a
+    /// defect. Each check of a field is the only thing that stops recovery
+    /// from the replay of a bad frame, so each check needs a test that
+    /// fails when the check is removed.
+    #[test]
+    fn decoder_refuses_each_bad_frame_field_with_correct_crc() {
+        let txs = [vec![(1, 10)], vec![(2, 20), (3, 30)], vec![(4, 40)]];
+        let written = write_prop_log(&txs, None);
+        let frame = written.frame_start(1);
+        let op = frame + TX_HEADER_SIZE;
+        let end_magic = written.frame_ends[1] - 4;
+        let payload_size =
+            u64::from_le_bytes(written.bytes[frame + 4..frame + 12].try_into().unwrap());
+        // The name of the change, its offset, the new bytes, and whether
+        // the decoder must accept the frame.
+        let changes: Vec<(&str, usize, Vec<u8>, bool)> = vec![
+            ("no change", frame, FRAME_MAGIC.to_le_bytes().to_vec(), true),
+            ("frame magic", frame, 0u32.to_le_bytes().to_vec(), false),
+            (
+                "payload size + 1",
+                frame + 4,
+                (payload_size + 1).to_le_bytes().to_vec(),
+                false,
+            ),
+            (
+                "payload size - 1",
+                frame + 4,
+                (payload_size - 1).to_le_bytes().to_vec(),
+                false,
+            ),
+            (
+                "op count - 1",
+                frame + 12,
+                1u32.to_le_bytes().to_vec(),
+                false,
+            ),
+            (
+                "op count + 1",
+                frame + 12,
+                3u32.to_le_bytes().to_vec(),
+                false,
+            ),
+            ("unknown op tag", op, vec![0xff], false),
+            ("unknown op flag", op + 1, vec![0x80], false),
+            ("table id 0", op + 2, 0i32.to_le_bytes().to_vec(), false),
+            ("table id 1", op + 2, 1i32.to_le_bytes().to_vec(), false),
+            ("end magic", end_magic, 0u32.to_le_bytes().to_vec(), false),
+        ];
+        for (name, offset, bytes, accepted) in changes {
+            let mut log = written.bytes.clone();
+            log[offset..offset + bytes.len()].copy_from_slice(&bytes);
+            reseal_prop_frames(&mut log, &written, 1);
+            let decoded = decode_log_without_io(&log, None, || usize::MAX);
+            let frames = if accepted { 3 } else { 1 };
+            assert_eq!(decoded.error, None, "{name}");
+            assert_eq!(decoded.frames, written.frames[..frames], "{name}");
+            assert_eq!(
+                decoded.last_valid_offset,
+                written.frame_start(frames),
+                "{name}"
+            );
+            let byte_by_byte = decode_log_without_io(&log, None, || 1);
+            assert_eq!(byte_by_byte, decoded, "{name}");
+            assert_eq!(decode_log_with_io(&log, None), decoded, "{name}");
+        }
+    }
+
+    /// What this test checks: the decoder accepts a frame with an extension
+    /// header only in a log of the current version, and only when the
+    /// fields of the extension header agree with each other.
+    /// Why this matters: a log of version 2 has no extension frames, and an
+    /// extension header with a bad field shows a writer with a defect. The
+    /// CRC of such a frame can be correct.
+    #[test]
+    fn decoder_checks_the_extension_header_of_a_frame() {
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let has_block = super::TX_FRAME_FLAG_HAS_EXTENSION_BLOCK;
+        // The log version, the size of the extension block, its record
+        // count, the frame flags, and whether the decoder must accept the
+        // frame.
+        let cases = [
+            (LOG_VERSION, 0usize, 0u32, 0u32, true),
+            (LOG_VERSION, 0, 0, has_block, true),
+            (LOG_VERSION_V2, 0, 0, 0, false),
+            (LOG_VERSION_V2, 0, 0, has_block, false),
+            (LOG_VERSION, 0, 0, 1 << 1, false),
+            (LOG_VERSION, 0, 1, 0, false),
+            (LOG_VERSION, 8, 0, 0, false),
+        ];
+        for (version, extension_size, record_count, flags, accepted) in cases {
+            let mut log = LogHeader::new_with_version(&io, version).encode().to_vec();
+            let seed = decode_log_without_io(&log, None, || usize::MAX).running_crc;
+            // A frame with no ops, at commit timestamp 1.
+            let mut frame = vec![0u8; TX_EXT_HEADER_SIZE + extension_size];
+            frame[..4].copy_from_slice(&EXT_FRAME_MAGIC.to_le_bytes());
+            frame[16..24].copy_from_slice(&1u64.to_le_bytes());
+            frame[24..32].copy_from_slice(&(extension_size as u64).to_le_bytes());
+            frame[32..36].copy_from_slice(&record_count.to_le_bytes());
+            frame[36..40].copy_from_slice(&flags.to_le_bytes());
+            let crc = crc32c::crc32c_append(seed, &frame);
+            frame.extend(crc.to_le_bytes());
+            frame.extend(END_MAGIC.to_le_bytes());
+            log.extend(frame);
+
+            let case = format!(
+                "version={version} size={extension_size} count={record_count} flags={flags}"
+            );
+            let decoded = decode_log_without_io(&log, None, || 1);
+            assert_eq!(decoded.error, None, "{case}");
+            let end = if accepted { log.len() } else { LOG_HDR_SIZE };
+            assert_eq!(decoded.last_valid_offset, end, "{case}");
+        }
+    }
+
+    /// Writes a log with one transaction for each entry of `txs`. The ops
+    /// are upserts and deletes of table rows and of index keys, with and
+    /// without the flag for a row that is in the B-tree. Some rows are
+    /// longer than 64 KiB.
+    fn write_mixed_prop_log(txs: &[PropTx], encryption: Option<&TestEncryption>) -> Vec<u8> {
+        use crate::mvcc::database::{PackedTs, TxTimestampOrID};
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let file = open_test_file(&io, "logical_log_prop_mixed_ops");
+        let mut log = open_prop_log(file.clone(), &io, encryption);
+        for (tx_index, ops) in txs.iter().enumerate() {
+            let commit_ts = 1 + tx_index as u64;
+            let row_versions: Vec<_> = ops
+                .iter()
+                .map(|(rowid, seed)| {
+                    let text_len = match seed % 16 {
+                        0 => 70_000,
+                        1 => 5000 + (*seed as usize % 4000),
+                        _ => *seed as usize % 300,
+                    };
+                    let text = "x".repeat(text_len);
+                    let (row_id, mut row_version) = match rowid.rem_euclid(4) < 2 {
+                        true => make_test_index_row_version((-3).into(), *rowid, &text, commit_ts),
+                        false => make_test_row_version((-2).into(), *rowid, &text, commit_ts),
+                    };
+                    if rowid.rem_euclid(2) == 1 {
+                        // A version with an end is a delete.
+                        row_version.end =
+                            PackedTs::pack(Some(TxTimestampOrID::Timestamp(commit_ts)));
+                    }
+                    row_version.btree_resident = seed % 3 == 0;
+                    (row_id, row_version)
+                })
+                .collect();
+            let tx = crate::mvcc::database::LogRecord::for_test(commit_ts, &row_versions, None);
+            let c = log.log_tx(tx).unwrap();
+            io.wait_for_completion(c).unwrap();
+        }
+        read_file_to_vec(&file)
+    }
+
+    /// What this property checks: the same transactions are written to a
+    /// log that is not encrypted and to an encrypted log. The decoder
+    /// returns the same ops from the two logs, for each chunk size and for
+    /// each way to split the bytes into feeds. The transactions have each
+    /// type of row op.
+    /// Why this matters: the decoder parses the ops of an encrypted frame
+    /// and of a frame that is not encrypted with different code. The two
+    /// parsers must agree, or recovery would depend on the encryption.
+    #[quickcheck]
+    fn prop_plain_and_encrypted_logs_decode_to_the_same_ops(
+        txs: Vec<PropTx>,
+        chunk_size: u8,
+        feed_sizes: Vec<u16>,
+    ) {
+        let txs = prop_txs(txs);
+        let chunk_size = [64, 2 * 1024, 64 * 1024][chunk_size as usize % 3];
+        let encryption = (test_enc_ctx(), chunk_size);
+        let mut feed_sizes = feed_sizes.into_iter().cycle();
+        let mut decode = |encryption: Option<&TestEncryption>| {
+            let log = write_mixed_prop_log(&txs, encryption);
+            let whole = decode_log_without_io(&log, encryption, || usize::MAX);
+            assert_eq!(whole.error, None);
+            assert_eq!(whole.last_valid_offset, log.len());
+            let in_pieces = decode_log_without_io(&log, encryption, || {
+                feed_sizes.next().map_or(1, |size| (size as usize).max(1))
+            });
+            assert_eq!(in_pieces, whole, "the feed sizes changed the result");
+            whole.frames
+        };
+        let plain = decode(None);
+        let encrypted = decode(Some(&encryption));
+        assert_eq!(plain, encrypted);
+        let op_counts = |frames: &[Vec<ParsedOp>]| frames.iter().map(Vec::len).collect::<Vec<_>>();
+        assert_eq!(
+            op_counts(&plain),
+            txs.iter().map(Vec::len).collect::<Vec<_>>()
+        );
     }
 
     /// Checks one generated log. See the two properties below.
