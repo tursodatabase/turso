@@ -1973,6 +1973,25 @@ impl Schema {
         Ok(())
     }
 
+    /// Each virtual table of the schema, with its normalized name.
+    pub(crate) fn virtual_tables(&self) -> impl Iterator<Item = (&Arc<str>, &Arc<VirtualTable>)> {
+        self.namespaces
+            .values()
+            .flat_map(|namespace| namespace.tables.iter())
+            .filter_map(|(name, table)| match table.as_ref() {
+                Table::Virtual(vtab) => Some((name, vtab)),
+                _ => None,
+            })
+    }
+
+    /// Drops the table object of the connection `owner` for each virtual
+    /// table, so the next use connects the table again.
+    pub(crate) fn disconnect_virtual_tables(&self, owner: u64) {
+        for (_, vtab) in self.virtual_tables() {
+            vtab.disconnect(owner);
+        }
+    }
+
     pub fn get_table(&self, namespace: NamespaceId, name: &str) -> Option<Arc<Table>> {
         let name = self.normalize_table_lookup_name(name);
         self.namespace(namespace).tables.get(&*name).cloned()
@@ -4541,6 +4560,7 @@ impl TryClone for VirtualTable {
             is_droppable: self.is_droppable,
             innocuous: self.innocuous,
             ident_rules: self.ident_rules,
+            connector: self.connector.clone(),
         })
     }
 }

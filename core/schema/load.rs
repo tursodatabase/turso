@@ -1,7 +1,7 @@
 //! Reading a schema from the database file: a list of steps, and one driver
 //! that runs the statements of each step.
 
-use crate::connection::Connection;
+use crate::connection::{Connection, SymbolTable};
 use crate::namespace::NamespaceId;
 use crate::schema::{
     Schema, SchemaRowsPart, Sequence, SequencesByNamespace, StoredBindFailure,
@@ -284,14 +284,20 @@ pub(crate) fn load_steps(conn: &Arc<Connection>, steps_for: StepsFor) -> Vec<Box
 pub(crate) struct SchemaRows {
     conn: Arc<Connection>,
     part: SchemaRowsPart,
+    /// The symbols that the rows load with: those of the connection, with
+    /// the virtual tables of the schema that the load replaces.
+    syms: SymbolTable,
     queried: bool,
 }
 
 impl SchemaRows {
+    /// Call it before the load replaces the schema of `conn`.
     pub(crate) fn new(conn: Arc<Connection>, part: SchemaRowsPart) -> Self {
+        let syms = conn.syms.read().with_virtual_tables_of(&conn.schema.read());
         Self {
             conn,
             part,
+            syms,
             queried: false,
         }
     }
@@ -332,7 +338,7 @@ impl LoadStep for SchemaRows {
             table_name,
             root_page,
             sql,
-            &self.conn.syms.read(),
+            &self.syms,
             unbuilt,
             &attached_database_id,
             self.conn.db.dialect().as_ref(),

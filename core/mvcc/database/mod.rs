@@ -7504,6 +7504,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             {
                 // Connection made schema changes during tx and rolled back -> revert connection-local schema.
                 *connection.schema.write() = connection.db.clone_schema();
+                // SQLite loads the schema again after such a rollback, which
+                // connects each virtual table again.
+                connection
+                    .schema
+                    .read()
+                    .disconnect_virtual_tables(connection.vtab_owner_id);
                 connection.bump_prepare_context_generation();
             }
         }

@@ -2240,6 +2240,10 @@ pub(super) fn translate_create_virtual_table(
         where_clause: Some(parse_schema_where_clause),
         trigger_target_database_id: None,
     });
+    program.emit_insn(Insn::VCreate {
+        table_name,
+        db: crate::MAIN_DB_ID,
+    });
 
     Ok(())
 }

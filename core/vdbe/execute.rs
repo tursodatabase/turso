@@ -1529,11 +1529,39 @@ pub(super) fn op_vopen(
             "the slot of cursor id {cursor_id} belongs to one virtual table in a program"
         ),
         _ => {
-            let cursor =
-                virtual_table.open(connection.clone(), || state.times_of_statement(connection))?;
+            // The cursor reads the table object of this connection. It keeps
+            // the id of the table of the statement, for the check above.
+            let cursor = virtual_table.connected(connection)?.open_for(
+                connection.clone(),
+                virtual_table.id(),
+                || state.times_of_statement(connection),
+            )?;
             state.cursors[*cursor_id].replace(Cursor::Virtual(Box::new(cursor)));
         }
     }
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_vcreate(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(VCreate { db, table_name }, insn);
+    let vtab = connection
+        .with_schema(*db, |schema| {
+            schema
+                .get_table(NamespaceId::ROOT, table_name)
+                .and_then(|table| table.virtual_table())
+        })
+        .expect("the ParseSchema before VCreate loads the new virtual table");
+    // The connection keeps this object until the table changes or the
+    // connection closes. So a later statement of this connection, such as
+    // DROP TABLE, works also when the module can no longer connect the table.
+    vtab.connected(connection)?;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -1686,7 +1714,9 @@ pub(super) fn op_vupdate(
             unreachable!("sqlite_dbpage writes require cli_only feature");
         }
     } else {
-        virtual_table.update(&argv, &mut state.extension_state)
+        virtual_table
+            .connected(connection)?
+            .update(&argv, &mut state.extension_state)
     };
     // Like SQLite's OP_VUpdate, an INSERT (argv[0] is NULL) sets
     // last_insert_rowid() to the rowid the module returns, and every write
@@ -1750,8 +1780,7 @@ pub(super) fn op_vdestroy(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(VDestroy { db, table_name }, insn);
-    // The table object is in the schema until the DROP removes its row, as
-    // the schema load made it.
+    // The table is in the schema until the DROP removes its row.
     let vtab = connection.with_schema(*db, |schema| {
         schema
             .get_table(NamespaceId::ROOT, table_name)
@@ -1764,7 +1793,17 @@ pub(super) fn op_vdestroy(
         ))
         .into());
     };
-    vtab.destroy()?;
+    let object = vtab.connected(connection)?;
+    let destroyed = object.destroy();
+    // The module frees the object in xDestroy, also when xDestroy fails, so
+    // nothing may use the object again: COMMIT and ROLLBACK skip it, and the
+    // next use connects again. Like the separate schemas of SQLite's
+    // connections, other connections keep their objects.
+    if let Some(txns) = connection.vtab_txn_states.write().as_deref_mut() {
+        txns.remove(&object.id());
+    }
+    vtab.disconnect(connection.vtab_owner_id);
+    destroyed?;
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -1781,6 +1820,7 @@ pub(super) fn op_vbegin(
     let (_, CursorType::VirtualTable(vtab)) = &program.cursor_ref[*cursor_id] else {
         panic!("VBegin on non-virtual table cursor");
     };
+    let vtab = vtab.connected(connection)?;
     let mut states = connection.vtab_txn_states.write();
     // Begin only once per table object in a transaction. The map keeps the
     // object, so COMMIT and ROLLBACK reach it even if a later schema load
@@ -1799,7 +1839,7 @@ pub(super) fn op_vrename(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    _connection: &Arc<Connection>,
+    connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
@@ -1813,7 +1853,7 @@ pub(super) fn op_vrename(
     let (_, CursorType::VirtualTable(vtab)) = &program.cursor_ref[*cursor_id] else {
         panic!("VRename on non-virtual table cursor");
     };
-    vtab.rename(&name)?;
+    vtab.connected(connection)?.rename(&name)?;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -5160,14 +5200,44 @@ pub(super) fn op_savepoint(
             // consistent across tables / indexes / sequences without any
             // I/O.
             if let Some(info) = frame_info {
+                // SQLite loads the schema again here when the transaction
+                // changed it, and the load connects each virtual table again.
+                // If the main schema did not change after the savepoint, the
+                // connection already has the schema of the savepoint. Then
+                // the objects of the connection stay, with the rows that a
+                // module keeps in them.
+                let main_schema_changed =
+                    !Arc::ptr_eq(&*conn.schema.read(), &info.main_schema_snapshot);
                 *conn.schema.write() = info.main_schema_snapshot;
+                if main_schema_changed {
+                    conn.schema
+                        .read()
+                        .disconnect_virtual_tables(conn.vtab_owner_id);
+                }
                 if let Some(temp_db) = conn.temp.database.read().as_ref() {
                     match info.temp_schema_snapshot {
                         Some(snap) => *temp_db.db.schema.lock() = snap,
                         None => *temp_db.db.schema.lock() = conn.empty_temp_schema(),
                     }
                 }
+                // The same holds for the schema of each attached database. A
+                // change after the savepoint copied the schema of the
+                // savepoint, or made the first copy of the transaction.
+                let changed_attached: Vec<usize> = conn
+                    .database_schemas()
+                    .read()
+                    .iter()
+                    .filter(|(id, schema)| {
+                        info.staged_schema_snapshot
+                            .get(id)
+                            .is_none_or(|snapshot| !Arc::ptr_eq(snapshot, schema))
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
                 *conn.database_schemas().write() = info.staged_schema_snapshot;
+                for database_id in changed_attached {
+                    conn.disconnect_attached_virtual_tables(database_id);
+                }
                 conn.bump_prepare_context_generation();
                 if let (Some(hooks), Some(memo)) = (conn.hooks(), &info.hooks_memo) {
                     hooks.rolled_back_to_savepoint(&conn, memo);
@@ -14794,6 +14864,17 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                             }
                         }
                     }
+                    // A load of all rows finds the module of each virtual table of the
+                    // old schema, which the connection uses also without its own module,
+                    // and keeps a table that its module refuses to connect again.
+                    let reload_syms = fresh.is_some().then(|| {
+                        // SQLite connects each virtual table again when it loads the
+                        // schema. So the connection drops its table objects, also
+                        // the objects of a table that the load keeps.
+                        schema.disconnect_virtual_tables(conn.vtab_owner_id);
+                        syms.with_virtual_tables_of(schema)
+                    });
+                    let syms: &crate::SymbolTable = reload_syms.as_ref().unwrap_or(&syms);
                     // The rows go into a new schema, which replaces the old one only
                     // when every row loads. If a row fails, the statement fails and
                     // the old schema stays, as it matches the rows after the rollback.
@@ -14816,7 +14897,7 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                             &row.tbl_name,
                             row.root_page,
                             row.sql.as_deref(),
-                            &syms,
+                            syms,
                             &mut unbuilt,
                             &attached_resolver,
                             dialect.as_ref(),
@@ -14843,7 +14924,7 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                     }
                     target.populate_views_then_indices(
                         &dialect,
-                        &syms,
+                        syms,
                         unbuilt,
                         has_mv_store,
                         Some(crate::schema::StoredBindFailure::OfStatement),
