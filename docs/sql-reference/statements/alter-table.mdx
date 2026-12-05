@@ -302,7 +302,7 @@ These forms fail with SQLSTATE `0A000` (feature not supported):
 - `NOT VALID`, `USING INDEX`, and the constraint options that `CREATE TABLE` does not support either, such as `DEFERRABLE`
 - A `UNIQUE` constraint on the columns of another `UNIQUE` or `PRIMARY KEY` constraint of the table
 - A `FOREIGN KEY` constraint that names the columns of a `UNIQUE` constraint in another order than the constraint, as in `CREATE TABLE`
-- A `CHECK` constraint whose expression is a string constant that is a boolean, such as `CHECK ('t')`. Write `true` or `false` instead.
+- A `CHECK` constraint whose expression, or an argument of `NOT`, `AND` or `OR` in it, is a string constant that is a boolean, such as `CHECK ('t')`. Write `true` or `false` instead.
 
 `DROP CONSTRAINT` is not supported.
 

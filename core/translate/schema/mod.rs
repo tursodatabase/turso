@@ -36,8 +36,8 @@ use crate::translate::catalog::CatalogContext;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::{prepare_cdc_if_necessary, Resolver};
 use crate::translate::expr::expr_type::{
-    dialect_cast_source, first_and_third_arguments, iif_values, query_column_type, BuiltinType,
-    ExprType,
+    dialect_cast_source, first_and_third_arguments, iif_values, query_column_type,
+    without_wrappers, BuiltinType, ExprType,
 };
 use crate::translate::expr::{
     bind_self_reference, takes_input_of_type, walk_expr, SelfReference, WalkControl,
@@ -1055,8 +1055,9 @@ fn key_column_positions<'a>(
 }
 
 /// Asks the dialect whether `expr`, the expression of a CHECK constraint of
-/// `table`, has a type that a condition can have. `bound` is `expr` bound to
-/// the table, so that each column it reads has the column's type.
+/// `table`, has a type that a condition can have. It also asks this for each
+/// argument of NOT, AND and OR in `expr`. `bound` is `expr` bound to the table,
+/// so that each column it reads has the column's type.
 pub(crate) fn check_check_constraint_type(
     expr: &ast::Expr,
     bound: &ast::Expr,
@@ -1067,28 +1068,68 @@ pub(crate) fn check_check_constraint_type(
     let Some(condition_type) = schema.type_of_conditions() else {
         return Ok(());
     };
-    let source = || {
-        match crate::translate::index::expression_type(
-            bound,
-            table,
-            schema,
-            resolver.symbol_table,
-            resolver.dialect.as_ref(),
-        ) {
-            // Like a string literal, a NULL gets its type from its context.
-            ExprType::Null => CastSource::Untyped,
-            ty => dialect_cast_source(ty, schema),
-        }
-    };
     let condition_type = TypeRef {
         identity: TypeIdentity::Registered(Arc::clone(condition_type)),
         array_dimensions: 0,
         modifiers: Vec::new(),
     };
-    resolver
-        .dialect
-        .checks()
-        .check_condition_type("CHECK", expr, &source, &condition_type)
+    // `bound` is `condition` bound to the table.
+    let check = |construct: &str, condition: &ast::Expr, bound: &ast::Expr| {
+        let source = || {
+            match crate::translate::index::expression_type(
+                bound,
+                table,
+                schema,
+                resolver.symbol_table,
+                resolver.dialect.as_ref(),
+            ) {
+                // Like a string literal, a NULL gets its type from its context.
+                ExprType::Null => CastSource::Untyped,
+                ty => dialect_cast_source(ty, schema),
+            }
+        };
+        resolver.dialect.checks().check_condition_type(
+            construct,
+            condition,
+            &source,
+            &condition_type,
+        )
+    };
+    // PostgreSQL checks the arguments before the whole expression.
+    check_argument_types(bound, &|construct, argument| {
+        check(construct, argument, argument)
+    })?;
+    check("CHECK", expr, bound)
+}
+
+/// Calls `check` for each argument of NOT, AND and OR in `expr`, with the name
+/// of the operator. The order is the order of PostgreSQL:
+/// - The arguments of an inner operator come before the inner operator, which
+///   is an argument of the outer operator.
+/// - The arguments of one operator come from left to right.
+fn check_argument_types(
+    expr: &ast::Expr,
+    check: &dyn Fn(&str, &ast::Expr) -> Result<()>,
+) -> Result<()> {
+    match without_wrappers(expr) {
+        ast::Expr::Unary(ast::UnaryOperator::Not, argument) => {
+            check_argument_types(argument, check)?;
+            check("NOT", without_wrappers(argument))
+        }
+        ast::Expr::Binary(left, operator @ (ast::Operator::And | ast::Operator::Or), right) => {
+            let name = if *operator == ast::Operator::And {
+                "AND"
+            } else {
+                "OR"
+            };
+            for argument in [left, right] {
+                check_argument_types(argument, check)?;
+                check(name, without_wrappers(argument))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Refuses a column type that a table cannot have. CREATE TABLE, ADD COLUMN

@@ -85,10 +85,11 @@ pub trait DialectChecks {
         problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
     ) -> Result<()>;
 
-    /// Fails when `condition` cannot be the condition of `construct`, such
-    /// as CHECK, because of its type. `source` gives the type of `condition`.
-    /// `condition_type` is the type of conditions of the schema (see
-    /// `Schema::type_of_conditions`).
+    /// Fails when `condition` cannot be the condition of `construct`, such as
+    /// CHECK, because of its type. `condition` can also be an argument of
+    /// `construct`, such as NOT, AND or OR. `source` gives the type of
+    /// `condition`. `condition_type` is the type of conditions of the schema
+    /// (see `Schema::type_of_conditions`).
     ///
     /// SQLite takes a value of any type as a condition.
     fn check_condition_type(
