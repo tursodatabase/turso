@@ -619,7 +619,7 @@ pub fn translate_insert(
 
     // The row is now in the registers of `insertion`, as the source gave it. The rest follows
     // the order of sqlite3Insert:
-    //   1. BEFORE triggers, which see a converted copy of the row
+    //   1. BEFORE triggers, which see the row converted to the column types
     //   2. rowid: NewRowid or MustBeInt
     //   3. NOT NULL, conversion to the column types, generated columns
     //   4. CHECK, uniqueness, foreign keys
@@ -634,14 +634,28 @@ pub fn translate_insert(
         connection,
     );
     let has_before_triggers = !relevant_before_triggers.is_empty();
+    let value_sources = match ctx.table.is_strict {
+        true => insert_value_sources(&insertion, &ctx.value_sources, resolver),
+        false => Vec::new(),
+    };
     if has_before_triggers {
-        let new_registers = emit_new_row_for_before_triggers(
+        let new_key_reg =
+            emit_new_rowid_for_before_triggers(program, &insertion, has_user_provided_rowid);
+        // SQLite gives the BEFORE triggers a converted copy of the row. Here the triggers read
+        // the registers of the row itself, so the row is converted here, after the check of the
+        // rowid as in SQLite, and step 3 does not convert it again. Without BEFORE triggers,
+        // step 3 converts it after the first NOT NULL checks.
+        emit_input_conversion(
             program,
             resolver,
-            &insertion,
-            &btree_table,
-            has_user_provided_rowid,
+            ctx.table,
+            insertion.first_col_register(),
+            &ctx.table.column_layout()?,
+            StatementValues::of_insert(program),
+            &value_sources,
         )?;
+        let new_registers =
+            emit_row_for_before_triggers(program, resolver, &insertion, &btree_table, new_key_reg)?;
         // Determine the conflict resolution to propagate to triggers:
         // 1. If there's already an override from UPSERT DO UPDATE context, use it (forces ABORT)
         // 2. If the INSERT uses an explicit ON CONFLICT clause, propagate it to
@@ -754,9 +768,10 @@ pub fn translate_insert(
     //    3. check that `b` isn't null (the NOT NULL constraint)
     //
     // SQLite checks NOT NULL before the STRICT types, unless the table has generated columns:
-    // then the row is type checked first, before computing the generated columns. Columns with
-    // a custom type are always checked for NOT NULL after encoding, because their NOT NULL
-    // check looks at the decoded value.
+    // then the row is type checked first, before computing the generated columns. With BEFORE
+    // triggers, the row was converted before the triggers, so NOT NULL comes after the
+    // conversion too, as in SQLite. Columns with a custom type are always checked for NOT NULL
+    // after encoding, because their NOT NULL check looks at the decoded value.
     //TODO building the type-check table is expensive, we should cache it somehow.
     let maybe_type_check_table = ctx
         .table
@@ -768,25 +783,24 @@ pub fn translate_insert(
             .column_has_custom_type(column, ctx.table.is_strict)
     };
     let types_checked_first = insertion.has_generated_columns()
+        || has_before_triggers
         || resolver.catalog.dialect.converts_values_before_not_null();
     if !types_checked_first {
         emit_notnulls(program, &ctx, &insertion, resolver, false, |column| {
             !column.is_generated() && !has_custom_type(column)
         })?;
     }
-    let value_sources = match ctx.table.is_strict {
-        true => insert_value_sources(&insertion, &ctx.value_sources, resolver),
-        false => Vec::new(),
-    };
-    emit_input_conversion(
-        program,
-        resolver,
-        ctx.table,
-        insertion.first_col_register(),
-        &ctx.table.column_layout()?,
-        StatementValues::of_insert(program),
-        &value_sources,
-    )?;
+    if !has_before_triggers {
+        emit_input_conversion(
+            program,
+            resolver,
+            ctx.table,
+            insertion.first_col_register(),
+            &ctx.table.column_layout()?,
+            StatementValues::of_insert(program),
+            &value_sources,
+        )?;
+    }
     if let Some(type_check_table) = &maybe_type_check_table {
         if !program.flags.writes_stored_values() {
             // Encode values for columns with custom types.
@@ -1159,19 +1173,15 @@ pub fn translate_insert(
     Ok(())
 }
 
-/// Builds the row that BEFORE INSERT triggers see as NEW, in registers of its own, and returns
-/// the register of each column followed by the register of the rowid.
-fn emit_new_row_for_before_triggers(
+/// The register that holds the rowid of NEW for the BEFORE INSERT triggers. The statement makes
+/// the rowid after the triggers, so until then SQLite shows -1, or the rowid that the statement
+/// gives, as an integer.
+fn emit_new_rowid_for_before_triggers(
     program: &mut ProgramBuilder,
-    resolver: &Resolver,
     insertion: &Insertion,
-    table: &Arc<BTreeTable>,
     has_user_provided_rowid: bool,
-) -> Result<Vec<usize>> {
-    let column_count = insertion.col_mappings.len();
-    let new_key_reg = program.alloc_registers(column_count + 1);
-    let new_first_col_reg = new_key_reg + 1;
-
+) -> usize {
+    let new_key_reg = program.alloc_register();
     if has_user_provided_rowid {
         program.emit_insn(Insn::Copy {
             src_reg: insertion.key_register(),
@@ -1193,28 +1203,25 @@ fn emit_new_row_for_before_triggers(
             target_pc: None,
         });
     } else {
-        // The rowid is not generated yet. SQLite shows -1 to the trigger.
         program.emit_insn(Insn::Integer {
             value: -1,
             dest: new_key_reg,
         });
     }
+    new_key_reg
+}
 
-    program.emit_insn(Insn::Copy {
-        src_reg: insertion.first_col_register(),
-        dst_reg: new_first_col_reg,
-        extra_amount: insertion.num_non_virtual_cols - 1,
-    });
-    emit_input_conversion(
-        program,
-        resolver,
-        table,
-        new_first_col_reg,
-        &table.column_layout()?,
-        StatementValues::of_insert(program),
-        &[],
-    )?;
-
+/// Computes the generated columns of the converted row for the BEFORE INSERT triggers, which
+/// read the registers of the row itself as NEW, and returns the register of each column of NEW
+/// followed by `new_key_reg`, the register of its rowid.
+fn emit_row_for_before_triggers(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    insertion: &Insertion,
+    table: &Arc<BTreeTable>,
+    new_key_reg: usize,
+) -> Result<Vec<usize>> {
+    // NEW reads the rowid alias column as the rowid.
     let new_registers: Vec<usize> = insertion
         .col_mappings
         .iter()
@@ -1222,7 +1229,7 @@ fn emit_new_row_for_before_triggers(
             if mapping.column.is_rowid_alias() {
                 new_key_reg
             } else {
-                new_first_col_reg + (mapping.register - insertion.first_col_register())
+                mapping.register
             }
         })
         .collect();
