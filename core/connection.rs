@@ -4553,6 +4553,14 @@ impl Connection {
         if self.db.opts.enable_multiprocess_wal {
             return Err(encryption_pragma_refused("multiprocess WAL is enabled"));
         }
+        // The PRAGMAs write nothing, but they decide how each later write of
+        // each connection is encrypted.
+        if self.db.is_readonly() {
+            return Err(encryption_pragma_refused("the database is read-only"));
+        }
+        if self.is_query_only() {
+            return Err(encryption_pragma_refused("PRAGMA query_only is on"));
+        }
         if !self.get_auto_commit() || self.get_tx_state() != TransactionState::None {
             return Err(encryption_pragma_refused("a transaction is open"));
         }
