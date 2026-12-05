@@ -141,11 +141,17 @@ test concat-blob-returns-text {
     SELECT typeof(x'41' || x'42'), quote(x'41' || x'42');
     SELECT typeof(x'01' || x'02'), hex(x'01' || x'02');
     SELECT typeof(x'' || x''), quote(x'' || x'');
+    SELECT typeof(x'E282' || x'AC'), hex(x'E282' || x'AC'), x'E282' || x'AC';
+    SELECT typeof(x'c3' || x'a9'), hex(x'c3' || x'a9'), x'c3' || x'a9';
+    SELECT hex(x'c3' || x'a9ff'), hex(x'ff' || x'fe');
 }
 expect {
     text|'AB'
     text|0102
     text|''
+    text|E282AC|€
+    text|C3A9|é
+    C3A9FF|FFFE
 }
 
 test concat-multibyte-text {
