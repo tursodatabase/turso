@@ -31,6 +31,13 @@ setup columns_of_many_types {
     INSERT INTO f VALUES (1, true, 'ok', 'ok', 1, true, '{1}');
 }
 
+setup generated_key {
+    CREATE TABLE p (id int PRIMARY KEY);
+    INSERT INTO p VALUES (10), (20);
+    CREATE TABLE w (id int PRIMARY KEY, a int, g int GENERATED ALWAYS AS (a * 10) STORED);
+    INSERT INTO w (id, a) VALUES (1, 1), (2, 2);
+}
+
 @setup items
 test add-unique-with-a-name {
     ALTER TABLE items ADD CONSTRAINT items_code_uniq UNIQUE (code);
@@ -740,6 +747,39 @@ test add-foreign-key-over-rows-with-a-parent-or-a-null-key {
 }
 expect {
     2
+}
+
+# A foreign key action cannot write to a generated column, as in CREATE
+# TABLE. PostgreSQL checks ON UPDATE first.
+@setup generated_key
+test add-foreign-key-of-a-generated-column-with-on-delete-set-null {
+    ALTER TABLE w ADD FOREIGN KEY (g) REFERENCES p ON DELETE SET NULL;
+}
+@sqlstate 42601
+expect error {invalid ON DELETE action for foreign key constraint containing generated column}
+
+@setup generated_key
+test add-foreign-key-of-a-generated-column-with-on-delete-set-default {
+    ALTER TABLE w ADD FOREIGN KEY (g) REFERENCES p ON DELETE SET DEFAULT;
+}
+@sqlstate 42601
+expect error {invalid ON DELETE action for foreign key constraint containing generated column}
+
+@setup generated_key
+test add-foreign-key-of-a-generated-column-with-on-update-cascade {
+    ALTER TABLE w ADD FOREIGN KEY (g) REFERENCES p ON UPDATE CASCADE ON DELETE SET NULL;
+}
+@sqlstate 42601
+expect error {invalid ON UPDATE action for foreign key constraint containing generated column}
+
+@setup generated_key
+test add-foreign-key-of-a-generated-column-with-on-delete-cascade {
+    ALTER TABLE w ADD FOREIGN KEY (g) REFERENCES p ON DELETE CASCADE;
+    SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 'w'::regclass AND contype = 'f';
+}
+expect {
+    w_g_fkey|FOREIGN KEY (g) REFERENCES p(id) ON DELETE CASCADE
 }
 
 test add-constraint-rows-match-create-table {
