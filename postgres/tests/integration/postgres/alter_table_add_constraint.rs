@@ -56,6 +56,26 @@ fn add_unique_on_the_primary_key_column_is_refused_in_mvcc(db: TempDatabase) {
     check_add_unique_on_the_primary_key_column(db, true);
 }
 
+#[turso_macros::test]
+fn unnamed_constraints_keep_free_names_when_prepared_again(db: TempDatabase) {
+    check_names_when_prepared_again(db, false);
+}
+
+#[turso_macros::test]
+fn unnamed_constraints_keep_free_names_when_prepared_again_in_mvcc(db: TempDatabase) {
+    check_names_when_prepared_again(db, true);
+}
+
+#[turso_macros::test]
+fn second_run_of_a_prepared_add_constraint_adds_no_second_name(db: TempDatabase) {
+    check_second_run_of_a_prepared_add_constraint(db, false);
+}
+
+#[turso_macros::test]
+fn second_run_of_a_prepared_add_constraint_adds_no_second_name_in_mvcc(db: TempDatabase) {
+    check_second_run_of_a_prepared_add_constraint(db, true);
+}
+
 fn check_added_constraints_after_reopen(db: TempDatabase, mvcc: bool) {
     // GIVEN: `pets` with a UNIQUE constraint from CREATE TABLE, and two
     // UNIQUE constraints, a foreign key and a CHECK constraint that ALTER
@@ -299,6 +319,97 @@ fn check_add_unique_on_the_primary_key_column(db: TempDatabase, mvcc: bool) {
         "r_pkey"
     );
     assert_eq!(rows(&conn, "SELECT id, a FROM r"), "1|1");
+    assert_eq!(integrity_check(&conn), ["ok"]);
+}
+
+fn check_names_when_prepared_again(db: TempDatabase, mvcc: bool) {
+    // GIVEN: `t` with a CHECK and a FOREIGN KEY that have the default names
+    // `t_a_check` and `t_a_fkey`, and an index `t_b_key` of another table.
+    let conn = connect(&db, mvcc);
+    let other = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE p (id int PRIMARY KEY)",
+        "CREATE TABLE t (a int, b int)",
+        "CREATE TABLE other_t (x int)",
+        "CREATE INDEX t_b_key ON other_t (x)",
+        "ALTER TABLE t ADD CHECK (a > 0)",
+        "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES p",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+
+    // WHEN: each statement below is prepared, then another connection changes
+    // the schema, so that the statement is prepared again before it runs.
+    let statements = [
+        "ALTER TABLE t ADD CHECK (a > 1)",
+        "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES p",
+        "ALTER TABLE t ADD UNIQUE (b)",
+    ];
+    for (number, sql) in statements.into_iter().enumerate() {
+        let mut stmt = conn.prepare(sql).unwrap();
+        other
+            .execute(format!("CREATE TABLE z{number} (k int)"))
+            .unwrap();
+        stmt.run_ignore_rows().unwrap();
+        assert_eq!(
+            stmt.stmt_status(turso_core::StatementStatusCounter::Reprepare),
+            1,
+            "{sql}"
+        );
+    }
+
+    // THEN: each new constraint has the name that PostgreSQL gives it, which
+    // no constraint of the table and no relation of the schema has.
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass ORDER BY conname"
+        ),
+        "t_a_check ; t_a_check1 ; t_a_fkey ; t_a_fkey1 ; t_b_key1"
+    );
+}
+
+fn check_second_run_of_a_prepared_add_constraint(db: TempDatabase, mvcc: bool) {
+    // GIVEN: a table `t`, and two prepared statements that add a CHECK
+    // constraint to it. One gives the name `c`, and one gives no name.
+    let conn = connect(&db, mvcc);
+    conn.execute("CREATE TABLE t (a int)").unwrap();
+    let mut named = conn
+        .prepare("ALTER TABLE t ADD CONSTRAINT c CHECK (a > 0)")
+        .unwrap();
+    let mut unnamed = conn.prepare("ALTER TABLE t ADD CHECK (a > 1)").unwrap();
+
+    // WHEN: each statement runs two times. A run changes the schema, so the
+    // next run prepares the statement again from its text.
+    named.run_ignore_rows().unwrap();
+    named.reset().unwrap();
+    let named_error = named.run_ignore_rows().unwrap_err();
+    unnamed.run_ignore_rows().unwrap();
+    unnamed.reset().unwrap();
+    let unnamed_error = unnamed.run_ignore_rows().unwrap_err();
+
+    // THEN: the second run of each statement fails, because the first run
+    // used the name, and `t` has no two constraints with the same name.
+    // PostgreSQL gives the same error for `c`. For the constraint without a
+    // name, it chooses the next free name, `t_a_check1`, but here the text
+    // of the statement names the constraint after the first prepare.
+    assert_eq!(named_error.sqlstate, "42710");
+    assert_eq!(
+        named_error.message,
+        r#"constraint "c" for relation "t" already exists"#
+    );
+    assert_eq!(unnamed_error.sqlstate, "42710");
+    assert_eq!(
+        unnamed_error.message,
+        r#"constraint "t_a_check" for relation "t" already exists"#
+    );
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass ORDER BY conname"
+        ),
+        "c ; t_a_check"
+    );
     assert_eq!(integrity_check(&conn), ["ok"]);
 }
 
