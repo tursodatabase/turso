@@ -430,6 +430,7 @@ pub struct Connection {
     /// When the explicit transaction started. Valid only while autocommit is
     /// off; see `start_explicit_transaction`.
     pub(super) explicit_transaction_start: RwLock<Option<WallClockInstant>>,
+    pub(super) explicit_transaction_generation: AtomicU64,
     /// The times of the client command being executed, set by a server that
     /// receives commands. See `Connection::set_command_times`.
     pub(super) command_times: RwLock<Option<crate::dialect::StatementTimes>>,
@@ -2723,6 +2724,13 @@ impl Connection {
         self.auto_commit.load(Ordering::SeqCst)
     }
 
+    /// Identifies the last explicit transaction started on this connection.
+    /// Each BEGIN or outermost SAVEPOINT starts a new generation, even if the
+    /// host gives consecutive transactions the same start time.
+    pub fn explicit_transaction_generation(&self) -> u64 {
+        self.explicit_transaction_generation.load(Ordering::SeqCst)
+    }
+
     /// Sets the times of the client command that is about to run, or clears
     /// them with `None`. While set, every statement of the command reports
     /// `times.statement` as its start, and a statement in autocommit mode
@@ -2750,6 +2758,8 @@ impl Connection {
     pub(crate) fn start_explicit_transaction(&self, now: WallClockInstant) {
         let start = self.command_times().map_or(now, |times| times.transaction);
         *self.explicit_transaction_start.write() = Some(start);
+        self.explicit_transaction_generation
+            .fetch_add(1, Ordering::SeqCst);
         self.auto_commit.store(false, Ordering::SeqCst);
     }
 
