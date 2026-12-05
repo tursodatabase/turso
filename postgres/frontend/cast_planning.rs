@@ -248,16 +248,16 @@ pub(crate) fn check_column_default(
 }
 
 /// Fails as PostgreSQL does when `condition`, the condition of `construct`
-/// such as CHECK, has a type with no assignment cast to `boolean`, the type
-/// of conditions.
+/// such as CHECK, or an argument of `construct` such as NOT, has a type with
+/// no assignment cast to `boolean`, the type of conditions.
 pub(crate) fn check_condition_type(
     construct: &str,
     condition: &ast::Expr,
     source: &dyn Fn() -> CastSource,
     boolean: &TypeRef,
 ) -> Result<()> {
-    // A NULL or a string constant that is the whole condition has no type of
-    // its own, so PostgreSQL reads it as a boolean.
+    // A NULL or a string constant has no type of its own, so PostgreSQL reads
+    // it as a boolean.
     match condition {
         ast::Expr::Literal(ast::Literal::Null) => return Ok(()),
         ast::Expr::Literal(ast::Literal::String(quoted)) => {
@@ -289,17 +289,17 @@ pub(crate) fn check_condition_type(
     ))
 }
 
-/// Fails for the string constant `quoted` that is the whole condition of
-/// `construct`. PostgreSQL reads the constant with the input of boolean, so
-/// text that is not a boolean fails as that input fails.
+/// Fails for the string constant `quoted` that is the condition of
+/// `construct`, or an argument of it. PostgreSQL reads the constant with the
+/// input of boolean, so text that is not a boolean fails as that input fails.
 fn check_condition_constant(construct: &str, quoted: &str) -> Result<()> {
     let text = crate::deparse::unquote(quoted).expect("a string literal is quoted");
     let read = crate::pg_type::type_input(Bool.oid()).expect("boolean has an INPUT");
     read(None, &text)?;
-    // FIXME(pg-catalog): PostgreSQL gives a string constant that is a condition the type boolean, so `CHECK ('t')` is true. The engine reads the constant as text, and the text 't' is false to it. An expression tree that carries PostgreSQL types gives the constant its type and removes this error.
+    // FIXME(pg-catalog): PostgreSQL gives a string constant that is a condition, or an argument of NOT, AND or OR, the type boolean, so `CHECK ('t')` is true. The engine reads the constant as text, and the text 't' is false to it. An expression tree that carries PostgreSQL types gives the constant its type and removes this error.
     Err(sqlstate_error_with_hint(
         SQLSTATE_FEATURE_NOT_SUPPORTED,
-        format!("a string constant as the condition of {construct} is not supported"),
+        format!("a string constant as an argument of {construct} is not supported"),
         "Use true or false instead.",
     ))
 }

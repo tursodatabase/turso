@@ -70,7 +70,8 @@ pub trait DialectChecks {
     ) -> Result<()>;
 
     /// Fails when `condition` cannot be the condition of `construct`, such
-    /// as CHECK, because of its type. `source` gives the type of `condition`.
+    /// as CHECK, or an argument of `construct`, such as NOT, AND or OR,
+    /// because of its type. `source` gives the type of `condition`.
     /// `condition_type` is the type of conditions of the schema (see
     /// `Schema::type_of_conditions`).
     ///
