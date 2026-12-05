@@ -3245,6 +3245,63 @@ impl Schema {
             .cloned()
     }
 
+    /// `fresh` with the state of `self` that no schema row holds: the
+    /// sequences, the namespace names, the types, the statistics, the
+    /// dialect's state and the pages that the transaction freed. ALTER TABLE
+    /// then loads every schema row into it, as SQLite does.
+    pub(crate) fn emptied_for_reload(&self, mut fresh: Schema) -> Result<Schema> {
+        // Each field is named here, so that a new field does not compile
+        // until it says whether the reload keeps it or loads it again from
+        // the rows. A field that nobody copies is lost with no error.
+        let Schema {
+            namespaces,
+            #[cfg(feature = "conn_raw_api")]
+                table_names_by_root_page: _, // Built again from the table rows.
+            schema_version,
+            analyze_stats,
+            dropped_root_pages,
+            type_registry,
+            custom_types_enabled: _,    // `fresh` has it from its database.
+            supports_namespaces: _,     // `fresh` has it from the dialect.
+            default_namespaces: _,      // `fresh` has it from the dialect.
+            ident_rules: _,             // `fresh` has it from the dialect.
+            foreign_key_order: _,       // `fresh` has it from the dialect.
+            last_table_schema_order: _, // Built again from the table rows.
+            namespace_names_loaded,
+            pending_views: _, // Built again from the view rows.
+            dialect_schema,
+            enum_ranks: _, // `fresh` shares it with every schema of its database.
+        } = self;
+        fresh.schema_version = *schema_version;
+        fresh.analyze_stats.clone_from(analyze_stats);
+        fresh.dropped_root_pages = dropped_root_pages.try_clone()?;
+        fresh.type_registry = type_registry.try_clone()?;
+        fresh.dialect_schema.clone_from(dialect_schema);
+        fresh.namespace_names_loaded = *namespace_names_loaded;
+        for (id, objects) in namespaces {
+            let NamespaceSchema {
+                name,
+                tables: _, // Built again from the rows. The table-valued functions are copied below.
+                incremental_views: _,
+                views: _,
+                view_order: _,
+                triggers: _,
+                indexes: _,
+                table_to_materialized_views: _,
+                incompatible_views: _,
+                incompatible_materialized_view_roots: _,
+                broken_views: _,
+                sequences: _, // Copied below.
+            } = &**objects;
+            if let Some(name) = name {
+                fresh.name_namespace(*id, name);
+            }
+        }
+        fresh.set_sequences_by_namespace(self.sequences_by_namespace());
+        fresh.copy_table_valued_functions(self);
+        Ok(fresh)
+    }
+
     pub(crate) fn copy_table_valued_functions(&mut self, source: &Schema) {
         let source = source.namespace(NamespaceId::ROOT);
         let objects = self.namespace_mut(NamespaceId::ROOT);
