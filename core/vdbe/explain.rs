@@ -2305,6 +2305,15 @@ pub fn insn_to_row(
                 0,
                 format!("r[{}]=caller_parameter({})", *dest, *index),
             ),
+            Insn::SetParam { index, src } => (
+                "SetParam",
+                usize::from(*index) as i64,
+                *src as i64,
+                0,
+                Value::build_text(""),
+                0,
+                format!("caller_parameter({})=r[{}]", *index, *src),
+            ),
             Insn::ZeroOrNull { rg1, rg2, dest } => (
                 "ZeroOrNull",
                 *rg1 as i64,

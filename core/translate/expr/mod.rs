@@ -127,7 +127,8 @@ pub(crate) use emission::{
 pub use metadata::ConditionMetadata;
 pub(crate) use translator::is_sqlite_cast_to;
 pub use translator::{
-    resolve_expr, translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
+    resolve_expr, translate_expr, translate_expr_copying_constant, translate_expr_no_constant_opt,
+    NoConstantOptReason,
 };
 pub(crate) use utils::column_reference_name;
 pub use utils::{
