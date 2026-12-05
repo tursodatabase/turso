@@ -175,7 +175,7 @@ The default expression can be:
 
 Defines a boolean expression that must evaluate to true (or NULL) for every row in the table. The expression can reference any column in the same row.
 
-In the PostgreSQL frontend, the expression must be `boolean`, as in PostgreSQL: an expression such as a `text` or `integer` column, or a `CASE` of string constants, fails with SQLSTATE `42804`. Each argument of `NOT`, `AND` and `OR` in the expression must be `boolean` too. A string constant that is the whole expression, or an argument of `NOT`, `AND` or `OR`, must be a boolean: `CHECK ('abc')` fails with SQLSTATE `22P02`. A string constant that is a boolean, such as `CHECK ('t')`, is not supported (SQLSTATE `0A000`): write `true` or `false` instead. Some types, such as arrays and enums, are not checked yet.
+In the PostgreSQL frontend, the expression must be `boolean`, as in PostgreSQL: an expression such as a `text`, `integer`, array or enum column, a column of a domain over such a type, or a `CASE` of string constants, fails with SQLSTATE `42804`. Each argument of `NOT`, `AND` and `OR` in the expression must be `boolean` too. A string constant that is the whole expression, or an argument of `NOT`, `AND` or `OR`, must be a boolean: `CHECK ('abc')` fails with SQLSTATE `22P02`. A string constant that is a boolean, such as `CHECK ('t')`, is not supported (SQLSTATE `0A000`): write `true` or `false` instead.
 
 ```sql
 CREATE TABLE employees (

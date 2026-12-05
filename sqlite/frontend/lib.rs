@@ -124,6 +124,7 @@ impl DialectChecks for SqliteDialect {
         _construct: &str,
         _condition: &ast::Expr,
         _source: &dyn Fn() -> CastSource,
+        _domain: &dyn Fn() -> Option<String>,
         _condition_type: &TypeRef,
     ) -> Result<()> {
         Ok(())

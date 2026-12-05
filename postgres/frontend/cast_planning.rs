@@ -250,10 +250,13 @@ pub(crate) fn check_column_default(
 /// Fails as PostgreSQL does when `condition` has a type with no assignment cast
 /// to `boolean`, the type of conditions. `condition` is the condition of
 /// `construct`, such as CHECK, or an argument of `construct`, such as NOT.
+/// `domain` gives the name of the domain that is the type of `condition`, if it
+/// is one.
 pub(crate) fn check_condition_type(
     construct: &str,
     condition: &ast::Expr,
     source: &dyn Fn() -> CastSource,
+    domain: &dyn Fn() -> Option<String>,
     boolean: &TypeRef,
 ) -> Result<()> {
     // A NULL or a string constant has no type of its own, so PostgreSQL reads
@@ -269,24 +272,51 @@ pub(crate) fn check_condition_type(
     let source = source();
     // FIXME(pg-catalog): PostgreSQL gives the type text to a combination of values that have no type, such as a CASE of string constants or `coalesce(NULL, NULL)`. Core gives such a CASE the type text only as the operand of an operator (`dialect_operand_type`). As the source of a cast, such a combination has no type. So this code hand-codes the PostgreSQL rule. An expression tree that carries PostgreSQL types replaces this code.
     let source_type = if matches!(source, CastSource::Untyped) {
-        Text
+        Text.formatted_name()
     } else {
-        let Some(cast) = table_cast(&|| source.clone(), boolean, CastContext::Assignment)? else {
-            return Ok(());
-        };
-        if resolve(cast.source, cast.target, cast.context).is_ok() {
-            return Ok(());
+        match table_cast(&|| source.clone(), boolean, CastContext::Assignment)? {
+            Some(cast) if resolve(cast.source, cast.target, cast.context).is_ok() => {
+                return Ok(());
+            }
+            Some(cast) => cast.source.formatted_name(),
+            None => match type_without_boolean_cast(&source) {
+                Some(name) => name,
+                None => return Ok(()),
+            },
         }
-        cast.source
     };
+    // PostgreSQL names the domain, not the type under it.
+    let source_type = domain().unwrap_or(source_type);
     Err(sqlstate_error(
         SQLSTATE_DATATYPE_MISMATCH,
-        format!(
-            "argument of {construct} must be type boolean, not type {}",
-            source_type.formatted_name()
-        ),
+        format!("argument of {construct} must be type boolean, not type {source_type}"),
         None,
     ))
+}
+
+/// The name of the type that `source` gives, if that type is an array or a type
+/// that CREATE TYPE made. The engine decides the casts of these types, and
+/// PostgreSQL has no cast of them to boolean. Returns None for other types.
+fn type_without_boolean_cast(source: &CastSource) -> Option<String> {
+    let CastSource::Typed(ty) = source else {
+        return None;
+    };
+    // FIXME(pg-catalog): pg_cast has no cast to boolean from an array or an enum. Its casts to boolean are only from integer and jsonb, and both casts are explicit. The engine casts arrays and enums by its own rules, so this code hand-codes that pg_cast has no such row. Array and enum types in pg_type, with their pg_cast rows, let `table_cast` decide these casts.
+    let name = match &ty.identity {
+        TypeIdentity::Registered(type_def) if !type_def.is_builtin => {
+            type_def.display_name().to_string()
+        }
+        _ if ty.array_dimensions > 0 => crate::catalog::pg_type_oid(ty.name())
+            .map_or_else(|| ty.name().to_string(), |oid| format_type(oid, None)),
+        _ => return None,
+    };
+    // PostgreSQL writes one pair of brackets after the name of an array type,
+    // also for an array with two or more dimensions.
+    Some(if ty.array_dimensions > 0 {
+        format!("{name}[]")
+    } else {
+        name
+    })
 }
 
 /// Fails for the string constant `quoted` that is the condition of `construct`,

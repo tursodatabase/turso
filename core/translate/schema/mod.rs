@@ -1076,23 +1076,31 @@ pub(crate) fn check_check_constraint_type(
     };
     // `bound` is `condition` bound to the table.
     let check = |construct: &str, condition: &ast::Expr, bound: &ast::Expr| {
-        let source = || {
-            match crate::translate::index::expression_type(
+        let expr_type = || {
+            crate::translate::index::expression_type(
                 bound,
                 table,
                 schema,
                 resolver.symbol_table,
                 resolver.dialect.as_ref(),
-            ) {
-                // Like a string literal, a NULL gets its type from its context.
-                ExprType::Null => CastSource::Untyped,
-                ty => dialect_cast_source(ty, schema),
+            )
+        };
+        let source = || match expr_type() {
+            // Like a string literal, a NULL gets its type from its context.
+            ExprType::Null => CastSource::Untyped,
+            ty => dialect_cast_source(ty, schema),
+        };
+        let domain = || match expr_type() {
+            ExprType::Custom { type_def, .. } if type_def.is_domain => {
+                Some(type_def.display_name().to_string())
             }
+            _ => None,
         };
         resolver.dialect.checks().check_condition_type(
             construct,
             condition,
             &source,
+            &domain,
             &condition_type,
         )
     };
