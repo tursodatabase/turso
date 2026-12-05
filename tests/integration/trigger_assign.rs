@@ -828,3 +828,60 @@ fn update_trigger_sets_custom_type_column() {
     conn.execute("UPDATE t SET a = 3").unwrap();
     assert_eq!(rows(&conn, "SELECT a, name FROM t"), ["3|'Y2'"]);
 }
+
+/// The DO UPDATE of an upsert reads the row again after the BEFORE UPDATE
+/// triggers, which can change it in the table, and checks the row after
+/// that. The CHECK fails for the row before the trigger. The table stores
+/// the value of a column with a custom type as ENCODE gives it, and the
+/// ENCODE of the full row keeps that value.
+#[test]
+fn upsert_reads_custom_type_column_that_before_trigger_changes() {
+    let db = TempDatabase::builder()
+        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
+        .build();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER, name shout,
+           CHECK (b < 5 OR name = 'Y')) STRICT;
+         INSERT INTO t VALUES (1, 1, 'x');
+         CREATE TRIGGER tr BEFORE UPDATE OF b ON t BEGIN
+           UPDATE t SET name = 'y' WHERE a = NEW.a;
+         END;
+         INSERT INTO t VALUES (1, 2, 'z') ON CONFLICT (a) DO UPDATE SET b = 10;",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT a, b, name FROM t"), ["1|10|'Y'"]);
+}
+
+/// Before the BEFORE UPDATE triggers, the DO UPDATE computes the generated
+/// columns in the form that a read of the row gives, as UPDATE does, so a
+/// trigger reads a generated column of a custom type after its ENCODE. The
+/// test needs a type whose ENCODE changes the value, and only a test dialect
+/// can make one, so this is not a sqltest.
+#[test]
+fn upsert_trigger_reads_encoded_generated_columns() {
+    let db = TempDatabase::builder()
+        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
+        .build();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER,
+           g shout AS ('v' || b) STORED, h shout AS ('w' || b)) STRICT;
+         CREATE TABLE log(g, h);
+         INSERT INTO t(a, b) VALUES (1, 1);
+         CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN
+           INSERT INTO log VALUES (NEW.g, NEW.h);
+         END;
+         UPDATE t SET b = 10;
+         INSERT INTO t(a, b) VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = 20;",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&conn, "SELECT g, h FROM log"),
+        ["'V10'|'W10'", "'V20'|'W20'"]
+    );
+    assert_eq!(
+        rows(&conn, "SELECT a, b, g, h FROM t"),
+        ["1|20|'V20'|'W20'"]
+    );
+}
