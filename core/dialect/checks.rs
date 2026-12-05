@@ -88,8 +88,10 @@ pub trait DialectChecks {
     /// Fails when `condition` cannot be the condition of `construct`, such as
     /// CHECK, because of its type. `condition` can also be an argument of
     /// `construct`, such as NOT, AND or OR. `source` gives the type of
-    /// `condition`. `condition_type` is the type of conditions of the schema
-    /// (see `Schema::type_of_conditions`).
+    /// `condition` without its domains. `domain` gives the name of the domain
+    /// that is the type of `condition`, or None when its type is not a domain.
+    /// `condition_type` is the type of conditions of the schema (see
+    /// `Schema::type_of_conditions`).
     ///
     /// SQLite takes a value of any type as a condition.
     fn check_condition_type(
@@ -97,6 +99,7 @@ pub trait DialectChecks {
         construct: &str,
         condition: &ast::Expr,
         source: &dyn Fn() -> CastSource,
+        domain: &dyn Fn() -> Option<String>,
         condition_type: &TypeRef,
     ) -> Result<()>;
 
