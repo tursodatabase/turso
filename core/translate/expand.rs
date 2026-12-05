@@ -2297,6 +2297,12 @@ fn unknown_table_error(
         );
     }
 
+    // SQLite binds the table names of a view or trigger to the database of
+    // that object, so its error names the database.
+    if let (None, Some(fixed_db)) = (&qualified_name.namespace, resolver.catalog.fixed_database()) {
+        let db_name = resolver.namespace_name(fixed_db).expect("a database name");
+        crate::bail_parse_error!("no such table: {db_name}.{}", qualified_name.name.as_str());
+    }
     crate::bail_parse_error!(
         "no such table: {}",
         crate::util::table_name_for_error(qualified_name)

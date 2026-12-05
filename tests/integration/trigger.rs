@@ -2283,7 +2283,7 @@ fn test_trigger_compile_error_does_not_poison_future_insert_compilation() {
         .execute("INSERT INTO t VALUES (1);")
         .expect_err("single-row insert should fail while trigger references dropped table");
     assert!(
-        err.to_string().contains("no such table: ref"),
+        err.to_string().contains("no such table: main.ref"),
         "expected missing-table error, got: {err}"
     );
 
@@ -2291,7 +2291,7 @@ fn test_trigger_compile_error_does_not_poison_future_insert_compilation() {
         .execute("INSERT INTO t VALUES (2), (3);")
         .expect_err("multi-row insert should still fail instead of skipping the poisoned trigger");
     assert!(
-        err.to_string().contains("no such table: ref"),
+        err.to_string().contains("no such table: main.ref"),
         "expected missing-table error, got: {err}"
     );
 }

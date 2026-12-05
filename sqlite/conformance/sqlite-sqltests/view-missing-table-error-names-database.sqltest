@@ -1,0 +1,15 @@
+@database :memory:
+
+# SQLite binds the table names of a view to the database of the view. When
+# such a table is missing, the error names that database.
+
+@skip-if mvcc "views not supported in MVCC mode"
+test select-from-view-of-dropped-table-names-the-database {
+    CREATE TABLE w (x);
+    CREATE VIEW bad AS SELECT x FROM w;
+    DROP TABLE w;
+    SELECT * FROM bad;
+}
+expect error {
+    no such table: main.w
+}

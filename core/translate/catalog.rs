@@ -201,6 +201,14 @@ impl<'a> CatalogContext<'a> {
         (scope.kind == "view").then(|| (scope.namespace, scope.object_name.clone()))
     }
 
+    /// The database whose view or trigger is being planned, when that object
+    /// binds its table names to its own database, else None.
+    pub(crate) fn fixed_database(&self) -> Option<usize> {
+        let scope = self.database_scope.borrow();
+        let scope = scope.as_ref().filter(|s| s.restricts_db_references())?;
+        Some(scope.namespace.database_id)
+    }
+
     pub fn resolve_function(
         &self,
         func_name: &str,
