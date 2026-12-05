@@ -630,6 +630,25 @@ type SequenceCurrvals = HashMap<(usize, String), i64>;
 /// The virtual tables in the transaction of a connection, by id.
 type VtabTxns = HashMap<u64, Arc<VirtualTable>>;
 
+/// Counts the changes that a connection makes to its schemas in memory.
+#[derive(Default)]
+struct SchemaChangeCounters {
+    /// Changes to the schema of the main database.
+    main: AtomicU64,
+    /// Changes to the schemas of temp and of the attached databases.
+    others: AtomicU64,
+    /// For temp and each attached database, the value of `others` after the
+    /// last change of its schema.
+    last_changes: crate::sync::Mutex<HashMap<usize, u64>>,
+}
+
+/// The values of [`SchemaChangeCounters`] at one time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SchemaChanges {
+    main: u64,
+    others: u64,
+}
+
 /// Database connection handle.
 ///
 /// If you add a setting that affects SQL compilation or execution, make it a
@@ -898,6 +917,9 @@ pub struct Connection {
     /// A boolean setting is a `CompiledFlag`, whose only setter increments the
     /// counter. The setter of a setting of another type must increment it.
     pub(crate) prepare_context_generation: AtomicU64,
+    /// How many times this connection changed its schemas in memory. See
+    /// [`Self::schema_changes`].
+    schema_changes: SchemaChangeCounters,
     /// Per-connection last-returned value for each sequence (for currval()),
     /// by the database and normalized name of the sequence. None until the
     /// first value, because most connections use no sequence.
@@ -1104,6 +1126,7 @@ impl Connection {
             checked_view_call_refused: AtomicBool::new(false),
             checked_view_rename_test_failed: AtomicBool::new(false),
             prepare_context_generation: AtomicU64::new(0),
+            schema_changes: SchemaChangeCounters::default(),
             session_role: role,
             current_role: RwLock::new(role),
             sequence_currvals: RwLock::new(None),
@@ -1428,6 +1451,21 @@ impl Connection {
             }
         }
         self.temp.schema_did_change.store(false, Ordering::Release);
+        self.bump_prepare_context_generation();
+    }
+
+    /// Gives the connection the committed schema of the main database again,
+    /// after a rollback of a transaction that changed the schema.
+    pub(crate) fn install_committed_schema(&self) {
+        *self.schema.write() = self.db.clone_schema();
+        // SQLite loads the schema again after such a rollback, which
+        // connects each virtual table again.
+        self.schema
+            .read()
+            .disconnect_virtual_tables(self.vtab_owner_id);
+        // Programs prepared against the rolled-back schema may use btrees
+        // that no longer exist, and later DDL can bring the schema version
+        // back to the number they were prepared with.
         self.bump_prepare_context_generation();
     }
 
@@ -3633,7 +3671,46 @@ impl Connection {
     pub fn with_schema_mut<T>(&self, f: impl FnOnce(&mut Schema) -> T) -> Result<T> {
         let mut schema_ref = self.schema.write();
         let schema = Schema::try_make_mut(&mut schema_ref)?;
+        self.schema_changes.main.fetch_add(1, Ordering::Relaxed);
         Ok(f(schema))
+    }
+
+    /// Marks each schema that this connection changed in memory since
+    /// `at_start` as changed by the transaction, as SetCookie marks it, so
+    /// that the rollback of the transaction gives back its committed schema.
+    /// A statement can change a schema before its SetCookie, as DROP TABLE
+    /// does, and then stop. SQLite marks a schema as changed when it changes
+    /// it (DBFLAG_SchemaChange). An attached database needs no mark: its
+    /// rollback drops the copy of its schema that the transaction changed.
+    pub(crate) fn mark_schemas_changed_since(&self, at_start: SchemaChanges) {
+        let now = self.schema_changes();
+        if now.main != at_start.main {
+            if let TransactionState::Write { .. } = self.get_tx_state() {
+                self.set_tx_state(TransactionState::Write {
+                    schema_did_change: true,
+                });
+            }
+        }
+        let temp_changed = self
+            .schema_changes
+            .last_changes
+            .lock()
+            .get(&crate::TEMP_DB_ID)
+            .is_some_and(|change| *change > at_start.others);
+        if temp_changed && self.has_temp_database() {
+            self.mark_temp_schema_did_change();
+        }
+    }
+
+    /// How many times this connection changed its schemas in memory so far.
+    /// The instructions that change a schema, such as SetCookie, ParseSchema
+    /// and DropTable, change it through [`Self::with_schema_mut`] or
+    /// [`Self::with_database_schema_mut`], which count each change.
+    pub(crate) fn schema_changes(&self) -> SchemaChanges {
+        SchemaChanges {
+            main: self.schema_changes.main.load(Ordering::Relaxed),
+            others: self.schema_changes.others.load(Ordering::Relaxed),
+        }
     }
 
     /// Mutate the schema for a specific database (main or attached).
@@ -3654,6 +3731,7 @@ impl Connection {
                     .expect("temp database should be initialized before schema mutation");
                 let mut schema_guard = temp_db.db.schema.lock();
                 let schema = Schema::try_make_mut(&mut schema_guard)?;
+                self.count_other_schema_change(database_id);
                 let result = f(schema);
                 self.bump_prepare_context_generation();
                 Ok(result)
@@ -3674,11 +3752,22 @@ impl Connection {
                     schema
                 });
                 let schema = Schema::try_make_mut(schema_arc)?;
+                self.count_other_schema_change(database_id);
                 let result = f(schema);
                 self.bump_prepare_context_generation();
                 Ok(result)
             }
         }
+    }
+
+    /// Counts a change of the schema of temp or of the attached database
+    /// `database_id`. See [`Self::schema_changes`].
+    fn count_other_schema_change(&self, database_id: usize) {
+        let change = self.schema_changes.others.fetch_add(1, Ordering::Relaxed) + 1;
+        self.schema_changes
+            .last_changes
+            .lock()
+            .insert(database_id, change);
     }
 
     pub(crate) fn is_db_initialized(&self) -> bool {
@@ -4578,15 +4667,26 @@ impl Connection {
     /// seeded — the runtime watermark is always read from disk by
     /// nextval/setval.
     ///
+    /// It reads the backing tables of database `database_id` into the schema
+    /// of that database. A temp or attached database uses it to read its
+    /// sequences again after a failed statement.
+    ///
     /// Non-blocking: driven by the bootstrap state machine via `return_if_io!`,
     /// so the per-backing-table descriptor read yields IO rather than pumping
     /// `io.step()`. Re-entrant — the worklist and in-flight read live in
     /// `state`.
     pub(crate) fn load_sequence_descriptors_via_sql_nonblock(
         self: &Arc<Connection>,
+        database_id: usize,
         state: &mut LoadSequenceDescriptorsState,
     ) -> crate::types::IOResultOr<()> {
         use crate::types::IOResult;
+        // The backing tables of a temp or attached database are read with
+        // its name.
+        let database = (database_id != MAIN_DB_ID).then(|| {
+            self.namespace_name(database_id)
+                .expect("a temp or attached database has a name")
+        });
         loop {
             match state {
                 LoadSequenceDescriptorsState::Start => {
@@ -4596,7 +4696,7 @@ impl Connection {
                     // mv_tx in a non-exclusive state and cause the next DDL to
                     // trip the exclusive-tx guard in op_open_write.
                     let pending =
-                        self.with_schema(MAIN_DB_ID, |s| s.sequence_backing_table_names());
+                        self.with_schema(database_id, |s| s.sequence_backing_table_names());
                     *state = LoadSequenceDescriptorsState::Reading {
                         pending,
                         idx: 0,
@@ -4629,7 +4729,7 @@ impl Connection {
                         &normalized,
                     );
                     let already_present =
-                        self.with_schema(MAIN_DB_ID, |s| s.has_sequence(namespace, sequence_name));
+                        self.with_schema(database_id, |s| s.has_sequence(namespace, sequence_name));
                     if already_present {
                         *idx += 1;
                         *stmt = None;
@@ -4641,6 +4741,7 @@ impl Connection {
                     }
                     if seq.is_none() {
                         crate::return_if_io!(self.read_seq_descriptor_row_nonblock(
+                            database.as_deref(),
                             &backing_table_name,
                             &seq_name,
                             stmt,
@@ -4656,6 +4757,7 @@ impl Connection {
                     }
                     let sequence = seq.as_ref().expect("sequence set above");
                     crate::return_if_io!(self.read_sequence_watermark_row_nonblock(
+                        database.as_deref(),
                         &backing_table_name,
                         sequence,
                         watermark_stmt,
@@ -4666,11 +4768,16 @@ impl Connection {
                         sequence,
                         *watermark_row,
                     )?;
-                    if let Some(mv_store) = self.db.get_mv_store().as_ref() {
+                    // mv_store_for_db has no store for the bootstrap connection.
+                    let mv_store = match database_id {
+                        MAIN_DB_ID => self.db.get_mv_store().as_ref().cloned(),
+                        _ => self.mv_store_for_db(database_id),
+                    };
+                    if let Some(mv_store) = mv_store {
                         mv_store.set_sequence_watermark(self.ident_rules(), &normalized, watermark);
                     }
                     let sequence = seq.take().expect("sequence set above");
-                    self.with_database_schema_mut(MAIN_DB_ID, |schema| {
+                    self.with_database_schema_mut(database_id, |schema| {
                         schema.insert_sequence_under_mangled_name(&normalized, Arc::new(sequence));
                     })?;
                     *idx += 1;
@@ -4693,6 +4800,7 @@ impl Connection {
     /// that masks the real problem.
     fn read_seq_descriptor_row_nonblock(
         self: &Arc<Connection>,
+        database: Option<&str>,
         backing_table_name: &str,
         seq_name: &str,
         stmt: &mut Option<Box<Statement>>,
@@ -4700,7 +4808,7 @@ impl Connection {
     ) -> crate::types::IOResultOr<()> {
         use crate::types::IOResult;
         if stmt.is_none() {
-            let sql = Self::sequence_descriptor_query(backing_table_name);
+            let sql = Self::sequence_descriptor_query(database, backing_table_name);
             let prepared = self.prepare_internal(sql).map_err(|err| {
                 Self::sequence_backing_table_corrupt(
                     backing_table_name,
@@ -4768,6 +4876,7 @@ impl Connection {
     /// into the exclusive upper bound used by `sequence_watermark_experimental()`.
     fn read_sequence_watermark_row_nonblock(
         self: &Arc<Connection>,
+        database: Option<&str>,
         backing_table_name: &str,
         seq: &crate::schema::Sequence,
         stmt: &mut Option<Box<Statement>>,
@@ -4775,7 +4884,7 @@ impl Connection {
     ) -> crate::types::IOResultOr<()> {
         use crate::types::IOResult;
         if stmt.is_none() {
-            let sql = Self::sequence_watermark_query(backing_table_name, seq);
+            let sql = Self::sequence_watermark_query(database, backing_table_name, seq);
             let prepared = self.prepare_internal(sql).map_err(|err| {
                 Self::sequence_backing_table_corrupt(
                     backing_table_name,
@@ -4822,10 +4931,13 @@ impl Connection {
     }
 
     /// The statement that reads the row `(start, inc, min, max, cycle)` of a
-    /// sequence backing table.
-    pub(crate) fn sequence_descriptor_query(backing_table_name: &str) -> String {
-        let escaped = backing_table_name.replace('"', "\"\"");
-        format!("SELECT start, inc, min, max, cycle FROM \"{escaped}\" LIMIT 1")
+    /// sequence backing table, of the database `database` if given.
+    pub(crate) fn sequence_descriptor_query(
+        database: Option<&str>,
+        backing_table_name: &str,
+    ) -> String {
+        let table = Self::sequence_backing_table_sql(database, backing_table_name);
+        format!("SELECT start, inc, min, max, cycle FROM {table} LIMIT 1")
     }
 
     /// The row of [`Self::sequence_descriptor_query`].
@@ -4840,14 +4952,25 @@ impl Connection {
     }
 
     /// The statement that reads the row `(value, is_called)` that the
-    /// watermark of `seq` is derived from.
+    /// watermark of `seq` is derived from, of the database `database` if given.
     pub(crate) fn sequence_watermark_query(
+        database: Option<&str>,
         backing_table_name: &str,
         seq: &crate::schema::Sequence,
     ) -> String {
-        let escaped = backing_table_name.replace('"', "\"\"");
+        let table = Self::sequence_backing_table_sql(database, backing_table_name);
         let direction = if seq.increment_by >= 0 { "DESC" } else { "ASC" };
-        format!("SELECT value, is_called FROM \"{escaped}\" ORDER BY value {direction} LIMIT 1")
+        format!("SELECT value, is_called FROM {table} ORDER BY value {direction} LIMIT 1")
+    }
+
+    /// The backing table `backing_table_name` as SQL: quoted, and qualified
+    /// with the name of the database `database` if given.
+    fn sequence_backing_table_sql(database: Option<&str>, backing_table_name: &str) -> String {
+        let table = format!("\"{}\"", backing_table_name.replace('"', "\"\""));
+        match database {
+            Some(database) => format!("{}.{table}", crate::util::quote_identifier(database)),
+            None => table,
+        }
     }
 
     /// The row of [`Self::sequence_watermark_query`].
@@ -5032,6 +5155,7 @@ impl Connection {
                             sequence_row,
                         } => {
                             crate::return_if_io!(self.read_sequence_watermark_row_nonblock(
+                                None,
                                 backing_table_name,
                                 seq,
                                 stmt,
@@ -5684,6 +5808,18 @@ impl Connection {
             temp_schema_snapshot,
             staged_schema_snapshot,
         )
+    }
+
+    /// Forgets the cached schema cookie of `main_pager` and of the temp and
+    /// attached pagers, after a rollback of their pages. The next read of
+    /// each header caches the cookie again.
+    pub(crate) fn forget_cached_schema_cookies(&self, main_pager: &Pager) {
+        self.with_all_attached_pagers_with_index(|pagers| {
+            for (_db_id, attached_pager) in pagers {
+                attached_pager.set_schema_cookie(None);
+            }
+        });
+        main_pager.set_schema_cookie(None);
     }
 
     pub(crate) fn release_named_savepoint_frame(&self, name: &str) -> SavepointResult {
