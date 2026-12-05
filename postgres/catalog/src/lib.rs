@@ -63,8 +63,11 @@ mod tests {
 
     #[test]
     fn the_generated_file_is_what_the_generator_writes() {
-        let expected =
-            turso_pg_catalog_gen::generate(include_str!("../upstream/postgres.bki")).unwrap();
+        let expected = turso_pg_catalog_gen::generate(
+            include_str!("../upstream/postgres.bki"),
+            include_str!("../upstream/system_functions.sql"),
+        )
+        .unwrap();
         assert!(
             expected == include_str!("generated.rs"),
             "src/generated.rs is out of date: run `cargo run -p turso_pg_catalog_gen`"
@@ -198,8 +201,11 @@ mod tests {
     /// from, for every row of every catalog.
     #[test]
     fn each_catalog_writes_the_values_of_the_generator() {
-        let expected =
-            turso_pg_catalog_gen::builtin_values(include_str!("../upstream/postgres.bki")).unwrap();
+        let expected = turso_pg_catalog_gen::builtin_values(
+            include_str!("../upstream/postgres.bki"),
+            include_str!("../upstream/system_functions.sql"),
+        )
+        .unwrap();
         assert_eq!(expected.len(), BUILTIN_CATALOGS.len());
         for ((name, expected_rows), table) in expected.iter().zip(&BUILTIN_CATALOGS) {
             assert_eq!(name, table.name);
@@ -349,6 +355,15 @@ mod tests {
         assert_eq!(int4_eq[column("pg_operator", "oprname")], text("="));
         assert_eq!(int4_eq[column("pg_operator", "oprleft")], int(23));
         assert_eq!(int4_eq[column("pg_operator", "oprcode")], int(65));
+    }
+
+    #[test]
+    fn a_function_with_defaults_has_them() {
+        let make_interval = PgProc::by_oid(3464).unwrap();
+        assert_eq!(make_interval.proname, "make_interval");
+        assert_eq!(make_interval.pronargdefaults, 7);
+        assert_eq!(make_interval.proargdefaults, Some("0, 0, 0, 0, 0, 0, 0.0"));
+        assert_eq!(PgProc::by_oid(1299).unwrap().proargdefaults, None);
     }
 
     #[test]
