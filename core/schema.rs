@@ -3218,6 +3218,28 @@ impl Schema {
         Ok(fresh)
     }
 
+    /// Removes from `dropped_root_pages` each root page that a table or an
+    /// index of the schema uses. A statement that dropped the object and then
+    /// failed has put the object back.
+    pub(crate) fn forget_dropped_root_pages_in_use(&mut self) {
+        if self.dropped_root_pages.is_empty() {
+            return;
+        }
+        let mut in_use = HashSet::default();
+        for namespace in self.namespace_ids() {
+            for table in self.tables(namespace) {
+                if let Table::BTree(table) = table.as_ref() {
+                    in_use.insert(table.root_page);
+                    for index in self.indices_including_backing(namespace, &table.name.key()) {
+                        in_use.insert(index.root_page);
+                    }
+                }
+            }
+        }
+        self.dropped_root_pages
+            .retain(|root| !in_use.contains(root));
+    }
+
     pub(crate) fn copy_table_valued_functions(&mut self, source: &Schema) {
         let source = source.namespace(NamespaceId::ROOT);
         let objects = self.namespace_mut(NamespaceId::ROOT);

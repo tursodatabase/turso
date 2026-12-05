@@ -5270,6 +5270,13 @@ pub fn op_transaction_inner(
                 let needs_stmt_journal = program.needs_stmt_subtransactions.load(Ordering::Relaxed);
                 let auto_commit = connection.auto_commit.load(Ordering::SeqCst);
                 let in_explicit_txn = !auto_commit;
+                if needs_stmt_journal
+                    && statement_writes_db
+                    && in_explicit_txn
+                    && program.changes_schema
+                {
+                    state.reload_schemas_on_rollback = true;
+                }
                 if needs_stmt_journal {
                     if is_main_db {
                         let res = state.begin_statement(connection, &pager, statement_writes_db)?;
@@ -5881,12 +5888,7 @@ pub fn op_savepoint(
             // have been rolled back. Next header read repopulates them from
             // the restored on-disk pages — which now match the in-memory
             // snapshot we just installed.
-            conn.with_all_attached_pagers_with_index(|pagers| {
-                for (_db_id, attached_pager) in pagers {
-                    attached_pager.set_schema_cookie(None);
-                }
-            });
-            pager.set_schema_cookie(None);
+            conn.forget_cached_schema_cookies(pager);
             conn.index_methods_on_savepoint_rolled_back();
 
             state.pc += 1;
@@ -15225,49 +15227,14 @@ pub fn op_parse_schema(
     let previous_auto_commit = conn.auto_commit.load(Ordering::SeqCst);
     conn.auto_commit.store(false, Ordering::SeqCst);
 
-    // For attached databases, qualify the sqlite_schema table with the database name
-    let schema_table = if *db != crate::MAIN_DB_ID {
-        let db_name = conn
-            .namespace_name(*db)
-            .unwrap_or_else(|| "main".to_string());
-        format!("{db_name}.sqlite_schema")
-    } else {
-        SCHEMA_TABLE_NAME.to_string()
+    let stmt = match prepare_schema_rows_statement(&conn, *db, where_clause.as_deref()) {
+        Ok(stmt) => stmt,
+        Err(err) => {
+            conn.auto_commit
+                .store(previous_auto_commit, Ordering::SeqCst);
+            return Err(err.into());
+        }
     };
-    let sql = if let Some(where_clause) = where_clause {
-        format!("SELECT * FROM {schema_table} WHERE {where_clause}")
-    } else {
-        format!("SELECT * FROM {schema_table}")
-    };
-    let mut stmt = conn.prepare_internal(sql)?;
-    // ParseSchema runs as a nested helper statement inside the parent schema
-    // mutation. It only reads sqlite_schema, so a statement subtransaction is
-    // unnecessary and can contend with the parent's subjournal on temp/attached
-    // pagers, surfacing as SQLITE_BUSY during temp DDL.
-    stmt.program
-        .prepared
-        .needs_stmt_subtransactions
-        .store(false, Ordering::Relaxed);
-
-    if *db != crate::MAIN_DB_ID
-        && *db != crate::TEMP_DB_ID
-        && !conn
-            .attached_databases
-            .read()
-            .index_to_data
-            .contains_key(db)
-    {
-        conn.auto_commit
-            .store(previous_auto_commit, Ordering::SeqCst);
-        return Err(LimboError::InternalError(format!(
-            "stale reference to detached database (index {db})"
-        ))
-        .into());
-    }
-
-    // Set up MVCC transaction for the nested statement
-    let mv_tx = connection.get_mv_tx();
-    stmt.set_mv_tx(mv_tx);
 
     // Store state for resumption across IO boundaries
     *state.active_op_state.parse_schema() = Some(Box::new(OpParseSchemaInner {
@@ -15303,14 +15270,8 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                     .parse_schema()
                     .as_mut()
                     .expect("parse schema state should exist");
-                let row = inner.stmt.row().expect("row should be present");
-                inner.rows.try_push(SchemaRow {
-                    ty: row.get::<&str>(0)?.to_string(),
-                    name: row.get::<&str>(1)?.to_string(),
-                    tbl_name: row.get::<&str>(2)?.to_string(),
-                    root_page: row.get::<i64>(3)?,
-                    sql: row.get::<&str>(4).ok().map(str::to_string),
-                })?;
+                let row = schema_row(inner.stmt.row().expect("row should be present"))?;
+                inner.rows.try_push(row)?;
                 continue;
             }
             StepResult::Done => {
@@ -15330,12 +15291,6 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                 drop(stmt);
                 conn.auto_commit
                     .store(previous_auto_commit, Ordering::SeqCst);
-                // The rows are added only after the nested `sqlite_schema` scan
-                // finishes, so the schema is changed in place and copied only when
-                // another owner (the committed schema or a savepoint) still shares it.
-                // The qualifiers are read before `with_database_schema_mut` locks the
-                // schema: reading them takes the main schema lock, which that call may hold.
-                let qualifiers = conn.current_qualifiers();
                 // SetCookie has already run for the current temp DDL, so the temp pager's
                 // header cookie is the new schema version. Without it the cached version
                 // can differ from the header on later temp DDL in the same transaction,
@@ -15350,83 +15305,15 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                 } else {
                     None
                 };
-                let fresh = if reload_all {
-                    Some(conn.get_source_database(db).new_schema()?)
-                } else {
-                    None
-                };
-                let syms = conn.syms.read();
-                let dialect = conn.dialect();
-                conn.with_database_schema_mut(db, |schema| -> Result<()> {
-                    // A TEMP trigger's target database is not in its row: keep it by name.
-                    let mut trigger_targets = Vec::new();
-                    if fresh.is_some() {
-                        for trigger in schema.triggers(NamespaceId::ROOT) {
-                            if let Some(target) = trigger.target_database_id {
-                                trigger_targets.push((trigger.name.clone(), target));
-                            }
-                        }
-                    }
-                    // The rows go into a new schema, which replaces the old one only
-                    // when every row loads. If a row fails, the statement fails and
-                    // the old schema stays, as it matches the rows after the rollback.
-                    let mut reloaded = fresh
-                        .map(|fresh| schema.emptied_for_reload(fresh))
-                        .transpose()?;
-                    let target = match reloaded.as_mut() {
-                        Some(reloaded) => reloaded,
-                        None => &mut *schema,
-                    };
-                    let attached_resolver = |alias: &str| {
-                        qualifiers
-                            .database_id(&crate::util::normalize_ident(conn.ident_rules(), alias))
-                    };
-                    let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();
-                    for row in &rows {
-                        target.handle_schema_row(
-                            &row.ty,
-                            &row.name,
-                            &row.tbl_name,
-                            row.root_page,
-                            row.sql.as_deref(),
-                            &syms,
-                            &mut unbuilt,
-                            &attached_resolver,
-                            dialect.as_ref(),
-                        )?;
-                        if row.ty == "trigger" {
-                            if let Some(target_database_id) = trigger_target_database_id {
-                                target.set_trigger_target_database_id(
-                                    NamespaceId::ROOT,
-                                    &row.name,
-                                    target_database_id,
-                                )?;
-                            }
-                        }
-                    }
-                    for (name, target_database_id) in trigger_targets {
-                        target.set_trigger_target_database_id(
-                            NamespaceId::ROOT,
-                            &name,
-                            target_database_id,
-                        )?;
-                    }
-                    if let Some(cookie) = temp_schema_cookie {
-                        target.schema_version = cookie;
-                    }
-                    // The schema already holds every stored type.
-                    target.populate_types_views_then_indices(
-                        &dialect,
-                        &syms,
-                        &[],
-                        unbuilt,
-                        has_mv_store,
-                    )?;
-                    if let Some(reloaded) = reloaded {
-                        *schema = reloaded;
-                    }
-                    Ok(())
-                })??;
+                install_schema_rows(
+                    conn,
+                    db,
+                    &rows,
+                    trigger_target_database_id,
+                    reload_all,
+                    has_mv_store,
+                    temp_schema_cookie,
+                )?;
 
                 state.pc += 1;
                 state.active_op_state.clear();
@@ -15464,6 +15351,180 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
             }
         }
     }
+}
+
+/// Loads the whole schema of database `db` again from the rows of its
+/// `sqlite_schema`, as ParseSchema with no WHERE clause does, and gives it
+/// the schema cookie in the header of `db`. It blocks on I/O. The caller
+/// runs it inside an explicit transaction, so the nested statement does not
+/// commit.
+pub(crate) fn reload_schema_from_rows(conn: &Arc<Connection>, db: usize) -> Result<()> {
+    turso_assert!(
+        !conn.auto_commit.load(Ordering::SeqCst),
+        "a schema reload from rows needs an explicit transaction"
+    );
+    let pager = conn.get_pager_from_database_index(&db)?;
+    let mv_store = conn.mv_store_for_db(db);
+    let cookie = pager.io.block(|| {
+        with_header(&pager, mv_store.as_ref(), conn, db, |header| {
+            header.schema_cookie.get()
+        })
+    })?;
+    // The nested statement checks the version of the schema against the
+    // cookie in the header.
+    conn.with_database_schema_mut(db, |schema| schema.schema_version = cookie)?;
+    let mut stmt = prepare_schema_rows_statement(conn, db, None)?;
+    let mut rows = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        rows.push(schema_row(row)?);
+        Ok(())
+    })?;
+    let has_mv_store = stmt.mv_store().is_some();
+    drop(stmt);
+    install_schema_rows(conn, db, &rows, None, true, has_mv_store, None)
+}
+
+/// Prepares the nested statement that reads the rows of the `sqlite_schema`
+/// of database `db`: all rows, or the rows that `where_clause` selects.
+fn prepare_schema_rows_statement(
+    conn: &Arc<Connection>,
+    db: usize,
+    where_clause: Option<&str>,
+) -> Result<crate::Statement> {
+    if db != crate::MAIN_DB_ID
+        && db != crate::TEMP_DB_ID
+        && !conn
+            .attached_databases
+            .read()
+            .index_to_data
+            .contains_key(&db)
+    {
+        return Err(LimboError::InternalError(format!(
+            "stale reference to detached database (index {db})"
+        )));
+    }
+    // For attached databases, qualify the sqlite_schema table with the database name
+    let schema_table = if db != crate::MAIN_DB_ID {
+        let db_name = conn
+            .namespace_name(db)
+            .unwrap_or_else(|| "main".to_string());
+        format!("{db_name}.sqlite_schema")
+    } else {
+        SCHEMA_TABLE_NAME.to_string()
+    };
+    let sql = if let Some(where_clause) = where_clause {
+        format!("SELECT * FROM {schema_table} WHERE {where_clause}")
+    } else {
+        format!("SELECT * FROM {schema_table}")
+    };
+    let mut stmt = conn.prepare_internal(sql)?;
+    // ParseSchema runs as a nested helper statement inside the parent schema
+    // mutation. It only reads sqlite_schema, so a statement subtransaction is
+    // unnecessary and can contend with the parent's subjournal on temp/attached
+    // pagers, surfacing as SQLITE_BUSY during temp DDL.
+    stmt.program
+        .prepared
+        .needs_stmt_subtransactions
+        .store(false, Ordering::Relaxed);
+    stmt.set_mv_tx(conn.get_mv_tx());
+    Ok(stmt)
+}
+
+/// Reads a row of the statement from [`prepare_schema_rows_statement`].
+fn schema_row(row: &crate::Row) -> Result<SchemaRow> {
+    Ok(SchemaRow {
+        ty: row.get::<&str>(0)?.to_string(),
+        name: row.get::<&str>(1)?.to_string(),
+        tbl_name: row.get::<&str>(2)?.to_string(),
+        root_page: row.get::<i64>(3)?,
+        sql: row.get::<&str>(4).ok().map(str::to_string),
+    })
+}
+
+/// Adds the schema `rows` of database `db` to its schema. With `reload_all`,
+/// the rows replace the whole schema. `schema_version`, if given, becomes the
+/// version of the schema.
+fn install_schema_rows(
+    conn: &Arc<Connection>,
+    db: usize,
+    rows: &[SchemaRow],
+    trigger_target_database_id: Option<usize>,
+    reload_all: bool,
+    has_mv_store: bool,
+    schema_version: Option<u32>,
+) -> Result<()> {
+    // The rows are added only after the nested `sqlite_schema` scan
+    // finishes, so the schema is changed in place and copied only when
+    // another owner (the committed schema or a savepoint) still shares it.
+    // The qualifiers are read before `with_database_schema_mut` locks the
+    // schema: reading them takes the main schema lock, which that call may hold.
+    let qualifiers = conn.current_qualifiers();
+    let fresh = if reload_all {
+        Some(conn.get_source_database(db).new_schema()?)
+    } else {
+        None
+    };
+    let syms = conn.syms.read();
+    let dialect = conn.dialect();
+    conn.with_database_schema_mut(db, |schema| -> Result<()> {
+        // A TEMP trigger's target database is not in its row: keep it by name.
+        let mut trigger_targets = Vec::new();
+        if fresh.is_some() {
+            for trigger in schema.triggers(NamespaceId::ROOT) {
+                if let Some(target) = trigger.target_database_id {
+                    trigger_targets.push((trigger.name.clone(), target));
+                }
+            }
+        }
+        // The rows go into a new schema, which replaces the old one only
+        // when every row loads. If a row fails, the statement fails and
+        // the old schema stays, as it matches the rows after the rollback.
+        let mut reloaded = fresh
+            .map(|fresh| schema.emptied_for_reload(fresh))
+            .transpose()?;
+        let target = match reloaded.as_mut() {
+            Some(reloaded) => reloaded,
+            None => &mut *schema,
+        };
+        let attached_resolver = |alias: &str| {
+            qualifiers.database_id(&crate::util::normalize_ident(conn.ident_rules(), alias))
+        };
+        let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();
+        for row in rows {
+            target.handle_schema_row(
+                &row.ty,
+                &row.name,
+                &row.tbl_name,
+                row.root_page,
+                row.sql.as_deref(),
+                &syms,
+                &mut unbuilt,
+                &attached_resolver,
+                dialect.as_ref(),
+            )?;
+            if row.ty == "trigger" {
+                if let Some(target_database_id) = trigger_target_database_id {
+                    target.set_trigger_target_database_id(
+                        NamespaceId::ROOT,
+                        &row.name,
+                        target_database_id,
+                    )?;
+                }
+            }
+        }
+        for (name, target_database_id) in trigger_targets {
+            target.set_trigger_target_database_id(NamespaceId::ROOT, &name, target_database_id)?;
+        }
+        if let Some(cookie) = schema_version {
+            target.schema_version = cookie;
+        }
+        // The schema already holds every stored type.
+        target.populate_types_views_then_indices(&dialect, &syms, &[], unbuilt, has_mv_store)?;
+        if let Some(reloaded) = reloaded {
+            *schema = reloaded;
+        }
+        Ok(())
+    })?
 }
 
 /// Phases of the multi-statement state machine driven by [`op_init_cdc_version`].
