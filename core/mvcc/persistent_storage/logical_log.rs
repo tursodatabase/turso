@@ -3776,6 +3776,231 @@ mod tests {
         read_table_ops(file, &io) == expected
     }
 
+    /// The full result of the decode of a log: what the header was, the
+    /// frames before the end or the first error, and the state that recovery
+    /// gives to the log writer.
+    #[derive(Debug, PartialEq)]
+    struct DecodedLog {
+        header: String,
+        frames: Vec<Vec<ParsedOp>>,
+        error: Option<String>,
+        last_valid_offset: usize,
+        running_crc: u32,
+    }
+
+    type TestEncryption = (crate::storage::encryption::EncryptionContext, usize);
+
+    /// Decodes `log` with the decoder only, with no file and no IO. Each
+    /// answer to a request of the decoder has at most `feed_size()` bytes,
+    /// and at least one byte. Also checks that each request is for bytes
+    /// that the log has and that the decoder does not have.
+    fn decode_log_without_io(
+        log: &[u8],
+        encryption: Option<&TestEncryption>,
+        mut feed_size: impl FnMut() -> usize,
+    ) -> DecodedLog {
+        let (enc_ctx, chunk_size) = match encryption {
+            Some((enc_ctx, chunk_size)) => (Some(enc_ctx.clone()), *chunk_size),
+            None => (None, ENCRYPTED_PAYLOAD_CHUNK_SIZE),
+        };
+        let mut decoder = LogDecoder::new(log.len(), enc_ctx, chunk_size);
+        let mut frames = Vec::new();
+        let mut error = None;
+        let header = match decoder.header_request(log.len()) {
+            None => Ok(HeaderReadResult::NoLog),
+            Some(request) => {
+                let start = request.offset as usize;
+                decoder.read_log_header(&log[start..start + request.len])
+            }
+        };
+        if matches!(header, Ok(HeaderReadResult::Valid(_))) {
+            let mut last_valid_offset = decoder.last_valid_offset();
+            loop {
+                let step = decoder.next_frame();
+                assert!(
+                    decoder.last_valid_offset() >= last_valid_offset,
+                    "last_valid_offset went back"
+                );
+                last_valid_offset = decoder.last_valid_offset();
+                assert!(last_valid_offset <= log.len());
+                match step {
+                    Ok(Decode::Done(Some(frame))) => frames.push(frame),
+                    Ok(Decode::Done(None)) => break,
+                    Ok(Decode::NeedData(request)) => {
+                        let start = request.offset as usize;
+                        assert_eq!(start, decoder.offset, "request does not continue the log");
+                        assert!(request.len > 0, "request for no bytes");
+                        assert!(start + request.len <= log.len(), "request past the log end");
+                        let len = feed_size().clamp(1, request.len);
+                        decoder.feed(&log[start..start + len]);
+                    }
+                    Err(err) => {
+                        error = Some(err.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        DecodedLog {
+            header: format!("{:?}", header.map_err(|err| err.to_string())),
+            frames,
+            error,
+            last_valid_offset: decoder.last_valid_offset(),
+            running_crc: decoder.running_crc(),
+        }
+    }
+
+    /// Decodes `log` with the reader that does IO, from a file in memory.
+    fn decode_log_with_io(log: &[u8], encryption: Option<&TestEncryption>) -> DecodedLog {
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let file = open_test_file(&io, "logical_log_prop_decode_with_io");
+        overwrite_file_bytes(file.clone(), &io, log);
+        let mut reader = match encryption {
+            Some((enc_ctx, chunk_size)) => StreamingLogicalLogReader::new_with_payload_chunk_size(
+                file,
+                Some(enc_ctx.clone()),
+                *chunk_size,
+            ),
+            None => StreamingLogicalLogReader::new(file, None),
+        };
+        let mut frames = Vec::new();
+        let mut error = None;
+        let header = reader.try_read_header(&io);
+        if matches!(header, Ok(HeaderReadResult::Valid(_))) {
+            loop {
+                match io.block(|| reader.next_frame()) {
+                    Ok(Some(frame)) => frames.push(frame),
+                    Ok(None) => break,
+                    Err(err) => {
+                        error = Some(err.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        DecodedLog {
+            header: format!("{:?}", header.map_err(|err| err.to_string())),
+            frames,
+            error,
+            last_valid_offset: reader.last_valid_offset(),
+            running_crc: reader.running_crc(),
+        }
+    }
+
+    /// Writes one transaction for each entry of `txs`. An op is a rowid and
+    /// a number that sets the length of the row text. Some rows are longer
+    /// than a read of the decoder and than an encrypted chunk.
+    fn write_prop_log(txs: &[Vec<(i64, u16)>], encryption: Option<&TestEncryption>) -> Vec<u8> {
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let file = open_test_file(&io, "logical_log_prop_decode_source");
+        let mut log = match encryption {
+            Some((enc_ctx, chunk_size)) => LogicalLog::new_with_payload_chunk_size(
+                file.clone(),
+                io.clone(),
+                Some(enc_ctx.clone()),
+                *chunk_size,
+            ),
+            None => LogicalLog::new(file.clone(), io.clone(), None),
+        };
+        for (tx_index, ops) in txs.iter().enumerate() {
+            let commit_ts = (tx_index + 1) as u64;
+            let row_versions: Vec<_> = ops
+                .iter()
+                .map(|(rowid, text_len)| {
+                    let text_len = match text_len % 8 {
+                        0 => 5000 + (*text_len as usize % 4000),
+                        _ => *text_len as usize % 300,
+                    };
+                    make_test_row_version((-2).into(), *rowid, &"x".repeat(text_len), commit_ts)
+                })
+                .collect();
+            let tx = crate::mvcc::database::LogRecord::for_test(commit_ts, &row_versions, None);
+            let c = log.log_tx(tx).unwrap();
+            io.wait_for_completion(c).unwrap();
+        }
+        read_file_to_vec(&file)
+    }
+
+    /// Checks one generated log. See the two properties below.
+    fn check_decode_does_not_depend_on_feed_sizes(
+        txs: Vec<Vec<(i64, u16)>>,
+        feed_sizes: Vec<u16>,
+        flips: Vec<(u32, u8)>,
+        truncate_at: Option<u32>,
+        encryption: Option<TestEncryption>,
+    ) {
+        let txs: Vec<Vec<(i64, u16)>> = txs
+            .into_iter()
+            .take(6)
+            .map(|ops| ops.into_iter().take(5).collect::<Vec<_>>())
+            .filter(|ops| !ops.is_empty())
+            .collect();
+        let encryption = encryption.as_ref();
+        let mut log = write_prop_log(&txs, encryption);
+
+        let whole = decode_log_without_io(&log, encryption, || usize::MAX);
+        if !txs.is_empty() {
+            assert_eq!(whole.error, None);
+            assert_eq!(whole.frames.len(), txs.len());
+            assert_eq!(whole.last_valid_offset, log.len());
+        }
+
+        if let Some(truncate_at) = truncate_at {
+            log.truncate(truncate_at as usize % (log.len() + 1));
+        }
+        for (position, mask) in flips.into_iter().take(3) {
+            if !log.is_empty() {
+                let position = position as usize % log.len();
+                log[position] ^= mask;
+            }
+        }
+
+        let whole = decode_log_without_io(&log, encryption, || usize::MAX);
+        let mut feed_sizes = feed_sizes.into_iter().cycle();
+        let in_pieces = decode_log_without_io(&log, encryption, || {
+            feed_sizes.next().map_or(1, |size| size as usize)
+        });
+        assert_eq!(in_pieces, whole, "the feed sizes changed the result");
+        let byte_by_byte = decode_log_without_io(&log, encryption, || 1);
+        assert_eq!(byte_by_byte, whole, "feeds of one byte changed the result");
+        let with_io = decode_log_with_io(&log, encryption);
+        assert_eq!(with_io, whole, "the reader with IO changed the result");
+    }
+
+    /// What this property checks: the decoder gives the same frames, the
+    /// same error, the same last valid offset and the same CRC for each way
+    /// to split the bytes of a log into feeds. The reader that does IO gives
+    /// that result too. The log can be truncated and can have changed bytes.
+    /// Why this matters: recovery must not depend on how many bytes each
+    /// read returns, also when the tail of the log is torn or corrupt.
+    #[quickcheck]
+    fn prop_decoder_result_does_not_depend_on_feed_sizes(
+        txs: Vec<Vec<(i64, u16)>>,
+        feed_sizes: Vec<u16>,
+        flips: Vec<(u32, u8)>,
+        truncate_at: Option<u32>,
+    ) {
+        check_decode_does_not_depend_on_feed_sizes(txs, feed_sizes, flips, truncate_at, None);
+    }
+
+    /// The same property for an encrypted log with small payload chunks.
+    #[quickcheck]
+    fn prop_encrypted_decoder_result_does_not_depend_on_feed_sizes(
+        txs: Vec<Vec<(i64, u16)>>,
+        feed_sizes: Vec<u16>,
+        flips: Vec<(u32, u8)>,
+        truncate_at: Option<u32>,
+    ) {
+        let encryption = (test_enc_ctx(), 2 * 1024);
+        check_decode_does_not_depend_on_feed_sizes(
+            txs,
+            feed_sizes,
+            flips,
+            truncate_at,
+            Some(encryption),
+        );
+    }
+
     /// What this property checks: Streaming varint decode returns the original value for encoded inputs.
     #[quickcheck]
     fn prop_streaming_varint_roundtrip(value: u64) -> bool {

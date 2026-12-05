@@ -1413,6 +1413,14 @@ impl LogDecoder {
     /// of the log. The caller of the decoder answers the request with `feed`
     /// and calls the decoder again, which runs the in-flight unit again from
     /// `frame_anchor`. If a read returned 0 bytes, that indicates corruption.
+    #[spec(ensures: |out| match out {
+        Ok(Decode::NeedData(request)) => {
+            request.offset == self.offset as u64
+                && request.len > 0
+                && request.len <= self.log_size.saturating_sub(self.offset)
+        }
+        _ => true,
+    })]
     fn read_more_data(&mut self, need: usize) -> DecodeResult<()> {
         if std::mem::take(&mut self.fed_no_bytes) {
             return Err(LimboError::Corrupt(format!(
