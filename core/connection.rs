@@ -4842,6 +4842,41 @@ impl Connection {
         )
     }
 
+    /// Puts back the in-memory schemas (main, temp, attached) that
+    /// `with_savepoint_schema_snapshot` gave, after a rollback of the pages
+    /// undid the schema changes that came after the snapshot. `temp` is
+    /// `None` when the temp database did not exist at the snapshot.
+    pub(crate) fn restore_schema_snapshot(
+        &self,
+        main: Arc<Schema>,
+        temp: Option<Arc<Schema>>,
+        staged: HashMap<usize, Arc<Schema>>,
+    ) {
+        *self.schema.write() = main;
+        // SQLite loads the schema again here, which connects each virtual
+        // table again.
+        self.schema
+            .read()
+            .disconnect_virtual_tables(self.vtab_owner_id);
+        if let Some(temp_db) = self.temp.database.read().as_ref() {
+            *temp_db.db.schema.lock() = temp.unwrap_or_else(|| self.empty_temp_schema());
+        }
+        *self.database_schemas().write() = staged;
+        self.bump_prepare_context_generation();
+    }
+
+    /// Forgets the cached schema cookie of `main_pager` and of the temp and
+    /// attached pagers, after a rollback of their pages. The next read of
+    /// each header caches the cookie again.
+    pub(crate) fn forget_cached_schema_cookies(&self, main_pager: &Pager) {
+        self.with_all_attached_pagers_with_index(|pagers| {
+            for (_db_id, attached_pager) in pagers {
+                attached_pager.set_schema_cookie(None);
+            }
+        });
+        main_pager.set_schema_cookie(None);
+    }
+
     pub(crate) fn release_named_savepoint_frame(&self, name: &str) -> SavepointResult {
         let mut savepoints = self.named_savepoints.write();
         let Some(target_idx) = savepoints

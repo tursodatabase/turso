@@ -2777,6 +2777,51 @@ fn virtual_table_objects_are_per_connection() {
     );
 }
 
+/// CREATE VIRTUAL TABLE writes the schema row and the schema cookie before
+/// the schema load calls the module. When the module refuses the arguments,
+/// only the statement rolls back, and the connection goes back to the schema
+/// from before it. The transaction goes on, and COMMIT keeps the INSERT from
+/// before the failed statement, as in SQLite.
+#[test]
+fn failed_create_virtual_table_in_transaction() {
+    for end in ["COMMIT", "ROLLBACK"] {
+        let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)));
+        let api = unsafe { conn._build_turso_ext() };
+        let code = unsafe { CArgumentsModule::register_CArgumentsModule(&api) };
+        unsafe { conn._free_extension_ctx(api) };
+        assert_eq!(code, ResultCode::OK);
+        let values =
+            |c: &Arc<Connection>, sql: &str| c.prepare(sql).unwrap().run_collect_rows().unwrap();
+
+        conn.execute("CREATE TABLE t(a)").unwrap();
+        conn.execute("BEGIN").unwrap();
+        conn.execute("INSERT INTO t VALUES (1)").unwrap();
+        assert!(conn
+            .execute("CREATE VIRTUAL TABLE bad USING c_arguments_module(1)")
+            .is_err());
+        assert_eq!(
+            values(&conn, "SELECT a FROM t"),
+            vec![vec![Value::from_i64(1)]]
+        );
+        conn.execute(end).unwrap();
+        conn.execute("CREATE TABLE u(x)").unwrap();
+        let kept = if end == "COMMIT" {
+            vec![vec![Value::from_i64(1)]]
+        } else {
+            vec![]
+        };
+        let other = conn
+            .db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        assert_eq!(values(&other, "SELECT a FROM t"), kept);
+        assert_eq!(
+            values(&other, "SELECT name FROM sqlite_schema ORDER BY name"),
+            vec![vec![Value::build_text("t")], vec![Value::build_text("u")]]
+        );
+    }
+}
+
 fn c_store_connection() -> Arc<Connection> {
     let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)));
     let api = unsafe { conn._build_turso_ext() };

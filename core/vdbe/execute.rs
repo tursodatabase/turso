@@ -176,7 +176,7 @@ use crate::{
     json::PathOperationMode, vdbe::value::sqlite_text_prefix,
 };
 
-use super::{Program, ProgramState, Register};
+use super::{Program, ProgramState, Register, StatementSchemas};
 
 #[cfg(feature = "fs")]
 use crate::connection::resolve_ext_path;
@@ -5226,6 +5226,18 @@ pub fn op_transaction_inner(
                 let needs_stmt_journal = program.needs_stmt_subtransactions.load(Ordering::Relaxed);
                 let auto_commit = connection.auto_commit.load(Ordering::SeqCst);
                 let in_explicit_txn = !auto_commit;
+                if needs_stmt_journal
+                    && statement_writes_db
+                    && in_explicit_txn
+                    && program.changes_schema
+                    && state.schemas_when_stmt_started.is_none()
+                {
+                    state.schemas_when_stmt_started = Some(
+                        connection.with_savepoint_schema_snapshot(|main, temp, staged| {
+                            StatementSchemas { main, temp, staged }
+                        }),
+                    );
+                }
                 if needs_stmt_journal {
                     if is_main_db {
                         let res = state.begin_statement(connection, &pager, statement_writes_db)?;
@@ -5851,20 +5863,11 @@ pub fn op_savepoint(
             // consistent across tables / indexes / sequences without any
             // I/O.
             if let Some(info) = frame_info {
-                *conn.schema.write() = info.main_schema_snapshot;
-                // SQLite loads the schema again here, which connects each
-                // virtual table again.
-                conn.schema
-                    .read()
-                    .disconnect_virtual_tables(conn.vtab_owner_id);
-                if let Some(temp_db) = conn.temp.database.read().as_ref() {
-                    match info.temp_schema_snapshot {
-                        Some(snap) => *temp_db.db.schema.lock() = snap,
-                        None => *temp_db.db.schema.lock() = conn.empty_temp_schema(),
-                    }
-                }
-                *conn.database_schemas().write() = info.staged_schema_snapshot;
-                conn.bump_prepare_context_generation();
+                conn.restore_schema_snapshot(
+                    info.main_schema_snapshot,
+                    info.temp_schema_snapshot,
+                    info.staged_schema_snapshot,
+                );
                 if let (Some(hooks), Some(memo)) = (conn.hooks(), &info.hooks_memo) {
                     hooks.rolled_back_to_savepoint(&conn, memo);
                 }
@@ -5874,12 +5877,7 @@ pub fn op_savepoint(
             // have been rolled back. Next header read repopulates them from
             // the restored on-disk pages — which now match the in-memory
             // snapshot we just installed.
-            conn.with_all_attached_pagers_with_index(|pagers| {
-                for (_db_id, attached_pager) in pagers {
-                    attached_pager.set_schema_cookie(None);
-                }
-            });
-            pager.set_schema_cookie(None);
+            conn.forget_cached_schema_cookies(pager);
             conn.index_methods_on_savepoint_rolled_back();
 
             state.pc += 1;

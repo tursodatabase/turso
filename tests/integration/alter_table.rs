@@ -474,3 +474,44 @@ fn test_rewrite_view_sql_values_branch() {
         rewritten.sql
     );
 }
+
+/// DROP COLUMN fails after it changed the schema, because a view uses the
+/// column. Inside BEGIN only the statement rolls back, so the connection goes
+/// back to the schema from before it: the next statements work, and COMMIT
+/// keeps the INSERT from before the failed statement, as in SQLite.
+#[test]
+fn failed_drop_column_in_transaction_keeps_the_schema_from_before_it() {
+    use crate::common::{limbo_exec_rows, TempDatabase};
+    use rusqlite::types::Value;
+    let db = TempDatabase::new_empty();
+    let conn = db.connect_limbo();
+    for sql in [
+        "CREATE TABLE t(a, b)",
+        "CREATE VIEW v AS SELECT b FROM t",
+        "BEGIN",
+        "INSERT INTO t VALUES (1, 2)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let err = conn.execute("ALTER TABLE t DROP COLUMN b").unwrap_err();
+    assert!(err.to_string().contains("cannot drop column"), "{err}");
+    assert_eq!(
+        limbo_exec_rows(&conn, "SELECT a, b FROM t"),
+        vec![vec![Value::Integer(1), Value::Integer(2)]]
+    );
+    conn.execute("COMMIT").unwrap();
+    conn.execute("CREATE TABLE u(x)").unwrap();
+    let other = db.connect_limbo();
+    assert_eq!(
+        limbo_exec_rows(&other, "SELECT b FROM v"),
+        vec![vec![Value::Integer(2)]]
+    );
+    assert_eq!(
+        limbo_exec_rows(&other, "SELECT name FROM sqlite_schema ORDER BY name"),
+        vec![
+            vec![Value::Text("t".into())],
+            vec![Value::Text("u".into())],
+            vec![Value::Text("v".into())]
+        ]
+    );
+}
