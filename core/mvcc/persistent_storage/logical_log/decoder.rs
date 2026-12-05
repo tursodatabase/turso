@@ -191,27 +191,6 @@ enum PayloadOutcome {
     Eof,
 }
 
-/// Plaintext + crc32 result to appease clippy for type complexity
-type ReadEncryptedResult = Option<(Vec<u8>, u32)>;
-
-/// Metadata shared by every encrypted chunk in the current frame.
-struct EncryptedPayloadReadContext {
-    payload_size: usize,
-    op_count: u32,
-    commit_ts: u64,
-    salt: u64,
-    nonce_size: usize,
-    tag_size: usize,
-}
-
-/// Result of reading and decrypting one encrypted chunk into `decrypt_scratch`.
-/// Authentication failures propagate as errors; malformed lengths return
-/// `Err(LimboError::Corrupt(...))`.
-enum EncryptedChunkReadResult {
-    Ok { running_crc: u32 },
-    Eof,
-}
-
 /// Decodes the header and the transaction frames of a logical log from bytes
 /// that its caller feeds to it. See the module documentation.
 pub(super) struct LogDecoder {
@@ -653,23 +632,23 @@ impl LogDecoder {
         })))
     }
 
-    /// Parse the payload phase, dispatching on encryption. The unencrypted path
-    /// is the resumable per-op machine (`parse_streaming_payload`) that
-    /// checkpoints into `frame_in_progress`. The encrypted path decrypts the
-    /// whole frame body (`extension_block || recovery_payload`, encrypted as one
-    /// body) from the payload start (rewind-and-rebuild from `frame_anchor`) and
-    /// stores the result into `frame_in_progress` once complete. Corruption
-    /// propagates as `Err(LimboError::Corrupt(..))` for the caller to map to an
-    /// invalid frame.
+    /// Parses the payload phase. Corruption is reported as
+    /// `Err(LimboError::Corrupt(..))`; the caller maps it to an invalid frame.
     fn parse_payload_phase(&mut self) -> DecodeResult<PayloadOutcome> {
-        if self.encryption_ctx.is_some()
-            && matches!(
-                return_if_need_data!(self.validate_encrypted_frame_checksum()),
-                PayloadOutcome::Eof
-            )
-        {
-            return Ok(Decode::Done(PayloadOutcome::Eof));
+        match self.encryption_ctx.is_some() {
+            true => self.parse_encrypted_payload(),
+            false => self.parse_streaming_payload(),
         }
+    }
+
+    /// Parses the body of an encrypted frame. The body is the extension
+    /// block and the ops, encrypted together in chunks. Each chunk in the
+    /// log is its ciphertext, its tag and its nonce.
+    ///
+    /// This phase has no checkpoint in it: it does all its work in one call,
+    /// when the body and the trailer are in the buffer. Thus a request for
+    /// data does not repeat a checksum or a decryption.
+    fn parse_encrypted_payload(&mut self) -> DecodeResult<PayloadOutcome> {
         let (payload_size, op_count, commit_ts, extension_size, extension_record_count, header_crc) = {
             let fip = self.frame_in_progress.as_ref().expect("frame in progress");
             (
@@ -681,194 +660,106 @@ impl LogDecoder {
                 fip.running_crc,
             )
         };
-        if self.encryption_ctx.is_some() {
-            let plaintext_size = payload_size.checked_add(extension_size).ok_or_else(|| {
-                LimboError::Corrupt("encrypted plaintext size overflows usize".into())
-            })?;
-            let Some((plaintext, running_crc)) = return_if_need_data!(
-                self.read_encrypted_plaintext(plaintext_size, op_count, commit_ts, header_crc,)
-            ) else {
-                return Ok(Decode::Done(PayloadOutcome::Eof));
-            };
-            let (extension_block, recovery_payload) = plaintext.split_at(extension_size);
-            let portable_changes = find_extension_payload(
-                extension_block,
-                extension_record_count,
-                Some(EXTENSION_TYPE_PORTABLE_CHANGES),
-            )?;
-            let parsed_ops =
-                parse_ops_from_plaintext(recovery_payload, payload_size, op_count, commit_ts)?;
-            let fip = self.frame_in_progress.as_mut().expect("frame in progress");
-            fip.parsed_ops = parsed_ops;
-            fip.portable_changes = portable_changes;
-            fip.running_crc = running_crc;
-            return Ok(Decode::Done(PayloadOutcome::Ok));
-        }
-
-        // Unencrypted: resumable per-op machine that checkpoints into
-        // `frame_in_progress` (parsed ops + CRC + byte count) as it goes.
-        self.parse_streaming_payload()
-    }
-
-    fn validate_encrypted_frame_checksum(&mut self) -> DecodeResult<PayloadOutcome> {
-        let frame = self.frame_in_progress.as_ref().expect("frame in progress");
-        let plaintext_size = frame
-            .payload_size
-            .checked_add(frame.extension_size)
-            .ok_or_else(|| {
-                LimboError::Corrupt("encrypted plaintext size overflows usize".into())
-            })?;
+        let plaintext_size = payload_size.checked_add(extension_size).ok_or_else(|| {
+            LimboError::Corrupt("encrypted plaintext size overflows usize".into())
+        })?;
+        // The sizes are from the log, and the computation of the body size
+        // below does one step for each chunk. A body is not smaller than its
+        // plaintext, so this check bounds that computation by the log size.
         if plaintext_size > self.remaining_bytes() {
             return Ok(Decode::Done(PayloadOutcome::Eof));
         }
-        let header_crc = frame.running_crc;
-        let payload_size = self.encrypted_payload_on_disk_size(plaintext_size)?;
-        // Get the body and the trailer into the buffer before any work on
-        // them. A request for data runs this phase again from its start, so
-        // a request after this point would compute the checksum of the bytes
-        // before it, and decrypt them, a second time.
-        let body_and_trailer = payload_size.checked_add(TX_TRAILER_SIZE).ok_or_else(|| {
+        let body_size = self.encrypted_payload_on_disk_size(plaintext_size)?;
+        let body_and_trailer = body_size.checked_add(TX_TRAILER_SIZE).ok_or_else(|| {
             LimboError::Corrupt("encrypted payload size overflows usize".to_string())
         })?;
-        if return_if_need_data!(self.try_consume_buffered(body_and_trailer)).is_none() {
-            return Ok(Decode::Done(PayloadOutcome::Eof));
-        }
-        self.buffer_offset = self.frame_anchor;
-        let Some(crc) = return_if_need_data!(self.consume_and_crc_bytes(payload_size, header_crc))
+        let Some(body_start) = return_if_need_data!(self.try_consume_buffered(body_and_trailer))
         else {
             return Ok(Decode::Done(PayloadOutcome::Eof));
         };
-        let Some(trailer) = return_if_need_data!(self.try_consume_fixed::<TX_TRAILER_SIZE>())
-        else {
-            return Ok(Decode::Done(PayloadOutcome::Eof));
-        };
-        // Keep the payload buffered for decryption after its on-disk checksum verifies.
-        self.buffer_offset = self.frame_anchor;
-        if trailer[..4] != crc.to_le_bytes() || trailer[4..] != END_MAGIC.to_le_bytes() {
+        let body_end = body_start + body_size;
+        // The trailer phase reads the trailer.
+        self.buffer_offset = body_end;
+
+        // Check the checksum of the bytes in the log before the decryption,
+        // so that damage to the log is reported as a bad frame and not as a
+        // decryption error.
+        let running_crc = crc32c::crc32c_append(header_crc, &self.buffer[body_start..body_end]);
+        let trailer = &self.buffer[body_end..body_end + TX_TRAILER_SIZE];
+        if trailer[..4] != running_crc.to_le_bytes() || trailer[4..] != END_MAGIC.to_le_bytes() {
             return Err(LimboError::Corrupt(
                 "invalid encrypted frame checksum or end marker".into(),
             )
             .into());
         }
-        Ok(Decode::Done(PayloadOutcome::Ok))
-    }
 
-    fn read_encrypted_plaintext(
-        &mut self,
-        plaintext_size: usize,
-        op_count: u32,
-        commit_ts: u64,
-        running_crc: u32,
-    ) -> DecodeResult<ReadEncryptedResult> {
-        let (nonce_size, tag_size) = {
-            let enc = self
-                .encryption_ctx
-                .as_ref()
-                .expect("encryption_ctx must be set for encrypted payload");
-            (enc.nonce_size(), enc.tag_size())
-        };
+        let encryption_ctx = self
+            .encryption_ctx
+            .as_ref()
+            .expect("encryption_ctx must be set for encrypted payload");
+        let (nonce_size, tag_size) = (encryption_ctx.nonce_size(), encryption_ctx.tag_size());
         let salt = self
             .header
             .as_ref()
             .expect("log header must be read before parsing")
             .salt;
-        let payload_ctx = EncryptedPayloadReadContext {
-            payload_size: plaintext_size,
-            op_count,
-            commit_ts,
-            salt,
-            nonce_size,
-            tag_size,
-        };
-        let chunk_count =
-            encrypted_payload_chunk_count(plaintext_size, self.encrypted_payload_chunk_size);
-        let mut running_crc = running_crc;
+        let chunk_size = self.encrypted_payload_chunk_size;
+        let chunk_count = encrypted_payload_chunk_count(plaintext_size, chunk_size);
         let mut plaintext = Vec::with_capacity(plaintext_size);
+        let mut chunk_start = body_start;
         for chunk_index in 0..chunk_count {
-            running_crc = match return_if_need_data!(self.read_and_decrypt_encrypted_chunk(
-                &payload_ctx,
-                chunk_index,
-                running_crc,
-            )) {
-                EncryptedChunkReadResult::Ok { running_crc } => running_crc,
-                EncryptedChunkReadResult::Eof => return Ok(Decode::Done(None)),
-            };
+            // A chunk has `chunk_size` bytes of plaintext. The last chunk
+            // has the remainder.
+            let plaintext_len =
+                encrypted_chunk_plaintext_len(plaintext_size, chunk_index, chunk_size)?;
+            let chunk_end =
+                chunk_start + encrypted_chunk_blob_size(plaintext_len, tag_size, nonce_size)?;
+            let is_last_chunk = chunk_index + 1 == chunk_count;
+            let aad = build_encrypted_chunk_aad(
+                salt,
+                is_last_chunk.then_some(plaintext_size as u64),
+                op_count,
+                commit_ts,
+                u32::try_from(chunk_index).map_err(|_| {
+                    LimboError::Corrupt("encrypted payload chunk index exceeds u32".to_string())
+                })?,
+            );
+            let (ciphertext, nonce) =
+                self.buffer[chunk_start..chunk_end].split_at(plaintext_len + tag_size);
+            encryption_ctx.decrypt_chunk_into(
+                ciphertext,
+                nonce,
+                &aad,
+                &mut self.decrypt_scratch,
+            )?;
+            if self.decrypt_scratch.len() != plaintext_len {
+                return Err(LimboError::Corrupt(format!(
+                    "decrypted chunk length mismatch: expected {plaintext_len}, got {}",
+                    self.decrypt_scratch.len()
+                ))
+                .into());
+            }
             plaintext.extend_from_slice(&self.decrypt_scratch);
+            chunk_start = chunk_end;
         }
-        if plaintext.len() != plaintext_size {
-            return Err(LimboError::Corrupt(format!(
-                "encrypted plaintext size mismatch: expected {plaintext_size}, got {}",
-                plaintext.len()
-            ))
-            .into());
-        }
-        Ok(Decode::Done(Some((plaintext, running_crc))))
-    }
+        turso_assert!(
+            chunk_start == body_end,
+            "the chunks of an encrypted frame do not fill its body"
+        );
 
-    /// given the chunk index, read the chunk off the disk and decrypt it
-    fn read_and_decrypt_encrypted_chunk(
-        &mut self,
-        payload_ctx: &EncryptedPayloadReadContext,
-        chunk_index: usize,
-        running_crc: u32,
-    ) -> DecodeResult<EncryptedChunkReadResult> {
-        // first we gotta figure out, how many bytes to read off the disk, its either
-        // `self.encrypted_payload_chunk_size` or the remainder in the last chunk
-        let plaintext_len = encrypted_chunk_plaintext_len(
-            payload_ctx.payload_size,
-            chunk_index,
-            self.encrypted_payload_chunk_size,
+        let (extension_block, recovery_payload) = plaintext.split_at(extension_size);
+        let portable_changes = find_extension_payload(
+            extension_block,
+            extension_record_count,
+            Some(EXTENSION_TYPE_PORTABLE_CHANGES),
         )?;
-        let on_disk_size =
-            encrypted_chunk_blob_size(plaintext_len, payload_ctx.tag_size, payload_ctx.nonce_size)?;
-        let chunk_count = encrypted_payload_chunk_count(
-            payload_ctx.payload_size,
-            self.encrypted_payload_chunk_size,
-        );
-        let is_last_chunk = chunk_index + 1 == chunk_count;
-
-        let aad = build_encrypted_chunk_aad(
-            payload_ctx.salt,
-            is_last_chunk.then_some(payload_ctx.payload_size as u64),
-            payload_ctx.op_count,
-            payload_ctx.commit_ts,
-            u32::try_from(chunk_index).map_err(|_| {
-                LimboError::Corrupt("encrypted payload chunk index exceeds u32".to_string())
-            })?,
-        );
-
-        if self.remaining_bytes() < on_disk_size {
-            return Ok(Decode::Done(EncryptedChunkReadResult::Eof));
-        }
-        return_if_need_data!(self.read_more_data(on_disk_size));
-        let start = self.buffer_offset;
-        let end = start + on_disk_size;
-
-        let (next_crc, decrypted_plaintext_len) = {
-            let encryption_ctx = self
-                .encryption_ctx
-                .as_ref()
-                .expect("encryption_ctx must be set for encrypted payload");
-            let decrypt_scratch = &mut self.decrypt_scratch;
-            let buffer = &self.buffer;
-            let blob = &buffer[start..end];
-            let next_crc = crc32c::crc32c_append(running_crc, blob);
-            let ciphertext = &blob[..plaintext_len + payload_ctx.tag_size];
-            let nonce = &blob[plaintext_len + payload_ctx.tag_size..];
-            encryption_ctx.decrypt_chunk_into(ciphertext, nonce, &aad, decrypt_scratch)?;
-            (next_crc, decrypt_scratch.len())
-        };
-
-        self.buffer_offset = end;
-        if decrypted_plaintext_len != plaintext_len {
-            return Err(LimboError::Corrupt(format!(
-                "decrypted chunk length mismatch: expected {plaintext_len}, got {decrypted_plaintext_len}"
-            )).into());
-        }
-
-        Ok(Decode::Done(EncryptedChunkReadResult::Ok {
-            running_crc: next_crc,
-        }))
+        let parsed_ops =
+            parse_ops_from_plaintext(recovery_payload, payload_size, op_count, commit_ts)?;
+        let fip = self.frame_in_progress.as_mut().expect("frame in progress");
+        fip.parsed_ops = parsed_ops;
+        fip.portable_changes = portable_changes;
+        fip.running_crc = running_crc;
+        Ok(Decode::Done(PayloadOutcome::Ok))
     }
 
     /// Parse an unencrypted payload field by field from the fed bytes.
@@ -968,6 +859,31 @@ impl LogDecoder {
             else {
                 return Ok(Decode::Done(PayloadOutcome::Eof));
             };
+            // Get the portable extension of the op into the buffer before
+            // the work on the payload. A request for data runs this op again
+            // from its start, so a request after the work on the payload
+            // would compute the checksum of the payload, and copy it, a
+            // second time. The positions in the buffer stay valid, because
+            // only a request for data moves the bytes of the buffer.
+            let extension = if has_portable_extension {
+                let Some((extension_len, len_bytes, len_bytes_len)) =
+                    return_if_need_data!(self.consume_varint_bytes())
+                else {
+                    return Ok(Decode::Done(PayloadOutcome::Eof));
+                };
+                let extension_len = usize::try_from(extension_len).map_err(|e| {
+                    LimboError::Corrupt(format!("op extension length overflows usize: {e}"))
+                })?;
+                let Some(extension_start) =
+                    return_if_need_data!(self.try_consume_buffered(extension_len))
+                else {
+                    return Ok(Decode::Done(PayloadOutcome::Eof));
+                };
+                Some((len_bytes, len_bytes_len, extension_start, extension_len))
+            } else {
+                None
+            };
+
             // The payload of a table op starts with the varint of its rowid.
             // Only the record after the varint is copied out of the buffer, so
             // the record is not moved again to remove the rowid. An error of
@@ -990,27 +906,19 @@ impl LogDecoder {
                 }
             };
 
-            let (portable_extension, extension_total_bytes) = if has_portable_extension {
-                let (extension_len, extension_len_bytes, extension_len_bytes_len) =
-                    match return_if_need_data!(self.consume_varint_bytes()) {
-                        Some((value, bytes, len)) => (value, bytes, len),
-                        None => return Ok(Decode::Done(PayloadOutcome::Eof)),
-                    };
-                running_crc = crc32c::crc32c_append(
-                    running_crc,
-                    &extension_len_bytes[..extension_len_bytes_len],
-                );
-                let extension_len = usize::try_from(extension_len).map_err(|e| {
-                    LimboError::Corrupt(format!("op extension length overflows usize: {e}"))
-                })?;
-                let extension = match return_if_need_data!(self.try_consume_bytes(extension_len)) {
-                    Some(bytes) => bytes,
-                    None => return Ok(Decode::Done(PayloadOutcome::Eof)),
-                };
-                running_crc = crc32c::crc32c_append(running_crc, &extension);
-                (extension, extension_len_bytes_len + extension_len)
-            } else {
-                (crate::alloc::vec![], 0)
+            // The checksum takes the bytes in their order in the log: the
+            // payload, then the extension.
+            let (portable_extension, extension_total_bytes) = match extension {
+                Some((len_bytes, len_bytes_len, extension_start, extension_len)) => {
+                    let bytes = &self.buffer[extension_start..extension_start + extension_len];
+                    running_crc = crc32c::crc32c_append(running_crc, &len_bytes[..len_bytes_len]);
+                    running_crc = crc32c::crc32c_append(running_crc, bytes);
+                    (
+                        crate::types::value_blob_from_slice(bytes)?,
+                        len_bytes_len + extension_len,
+                    )
+                }
+                None => (crate::alloc::vec![], 0),
             };
 
             let op_total_bytes = 6 + payload_len_bytes_len + payload_len + extension_total_bytes;
@@ -1197,23 +1105,6 @@ impl LogDecoder {
             commit_ts: fip.commit_ts,
             end_offset: self.last_valid_offset,
         })))
-    }
-
-    fn consume_and_crc_bytes(
-        &mut self,
-        mut amount: usize,
-        mut running_crc: u32,
-    ) -> DecodeResult<Option<u32>> {
-        const CHUNK_SIZE: usize = 64 * 1024;
-        while amount > 0 {
-            let chunk_len = amount.min(CHUNK_SIZE);
-            let Some(bytes) = return_if_need_data!(self.try_consume_bytes(chunk_len)) else {
-                return Ok(Decode::Done(None));
-            };
-            running_crc = crc32c::crc32c_append(running_crc, &bytes);
-            amount -= chunk_len;
-        }
-        Ok(Decode::Done(Some(running_crc)))
     }
 
     fn encrypted_payload_on_disk_size(&self, payload_size: usize) -> Result<usize> {
