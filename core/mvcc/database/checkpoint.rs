@@ -2146,12 +2146,28 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         self.state = CheckpointState::CheckpointWal;
         self.lock_states.pager_read_tx = false;
         self.lock_states.pager_write_tx = false;
-        let header = self.staged_checkpoint_header.take().ok_or_else(|| {
+        let mut header = self.staged_checkpoint_header.take().ok_or_else(|| {
             LimboError::InternalError(
                 "checkpoint header was not staged before pager commit".to_string(),
             )
         })?;
-        self.mvstore.global_header.write().replace(header);
+        let mut global_header = self.mvstore.global_header.write();
+        let current = global_header.as_ref().ok_or_else(|| {
+            LimboError::InternalError("global_header not initialized during checkpoint".to_string())
+        })?;
+        // A passive checkpoint stages the header before its publish window, and a commit in
+        // between can change the commit-owned fields. Keep the committed values, else the
+        // schema cookie moves back and each later write fails its cookie check.
+        //
+        // Do not assert an order between the staged cookie and the current cookie. Both
+        // orders occur in a correct run:
+        // - staged < current: a DDL commit completed after staging.
+        // - staged > current: staging reads the cookie from `db.schema`. A DDL commit updates
+        //   `db.schema` before it updates `global_header`, and staging and publish can run
+        //   between these two updates. The commit then writes its cookie to `global_header`.
+        copy_commit_owned_header_fields(&mut header, current);
+        global_header.replace(header);
+        drop(global_header);
         crate::without_allocation_faults!(self
             .publish_checkpointed_schema_roots()
             .expect(crate::alloc::ALLOC_ERR_MSG));
@@ -3253,15 +3269,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                         let staged_header = self.pager.io.block(|| {
                             self.pager.with_header_mut(|header| {
                                 // Keep pager-maintained fields (for example database_size/change_counter)
-                                // intact, and apply only MVCC header mutations that are authored via
-                                // SetCookie/PRAGMA paths.
-                                header.schema_cookie = checkpoint_header.schema_cookie;
-                                header.user_version = checkpoint_header.user_version;
-                                header.application_id = checkpoint_header.application_id;
-                                header.vacuum_mode_largest_root_page =
-                                    checkpoint_header.vacuum_mode_largest_root_page;
-                                header.incremental_vacuum_enabled =
-                                    checkpoint_header.incremental_vacuum_enabled;
+                                // intact.
+                                copy_commit_owned_header_fields(header, &checkpoint_header);
                                 *header
                             })
                         })?;
@@ -3538,6 +3547,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             }
         }
     }
+}
+
+/// Copies the header fields that MVCC commits write (through SetCookie and PRAGMA) from `src`
+/// to `dst`. The pager owns all other fields.
+fn copy_commit_owned_header_fields(dst: &mut DatabaseHeader, src: &DatabaseHeader) {
+    dst.schema_cookie = src.schema_cookie;
+    dst.user_version = src.user_version;
+    dst.application_id = src.application_id;
+    dst.vacuum_mode_largest_root_page = src.vacuum_mode_largest_root_page;
+    dst.incremental_vacuum_enabled = src.incremental_vacuum_enabled;
 }
 
 /// Tells whether a row is in the B-tree of the database file.
