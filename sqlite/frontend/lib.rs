@@ -8,7 +8,7 @@ mod typing;
 
 use std::{ops::Range, sync::Arc};
 use turso_core::dialect::{CastSource, TypeRef};
-use turso_core::schema::ForeignKeyTargetProblem;
+use turso_core::schema::{ForeignKeyTargetProblem, TypeDef};
 use turso_core::{ast, Dialect, DialectChecks, Result};
 use turso_parser::{lexer::Lexer, parser::Parser, token::TokenType};
 
@@ -73,6 +73,19 @@ impl DialectChecks for SqliteDialect {
     }
 
     fn check_capture_data_changes(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_column_type(
+        &self,
+        _column: &str,
+        _type_def: &TypeDef,
+        _array_dimensions: u32,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_domain_base_type(&self, _type_def: &TypeDef) -> Result<()> {
         Ok(())
     }
 

@@ -9,7 +9,7 @@ use crate::catalog::{self, PostgresDialect};
 use crate::error::{
     in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
 };
-use crate::pg_type::{regtype_oid_of_text, type_exists, RegClassInput};
+use crate::pg_type::{regtype_oid_of_text, type_exists, type_has_array, RegClassInput};
 use crate::roles::connection_roles;
 use crate::settings::{
     find_parameter, ConfigParameter, ConnectionSettings, Parameter, PgSessionState, SetRole,
@@ -2196,6 +2196,7 @@ fn translation_error(conn: &Arc<Connection>, error: ParseError) -> LimboError {
             ref schema,
             ref name,
             ref full_name,
+            is_array,
             used_as,
         } => {
             if let Some(schema) = schema {
@@ -2203,7 +2204,12 @@ fn translation_error(conn: &Arc<Connection>, error: ParseError) -> LimboError {
                     return missing_schema;
                 }
             }
-            if type_exists(conn, schema.as_deref(), name) {
+            let exists = if is_array {
+                type_has_array(conn, schema.as_deref(), name)
+            } else {
+                type_exists(conn, schema.as_deref(), name)
+            };
+            if exists {
                 sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, error.to_string(), None)
             } else {
                 sqlstate_error(

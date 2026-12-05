@@ -706,7 +706,7 @@ fn validate(
         let is_strict = options.contains_strict();
 
         for c in columns {
-            check_column_type(c, table_name, is_strict, resolver.schema())?;
+            check_column_type(c, table_name, is_strict, resolver)?;
         }
 
         let mut table = create_table(
@@ -1029,8 +1029,9 @@ pub(crate) fn check_column_type(
     column: &ast::ColumnDefinition,
     table_name: &str,
     is_strict: bool,
-    schema: &Schema,
+    catalog: &CatalogContext,
 ) -> Result<()> {
+    let schema = catalog.schema();
     let Some(col_type) = &column.col_type else {
         if is_strict {
             bail_parse_error!("missing datatype for {}.{}", table_name, column.col_name);
@@ -1040,6 +1041,14 @@ pub(crate) fn check_column_type(
     let type_name = &column_declared_type(&col_type.name);
     let is_builtin = is_builtin_strict_type(&col_type.name);
 
+    let type_def = schema.get_type_def_unchecked(type_name);
+    if let Some(td) = type_def {
+        catalog.dialect.checks().check_column_type(
+            column.col_name.as_str(),
+            td,
+            col_type.array_dimensions,
+        )?;
+    }
     if col_type.is_array() {
         // Arrays are encoded and decoded only in STRICT tables.
         if !is_strict {
@@ -1055,7 +1064,6 @@ pub(crate) fn check_column_type(
         return Ok(());
     }
 
-    let type_def = schema.get_type_def_unchecked(type_name);
     if !is_strict {
         // Domain constraints (CHECK, NOT NULL, DEFAULT) are enforced only in
         // STRICT tables. Any other name is a plain declared type with an affinity.
@@ -3297,8 +3305,16 @@ pub fn translate_create_domain(
     }
     check_name_not_cast_to("domain", &normalized_name, resolver)?;
 
-    // Validate base type exists — must be a primitive or a registered type
     let base_normalized = normalize_ident(base_type);
+    if let Some(base_type_def) = resolver.schema().get_type_def_unchecked(&base_normalized) {
+        resolver
+            .catalog
+            .dialect
+            .checks()
+            .check_domain_base_type(base_type_def)?;
+    }
+
+    // Validate base type exists — must be a primitive or a registered type
     let is_primitive = turso_macros::match_ignore_ascii_case!(match base_normalized.as_bytes() {
         b"INT" | b"INTEGER" | b"REAL" | b"TEXT" | b"BLOB" => true,
         _ => false,
@@ -3753,6 +3769,7 @@ pub(crate) fn type_def_uses_type(type_def: &TypeDef, registry_key: &str) -> Resu
         range_offsets: _,
         order: _,
         is_type_of_conditions: _,
+        is_pseudo: _,
         casts_to_numbers_and_booleans: _,
         output: _,
         subscript: _,

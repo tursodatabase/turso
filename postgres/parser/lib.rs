@@ -69,6 +69,9 @@ pub enum ParseError {
         name: String,
         /// The type as PostgreSQL writes it in errors, such as `public.t[]`.
         full_name: String,
+        /// Whether the name was written with `[]`, so that the question is
+        /// whether the array type exists.
+        is_array: bool,
         used_as: FunctionTypeUse,
     },
 }

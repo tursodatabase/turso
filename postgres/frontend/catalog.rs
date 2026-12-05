@@ -1,7 +1,7 @@
 use crate::functions::validate_pg_input;
 use crate::pg_type::{
     built_in_array_element, built_in_type, type_modifier_input, BuiltInType,
-    InformationSchemaFacts, Support, BUILT_IN_TYPES,
+    InformationSchemaFacts, BUILT_IN_TYPES,
 };
 use crate::roles::{connection_roles, schema_roles, Role, RoleCatalog};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -656,6 +656,40 @@ impl DialectChecks for PostgresDialect {
         ))
     }
 
+    fn check_column_type(
+        &self,
+        column: &str,
+        type_def: &turso_core::schema::TypeDef,
+        array_dimensions: u32,
+    ) -> Result<()> {
+        if !type_def.is_pseudo {
+            return Ok(());
+        }
+        Err(sqlstate_error(
+            turso_pg_parser::sqlstate::SQLSTATE_INVALID_TABLE_DEFINITION,
+            format!(
+                "column \"{column}\" has pseudo-type {}{}",
+                type_def.name,
+                "[]".repeat(array_dimensions as usize)
+            ),
+            None,
+        ))
+    }
+
+    fn check_domain_base_type(&self, type_def: &turso_core::schema::TypeDef) -> Result<()> {
+        if !type_def.is_pseudo {
+            return Ok(());
+        }
+        Err(sqlstate_error(
+            turso_pg_parser::sqlstate::SQLSTATE_DATATYPE_MISMATCH,
+            format!(
+                "\"{}\" is not a valid base type for a domain",
+                type_def.name
+            ),
+            None,
+        ))
+    }
+
     fn check_ctas_column_type(&self, column: &str, type_name: Option<&str>) -> Result<()> {
         let sqlstate = turso_pg_parser::sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED;
         Err(match type_name {
@@ -904,13 +938,10 @@ pub(crate) fn pg_type_oid(ty_str: &str) -> Option<i64> {
     lowered.or_else(|| {
         BUILT_IN_TYPES
             .iter()
-            .find(|ty| match ty.support {
-                Support::Registered(registered) => {
-                    ty.name == name
-                        || registered.name() == name
-                        || registered.aliases().contains(&name.as_str())
-                }
-                Support::Pseudo(_) => false,
+            .find(|ty| {
+                ty.name == name
+                    || ty.support.name() == name
+                    || ty.support.aliases().contains(&name.as_str())
             })
             .map(|ty| ty.oid)
     })

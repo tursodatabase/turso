@@ -484,6 +484,14 @@ expect error {
     type anyelement\[\] does not exist
 }
 
+test polymorphic-array-result {
+    CREATE FUNCTION f() RETURNS anyelement[] AS $$ SELECT 1 $$ LANGUAGE sql;
+}
+@sqlstate 42704
+expect error {
+    type "anyelement\[\]" does not exist
+}
+
 test record-parameter {
     CREATE FUNCTION f(record) RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;
 }
