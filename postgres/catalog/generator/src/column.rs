@@ -106,9 +106,9 @@ impl<'a> Field<'a> {
         self.kind.read(token).map(Some)
     }
 
-    /// The Rust expression that gives the value of this column as a
-    /// `turso_core::Value`, for a row in `self`. It calls `value` of the
-    /// module `builtin_rows` of `turso_pg_catalog`.
+    /// The Rust statement that writes the value of this column of a row in
+    /// `self` to `out`. It calls `put` of the module `builtin_rows` of
+    /// `turso_pg_catalog`.
     pub(crate) fn value_expression(&self) -> String {
         let name = self.name;
         let wrapper = match self.kind {
@@ -121,9 +121,9 @@ impl<'a> Field<'a> {
             _ => None,
         };
         match (wrapper, self.nullable) {
-            (None, _) => format!("value(self.{name})"),
-            (Some(wrapper), false) => format!("value({wrapper}(self.{name}))"),
-            (Some(wrapper), true) => format!("value(self.{name}.map({wrapper}))"),
+            (None, _) => format!("put(out, self.{name})"),
+            (Some(wrapper), false) => format!("put(out, {wrapper}(self.{name}))"),
+            (Some(wrapper), true) => format!("put(out, self.{name}.map({wrapper}))"),
         }
     }
 }

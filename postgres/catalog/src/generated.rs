@@ -2,10 +2,8 @@
 // Do not edit. To change this file, run postgres/catalog/update.sh or
 // `cargo run -p turso_pg_catalog_gen`.
 
-use turso_core::Value;
-
-use crate::builtin_rows::{value, Array, CatalogRow, CatalogRows, Vector};
-use crate::builtin_catalog::{CatalogTable, BuiltinRows, BuiltinCatalog};
+use crate::builtin_rows::{put, Array, CatalogRow, CatalogRows, Vector};
+use crate::builtin_catalog::{CatalogTable, BuiltinRows, BuiltinCatalog, RowSink};
 use crate::Oid;
 
 /// A row of `pg_aggregate`.
@@ -217,8 +215,8 @@ impl PgAggregate {
 }
 
 impl CatalogRow for PgAggregate {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.aggfnoid), value(self.aggkind), value(self.aggnumdirectargs), value(self.aggtransfn), value(self.aggfinalfn), value(self.aggcombinefn), value(self.aggserialfn), value(self.aggdeserialfn), value(self.aggmtransfn), value(self.aggminvtransfn), value(self.aggmfinalfn), value(self.aggfinalextra), value(self.aggmfinalextra), value(self.aggfinalmodify), value(self.aggmfinalmodify), value(self.aggsortop), value(self.aggtranstype), value(self.aggtransspace), value(self.aggmtranstype), value(self.aggmtransspace), value(self.agginitval), value(self.aggminitval)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.aggfnoid); put(out, self.aggkind); put(out, self.aggnumdirectargs); put(out, self.aggtransfn); put(out, self.aggfinalfn); put(out, self.aggcombinefn); put(out, self.aggserialfn); put(out, self.aggdeserialfn); put(out, self.aggmtransfn); put(out, self.aggminvtransfn); put(out, self.aggmfinalfn); put(out, self.aggfinalextra); put(out, self.aggmfinalextra); put(out, self.aggfinalmodify); put(out, self.aggmfinalmodify); put(out, self.aggsortop); put(out, self.aggtranstype); put(out, self.aggtransspace); put(out, self.aggmtranstype); put(out, self.aggmtransspace); put(out, self.agginitval); put(out, self.aggminitval);
     }
 }
 
@@ -275,8 +273,8 @@ impl PgAm {
 }
 
 impl CatalogRow for PgAm {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.amname), value(self.amhandler), value(self.amtype)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.amname); put(out, self.amhandler); put(out, self.amtype);
     }
 }
 
@@ -1277,8 +1275,8 @@ impl PgAmop {
 }
 
 impl CatalogRow for PgAmop {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.amopfamily), value(self.amoplefttype), value(self.amoprighttype), value(self.amopstrategy), value(self.amoppurpose), value(self.amopopr), value(self.amopmethod), value(self.amopsortfamily)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.amopfamily); put(out, self.amoplefttype); put(out, self.amoprighttype); put(out, self.amopstrategy); put(out, self.amoppurpose); put(out, self.amopopr); put(out, self.amopmethod); put(out, self.amopsortfamily);
     }
 }
 
@@ -2044,8 +2042,8 @@ impl PgAmproc {
 }
 
 impl CatalogRow for PgAmproc {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.amprocfamily), value(self.amproclefttype), value(self.amprocrighttype), value(self.amprocnum), value(self.amproc)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.amprocfamily); put(out, self.amproclefttype); put(out, self.amprocrighttype); put(out, self.amprocnum); put(out, self.amproc);
     }
 }
 
@@ -2095,8 +2093,8 @@ impl PgAttrdef {
 }
 
 impl CatalogRow for PgAttrdef {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.adrelid), value(self.adnum), value(self.adbin)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.adrelid); put(out, self.adnum); put(out, self.adbin);
     }
 }
 
@@ -2163,8 +2161,8 @@ impl PgAttribute {
 }
 
 impl CatalogRow for PgAttribute {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.attrelid), value(self.attname), value(self.atttypid), value(self.attlen), value(self.attnum), value(self.atttypmod), value(self.attndims), value(self.attbyval), value(self.attalign), value(self.attstorage), value(self.attcompression), value(self.attnotnull), value(self.atthasdef), value(self.atthasmissing), value(self.attidentity), value(self.attgenerated), value(self.attisdropped), value(self.attislocal), value(self.attinhcount), value(self.attcollation), value(self.attstattarget), value(self.attacl.map(Array)), value(self.attoptions.map(Array)), value(self.attfdwoptions.map(Array)), value(self.attmissingval)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.attrelid); put(out, self.attname); put(out, self.atttypid); put(out, self.attlen); put(out, self.attnum); put(out, self.atttypmod); put(out, self.attndims); put(out, self.attbyval); put(out, self.attalign); put(out, self.attstorage); put(out, self.attcompression); put(out, self.attnotnull); put(out, self.atthasdef); put(out, self.atthasmissing); put(out, self.attidentity); put(out, self.attgenerated); put(out, self.attisdropped); put(out, self.attislocal); put(out, self.attinhcount); put(out, self.attcollation); put(out, self.attstattarget); put(out, self.attacl.map(Array)); put(out, self.attoptions.map(Array)); put(out, self.attfdwoptions.map(Array)); put(out, self.attmissingval);
     }
 }
 
@@ -2219,8 +2217,8 @@ impl PgAuthMembers {
 }
 
 impl CatalogRow for PgAuthMembers {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.roleid), value(self.member), value(self.grantor), value(self.admin_option), value(self.inherit_option), value(self.set_option)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.roleid); put(out, self.member); put(out, self.grantor); put(out, self.admin_option); put(out, self.inherit_option); put(out, self.set_option);
     }
 }
 
@@ -2295,8 +2293,8 @@ impl PgAuthid {
 }
 
 impl CatalogRow for PgAuthid {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.rolname), value(self.rolsuper), value(self.rolinherit), value(self.rolcreaterole), value(self.rolcreatedb), value(self.rolcanlogin), value(self.rolreplication), value(self.rolbypassrls), value(self.rolconnlimit), value(self.rolpassword), value(self.rolvaliduntil)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.rolname); put(out, self.rolsuper); put(out, self.rolinherit); put(out, self.rolcreaterole); put(out, self.rolcreatedb); put(out, self.rolcanlogin); put(out, self.rolreplication); put(out, self.rolbypassrls); put(out, self.rolconnlimit); put(out, self.rolpassword); put(out, self.rolvaliduntil);
     }
 }
 
@@ -2583,8 +2581,8 @@ impl PgCast {
 }
 
 impl CatalogRow for PgCast {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.castsource), value(self.casttarget), value(self.castfunc), value(self.castcontext), value(self.castmethod)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.castsource); put(out, self.casttarget); put(out, self.castfunc); put(out, self.castcontext); put(out, self.castmethod);
     }
 }
 
@@ -2665,8 +2663,8 @@ impl PgClass {
 }
 
 impl CatalogRow for PgClass {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.relname), value(self.relnamespace), value(self.reltype), value(self.reloftype), value(self.relowner), value(self.relam), value(self.relfilenode), value(self.reltablespace), value(self.relpages), value(self.reltuples), value(self.relallvisible), value(self.relallfrozen), value(self.reltoastrelid), value(self.relhasindex), value(self.relisshared), value(self.relpersistence), value(self.relkind), value(self.relnatts), value(self.relchecks), value(self.relhasrules), value(self.relhastriggers), value(self.relhassubclass), value(self.relrowsecurity), value(self.relforcerowsecurity), value(self.relispopulated), value(self.relreplident), value(self.relispartition), value(self.relrewrite), value(self.relfrozenxid), value(self.relminmxid), value(self.relacl.map(Array)), value(self.reloptions.map(Array)), value(self.relpartbound)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.relname); put(out, self.relnamespace); put(out, self.reltype); put(out, self.reloftype); put(out, self.relowner); put(out, self.relam); put(out, self.relfilenode); put(out, self.reltablespace); put(out, self.relpages); put(out, self.reltuples); put(out, self.relallvisible); put(out, self.relallfrozen); put(out, self.reltoastrelid); put(out, self.relhasindex); put(out, self.relisshared); put(out, self.relpersistence); put(out, self.relkind); put(out, self.relnatts); put(out, self.relchecks); put(out, self.relhasrules); put(out, self.relhastriggers); put(out, self.relhassubclass); put(out, self.relrowsecurity); put(out, self.relforcerowsecurity); put(out, self.relispopulated); put(out, self.relreplident); put(out, self.relispartition); put(out, self.relrewrite); put(out, self.relfrozenxid); put(out, self.relminmxid); put(out, self.relacl.map(Array)); put(out, self.reloptions.map(Array)); put(out, self.relpartbound);
     }
 }
 
@@ -2731,8 +2729,8 @@ impl PgCollation {
 }
 
 impl CatalogRow for PgCollation {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.collname), value(self.collnamespace), value(self.collowner), value(self.collprovider), value(self.collisdeterministic), value(self.collencoding), value(self.collcollate), value(self.collctype), value(self.colllocale), value(self.collicurules), value(self.collversion)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.collname); put(out, self.collnamespace); put(out, self.collowner); put(out, self.collprovider); put(out, self.collisdeterministic); put(out, self.collencoding); put(out, self.collcollate); put(out, self.collctype); put(out, self.colllocale); put(out, self.collicurules); put(out, self.collversion);
     }
 }
 
@@ -2809,8 +2807,8 @@ impl PgConstraint {
 }
 
 impl CatalogRow for PgConstraint {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.conname), value(self.connamespace), value(self.contype), value(self.condeferrable), value(self.condeferred), value(self.conenforced), value(self.convalidated), value(self.conrelid), value(self.contypid), value(self.conindid), value(self.conparentid), value(self.confrelid), value(self.confupdtype), value(self.confdeltype), value(self.confmatchtype), value(self.conislocal), value(self.coninhcount), value(self.connoinherit), value(self.conperiod), value(self.conkey.map(Array)), value(self.confkey.map(Array)), value(self.conpfeqop.map(Array)), value(self.conppeqop.map(Array)), value(self.conffeqop.map(Array)), value(self.confdelsetcols.map(Array)), value(self.conexclop.map(Array)), value(self.conbin)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.conname); put(out, self.connamespace); put(out, self.contype); put(out, self.condeferrable); put(out, self.condeferred); put(out, self.conenforced); put(out, self.convalidated); put(out, self.conrelid); put(out, self.contypid); put(out, self.conindid); put(out, self.conparentid); put(out, self.confrelid); put(out, self.confupdtype); put(out, self.confdeltype); put(out, self.confmatchtype); put(out, self.conislocal); put(out, self.coninhcount); put(out, self.connoinherit); put(out, self.conperiod); put(out, self.conkey.map(Array)); put(out, self.confkey.map(Array)); put(out, self.conpfeqop.map(Array)); put(out, self.conppeqop.map(Array)); put(out, self.conffeqop.map(Array)); put(out, self.confdelsetcols.map(Array)); put(out, self.conexclop.map(Array)); put(out, self.conbin);
     }
 }
 
@@ -2993,8 +2991,8 @@ impl PgConversion {
 }
 
 impl CatalogRow for PgConversion {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.conname), value(self.connamespace), value(self.conowner), value(self.conforencoding), value(self.contoencoding), value(self.conproc), value(self.condefault)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.conname); put(out, self.connamespace); put(out, self.conowner); put(out, self.conforencoding); put(out, self.contoencoding); put(out, self.conproc); put(out, self.condefault);
     }
 }
 
@@ -3058,8 +3056,8 @@ impl PgDatabase {
 }
 
 impl CatalogRow for PgDatabase {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.datname), value(self.datdba), value(self.encoding), value(self.datlocprovider), value(self.datistemplate), value(self.datallowconn), value(self.dathasloginevt), value(self.datconnlimit), value(self.datfrozenxid), value(self.datminmxid), value(self.dattablespace), value(self.datcollate), value(self.datctype), value(self.datlocale), value(self.daticurules), value(self.datcollversion), value(self.datacl.map(Array))]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.datname); put(out, self.datdba); put(out, self.encoding); put(out, self.datlocprovider); put(out, self.datistemplate); put(out, self.datallowconn); put(out, self.dathasloginevt); put(out, self.datconnlimit); put(out, self.datfrozenxid); put(out, self.datminmxid); put(out, self.dattablespace); put(out, self.datcollate); put(out, self.datctype); put(out, self.datlocale); put(out, self.daticurules); put(out, self.datcollversion); put(out, self.datacl.map(Array));
     }
 }
 
@@ -3103,8 +3101,8 @@ impl PgDbRoleSetting {
 }
 
 impl CatalogRow for PgDbRoleSetting {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.setdatabase), value(self.setrole), value(self.setconfig.map(Array))]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.setdatabase); put(out, self.setrole); put(out, self.setconfig.map(Array));
     }
 }
 
@@ -3155,8 +3153,8 @@ impl PgDefaultAcl {
 }
 
 impl CatalogRow for PgDefaultAcl {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.defaclrole), value(self.defaclnamespace), value(self.defaclobjtype), value(Array(self.defaclacl))]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.defaclrole); put(out, self.defaclnamespace); put(out, self.defaclobjtype); put(out, Array(self.defaclacl));
     }
 }
 
@@ -3205,8 +3203,8 @@ impl PgDepend {
 }
 
 impl CatalogRow for PgDepend {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.classid), value(self.objid), value(self.objsubid), value(self.refclassid), value(self.refobjid), value(self.refobjsubid), value(self.deptype)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.classid); put(out, self.objid); put(out, self.objsubid); put(out, self.refclassid); put(out, self.refobjid); put(out, self.refobjsubid); put(out, self.deptype);
     }
 }
 
@@ -6926,8 +6924,8 @@ impl PgDescription {
 }
 
 impl CatalogRow for PgDescription {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.objoid), value(self.classoid), value(self.objsubid), value(self.description)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.objoid); put(out, self.classoid); put(out, self.objsubid); put(out, self.description);
     }
 }
 
@@ -6978,8 +6976,8 @@ impl PgEnum {
 }
 
 impl CatalogRow for PgEnum {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.enumtypid), value(self.enumsortorder), value(self.enumlabel)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.enumtypid); put(out, self.enumsortorder); put(out, self.enumlabel);
     }
 }
 
@@ -7032,8 +7030,8 @@ impl PgEventTrigger {
 }
 
 impl CatalogRow for PgEventTrigger {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.evtname), value(self.evtevent), value(self.evtowner), value(self.evtfoid), value(self.evtenabled), value(self.evttags.map(Array))]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.evtname); put(out, self.evtevent); put(out, self.evtowner); put(out, self.evtfoid); put(out, self.evtenabled); put(out, self.evttags.map(Array));
     }
 }
 
@@ -7087,8 +7085,8 @@ impl PgExtension {
 }
 
 impl CatalogRow for PgExtension {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.extname), value(self.extowner), value(self.extnamespace), value(self.extrelocatable), value(self.extversion), value(self.extconfig.map(Array)), value(self.extcondition.map(Array))]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.extname); put(out, self.extowner); put(out, self.extnamespace); put(out, self.extrelocatable); put(out, self.extversion); put(out, self.extconfig.map(Array)); put(out, self.extcondition.map(Array));
     }
 }
 
@@ -7143,8 +7141,8 @@ impl PgForeignDataWrapper {
 }
 
 impl CatalogRow for PgForeignDataWrapper {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.fdwname), value(self.fdwowner), value(self.fdwhandler), value(self.fdwvalidator), value(self.fdwacl.map(Array)), value(self.fdwoptions.map(Array))]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.fdwname); put(out, self.fdwowner); put(out, self.fdwhandler); put(out, self.fdwvalidator); put(out, self.fdwacl.map(Array)); put(out, self.fdwoptions.map(Array));
     }
 }
 
@@ -7198,8 +7196,8 @@ impl PgForeignServer {
 }
 
 impl CatalogRow for PgForeignServer {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.srvname), value(self.srvowner), value(self.srvfdw), value(self.srvtype), value(self.srvversion), value(self.srvacl.map(Array)), value(self.srvoptions.map(Array))]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.srvname); put(out, self.srvowner); put(out, self.srvfdw); put(out, self.srvtype); put(out, self.srvversion); put(out, self.srvacl.map(Array)); put(out, self.srvoptions.map(Array));
     }
 }
 
@@ -7250,8 +7248,8 @@ impl PgForeignTable {
 }
 
 impl CatalogRow for PgForeignTable {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.ftrelid), value(self.ftserver), value(self.ftoptions.map(Array))]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.ftrelid); put(out, self.ftserver); put(out, self.ftoptions.map(Array));
     }
 }
 
@@ -7321,8 +7319,8 @@ impl PgIndex {
 }
 
 impl CatalogRow for PgIndex {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.indexrelid), value(self.indrelid), value(self.indnatts), value(self.indnkeyatts), value(self.indisunique), value(self.indnullsnotdistinct), value(self.indisprimary), value(self.indisexclusion), value(self.indimmediate), value(self.indisclustered), value(self.indisvalid), value(self.indcheckxmin), value(self.indisready), value(self.indislive), value(self.indisreplident), value(Vector(self.indkey)), value(Vector(self.indcollation)), value(Vector(self.indclass)), value(Vector(self.indoption)), value(self.indexprs), value(self.indpred)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.indexrelid); put(out, self.indrelid); put(out, self.indnatts); put(out, self.indnkeyatts); put(out, self.indisunique); put(out, self.indnullsnotdistinct); put(out, self.indisprimary); put(out, self.indisexclusion); put(out, self.indimmediate); put(out, self.indisclustered); put(out, self.indisvalid); put(out, self.indcheckxmin); put(out, self.indisready); put(out, self.indislive); put(out, self.indisreplident); put(out, Vector(self.indkey)); put(out, Vector(self.indcollation)); put(out, Vector(self.indclass)); put(out, Vector(self.indoption)); put(out, self.indexprs); put(out, self.indpred);
     }
 }
 
@@ -7368,8 +7366,8 @@ impl PgInherits {
 }
 
 impl CatalogRow for PgInherits {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.inhrelid), value(self.inhparent), value(self.inhseqno), value(self.inhdetachpending)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.inhrelid); put(out, self.inhparent); put(out, self.inhseqno); put(out, self.inhdetachpending);
     }
 }
 
@@ -7415,8 +7413,8 @@ impl PgInitPrivs {
 }
 
 impl CatalogRow for PgInitPrivs {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.objoid), value(self.classoid), value(self.objsubid), value(self.privtype), value(Array(self.initprivs))]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.objoid); put(out, self.classoid); put(out, self.objsubid); put(out, self.privtype); put(out, Array(self.initprivs));
     }
 }
 
@@ -7474,8 +7472,8 @@ impl PgLanguage {
 }
 
 impl CatalogRow for PgLanguage {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.lanname), value(self.lanowner), value(self.lanispl), value(self.lanpltrusted), value(self.lanplcallfoid), value(self.laninline), value(self.lanvalidator), value(self.lanacl.map(Array))]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.lanname); put(out, self.lanowner); put(out, self.lanispl); put(out, self.lanpltrusted); put(out, self.lanplcallfoid); put(out, self.laninline); put(out, self.lanvalidator); put(out, self.lanacl.map(Array));
     }
 }
 
@@ -7519,8 +7517,8 @@ impl PgLargeobject {
 }
 
 impl CatalogRow for PgLargeobject {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.loid), value(self.pageno), value(self.data)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.loid); put(out, self.pageno); put(out, self.data);
     }
 }
 
@@ -7569,8 +7567,8 @@ impl PgLargeobjectMetadata {
 }
 
 impl CatalogRow for PgLargeobjectMetadata {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.lomowner), value(self.lomacl.map(Array))]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.lomowner); put(out, self.lomacl.map(Array));
     }
 }
 
@@ -7623,8 +7621,8 @@ impl PgNamespace {
 }
 
 impl CatalogRow for PgNamespace {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.nspname), value(self.nspowner), value(self.nspacl.map(Array))]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.nspname); put(out, self.nspowner); put(out, self.nspacl.map(Array));
     }
 }
 
@@ -7856,8 +7854,8 @@ impl PgOpclass {
 }
 
 impl CatalogRow for PgOpclass {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.opcmethod), value(self.opcname), value(self.opcnamespace), value(self.opcowner), value(self.opcfamily), value(self.opcintype), value(self.opcdefault), value(self.opckeytype)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.opcmethod); put(out, self.opcname); put(out, self.opcnamespace); put(out, self.opcowner); put(out, self.opcfamily); put(out, self.opcintype); put(out, self.opcdefault); put(out, self.opckeytype);
     }
 }
 
@@ -8717,8 +8715,8 @@ impl PgOperator {
 }
 
 impl CatalogRow for PgOperator {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.oprname), value(self.oprnamespace), value(self.oprowner), value(self.oprkind), value(self.oprcanmerge), value(self.oprcanhash), value(self.oprleft), value(self.oprright), value(self.oprresult), value(self.oprcom), value(self.oprnegate), value(self.oprcode), value(self.oprrest), value(self.oprjoin)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.oprname); put(out, self.oprnamespace); put(out, self.oprowner); put(out, self.oprkind); put(out, self.oprcanmerge); put(out, self.oprcanhash); put(out, self.oprleft); put(out, self.oprright); put(out, self.oprresult); put(out, self.oprcom); put(out, self.oprnegate); put(out, self.oprcode); put(out, self.oprrest); put(out, self.oprjoin);
     }
 }
 
@@ -8915,8 +8913,8 @@ impl PgOpfamily {
 }
 
 impl CatalogRow for PgOpfamily {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.opfmethod), value(self.opfname), value(self.opfnamespace), value(self.opfowner)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.opfmethod); put(out, self.opfname); put(out, self.opfnamespace); put(out, self.opfowner);
     }
 }
 
@@ -8965,8 +8963,8 @@ impl PgParameterAcl {
 }
 
 impl CatalogRow for PgParameterAcl {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.parname), value(self.paracl.map(Array))]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.parname); put(out, self.paracl.map(Array));
     }
 }
 
@@ -9022,8 +9020,8 @@ impl PgPartitionedTable {
 }
 
 impl CatalogRow for PgPartitionedTable {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.partrelid), value(self.partstrat), value(self.partnatts), value(self.partdefid), value(Vector(self.partattrs)), value(Vector(self.partclass)), value(Vector(self.partcollation)), value(self.partexprs)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.partrelid); put(out, self.partstrat); put(out, self.partnatts); put(out, self.partdefid); put(out, Vector(self.partattrs)); put(out, Vector(self.partclass)); put(out, Vector(self.partcollation)); put(out, self.partexprs);
     }
 }
 
@@ -9077,8 +9075,8 @@ impl PgPolicy {
 }
 
 impl CatalogRow for PgPolicy {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.polname), value(self.polrelid), value(self.polcmd), value(self.polpermissive), value(Array(self.polroles)), value(self.polqual), value(self.polwithcheck)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.polname); put(out, self.polrelid); put(out, self.polcmd); put(out, self.polpermissive); put(out, Array(self.polroles)); put(out, self.polqual); put(out, self.polwithcheck);
     }
 }
 
@@ -9807,10 +9805,10 @@ pub static PG_PROC: [PgProc; 3397] = [
     PgProc { oid: 1174, proname: "timestamptz", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 1184, proargtypes: &[1082], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "date_timestamptz", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 1175, proname: "justify_hours", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 1186, proargtypes: &[1186], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "interval_justify_hours", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 1176, proname: "timestamptz", pronamespace: 11, proowner: 10, prolang: 14, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 1184, proargtypes: &[1082, 1083], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "see system_functions.sql", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 1177, proname: "jsonb_path_exists_tz", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 4, pronargdefaults: 0, prorettype: 16, proargtypes: &[3802, 4072, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_path_exists_tz", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 1177, proname: "jsonb_path_exists_tz", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 4, pronargdefaults: 2, prorettype: 16, proargtypes: &[3802, 4072, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("'{}', false"), protrftypes: None, prosrc: "jsonb_path_exists_tz", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 1178, proname: "date", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 1082, proargtypes: &[1184], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "timestamptz_date", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 1179, proname: "jsonb_path_query_tz", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 1000.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: true, provolatile: 's', proparallel: 's', pronargs: 4, pronargdefaults: 0, prorettype: 3802, proargtypes: &[3802, 4072, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_path_query_tz", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 1180, proname: "jsonb_path_query_array_tz", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 4, pronargdefaults: 0, prorettype: 3802, proargtypes: &[3802, 4072, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_path_query_array_tz", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 1179, proname: "jsonb_path_query_tz", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 1000.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: true, provolatile: 's', proparallel: 's', pronargs: 4, pronargdefaults: 2, prorettype: 3802, proargtypes: &[3802, 4072, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("'{}', false"), protrftypes: None, prosrc: "jsonb_path_query_tz", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 1180, proname: "jsonb_path_query_array_tz", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 4, pronargdefaults: 2, prorettype: 3802, proargtypes: &[3802, 4072, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("'{}', false"), protrftypes: None, prosrc: "jsonb_path_query_array_tz", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 1181, proname: "age", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 'r', pronargs: 1, pronargdefaults: 0, prorettype: 23, proargtypes: &[28], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "xid_age", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 1188, proname: "timestamptz_mi", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 1186, proargtypes: &[1184, 1184], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "timestamp_mi", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 1189, proname: "timestamptz_pl_interval", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 1184, proargtypes: &[1184, 1186], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "timestamptz_pl_interval", probin: None, prosqlbody: None, proconfig: None, proacl: None },
@@ -9853,7 +9851,7 @@ pub static PG_PROC: [PgProc; 3397] = [
     PgProc { oid: 1264, proname: "pg_char_to_encoding", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 23, proargtypes: &[19], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "PG_char_to_encoding", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 1265, proname: "tidne", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: true, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 16, proargtypes: &[27, 27], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "tidne", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 1267, proname: "cidr_in", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 650, proargtypes: &[2275], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "cidr_in", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 1268, proname: "parse_ident", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 1009, proargtypes: &[25, 16], proallargtypes: None, proargmodes: None, proargnames: Some(&["str", "strict"]), proargdefaults: None, protrftypes: None, prosrc: "parse_ident", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 1268, proname: "parse_ident", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 1, prorettype: 1009, proargtypes: &[25, 16], proallargtypes: None, proargmodes: None, proargnames: Some(&["str", "strict"]), proargdefaults: Some("true"), protrftypes: None, prosrc: "parse_ident", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 1269, proname: "pg_column_size", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 23, proargtypes: &[2276], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "pg_column_size", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 1271, proname: "overlaps", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 4, pronargdefaults: 0, prorettype: 16, proargtypes: &[1266, 1266, 1266, 1266], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "overlaps_timetz", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 1272, proname: "datetime_pl", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 1114, proargtypes: &[1082, 1083], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "datetime_timestamp", probin: None, prosqlbody: None, proconfig: None, proacl: None },
@@ -10384,14 +10382,14 @@ pub static PG_PROC: [PgProc; 3397] = [
     PgProc { oid: 2020, proname: "date_trunc", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 1114, proargtypes: &[25, 1114], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "timestamp_trunc", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2021, proname: "date_part", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 701, proargtypes: &[25, 1114], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "timestamp_part", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2022, proname: "pg_stat_get_activity", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 100.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: true, provolatile: 's', proparallel: 'r', pronargs: 1, pronargdefaults: 0, prorettype: 2249, proargtypes: &[23], proallargtypes: Some(&[23, 26, 23, 26, 25, 25, 25, 25, 25, 1184, 1184, 1184, 1184, 869, 25, 23, 28, 28, 25, 16, 25, 25, 23, 25, 1700, 25, 16, 25, 16, 16, 23, 20]), proargmodes: Some(&['i', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o']), proargnames: Some(&["pid", "datid", "pid", "usesysid", "application_name", "state", "query", "wait_event_type", "wait_event", "xact_start", "query_start", "backend_start", "state_change", "client_addr", "client_hostname", "client_port", "backend_xid", "backend_xmin", "backend_type", "ssl", "sslversion", "sslcipher", "sslbits", "ssl_client_dn", "ssl_client_serial", "ssl_issuer_dn", "gss_auth", "gss_princ", "gss_enc", "gss_delegation", "leader_pid", "query_id"]), proargdefaults: None, protrftypes: None, prosrc: "pg_stat_get_activity", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 2023, proname: "jsonb_path_query_first_tz", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 4, pronargdefaults: 0, prorettype: 3802, proargtypes: &[3802, 4072, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_path_query_first_tz", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 2023, proname: "jsonb_path_query_first_tz", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 4, pronargdefaults: 2, prorettype: 3802, proargtypes: &[3802, 4072, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("'{}', false"), protrftypes: None, prosrc: "jsonb_path_query_first_tz", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2024, proname: "timestamp", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 1114, proargtypes: &[1082], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "date_timestamp", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2025, proname: "timestamp", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 1114, proargtypes: &[1082, 1083], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "datetime_timestamp", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2026, proname: "pg_backend_pid", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 'r', pronargs: 0, pronargdefaults: 0, prorettype: 23, proargtypes: &[], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "pg_backend_pid", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2027, proname: "timestamp", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 1114, proargtypes: &[1184], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "timestamptz_timestamp", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2028, proname: "timestamptz", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 1184, proargtypes: &[1114], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "timestamp_timestamptz", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2029, proname: "date", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 1082, proargtypes: &[1114], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "timestamp_date", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 2030, proname: "jsonb_path_match_tz", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 4, pronargdefaults: 0, prorettype: 16, proargtypes: &[3802, 4072, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_path_match_tz", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 2030, proname: "jsonb_path_match_tz", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 4, pronargdefaults: 2, prorettype: 16, proargtypes: &[3802, 4072, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("'{}', false"), protrftypes: None, prosrc: "jsonb_path_match_tz", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2031, proname: "timestamp_mi", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 1186, proargtypes: &[1114, 1114], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "timestamp_mi", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2032, proname: "timestamp_pl_interval", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 1114, proargtypes: &[1114, 1186], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "timestamp_pl_interval", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2033, proname: "timestamp_mi_interval", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 1114, proargtypes: &[1114, 1186], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "timestamp_mi_interval", probin: None, prosqlbody: None, proconfig: None, proacl: None },
@@ -10446,7 +10444,7 @@ pub static PG_PROC: [PgProc; 3397] = [
     PgProc { oid: 2092, proname: "array_upper", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 23, proargtypes: &[2277, 23], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "array_upper", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2093, proname: "pg_conversion_is_visible", pronamespace: 11, proowner: 10, prolang: 12, procost: 10.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 16, proargtypes: &[26], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "pg_conversion_is_visible", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2094, proname: "pg_stat_get_backend_activity_start", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 'r', pronargs: 1, pronargdefaults: 0, prorettype: 1184, proargtypes: &[23], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "pg_stat_get_backend_activity_start", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 2096, proname: "pg_terminate_backend", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 16, proargtypes: &[23, 20], proallargtypes: None, proargmodes: None, proargnames: Some(&["pid", "timeout"]), proargdefaults: None, protrftypes: None, prosrc: "pg_terminate_backend", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 2096, proname: "pg_terminate_backend", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 's', pronargs: 2, pronargdefaults: 1, prorettype: 16, proargtypes: &[23, 20], proallargtypes: None, proargmodes: None, proargnames: Some(&["pid", "timeout"]), proargdefaults: Some("0"), protrftypes: None, prosrc: "pg_terminate_backend", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2098, proname: "pg_get_functiondef", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 25, proargtypes: &[26], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "pg_get_functiondef", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2100, proname: "avg", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'a', prosecdef: false, proleakproof: false, proisstrict: false, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 1700, proargtypes: &[20], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "aggregate_dummy", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2101, proname: "avg", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'a', prosecdef: false, proleakproof: false, proisstrict: false, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 1700, proargtypes: &[23], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "aggregate_dummy", probin: None, prosqlbody: None, proconfig: None, proacl: None },
@@ -10520,7 +10518,7 @@ pub static PG_PROC: [PgProc; 3397] = [
     PgProc { oid: 2169, proname: "power", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 1700, proargtypes: &[1700, 1700], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "numeric_power", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2170, proname: "width_bucket", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 4, pronargdefaults: 0, prorettype: 23, proargtypes: &[1700, 1700, 1700, 23], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "width_bucket_numeric", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2171, proname: "pg_cancel_backend", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 16, proargtypes: &[23], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "pg_cancel_backend", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 2172, proname: "pg_backup_start", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 'r', pronargs: 2, pronargdefaults: 0, prorettype: 3220, proargtypes: &[25, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "pg_backup_start", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 2172, proname: "pg_backup_start", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 'r', pronargs: 2, pronargdefaults: 1, prorettype: 3220, proargtypes: &[25, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("false"), protrftypes: None, prosrc: "pg_backup_start", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2174, proname: "bpchar_pattern_lt", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: true, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 16, proargtypes: &[1042, 1042], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "bpchar_pattern_lt", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2175, proname: "bpchar_pattern_le", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: true, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 16, proargtypes: &[1042, 1042], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "bpchar_pattern_le", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2176, proname: "array_length", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 23, proargtypes: &[2277, 23], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "array_length", probin: None, prosqlbody: None, proconfig: None, proacl: None },
@@ -10621,7 +10619,7 @@ pub static PG_PROC: [PgProc; 3397] = [
     PgProc { oid: 2304, proname: "internal_in", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 2281, proargtypes: &[2275], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "internal_in", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2305, proname: "internal_out", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 2275, proargtypes: &[2281], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "internal_out", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2306, proname: "pg_stat_get_slru", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 100.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: true, provolatile: 's', proparallel: 'r', pronargs: 0, pronargdefaults: 0, prorettype: 2249, proargtypes: &[], proallargtypes: Some(&[25, 20, 20, 20, 20, 20, 20, 20, 1184]), proargmodes: Some(&['o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o']), proargnames: Some(&["name", "blks_zeroed", "blks_hit", "blks_read", "blks_written", "blks_exists", "flushes", "truncates", "stats_reset"]), proargdefaults: None, protrftypes: None, prosrc: "pg_stat_get_slru", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 2307, proname: "pg_stat_reset_slru", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: false, provolatile: 'v', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 2278, proargtypes: &[25], proallargtypes: None, proargmodes: None, proargnames: Some(&["target"]), proargdefaults: None, protrftypes: None, prosrc: "pg_stat_reset_slru", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 2307, proname: "pg_stat_reset_slru", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: false, provolatile: 'v', proparallel: 's', pronargs: 1, pronargdefaults: 1, prorettype: 2278, proargtypes: &[25], proallargtypes: None, proargmodes: None, proargnames: Some(&["target"]), proargdefaults: Some("NULL"), protrftypes: None, prosrc: "pg_stat_reset_slru", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2308, proname: "ceil", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 701, proargtypes: &[701], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "dceil", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2309, proname: "floor", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 701, proargtypes: &[701], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "dfloor", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2310, proname: "sign", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 701, proargtypes: &[701], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "dsign", probin: None, prosqlbody: None, proconfig: None, proacl: None },
@@ -10904,7 +10902,7 @@ pub static PG_PROC: [PgProc; 3397] = [
     PgProc { oid: 2736, proname: "cosd", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 701, proargtypes: &[701], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "dcosd", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2737, proname: "tand", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 701, proargtypes: &[701], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "dtand", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2738, proname: "cotd", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 701, proargtypes: &[701], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "dcotd", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 2739, proname: "pg_backup_stop", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 'r', pronargs: 1, pronargdefaults: 0, prorettype: 2249, proargtypes: &[16], proallargtypes: Some(&[16, 3220, 25, 25]), proargmodes: Some(&['i', 'o', 'o', 'o']), proargnames: Some(&["wait_for_archive", "lsn", "labelfile", "spcmapfile"]), proargdefaults: None, protrftypes: None, prosrc: "pg_backup_stop", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 2739, proname: "pg_backup_stop", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 'r', pronargs: 1, pronargdefaults: 1, prorettype: 2249, proargtypes: &[16], proallargtypes: Some(&[16, 3220, 25, 25]), proargmodes: Some(&['i', 'o', 'o', 'o']), proargnames: Some(&["wait_for_archive", "lsn", "labelfile", "spcmapfile"]), proargdefaults: Some("true"), protrftypes: None, prosrc: "pg_backup_stop", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2740, proname: "numeric_avg_serialize", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 17, proargtypes: &[2281], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "numeric_avg_serialize", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2741, proname: "numeric_avg_deserialize", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 2281, proargtypes: &[17, 2281], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "numeric_avg_deserialize", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 2743, proname: "ginarrayextract", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 3, pronargdefaults: 0, prorettype: 2281, proargtypes: &[2277, 2281, 2281], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "ginarrayextract", probin: None, prosqlbody: None, proconfig: None, proacl: None },
@@ -11293,8 +11291,8 @@ pub static PG_PROC: [PgProc; 3397] = [
     PgProc { oid: 3255, proname: "bttextsortsupport", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 2278, proargtypes: &[2281], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "bttextsortsupport", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3259, proname: "generate_series", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 1000.0, provariadic: 0, prosupport: 6357, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: true, provolatile: 'i', proparallel: 's', pronargs: 3, pronargdefaults: 0, prorettype: 1700, proargtypes: &[1700, 1700, 1700], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "generate_series_step_numeric", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3260, proname: "generate_series", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 1000.0, provariadic: 0, prosupport: 6357, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: true, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 1700, proargtypes: &[1700, 1700], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "generate_series_numeric", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 3261, proname: "json_strip_nulls", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 114, proargtypes: &[114, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "json_strip_nulls", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 3262, proname: "jsonb_strip_nulls", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 3802, proargtypes: &[3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_strip_nulls", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 3261, proname: "json_strip_nulls", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 1, prorettype: 114, proargtypes: &[114, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("false"), protrftypes: None, prosrc: "json_strip_nulls", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 3262, proname: "jsonb_strip_nulls", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 1, prorettype: 3802, proargtypes: &[3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("false"), protrftypes: None, prosrc: "jsonb_strip_nulls", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3263, proname: "jsonb_object", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 3802, proargtypes: &[1009], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_object", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3264, proname: "jsonb_object", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 3802, proargtypes: &[1009, 1009], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_object_two_arg", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3265, proname: "jsonb_agg_transfn", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: false, provolatile: 's', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 2281, proargtypes: &[2281, 2283], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_agg_transfn", probin: None, prosqlbody: None, proconfig: None, proacl: None },
@@ -11330,7 +11328,7 @@ pub static PG_PROC: [PgProc; 3397] = [
     PgProc { oid: 3302, proname: "jsonb_delete", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 3802, proargtypes: &[3802, 25], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_delete", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3303, proname: "jsonb_delete", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 3802, proargtypes: &[3802, 23], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_delete_idx", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3304, proname: "jsonb_delete_path", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 3802, proargtypes: &[3802, 1009], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_delete_path", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 3305, proname: "jsonb_set", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 4, pronargdefaults: 0, prorettype: 3802, proargtypes: &[3802, 1009, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_set", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 3305, proname: "jsonb_set", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 4, pronargdefaults: 1, prorettype: 3802, proargtypes: &[3802, 1009, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("true"), protrftypes: None, prosrc: "jsonb_set", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3306, proname: "jsonb_pretty", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 25, proargtypes: &[3802], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_pretty", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3307, proname: "pg_stat_file", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 2249, proargtypes: &[25, 16], proallargtypes: Some(&[25, 16, 20, 1184, 1184, 1184, 1184, 16]), proargmodes: Some(&['i', 'i', 'o', 'o', 'o', 'o', 'o', 'o']), proargnames: Some(&["filename", "missing_ok", "size", "access", "modification", "change", "creation", "isdir"]), proargdefaults: None, protrftypes: None, prosrc: "pg_stat_file", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3308, proname: "xidneq", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: true, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 16, proargtypes: &[28, 28], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "xidneq", probin: None, prosqlbody: None, proconfig: None, proacl: None },
@@ -11426,7 +11424,7 @@ pub static PG_PROC: [PgProc; 3397] = [
     PgProc { oid: 3432, proname: "gen_random_uuid", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 's', pronargs: 0, pronargdefaults: 0, prorettype: 2950, proargtypes: &[], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "gen_random_uuid", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3434, proname: "gtsvector_options", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 2278, proargtypes: &[2281], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "gtsvector_options", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3435, proname: "gist_point_sortsupport", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 2278, proargtypes: &[2281], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "gist_point_sortsupport", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 3436, proname: "pg_promote", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 16, proargtypes: &[16, 23], proallargtypes: None, proargmodes: None, proargnames: Some(&["wait", "wait_seconds"]), proargdefaults: None, protrftypes: None, prosrc: "pg_promote", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 3436, proname: "pg_promote", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 's', pronargs: 2, pronargdefaults: 2, prorettype: 16, proargtypes: &[16, 23], proallargtypes: None, proargmodes: None, proargnames: Some(&["wait", "wait_seconds"]), proargdefaults: Some("true, 60"), protrftypes: None, prosrc: "pg_promote", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3437, proname: "prefixsel", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 4, pronargdefaults: 0, prorettype: 701, proargtypes: &[2281, 26, 2281, 23], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "prefixsel", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3438, proname: "prefixjoinsel", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 5, pronargdefaults: 0, prorettype: 701, proargtypes: &[2281, 26, 2281, 21, 2281], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "prefixjoinsel", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3441, proname: "pg_control_system", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 's', pronargs: 0, pronargdefaults: 0, prorettype: 2249, proargtypes: &[], proallargtypes: Some(&[23, 23, 20, 1184]), proargmodes: Some(&['o', 'o', 'o', 'o']), proargnames: Some(&["pg_control_version", "catalog_version_no", "system_identifier", "pg_control_last_modified"]), proargdefaults: None, protrftypes: None, prosrc: "pg_control_system", probin: None, prosqlbody: None, proconfig: None, proacl: None },
@@ -11450,7 +11448,7 @@ pub static PG_PROC: [PgProc; 3397] = [
     PgProc { oid: 3461, proname: "make_timestamp", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 6, pronargdefaults: 0, prorettype: 1114, proargtypes: &[23, 23, 23, 23, 23, 701], proallargtypes: None, proargmodes: None, proargnames: Some(&["year", "month", "mday", "hour", "min", "sec"]), proargdefaults: None, protrftypes: None, prosrc: "make_timestamp", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3462, proname: "make_timestamptz", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 6, pronargdefaults: 0, prorettype: 1184, proargtypes: &[23, 23, 23, 23, 23, 701], proallargtypes: None, proargmodes: None, proargnames: Some(&["year", "month", "mday", "hour", "min", "sec"]), proargdefaults: None, protrftypes: None, prosrc: "make_timestamptz", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3463, proname: "make_timestamptz", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 7, pronargdefaults: 0, prorettype: 1184, proargtypes: &[23, 23, 23, 23, 23, 701, 25], proallargtypes: None, proargmodes: None, proargnames: Some(&["year", "month", "mday", "hour", "min", "sec", "timezone"]), proargdefaults: None, protrftypes: None, prosrc: "make_timestamptz_at_timezone", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 3464, proname: "make_interval", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 7, pronargdefaults: 0, prorettype: 1186, proargtypes: &[23, 23, 23, 23, 23, 23, 701], proallargtypes: None, proargmodes: None, proargnames: Some(&["years", "months", "weeks", "days", "hours", "mins", "secs"]), proargdefaults: None, protrftypes: None, prosrc: "make_interval", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 3464, proname: "make_interval", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 7, pronargdefaults: 7, prorettype: 1186, proargtypes: &[23, 23, 23, 23, 23, 23, 701], proallargtypes: None, proargmodes: None, proargnames: Some(&["years", "months", "weeks", "days", "hours", "mins", "secs"]), proargdefaults: Some("0, 0, 0, 0, 0, 0, 0.0"), protrftypes: None, prosrc: "make_interval", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3465, proname: "jsonb_array_elements_text", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 100.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: true, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 25, proargtypes: &[3802], proallargtypes: Some(&[3802, 25]), proargmodes: Some(&['i', 'o']), proargnames: Some(&["from_json", "value"]), proargdefaults: None, protrftypes: None, prosrc: "jsonb_array_elements_text", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3469, proname: "spg_range_quad_config", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 2278, proargtypes: &[2281, 2281], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "spg_range_quad_config", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3470, proname: "spg_range_quad_choose", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 2278, proargtypes: &[2281, 2281], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "spg_range_quad_choose", probin: None, prosqlbody: None, proconfig: None, proacl: None },
@@ -11537,9 +11535,9 @@ pub static PG_PROC: [PgProc; 3397] = [
     PgProc { oid: 3571, proname: "int4_avg_accum_inv", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 1016, proargtypes: &[1016, 23], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "int4_avg_accum_inv", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3572, proname: "int2int4_sum", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 20, proargtypes: &[1016], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "int2int4_sum", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3573, proname: "inet_gist_fetch", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 2281, proargtypes: &[2281], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "inet_gist_fetch", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 3577, proname: "pg_logical_emit_message", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 'u', pronargs: 4, pronargdefaults: 0, prorettype: 3220, proargtypes: &[16, 25, 25, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "pg_logical_emit_message_text", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 3578, proname: "pg_logical_emit_message", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 'u', pronargs: 4, pronargdefaults: 0, prorettype: 3220, proargtypes: &[16, 25, 17, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "pg_logical_emit_message_bytea", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 3579, proname: "jsonb_insert", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 4, pronargdefaults: 0, prorettype: 3802, proargtypes: &[3802, 1009, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_insert", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 3577, proname: "pg_logical_emit_message", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 'u', pronargs: 4, pronargdefaults: 1, prorettype: 3220, proargtypes: &[16, 25, 25, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("false"), protrftypes: None, prosrc: "pg_logical_emit_message_text", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 3578, proname: "pg_logical_emit_message", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 'u', pronargs: 4, pronargdefaults: 1, prorettype: 3220, proargtypes: &[16, 25, 17, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("false"), protrftypes: None, prosrc: "pg_logical_emit_message_bytea", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 3579, proname: "jsonb_insert", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 4, pronargdefaults: 1, prorettype: 3802, proargtypes: &[3802, 1009, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("false"), protrftypes: None, prosrc: "jsonb_insert", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3581, proname: "pg_xact_commit_timestamp", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 1184, proargtypes: &[28], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "pg_xact_commit_timestamp", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3582, proname: "binary_upgrade_set_next_pg_type_oid", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 'r', pronargs: 1, pronargdefaults: 0, prorettype: 2278, proargtypes: &[26], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "binary_upgrade_set_next_pg_type_oid", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3583, proname: "pg_last_committed_xact", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 's', pronargs: 0, pronargdefaults: 0, prorettype: 2249, proargtypes: &[], proallargtypes: Some(&[28, 1184, 26]), proargmodes: Some(&['o', 'o', 'o']), proargnames: Some(&["xid", "timestamp", "roident"]), proargdefaults: None, protrftypes: None, prosrc: "pg_last_committed_xact", probin: None, prosqlbody: None, proconfig: None, proacl: None },
@@ -11667,18 +11665,18 @@ pub static PG_PROC: [PgProc; 3397] = [
     PgProc { oid: 3772, proname: "regdictionaryout", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 2275, proargtypes: &[3769], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "regdictionaryout", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3773, proname: "regdictionaryrecv", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 3769, proargtypes: &[2281], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "regdictionaryrecv", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3774, proname: "regdictionarysend", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 17, proargtypes: &[3769], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "regdictionarysend", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 3775, proname: "pg_stat_reset_shared", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: false, provolatile: 'v', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 2278, proargtypes: &[25], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "pg_stat_reset_shared", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 3775, proname: "pg_stat_reset_shared", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: false, provolatile: 'v', proparallel: 's', pronargs: 1, pronargdefaults: 1, prorettype: 2278, proargtypes: &[25], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("NULL"), protrftypes: None, prosrc: "pg_stat_reset_shared", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3776, proname: "pg_stat_reset_single_table_counters", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 2278, proargtypes: &[26], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "pg_stat_reset_single_table_counters", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3777, proname: "pg_stat_reset_single_function_counters", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 2278, proargtypes: &[26], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "pg_stat_reset_single_function_counters", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3778, proname: "pg_tablespace_location", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 25, proargtypes: &[26], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "pg_tablespace_location", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 3779, proname: "pg_create_physical_replication_slot", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 'u', pronargs: 3, pronargdefaults: 0, prorettype: 2249, proargtypes: &[19, 16, 16], proallargtypes: Some(&[19, 16, 16, 19, 3220]), proargmodes: Some(&['i', 'i', 'i', 'o', 'o']), proargnames: Some(&["slot_name", "immediately_reserve", "temporary", "slot_name", "lsn"]), proargdefaults: None, protrftypes: None, prosrc: "pg_create_physical_replication_slot", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 3779, proname: "pg_create_physical_replication_slot", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 'u', pronargs: 3, pronargdefaults: 2, prorettype: 2249, proargtypes: &[19, 16, 16], proallargtypes: Some(&[19, 16, 16, 19, 3220]), proargmodes: Some(&['i', 'i', 'i', 'o', 'o']), proargnames: Some(&["slot_name", "immediately_reserve", "temporary", "slot_name", "lsn"]), proargdefaults: Some("false, false"), protrftypes: None, prosrc: "pg_create_physical_replication_slot", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3780, proname: "pg_drop_replication_slot", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 'u', pronargs: 1, pronargdefaults: 0, prorettype: 2278, proargtypes: &[19], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "pg_drop_replication_slot", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3781, proname: "pg_get_replication_slots", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 10.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: true, provolatile: 's', proparallel: 's', pronargs: 0, pronargdefaults: 0, prorettype: 2249, proargtypes: &[], proallargtypes: Some(&[19, 19, 25, 26, 16, 16, 23, 28, 28, 3220, 3220, 25, 20, 16, 3220, 1184, 16, 25, 16, 16]), proargmodes: Some(&['o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o']), proargnames: Some(&["slot_name", "plugin", "slot_type", "datoid", "temporary", "active", "active_pid", "xmin", "catalog_xmin", "restart_lsn", "confirmed_flush_lsn", "wal_status", "safe_wal_size", "two_phase", "two_phase_at", "inactive_since", "conflicting", "invalidation_reason", "failover", "synced"]), proargdefaults: None, protrftypes: None, prosrc: "pg_get_replication_slots", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 3782, proname: "pg_logical_slot_get_changes", pronamespace: 11, proowner: 10, prolang: 12, procost: 1000.0, prorows: 1000.0, provariadic: 25, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: true, provolatile: 'v', proparallel: 'u', pronargs: 4, pronargdefaults: 0, prorettype: 2249, proargtypes: &[19, 3220, 23, 1009], proallargtypes: Some(&[19, 3220, 23, 1009, 3220, 28, 25]), proargmodes: Some(&['i', 'i', 'i', 'v', 'o', 'o', 'o']), proargnames: Some(&["slot_name", "upto_lsn", "upto_nchanges", "options", "lsn", "xid", "data"]), proargdefaults: None, protrftypes: None, prosrc: "pg_logical_slot_get_changes", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 3783, proname: "pg_logical_slot_get_binary_changes", pronamespace: 11, proowner: 10, prolang: 12, procost: 1000.0, prorows: 1000.0, provariadic: 25, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: true, provolatile: 'v', proparallel: 'u', pronargs: 4, pronargdefaults: 0, prorettype: 2249, proargtypes: &[19, 3220, 23, 1009], proallargtypes: Some(&[19, 3220, 23, 1009, 3220, 28, 17]), proargmodes: Some(&['i', 'i', 'i', 'v', 'o', 'o', 'o']), proargnames: Some(&["slot_name", "upto_lsn", "upto_nchanges", "options", "lsn", "xid", "data"]), proargdefaults: None, protrftypes: None, prosrc: "pg_logical_slot_get_binary_changes", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 3784, proname: "pg_logical_slot_peek_changes", pronamespace: 11, proowner: 10, prolang: 12, procost: 1000.0, prorows: 1000.0, provariadic: 25, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: true, provolatile: 'v', proparallel: 'u', pronargs: 4, pronargdefaults: 0, prorettype: 2249, proargtypes: &[19, 3220, 23, 1009], proallargtypes: Some(&[19, 3220, 23, 1009, 3220, 28, 25]), proargmodes: Some(&['i', 'i', 'i', 'v', 'o', 'o', 'o']), proargnames: Some(&["slot_name", "upto_lsn", "upto_nchanges", "options", "lsn", "xid", "data"]), proargdefaults: None, protrftypes: None, prosrc: "pg_logical_slot_peek_changes", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 3785, proname: "pg_logical_slot_peek_binary_changes", pronamespace: 11, proowner: 10, prolang: 12, procost: 1000.0, prorows: 1000.0, provariadic: 25, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: true, provolatile: 'v', proparallel: 'u', pronargs: 4, pronargdefaults: 0, prorettype: 2249, proargtypes: &[19, 3220, 23, 1009], proallargtypes: Some(&[19, 3220, 23, 1009, 3220, 28, 17]), proargmodes: Some(&['i', 'i', 'i', 'v', 'o', 'o', 'o']), proargnames: Some(&["slot_name", "upto_lsn", "upto_nchanges", "options", "lsn", "xid", "data"]), proargdefaults: None, protrftypes: None, prosrc: "pg_logical_slot_peek_binary_changes", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 3786, proname: "pg_create_logical_replication_slot", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 'u', pronargs: 5, pronargdefaults: 0, prorettype: 2249, proargtypes: &[19, 19, 16, 16, 16], proallargtypes: Some(&[19, 19, 16, 16, 16, 19, 3220]), proargmodes: Some(&['i', 'i', 'i', 'i', 'i', 'o', 'o']), proargnames: Some(&["slot_name", "plugin", "temporary", "twophase", "failover", "slot_name", "lsn"]), proargdefaults: None, protrftypes: None, prosrc: "pg_create_logical_replication_slot", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 3782, proname: "pg_logical_slot_get_changes", pronamespace: 11, proowner: 10, prolang: 12, procost: 1000.0, prorows: 1000.0, provariadic: 25, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: true, provolatile: 'v', proparallel: 'u', pronargs: 4, pronargdefaults: 1, prorettype: 2249, proargtypes: &[19, 3220, 23, 1009], proallargtypes: Some(&[19, 3220, 23, 1009, 3220, 28, 25]), proargmodes: Some(&['i', 'i', 'i', 'v', 'o', 'o', 'o']), proargnames: Some(&["slot_name", "upto_lsn", "upto_nchanges", "options", "lsn", "xid", "data"]), proargdefaults: Some("'{}'"), protrftypes: None, prosrc: "pg_logical_slot_get_changes", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 3783, proname: "pg_logical_slot_get_binary_changes", pronamespace: 11, proowner: 10, prolang: 12, procost: 1000.0, prorows: 1000.0, provariadic: 25, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: true, provolatile: 'v', proparallel: 'u', pronargs: 4, pronargdefaults: 1, prorettype: 2249, proargtypes: &[19, 3220, 23, 1009], proallargtypes: Some(&[19, 3220, 23, 1009, 3220, 28, 17]), proargmodes: Some(&['i', 'i', 'i', 'v', 'o', 'o', 'o']), proargnames: Some(&["slot_name", "upto_lsn", "upto_nchanges", "options", "lsn", "xid", "data"]), proargdefaults: Some("'{}'"), protrftypes: None, prosrc: "pg_logical_slot_get_binary_changes", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 3784, proname: "pg_logical_slot_peek_changes", pronamespace: 11, proowner: 10, prolang: 12, procost: 1000.0, prorows: 1000.0, provariadic: 25, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: true, provolatile: 'v', proparallel: 'u', pronargs: 4, pronargdefaults: 1, prorettype: 2249, proargtypes: &[19, 3220, 23, 1009], proallargtypes: Some(&[19, 3220, 23, 1009, 3220, 28, 25]), proargmodes: Some(&['i', 'i', 'i', 'v', 'o', 'o', 'o']), proargnames: Some(&["slot_name", "upto_lsn", "upto_nchanges", "options", "lsn", "xid", "data"]), proargdefaults: Some("'{}'"), protrftypes: None, prosrc: "pg_logical_slot_peek_changes", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 3785, proname: "pg_logical_slot_peek_binary_changes", pronamespace: 11, proowner: 10, prolang: 12, procost: 1000.0, prorows: 1000.0, provariadic: 25, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: true, provolatile: 'v', proparallel: 'u', pronargs: 4, pronargdefaults: 1, prorettype: 2249, proargtypes: &[19, 3220, 23, 1009], proallargtypes: Some(&[19, 3220, 23, 1009, 3220, 28, 17]), proargmodes: Some(&['i', 'i', 'i', 'v', 'o', 'o', 'o']), proargnames: Some(&["slot_name", "upto_lsn", "upto_nchanges", "options", "lsn", "xid", "data"]), proargdefaults: Some("'{}'"), protrftypes: None, prosrc: "pg_logical_slot_peek_binary_changes", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 3786, proname: "pg_create_logical_replication_slot", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 'u', pronargs: 5, pronargdefaults: 3, prorettype: 2249, proargtypes: &[19, 19, 16, 16, 16], proallargtypes: Some(&[19, 19, 16, 16, 16, 19, 3220]), proargmodes: Some(&['i', 'i', 'i', 'i', 'i', 'o', 'o']), proargnames: Some(&["slot_name", "plugin", "temporary", "twophase", "failover", "slot_name", "lsn"]), proargdefaults: Some("false, false, false"), protrftypes: None, prosrc: "pg_create_logical_replication_slot", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3787, proname: "to_jsonb", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 3802, proargtypes: &[2283], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "to_jsonb", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3788, proname: "pg_stat_get_snapshot_timestamp", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 'r', pronargs: 0, pronargdefaults: 0, prorettype: 1184, proargtypes: &[], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "pg_stat_get_snapshot_timestamp", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3789, proname: "gin_clean_pending_list", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 'u', pronargs: 1, pronargdefaults: 0, prorettype: 20, proargtypes: &[2205], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "gin_clean_pending_list", probin: None, prosqlbody: None, proconfig: None, proacl: None },
@@ -11810,8 +11808,8 @@ pub static PG_PROC: [PgProc; 3397] = [
     PgProc { oid: 3957, proname: "json_object_keys", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 100.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: true, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 25, proargtypes: &[114], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "json_object_keys", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3958, proname: "json_each", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 100.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: true, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 2249, proargtypes: &[114], proallargtypes: Some(&[114, 25, 114]), proargmodes: Some(&['i', 'o', 'o']), proargnames: Some(&["from_json", "key", "value"]), proargdefaults: None, protrftypes: None, prosrc: "json_each", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3959, proname: "json_each_text", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 100.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: true, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 2249, proargtypes: &[114], proallargtypes: Some(&[114, 25, 25]), proargmodes: Some(&['i', 'o', 'o']), proargnames: Some(&["from_json", "key", "value"]), proargdefaults: None, protrftypes: None, prosrc: "json_each_text", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 3960, proname: "json_populate_record", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: false, provolatile: 's', proparallel: 's', pronargs: 3, pronargdefaults: 0, prorettype: 2283, proargtypes: &[2283, 114, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "json_populate_record", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 3961, proname: "json_populate_recordset", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 100.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: true, provolatile: 's', proparallel: 's', pronargs: 3, pronargdefaults: 0, prorettype: 2283, proargtypes: &[2283, 114, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "json_populate_recordset", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 3960, proname: "json_populate_record", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: false, provolatile: 's', proparallel: 's', pronargs: 3, pronargdefaults: 1, prorettype: 2283, proargtypes: &[2283, 114, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("false"), protrftypes: None, prosrc: "json_populate_record", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 3961, proname: "json_populate_recordset", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 100.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: true, provolatile: 's', proparallel: 's', pronargs: 3, pronargdefaults: 1, prorettype: 2283, proargtypes: &[2283, 114, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("false"), protrftypes: None, prosrc: "json_populate_recordset", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3968, proname: "json_typeof", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 25, proargtypes: &[114], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "json_typeof", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3969, proname: "json_array_elements_text", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 100.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: true, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 25, proargtypes: &[114], proallargtypes: Some(&[114, 25]), proargmodes: Some(&['i', 'o']), proargnames: Some(&["from_json", "value"]), proargdefaults: None, protrftypes: None, prosrc: "json_array_elements_text", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 3970, proname: "ordered_set_transition", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 2281, proargtypes: &[2281, 2276], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "ordered_set_transition", probin: None, prosqlbody: None, proconfig: None, proacl: None },
@@ -11847,11 +11845,11 @@ pub static PG_PROC: [PgProc; 3397] = [
     PgProc { oid: 4002, proname: "jsonpath_recv", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 4072, proargtypes: &[2281], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonpath_recv", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 4003, proname: "jsonpath_out", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 2275, proargtypes: &[4072], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonpath_out", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 4004, proname: "jsonpath_send", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 17, proargtypes: &[4072], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonpath_send", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 4005, proname: "jsonb_path_exists", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 4, pronargdefaults: 0, prorettype: 16, proargtypes: &[3802, 4072, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_path_exists", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 4006, proname: "jsonb_path_query", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 1000.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: true, provolatile: 'i', proparallel: 's', pronargs: 4, pronargdefaults: 0, prorettype: 3802, proargtypes: &[3802, 4072, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_path_query", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 4007, proname: "jsonb_path_query_array", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 4, pronargdefaults: 0, prorettype: 3802, proargtypes: &[3802, 4072, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_path_query_array", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 4008, proname: "jsonb_path_query_first", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 4, pronargdefaults: 0, prorettype: 3802, proargtypes: &[3802, 4072, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_path_query_first", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 4009, proname: "jsonb_path_match", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 4, pronargdefaults: 0, prorettype: 16, proargtypes: &[3802, 4072, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_path_match", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 4005, proname: "jsonb_path_exists", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 4, pronargdefaults: 2, prorettype: 16, proargtypes: &[3802, 4072, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("'{}', false"), protrftypes: None, prosrc: "jsonb_path_exists", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 4006, proname: "jsonb_path_query", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 1000.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: true, provolatile: 'i', proparallel: 's', pronargs: 4, pronargdefaults: 2, prorettype: 3802, proargtypes: &[3802, 4072, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("'{}', false"), protrftypes: None, prosrc: "jsonb_path_query", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 4007, proname: "jsonb_path_query_array", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 4, pronargdefaults: 2, prorettype: 3802, proargtypes: &[3802, 4072, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("'{}', false"), protrftypes: None, prosrc: "jsonb_path_query_array", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 4008, proname: "jsonb_path_query_first", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 4, pronargdefaults: 2, prorettype: 3802, proargtypes: &[3802, 4072, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("'{}', false"), protrftypes: None, prosrc: "jsonb_path_query_first", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 4009, proname: "jsonb_path_match", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 4, pronargdefaults: 2, prorettype: 16, proargtypes: &[3802, 4072, 3802, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("'{}', false"), protrftypes: None, prosrc: "jsonb_path_match", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 4010, proname: "jsonb_path_exists_opr", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 16, proargtypes: &[3802, 4072], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_path_exists_opr", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 4011, proname: "jsonb_path_match_opr", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 16, proargtypes: &[3802, 4072], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_path_match_opr", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 4014, proname: "brin_desummarize_range", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 'u', pronargs: 2, pronargdefaults: 0, prorettype: 2278, proargtypes: &[2205, 20], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "brin_desummarize_range", probin: None, prosqlbody: None, proconfig: None, proacl: None },
@@ -12095,8 +12093,8 @@ pub static PG_PROC: [PgProc; 3397] = [
     PgProc { oid: 4347, proname: "mic_to_latin3", pronamespace: 11, proowner: 10, prolang: 13, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 6, pronargdefaults: 0, prorettype: 23, proargtypes: &[23, 23, 2275, 2281, 23, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "mic_to_latin3", probin: Some("$libdir/latin_and_mic"), prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 4348, proname: "latin4_to_mic", pronamespace: 11, proowner: 10, prolang: 13, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 6, pronargdefaults: 0, prorettype: 23, proargtypes: &[23, 23, 2275, 2281, 23, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "latin4_to_mic", probin: Some("$libdir/latin_and_mic"), prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 4349, proname: "mic_to_latin4", pronamespace: 11, proowner: 10, prolang: 13, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 6, pronargdefaults: 0, prorettype: 23, proargtypes: &[23, 23, 2275, 2281, 23, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "mic_to_latin4", probin: Some("$libdir/latin_and_mic"), prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 4350, proname: "normalize", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 25, proargtypes: &[25, 25], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "unicode_normalize_func", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 4351, proname: "is_normalized", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 16, proargtypes: &[25, 25], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "unicode_is_normalized", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 4350, proname: "normalize", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 1, prorettype: 25, proargtypes: &[25, 25], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("'NFC'"), protrftypes: None, prosrc: "unicode_normalize_func", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 4351, proname: "is_normalized", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 2, pronargdefaults: 1, prorettype: 16, proargtypes: &[25, 25], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("'NFC'"), protrftypes: None, prosrc: "unicode_is_normalized", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 4352, proname: "big5_to_utf8", pronamespace: 11, proowner: 10, prolang: 13, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 6, pronargdefaults: 0, prorettype: 23, proargtypes: &[23, 23, 2275, 2281, 23, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "big5_to_utf8", probin: Some("$libdir/utf8_and_big5"), prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 4353, proname: "utf8_to_big5", pronamespace: 11, proowner: 10, prolang: 13, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 6, pronargdefaults: 0, prorettype: 23, proargtypes: &[23, 23, 2275, 2281, 23, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "utf8_to_big5", probin: Some("$libdir/utf8_and_big5"), prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 4354, proname: "utf8_to_koi8r", pronamespace: 11, proowner: 10, prolang: 13, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 6, pronargdefaults: 0, prorettype: 23, proargtypes: &[23, 23, 2275, 2281, 23, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "utf8_to_koi8r", probin: Some("$libdir/utf8_and_cyrillic"), prosqlbody: None, proconfig: None, proacl: None },
@@ -12228,7 +12226,7 @@ pub static PG_PROC: [PgProc; 3397] = [
     PgProc { oid: 5051, proname: "btequalimage", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 16, proargtypes: &[26], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "btequalimage", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 5052, proname: "pg_get_shmem_allocations", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 50.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: true, provolatile: 'v', proparallel: 's', pronargs: 0, pronargdefaults: 0, prorettype: 2249, proargtypes: &[], proallargtypes: Some(&[25, 20, 20, 20]), proargmodes: Some(&['o', 'o', 'o', 'o']), proargnames: Some(&["name", "off", "size", "allocated_size"]), proargdefaults: None, protrftypes: None, prosrc: "pg_get_shmem_allocations", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 5053, proname: "pg_stat_get_ins_since_vacuum", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 'r', pronargs: 1, pronargdefaults: 0, prorettype: 20, proargtypes: &[26], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "pg_stat_get_ins_since_vacuum", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 5054, proname: "jsonb_set_lax", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 5, pronargdefaults: 0, prorettype: 3802, proargtypes: &[3802, 1009, 3802, 16, 25], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "jsonb_set_lax", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 5054, proname: "jsonb_set_lax", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: false, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 5, pronargdefaults: 2, prorettype: 3802, proargtypes: &[3802, 1009, 3802, 16, 25], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("true, 'use_json_null'"), protrftypes: None, prosrc: "jsonb_set_lax", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 5055, proname: "pg_snapshot_in", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 5038, proargtypes: &[2275], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "pg_snapshot_in", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 5056, proname: "pg_snapshot_out", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 2275, proargtypes: &[5038], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "pg_snapshot_out", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 5057, proname: "pg_snapshot_recv", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'i', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 5038, proargtypes: &[2281], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "pg_snapshot_recv", probin: None, prosqlbody: None, proconfig: None, proacl: None },
@@ -12333,7 +12331,7 @@ pub static PG_PROC: [PgProc; 3397] = [
     PgProc { oid: 6209, proname: "pg_read_binary_file", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 17, proargtypes: &[25, 16], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "pg_read_binary_file_all_missing", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 6210, proname: "pg_input_is_valid", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 16, proargtypes: &[25, 25], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "pg_input_is_valid", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 6211, proname: "pg_input_error_info", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 2, pronargdefaults: 0, prorettype: 2249, proargtypes: &[25, 25], proallargtypes: Some(&[25, 25, 25, 25, 25, 25]), proargmodes: Some(&['i', 'i', 'o', 'o', 'o', 'o']), proargnames: Some(&["value", "type_name", "message", "detail", "hint", "sql_error_code"]), proargdefaults: None, protrftypes: None, prosrc: "pg_input_error_info", probin: None, prosqlbody: None, proconfig: None, proacl: None },
-    PgProc { oid: 6212, proname: "random_normal", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 'r', pronargs: 2, pronargdefaults: 0, prorettype: 701, proargtypes: &[701, 701], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "drandom_normal", probin: None, prosqlbody: None, proconfig: None, proacl: None },
+    PgProc { oid: 6212, proname: "random_normal", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 'r', pronargs: 2, pronargdefaults: 2, prorettype: 701, proargtypes: &[701, 701], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: Some("0, 1"), protrftypes: None, prosrc: "drandom_normal", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 6213, proname: "pg_split_walfile_name", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 's', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 2249, proargtypes: &[25], proallargtypes: Some(&[25, 1700, 20]), proargmodes: Some(&['i', 'o', 'o']), proargnames: Some(&["file_name", "segment_number", "timeline_id"]), proargdefaults: None, protrftypes: None, prosrc: "pg_split_walfile_name", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 6214, proname: "pg_stat_get_io", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 30.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: true, provolatile: 'v', proparallel: 'r', pronargs: 0, pronargdefaults: 0, prorettype: 2249, proargtypes: &[], proallargtypes: Some(&[25, 25, 25, 20, 1700, 701, 20, 1700, 701, 20, 701, 20, 1700, 701, 20, 20, 20, 20, 701, 1184]), proargmodes: Some(&['o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o', 'o']), proargnames: Some(&["backend_type", "object", "context", "reads", "read_bytes", "read_time", "writes", "write_bytes", "write_time", "writebacks", "writeback_time", "extends", "extend_bytes", "extend_time", "hits", "evictions", "reuses", "fsyncs", "fsync_time", "stats_reset"]), proargdefaults: None, protrftypes: None, prosrc: "pg_stat_get_io", probin: None, prosqlbody: None, proconfig: None, proacl: None },
     PgProc { oid: 6215, proname: "array_shuffle", pronamespace: 11, proowner: 10, prolang: 12, procost: 1.0, prorows: 0.0, provariadic: 0, prosupport: 0, prokind: 'f', prosecdef: false, proleakproof: false, proisstrict: true, proretset: false, provolatile: 'v', proparallel: 's', pronargs: 1, pronargdefaults: 0, prorettype: 2277, proargtypes: &[2277], proallargtypes: None, proargmodes: None, proargnames: None, proargdefaults: None, protrftypes: None, prosrc: "array_shuffle", probin: None, prosqlbody: None, proconfig: None, proacl: None },
@@ -12551,8 +12549,8 @@ impl PgProc {
 }
 
 impl CatalogRow for PgProc {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.proname), value(self.pronamespace), value(self.proowner), value(self.prolang), value(self.procost), value(self.prorows), value(self.provariadic), value(self.prosupport), value(self.prokind), value(self.prosecdef), value(self.proleakproof), value(self.proisstrict), value(self.proretset), value(self.provolatile), value(self.proparallel), value(self.pronargs), value(self.pronargdefaults), value(self.prorettype), value(Vector(self.proargtypes)), value(self.proallargtypes.map(Array)), value(self.proargmodes.map(Array)), value(self.proargnames.map(Array)), value(self.proargdefaults), value(self.protrftypes.map(Array)), value(self.prosrc), value(self.probin), value(self.prosqlbody), value(self.proconfig.map(Array)), value(self.proacl.map(Array))]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.proname); put(out, self.pronamespace); put(out, self.proowner); put(out, self.prolang); put(out, self.procost); put(out, self.prorows); put(out, self.provariadic); put(out, self.prosupport); put(out, self.prokind); put(out, self.prosecdef); put(out, self.proleakproof); put(out, self.proisstrict); put(out, self.proretset); put(out, self.provolatile); put(out, self.proparallel); put(out, self.pronargs); put(out, self.pronargdefaults); put(out, self.prorettype); put(out, Vector(self.proargtypes)); put(out, self.proallargtypes.map(Array)); put(out, self.proargmodes.map(Array)); put(out, self.proargnames.map(Array)); put(out, self.proargdefaults); put(out, self.protrftypes.map(Array)); put(out, self.prosrc); put(out, self.probin); put(out, self.prosqlbody); put(out, self.proconfig.map(Array)); put(out, self.proacl.map(Array));
     }
 }
 
@@ -12562,7 +12560,7 @@ pub const PG_PROC_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1255,
     create_sql: PgProc::CREATE_SQL,
     index_sql: PgProc::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_PROC, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x133e6212),
+    rows: &CatalogRows::new(&PG_PROC, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x07139aea),
 };
 
 impl CatalogTable for PgProc {
@@ -12608,8 +12606,8 @@ impl PgPublication {
 }
 
 impl CatalogRow for PgPublication {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.pubname), value(self.pubowner), value(self.puballtables), value(self.pubinsert), value(self.pubupdate), value(self.pubdelete), value(self.pubtruncate), value(self.pubviaroot), value(self.pubgencols)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.pubname); put(out, self.pubowner); put(out, self.puballtables); put(out, self.pubinsert); put(out, self.pubupdate); put(out, self.pubdelete); put(out, self.pubtruncate); put(out, self.pubviaroot); put(out, self.pubgencols);
     }
 }
 
@@ -12660,8 +12658,8 @@ impl PgPublicationNamespace {
 }
 
 impl CatalogRow for PgPublicationNamespace {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.pnpubid), value(self.pnnspid)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.pnpubid); put(out, self.pnnspid);
     }
 }
 
@@ -12715,8 +12713,8 @@ impl PgPublicationRel {
 }
 
 impl CatalogRow for PgPublicationRel {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.prpubid), value(self.prrelid), value(self.prqual), value(self.prattrs.map(Vector))]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.prpubid); put(out, self.prrelid); put(out, self.prqual); put(out, self.prattrs.map(Vector));
     }
 }
 
@@ -12778,8 +12776,8 @@ impl PgRange {
 }
 
 impl CatalogRow for PgRange {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.rngtypid), value(self.rngsubtype), value(self.rngmultitypid), value(self.rngcollation), value(self.rngsubopc), value(self.rngcanonical), value(self.rngsubdiff)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.rngtypid); put(out, self.rngsubtype); put(out, self.rngmultitypid); put(out, self.rngcollation); put(out, self.rngsubopc); put(out, self.rngcanonical); put(out, self.rngsubdiff);
     }
 }
 
@@ -12830,8 +12828,8 @@ impl PgReplicationOrigin {
 }
 
 impl CatalogRow for PgReplicationOrigin {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.roident), value(self.roname)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.roident); put(out, self.roname);
     }
 }
 
@@ -12885,8 +12883,8 @@ impl PgRewrite {
 }
 
 impl CatalogRow for PgRewrite {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.rulename), value(self.ev_class), value(self.ev_type), value(self.ev_enabled), value(self.is_instead), value(self.ev_qual), value(self.ev_action)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.rulename); put(out, self.ev_class); put(out, self.ev_type); put(out, self.ev_enabled); put(out, self.is_instead); put(out, self.ev_qual); put(out, self.ev_action);
     }
 }
 
@@ -12932,8 +12930,8 @@ impl PgSeclabel {
 }
 
 impl CatalogRow for PgSeclabel {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.objoid), value(self.classoid), value(self.objsubid), value(self.provider), value(self.label)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.objoid); put(out, self.classoid); put(out, self.objsubid); put(out, self.provider); put(out, self.label);
     }
 }
 
@@ -12989,8 +12987,8 @@ impl PgSequence {
 }
 
 impl CatalogRow for PgSequence {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.seqrelid), value(self.seqtypid), value(self.seqstart), value(self.seqincrement), value(self.seqmax), value(self.seqmin), value(self.seqcache), value(self.seqcycle)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.seqrelid); put(out, self.seqtypid); put(out, self.seqstart); put(out, self.seqincrement); put(out, self.seqmax); put(out, self.seqmin); put(out, self.seqcache); put(out, self.seqcycle);
     }
 }
 
@@ -13039,8 +13037,8 @@ impl PgShdepend {
 }
 
 impl CatalogRow for PgShdepend {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.dbid), value(self.classid), value(self.objid), value(self.objsubid), value(self.refclassid), value(self.refobjid), value(self.deptype)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.dbid); put(out, self.classid); put(out, self.objid); put(out, self.objsubid); put(out, self.refclassid); put(out, self.refobjid); put(out, self.deptype);
     }
 }
 
@@ -13085,8 +13083,8 @@ impl PgShdescription {
 }
 
 impl CatalogRow for PgShdescription {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.objoid), value(self.classoid), value(self.description)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.objoid); put(out, self.classoid); put(out, self.description);
     }
 }
 
@@ -13131,8 +13129,8 @@ impl PgShseclabel {
 }
 
 impl CatalogRow for PgShseclabel {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.objoid), value(self.classoid), value(self.provider), value(self.label)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.objoid); put(out, self.classoid); put(out, self.provider); put(out, self.label);
     }
 }
 
@@ -13204,8 +13202,8 @@ impl PgStatistic {
 }
 
 impl CatalogRow for PgStatistic {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.starelid), value(self.staattnum), value(self.stainherit), value(self.stanullfrac), value(self.stawidth), value(self.stadistinct), value(self.stakind1), value(self.stakind2), value(self.stakind3), value(self.stakind4), value(self.stakind5), value(self.staop1), value(self.staop2), value(self.staop3), value(self.staop4), value(self.staop5), value(self.stacoll1), value(self.stacoll2), value(self.stacoll3), value(self.stacoll4), value(self.stacoll5), value(self.stanumbers1.map(Array)), value(self.stanumbers2.map(Array)), value(self.stanumbers3.map(Array)), value(self.stanumbers4.map(Array)), value(self.stanumbers5.map(Array)), value(self.stavalues1), value(self.stavalues2), value(self.stavalues3), value(self.stavalues4), value(self.stavalues5)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.starelid); put(out, self.staattnum); put(out, self.stainherit); put(out, self.stanullfrac); put(out, self.stawidth); put(out, self.stadistinct); put(out, self.stakind1); put(out, self.stakind2); put(out, self.stakind3); put(out, self.stakind4); put(out, self.stakind5); put(out, self.staop1); put(out, self.staop2); put(out, self.staop3); put(out, self.staop4); put(out, self.staop5); put(out, self.stacoll1); put(out, self.stacoll2); put(out, self.stacoll3); put(out, self.stacoll4); put(out, self.stacoll5); put(out, self.stanumbers1.map(Array)); put(out, self.stanumbers2.map(Array)); put(out, self.stanumbers3.map(Array)); put(out, self.stanumbers4.map(Array)); put(out, self.stanumbers5.map(Array)); put(out, self.stavalues1); put(out, self.stavalues2); put(out, self.stavalues3); put(out, self.stavalues4); put(out, self.stavalues5);
     }
 }
 
@@ -13261,8 +13259,8 @@ impl PgStatisticExt {
 }
 
 impl CatalogRow for PgStatisticExt {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.stxrelid), value(self.stxname), value(self.stxnamespace), value(self.stxowner), value(Vector(self.stxkeys)), value(self.stxstattarget), value(Array(self.stxkind)), value(self.stxexprs)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.stxrelid); put(out, self.stxname); put(out, self.stxnamespace); put(out, self.stxowner); put(out, Vector(self.stxkeys)); put(out, self.stxstattarget); put(out, Array(self.stxkind)); put(out, self.stxexprs);
     }
 }
 
@@ -13309,8 +13307,8 @@ impl PgStatisticExtData {
 }
 
 impl CatalogRow for PgStatisticExtData {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.stxoid), value(self.stxdinherit), value(self.stxdndistinct), value(self.stxddependencies), value(self.stxdmcv), value(self.stxdexpr)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.stxoid); put(out, self.stxdinherit); put(out, self.stxdndistinct); put(out, self.stxddependencies); put(out, self.stxdmcv); put(out, self.stxdexpr);
     }
 }
 
@@ -13374,8 +13372,8 @@ impl PgSubscription {
 }
 
 impl CatalogRow for PgSubscription {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.subdbid), value(self.subskiplsn), value(self.subname), value(self.subowner), value(self.subenabled), value(self.subbinary), value(self.substream), value(self.subtwophasestate), value(self.subdisableonerr), value(self.subpasswordrequired), value(self.subrunasowner), value(self.subfailover), value(self.subconninfo), value(self.subslotname), value(self.subsynccommit), value(Array(self.subpublications)), value(self.suborigin)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.subdbid); put(out, self.subskiplsn); put(out, self.subname); put(out, self.subowner); put(out, self.subenabled); put(out, self.subbinary); put(out, self.substream); put(out, self.subtwophasestate); put(out, self.subdisableonerr); put(out, self.subpasswordrequired); put(out, self.subrunasowner); put(out, self.subfailover); put(out, self.subconninfo); put(out, self.subslotname); put(out, self.subsynccommit); put(out, Array(self.subpublications)); put(out, self.suborigin);
     }
 }
 
@@ -13420,8 +13418,8 @@ impl PgSubscriptionRel {
 }
 
 impl CatalogRow for PgSubscriptionRel {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.srsubid), value(self.srrelid), value(self.srsubstate), value(self.srsublsn)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.srsubid); put(out, self.srrelid); put(out, self.srsubstate); put(out, self.srsublsn);
     }
 }
 
@@ -13474,8 +13472,8 @@ impl PgTablespace {
 }
 
 impl CatalogRow for PgTablespace {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.spcname), value(self.spcowner), value(self.spcacl.map(Array)), value(self.spcoptions.map(Array))]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.spcname); put(out, self.spcowner); put(out, self.spcacl.map(Array)); put(out, self.spcoptions.map(Array));
     }
 }
 
@@ -13526,8 +13524,8 @@ impl PgTransform {
 }
 
 impl CatalogRow for PgTransform {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.trftype), value(self.trflang), value(self.trffromsql), value(self.trftosql)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.trftype); put(out, self.trflang); put(out, self.trffromsql); put(out, self.trftosql);
     }
 }
 
@@ -13593,8 +13591,8 @@ impl PgTrigger {
 }
 
 impl CatalogRow for PgTrigger {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.tgrelid), value(self.tgparentid), value(self.tgname), value(self.tgfoid), value(self.tgtype), value(self.tgenabled), value(self.tgisinternal), value(self.tgconstrrelid), value(self.tgconstrindid), value(self.tgconstraint), value(self.tgdeferrable), value(self.tginitdeferred), value(self.tgnargs), value(Vector(self.tgattr)), value(self.tgargs), value(self.tgqual), value(self.tgoldtable), value(self.tgnewtable)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.tgrelid); put(out, self.tgparentid); put(out, self.tgname); put(out, self.tgfoid); put(out, self.tgtype); put(out, self.tgenabled); put(out, self.tgisinternal); put(out, self.tgconstrrelid); put(out, self.tgconstrindid); put(out, self.tgconstraint); put(out, self.tgdeferrable); put(out, self.tginitdeferred); put(out, self.tgnargs); put(out, Vector(self.tgattr)); put(out, self.tgargs); put(out, self.tgqual); put(out, self.tgoldtable); put(out, self.tgnewtable);
     }
 }
 
@@ -13646,8 +13644,8 @@ impl PgTsConfig {
 }
 
 impl CatalogRow for PgTsConfig {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.cfgname), value(self.cfgnamespace), value(self.cfgowner), value(self.cfgparser)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.cfgname); put(out, self.cfgnamespace); put(out, self.cfgowner); put(out, self.cfgparser);
     }
 }
 
@@ -13711,8 +13709,8 @@ impl PgTsConfigMap {
 }
 
 impl CatalogRow for PgTsConfigMap {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.mapcfg), value(self.maptokentype), value(self.mapseqno), value(self.mapdict)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.mapcfg); put(out, self.maptokentype); put(out, self.mapseqno); put(out, self.mapdict);
     }
 }
 
@@ -13765,8 +13763,8 @@ impl PgTsDict {
 }
 
 impl CatalogRow for PgTsDict {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.dictname), value(self.dictnamespace), value(self.dictowner), value(self.dicttemplate), value(self.dictinitoption)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.dictname); put(out, self.dictnamespace); put(out, self.dictowner); put(out, self.dicttemplate); put(out, self.dictinitoption);
     }
 }
 
@@ -13821,8 +13819,8 @@ impl PgTsParser {
 }
 
 impl CatalogRow for PgTsParser {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.prsname), value(self.prsnamespace), value(self.prsstart), value(self.prstoken), value(self.prsend), value(self.prsheadline), value(self.prslextype)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.prsname); put(out, self.prsnamespace); put(out, self.prsstart); put(out, self.prstoken); put(out, self.prsend); put(out, self.prsheadline); put(out, self.prslextype);
     }
 }
 
@@ -13877,8 +13875,8 @@ impl PgTsTemplate {
 }
 
 impl CatalogRow for PgTsTemplate {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.tmplname), value(self.tmplnamespace), value(self.tmplinit), value(self.tmpllexize)]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.tmplname); put(out, self.tmplnamespace); put(out, self.tmplinit); put(out, self.tmpllexize);
     }
 }
 
@@ -14149,8 +14147,8 @@ impl PgType {
 }
 
 impl CatalogRow for PgType {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.typname), value(self.typnamespace), value(self.typowner), value(self.typlen), value(self.typbyval), value(self.typtype), value(self.typcategory), value(self.typispreferred), value(self.typisdefined), value(self.typdelim), value(self.typrelid), value(self.typsubscript), value(self.typelem), value(self.typarray), value(self.typinput), value(self.typoutput), value(self.typreceive), value(self.typsend), value(self.typmodin), value(self.typmodout), value(self.typanalyze), value(self.typalign), value(self.typstorage), value(self.typnotnull), value(self.typbasetype), value(self.typtypmod), value(self.typndims), value(self.typcollation), value(self.typdefaultbin), value(self.typdefault), value(self.typacl.map(Array))]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.typname); put(out, self.typnamespace); put(out, self.typowner); put(out, self.typlen); put(out, self.typbyval); put(out, self.typtype); put(out, self.typcategory); put(out, self.typispreferred); put(out, self.typisdefined); put(out, self.typdelim); put(out, self.typrelid); put(out, self.typsubscript); put(out, self.typelem); put(out, self.typarray); put(out, self.typinput); put(out, self.typoutput); put(out, self.typreceive); put(out, self.typsend); put(out, self.typmodin); put(out, self.typmodout); put(out, self.typanalyze); put(out, self.typalign); put(out, self.typstorage); put(out, self.typnotnull); put(out, self.typbasetype); put(out, self.typtypmod); put(out, self.typndims); put(out, self.typcollation); put(out, self.typdefaultbin); put(out, self.typdefault); put(out, self.typacl.map(Array));
     }
 }
 
@@ -14200,8 +14198,8 @@ impl PgUserMapping {
 }
 
 impl CatalogRow for PgUserMapping {
-    fn write_values(&self, out: &mut Vec<Value>) {
-        out.extend([value(self.oid), value(self.umuser), value(self.umserver), value(self.umoptions.map(Array))]);
+    fn write_values(&self, out: &mut dyn RowSink) {
+        put(out, self.oid); put(out, self.umuser); put(out, self.umserver); put(out, self.umoptions.map(Array));
     }
 }
 
