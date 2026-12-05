@@ -2133,13 +2133,69 @@ impl PostgreSQLTranslator {
         let mut select = self.translate_select(select_stmt)?;
 
         // WITH NO DATA: create the table from the SELECT's shape without
-        // copying rows. LIMIT 0 keeps schema derivation intact while
-        // guaranteeing an empty result.
+        // copying rows. The query goes into a subquery under an outer
+        // LIMIT 0. Its own LIMIT and OFFSET are dropped, because the engine
+        // evaluates a subquery there even under LIMIT 0, and PostgreSQL
+        // never runs the query. A $N they held stays a parameter of the
+        // statement, as in PostgreSQL, through a CASE branch that never runs.
         if into_clause.skip_data {
-            select.limit = Some(ast::Limit {
-                expr: Box::new(ast::Expr::Literal(ast::Literal::Numeric("0".into()))),
-                offset: None,
-            });
+            select.limit = None;
+            let mut limit_params: Vec<u32> = [&select_stmt.limit_count, &select_stmt.limit_offset]
+                .into_iter()
+                .flatten()
+                .filter_map(|node| node.node.as_ref())
+                .flat_map(|node| node.nodes())
+                .filter_map(|(node, ..)| match node {
+                    NodeRef::ParamRef(param) => u32::try_from(param.number).ok(),
+                    _ => None,
+                })
+                .collect();
+            limit_params.sort_unstable();
+            limit_params.dedup();
+            let outer_limit = if limit_params.is_empty() {
+                integer_literal(0)
+            } else {
+                ast::Expr::Case {
+                    base: None,
+                    when_then_pairs: limit_params
+                        .into_iter()
+                        .filter_map(std::num::NonZeroU32::new)
+                        .map(|index| {
+                            (
+                                Box::new(integer_literal(0)),
+                                Box::new(ast::Expr::Parameter(ast::Parameter::indexed(index))),
+                            )
+                        })
+                        .collect(),
+                    else_expr: Some(Box::new(integer_literal(0))),
+                }
+            };
+            select = ast::Select {
+                with: None,
+                body: ast::SelectBody {
+                    select: ast::OneSelect::Select {
+                        distinctness: None,
+                        columns: vec![ast::ResultColumn::Star],
+                        from: Some(ast::FromClause {
+                            select: Box::new(ast::SelectTable::Select {
+                                select,
+                                alias: None,
+                                lateral: false,
+                            }),
+                            joins: vec![],
+                        }),
+                        where_clause: None,
+                        group_by: None,
+                        window_clause: vec![],
+                    },
+                    compounds: vec![],
+                },
+                order_by: vec![],
+                limit: Some(ast::Limit {
+                    expr: Box::new(outer_limit),
+                    offset: None,
+                }),
+            };
         }
 
         Ok(ast::Stmt::CreateTable {
