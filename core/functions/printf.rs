@@ -117,14 +117,14 @@ fn parse_format_spec(
     };
 
     // Precision — SQLite casts * precision to C int (int32), then negates if negative.
-    // For i32::MIN, negation wraps back to i32::MIN (still negative), treated as 0.
+    // SQLite: precision = precision >= -2147483647 ? -precision : -1, and -1
+    // means that no precision was given.
     let precision = if chars.peek() == Some(&'.') {
         chars.next();
         if chars.peek() == Some(&'*') {
             chars.next();
             let p = get_arg_i64(values, args_index) as i32;
-            let p = if p < 0 { p.wrapping_neg() } else { p };
-            Some((p.max(0) as usize).min(MAX_WIDTH))
+            (p != i32::MIN).then(|| (p.unsigned_abs() as usize).min(MAX_WIDTH))
         } else {
             Some(parse_number(chars).unwrap_or(0).min(MAX_WIDTH))
         }
@@ -573,8 +573,7 @@ fn format_float_decimal(output: &mut String, value: &Value, spec: &FormatSpec) {
         return;
     }
 
-    // Cap precision to avoid extreme allocations
-    let precision = spec.precision.unwrap_or(6).min(1000);
+    let precision = spec.precision.unwrap_or(6);
     let negative = f < 0.0;
     let abs_f = f.abs();
 
@@ -641,7 +640,7 @@ fn format_exponential(output: &mut String, value: &Value, spec: &FormatSpec, upp
 }
 
 fn format_exponential_inner(output: &mut String, f: f64, spec: &FormatSpec, uppercase: bool) {
-    let precision = spec.precision.unwrap_or(6).min(1000);
+    let precision = spec.precision.unwrap_or(6);
     let negative = f < 0.0;
     let abs_f = f.abs();
     let e_char = if uppercase { 'E' } else { 'e' };
@@ -678,7 +677,7 @@ fn format_general(output: &mut String, value: &Value, spec: &FormatSpec, upperca
 
 fn format_general_inner(output: &mut String, f: f64, spec: &FormatSpec, uppercase: bool) {
     // SQLite: if precision == 0, set to 1 (line 32491)
-    let precision = spec.precision.unwrap_or(6).clamp(1, 1000);
+    let precision = spec.precision.unwrap_or(6).max(1);
     let negative = f < 0.0;
     let abs_f = f.abs();
     let e_char = if uppercase { 'E' } else { 'e' };
@@ -1719,16 +1718,40 @@ mod tests {
 
     #[test]
     fn test_i32_star_precision_wrapping() {
-        // i32::MIN as * precision wraps back to itself after negation → treated as 0
+        // i32::MIN as * precision means that no precision was given
         assert_eq!(
             exec_printf(&[text("%.*d"), integer(-2147483648), integer(42)]).unwrap(),
             *text("42").get_value()
+        );
+        assert_eq!(
+            exec_printf(&[
+                text("(%.*s)"),
+                integer(-2147483648),
+                text("This is the string")
+            ])
+            .unwrap(),
+            *text("(This is the string)").get_value()
+        );
+        assert_eq!(
+            exec_printf(&[text("%.*f"), integer(-2147483648), float(1.5)]).unwrap(),
+            *text("1.500000").get_value()
         );
         // 4294967295 as i64 → -1 as i32 → wrapping_neg → 1
         assert_eq!(
             exec_printf(&[text("%.*d"), integer(4294967295), integer(42)]).unwrap(),
             *text("42").get_value()
         );
+    }
+
+    #[test]
+    fn test_float_precision_over_1000() {
+        let len = |fmt: &str| match exec_printf(&[text(fmt), float(1.5)]).unwrap() {
+            Value::Text(t) => t.as_str().len(),
+            v => panic!("unexpected {v:?}"),
+        };
+        assert_eq!(len("%.2000f"), 2002);
+        assert_eq!(len("%.2000e"), 2006);
+        assert_eq!(len("%#.2000g"), 2001);
     }
 
     #[test]
