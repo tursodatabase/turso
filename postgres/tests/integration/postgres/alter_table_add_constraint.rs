@@ -3,6 +3,7 @@
 //! - a reopen of the database
 //! - MVCC
 //! - a query after a failed statement
+//! - a statement that the connection prepares again
 //!
 //! The other tests are in
 //! `conformance/pg-sqltests/alter-table-add-constraint.sqltest`.
@@ -49,6 +50,36 @@ fn failed_add_constraint_leaves_the_table_as_it_was(db: TempDatabase) {
 #[turso_macros::test]
 fn failed_add_constraint_leaves_the_table_as_it_was_in_mvcc(db: TempDatabase) {
     check_failed_add_constraint(db, true);
+}
+
+#[turso_macros::test]
+fn unnamed_constraints_keep_free_names_when_prepared_again(db: TempDatabase) {
+    check_names_when_prepared_again(db, false);
+}
+
+#[turso_macros::test]
+fn unnamed_constraints_keep_free_names_when_prepared_again_in_mvcc(db: TempDatabase) {
+    check_names_when_prepared_again(db, true);
+}
+
+#[turso_macros::test]
+fn second_run_of_a_prepared_add_constraint_adds_no_second_name(db: TempDatabase) {
+    check_second_run_of_a_prepared_add_constraint(db, false);
+}
+
+#[turso_macros::test]
+fn second_run_of_a_prepared_add_constraint_adds_no_second_name_in_mvcc(db: TempDatabase) {
+    check_second_run_of_a_prepared_add_constraint(db, true);
+}
+
+#[turso_macros::test]
+fn unnamed_check_with_a_cast_to_a_type_of_a_schema_is_prepared_again(db: TempDatabase) {
+    check_cast_to_a_type_of_a_schema_when_prepared_again(db, false);
+}
+
+#[turso_macros::test]
+fn unnamed_check_with_a_cast_to_a_type_of_a_schema_is_prepared_again_in_mvcc(db: TempDatabase) {
+    check_cast_to_a_type_of_a_schema_when_prepared_again(db, true);
 }
 
 fn check_added_constraints_after_reopen(db: TempDatabase, mvcc: bool) {
@@ -261,6 +292,136 @@ fn check_order_of_added_constraints(db: TempDatabase, mvcc: bool) {
     // THEN: each row fails with the same constraint as before the reopen. The
     // schema has the constraints in the order that a load gives them.
     assert_eq!(failed_constraints(&conn), before);
+}
+
+fn check_names_when_prepared_again(db: TempDatabase, mvcc: bool) {
+    // GIVEN: `t` with a CHECK and a FOREIGN KEY that have the default names
+    // `t_a_check` and `t_a_fkey`, and an index `t_b_key` of another table.
+    let conn = connect(&db, mvcc);
+    let other = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE p (id int PRIMARY KEY)",
+        "CREATE TABLE t (a int, b int)",
+        "CREATE TABLE other_t (x int)",
+        "CREATE INDEX t_b_key ON other_t (x)",
+        "ALTER TABLE t ADD CHECK (a > 0)",
+        "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES p",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+
+    // WHEN: `conn` prepares each statement below. Then another connection
+    // changes the schema, so `conn` prepares the statement again before it
+    // runs.
+    let statements = [
+        "ALTER TABLE t ADD CHECK (a > 1)",
+        "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES p",
+        "ALTER TABLE t ADD UNIQUE (b)",
+    ];
+    for (number, sql) in statements.into_iter().enumerate() {
+        let mut stmt = conn.prepare(sql).unwrap();
+        other
+            .execute(format!("CREATE TABLE z{number} (k int)"))
+            .unwrap();
+        stmt.run_ignore_rows().unwrap();
+        assert_eq!(
+            stmt.stmt_status(turso_core::StatementStatusCounter::Reprepare),
+            1,
+            "{sql}"
+        );
+    }
+
+    // THEN: each new constraint has the name that PostgreSQL gives it, which
+    // no constraint of the table and no relation of the schema has.
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass ORDER BY conname"
+        ),
+        "t_a_check ; t_a_check1 ; t_a_fkey ; t_a_fkey1 ; t_b_key1"
+    );
+}
+
+fn check_second_run_of_a_prepared_add_constraint(db: TempDatabase, mvcc: bool) {
+    // GIVEN: a table `t`, and two prepared statements that add a CHECK
+    // constraint to it. One gives the name `c`, and one gives no name.
+    let conn = connect(&db, mvcc);
+    conn.execute("CREATE TABLE t (a int)").unwrap();
+    let mut named = conn
+        .prepare("ALTER TABLE t ADD CONSTRAINT c CHECK (a > 0)")
+        .unwrap();
+    let mut unnamed = conn.prepare("ALTER TABLE t ADD CHECK (a > 1)").unwrap();
+
+    // WHEN: each statement runs two times. A run changes the schema, so the
+    // next run prepares the statement again from its text.
+    named.run_ignore_rows().unwrap();
+    named.reset().unwrap();
+    let named_error = named.run_ignore_rows().unwrap_err();
+    unnamed.run_ignore_rows().unwrap();
+    unnamed.reset().unwrap();
+    let unnamed_error = unnamed.run_ignore_rows().unwrap_err();
+
+    // THEN: the second run of each statement fails. The first run used the
+    // name, and `t` cannot have two constraints with the same name. PostgreSQL
+    // gives the same error for `c`. For the constraint without a name,
+    // PostgreSQL chooses the next free name, `t_a_check1`. Here, the text of
+    // the statement names the constraint after the first prepare.
+    assert_eq!(named_error.sqlstate, "42710");
+    assert_eq!(
+        named_error.message,
+        r#"constraint "c" for relation "t" already exists"#
+    );
+    assert_eq!(unnamed_error.sqlstate, "42710");
+    assert_eq!(
+        unnamed_error.message,
+        r#"constraint "t_a_check" for relation "t" already exists"#
+    );
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass ORDER BY conname"
+        ),
+        "c ; t_a_check"
+    );
+    assert_eq!(integrity_check(&conn), ["ok"]);
+}
+
+fn check_cast_to_a_type_of_a_schema_when_prepared_again(db: TempDatabase, mvcc: bool) {
+    // GIVEN: a table `t` with a column of the enum `color` of the schema `s`.
+    let conn = connect(&db, mvcc);
+    let other = db.connect_postgres();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TYPE s.color AS ENUM ('red', 'green')",
+        "CREATE TABLE t (c s.color)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+
+    // WHEN: `conn` prepares an ADD CHECK without a name that casts to
+    // `s.color`. Then another connection changes the schema, so `conn`
+    // prepares the statement again before it runs. The text that it prepares
+    // again has the name of the constraint and the key of `s.color`.
+    let mut stmt = conn
+        .prepare("ALTER TABLE t ADD CHECK (c <> 'red'::s.color)")
+        .unwrap();
+    other.execute("CREATE TABLE z (k int)").unwrap();
+    stmt.run_ignore_rows().unwrap();
+    assert_eq!(
+        stmt.stmt_status(turso_core::StatementStatusCounter::Reprepare),
+        1
+    );
+
+    // THEN: the constraint has the name `t_c_check`, and it refuses `red`.
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass"
+        ),
+        "t_c_check"
+    );
+    let error = conn.execute("INSERT INTO t VALUES ('red')").unwrap_err();
+    assert_eq!(error.sqlstate, "23514");
 }
 
 /// A connection that checks foreign keys, in MVCC mode if `mvcc` is true.
