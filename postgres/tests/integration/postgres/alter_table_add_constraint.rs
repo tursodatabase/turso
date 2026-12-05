@@ -43,6 +43,16 @@ fn added_constraints_fail_in_the_same_order_after_reopen_in_mvcc(db: TempDatabas
 }
 
 #[turso_macros::test]
+fn added_unique_and_created_indexes_fail_in_the_same_order_after_reopen(db: TempDatabase) {
+    check_order_of_added_unique_and_created_indexes(db, false);
+}
+
+#[turso_macros::test]
+fn added_unique_and_created_indexes_fail_in_the_same_order_after_reopen_in_mvcc(db: TempDatabase) {
+    check_order_of_added_unique_and_created_indexes(db, true);
+}
+
+#[turso_macros::test]
 fn failed_add_constraint_leaves_the_table_as_it_was(db: TempDatabase) {
     check_failed_add_constraint(db, false);
 }
@@ -291,6 +301,52 @@ fn check_order_of_added_constraints(db: TempDatabase, mvcc: bool) {
 
     // THEN: each row fails with the same constraint as before the reopen. The
     // schema has the constraints in the order that a load gives them.
+    assert_eq!(failed_constraints(&conn), before);
+}
+
+fn check_order_of_added_unique_and_created_indexes(db: TempDatabase, mvcc: bool) {
+    // GIVEN: `codes` with a UNIQUE constraint on `c` from CREATE TABLE, a
+    // unique index on `a` from CREATE INDEX, a UNIQUE constraint on `b` that
+    // ALTER TABLE added after that index, and a unique index on `d` from a
+    // CREATE INDEX after the ALTER TABLE.
+    let conn = connect(&db, mvcc);
+    conn.execute(
+        "CREATE TABLE codes (a int, b int, c int UNIQUE, d int);
+         INSERT INTO codes VALUES (1, 1, 1, 1);
+         CREATE UNIQUE INDEX codes_a_idx ON codes (a);
+         ALTER TABLE codes ADD UNIQUE (b);
+         CREATE UNIQUE INDEX codes_d_idx ON codes (d);",
+    )
+    .unwrap();
+    // Each row breaks two of the four unique keys. Together, the rows compare
+    // each two keys.
+    let rows_that_fail = [
+        "INSERT INTO codes VALUES (1, 1, 2, 2)",
+        "INSERT INTO codes VALUES (1, 2, 1, 2)",
+        "INSERT INTO codes VALUES (1, 2, 2, 1)",
+        "INSERT INTO codes VALUES (2, 1, 1, 2)",
+        "INSERT INTO codes VALUES (2, 1, 2, 1)",
+        "INSERT INTO codes VALUES (2, 2, 1, 1)",
+    ];
+    let failed_constraints = |conn: &Connection| -> Vec<String> {
+        rows_that_fail
+            .iter()
+            .map(|sql| {
+                let error = conn.execute(sql).unwrap_err();
+                assert_eq!(error.sqlstate, "23505", "{sql}: {error}");
+                error.constraint_name.clone().unwrap()
+            })
+            .collect()
+    };
+    let before = failed_constraints(&conn);
+    conn.close().unwrap();
+    drop(conn);
+
+    // WHEN: the test opens the database again.
+    let db = db.reopen();
+    let conn = connect(&db, mvcc);
+
+    // THEN: each row fails with the same unique key as before the reopen.
     assert_eq!(failed_constraints(&conn), before);
 }
 
