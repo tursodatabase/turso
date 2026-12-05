@@ -23,7 +23,7 @@ impl ModuleImplementation {
         let (table, schema) = match self {
             Self::C(module) => {
                 let (table, schema) = ExtVirtualTable::create(module.clone(), args)?;
-                (ExtensionTable::C(table), schema)
+                (ExtensionTable::C(Arc::new(table)), schema)
             }
             Self::Native(module) => {
                 let schema = module.schema(&args)?;
@@ -64,7 +64,7 @@ pub(crate) fn create_virtual_table(
 
 #[derive(Clone, Debug)]
 pub(crate) enum ExtensionTable {
-    C(ExtVirtualTable),
+    C(Arc<ExtVirtualTable>),
     Native(NativeTable),
 }
 

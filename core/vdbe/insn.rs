@@ -987,6 +987,15 @@ pub enum Insn {
         cursor_id: CursorID,
     },
 
+    /// P4 is the name of a new virtual table in database P1. Connect the table
+    /// for this connection, as SQLite's OP_VCreate calls xCreate.
+    VCreate {
+        /// Name of the new virtual table.
+        table_name: String,
+        /// The database of the table (P1).
+        db: usize,
+    },
+
     /// Initialize the position of the virtual table cursor.
     VFilter {
         cursor_id: CursorID,
@@ -2497,6 +2506,7 @@ impl InsnVariants {
             InsnVariants::IfNot => execute::op_if_not,
             InsnVariants::OpenRead => execute::op_open_read,
             InsnVariants::VOpen => execute::op_vopen,
+            InsnVariants::VCreate => execute::op_vcreate,
             InsnVariants::VFilter => execute::op_vfilter,
             InsnVariants::VColumn => execute::op_vcolumn,
             InsnVariants::VUpdate => execute::op_vupdate,
@@ -2733,6 +2743,7 @@ impl Insn {
     pub(super) fn is_readonly(&self) -> bool {
         match self {
             Self::Checkpoint { .. }
+            | Self::VCreate { .. }
             | Self::VUpdate { .. }
             | Self::VDestroy { .. }
             | Self::VRename { .. }
