@@ -72,69 +72,40 @@ macro_rules! return_if_need_data {
     };
 }
 
-/// Phase of the in-progress transaction frame parse. Each phase corresponds to a
-/// re-entrant unit: the header (atomic), an optional unencrypted extension block,
-/// the payload, and the trailer. See [`FrameInProgress`].
+/// The part of a transaction frame that the decoder parses next, after the
+/// frame header. See [`FrameInProgress`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FramePhase {
-    Header,
+    /// The extension block of a frame that is not encrypted.
     ExtensionBlock,
     Payload,
     Trailer,
 }
 
-/// Progress carried across requests for data while parsing one transaction frame.
+/// The state of the transaction frame that the decoder parses. It exists
+/// from the end of the frame header to the end of the frame.
 ///
-/// The decoder stops mid-frame (any `try_consume_*` can need more data). Instead
-/// of re-parsing the whole frame from its start on every re-entry (the previous
-/// model), we checkpoint at unit boundaries: when a unit (header / extension
-/// block / one op / trailer) is fully consumed *and* its bytes are folded into
-/// `running_crc`, we record progress here and advance `frame_anchor` to the
-/// consume cursor. Re-entry then rewinds only to the latest checkpoint and
-/// re-parses just the in-flight unit, so the buffer compacts as units are
-/// consumed (memory bounded by the largest single op, not the whole frame) and
-/// no unit is parsed more than its own requests for data require.
-///
-/// `running_crc` is the chained CRC *up to and excluding* the in-flight unit; the
-/// in-flight unit folds onto a local copy that is committed back here only at its
-/// checkpoint.
+/// A frame is parsed in units: the header, the extension block, each op of
+/// a payload that is not encrypted, and the trailer. An encrypted body is
+/// one unit. Any unit can stop with a request for data. When a unit is
+/// complete, its result is stored here and `frame_anchor` moves to the
+/// consume cursor (a checkpoint). The next call parses only the unit that
+/// was not complete, and the buffer can drop the bytes before the
+/// checkpoint. Thus the buffer holds one unit, not the whole frame.
 struct FrameInProgress {
     phase: FramePhase,
-    // Header fields (filled once the Header phase completes):
-    payload_size: usize,
-    op_count: u32,
-    commit_ts: u64,
-    extension_size: usize,
-    extension_record_count: u32,
-    frame_flags: u32,
-    // Accumulators carried across op/unit requests for data:
+    header: FrameHeader,
+    /// The chained CRC of the frame up to the latest checkpoint. A unit
+    /// computes its CRC in a local variable and stores it here when the
+    /// unit is complete.
     running_crc: u32,
     parsed_ops: Vec<ParsedOp>,
     portable_changes: Vec<u8>,
+    /// The size in the log of the ops in `parsed_ops`.
     payload_bytes_read: u64,
-    op_index: u32,
 }
 
-impl FrameInProgress {
-    fn new() -> Self {
-        Self {
-            phase: FramePhase::Header,
-            payload_size: 0,
-            op_count: 0,
-            commit_ts: 0,
-            extension_size: 0,
-            extension_record_count: 0,
-            frame_flags: 0,
-            running_crc: 0,
-            parsed_ops: Vec::new(),
-            portable_changes: Vec::new(),
-            payload_bytes_read: 0,
-            op_index: 0,
-        }
-    }
-}
-
-/// Parsed transaction-header fields returned by `parse_frame_header`.
+/// The fields of a transaction frame header.
 struct FrameHeader {
     payload_size: usize,
     op_count: u32,
@@ -142,13 +113,12 @@ struct FrameHeader {
     extension_size: usize,
     extension_record_count: u32,
     frame_flags: u32,
-    /// Chained CRC seeded from `self.running_crc` and folded over the header bytes.
-    running_crc: u32,
 }
 
-/// Outcome of parsing the transaction header (a re-entrant atomic unit).
+/// Outcome of parsing the transaction header.
 enum HeaderParseOutcome {
-    Ok(FrameHeader),
+    /// The header, and the chained CRC after the header bytes.
+    Ok(FrameHeader, u32),
     Eof,
     Invalid,
 }
@@ -183,9 +153,8 @@ enum FrameHeaderRead {
     BadMagic,
 }
 
-/// Outcome of parsing a payload phase. Corruption is signalled via
-/// `Err(LimboError::Corrupt(..))` and translated to `Invalid` by the caller,
-/// mirroring the previous control flow.
+/// Outcome of parsing a payload phase. Corruption is reported as
+/// `Err(LimboError::Corrupt(..))`, which the caller maps to an invalid frame.
 enum PayloadOutcome {
     Ok,
     Eof,
@@ -395,57 +364,39 @@ impl LogDecoder {
             // A call that returned `NeedData` stopped in the middle of a
             // unit. Parse that unit again from the latest checkpoint.
             self.buffer_offset = self.frame_anchor;
-            if self.frame_in_progress.is_none() {
+            let Some(frame) = &self.frame_in_progress else {
                 if self.at_end || self.remaining_bytes() < TX_MIN_FRAME_SIZE {
                     return Ok(Decode::Done(ParseResult::Eof));
                 }
-                self.frame_in_progress = Some(FrameInProgress::new());
-            }
+                let (header, running_crc) = match return_if_need_data!(self.parse_frame_header()) {
+                    HeaderParseOutcome::Ok(header, running_crc) => (header, running_crc),
+                    HeaderParseOutcome::Eof => return self.end_log(ParseResult::Eof),
+                    HeaderParseOutcome::Invalid => return self.end_log(ParseResult::InvalidFrame),
+                };
+                // The extension block of an encrypted frame is in the
+                // encrypted body, so the payload phase reads it.
+                let phase = if self.encryption_ctx.is_none() && header.extension_size > 0 {
+                    FramePhase::ExtensionBlock
+                } else {
+                    FramePhase::Payload
+                };
+                self.frame_in_progress = Some(FrameInProgress {
+                    phase,
+                    header,
+                    running_crc,
+                    parsed_ops: Vec::new(),
+                    portable_changes: Vec::new(),
+                    payload_bytes_read: 0,
+                });
+                self.advance_checkpoint();
+                continue;
+            };
 
-            let phase = self
-                .frame_in_progress
-                .as_ref()
-                .expect("frame in progress")
-                .phase;
-            match phase {
-                FramePhase::Header => {
-                    let header = match return_if_need_data!(self.parse_frame_header()) {
-                        HeaderParseOutcome::Ok(header) => header,
-                        HeaderParseOutcome::Eof => return self.end_log(ParseResult::Eof),
-                        HeaderParseOutcome::Invalid => {
-                            return self.end_log(ParseResult::InvalidFrame)
-                        }
-                    };
-                    // Unencrypted frames with an extension block consume it as a
-                    // separate phase; encrypted frames carry the extension inside
-                    // the encrypted plaintext (handled in the payload phase).
-                    let next_phase = if self.encryption_ctx.is_none() && header.extension_size > 0 {
-                        FramePhase::ExtensionBlock
-                    } else {
-                        FramePhase::Payload
-                    };
-                    {
-                        let fip = self.frame_in_progress.as_mut().expect("frame in progress");
-                        fip.payload_size = header.payload_size;
-                        fip.op_count = header.op_count;
-                        fip.commit_ts = header.commit_ts;
-                        fip.extension_size = header.extension_size;
-                        fip.extension_record_count = header.extension_record_count;
-                        fip.frame_flags = header.frame_flags;
-                        fip.running_crc = header.running_crc;
-                        fip.phase = next_phase;
-                    }
-                    self.advance_checkpoint();
-                }
+            match frame.phase {
                 FramePhase::ExtensionBlock => {
-                    let (extension_size, extension_record_count, running_crc) = {
-                        let fip = self.frame_in_progress.as_ref().expect("frame in progress");
-                        (
-                            fip.extension_size,
-                            fip.extension_record_count,
-                            fip.running_crc,
-                        )
-                    };
+                    let extension_size = frame.header.extension_size;
+                    let extension_record_count = frame.header.extension_record_count;
+                    let running_crc = frame.running_crc;
                     let bytes = match return_if_need_data!(self.try_consume_bytes(extension_size)) {
                         Some(bytes) => bytes,
                         None => return self.end_log(ParseResult::Eof),
@@ -621,15 +572,17 @@ impl LogDecoder {
         // Chained CRC: seed from running_crc (derived from salt, or previous frame's CRC).
         let running_crc = crc32c::crc32c_append(self.running_crc, header_bytes);
 
-        Ok(Decode::Done(HeaderParseOutcome::Ok(FrameHeader {
-            payload_size,
-            op_count,
-            commit_ts,
-            extension_size,
-            extension_record_count,
-            frame_flags,
+        Ok(Decode::Done(HeaderParseOutcome::Ok(
+            FrameHeader {
+                payload_size,
+                op_count,
+                commit_ts,
+                extension_size,
+                extension_record_count,
+                frame_flags,
+            },
             running_crc,
-        })))
+        )))
     }
 
     /// Parses the payload phase. Corruption is reported as
@@ -652,11 +605,11 @@ impl LogDecoder {
         let (payload_size, op_count, commit_ts, extension_size, extension_record_count, header_crc) = {
             let fip = self.frame_in_progress.as_ref().expect("frame in progress");
             (
-                fip.payload_size,
-                fip.op_count,
-                fip.commit_ts,
-                fip.extension_size,
-                fip.extension_record_count,
+                fip.header.payload_size,
+                fip.header.op_count,
+                fip.header.commit_ts,
+                fip.header.extension_size,
+                fip.header.extension_record_count,
                 fip.running_crc,
             )
         };
@@ -772,22 +725,18 @@ impl LogDecoder {
     /// `Err(LimboError::Corrupt(..))`; the caller maps it to an invalid frame.
     fn parse_streaming_payload(&mut self) -> DecodeResult<PayloadOutcome> {
         loop {
-            let (op_index, op_count, commit_ts) = {
-                let fip = self
-                    .frame_in_progress
-                    .as_ref()
-                    .expect("frame in progress while parsing streaming payload");
-                (fip.op_index, fip.op_count, fip.commit_ts)
-            };
+            let fip = self
+                .frame_in_progress
+                .as_ref()
+                .expect("frame in progress while parsing streaming payload");
+            let commit_ts = fip.header.commit_ts;
+            // The CRC and the size of this op are stored in the frame only
+            // when the op is complete.
+            let mut running_crc = fip.running_crc;
+            let mut payload_bytes_read = fip.payload_bytes_read;
 
-            if op_index >= op_count {
-                let (payload_size, payload_bytes_read) = {
-                    let fip = self
-                        .frame_in_progress
-                        .as_ref()
-                        .expect("frame in progress while parsing streaming payload");
-                    (fip.payload_size, fip.payload_bytes_read)
-                };
+            if fip.parsed_ops.len() >= fip.header.op_count as usize {
+                let payload_size = fip.header.payload_size;
                 if payload_size as u64 != payload_bytes_read {
                     return Err(LimboError::Corrupt(format!(
                         "payload_size ({payload_size}) != payload_bytes_read ({payload_bytes_read})"
@@ -796,19 +745,6 @@ impl LogDecoder {
                 }
                 return Ok(Decode::Done(PayloadOutcome::Ok));
             }
-
-            // Seed this op's accumulators from the last committed op; they fold
-            // this op's bytes and are written back only once it is fully parsed.
-            let mut running_crc = self
-                .frame_in_progress
-                .as_ref()
-                .expect("frame in progress while parsing streaming payload")
-                .running_crc;
-            let mut payload_bytes_read = self
-                .frame_in_progress
-                .as_ref()
-                .expect("frame in progress while parsing streaming payload")
-                .payload_bytes_read;
 
             // Op header (6 bytes): tag(1) | flags(1) | table_id(4, little-endian i32)
             let op_bytes = match return_if_need_data!(self.try_consume_fixed::<6>()) {
@@ -1045,7 +981,6 @@ impl LogDecoder {
                 fip.parsed_ops.push(parsed_op);
                 fip.running_crc = running_crc;
                 fip.payload_bytes_read = payload_bytes_read;
-                fip.op_index += 1;
             }
             self.advance_checkpoint();
         }
@@ -1100,9 +1035,9 @@ impl LogDecoder {
         Ok(Decode::Done(ParseResult::Frame(ParsedFrame {
             ops: fip.parsed_ops,
             portable_changes: fip.portable_changes,
-            extension_record_count: fip.extension_record_count,
-            frame_flags: fip.frame_flags,
-            commit_ts: fip.commit_ts,
+            extension_record_count: fip.header.extension_record_count,
+            frame_flags: fip.header.frame_flags,
+            commit_ts: fip.header.commit_ts,
             end_offset: self.last_valid_offset,
         })))
     }
@@ -1214,8 +1149,9 @@ impl LogDecoder {
     /// Returns `(decoded_value, raw_bytes, byte_count)`. The raw bytes are returned
     /// so callers can feed them into the CRC computation without re-encoding.
     /// Unlike `read_varint` from sqlite3_ondisk (which requires a contiguous buffer),
-    /// this reads byte-by-byte via `try_consume_u8` to handle streaming I/O where
-    /// the varint may span a buffer boundary. Returns `None` on EOF (short read).
+    /// this reads byte-by-byte via `try_consume_u8`, because the end of the varint
+    /// can be after the end of the fed bytes. Returns `None` when the log ends
+    /// before the end of the varint.
     #[allow(clippy::type_complexity)]
     pub(super) fn consume_varint_bytes(&mut self) -> DecodeResult<Option<(u64, [u8; 9], usize)>> {
         let mut v: u64 = 0;
