@@ -877,6 +877,7 @@ The database becomes encrypted when the second value is set. The assignments wor
 - The connection has no open transaction and no running statement.
 - The connection can write: the database is not open read-only, and `PRAGMA query_only` is off.
 - The database does not use MVCC, the experimental multiprocess WAL, or an external page codec. To use MVCC, run `PRAGMA journal_mode = 'mvcc'` after the two PRAGMAs.
+- Each page keeps at least 480 usable bytes after the bytes that the cipher reserves, as the file format requires. With 512-byte pages, you cannot use the AEGIS-256 ciphers, which reserve 48 bytes.
 
 If a condition is false, the assignment returns an error and changes nothing. The assignment applies when the statement runs, so `EXPLAIN PRAGMA hexkey = ...` and a prepared statement that does not run change nothing.
 

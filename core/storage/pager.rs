@@ -6504,6 +6504,7 @@ impl Pager {
     ) -> Result<()> {
         let _lock = self.shared.init_lock.lock();
         self.check_can_encrypt_new_database()?;
+        self.check_cipher_fits_page_size(cipher)?;
         // Do each step that can fail before the first change.
         let context =
             EncryptionContext::new(cipher, key, self.get_page_size_unchecked().get() as usize)?;

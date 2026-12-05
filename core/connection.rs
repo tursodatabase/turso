@@ -4503,6 +4503,11 @@ impl Connection {
     /// changes nothing: a value that was accepted before stays.
     pub(crate) fn set_encryption_pragma(&self, setting: EncryptionSetting) -> Result<()> {
         self.check_new_database_encryption(true)?;
+        if let EncryptionSetting::Cipher(cipher) = setting {
+            // Check the page size now, not when the key comes: the setup
+            // must not wait for a key that cannot finish it.
+            self.pager.load().check_cipher_fits_page_size(cipher)?;
+        }
         let mut pending = self.pending_encryption.lock();
         match (pending.as_ref(), &setting) {
             (Some(EncryptionSetting::Cipher(cipher)), EncryptionSetting::Key(key))
