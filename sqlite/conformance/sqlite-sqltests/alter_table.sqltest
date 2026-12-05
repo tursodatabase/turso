@@ -2564,6 +2564,30 @@ expect {
     7
 }
 
+# A TEMP trigger that takes the name of a dropped TEMP trigger is another
+# trigger. ALTER TABLE loads the temp schema again, and the new trigger keeps
+# its own table, also when the two names differ in case.
+test alter-table-keeps-table-of-temp-trigger-with-name-of-dropped-trigger {
+    CREATE TABLE tt_m5 (x);
+    CREATE TEMP TABLE tt_m5 (x);
+    CREATE TABLE tt_log5 (v);
+    CREATE TABLE tt_o5 (y);
+    CREATE TEMP TRIGGER tt_tr5 AFTER INSERT ON main.tt_m5 BEGIN
+        INSERT INTO tt_log5 VALUES ('main ' || new.x);
+    END;
+    DROP TRIGGER temp.tt_tr5;
+    CREATE TRIGGER temp.TT_TR5 AFTER INSERT ON tt_m5 BEGIN
+        INSERT INTO tt_log5 VALUES ('temp ' || new.x);
+    END;
+    ALTER TABLE tt_o5 ADD COLUMN z;
+    INSERT INTO temp.tt_m5 VALUES (1);
+    INSERT INTO main.tt_m5 VALUES (2);
+    SELECT * FROM tt_log5;
+}
+expect {
+    temp 1
+}
+
 # A TEMP trigger on main.m is not on aux.m or temp.m, even though the names
 # match. Renaming a column of one of those tables must leave the trigger's
 # NEW/OLD references and its UPDATE OF list alone.

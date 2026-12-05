@@ -673,6 +673,13 @@ pub struct Schema {
     /// integrity_check needs to know about these pages to avoid false positives about "page never used".
     pub dropped_root_pages: HashSet<i64>,
 
+    /// The database of the table of each trigger of the root namespace that
+    /// this schema removed, by the name of the trigger. The row of a TEMP
+    /// trigger does not name that database. A statement that removes the
+    /// trigger and then fails puts the row back, and the load after the
+    /// failure gives the trigger its database from here.
+    removed_trigger_targets: HashMap<String, usize>,
+
     /// Whether the schema rows may hold the objects of namespaces
     /// under their mangled names, as the dialect of the database says.
     supports_namespaces: bool,
@@ -819,6 +826,7 @@ impl SchemaBuilder {
                 schema_version: 0,
                 analyze_stats: AnalyzeStats::default(),
                 dropped_root_pages: HashSet::default(),
+                removed_trigger_targets: HashMap::default(),
                 supports_namespaces: false,
                 default_namespaces: &[],
                 ident_rules: SqliteIdentRules::get(),
@@ -1357,6 +1365,13 @@ impl Schema {
             .collect()
     }
 
+    /// Removes the sequences of every namespace.
+    pub(crate) fn clear_sequences(&mut self) {
+        for objects in self.namespaces.values_mut() {
+            objects.sequences.clear();
+        }
+    }
+
     /// Replaces the sequences of each namespace in `sequences`.
     fn set_sequences_by_namespace(&mut self, sequences: SequencesByNamespace) {
         for (namespace, sequences) in sequences {
@@ -1748,6 +1763,13 @@ impl Schema {
         table_name: &str,
     ) -> Result<()> {
         let rules = self.ident_rules;
+        // A trigger that takes the name of a removed trigger is another
+        // trigger, so a later load must not give it the target of the
+        // removed one.
+        if namespace == NamespaceId::ROOT {
+            self.removed_trigger_targets
+                .retain(|name, _| !ident::same(rules, name, &trigger.name));
+        }
         let objects = self.namespace_mut(namespace);
         // Triggers have their own namespace and duplicate trigger names
         // are checked in `translate_create_trigger`
@@ -1768,32 +1790,34 @@ impl Schema {
         let objects = self.namespace_mut(namespace);
         let name = normalize_ident(rules, name);
 
-        let mut removed = false;
+        let mut removed = None;
         for triggers_list in objects.triggers.values_mut() {
             for i in 0..triggers_list.len() {
                 let trigger = &triggers_list[i];
                 if ident::same(rules, &trigger.name, &name) {
-                    removed = true;
-                    triggers_list.remove(i);
+                    removed = triggers_list.remove(i);
                     break;
                 }
             }
-            if removed {
+            if removed.is_some() {
                 break;
             }
         }
-        if !removed {
+        let Some(removed) = removed else {
             return Err(crate::LimboError::ParseError(format!(
                 "no such trigger: {name}"
             )));
-        }
+        };
+        self.keep_removed_trigger_targets(namespace, [&removed]);
         Ok(())
     }
     pub(crate) fn remove_triggers_for_table(&mut self, namespace: NamespaceId, table_name: &str) {
         let rules = self.ident_rules;
         let objects = self.namespace_mut(namespace);
         let table_name = normalize_ident(rules, table_name);
-        objects.triggers.remove(&table_name);
+        if let Some(removed) = objects.triggers.remove(&table_name) {
+            self.keep_removed_trigger_targets(namespace, &removed);
+        }
     }
 
     pub(crate) fn set_trigger_target_database_id(
@@ -1842,17 +1866,47 @@ impl Schema {
         // If it does, unqualified triggers resolve to that local table,
         // not to the one being dropped in `target_db`.
         let has_shadow_table = objects.tables.contains_key(table_name.as_str());
+        let mut removed = Vec::new();
         bucket.retain(|trigger| {
-            match trigger.target_database_id {
+            let keep = match trigger.target_database_id {
                 Some(db) => db != target_db,
                 // Unqualified triggers resolve to the local schema's table
                 // first. Only remove when no local table shadows the name.
                 None => has_shadow_table,
+            };
+            if !keep {
+                removed.push(trigger.clone());
             }
+            keep
         });
         if bucket.is_empty() {
             objects.triggers.remove(&table_name);
         }
+        self.keep_removed_trigger_targets(namespace, &removed);
+    }
+
+    /// Keeps the target database of each of the `removed` triggers of
+    /// `namespace`, for the load after a statement that fails.
+    fn keep_removed_trigger_targets<'a>(
+        &mut self,
+        namespace: NamespaceId,
+        removed: impl IntoIterator<Item = &'a Arc<Trigger>>,
+    ) {
+        if namespace != NamespaceId::ROOT {
+            return;
+        }
+        for trigger in removed {
+            if let Some(target) = trigger.target_database_id {
+                self.removed_trigger_targets
+                    .insert(trigger.name.clone(), target);
+            }
+        }
+    }
+
+    /// The target database of each trigger of the root namespace that this
+    /// schema removed, by the name of the trigger.
+    pub(crate) fn removed_trigger_targets(&self) -> impl Iterator<Item = (&String, &usize)> {
+        self.removed_trigger_targets.iter()
     }
 
     pub(crate) fn get_triggers_for_table(
@@ -1894,6 +1948,7 @@ impl Schema {
             schema_version,
             analyze_stats,
             dropped_root_pages,
+            removed_trigger_targets: _, // The load gives the triggers their targets.
             supports_namespaces: _,     // `fresh` has it from the dialect.
             default_namespaces: _,      // `fresh` has it from the dialect.
             ident_rules: _,             // `fresh` has it from the dialect.
@@ -1927,6 +1982,28 @@ impl Schema {
         fresh.set_sequences_by_namespace(self.sequences_by_namespace());
         fresh.copy_table_valued_functions(self);
         Ok(fresh)
+    }
+
+    /// Removes from `dropped_root_pages` each root page that a table or an
+    /// index of the schema uses. A statement that dropped the object and then
+    /// failed has put the object back.
+    pub(crate) fn forget_dropped_root_pages_in_use(&mut self) {
+        if self.dropped_root_pages.is_empty() {
+            return;
+        }
+        let mut in_use = HashSet::default();
+        for namespace in self.namespace_ids() {
+            for table in self.tables(namespace) {
+                if let Table::BTree(table) = table.as_ref() {
+                    in_use.insert(table.root_page);
+                    for index in self.indices_including_backing(namespace, &table.name.key()) {
+                        in_use.insert(index.root_page);
+                    }
+                }
+            }
+        }
+        self.dropped_root_pages
+            .retain(|root| !in_use.contains(root));
     }
 
     pub(crate) fn copy_table_valued_functions(&mut self, source: &Schema) {
@@ -4698,6 +4775,7 @@ impl TryClone for Schema {
             pending_views: self.pending_views.clone(),
             dialect_schema: self.dialect_schema.clone(),
             dropped_root_pages: self.dropped_root_pages.try_clone()?,
+            removed_trigger_targets: self.removed_trigger_targets.try_clone()?,
         })
     }
 }

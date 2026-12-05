@@ -468,7 +468,7 @@ impl LoadStep for Sequences {
                 unreachable!("matched above");
             };
             let (backing_table_name, _) = &backing_tables[self.current];
-            let sql = Connection::sequence_watermark_query(backing_table_name, &sequence);
+            let sql = Connection::sequence_watermark_query(None, backing_table_name, &sequence);
             self.read = SequenceRead::Watermark {
                 sequence,
                 row: None,
@@ -489,7 +489,7 @@ impl LoadStep for Sequences {
             }
             self.read = SequenceRead::Descriptor { row: None };
             return Ok(Some(LoadQuery::internal_helper(
-                Connection::sequence_descriptor_query(backing_table_name),
+                Connection::sequence_descriptor_query(None, backing_table_name),
             )));
         }
         Ok(None)

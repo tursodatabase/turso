@@ -745,3 +745,34 @@ expect {
     -1
     1
 }
+
+# A failed statement in a transaction block loads the schema again before its
+# error gets the name of the index, so the error names the index that the
+# statement made.
+test txn-create-unique-index-over-duplicate-rows-fails {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1), (1);
+    BEGIN;
+    CREATE UNIQUE INDEX tu ON t (a);
+}
+@sqlstate 23505
+expect error {could not create unique index "tu"}
+
+test txn-create-unnamed-unique-index-over-duplicate-rows-fails {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1), (1);
+    BEGIN;
+    CREATE UNIQUE INDEX ON t (a);
+}
+@sqlstate 23505
+expect error {could not create unique index "t_a_idx"}
+
+test txn-create-unique-index-over-duplicate-rows-in-a-savepoint-fails {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1), (1);
+    BEGIN;
+    SAVEPOINT s;
+    CREATE UNIQUE INDEX tu ON t (a);
+}
+@sqlstate 23505
+expect error {could not create unique index "tu"}
