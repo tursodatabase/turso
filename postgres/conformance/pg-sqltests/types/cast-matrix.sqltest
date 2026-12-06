@@ -1184,26 +1184,88 @@ expect {
     {1,2}
 }
 
-@compat-gap "cast:_int4 -> text"
 test cast-int4-array-to-text {
     SELECT ARRAY[1,2]::text = '{1,2}';
 }
 expect {
     t
 }
-expect @tursopg {
-    f
+
+test cast-int4-array-to-varchar-and-bpchar {
+    SELECT ARRAY[1,2]::varchar,
+           length(ARRAY[1,2]::bpchar),
+           ARRAY['a','b c']::text[]::text,
+           ARRAY['a','b c']::text,
+           ARRAY[NULL,'a']::text;
+}
+expect {
+    {1,2}|5|{a,"b c"}|{a,"b c"}|{NULL,a}
 }
 
-@compat-gap "cast:_int4 -> int4"
+test cast-int4-array-to-varchar-with-a-length {
+    SELECT ARRAY[1,2]::varchar(3) = chr(123) || '1,',
+           length(ARRAY[1,2]::varchar(3)),
+           ARRAY[1,2]::char(3) = chr(123) || '1,',
+           ARRAY[1,2]::char = chr(123);
+}
+expect {
+    t|3|t|t
+}
+
+test cast-int4-array-to-name {
+    SELECT ARRAY[1,2]::name = '{1,2}';
+}
+expect {
+    t
+}
+
+test cast-int4-array-to-text-domain {
+    CREATE DOMAIN dt AS text;
+    SELECT ARRAY[1,2]::dt;
+}
+expect {
+    {1,2}
+}
+
+test cast-int4-array-to-byte-char {
+    SELECT ARRAY[1,2]::"char";
+}
+@sqlstate 42846
+expect error {}
+
 test cast-int4-array-to-int4 {
     SELECT ARRAY[1,2]::int;
 }
 @sqlstate 42846
 expect error {}
-expect @tursopg {
-    0
+
+test cast-int4-array-to-int-domain {
+    CREATE DOMAIN di AS int;
+    SELECT ARRAY[1,2]::di;
 }
+@sqlstate 42846
+expect error {}
+
+test cast-int4-array-to-money {
+    SELECT ARRAY[1,2]::money;
+}
+@sqlstate 42846
+expect error {}
+
+test cast-int4-array-to-regrole {
+    SELECT ARRAY[1,2]::regrole;
+}
+@sqlstate 42846
+expect error {}
+
+@compat-gap "type:xml"
+test cast-int4-array-to-xml {
+    SELECT ARRAY[1,2]::xml;
+}
+@sqlstate 42846
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
 
 @compat-gap "cast:int4 -> _int4"
 test cast-int4-to-int4-array {
@@ -2639,7 +2701,6 @@ expect error {}
 @sqlstate 23000
 expect @tursopg error {}
 
-@compat-gap "cast:_int4 -> text"
 test assign-int4-array-to-text-column {
     CREATE TABLE t (c text);
     INSERT INTO t VALUES (ARRAY[1,2]);
@@ -2648,5 +2709,60 @@ test assign-int4-array-to-text-column {
 expect {
     {1,2}
 }
-@sqlstate 23000
+
+test assign-int4-array-to-string-columns {
+    CREATE TABLE t (v varchar(10), c char(10), n name);
+    INSERT INTO t VALUES (ARRAY[1,2], ARRAY[1,2], ARRAY[1,2]);
+    SELECT v, c, length(c), n FROM t;
+}
+expect {
+    {1,2}|{1,2}     |5|{1,2}
+}
+
+test assign-int4-array-to-short-varchar-column-fails {
+    CREATE TABLE t (v varchar(3));
+    INSERT INTO t VALUES (ARRAY[1,2]);
+}
+@sqlstate 22001
+expect error {}
+
+test assign-int4-array-to-byte-char-column-fails {
+    CREATE TABLE t (c "char");
+    INSERT INTO t VALUES (ARRAY[1,2]);
+}
+@sqlstate 42804
+expect error {}
+
+test assign-bool-array-to-text-column {
+    CREATE TABLE t (c text);
+    INSERT INTO t VALUES (ARRAY[true, false]);
+    SELECT c FROM t;
+}
+expect {
+    {t,f}
+}
+
+test assign-int4-array-to-int-domain-column-fails {
+    CREATE DOMAIN di AS int;
+    CREATE TABLE t (c di);
+    INSERT INTO t VALUES (ARRAY[1,2]);
+}
+@sqlstate 42804
+expect error {}
+
+test assign-int4-array-to-regrole-column-fails {
+    CREATE TABLE t (c regrole);
+    INSERT INTO t VALUES (ARRAY[1,2]);
+}
+@sqlstate 42804
+expect error {}
+
+@compat-gap "type:xml"
+test assign-int4-array-to-xml-column-fails {
+    CREATE TABLE t (c xml);
+    INSERT INTO t VALUES (ARRAY[1,2]);
+}
+@sqlstate 42804
+expect error {}
+@sqlstate 0A000
 expect @tursopg error {}

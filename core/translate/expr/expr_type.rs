@@ -1206,9 +1206,27 @@ pub(crate) fn dialect_cast_source(ty: ExprType, schema: &Schema) -> CastSource {
         ExprType::Array {
             element,
             dimensions,
-        } => match dialect_cast_source(*element, schema) {
-            CastSource::Typed(element) => typed(element.identity, dimensions),
-            other => other,
+        } => match *element {
+            // FIXME(pg-catalog): PostgreSQL resolves an untyped ARRAY[...] or
+            // ARRAY[NULL] constructor as text[] (verified against PostgreSQL
+            // 17.12). A typed expression tree carrying PostgreSQL types for
+            // every expression replaces this branch.
+            ExprType::Untyped | ExprType::Null => {
+                let identity = schema.get_type_def_unchecked("text").map_or_else(
+                    || TypeIdentity::Name("TEXT".to_string()),
+                    |type_def| TypeIdentity::Registered(Arc::clone(type_def)),
+                );
+                typed(identity, dimensions)
+            }
+            // Keep array dimensions even when the element type is Any so cast
+            // and assignment checks still see that the value is an array.
+            ExprType::Builtin(BuiltinType::Any) => {
+                typed(TypeIdentity::Name("ANY".to_string()), dimensions)
+            }
+            element => match dialect_cast_source(element, schema) {
+                CastSource::Typed(element) => typed(element.identity, dimensions),
+                other => other,
+            },
         },
         _ => CastSource::Unnamed,
     }
