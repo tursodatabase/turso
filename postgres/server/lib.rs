@@ -24,8 +24,8 @@ use turso_pg_parser::ParseResult;
 use pgwire::api::auth::StartupHandler;
 use pgwire::api::portal::{Format, Portal};
 use pgwire::api::query::{
-    send_execution_response, send_query_response, send_ready_for_query, ExtendedQueryHandler,
-    SimpleQueryHandler,
+    send_describe_response, send_execution_response, send_query_response, send_ready_for_query,
+    ExtendedQueryHandler, SimpleQueryHandler,
 };
 use pgwire::api::results::{
     DataRowEncoder, DescribePortalResponse, DescribeStatementResponse, FieldFormat, FieldInfo,
@@ -39,8 +39,10 @@ use pgwire::api::{
 };
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::copy::{CopyData, CopyDone, CopyOutResponse};
-use pgwire::messages::data::DataRow;
-use pgwire::messages::extendedquery::{Bind, BindComplete, Describe, Execute, Sync as PgSync};
+use pgwire::messages::data::{DataRow, NoData, ParameterDescription};
+use pgwire::messages::extendedquery::{
+    Bind, BindComplete, Describe, Execute, Sync as PgSync, TARGET_TYPE_BYTE_STATEMENT,
+};
 use pgwire::messages::response::{
     EmptyQueryResponse, ErrorResponse, ReadyForQuery, TransactionStatus,
 };
@@ -402,6 +404,38 @@ where
     send_execution_response(client, Tag::new("COPY").with_rows(row_count)).await
 }
 
+impl TursoPgHandler {
+    /// Answers Describe of a statement. pgwire sends NoData only for a
+    /// statement without parameters, but PostgreSQL sends NoData for any
+    /// statement that returns no rows, such as `INSERT ... VALUES ($1)`.
+    async fn describe_statement<C>(&self, client: &mut C, message: Describe) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = String>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let name = message.name.as_deref().unwrap_or(DEFAULT_NAME);
+        let Some(statement) = client.portal_store().get_statement(name) else {
+            return Err(PgWireError::StatementNotFound(name.to_owned()));
+        };
+        let response = self.do_describe_statement(client, &statement).await?;
+        if !response.fields.is_empty() {
+            return send_describe_response(client, &response).await;
+        }
+        let oids = response.parameters.iter().map(Type::oid).collect();
+        client
+            .send(PgWireBackendMessage::ParameterDescription(
+                ParameterDescription::new(oids),
+            ))
+            .await?;
+        client
+            .send(PgWireBackendMessage::NoData(NoData::new()))
+            .await?;
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl ExtendedQueryHandler for TursoPgHandler {
     type Statement = String;
@@ -467,7 +501,11 @@ impl ExtendedQueryHandler for TursoPgHandler {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let _times = self.message_times.extended_message_received();
-        let result = self._on_describe(client, message).await;
+        let result = if message.target_type == TARGET_TYPE_BYTE_STATEMENT {
+            self.describe_statement(client, message).await
+        } else {
+            self._on_describe(client, message).await
+        };
         finish_query(client, result, true, &self.conn).await
     }
 
@@ -487,6 +525,12 @@ impl ExtendedQueryHandler for TursoPgHandler {
         let conn = &self.conn;
         let query = &portal.statement.statement;
         if has_no_statements(query)? {
+            binary_formats(
+                &portal.parameter_format,
+                portal.parameter_len(),
+                "parameter",
+            )?;
+            check_parameter_count(portal, 0)?;
             return Ok(Response::EmptyQuery);
         }
 
@@ -514,17 +558,21 @@ impl ExtendedQueryHandler for TursoPgHandler {
         C: ClientInfo + Unpin + Send + Sync,
     {
         let conn = &self.conn;
-        if has_no_statements(&target.statement)? {
-            return Ok(DescribeStatementResponse::new(vec![], vec![]));
-        }
-        let stmt = conn.prepare(&target.statement).map_err(pg_error)?;
-
         // FIXME(pg-catalog): This describes a parameter with no declared type as text, where PostgreSQL gives the type its context requires. A typed expression tree replaces this.
-        let param_types: Vec<Type> = target
+        let mut param_types: Vec<Type> = target
             .parameter_types
             .iter()
             .map(|t| t.clone().unwrap_or(Type::TEXT))
             .collect();
+
+        if has_no_statements(&target.statement)? {
+            return Ok(DescribeStatementResponse::new(param_types, vec![]));
+        }
+        let stmt = conn.prepare(&target.statement).map_err(pg_error)?;
+        // List as many parameters as a Bind must supply: a $N past the
+        // declared types is text.
+        let required = required_parameter_count(param_types.len(), stmt.parameters_count());
+        param_types.resize(required, Type::TEXT);
 
         let fields = describe_fields(&stmt, &Format::UnifiedText)?;
         Ok(DescribeStatementResponse::new(param_types, fields))
@@ -1004,6 +1052,7 @@ fn bind_portal_parameters(
         "parameter",
     )?;
     let connection = stmt.connection().clone();
+    check_parameter_count(portal, stmt.parameters_count())?;
     for (i, (bytes, binary)) in portal.parameters.iter().zip(binary).enumerate() {
         let declared = portal.statement.parameter_types.get(i);
         let value = match bytes {
@@ -1029,6 +1078,37 @@ fn bind_portal_parameters(
         let _ = stmt.bind_at(idx, value);
     }
     Ok(())
+}
+
+/// The number of values that a Bind must supply, and that Describe lists:
+/// the declared types or the highest `$N`, whichever is more, as PostgreSQL
+/// counts them.
+fn required_parameter_count(declared_types: usize, query_parameters: usize) -> usize {
+    declared_types.max(query_parameters)
+}
+
+/// Refuses a Bind whose number of values is not the number of parameters of
+/// the statement, as PostgreSQL does. As in PostgreSQL, the statement has
+/// one parameter for each type that Parse declared, or up to its highest $N
+/// if that is more. `query_parameters` is the number of parameters that the
+/// prepared statement reads (its highest $N), or 0 for an empty query.
+fn check_parameter_count(portal: &Portal<String>, query_parameters: usize) -> PgWireResult<()> {
+    let required =
+        required_parameter_count(portal.statement.parameter_types.len(), query_parameters);
+    let supplied = portal.parameter_len();
+    if supplied == required {
+        return Ok(());
+    }
+    let name = match portal.statement.id.as_str() {
+        DEFAULT_NAME => "",
+        name => name,
+    };
+    Err(wire_error(
+        SQLSTATE_PROTOCOL_VIOLATION,
+        format!(
+            "bind message supplies {supplied} parameters, but prepared statement \"{name}\" requires {required}"
+        ),
+    ))
 }
 
 /// FIXME(pg-catalog): This refuses a binary parameter of unknown type because Turso cannot work out its type from the query. A typed expression tree replaces this refusal.
@@ -2044,6 +2124,303 @@ mod tests {
         let events = client.simple_query("COMMIT").unwrap();
         assert!(matches!(&events[0], BackendEvent::CommandComplete(tag) if tag == "COMMIT"));
         assert_row_count(&mut client, "q", "1");
+    }
+
+    /// PostgreSQL 16 refuses each of these with 08P01 and the same message.
+    #[test]
+    fn a_bind_with_the_wrong_number_of_values_is_refused() {
+        let (mut client, _conn) = copy_test_client();
+        // Query, types declared in Parse, values in Bind, and the number of
+        // parameters of the statement.
+        for (sql, types, values, required) in [
+            ("SELECT 1", 0, 1, 0),
+            ("SELECT $1 AS v", 0, 0, 1),
+            ("SELECT $1 AS v", 0, 2, 1),
+            ("SELECT $1::int + $2::int", 0, 1, 2),
+            ("SELECT $1::int + $2::int", 0, 3, 2),
+            ("SELECT $2::int", 2, 1, 2),
+            ("SELECT 1", 1, 0, 1),
+            ("SELECT $1::int", 3, 1, 3),
+            ("", 0, 1, 0),
+            (
+                "CREATE TABLE r AS SELECT 1 AS a LIMIT $1 WITH NO DATA",
+                0,
+                0,
+                1,
+            ),
+        ] {
+            let events = parse_bind_execute(&mut client, sql, types, values);
+            let [BackendEvent::Other(b'1'), BackendEvent::Other(b'2'), .., BackendEvent::ErrorResponse(fields), BackendEvent::ReadyForQuery(b'I')] =
+                &events[..]
+            else {
+                panic!("{sql:?} with {values} values: {events:?}");
+            };
+            assert_eq!(fields[&b'C'], SQLSTATE_PROTOCOL_VIOLATION);
+            assert_eq!(
+                fields[&b'M'],
+                format!("bind message supplies {values} parameters, but prepared statement \"\" requires {required}")
+            );
+        }
+    }
+
+    /// The statement has one parameter for each declared type, or up to its
+    /// highest $N if that is more, as in PostgreSQL.
+    #[test]
+    fn a_bind_with_one_value_for_each_parameter_runs() {
+        let (mut client, _conn) = copy_test_client();
+        for (sql, types, values, row) in [
+            ("SELECT $1::int + $2::int AS v", 0, 2, "3"),
+            ("SELECT $2::int AS v", 2, 2, "2"),
+            ("SELECT 1 AS v", 1, 1, "1"),
+            ("SELECT $1::int AS v", 3, 3, "1"),
+        ] {
+            let events = parse_bind_execute(&mut client, sql, types, values);
+            assert_eq!(
+                data_rows(&events),
+                [[Some(row.to_owned())]],
+                "{sql:?}: {events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bind_with_the_wrong_number_of_values_aborts_the_transaction_block() {
+        let (mut client, _conn) = copy_test_client();
+        client.simple_query("CREATE TABLE b (i int)").unwrap();
+        client.simple_query("BEGIN").unwrap();
+        client.simple_query("INSERT INTO b VALUES (1)").unwrap();
+        let events = parse_bind_execute(&mut client, "INSERT INTO b VALUES ($1)", 0, 2);
+        assert!(
+            matches!(events.last(), Some(BackendEvent::ReadyForQuery(b'E'))),
+            "{events:?}"
+        );
+        let events = client.simple_query("COMMIT").unwrap();
+        assert!(matches!(&events[0], BackendEvent::CommandComplete(tag) if tag == "ROLLBACK"));
+        assert_row_count(&mut client, "b", "0");
+    }
+
+    /// WITH NO DATA keeps the LIMIT, OFFSET and FETCH FIRST of the query, so
+    /// a $N there is a parameter of the statement, as in PostgreSQL.
+    #[test]
+    fn create_table_as_with_no_data_counts_the_parameters_of_its_limit() {
+        let (mut client, _conn) = copy_test_client();
+        for (table, query, values) in [
+            ("l1", "SELECT 1 AS a LIMIT $1", 1),
+            ("l2", "SELECT 1 AS a OFFSET $1", 1),
+            ("l3", "SELECT 1 AS a FETCH FIRST $1 ROWS ONLY", 1),
+            ("l4", "SELECT $1::int AS a LIMIT $2 OFFSET $3", 3),
+        ] {
+            let sql = format!("CREATE TABLE {table} AS {query} WITH NO DATA");
+            let events = parse_bind_execute(&mut client, &sql, 0, values);
+            assert!(
+                matches!(
+                    &events[..],
+                    [
+                        BackendEvent::Other(b'1'),
+                        BackendEvent::Other(b'2'),
+                        BackendEvent::CommandComplete(_),
+                        BackendEvent::ReadyForQuery(b'I')
+                    ]
+                ),
+                "{sql}: {events:?}"
+            );
+            assert_row_count(&mut client, table, "0");
+        }
+    }
+
+    /// PostgreSQL does not run the query of WITH NO DATA, so an error in its
+    /// LIMIT or OFFSET does not stop the table from being created, and a $N
+    /// there still has to be bound.
+    #[test]
+    fn create_table_as_with_no_data_does_not_run_its_limit() {
+        let (mut client, _conn) = copy_test_client();
+        for (table, query, values) in [
+            ("n1", "SELECT 1 AS a LIMIT (SELECT 1/0)", 0),
+            ("n2", "SELECT 1 AS a OFFSET (SELECT 1/0)", 0),
+            ("n3", "SELECT 1 AS a LIMIT (SELECT $1::int / 0)", 1),
+            ("n4", "SELECT 1 AS a LIMIT $1 OFFSET (SELECT 1/0)", 1),
+        ] {
+            let sql = format!("CREATE TABLE {table} AS {query} WITH NO DATA");
+            let events = parse_bind_execute(&mut client, &sql, 0, values);
+            assert!(
+                matches!(
+                    &events[..],
+                    [
+                        BackendEvent::Other(b'1'),
+                        BackendEvent::Other(b'2'),
+                        BackendEvent::CommandComplete(_),
+                        BackendEvent::ReadyForQuery(b'I')
+                    ]
+                ),
+                "{sql}: {events:?}"
+            );
+            assert_row_count(&mut client, table, "0");
+        }
+
+        let sql = "CREATE TABLE n5 AS SELECT 1 AS a LIMIT $1 WITH NO DATA";
+        let events = parse_bind_execute(&mut client, sql, 0, 0);
+        let [BackendEvent::Other(b'1'), BackendEvent::Other(b'2'), BackendEvent::ErrorResponse(fields), BackendEvent::ReadyForQuery(b'I')] =
+            &events[..]
+        else {
+            panic!("{events:?}");
+        };
+        assert_eq!(fields[&b'C'], SQLSTATE_PROTOCOL_VIOLATION);
+        assert_eq!(
+            fields[&b'M'],
+            "bind message supplies 0 parameters, but prepared statement \"\" requires 1"
+        );
+    }
+
+    /// PostgreSQL describes the parameter types that Parse declared, also
+    /// for an empty query.
+    #[test]
+    fn describe_of_an_empty_query_lists_the_declared_parameter_types() {
+        let (mut client, _conn) = copy_test_client();
+        // Statement "", query "", one parameter of type int4.
+        let mut parse = vec![0, 0];
+        parse.extend_from_slice(&1u16.to_be_bytes());
+        parse.extend_from_slice(&Type::INT4.oid().to_be_bytes());
+        client.write_message(b'P', &parse).unwrap();
+        client.write_message(b'D', b"S\0").unwrap();
+        client.write_message(b'S', b"").unwrap();
+        let mut messages = Vec::new();
+        while messages.last().map(|(tag, _)| *tag) != Some(b'Z') {
+            messages.push(client.read_message().unwrap());
+        }
+        let description = messages
+            .iter()
+            .find(|(tag, _)| *tag == b't')
+            .map(|(_, body)| body.as_slice());
+        assert_eq!(description, Some(&[0, 1, 0, 0, 0, 23][..]), "{messages:?}");
+    }
+
+    /// Describe lists as many parameters as a Bind must supply, so a client
+    /// that builds its Bind from the description is not refused.
+    #[test]
+    fn describe_lists_the_parameters_that_a_bind_must_supply() {
+        let (mut client, _conn) = copy_test_client();
+        // (query, declared types, ParameterDescription OIDs). PostgreSQL gives
+        // int8 for the undeclared $1 of the first query; tursopg gives text.
+        let cases: [(&str, &[Type], &[u32]); 4] = [
+            ("SELECT $1::int8", &[], &[25]),
+            ("SELECT $2::int8", &[Type::INT4], &[23, 25]),
+            ("SELECT $1::int", &[Type::INT4, Type::INT4], &[23, 23]),
+            ("SELECT 1", &[], &[]),
+        ];
+        for (query, types, expected) in cases {
+            let mut parse = vec![0];
+            parse.extend_from_slice(query.as_bytes());
+            parse.push(0);
+            parse.extend_from_slice(&(types.len() as u16).to_be_bytes());
+            for t in types {
+                parse.extend_from_slice(&t.oid().to_be_bytes());
+            }
+            client.write_message(b'P', &parse).unwrap();
+            client.write_message(b'D', b"S\0").unwrap();
+            client.write_message(b'S', b"").unwrap();
+            let mut messages = Vec::new();
+            while messages.last().map(|(tag, _)| *tag) != Some(b'Z') {
+                messages.push(client.read_message().unwrap());
+            }
+            let description = messages
+                .iter()
+                .find(|(tag, _)| *tag == b't')
+                .map(|(_, body)| body.clone());
+            let mut want = (expected.len() as u16).to_be_bytes().to_vec();
+            for oid in expected {
+                want.extend_from_slice(&oid.to_be_bytes());
+            }
+            assert_eq!(description, Some(want), "{query}: {messages:?}");
+        }
+    }
+
+    /// PostgreSQL answers Describe of a statement that returns no rows with
+    /// NoData, also when the statement has parameters.
+    #[test]
+    fn describe_of_a_statement_without_rows_sends_no_data() {
+        let (mut client, _conn) = copy_test_client();
+        client.simple_query("CREATE TABLE d (i int)").unwrap();
+        let cases: [(&str, &[Type]); 5] = [
+            ("INSERT INTO d VALUES ($1)", &[]),
+            ("UPDATE d SET i = $1", &[]),
+            ("INSERT INTO d VALUES ($1)", &[Type::INT4]),
+            (
+                "CREATE TABLE d2 AS SELECT 1 AS a LIMIT $1 WITH NO DATA",
+                &[],
+            ),
+            ("", &[Type::INT4]),
+        ];
+        for (query, types) in cases {
+            let mut parse = vec![0];
+            parse.extend_from_slice(query.as_bytes());
+            parse.push(0);
+            parse.extend_from_slice(&(types.len() as u16).to_be_bytes());
+            for t in types {
+                parse.extend_from_slice(&t.oid().to_be_bytes());
+            }
+            client.write_message(b'P', &parse).unwrap();
+            client.write_message(b'D', b"S\0").unwrap();
+            client.write_message(b'S', b"").unwrap();
+            let mut tags = Vec::new();
+            while tags.last() != Some(&b'Z') {
+                tags.push(client.read_message().unwrap().0);
+            }
+            assert_eq!(tags, b"1tnZ", "{query:?}");
+        }
+    }
+
+    /// As in PostgreSQL, a Bind of an empty statement must have one format
+    /// code, or one for each value.
+    #[test]
+    fn a_bind_of_an_empty_query_checks_the_number_of_parameter_formats() {
+        let (mut client, _conn) = copy_test_client();
+        client.write_message(b'P', b"\0\0\0\0").unwrap();
+        // Two parameter formats, no values, no result formats.
+        client
+            .write_message(b'B', b"\0\0\0\x02\0\0\0\0\0\0\0\0")
+            .unwrap();
+        client.write_message(b'E', b"\0\0\0\0\0").unwrap();
+        let events = sync_and_read(&mut client);
+        let [BackendEvent::Other(b'1'), BackendEvent::Other(b'2'), BackendEvent::ErrorResponse(fields), BackendEvent::ReadyForQuery(b'I')] =
+            &events[..]
+        else {
+            panic!("{events:?}");
+        };
+        assert_eq!(fields[&b'C'], SQLSTATE_PROTOCOL_VIOLATION);
+        assert_eq!(
+            fields[&b'M'],
+            "bind message has 2 parameter formats but 0 parameters"
+        );
+    }
+
+    /// Sends Parse of `sql` with `types` parameters of type int4, Bind with
+    /// `values` text values 1, 2, 3 and so on, Execute and Sync, and returns
+    /// the events up to ReadyForQuery.
+    fn parse_bind_execute(
+        client: &mut PgConn,
+        sql: &str,
+        types: u16,
+        values: u16,
+    ) -> Vec<BackendEvent> {
+        let mut parse = vec![0];
+        parse.extend_from_slice(sql.as_bytes());
+        parse.push(0);
+        parse.extend_from_slice(&types.to_be_bytes());
+        for _ in 0..types {
+            parse.extend_from_slice(&Type::INT4.oid().to_be_bytes());
+        }
+        client.write_message(b'P', &parse).unwrap();
+        let mut bind = vec![0, 0, 0, 0];
+        bind.extend_from_slice(&values.to_be_bytes());
+        for value in 1..=values {
+            let text = value.to_string();
+            bind.extend_from_slice(&(text.len() as i32).to_be_bytes());
+            bind.extend_from_slice(text.as_bytes());
+        }
+        bind.extend_from_slice(&[0, 0]);
+        client.write_message(b'B', &bind).unwrap();
+        client.write_message(b'E', b"\0\0\0\0\0").unwrap();
+        sync_and_read(client)
     }
 
     const THREE_TIMES: &str = "SELECT now(), statement_timestamp(), clock_timestamp()";
