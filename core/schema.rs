@@ -438,6 +438,7 @@ impl ResolvedType {
 #[derive(Debug, Clone)]
 pub struct TypeDef {
     pub name: String,
+    pub(crate) key: type_key::TypeKey,
     pub is_builtin: bool,
     pub not_null: bool,
     /// Whether this is a domain (CREATE DOMAIN) vs a custom type (CREATE TYPE).
@@ -491,9 +492,21 @@ pub struct TypeDef {
 }
 
 impl TypeDef {
+    pub fn key(&self) -> &type_key::TypeKey {
+        &self.key
+    }
+
+    pub fn registry_key(&self) -> String {
+        self.key.registry_key()
+    }
+
+    pub fn namespace(&self) -> Option<NamespaceId> {
+        self.key.namespace()
+    }
+
     /// The name that a user wrote for the type.
     pub fn display_name(&self) -> &str {
-        &self.name
+        self.key.name()
     }
 
     /// Returns true if this is a STRUCT type.
@@ -769,6 +782,7 @@ impl TypeDef {
                     .try_collect()?;
                 Self {
                     name: type_name.to_string(),
+                    key: type_key::TypeKey::parse(type_name),
                     is_builtin: false,
                     not_null: false,
                     is_domain: false,
@@ -812,6 +826,7 @@ impl TypeDef {
                     .try_collect()?;
                 Self {
                     name: type_name.to_string(),
+                    key: type_key::TypeKey::parse(type_name),
                     is_builtin: false,
                     not_null: false,
                     is_domain: false,
@@ -849,6 +864,7 @@ impl TypeDef {
     ) -> Self {
         Self {
             name: ty.name().to_string(),
+            key: type_key::TypeKey::parse(ty.name()),
             is_builtin,
             not_null: false,
             is_domain: false,
@@ -893,6 +909,7 @@ impl TypeDef {
     ) -> Self {
         Self {
             name: domain_name.to_string(),
+            key: type_key::TypeKey::parse(domain_name),
             is_builtin: false,
             not_null,
             is_domain: true,

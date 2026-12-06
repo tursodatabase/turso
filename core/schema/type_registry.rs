@@ -110,6 +110,7 @@ impl TryClone for TypeRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::namespace::NamespaceId;
 
     fn type_def(name: &str) -> Arc<TypeDef> {
         Arc::new(TypeDef::from_domain(
@@ -188,5 +189,34 @@ mod tests {
         let cloned = registry.try_clone().unwrap();
         assert_eq!(names(&cloned), ["a", "b"]);
         assert_eq!(cloned.user_types().count(), 1);
+    }
+
+    #[test]
+    fn types_of_two_namespaces_with_the_same_name_are_two_types() {
+        let mut registry = TypeRegistry::default();
+        for name in ["__turso_ns1_color", "__turso_ns3_color"] {
+            registry.insert_user(type_def(name).registry_key(), type_def(name));
+        }
+        assert_eq!(registry.user_types().count(), 2);
+        assert_eq!(
+            registry["__turso_ns1_color"].namespace(),
+            Some(NamespaceId::new(1))
+        );
+        assert_eq!(
+            registry["__turso_ns3_color"].namespace(),
+            Some(NamespaceId::new(3))
+        );
+        assert!(registry.get("color").is_none());
+    }
+
+    #[test]
+    fn a_type_def_reads_its_key_from_its_name() {
+        let quoted = type_def("\"__turso_ns3_My Type\"");
+        assert_eq!(quoted.namespace(), Some(NamespaceId::new(3)));
+        assert_eq!(quoted.display_name(), "My Type");
+        assert_eq!(quoted.registry_key(), "__turso_ns3_my type");
+        let bare = type_def("color");
+        assert_eq!(bare.namespace(), None);
+        assert_eq!(bare.display_name(), "color");
     }
 }

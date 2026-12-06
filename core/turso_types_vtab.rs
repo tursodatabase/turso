@@ -89,7 +89,7 @@ impl TursoTypesCursor {
             let mut names: Vec<_> = schema
                 .type_registry()
                 .iter()
-                .filter(|(key, td)| *key == &td.name.to_lowercase())
+                .filter(|(key, td)| **key == td.registry_key())
                 .map(|(key, _)| key.clone())
                 .collect();
             names.sort();
