@@ -1676,19 +1676,21 @@ pub(crate) fn resolve_sequence_name(
     name: &str,
     resolver: &Resolver,
 ) -> Option<(NamespaceRef, String)> {
-    if let Some((schema_name, bare_name)) = name.split_once('.') {
-        let namespace = resolver.namespace_named(&normalize_ident(
-            resolver.schema().ident_rules(),
-            schema_name,
-        ))?;
-        let bare_name = normalize_ident(resolver.schema().ident_rules(), bare_name);
+    let rules = resolver.schema().ident_rules();
+    let names = rules.names_in_text(name)?;
+    if let [schema_name, bare_name] = names.as_slice() {
+        let namespace = resolver.namespace_named(&normalize_ident(rules, schema_name))?;
+        let bare_name = normalize_ident(rules, bare_name);
         return resolver
             .with_schema(namespace.database_id, |schema| {
                 schema.get_sequence(namespace.id, &bare_name).is_some()
             })
             .then_some((namespace, bare_name));
     }
-    let bare_name = normalize_ident(resolver.schema().ident_rules(), name);
+    let [bare_name] = names.as_slice() else {
+        return None;
+    };
+    let bare_name = normalize_ident(rules, bare_name);
     resolver
         .sequence_of_mangled_name(&bare_name)
         .or_else(|| Some((resolver.find_existing_sequence(&bare_name)?, bare_name)))

@@ -531,7 +531,7 @@ impl Dialect for PostgresDialect {
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
-        turso_core::schema::ident::SqliteIdentRules::get()
+        crate::identifiers::PostgresIdentRules::get()
     }
 
     fn relation_names_unique_across_kinds(&self) -> bool {
@@ -5389,9 +5389,7 @@ impl VirtualTableCursor for PgGetTableDefCursor {
             .run_with_row_callback_nonblock(|row| {
                 if let (Value::Text(name), Value::Text(sql)) = (row.get_value(0), row.get_value(1))
                 {
-                    // The row keeps the case that CREATE TABLE gave the
-                    // name. The lookup uses the normalized name.
-                    sql_map.insert(name.as_str().to_ascii_lowercase(), sql.as_str().to_string());
+                    sql_map.insert(name.as_str().to_string(), sql.as_str().to_string());
                 }
                 Ok(())
             })?
@@ -5620,12 +5618,7 @@ fn visible_relation_oid(conn: &Connection, schema: &Schema, name: &str) -> Optio
 
 /// Whether the relation of `class` has the name `name`.
 fn is_named(class: &crate::classes::RelationClass, name: &str) -> bool {
-    // FIXME(pg-identifiers): The engine folds the name of a sequence to
-    // lowercase, so pg_class shows `ss` for `CREATE SEQUENCE "Ss"`, and the
-    // name written is not known. A sequence is found by its name in any case.
-    // PostgreSQL compares every name exactly.
     class.relname == name
-        || (class.relkind == RelationKind::Sequence && class.relname == name.to_ascii_lowercase())
 }
 
 fn constraint_column_list<'a>(
@@ -5900,7 +5893,7 @@ pub(crate) fn unique_set_is_primary_key(table: &BTreeTable, set: &UniqueSet) -> 
             .columns
             .iter()
             .zip(&table.primary_key_columns)
-            .all(|(column, (name, _))| column.name.eq_ignore_ascii_case(name))
+            .all(|(column, (name, _))| column.name.as_str() == name)
 }
 
 // TODO: Fix tests to use correct API

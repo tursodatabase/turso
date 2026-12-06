@@ -1799,11 +1799,12 @@ fn collect_set_clauses_for_upsert(
     set_items: &[ast::Set],
     resolver: &Resolver,
 ) -> crate::Result<Vec<(usize, Box<ast::Expr>)>> {
+    let rules = resolver.schema().ident_rules();
     let lookup: HashMap<String, usize> = table
         .columns()
         .iter()
         .enumerate()
-        .filter_map(|(i, c)| c.name.as_ref().map(|n| (n.to_lowercase(), i)))
+        .filter_map(|(i, c)| c.name.as_ref().map(|n| (rules.key(n).into_owned(), i)))
         .collect();
 
     let mut out: Vec<(usize, Box<ast::Expr>)> = vec![];

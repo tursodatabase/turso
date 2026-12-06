@@ -3741,7 +3741,11 @@ impl Connection {
             })
             .map(|sequence| (namespace, sequence))
         };
-        if let Some((namespace, seq)) = name.split_once('.') {
+        let names = self
+            .ident_rules()
+            .names_in_text(name)
+            .ok_or_else(|| not_found(name))?;
+        if let [namespace, seq] = names.as_slice() {
             let namespace = self
                 .current_qualifiers()
                 .get(&crate::util::normalize_ident(self.ident_rules(), namespace))
@@ -3749,7 +3753,10 @@ impl Connection {
             let seq_name = crate::util::normalize_ident(self.ident_rules(), seq);
             return get(namespace.target, &seq_name).ok_or_else(|| not_found(&seq_name));
         }
-        let seq_name = crate::util::normalize_ident(self.ident_rules(), name);
+        let [bare_name] = names.as_slice() else {
+            return Err(not_found(name));
+        };
+        let seq_name = crate::util::normalize_ident(self.ident_rules(), bare_name);
         let mut namespaces = Vec::new();
         if self.temp.database.read().is_some() {
             namespaces.push(NamespaceRef::root_of(TEMP_DB_ID));

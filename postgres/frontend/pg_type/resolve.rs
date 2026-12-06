@@ -32,7 +32,7 @@ pub(crate) fn resolve_type(
     name: &str,
 ) -> Option<ResolvedType> {
     let schemas = match schema {
-        Some(schema) => vec![schema.to_lowercase()],
+        Some(schema) => vec![schema.to_string()],
         None => current_schemas(conn, true),
     };
     schemas
@@ -106,7 +106,7 @@ pub(crate) fn resolve_user_type(
 
 /// The key that a type of that name would have, for a name with a schema that exists.
 fn missing_type_key(conn: &Connection, schema: Option<&str>, name: &str) -> Option<String> {
-    let namespace = conn.qualifier(&schema?.to_lowercase())?;
+    let namespace = conn.qualifier(schema?)?;
     (namespace.database_id() == MAIN_DB_ID)
         .then(|| TypeKey::new(namespace.target.id, name).to_string())
 }
@@ -118,7 +118,7 @@ fn created_type_key(
     name: &str,
 ) -> Result<String, ParseError> {
     let schema_name = match schema {
-        Some(schema) => schema.to_lowercase(),
+        Some(schema) => schema.to_string(),
         None => current_schema(conn).ok_or_else(|| {
             ParseError::sqlstate(
                 SQLSTATE_INVALID_SCHEMA_NAME,

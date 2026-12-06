@@ -808,11 +808,16 @@ fn collect_update_set_clauses(
     table_name: &str,
     resolver: &Resolver,
 ) -> crate::Result<Vec<UpdateSetClause>> {
+    let rules = resolver.schema().ident_rules();
     let column_lookup: HashMap<String, usize> = table
         .columns()
         .iter()
         .enumerate()
-        .filter_map(|(i, col)| col.name.as_ref().map(|name| (name.to_lowercase(), i)))
+        .filter_map(|(i, col)| {
+            col.name
+                .as_ref()
+                .map(|name| (rules.key(name).into_owned(), i))
+        })
         .collect();
     let mut set_clauses: Vec<UpdateSetClause> = Vec::with_capacity(sets.len());
 

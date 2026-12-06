@@ -8193,12 +8193,11 @@ pub fn create_table(
             let unique_set_w_only_rowid_alias = unique_sets.iter().position(|us| {
                 us.is_primary_key
                     && us.columns.len() == 1
-                    && us
-                        .columns
-                        .first()
-                        .unwrap()
-                        .name
-                        .eq_ignore_ascii_case(col.name.as_ref().unwrap())
+                    && crate::schema::ident::same(
+                        rules,
+                        &us.columns.first().unwrap().name,
+                        col.name.as_ref().unwrap(),
+                    )
             });
             if let Some(u) = unique_set_w_only_rowid_alias {
                 unique_sets.remove(u);

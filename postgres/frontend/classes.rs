@@ -211,7 +211,7 @@ impl RelationClass {
     fn is_owned_by_column(&self, column: &str) -> bool {
         self.relownedbycolumn
             .as_deref()
-            .is_some_and(|owner| owner.eq_ignore_ascii_case(column))
+            .is_some_and(|owner| owner == column)
     }
 }
 
@@ -437,7 +437,7 @@ impl ClassCatalog {
     /// The row of the relation that the engine's schema calls `name`.
     pub(crate) fn get_by_name(&self, namespace: NamespaceId, name: &str) -> Option<&RelationClass> {
         self.oids_by_engine_name
-            .get(&(namespace, name.to_ascii_lowercase()))
+            .get(&(namespace, name.to_string()))
             .and_then(|oid| self.by_oid.get(oid))
     }
 
@@ -2221,10 +2221,7 @@ fn emit_class_row_rename(
             row,
             vec![
                 (COLUMN_RELNAME, ClassValue::Text(new_name.to_string())),
-                (
-                    COLUMN_RELENGINENAME,
-                    ClassValue::Text(new_name.to_ascii_lowercase()),
-                ),
+                (COLUMN_RELENGINENAME, ClassValue::Text(new_name.to_string())),
             ],
         );
     });
@@ -2516,7 +2513,7 @@ impl ClassRenamed {
     fn apply_to(&self, classes: &mut ClassCatalog, _values: &[Value]) -> turso_core::Result<()> {
         if let Some(mut class) = classes.remove(self.namespace, &self.old_name) {
             class.relname.clone_from(&self.new_name);
-            class.engine_name = Some(self.new_name.to_ascii_lowercase());
+            class.engine_name = Some(self.new_name.clone());
             classes.add(class);
         }
         Ok(())

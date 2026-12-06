@@ -17,6 +17,15 @@ pub trait IdentRules: fmt::Debug + Send + Sync + 'static {
     /// does not allocate.
     fn same_name(&self, a: &str, b: &str) -> bool;
 
+    /// The names that `text` writes as a possibly qualified name, the way
+    /// a name is written in a string that a function reads as a name. None
+    /// when `text` is not such a name.
+    fn names_in_text(&self, text: &str) -> Option<Vec<String>>;
+
+    /// The text that names an object by its `parts`, outermost first, so
+    /// that `names_in_text` reads the parts back.
+    fn text_of_names(&self, parts: &[&str]) -> String;
+
     /// The collation that compares text the way keys compare. Rules that
     /// no built-in collation matches cannot implement it.
     fn collation(&self) -> CollationSeq;
@@ -60,6 +69,17 @@ impl IdentRules for SqliteIdentRules {
 
     fn same_name(&self, a: &str, b: &str) -> bool {
         a.eq_ignore_ascii_case(b)
+    }
+
+    fn names_in_text(&self, text: &str) -> Option<Vec<String>> {
+        Some(match text.split_once('.') {
+            Some((qualifier, name)) => vec![qualifier.to_string(), name.to_string()],
+            None => vec![text.to_string()],
+        })
+    }
+
+    fn text_of_names(&self, parts: &[&str]) -> String {
+        parts.join(".")
     }
 
     fn collation(&self) -> CollationSeq {

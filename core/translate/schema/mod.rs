@@ -695,11 +695,11 @@ fn validate(
                 }
             }
             for j in &columns[(i + 1)..] {
-                if col_i
-                    .col_name
-                    .as_str()
-                    .eq_ignore_ascii_case(j.col_name.as_str())
-                {
+                if crate::schema::ident::same(
+                    resolver.schema().ident_rules(),
+                    col_i.col_name.as_str(),
+                    j.col_name.as_str(),
+                ) {
                     bail_parse_error!("duplicate column name: {}", j.col_name.as_str());
                 }
             }

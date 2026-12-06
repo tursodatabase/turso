@@ -528,7 +528,9 @@ impl<'a> CatalogContext<'a> {
         let namespace_name = self
             .name_of_namespace(namespace)
             .expect("the namespace of a sequence has a name");
-        format!("{namespace_name}.{seq_name}")
+        self.schema
+            .ident_rules()
+            .text_of_names(&[namespace_name.as_str(), seq_name])
     }
 
     /// The namespace that the qualifier of `qualified_name` refers to, or
