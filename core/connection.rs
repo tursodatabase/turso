@@ -1643,6 +1643,12 @@ impl Connection {
         Ok((io, conn))
     }
 
+    /// Open the database file named by an ATTACH URI. The third element of the
+    /// result says whether this connection asked for the file to be read-only:
+    /// either the URI said `mode=ro`, or the main database of this connection
+    /// is read-only. The database returned may still be a cached read-write
+    /// `Database` when another caller opened it first, so the caller has to
+    /// keep the requested mode for this connection.
     #[cfg(feature = "fs")]
     pub(crate) fn from_uri_attached(
         uri: &str,
@@ -1651,12 +1657,13 @@ impl Connection {
         io: Arc<dyn IO>,
         dialect: Arc<dyn crate::Dialect>,
         page_size: PageSize,
-    ) -> Result<(Arc<Database>, Option<EncryptionKey>)> {
+    ) -> Result<(Arc<Database>, Option<EncryptionKey>, bool)> {
         let opts = OpenOptions::parse(uri)?;
         let mut flags = opts.get_flags()?;
         if main_db_flags.contains(OpenFlags::ReadOnly) {
             flags |= OpenFlags::ReadOnly;
         }
+        let readonly = flags.contains(OpenFlags::ReadOnly);
         let encryption_opts = opts.encryption_opts()?;
         let encryption_key = encryption_opts
             .as_ref()
@@ -1678,7 +1685,7 @@ impl Connection {
             std::fs::set_permissions(&opts.path, perms.permissions())
                 .map_err(|e| io_error(e, "set_permissions"))?;
         }
-        Ok((db, encryption_key))
+        Ok((db, encryption_key, readonly))
     }
 
     pub fn set_foreign_keys_enabled(&self, enable: bool) {
@@ -2654,11 +2661,11 @@ impl Connection {
                 .read()
                 .as_ref()
                 .is_some_and(|temp_db| temp_db.db.is_readonly()),
-            _ => {
-                let db = self.attached_databases.read().get_database_by_index(index);
-                db.expect("Should never have called this without being sure the database exists")
-                    .is_readonly()
-            }
+            _ => self
+                .attached_databases
+                .read()
+                .is_readonly(index)
+                .expect("Should never have called this without being sure the database exists"),
         }
     }
 

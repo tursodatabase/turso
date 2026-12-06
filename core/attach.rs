@@ -215,6 +215,7 @@ pub enum AttachDatabaseState {
         alias: String,
         db: Arc<Database>,
         pager: Arc<Pager>,
+        readonly: bool,
     },
     Done,
 }
@@ -227,6 +228,8 @@ pub struct AttachDatabaseInitState {
     attached_is_fresh: bool,
     encryption_key: Option<EncryptionKey>,
     init_st: crate::InitState,
+    /// This connection asked for the file to be read-only.
+    readonly: bool,
 }
 
 #[cfg(feature = "fs")]
@@ -237,6 +240,8 @@ pub struct AttachDatabaseBootstrapState {
     encryption_key: Option<EncryptionKey>,
     bootstrap_conn: Option<Arc<Connection>>,
     bootstrap_st: crate::mvcc::database::BootstrapState,
+    /// This connection asked for the file to be read-only.
+    readonly: bool,
 }
 
 #[cfg(feature = "fs")]
@@ -495,7 +500,7 @@ impl Connection {
                     };
                     let mut main_db_flags = self.db.open_flags;
                     main_db_flags.set(OpenFlags::ReadOnly, self.is_readonly(crate::MAIN_DB_ID));
-                    let (db, encryption_key) = Self::from_uri_attached(
+                    let (db, encryption_key, readonly) = Self::from_uri_attached(
                         path,
                         db_opts,
                         main_db_flags,
@@ -520,6 +525,7 @@ impl Connection {
                         attached_is_fresh,
                         encryption_key,
                         init_st: crate::InitState::default(),
+                        readonly,
                     }));
                 }
                 AttachDatabaseState::Init(init) => {
@@ -535,6 +541,7 @@ impl Connection {
                             alias: init.alias.clone(),
                             db: init.db.clone(),
                             pager,
+                            readonly: init.readonly,
                         };
                         continue;
                     }
@@ -567,6 +574,7 @@ impl Connection {
                                 encryption_key: init.encryption_key.take(),
                                 bootstrap_conn: None,
                                 bootstrap_st: crate::mvcc::database::BootstrapState::default(),
+                                readonly: init.readonly,
                             },
                         ));
                     } else {
@@ -574,6 +582,7 @@ impl Connection {
                             alias: init.alias.clone(),
                             db: init.db.clone(),
                             pager,
+                            readonly: init.readonly,
                         };
                     }
                 }
@@ -615,9 +624,15 @@ impl Connection {
                         alias: bootstrap.alias.clone(),
                         db: bootstrap.db.clone(),
                         pager: bootstrap.pager.clone(),
+                        readonly: bootstrap.readonly,
                     };
                 }
-                AttachDatabaseState::Publish { alias, db, pager } => {
+                AttachDatabaseState::Publish {
+                    alias,
+                    db,
+                    pager,
+                    readonly,
+                } => {
                     // Another statement on this connection can attach the same
                     // alias while this one waits for I/O after the check in
                     // `Start`, so check again before publishing.
@@ -628,10 +643,11 @@ impl Connection {
                         .into());
                     }
                     self.has_non_main_pagers.store(true, Ordering::Release);
-                    let database_id = self
-                        .attached_databases
-                        .write()
-                        .insert(db.clone(), pager.clone());
+                    let database_id = self.attached_databases.write().insert(
+                        db.clone(),
+                        pager.clone(),
+                        *readonly,
+                    );
                     self.add_qualifier(crate::Qualifier::database(alias, database_id));
                     *state = AttachDatabaseState::Done;
                     return Ok(IOResult::Done(()));

@@ -169,6 +169,91 @@ fn readonly_connection_attaches_databases_readonly() {
 }
 
 #[test]
+fn readonly_connection_attaches_read_write_file_readonly() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("ro_attach_main.db");
+    let path = path.to_str().unwrap();
+    let other_path = tmp_dir.path().join("ro_attach_other.db");
+    let other_path = other_path.to_str().unwrap();
+    let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+    create_db_with_table(&io, path);
+    create_db_with_table(&io, other_path);
+
+    // Keep other.db open read-write, so the registry hands the ATTACH below
+    // the cached read-write Database.
+    let other_db = open(&io, other_path, OpenFlags::default()).unwrap();
+    let _other_conn = other_db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    let db = Database::open_file_with_flags(
+        io.clone(),
+        path,
+        OpenFlags::default(),
+        DatabaseOpts::new().with_attach(true),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn_ro = db
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_flags(OpenFlags::ReadOnly))
+        .unwrap();
+    conn_ro
+        .execute(format!("ATTACH '{other_path}' AS other"))
+        .unwrap();
+
+    let err = conn_ro
+        .execute("INSERT INTO other.t VALUES (2)")
+        .expect_err("read-only connection wrote to an attached read-write file");
+    assert!(matches!(err, LimboError::ReadOnly), "{err:?}");
+    let err = conn_ro
+        .execute("PRAGMA other.wal_checkpoint(TRUNCATE)")
+        .expect_err("read-only connection checkpointed an attached read-write file");
+    assert!(matches!(err, LimboError::ReadOnly), "{err:?}");
+}
+
+#[test]
+fn attach_uri_read_only_is_read_only() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("uri_ro_main.db");
+    let path = path.to_str().unwrap();
+    let other_path = tmp_dir.path().join("uri_ro_other.db");
+    let other_path = other_path.to_str().unwrap();
+    let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+    create_db_with_table(&io, path);
+    create_db_with_table(&io, other_path);
+
+    // Keep other.db open read-write, so the registry hands the ATTACH below
+    // the cached read-write Database.
+    let other_db = open(&io, other_path, OpenFlags::default()).unwrap();
+    let _other_conn = other_db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    let db = Database::open_file_with_flags(
+        io.clone(),
+        path,
+        OpenFlags::default(),
+        DatabaseOpts::new().with_attach(true),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute(format!("ATTACH 'file:{other_path}?mode=ro' AS other"))
+        .unwrap();
+
+    let err = conn
+        .execute("INSERT INTO other.t VALUES (2)")
+        .expect_err("mode=ro ATTACH of a read-write file accepted a write");
+    assert!(matches!(err, LimboError::ReadOnly), "{err:?}");
+    // Only the attached file is read-only; the main database still takes writes.
+    conn.execute("INSERT INTO t VALUES (3)").unwrap();
+}
+
+#[test]
 fn read_write_open_fails_while_file_is_open_readonly() {
     let tmp_dir = tempfile::TempDir::new().unwrap();
     let path = tmp_dir.path().join("ro_then_rw.db");
