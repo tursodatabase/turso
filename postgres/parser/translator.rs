@@ -17,10 +17,11 @@ use crate::sqlstate::{
     SQLSTATE_INVALID_ESCAPE_SEQUENCE, SQLSTATE_INVALID_GRANT_OPERATION, SQLSTATE_INVALID_NAME,
     SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_INVALID_PARAMETER_VALUE,
     SQLSTATE_INVALID_RECURSION, SQLSTATE_INVALID_SCHEMA_DEFINITION,
-    SQLSTATE_INVALID_USE_OF_ESCAPE_CHARACTER, SQLSTATE_RESERVED_NAME, SQLSTATE_SYNTAX_ERROR,
-    SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT,
-    SQLSTATE_UNDEFINED_PARAMETER, SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION,
-    SQLSTATE_WINDOWING_ERROR, SQLSTATE_WRONG_OBJECT_TYPE,
+    SQLSTATE_INVALID_TABLE_DEFINITION, SQLSTATE_INVALID_USE_OF_ESCAPE_CHARACTER,
+    SQLSTATE_RESERVED_NAME, SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_COLUMN,
+    SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_PARAMETER,
+    SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION, SQLSTATE_WINDOWING_ERROR,
+    SQLSTATE_WRONG_OBJECT_TYPE,
 };
 use crate::ParseError;
 use pg_query::protobuf::JoinType as PgJoinType;
@@ -451,6 +452,13 @@ impl PostgreSQLTranslator {
         if !create.inh_relations.is_empty() {
             return Err(ParseError::not_supported("CREATE TABLE ... INHERITS"));
         }
+        if create
+            .table_elts
+            .iter()
+            .any(|elt| matches!(elt.node, Some(Node::TableLikeClause(_))))
+        {
+            return Err(ParseError::not_supported("CREATE TABLE ... (LIKE ...)"));
+        }
         if create.of_typename.is_some() {
             return Err(ParseError::not_supported("CREATE TABLE ... OF type"));
         }
@@ -502,19 +510,14 @@ impl PostgreSQLTranslator {
             }
         }
 
-        // Check for table-level PK (to suppress column-level PK emission)
-        let mut has_table_pk = false;
-        for elt in &create.table_elts {
-            let Some(ref inner) = elt.node else { continue };
-            if let Node::Constraint(constraint) = inner {
-                let contype =
-                    ConstrType::try_from(constraint.contype).unwrap_or(ConstrType::Undefined);
-                if contype == ConstrType::ConstrPrimary {
-                    has_table_pk = true;
-                    break;
-                }
-            }
-        }
+        let column_names: Vec<&str> = create
+            .table_elts
+            .iter()
+            .filter_map(|elt| match &elt.node {
+                Some(Node::ColumnDef(col)) => Some(col.colname.as_str()),
+                _ => None,
+            })
+            .collect();
 
         validate_generated_columns(
             &create.table_elts,
@@ -524,17 +527,29 @@ impl PostgreSQLTranslator {
             self.is_scalar_function.as_deref(),
         )?;
 
+        // PostgreSQL refuses the second PRIMARY KEY of a statement, at column or
+        // table level, in the order written, before it checks that key's columns.
+        let mut primary_key_seen = false;
         for elt in &create.table_elts {
             let Some(ref inner) = elt.node else { continue };
             match inner {
                 Node::ColumnDef(col_def) => {
                     let col = self.translate_create_table_column(
                         col_def,
-                        has_table_pk,
                         &tbl_name,
                         &mut serial_sequences,
                         &mut check_names,
                     )?;
+                    if col
+                        .constraints
+                        .iter()
+                        .any(|c| matches!(c.constraint, ast::ColumnConstraint::PrimaryKey { .. }))
+                    {
+                        if primary_key_seen {
+                            return Err(multiple_primary_keys(&tbl_name_str));
+                        }
+                        primary_key_seen = true;
+                    }
                     columns.push(col);
                 }
                 Node::Constraint(constraint) => {
@@ -543,7 +558,12 @@ impl PostgreSQLTranslator {
                         ConstrType::try_from(constraint.contype).unwrap_or(ConstrType::Undefined);
                     match contype {
                         ConstrType::ConstrPrimary => {
+                            if primary_key_seen {
+                                return Err(multiple_primary_keys(&tbl_name_str));
+                            }
+                            primary_key_seen = true;
                             let pk_cols = extract_key_columns(&constraint.keys)?;
+                            check_key_columns(&pk_cols, &column_names, "primary key constraint")?;
                             table_constraints.push(ast::NamedTableConstraint {
                                 name: if constraint.conname.is_empty() {
                                     None
@@ -566,6 +586,7 @@ impl PostgreSQLTranslator {
                         }
                         ConstrType::ConstrUnique => {
                             let unique_cols = extract_key_columns(&constraint.keys)?;
+                            check_key_columns(&unique_cols, &column_names, "unique constraint")?;
                             table_constraints.push(ast::NamedTableConstraint {
                                 name: if constraint.conname.is_empty() {
                                     None
@@ -613,9 +634,6 @@ impl PostgreSQLTranslator {
                             )))
                         }
                     }
-                }
-                Node::TableLikeClause(_) => {
-                    return Err(ParseError::not_supported("CREATE TABLE ... (LIKE ...)"))
                 }
                 other => {
                     return Err(ParseError::not_supported(format!(
@@ -766,7 +784,6 @@ impl PostgreSQLTranslator {
     fn translate_create_table_column(
         &self,
         col_def: &pg_query::protobuf::ColumnDef,
-        has_table_pk: bool,
         tbl_name: &ast::QualifiedName,
         serial_sequences: &mut Vec<SerialSequence>,
         check_names: &mut std::collections::HashSet<String>,
@@ -808,6 +825,9 @@ impl PostgreSQLTranslator {
             let contype = ConstrType::try_from(constraint.contype).unwrap_or(ConstrType::Undefined);
             match contype {
                 ConstrType::ConstrPrimary => {
+                    if is_primary_key {
+                        return Err(multiple_primary_keys(tbl_name.name.as_str()));
+                    }
                     is_primary_key = true;
                     if !constraint.conname.is_empty() {
                         pk_conname = Some(exact_name(constraint.conname.clone()));
@@ -954,8 +974,8 @@ impl PostgreSQLTranslator {
             ));
         }
 
-        // PRIMARY KEY (only on column level if there's no table-level PK)
-        if is_primary_key && !has_table_pk {
+        // PRIMARY KEY
+        if is_primary_key {
             constraints.push(ast::NamedColumnConstraint {
                 name: pk_conname,
                 constraint: ast::ColumnConstraint::PrimaryKey {
@@ -7277,6 +7297,46 @@ fn reject_duplicate_columns<'a>(
         }
     }
     Ok(())
+}
+
+/// Refuses a PRIMARY KEY or UNIQUE table constraint that names a column the table
+/// does not have, names a column twice, or names a system column. PostgreSQL
+/// (transformIndexConstraint) checks the keys in order, and for each key checks
+/// that the column exists before it looks for a repeat, so a missing column that
+/// comes before a repeat is the error that is reported. A system column such as
+/// ctid passes both checks there and is refused later, when the index is built,
+/// so it is refused here after the loop.
+fn check_key_columns(keys: &[String], column_names: &[&str], what: &str) -> Result<(), ParseError> {
+    let mut seen = std::collections::HashSet::new();
+    for key in keys {
+        if !column_names.contains(&key.as_str()) && !is_system_column(key) {
+            return Err(ParseError::sqlstate(
+                SQLSTATE_UNDEFINED_COLUMN,
+                format!("column \"{key}\" named in key does not exist"),
+            ));
+        }
+        if !seen.insert(key.as_str()) {
+            return Err(ParseError::sqlstate(
+                SQLSTATE_DUPLICATE_COLUMN,
+                format!("column \"{key}\" appears twice in {what}"),
+            ));
+        }
+    }
+    if keys.iter().any(|key| is_system_column(key)) {
+        return Err(ParseError::sqlstate(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "index creation on system columns is not supported",
+        ));
+    }
+    Ok(())
+}
+
+/// The error PostgreSQL gives for a second PRIMARY KEY in a CREATE TABLE.
+fn multiple_primary_keys(table: &str) -> ParseError {
+    ParseError::sqlstate(
+        SQLSTATE_INVALID_TABLE_DEFINITION,
+        format!("multiple primary keys for table \"{table}\" are not allowed"),
+    )
 }
 
 fn is_bare_star(node: &pg_query::protobuf::Node) -> bool {

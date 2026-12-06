@@ -1291,6 +1291,96 @@ expect error {
     WITHOUT OVERLAPS is not supported
 }
 
+test primary-key-names-a-column-twice {
+    CREATE TABLE pk_twice (a int, b int, PRIMARY KEY (a, a));
+}
+@sqlstate 42701
+expect error {
+    column "a" appears twice in primary key constraint
+}
+
+test unique-constraint-names-a-column-twice {
+    CREATE TABLE unique_twice (a int PRIMARY KEY, b int, UNIQUE (a, a));
+}
+@sqlstate 42701
+expect error {
+    column "a" appears twice in unique constraint
+}
+
+test unique-constraint-names-a-column-the-table-does-not-have {
+    CREATE TABLE unique_unknown (a int, UNIQUE (nosuch));
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" named in key does not exist
+}
+
+test unique-constraint-names-a-column-the-table-does-not-have-after-one-it-has {
+    CREATE TABLE unique_unknown_second (a int, UNIQUE (a, nosuch));
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" named in key does not exist
+}
+
+test unique-constraint-missing-column-is-reported-before-a-later-repeat {
+    CREATE TABLE unique_missing_then_twice (a int, b int, UNIQUE (b, nosuch, b));
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" named in key does not exist
+}
+
+test unique-constraint-on-quoted-columns-that-differ-only-in-case {
+    CREATE TABLE unique_case_cols ("É" int, "é" int, UNIQUE ("É", "é"));
+    INSERT INTO unique_case_cols VALUES (1, 1);
+    INSERT INTO unique_case_cols VALUES (1, 1);
+}
+@sqlstate 23505
+expect error {}
+
+test unique-constraint-on-a-system-column {
+    CREATE TABLE unique_system_col (a int, UNIQUE (ctid));
+}
+@sqlstate 0A000
+expect error {
+    index creation on system columns is not supported
+}
+
+@skip-if postgres "PostgreSQL supports LIKE and adds the columns of like_src"
+test like-clause-is-refused-before-a-key-is-checked {
+    CREATE TABLE like_src (b int);
+    CREATE TABLE like_dst (c int, UNIQUE (b), LIKE like_src);
+}
+@sqlstate 0A000
+expect error {
+    CREATE TABLE .*LIKE.* is not supported
+}
+
+test second-table-level-primary-key-is-refused-before-its-columns-are-checked {
+    CREATE TABLE two_pks (a int, b int, PRIMARY KEY (a), PRIMARY KEY (b, b));
+}
+@sqlstate 42P16
+expect error {
+    multiple primary keys for table "two_pks" are not allowed
+}
+
+test column-level-and-table-level-primary-key-are-refused {
+    CREATE TABLE two_pks_mixed (a int PRIMARY KEY, b int, PRIMARY KEY (b));
+}
+@sqlstate 42P16
+expect error {
+    multiple primary keys for table "two_pks_mixed" are not allowed
+}
+
+test two-primary-key-constraints-on-one-column-are-refused {
+    CREATE TABLE two_pks_one_col (a int PRIMARY KEY PRIMARY KEY);
+}
+@sqlstate 42P16
+expect error {
+    multiple primary keys for table "two_pks_one_col" are not allowed
+}
+
 @skip-if postgres "PostgreSQL needs range columns for PERIOD"
 test foreign-key-period {
     CREATE TABLE fk_period_parent (a int, b int, PRIMARY KEY (a, b));
