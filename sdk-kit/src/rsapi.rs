@@ -1226,6 +1226,9 @@ impl TursoConnection {
     pub fn get_auto_commit(&self) -> bool {
         self.connection.get_auto_commit()
     }
+    pub fn explicit_transaction_generation(&self) -> u64 {
+        self.connection.explicit_transaction_generation()
+    }
     pub fn last_insert_rowid(&self) -> i64 {
         self.connection.last_insert_rowid()
     }
@@ -1654,8 +1657,35 @@ impl TursoStatement {
     /// method returns [TursoStatusCode::Io] if async_io was set and execution needs IO in order to make progress
     #[inline]
     pub fn step(&mut self, waker: Option<&Waker>) -> Result<TursoStatusCode, TursoError> {
-        let guard = self.concurrent_guard.clone();
-        let _guard = guard.try_use()?;
+        self.with_step_guard(|stmt| step_inner(stmt, self.async_io, waker, self.sync_busy.as_ref()))
+    }
+
+    /// Step BEGIN, COMMIT or ROLLBACK on behalf of an owning transaction handle.
+    /// Capture and check its generation under the same guard as the SQL step,
+    /// so a clone cannot change the active transaction between the two.
+    pub fn step_transaction_control(
+        &mut self,
+        owner: Option<u64>,
+        waker: Option<&Waker>,
+    ) -> Result<(TursoStatusCode, u64), TursoError> {
+        self.with_step_guard(|stmt| {
+            if owner.is_some_and(|id| id != stmt.get_connection().explicit_transaction_generation())
+            {
+                return Err(TursoError::Misuse("transaction is no longer active".into()));
+            }
+            let status = step_inner(stmt, self.async_io, waker, self.sync_busy.as_ref())?;
+            Ok((
+                status,
+                stmt.get_connection().explicit_transaction_generation(),
+            ))
+        })
+    }
+
+    fn with_step_guard<T>(
+        &self,
+        step: impl FnOnce(&mut Statement) -> Result<T, TursoError>,
+    ) -> Result<T, TursoError> {
+        let _guard = self.concurrent_guard.try_use()?;
         let mut handle = self.handle.lock().unwrap();
         let stmt = handle
             .as_mut()
@@ -1663,42 +1693,25 @@ impl TursoStatement {
         if sync_operation_active(self.sync_busy.as_ref(), stmt.get_connection()) {
             return Err(sync_busy_error());
         }
-        step_inner(stmt, self.async_io, waker, self.sync_busy.as_ref())
+        step(stmt)
     }
 
     /// execute statement to completion
     /// method returns [TursoStatusCode::Done] if execution completed
     /// method returns [TursoStatusCode::Io] if async_io was set and execution needs IO in order to make progress
     pub fn execute(&mut self, waker: Option<&Waker>) -> Result<TursoExecutionResult, TursoError> {
-        let guard = self.concurrent_guard.clone();
-        let _guard = guard.try_use()?;
-        let mut handle = self.handle.lock().unwrap();
-        let stmt = handle
-            .as_mut()
-            .ok_or_else(|| TursoError::Misuse(FINALIZED_ERR.to_string()))?;
-        if sync_operation_active(self.sync_busy.as_ref(), stmt.get_connection()) {
-            return Err(sync_busy_error());
-        }
-
-        loop {
+        self.with_step_guard(|stmt| loop {
             let status = step_inner(stmt, self.async_io, waker, self.sync_busy.as_ref())?;
-            if status == TursoStatusCode::Row {
-                continue;
-            } else if status == TursoStatusCode::Io {
-                return Ok(TursoExecutionResult {
-                    status,
-                    rows_changed: 0,
-                });
-            } else if status == TursoStatusCode::Done {
-                return Ok(TursoExecutionResult {
-                    status: TursoStatusCode::Done,
-                    rows_changed: stmt.n_change() as u64,
-                });
-            }
-            return Err(TursoError::Error(format!(
-                "internal error: unexpected status code: {status:?}",
-            )));
-        }
+            let rows_changed = match status {
+                TursoStatusCode::Row => continue,
+                TursoStatusCode::Io => 0,
+                TursoStatusCode::Done => stmt.n_change() as u64,
+            };
+            return Ok(TursoExecutionResult {
+                status,
+                rows_changed,
+            });
+        })
     }
     /// run iteration of the IO backend
     pub fn run_io(&self) -> Result<(), TursoError> {
