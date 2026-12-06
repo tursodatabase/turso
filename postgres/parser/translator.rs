@@ -2277,14 +2277,9 @@ impl PostgreSQLTranslator {
         &self,
         truncate: &pg_query::protobuf::TruncateStmt,
     ) -> Result<ast::Stmt, ParseError> {
+        check_truncate_options(truncate)?;
         if truncate.relations.len() > 1 {
-            return Err(ParseError::not_supported("TRUNCATE of several tables").with_hint("Run one TRUNCATE per table in one transaction, starting with the tables that reference the others."));
-        }
-        if truncate.restart_seqs {
-            return Err(ParseError::not_supported("TRUNCATE ... RESTART IDENTITY").with_hint("Run TRUNCATE, then run SELECT setval('seq', 1, false) for each sequence the table's columns own (use its start value if that is not 1)."));
-        }
-        if truncate.behavior == pg_query::protobuf::DropBehavior::DropCascade as i32 {
-            return Err(ParseError::not_supported("TRUNCATE ... CASCADE").with_hint("Remove CASCADE, and also TRUNCATE each table that references this table, in one transaction, starting with the referencing tables."));
+            return Err(ParseError::not_supported("TRUNCATE of several tables"));
         }
         let relation = truncate
             .relations
@@ -10422,6 +10417,62 @@ pub fn try_extract_drop_relations(parse_result: &ParseResult) -> Option<PgDropRe
     })
 }
 
+/// TRUNCATE that names several tables. The frontend runs one TRUNCATE per
+/// table, referencing tables before the tables they reference.
+#[derive(Debug, Clone)]
+pub struct PgTruncateStmt {
+    /// The parts of each name: the table, or its schema and the table.
+    pub names: Vec<Vec<String>>,
+}
+
+/// Extracts a TRUNCATE of several tables for the frontend to run.
+pub fn try_extract_truncate(
+    parse_result: &ParseResult,
+) -> Result<Option<PgTruncateStmt>, ParseError> {
+    use pg_query::NodeRef;
+
+    let nodes = parse_result.protobuf.nodes();
+    let Some((NodeRef::TruncateStmt(truncate), ..)) = nodes.first() else {
+        return Ok(None);
+    };
+    if truncate.relations.len() < 2 {
+        return Ok(None);
+    }
+    check_truncate_options(truncate)?;
+    let mut names = Vec::with_capacity(truncate.relations.len());
+    for node in &truncate.relations {
+        let Some(pg_query::protobuf::node::Node::RangeVar(rv)) = &node.node else {
+            return Err(ParseError::internal_error("TRUNCATE: missing table name"));
+        };
+        if !rv.catalogname.is_empty() {
+            return Err(ParseError::not_supported("a cross-database reference"));
+        }
+        let mut parts = Vec::with_capacity(2);
+        if !rv.schemaname.is_empty() {
+            parts.push(rv.schemaname.clone());
+        }
+        parts.push(rv.relname.clone());
+        names.push(parts);
+    }
+    Ok(Some(PgTruncateStmt { names }))
+}
+
+fn check_truncate_options(truncate: &pg_query::protobuf::TruncateStmt) -> Result<(), ParseError> {
+    if truncate.restart_seqs {
+        return Err(
+            ParseError::not_supported("TRUNCATE ... RESTART IDENTITY").with_hint(
+                "Run TRUNCATE, then run SELECT setval('seq', 1, false) for each sequence the table's columns own (use its start value if that is not 1).",
+            ),
+        );
+    }
+    if truncate.behavior == pg_query::protobuf::DropBehavior::DropCascade as i32 {
+        return Err(ParseError::not_supported("TRUNCATE ... CASCADE").with_hint(
+            "Remove CASCADE, and list the referencing tables in the same TRUNCATE statement.",
+        ));
+    }
+    Ok(())
+}
+
 /// A REFRESH MATERIALIZED VIEW statement. Turso materialized views are live
 /// (auto-updating), so REFRESH does nothing.
 #[derive(Debug, Clone)]
@@ -11204,6 +11255,7 @@ pub enum FrontendStmt {
     DropRelations(PgDropRelationsStmt),
     CreateFunction(Box<PgCreateFunctionStmt>),
     DropFunction(PgDropFunctionStmt),
+    Truncate(PgTruncateStmt),
     RefreshMatview(PgRefreshMatviewStmt),
     CommentOn(PgCommentOnStmt),
     Grant(PgGrantStmt),
@@ -11254,6 +11306,9 @@ pub fn frontend_stmt(
     }
     if let Some(stmt) = try_extract_drop_relations(parse_result) {
         return Ok(Some(FrontendStmt::DropRelations(stmt)));
+    }
+    if let Some(stmt) = try_extract_truncate(parse_result)? {
+        return Ok(Some(FrontendStmt::Truncate(stmt)));
     }
     if let Some(stmt) = try_extract_refresh_matview(parse_result)? {
         return Ok(Some(FrontendStmt::RefreshMatview(stmt)));
@@ -12617,6 +12672,7 @@ mod tests {
                 FrontendStmt::DropRelations(_) => "drop relations",
                 FrontendStmt::CreateFunction(_) => "create function",
                 FrontendStmt::DropFunction(_) => "drop function",
+                FrontendStmt::Truncate(_) => "truncate",
                 FrontendStmt::RefreshMatview(_) => "refresh matview",
                 FrontendStmt::CommentOn(_) => "comment on",
                 FrontendStmt::Grant(_) => "grant",
@@ -12643,6 +12699,7 @@ mod tests {
                 "create function",
             ),
             ("DROP FUNCTION IF EXISTS app.f(int)", "drop function"),
+            ("TRUNCATE a, b", "truncate"),
             ("REFRESH MATERIALIZED VIEW mv", "refresh matview"),
             ("COMMENT ON TABLE t IS 'x'", "comment on"),
             ("GRANT SELECT ON t TO alice", "grant"),

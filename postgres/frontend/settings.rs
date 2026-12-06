@@ -2,13 +2,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use turso_core::security::roles::RoleId;
-use turso_core::{Connection, ConnectionHooks, SavepointMemo};
+use turso_core::{Connection, ConnectionHooks, NamespaceId, SavepointMemo};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingScope {
     Session,
     Transaction,
 }
+
+pub(crate) type TruncatedTables = Arc<[(NamespaceId, String)]>;
 
 #[derive(Default)]
 pub(crate) struct PgSessionState {
@@ -19,6 +21,9 @@ pub(crate) struct PgSessionState {
     /// text back when it stores the function, and with this the frontend
     /// does not parse the text a second time.
     created_function: Mutex<Option<(String, crate::sql_functions::Definition)>>,
+    /// Tables being truncated together by a multi-table TRUNCATE statement,
+    /// so each table's check skips foreign keys from the others.
+    truncated_tables: Mutex<Option<TruncatedTables>>,
 }
 
 impl PgSessionState {
@@ -43,6 +48,14 @@ impl PgSessionState {
             Some((kept, definition)) if kept == sql => Some(definition),
             _ => None,
         }
+    }
+
+    pub(crate) fn set_truncated_tables(&self, tables: Option<TruncatedTables>) {
+        *self.truncated_tables.lock().unwrap() = tables;
+    }
+
+    pub(crate) fn truncated_tables(&self) -> Option<TruncatedTables> {
+        self.truncated_tables.lock().unwrap().clone()
     }
 
     /// Keeps a statement of `PREPARE`. Fails when the session has one with
