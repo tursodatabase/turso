@@ -16,6 +16,18 @@ PRAGMA pragma-name = value;
 PRAGMA pragma-name(value);
 ```
 
+As in SQLite, the value can be a number, a name or a quoted string.
+
+- An integer PRAGMA (for example `user_version`, `cache_size` or `busy_timeout`) reads
+  the leading digits of the value after an optional sign, or the hexadecimal digits after
+  `0x`. So `'5x'` is 5 and `8.192e3` is 8. A value that does not start with a number, a
+  negative hexadecimal value, and a number that does not fit in a 32-bit signed integer
+  read as 0.
+- A boolean PRAGMA (for example `query_only` or `foreign_keys`) is enabled by `ON`, `TRUE`
+  or `YES` (case-insensitively), and by a value that starts with a digit when its integer
+  value, read as above, modulo 256 is not 0. Any other value disables it, for example
+  `0.5`, `256`, `4294967297` and `-1`.
+
 ## Database Metadata
 
 ### database_list
@@ -58,6 +70,10 @@ Returns or sets the maximum number of pages allowed in the database file.
 PRAGMA max_page_count;
 PRAGMA max_page_count = 1000000;
 ```
+
+As in SQLite, the value must be a whole integer, decimal or hexadecimal. A value that
+is not an integer, or that is negative, keeps the current maximum. A value larger
+than 4294967294 sets 4294967294.
 
 ### freelist_count
 
@@ -368,6 +384,10 @@ PRAGMA cache_spill = 0;    -- disable
 PRAGMA cache_spill = 1;    -- enable
 ```
 
+The value is read as a boolean, as described under [Syntax](#syntax), with one
+difference: a value that is not a boolean, for example `-1` or `abc`, enables spilling.
+Only `-0` disables it. Turso has no spill size, so the read form returns `0` or `1`.
+
 ### synchronous
 
 Controls the fsync behavior for durability guarantees.
@@ -380,8 +400,11 @@ PRAGMA synchronous = FULL;   -- fsync after every transaction (safest)
 ```
 
 Turso accepts `OFF`, `NORMAL`, and `FULL`, by name or by number (`0`, `1`, `2`).
-Anything else becomes `FULL`. `PRAGMA synchronous;` returns the number of the mode
-you set.
+As in SQLite, `NO`, `FALSE` and `OFF` are `OFF`, and `YES`, `TRUE` and `ON` are
+`NORMAL`. A value that starts with a digit is read as an integer, and its value modulo
+256 counts. Because SQLite wraps the level at 8, `7` and `8` are `OFF` and `9` is
+`NORMAL`. Any other value becomes `FULL`, where SQLite sets `NORMAL`.
+`PRAGMA synchronous;` returns the number of the mode you set.
 
 With `NORMAL`, a commit does not fsync the WAL. The fsyncs happen at checkpoint
 time instead.
@@ -400,6 +423,10 @@ PRAGMA temp_store = 1;    -- FILE
 PRAGMA temp_store = 2;    -- MEMORY
 ```
 
+As in SQLite, the names `DEFAULT`, `FILE` and `MEMORY` are also accepted. A value
+that starts with `0`, `1` or `2` reads as that number, so `'1x'` is `FILE`. Any
+other value reads as `DEFAULT`.
+
 ### busy_timeout
 
 Sets the busy timeout in milliseconds. When a table is locked, Turso waits up to this many milliseconds before returning SQLITE_BUSY.
@@ -411,7 +438,8 @@ PRAGMA busy_timeout = 5000;   -- 5 seconds
 
 ### query_only
 
-When enabled, prevents any changes to the database.
+When enabled, prevents any changes to the database. The value is read as a boolean, as
+[Syntax](#syntax) describes.
 
 ```sql
 PRAGMA query_only = 1;    -- enable read-only mode
@@ -422,8 +450,8 @@ PRAGMA query_only = 0;    -- disable read-only mode
 
 Legacy SQLite naming pragmas, kept for compatibility. Each is a per-connection boolean.
 As in SQLite, `full_column_names` is off by default and `short_column_names` is on by
-default. The read form returns `0` or `1`. A write enables the flag for `ON`, `TRUE`,
-`YES` (case-insensitively) or any positive number, and disables it for anything else.
+default. The read form returns `0` or `1`. A write reads its value as a boolean, as
+[Syntax](#syntax) describes.
 
 ```sql
 PRAGMA full_column_names;      -- 0

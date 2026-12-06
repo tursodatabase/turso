@@ -1,0 +1,226 @@
+@database :memory:
+
+# An integer PRAGMA reads its value with the rules of SQLite's sqlite3Atoi():
+# the leading digits after an optional sign, or the hexadecimal digits after
+# 0x, and 0 for anything else or for a value that does not fit in 32 bits.
+# A boolean PRAGMA reads its value with the rules of SQLite's
+# sqlite3GetBoolean(): a value that starts with a digit counts by the low byte
+# of its sqlite3Atoi() value, the words on, yes and true are true, and any
+# other value is false.
+
+test pragma-user-version-values {
+    PRAGMA user_version = '5';
+    PRAGMA user_version;
+    PRAGMA user_version = -0x10;
+    PRAGMA user_version;
+    PRAGMA user_version = '0x10';
+    PRAGMA user_version;
+    PRAGMA user_version = '-7x';
+    PRAGMA user_version;
+    PRAGMA user_version = abc;
+    PRAGMA user_version;
+    PRAGMA user_version = 8.192e3;
+    PRAGMA user_version;
+    PRAGMA user_version = 0x80000000;
+    PRAGMA user_version;
+    PRAGMA user_version = -2147483648;
+    PRAGMA user_version;
+    PRAGMA user_version = 2147483648;
+    PRAGMA user_version;
+}
+expect {
+    5
+    0
+    16
+    -7
+    0
+    8
+    0
+    -2147483648
+    0
+}
+
+test pragma-busy-timeout-values {
+    PRAGMA busy_timeout = '250ms';
+    PRAGMA busy_timeout = "300";
+}
+expect {
+    250
+    300
+}
+
+test pragma-query-only-words {
+    PRAGMA query_only = yes;
+    PRAGMA query_only;
+    PRAGMA query_only = no;
+    PRAGMA query_only;
+    PRAGMA query_only = 'yes';
+    PRAGMA query_only;
+    PRAGMA query_only = off;
+    PRAGMA query_only;
+    PRAGMA query_only = TRUE;
+    PRAGMA query_only;
+    PRAGMA query_only = full;
+    PRAGMA query_only;
+}
+expect {
+    1
+    0
+    1
+    0
+    1
+    0
+}
+
+test pragma-query-only-numbers {
+    PRAGMA query_only = 1;
+    PRAGMA query_only = 0.5;
+    PRAGMA query_only;
+    PRAGMA query_only = 1;
+    PRAGMA query_only = -1;
+    PRAGMA query_only;
+    PRAGMA query_only = +1;
+    PRAGMA query_only;
+    PRAGMA query_only = 256;
+    PRAGMA query_only;
+    PRAGMA query_only = 0x10;
+    PRAGMA query_only;
+    PRAGMA query_only = 00;
+    PRAGMA query_only;
+    PRAGMA query_only = '5';
+    PRAGMA query_only;
+    PRAGMA query_only = 2147483648;
+    PRAGMA query_only;
+    PRAGMA query_only = 4294967297;
+    PRAGMA query_only;
+}
+expect {
+    0
+    0
+    1
+    0
+    1
+    0
+    1
+    0
+    0
+}
+
+test pragma-foreign-keys-numbers {
+    PRAGMA foreign_keys = +1;
+    PRAGMA foreign_keys;
+    PRAGMA foreign_keys = 0.5;
+    PRAGMA foreign_keys;
+    PRAGMA foreign_keys = '1x';
+    PRAGMA foreign_keys;
+    PRAGMA foreign_keys = 0x100;
+    PRAGMA foreign_keys;
+}
+expect {
+    1
+    0
+    1
+    0
+}
+
+# SQLite reads a cache_spill value that is not a boolean as a spill size, and
+# keeps spilling on unless the size is 0. The readback is the spill size in
+# SQLite and 0 or 1 in Turso, so the test compares it with 0.
+test pragma-cache-spill-values {
+    PRAGMA cache_spill = off;
+    PRAGMA cache_spill = abc;
+    SELECT cache_spill > 0 FROM pragma_cache_spill;
+    PRAGMA cache_spill = off;
+    PRAGMA cache_spill = -1;
+    SELECT cache_spill > 0 FROM pragma_cache_spill;
+    PRAGMA cache_spill = off;
+    PRAGMA cache_spill = full;
+    SELECT cache_spill > 0 FROM pragma_cache_spill;
+    PRAGMA cache_spill = -0;
+    SELECT cache_spill > 0 FROM pragma_cache_spill;
+    PRAGMA cache_spill = 'on';
+    PRAGMA cache_spill = '0x0';
+    SELECT cache_spill > 0 FROM pragma_cache_spill;
+    PRAGMA cache_spill = yes;
+    PRAGMA cache_spill = no;
+    SELECT cache_spill > 0 FROM pragma_cache_spill;
+}
+expect {
+    1
+    1
+    1
+    0
+    0
+    0
+}
+
+# synchronous reads its value with the rules of SQLite's getSafetyLevel(): a
+# value that starts with a digit counts by the low byte of its sqlite3Atoi()
+# value, and the level wraps at 8. The words on and yes are NORMAL.
+test pragma-synchronous-values {
+    PRAGMA synchronous = +0;
+    PRAGMA synchronous;
+    PRAGMA synchronous = yes;
+    PRAGMA synchronous;
+    PRAGMA synchronous = no;
+    PRAGMA synchronous;
+    PRAGMA synchronous = '1x';
+    PRAGMA synchronous;
+    PRAGMA synchronous = 7;
+    PRAGMA synchronous;
+    PRAGMA synchronous = 9;
+    PRAGMA synchronous;
+    PRAGMA synchronous = full;
+    PRAGMA synchronous;
+    PRAGMA synchronous = 256;
+    PRAGMA synchronous;
+}
+expect {
+    0
+    1
+    0
+    1
+    0
+    1
+    2
+    0
+}
+
+# temp_store reads only the first digit of its value, and a value that is not
+# a mode reads as DEFAULT.
+test pragma-temp-store-values {
+    PRAGMA temp_store = +2;
+    PRAGMA temp_store;
+    PRAGMA temp_store = abc;
+    PRAGMA temp_store;
+    PRAGMA temp_store = '1x';
+    PRAGMA temp_store;
+    PRAGMA temp_store = 3;
+    PRAGMA temp_store;
+}
+expect {
+    2
+    0
+    1
+    0
+}
+
+# max_page_count reads its value with the rules of SQLite's
+# sqlite3DecOrHexToI64(). A value that is not an integer, or that is negative,
+# keeps the current maximum, and a large value is clamped.
+test pragma-max-page-count-values {
+    PRAGMA max_page_count = '100';
+    PRAGMA max_page_count = '100x';
+    PRAGMA max_page_count = -5;
+    PRAGMA max_page_count = ' 200 ';
+    PRAGMA max_page_count = 1e3;
+    PRAGMA max_page_count = 99999999999;
+}
+expect {
+    100
+    100
+    100
+    200
+    200
+    4294967294
+}
