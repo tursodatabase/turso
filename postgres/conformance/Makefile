@@ -39,7 +39,7 @@ SHARED_TESTS := ../../testing/shared-sqltests
 # 2 * num_cpu (arbitrary multiplier)
 POSTGRES_JOBS ?= $(shell expr 2 \* $$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2))
 
-.PHONY: all build build-tursopg build-runner check run test run-one run-embedded run-one-embedded run-postgres run-one-postgres gaps check-gap-removals run-sqlstate-fuzzer test-pgdump fuzz-pgdump build-dump-fuzzer run-upstream clean
+.PHONY: all build build-tursopg build-runner check run test run-one run-embedded run-one-embedded run-postgres run-one-postgres gaps check-gap-removals run-sqlstate-fuzzer run-fk-fuzzer test-pgdump fuzz-pgdump build-dump-fuzzer run-upstream clean
 
 # Build everything
 all: build
@@ -112,6 +112,11 @@ check-gap-removals: build-runner
 # set GEN_CASES=<n> for more statements.
 run-sqlstate-fuzzer:
 	./with-postgres.sh cargo test -p turso_pg_server --test sqlstate_differential -- --nocapture
+
+# Differential foreign-key fuzzer against a real PostgreSQL server. Prints its
+# seed; rerun with SEED=<n>, OUTER_ITERS=<n>, and STEPS=<n>.
+run-fk-fuzzer:
+	./with-postgres.sh cargo test -p turso_pg_server --test fk_differential -- --nocapture
 
 build-dump-fuzzer:
 	cd $(ROOT_DIR) && cargo build $(FUZZER_CARGO_PROFILE) --package turso_pg_dump_fuzzer

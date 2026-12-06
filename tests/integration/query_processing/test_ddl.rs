@@ -804,6 +804,62 @@ fn test_drop_fails_while_insert_waits_for_io_after_abandoned_delete() -> anyhow:
     Ok(())
 }
 
+// Kept as Rust tests because .sqltest stops at the first statement error and
+// cannot run follow-up SELECT/COMMIT checks inside the same transaction.
+#[turso_macros::test(mvcc)]
+fn test_drop_table_nested_fk_violation_in_tx_keeps_schema(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    conn.execute("CREATE TABLE p (id INTEGER PRIMARY KEY)")?;
+    conn.execute(
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE CASCADE)",
+    )?;
+    conn.execute(
+        "CREATE TABLE gc (id INTEGER PRIMARY KEY, cid INT REFERENCES c(id) ON DELETE NO ACTION)",
+    )?;
+    conn.execute("INSERT INTO p VALUES (1)")?;
+    conn.execute("INSERT INTO c VALUES (1, 1)")?;
+    conn.execute("INSERT INTO gc VALUES (1, 1)")?;
+
+    conn.execute("BEGIN")?;
+    assert!(conn.execute("DROP TABLE p").is_err());
+
+    let p_rows: Vec<(i64,)> = conn.exec_rows("SELECT id FROM p");
+    let c_rows: Vec<(i64, i64)> = conn.exec_rows("SELECT id, pid FROM c");
+    let gc_rows: Vec<(i64, i64)> = conn.exec_rows("SELECT id, cid FROM gc");
+    assert_eq!(p_rows, vec![(1,)]);
+    assert_eq!(c_rows, vec![(1, 1)]);
+    assert_eq!(gc_rows, vec![(1, 1)]);
+    conn.execute("COMMIT")?;
+    Ok(())
+}
+
+#[turso_macros::test(mvcc)]
+fn test_drop_table_set_default_fk_violation_in_tx_keeps_schema(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    conn.execute("CREATE TABLE p (id INTEGER PRIMARY KEY)")?;
+    conn.execute(
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, pid INT DEFAULT 99 REFERENCES p(id) ON DELETE SET DEFAULT)",
+    )?;
+    conn.execute("INSERT INTO p VALUES (1)")?;
+    conn.execute("INSERT INTO c VALUES (1, 1)")?;
+
+    conn.execute("BEGIN")?;
+    assert!(conn.execute("DROP TABLE p").is_err());
+
+    let p_rows: Vec<(i64,)> = conn.exec_rows("SELECT id FROM p");
+    let c_rows: Vec<(i64, i64)> = conn.exec_rows("SELECT id, pid FROM c");
+    assert_eq!(p_rows, vec![(1,)]);
+    assert_eq!(c_rows, vec![(1, 1)]);
+    conn.execute("COMMIT")?;
+    Ok(())
+}
+
 fn next_int(stmt: &mut turso_core::Statement) -> anyhow::Result<Option<i64>> {
     loop {
         match stmt.step()? {

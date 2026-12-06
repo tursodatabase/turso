@@ -17,31 +17,12 @@
 //! Divergences are reported grouped by the pair of codes the engines chose,
 //! with example statements, so one root cause reads as one group.
 
+mod common;
+
 use std::collections::BTreeMap;
 
+use common::{pick_seed, Lcg, Outcome};
 use turso_pg_client::{BackendEvent, ConnParams, PgConn};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Outcome {
-    Ok,
-    Error { sqlstate: String, message: String },
-}
-
-impl Outcome {
-    fn code(&self) -> &str {
-        match self {
-            Outcome::Ok => "ok",
-            Outcome::Error { sqlstate, .. } => sqlstate,
-        }
-    }
-
-    fn message(&self) -> &str {
-        match self {
-            Outcome::Ok => "",
-            Outcome::Error { message, .. } => message,
-        }
-    }
-}
 
 /// One compared execution: setup statements run first on both engines with
 /// their errors tolerated (they drive a transaction into a state), then the
@@ -60,28 +41,8 @@ impl Case {
     }
 }
 
-struct Lcg(u64);
-
-impl Lcg {
-    fn next(&mut self) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        self.0 >> 33
-    }
-
-    fn one_in(&mut self, n: u64) -> bool {
-        self.next() % n == 0
-    }
-
-    fn ident(&mut self) -> String {
-        format!("zz_{}", self.next() % 1_000_000)
-    }
-}
-
 fn pick<'a>(r: &mut Lcg, options: &[&'a str]) -> &'a str {
-    options[(r.next() as usize) % options.len()]
+    r.pick(options)
 }
 
 fn pick_owned(r: &mut Lcg, options: &[String]) -> String {
@@ -450,16 +411,6 @@ impl TursoSide {
                 message: e.message.clone(),
             },
         })
-    }
-}
-
-fn pick_seed() -> u64 {
-    match std::env::var("SEED") {
-        Ok(seed) => seed.parse().expect("SEED must be a number"),
-        Err(_) => std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos() as u64,
     }
 }
 

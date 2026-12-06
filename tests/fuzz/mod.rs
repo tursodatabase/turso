@@ -1,5 +1,6 @@
 pub mod cte;
 pub mod expression_index;
+pub mod foreign_keys;
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
 pub mod fts;
 pub mod grammar_generator;

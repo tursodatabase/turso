@@ -782,52 +782,15 @@ fn emit_delete_row_common(
             })
             .collect::<Vec<_>>();
 
-        for (index, index_cursor_id) in indexes_to_delete {
-            let skip_delete_label = emit_partial_index_where_old_image(
-                program,
-                &t_ctx.resolver,
-                table_references,
-                main_table_cursor_id,
-                internal_id,
-                &index,
-            )?
-            .map(|where_reg| {
-                let skip_label = program.allocate_label();
-                program.emit_insn(Insn::IfNot {
-                    reg: where_reg,
-                    jump_if_null: true,
-                    target_pc: skip_label,
-                });
-                skip_label
-            });
-            let num_regs = index.columns.len() + 1;
-            let start_reg = program.alloc_registers(num_regs);
-            for reg_offset in 0..index.columns.len() {
-                emit_index_column_value_old_image(
-                    program,
-                    &t_ctx.resolver,
-                    table_references,
-                    main_table_cursor_id,
-                    internal_id,
-                    &index,
-                    reg_offset,
-                    start_reg + reg_offset,
-                )?;
-            }
-            program.emit_insn(Insn::RowId {
-                cursor_id: main_table_cursor_id,
-                dest: start_reg + num_regs - 1,
-            });
-            program.emit_insn(Insn::IdxDelete {
-                start_reg,
-                num_regs,
-                cursor_id: index_cursor_id,
-                raise_error_if_no_matching_entry: true,
-            });
-            if let Some(label) = skip_delete_label {
-                program.preassign_label_to_next_insn(label);
-            }
-        }
+        emit_delete_index_entries(
+            program,
+            &t_ctx.resolver,
+            table_references,
+            main_table_cursor_id,
+            internal_id,
+            None,
+            &indexes_to_delete,
+        )?;
 
         // Emit update in the CDC table if necessary (before DELETE updated the table)
         if let Some(cdc_cursor_id) = t_ctx.cdc_cursor_id {
@@ -1171,53 +1134,15 @@ pub(crate) fn emit_replace_delete(
         ForeignKeyActions::default()
     };
 
-    for (index, index_cursor_id) in index_cursors {
-        let skip_delete_label = emit_partial_index_where_old_image(
-            program,
-            resolver,
-            table_references,
-            table_cursor_id,
-            table_internal_id,
-            index,
-        )?
-        .map(|where_reg| {
-            let label = program.allocate_label();
-            program.emit_insn(Insn::IfNot {
-                reg: where_reg,
-                target_pc: label,
-                jump_if_null: true,
-            });
-            label
-        });
-        let num_regs = index.columns.len() + 1;
-        let start_reg = program.alloc_registers(num_regs);
-        for reg_offset in 0..index.columns.len() {
-            emit_index_column_value_old_image(
-                program,
-                resolver,
-                table_references,
-                table_cursor_id,
-                table_internal_id,
-                index,
-                reg_offset,
-                start_reg + reg_offset,
-            )?;
-        }
-        program.emit_insn(Insn::Copy {
-            src_reg: conflicting_rowid_reg,
-            dst_reg: start_reg + num_regs - 1,
-            extra_amount: 0,
-        });
-        program.emit_insn(Insn::IdxDelete {
-            start_reg,
-            num_regs,
-            cursor_id: *index_cursor_id,
-            raise_error_if_no_matching_entry: true,
-        });
-        if let Some(label) = skip_delete_label {
-            program.preassign_label_to_next_insn(label);
-        }
-    }
+    emit_delete_index_entries(
+        program,
+        resolver,
+        table_references,
+        table_cursor_id,
+        table_internal_id,
+        Some(conflicting_rowid_reg),
+        index_cursors,
+    )?;
 
     if let Some(cdc_cursor_id) = cdc_cursor_id {
         emit_cdc_delete(
@@ -1250,5 +1175,79 @@ pub(crate) fn emit_replace_delete(
         });
     }
 
+    Ok(())
+}
+
+/// Deletes the index entries for the row currently positioned on `table_cursor_id`.
+///
+/// When `rowid_reg` is `Some(reg)`, the trailing rowid of each index key is
+/// copied from `reg`; otherwise it is read from `table_cursor_id`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_delete_index_entries(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    table_references: &mut TableReferences,
+    table_cursor_id: usize,
+    table_internal_id: TableInternalId,
+    rowid_reg: Option<usize>,
+    index_cursors: &[(Arc<Index>, usize)],
+) -> Result<()> {
+    for (index, index_cursor_id) in index_cursors {
+        let skip_delete_label = emit_partial_index_where_old_image(
+            program,
+            resolver,
+            table_references,
+            table_cursor_id,
+            table_internal_id,
+            index,
+        )?
+        .map(|where_reg| {
+            let label = program.allocate_label();
+            program.emit_insn(Insn::IfNot {
+                reg: where_reg,
+                target_pc: label,
+                jump_if_null: true,
+            });
+            label
+        });
+        let num_regs = index.columns.len() + 1;
+        let start_reg = program.alloc_registers(num_regs);
+        for reg_offset in 0..index.columns.len() {
+            emit_index_column_value_old_image(
+                program,
+                resolver,
+                table_references,
+                table_cursor_id,
+                table_internal_id,
+                index,
+                reg_offset,
+                start_reg + reg_offset,
+            )?;
+        }
+        match rowid_reg {
+            Some(src_reg) => {
+                program.emit_insn(Insn::Copy {
+                    src_reg,
+                    dst_reg: start_reg + num_regs - 1,
+                    extra_amount: 0,
+                });
+            }
+            None => {
+                program.emit_insn(Insn::RowId {
+                    cursor_id: table_cursor_id,
+                    dest: start_reg + num_regs - 1,
+                });
+            }
+        }
+        program.emit_insn(Insn::IdxDelete {
+            start_reg,
+            num_regs,
+            cursor_id: *index_cursor_id,
+            raise_error_if_no_matching_entry: true,
+        });
+        if let Some(label) = skip_delete_label {
+            program.preassign_label_to_next_insn(label);
+        }
+    }
     Ok(())
 }
