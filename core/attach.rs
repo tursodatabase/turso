@@ -4,7 +4,7 @@
 use crate::ast::{Expr, Literal};
 use crate::function::{Func, ScalarFunc};
 #[cfg(feature = "fs")]
-use crate::io::{MemoryIO, IO};
+use crate::io::{MemoryIO, OpenFlags, IO};
 #[cfg(feature = "fs")]
 use crate::storage::journal_mode;
 #[cfg(feature = "fs")]
@@ -484,7 +484,8 @@ impl Connection {
                     } else {
                         self.db.io.clone()
                     };
-                    let main_db_flags = self.db.open_flags;
+                    let mut main_db_flags = self.db.open_flags;
+                    main_db_flags.set(OpenFlags::ReadOnly, self.is_readonly(crate::MAIN_DB_ID));
                     let (db, encryption_key) = Self::from_uri_attached(
                         path,
                         db_opts,

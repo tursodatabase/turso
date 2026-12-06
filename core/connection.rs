@@ -485,6 +485,10 @@ pub struct Connection {
     /// never cleared, so the statement paths that visit the non-main pagers
     /// can skip the catalog locks while no such pager can exist.
     pub(super) has_non_main_pagers: AtomicBool,
+    /// The caller asked for a read-only connection. This is separate from
+    /// `Database::is_readonly`, which says the shared file handle cannot be
+    /// written.
+    pub(super) readonly: bool,
     pub(super) query_only: AtomicBool,
     /// True while a READ ONLY transaction is active. Cleared when the
     /// transaction ends (COMMIT, ROLLBACK, or any implicit rollback).
@@ -1602,12 +1606,14 @@ impl Connection {
                 dialect,
             )?;
             let conn = db.connect(
-                ConnectOpts::new(SessionRole::Superuser).with_encryption_key(
-                    encryption_opts
-                        .as_ref()
-                        .map(|opts| EncryptionKey::from_hex_string(&opts.hexkey))
-                        .transpose()?,
-                ),
+                ConnectOpts::new(SessionRole::Superuser)
+                    .with_flags(flags)
+                    .with_encryption_key(
+                        encryption_opts
+                            .as_ref()
+                            .map(|opts| EncryptionKey::from_hex_string(&opts.hexkey))
+                            .transpose()?,
+                    ),
             )?;
             return Ok((io, conn));
         }
@@ -1629,7 +1635,11 @@ impl Connection {
             .as_deref()
             .map(EncryptionKey::from_hex_string)
             .transpose()?;
-        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(key))?;
+        let conn = db.connect(
+            ConnectOpts::new(SessionRole::Superuser)
+                .with_flags(flags)
+                .with_encryption_key(key),
+        )?;
         Ok((io, conn))
     }
 
@@ -2180,6 +2190,12 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
+        // This API only checkpoints the main database, and a checkpoint is a
+        // write: a read-only connection must not run one (sqlite3_wal_checkpoint
+        // on a read-only handle returns SQLITE_READONLY).
+        if self.is_readonly(crate::MAIN_DB_ID) {
+            return Err(LimboError::ReadOnly);
+        }
         // Checkpointing invalidates this connection's cursors and page cache,
         // which breaks any statement suspended mid-execution, so refuse to run
         // while statements are active — same rule as PRAGMA wal_checkpoint.
@@ -2282,7 +2298,7 @@ impl Connection {
                 && (!self.mvcc_enabled() || wal.get_max_frame_in_wal() > wal.backfill_frame())
         });
         if self.db.n_connections.fetch_sub(1, Ordering::SeqCst).eq(&1)
-            && !self.db.is_readonly()
+            && !self.is_readonly(crate::MAIN_DB_ID)
             && !is_memory_db
             && should_checkpoint_on_close
         {
@@ -2631,7 +2647,7 @@ impl Connection {
     /// Check if a specific attached database is read only or not, by its index
     pub fn is_readonly(&self, index: usize) -> bool {
         match index {
-            crate::MAIN_DB_ID => self.db.is_readonly(),
+            crate::MAIN_DB_ID => self.readonly || self.db.is_readonly(),
             crate::TEMP_DB_ID => self
                 .temp
                 .database
