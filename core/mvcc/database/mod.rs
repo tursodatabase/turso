@@ -1331,6 +1331,11 @@ pub(crate) struct TxSharedState {
     /// their MvStore head can be stale. Writes of other transactions do not change it,
     /// because this transaction does not see them.
     pub(crate) writes: AtomicU64,
+    /// Incremented after each `ROLLBACK TO` (or rollback of a failed statement) that
+    /// undoes versions of this transaction. The undo of a delete or an update can make a
+    /// B-tree row visible again to this transaction. Cursors compare it to find out
+    /// whether a B-tree row that they skipped as hidden can be visible now.
+    pub(crate) rollbacks: AtomicU64,
     /// Flag: a depended-on transaction aborted; this transaction must abort too.
     /// Hekaton Section 2.7: "AbortNow that other transactions can set to tell T to abort."
     /// It only goes from false to true.
@@ -1341,6 +1346,7 @@ impl TxSharedState {
     pub(crate) fn new() -> Self {
         Self {
             writes: AtomicU64::new(0),
+            rollbacks: AtomicU64::new(0),
             abort_now: AtomicBool::new(false),
         }
     }
@@ -7862,6 +7868,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .unwrap_or_else(|| panic!("Transaction {tx_id} not found while restoring savepoint"));
         if undoes_table_versions || undoes_index_versions {
             tx.value().note_write();
+            tx.value().shared.rollbacks.fetch_add(1, Ordering::SeqCst);
         }
         let tx = tx.value();
         Self::remove_rolled_back_chains_from_write_set(tx, write_set_len_at_begin);
