@@ -1,9 +1,32 @@
 //! How the translator reads the name of a type.
 
 use super::{check_array_dimensions, PostgreSQLTranslator};
-use crate::names::{is_default_schema, object_name};
+use crate::names::{extract_key_columns, is_default_schema, is_pg_catalog, object_name};
 use crate::ParseError;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use turso_ast as ast;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeResolution {
+    /// A type that exists.
+    Existing,
+    /// A type that the statement makes.
+    Created,
+    /// A type that the statement drops, which may not exist.
+    Dropped,
+}
+
+/// Gives the key of the user type that `schema.name` means, or None.
+type TypeResolver =
+    Box<dyn Fn(Option<&str>, &str, TypeResolution) -> Result<Option<String>, ParseError>>;
+
+/// What the translator keeps to name the types of a statement by key.
+#[derive(Default)]
+pub(super) struct TypeNaming {
+    resolver: Option<TypeResolver>,
+    splices: RefCell<BTreeMap<usize, String>>,
+}
 
 /// A type name that the statement wrote, read once.
 pub(super) struct WrittenType {
@@ -27,13 +50,35 @@ impl WrittenType {
 }
 
 impl PostgreSQLTranslator {
+    /// Replaces the name of each user type by the key that `resolve` gives.
+    pub fn with_type_resolver(
+        mut self,
+        resolve: impl Fn(Option<&str>, &str, TypeResolution) -> Result<Option<String>, ParseError>
+            + 'static,
+    ) -> Self {
+        self.type_naming.resolver = Some(Box::new(resolve));
+        self
+    }
+
+    /// The byte offsets of the replaced names with their keys, last first.
+    pub fn type_name_splices(&self) -> Vec<(usize, String)> {
+        last_first(&self.type_naming.splices)
+    }
+
     pub(super) fn read_type_name(
         &self,
         type_name: &pg_query::protobuf::TypeName,
     ) -> Result<WrittenType, ParseError> {
+        let location = usize::try_from(type_name.location).ok();
         let dimensions = type_name.array_bounds.len();
-        let base = object_name(&type_name.names, is_default_schema, "type")?;
-        check_type_is_supported(&base, dimensions)?;
+        let base = match self.resolve(&type_name.names, location, TypeResolution::Existing)? {
+            Some(key) => key,
+            None => {
+                let name = object_name(&type_name.names, is_default_schema, "type")?;
+                check_type_is_supported(&name, dimensions)?;
+                name
+            }
+        };
         Ok(WrittenType {
             base,
             dimensions: dimensions as u32,
@@ -50,6 +95,56 @@ impl PostgreSQLTranslator {
             .ok_or_else(|| ParseError::internal_error("column missing type"))?;
         Ok(self.read_type_name(type_name)?.sql_name())
     }
+
+    /// The name of a type that a statement makes, changes or drops.
+    pub(super) fn type_target_name(
+        &self,
+        names: &[pg_query::protobuf::Node],
+        location: Option<usize>,
+        resolution: TypeResolution,
+    ) -> Result<String, ParseError> {
+        match self.resolve(names, location, resolution)? {
+            Some(key) => Ok(key),
+            None => object_name(names, is_default_schema, "type"),
+        }
+    }
+
+    fn resolve(
+        &self,
+        names: &[pg_query::protobuf::Node],
+        location: Option<usize>,
+        resolution: TypeResolution,
+    ) -> Result<Option<String>, ParseError> {
+        let Some(resolver) = &self.type_naming.resolver else {
+            return Ok(None);
+        };
+        let names = extract_key_columns(names)?;
+        let (schema, name) = match names.as_slice() {
+            [name] => (None, name),
+            [schema, name] => (Some(schema.as_str()), name),
+            _ => return Ok(None),
+        };
+        if schema.is_some_and(is_pg_catalog) && resolution != TypeResolution::Created {
+            return Ok(None);
+        }
+        let key = resolver(schema, name, resolution)?;
+        if let (Some(key), Some(location)) = (&key, location) {
+            self.type_naming
+                .splices
+                .borrow_mut()
+                .insert(location, key.clone());
+        }
+        Ok(key)
+    }
+}
+
+fn last_first(offsets: &RefCell<BTreeMap<usize, String>>) -> Vec<(usize, String)> {
+    offsets
+        .borrow()
+        .iter()
+        .rev()
+        .map(|(location, key)| (*location, key.clone()))
+        .collect()
 }
 
 /// Whether a CAST to `written` may write a type modifier.
@@ -161,4 +256,92 @@ pub(super) fn check_type_is_supported(
         "type \"{name}{}\"",
         "[]".repeat(array_dimensions)
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resolver_of_s_color(
+        schema: Option<&str>,
+        name: &str,
+        _: TypeResolution,
+    ) -> Result<Option<String>, ParseError> {
+        Ok(match (schema, name) {
+            (None | Some("s"), "color") => Some("__turso_ns2_color".to_string()),
+            _ => None,
+        })
+    }
+
+    fn translate_with(
+        sql: &str,
+        translator: PostgreSQLTranslator,
+    ) -> (ast::Stmt, Vec<(usize, String)>) {
+        let parsed = crate::parse(sql).unwrap();
+        let stmt = translator.translate(&parsed).unwrap();
+        (stmt, translator.type_name_splices())
+    }
+
+    fn column_type(stmt: &ast::Stmt, index: usize) -> String {
+        let ast::Stmt::CreateTable {
+            body: ast::CreateTableBody::ColumnsAndConstraints { columns, .. },
+            ..
+        } = stmt
+        else {
+            panic!("not a CREATE TABLE: {stmt:?}");
+        };
+        columns[index].col_type.as_ref().unwrap().name.clone()
+    }
+
+    #[test]
+    fn a_column_type_is_the_key_that_the_resolver_gives() {
+        let sql = "CREATE TABLE t (a s.color, b color, c int)";
+        let translator = PostgreSQLTranslator::new().with_type_resolver(resolver_of_s_color);
+        let (stmt, splices) = translate_with(sql, translator);
+        assert_eq!(column_type(&stmt, 0), "__turso_ns2_color");
+        assert_eq!(column_type(&stmt, 1), "__turso_ns2_color");
+        assert_eq!(column_type(&stmt, 2), "int4");
+        assert_eq!(
+            splices,
+            [
+                (
+                    sql.find("color, c").unwrap(),
+                    "__turso_ns2_color".to_string()
+                ),
+                (
+                    sql.find("s.color").unwrap(),
+                    "__turso_ns2_color".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_name_that_the_resolver_does_not_know_keeps_its_name_and_has_no_splice() {
+        let translator = PostgreSQLTranslator::new().with_type_resolver(resolver_of_s_color);
+        let (stmt, splices) = translate_with("CREATE TABLE t (a text, b varchar(5))", translator);
+        assert_eq!(column_type(&stmt, 0), "TEXT");
+        assert!(splices.is_empty());
+    }
+
+    #[test]
+    fn a_cast_is_read_once_and_has_one_splice() {
+        let sql = "SELECT 1::s.color, 2::color[]";
+        let translator = PostgreSQLTranslator::new().with_type_resolver(resolver_of_s_color);
+        let (_, splices) = translate_with(sql, translator);
+        assert_eq!(splices.len(), 2);
+        assert!(splices.iter().all(|(_, key)| key == "__turso_ns2_color"));
+    }
+
+    #[test]
+    fn a_key_is_not_read_as_an_array_name() {
+        let mapping = crate::translator::map_pg_type("__turso_ns2_color", &[]).unwrap();
+        assert_eq!(mapping.type_name, "__turso_ns2_color");
+        assert_eq!(mapping.array_dimensions, 0);
+        let array = crate::translator::map_pg_type("_int4", &[]).unwrap();
+        assert_eq!(array.array_dimensions, 1);
+        let keys = crate::translator::map_pg_type("__turso_ns2_color[][]", &[]).unwrap();
+        assert_eq!(keys.type_name, "__turso_ns2_color");
+        assert_eq!(keys.array_dimensions, 2);
+    }
 }

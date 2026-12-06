@@ -7,8 +7,8 @@ use crate::functions::{
     datetime_result_type, is_operator_function_of_time, is_system_column, pg_func, Immutability,
 };
 use crate::names::{
-    extract_key_columns, is_default_schema, is_pg_catalog, object_name, schema_qualifier,
-    strip_mangled_prefix, unqualified_name,
+    extract_key_columns, is_default_schema, is_mangled_name, is_pg_catalog, object_name,
+    schema_qualifier, strip_mangled_prefix, unqualified_name,
 };
 use crate::policy_condition::written_condition;
 use crate::sqlstate::{
@@ -29,6 +29,7 @@ use turso_ast as ast;
 use turso_ast::GroupBy;
 
 mod type_names;
+pub use type_names::TypeResolution;
 use type_names::{cast_target_type, check_type_is_supported, takes_modifier_in_cast};
 
 /// Result of translating a PostgreSQL command, which may include
@@ -91,6 +92,7 @@ pub struct PostgreSQLTranslator {
     generation_expression_table: std::cell::RefCell<Option<String>>,
     /// Generated columns already present in the table, used for ADD COLUMN validation.
     existing_generated_columns: Vec<String>,
+    type_naming: type_names::TypeNaming,
 }
 
 impl PostgreSQLTranslator {
@@ -1862,11 +1864,14 @@ impl PostgreSQLTranslator {
                     drop_object_type_name(remove_type)
                 )));
             }
-            Some(Node::TypeName(tn)) => ast::QualifiedName::single(exact_name(object_name(
-                &tn.names,
-                is_default_schema,
-                "type",
-            )?)),
+            Some(Node::TypeName(tn)) => ast::QualifiedName::single(exact_name(match remove_type {
+                ObjectType::ObjectType | ObjectType::ObjectDomain => self.type_target_name(
+                    &tn.names,
+                    usize::try_from(tn.location).ok(),
+                    TypeResolution::Dropped,
+                )?,
+                _ => object_name(&tn.names, is_default_schema, "type")?,
+            })),
             _ => {
                 return Err(ParseError::sqlstate(
                     SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -6201,7 +6206,8 @@ impl PostgreSQLTranslator {
         use pg_query::protobuf::node::Node;
         use pg_query::protobuf::ConstrType;
 
-        let domain_name = object_name(&domain.domainname, is_default_schema, "type")?;
+        let domain_name =
+            self.type_target_name(&domain.domainname, None, TypeResolution::Created)?;
 
         // Extract base type from type_name and map PG type names to Turso names
         let type_name_node = domain
@@ -7651,7 +7657,7 @@ fn is_serial_type(pg_type: &str) -> bool {
 // FIXME(pg-catalog): This maps PostgreSQL type names to Turso or SQLite type names by hand, and lowers types Turso does not have to another type: money to REAL; point, bit and xml to TEXT; oid and the reg types to INTEGER. A pg_type lookup replaces this.
 pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
     // Check for array types first
-    if pg_type.ends_with("[]") || pg_type.starts_with('_') {
+    if pg_type.ends_with("[]") || (pg_type.starts_with('_') && !is_mangled_name(pg_type)) {
         let (base, dims) = if pg_type.ends_with("[]") {
             // Count and strip all trailing [] (handles text[][] etc.)
             let trimmed = pg_type.trim_end_matches("[]");
@@ -8031,7 +8037,8 @@ impl PostgreSQLTranslator {
     ) -> Result<ast::Stmt, ParseError> {
         use pg_query::protobuf::node::Node;
 
-        let type_name = object_name(&enum_stmt.type_name, is_default_schema, "type")?;
+        let type_name =
+            self.type_target_name(&enum_stmt.type_name, None, TypeResolution::Created)?;
 
         // check_enum_labels checks the labels once the type's name is known to be
         // free, as PostgreSQL does.
@@ -8101,7 +8108,7 @@ impl PostgreSQLTranslator {
         &self,
         alter: &pg_query::protobuf::AlterEnumStmt,
     ) -> Result<ast::Stmt, ParseError> {
-        let type_name = object_name(&alter.type_name, is_default_schema, "type")?;
+        let type_name = self.type_target_name(&alter.type_name, None, TypeResolution::Existing)?;
         let check_label = |label: &str| {
             if label.len() > MAX_IDENTIFIER_BYTES {
                 return Err(ParseError::sqlstate(
