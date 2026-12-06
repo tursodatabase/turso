@@ -1558,6 +1558,112 @@ fn test_fts_en_stem_tokenizer_matches_other_forms_of_a_word(tmp_db: TempDatabase
     }
 }
 
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+#[turso_macros::test]
+fn test_fts_ru_stem_tokenizer_matches_russian_word_forms(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+
+    conn.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO notes VALUES \
+         (1, 'Красивая машина'), (2, 'Пользуюсь машинами'), (3, 'Гуляю по парку')",
+    )
+    .unwrap();
+    conn.execute(
+        "CREATE INDEX notes_ru_stem ON notes USING fts (body) WITH (tokenizer = 'ru_stem')",
+    )
+    .unwrap();
+
+    for query in ["машиной", "МАШИНАМИ"] {
+        let rows = limbo_exec_rows(
+            &conn,
+            &format!("SELECT id FROM notes WHERE fts_match(body, '{query}') ORDER BY id"),
+        );
+        assert_that!(rows)
+            .column(0)
+            .contains_exactly([Cell::from(1), Cell::from(2)]);
+    }
+
+    let rows = limbo_exec_rows(
+        &conn,
+        "SELECT id FROM notes WHERE fts_match(body, 'корабль') ORDER BY id",
+    );
+    assert!(rows.is_empty(), "unrelated Russian terms must not match");
+
+    conn.execute(
+        "INSERT INTO notes VALUES \
+         (5, 'ёлки'), (6, 'елки'), (7, 'ёлка'), (8, 'ёлкой'), \
+         (9, 'самолёт'), (10, 'самолет')",
+    )
+    .unwrap();
+    for query in ["ёлки", "елки", "ёлка", "ёлкой", "ЁЛКИ", "ЕЛКИ"] {
+        let rows = limbo_exec_rows(
+            &conn,
+            &format!("SELECT id FROM notes WHERE fts_match(body, '{query}') ORDER BY id"),
+        );
+        assert_that!(rows).column(0).contains_exactly([
+            Cell::from(5),
+            Cell::from(6),
+            Cell::from(7),
+            Cell::from(8),
+        ]);
+    }
+    for query in ["самолёт", "самолет"] {
+        let rows = limbo_exec_rows(
+            &conn,
+            &format!("SELECT id FROM notes WHERE fts_match(body, '{query}') ORDER BY id"),
+        );
+        assert_that!(rows)
+            .column(0)
+            .contains_exactly([Cell::from(9), Cell::from(10)]);
+    }
+
+    let long_token = "я".repeat(25); // 50 UTF-8 bytes; ru_stem has no 40-byte filter.
+    conn.execute(format!("INSERT INTO notes VALUES (4, '{long_token}')"))
+        .unwrap();
+    let rows = limbo_exec_rows(
+        &conn,
+        &format!("SELECT id FROM notes WHERE fts_match(body, '{long_token}')"),
+    );
+    assert_that!(rows)
+        .column(0)
+        .single_element()
+        .is_equal_to(Cell::from(4));
+
+    let path = tmp_db.path.clone();
+    let io = tmp_db.io.clone();
+    let opts = tmp_db.db_opts;
+    let flags = tmp_db.db_flags;
+    conn.close().unwrap();
+    drop(conn);
+    drop(tmp_db);
+
+    let db = turso_core::Database::open_file_with_flags(
+        io,
+        path.to_str().unwrap(),
+        flags,
+        opts,
+        None,
+        std::sync::Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(
+        limbo_exec_rows(
+            &conn,
+            "SELECT id FROM notes WHERE fts_match(body, 'машиной') ORDER BY id"
+        ),
+        vec![
+            vec![rusqlite::types::Value::Integer(1)],
+            vec![rusqlite::types::Value::Integer(2)],
+        ],
+        "the Russian analyzer must be registered after reopening the database"
+    );
+}
+
 /// A one-character typo in a WITH clause key must be an error, not a
 /// silently different index (issue #8169).
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
