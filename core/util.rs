@@ -570,12 +570,19 @@ pub fn try_capture_parameters_column_agnostic(
 /// equivalent in the context of queries, even if their representations
 /// differ. e.g.: `SUM(x)` and `sum(x)`, `x + y` and `y + x`
 pub fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
-    exprs_match(expr1, expr2, true, None)
+    exprs_match(expr1, expr2, MatchRules::EQUIVALENT)
 }
 
 /// Like [exprs_are_equivalent], but `x + y` and `y + x` are different expressions.
 pub fn exprs_are_equivalent_as_written(expr1: &Expr, expr2: &Expr) -> bool {
-    exprs_match(expr1, expr2, false, None)
+    exprs_match(
+        expr1,
+        expr2,
+        MatchRules {
+            operands_can_swap: false,
+            ..MatchRules::EQUIVALENT
+        },
+    )
 }
 
 /// Like [exprs_are_equivalent], with `schema_expr`, a stored schema
@@ -583,19 +590,66 @@ pub fn exprs_are_equivalent_as_written(expr1: &Expr, expr2: &Expr) -> bool {
 /// it. As SQLite's sqlite3ExprCompare with its iTab parameter, it does not
 /// copy `schema_expr`.
 pub fn schema_expr_is_equivalent(schema_expr: &Expr, table: TableInternalId, expr: &Expr) -> bool {
-    exprs_match(schema_expr, expr, true, Some(table))
+    exprs_match(
+        schema_expr,
+        expr,
+        MatchRules {
+            self_table: Some(table),
+            ..MatchRules::EQUIVALENT
+        },
+    )
 }
 
-/// When `self_table` is set, the columns of SELF_TABLE in `expr1` are columns
-/// of `self_table`, as in `bound_to_table(expr1, self_table)`.
-fn exprs_match(
+/// Like [exprs_are_equivalent], but a comparison other than `IS` and `IS NOT`
+/// with an operand TRUE or FALSE also matches the same comparison with the
+/// integer 1 or 0, so `x = FALSE` matches `x = 0`. The planner uses it to find
+/// the terms of a query that imply the WHERE of a partial index. `columns` are
+/// the columns of the table that both expressions read. When `self_table` is
+/// set, the columns of SELF_TABLE in `expr1` are columns of `self_table`, as in
+/// [schema_expr_is_equivalent].
+pub fn predicate_terms_are_equivalent(
     expr1: &Expr,
     expr2: &Expr,
-    operands_can_swap: bool,
     self_table: Option<TableInternalId>,
+    columns: &[Column],
 ) -> bool {
+    exprs_match(
+        expr1,
+        expr2,
+        MatchRules {
+            self_table,
+            true_false_as_integers: Some(columns),
+            ..MatchRules::EQUIVALENT
+        },
+    )
+}
+
+/// How [exprs_match] compares two expressions.
+#[derive(Clone, Copy)]
+struct MatchRules<'a> {
+    /// The operands of a commutative operator can be in the other order.
+    operands_can_swap: bool,
+    /// When set, the columns of SELF_TABLE in the first expression are columns
+    /// of this table, as in `bound_to_table(expr1, self_table)`.
+    self_table: Option<TableInternalId>,
+    /// When set, TRUE and FALSE as operands of a comparison other than `IS`
+    /// and `IS NOT` match the integers 1 and 0. These are the columns of the
+    /// table that the expressions read (see [true_false_matches_integer]).
+    true_false_as_integers: Option<&'a [Column]>,
+}
+
+impl MatchRules<'_> {
+    /// The rules of [exprs_are_equivalent].
+    const EQUIVALENT: MatchRules<'static> = MatchRules {
+        operands_can_swap: true,
+        self_table: None,
+        true_false_as_integers: None,
+    };
+}
+
+fn exprs_match(expr1: &Expr, expr2: &Expr, rules: MatchRules) -> bool {
     let options_match = |e1: &Option<Box<Expr>>, e2: &Option<Box<Expr>>| match (e1, e2) {
-        (Some(e1), Some(e2)) => exprs_match(e1, e2, operands_can_swap, self_table),
+        (Some(e1), Some(e2)) => exprs_match(e1, e2, rules),
         (None, None) => true,
         _ => false,
     };
@@ -615,15 +669,24 @@ fn exprs_match(
             },
         ) => {
             not1 == not2
-                && exprs_match(lhs1, lhs2, operands_can_swap, self_table)
-                && exprs_match(start1, start2, operands_can_swap, self_table)
-                && exprs_match(end1, end2, operands_can_swap, self_table)
+                && exprs_match(lhs1, lhs2, rules)
+                && exprs_match(start1, start2, rules)
+                && exprs_match(end1, end2, rules)
         }
         (Expr::Binary(lhs1, op1, rhs1), Expr::Binary(lhs2, op2, rhs2)) => {
+            let operands_match = |e1: &Expr, e2: &Expr| {
+                exprs_match(e1, e2, rules)
+                    || rules.true_false_as_integers.is_some_and(|columns| {
+                        op1.is_comparison()
+                            // `x IS FALSE` tests the truth of x, while
+                            // `x IS 0` compares values.
+                            && !matches!(op1, ast::Operator::Is | ast::Operator::IsNot)
+                            && true_false_matches_integer(e1, e2, columns)
+                    })
+            };
             op1 == op2
-                && ((exprs_match(lhs1, lhs2, operands_can_swap, self_table)
-                    && exprs_match(rhs1, rhs2, operands_can_swap, self_table))
-                    || (operands_can_swap
+                && ((operands_match(lhs1, lhs2) && operands_match(rhs1, rhs2))
+                    || (rules.operands_can_swap
                         && op1.is_commutative()
                         // `=` and `<>` compare with the collation of the left
                         // operand first, so a swap can change the result when
@@ -631,8 +694,8 @@ fn exprs_match(
                         && !(matches!(op1, ast::Operator::Equals | ast::Operator::NotEquals)
                             && can_have_collation(lhs1)
                             && can_have_collation(rhs1))
-                        && exprs_match(lhs1, rhs2, operands_can_swap, self_table)
-                        && exprs_match(rhs1, lhs2, operands_can_swap, self_table)))
+                        && operands_match(lhs1, rhs2)
+                        && operands_match(rhs1, lhs2)))
         }
         (
             Expr::Case {
@@ -649,8 +712,7 @@ fn exprs_match(
             options_match(base1, base2)
                 && pairs1.len() == pairs2.len()
                 && pairs1.iter().zip(pairs2).all(|((w1, t1), (w2, t2))| {
-                    exprs_match(w1, w2, operands_can_swap, self_table)
-                        && exprs_match(t1, t2, operands_can_swap, self_table)
+                    exprs_match(w1, w2, rules) && exprs_match(t1, t2, rules)
                 })
                 && options_match(else1, else2)
         }
@@ -664,7 +726,7 @@ fn exprs_match(
                 type_name: type2,
             },
         ) => {
-            exprs_match(expr1, expr2, operands_can_swap, self_table)
+            exprs_match(expr1, expr2, rules)
                 && match (type1, type2) {
                     (Some(t1), Some(t2)) => t1.name.eq_ignore_ascii_case(&t2.name),
                     _ => false,
@@ -672,7 +734,7 @@ fn exprs_match(
         }
         (Expr::Collate(expr1, collation1), Expr::Collate(expr2, collation2)) => {
             // TODO: check correctness of comparing colation as strings
-            exprs_match(expr1, expr2, operands_can_swap, self_table)
+            exprs_match(expr1, expr2, rules)
                 && collation1
                     .as_str()
                     .eq_ignore_ascii_case(collation2.as_str())
@@ -703,7 +765,7 @@ fn exprs_match(
                         && columns1.iter().zip(columns2).all(|(c1, c2)| {
                             c1.order == c2.order
                                 && c1.nulls == c2.nulls
-                                && exprs_match(&c1.expr, &c2.expr, operands_can_swap, self_table)
+                                && exprs_match(&c1.expr, &c2.expr, rules)
                         })
                 };
             name1.as_str().eq_ignore_ascii_case(name2.as_str())
@@ -712,7 +774,7 @@ fn exprs_match(
                 && args1
                     .iter()
                     .zip(args2)
-                    .all(|(a, b)| exprs_match(a, b, operands_can_swap, self_table))
+                    .all(|(a, b)| exprs_match(a, b, rules))
                 && sorted_columns_match(order1, order2)
                 && sorted_columns_match(within1, within2)
                 && options_match(&filter1.filter_clause, &filter2.filter_clause)
@@ -734,16 +796,12 @@ fn exprs_match(
                 && options_match(&filter1.filter_clause, &filter2.filter_clause)
                 && filter1.over_clause == filter2.over_clause
         }
-        (Expr::NotNull(expr1), Expr::NotNull(expr2)) => {
-            exprs_match(expr1, expr2, operands_can_swap, self_table)
-        }
-        (Expr::IsNull(expr1), Expr::IsNull(expr2)) => {
-            exprs_match(expr1, expr2, operands_can_swap, self_table)
-        }
+        (Expr::NotNull(expr1), Expr::NotNull(expr2)) => exprs_match(expr1, expr2, rules),
+        (Expr::IsNull(expr1), Expr::IsNull(expr2)) => exprs_match(expr1, expr2, rules),
         (Expr::Literal(lit1), Expr::Literal(lit2)) => check_literal_equivalency(lit1, lit2),
         (Expr::Id(id1), Expr::Id(id2)) => check_ident_equivalency(id1.as_str(), id2.as_str()),
         (Expr::Unary(op1, expr1), Expr::Unary(op2, expr2)) => {
-            op1 == op2 && exprs_match(expr1, expr2, operands_can_swap, self_table)
+            op1 == op2 && exprs_match(expr1, expr2, rules)
         }
         (Expr::Parameter(val), Expr::Parameter(val2)) => val == val2,
         (Expr::Parenthesized(exprs1), Expr::Parenthesized(exprs2)) => {
@@ -751,15 +809,15 @@ fn exprs_match(
                 && exprs1
                     .iter()
                     .zip(exprs2)
-                    .all(|(e1, e2)| exprs_match(e1, e2, operands_can_swap, self_table))
+                    .all(|(e1, e2)| exprs_match(e1, e2, rules))
         }
         // Two arms, not one, because `self_table` applies only to the first
         // expression.
         (Expr::Parenthesized(exprs1), expr2) => {
-            exprs1.len() == 1 && exprs_match(&exprs1[0], expr2, operands_can_swap, self_table)
+            exprs1.len() == 1 && exprs_match(&exprs1[0], expr2, rules)
         }
         (expr1, Expr::Parenthesized(exprs2)) => {
-            exprs2.len() == 1 && exprs_match(expr1, &exprs2[0], operands_can_swap, self_table)
+            exprs2.len() == 1 && exprs_match(expr1, &exprs2[0], rules)
         }
         (Expr::Qualified(tn1, cn1), Expr::Qualified(tn2, cn2)) => {
             check_ident_equivalency(tn1.as_str(), tn2.as_str())
@@ -783,12 +841,12 @@ fn exprs_match(
             },
         ) => {
             *not1 == *not2
-                && exprs_match(lhs1, lhs2, operands_can_swap, self_table)
+                && exprs_match(lhs1, lhs2, rules)
                 && rhs1.len() == rhs2.len()
                 && rhs1
                     .iter()
                     .zip(rhs2.iter())
-                    .all(|(a, b)| exprs_match(a, b, operands_can_swap, self_table))
+                    .all(|(a, b)| exprs_match(a, b, rules))
         }
         (
             Expr::Column {
@@ -803,7 +861,9 @@ fn exprs_match(
                 table: tbl_2,
                 column: col_2,
             },
-        ) => table_of(*tbl_1, self_table) == *tbl_2 && col_1 == col_2 && db1 == db2 && r1 == r2,
+        ) => {
+            table_of(*tbl_1, rules.self_table) == *tbl_2 && col_1 == col_2 && db1 == db2 && r1 == r2
+        }
         // Planning gives the registers of a subquery to the copies of its
         // expression that it walks. A copy that it does not walk, such as the
         // call in an AggregateOfEnclosingQuery, is still the same subquery.
@@ -824,9 +884,7 @@ fn exprs_match(
             id1 == id2
                 && not_in1 == not_in2
                 && match (lhs1, lhs2) {
-                    (Some(lhs1), Some(lhs2)) => {
-                        exprs_match(lhs1, lhs2, operands_can_swap, self_table)
-                    }
+                    (Some(lhs1), Some(lhs2)) => exprs_match(lhs1, lhs2, rules),
                     (None, None) => true,
                     _ => false,
                 }
@@ -849,8 +907,8 @@ fn exprs_match(
         ) => {
             not1 == not2
                 && op1 == op2
-                && exprs_match(lhs1, lhs2, operands_can_swap, self_table)
-                && exprs_match(rhs1, rhs2, operands_can_swap, self_table)
+                && exprs_match(lhs1, lhs2, rules)
+                && exprs_match(rhs1, rhs2, rules)
                 && options_match(escape1, escape2)
         }
         (
@@ -862,7 +920,7 @@ fn exprs_match(
                 database: db2,
                 table: tbl_2,
             },
-        ) => table_of(*tbl_1, self_table) == *tbl_2 && db1 == db2,
+        ) => table_of(*tbl_1, rules.self_table) == *tbl_2 && db1 == db2,
         (
             Expr::FieldAccess {
                 base: base1,
@@ -874,11 +932,7 @@ fn exprs_match(
                 field: field2,
                 resolved: resolved2,
             },
-        ) => {
-            field1 == field2
-                && resolved1 == resolved2
-                && exprs_match(base1, base2, operands_can_swap, self_table)
-        }
+        ) => field1 == field2 && resolved1 == resolved2 && exprs_match(base1, base2, rules),
         (Expr::Raise(type1, message1), Expr::Raise(type2, message2)) => {
             type1 == type2 && options_match(message1, message2)
         }
@@ -887,7 +941,7 @@ fn exprs_match(
         // function calls of Array and Subscript.
         _ => {
             crate::turso_assert!(
-                self_table.is_none()
+                rules.self_table.is_none()
                     || !matches!(
                         expr1,
                         Expr::Exists(_)
@@ -901,6 +955,40 @@ fn exprs_match(
             );
             expr1 == expr2
         }
+    }
+}
+
+/// Returns true when one expression is TRUE or FALSE and the other is the
+/// numeric literal 1 or 0 with the same value. Parentheses around the literals
+/// are ignored. `columns` are the columns of the table that the expressions
+/// read: SQLite resolves `true` and `false` to a column of that name when the
+/// table has one, so in an index WHERE that SQLite wrote, `x = false` can
+/// compare x with a column. Turso's parser always makes them literals.
+fn true_false_matches_integer(expr1: &Expr, expr2: &Expr, columns: &[Column]) -> bool {
+    fn literal(expr: &Expr) -> Option<&Literal> {
+        match expr {
+            Expr::Literal(literal) => Some(literal),
+            Expr::Parenthesized(exprs) if exprs.len() == 1 => literal(&exprs[0]),
+            _ => None,
+        }
+    }
+    let names_no_column = |name: &str| {
+        !columns.iter().any(|c| {
+            c.name
+                .as_ref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
+    };
+    match (literal(expr1), literal(expr2)) {
+        (Some(Literal::True), Some(Literal::Numeric(n)))
+        | (Some(Literal::Numeric(n)), Some(Literal::True)) => {
+            cmp_numeric_strings(n, "1") && names_no_column("true")
+        }
+        (Some(Literal::False), Some(Literal::Numeric(n)))
+        | (Some(Literal::Numeric(n)), Some(Literal::False)) => {
+            cmp_numeric_strings(n, "0") && names_no_column("false")
+        }
+        _ => false,
     }
 }
 

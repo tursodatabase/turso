@@ -18,7 +18,7 @@ use crate::{
             StorageClassMask,
         },
         expr_context::{ExprContext, TableMetadata},
-        expression_index::{index_expression_position, schema_expr_is, single_table_column_usage},
+        expression_index::{index_expression_position, single_table_column_usage},
         optimizer::{
             constraints::{BinaryExprSide, SeekRangeConstraint},
             AvailableIndexes,
@@ -27,7 +27,7 @@ use crate::{
     },
     types::KeyInfo,
     types::SeekOp,
-    util::exprs_are_equivalent,
+    util::{exprs_are_equivalent, predicate_terms_are_equivalent},
     vdbe::{
         affinity::{self, Affinity},
         builder::{CursorKey, CursorType, ProgramBuilder, Subroutine},
@@ -2198,7 +2198,16 @@ impl TableReferences {
             .map(|index| index.name.as_str().to_string())
             .collect();
         let where_clause_indexes = indexes()
-            .filter(|index| schema_expr_is(index.bound_where_clause(), expr, table_ref))
+            .filter(|index| {
+                index.bound_where_clause().is_some_and(|where_clause| {
+                    predicate_terms_are_equivalent(
+                        where_clause,
+                        expr,
+                        Some(table_ref.internal_id),
+                        table_ref.columns(),
+                    )
+                })
+            })
             .map(|index| index.name.as_str().to_string())
             .collect();
         if let Some(table_ref_mut) = self.find_joined_table_by_internal_id_mut(table_id) {
