@@ -321,9 +321,10 @@ pub trait Dialect: Send + Sync + 'static {
     }
 
     /// Whether `DROP TYPE` and `DROP DOMAIN` find a built-in type by its name,
-    /// to refuse dropping it. SQLite's custom types do. The PostgreSQL frontend
-    /// refuses each built-in type of PostgreSQL before the engine sees the
-    /// statement, so a built-in name that still reaches the engine, such as
+    /// to refuse dropping it. A dialect that registers built-in types through
+    /// `schema_builder` does. The PostgreSQL frontend refuses each built-in
+    /// type of PostgreSQL before the engine sees the statement, so a built-in
+    /// name that still reaches the engine, such as
     /// `bigint` or `public.int4`, is one PostgreSQL has no type by.
     fn drop_type_finds_builtin_types(&self) -> bool {
         true

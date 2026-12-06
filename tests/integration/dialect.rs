@@ -2505,3 +2505,27 @@ impl Type for Loud {
         Order::Stored
     }
 }
+
+/// A dialect with custom types keeps refusing to drop one of its built-in
+/// types by default (`Dialect::drop_type_finds_builtin_types`), with
+/// IF EXISTS too.
+#[test]
+fn dialect_refuses_to_drop_a_builtin_type_by_default() {
+    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect))
+        .db_opts(DatabaseOpts::new().with_custom_types(true));
+    let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    for sql in ["DROP TYPE loud", "DROP TYPE IF EXISTS loud"] {
+        let error = conn
+            .execute(sql)
+            .err()
+            .map(|error| error.to_string())
+            .expect("a built-in type is not dropped");
+        assert!(
+            error.contains("cannot drop built-in type: loud"),
+            "{sql}: {error}"
+        );
+    }
+}
