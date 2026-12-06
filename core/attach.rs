@@ -67,7 +67,7 @@ pub fn translate_attach(
         Expr::Id(id) => {
             // For ATTACH, identifiers should be treated as filename strings
             program.emit_insn(Insn::String8 {
-                value: normalize_ident(id.as_str()),
+                value: id.as_str().to_string(),
                 dest: arg_reg,
             });
         }
