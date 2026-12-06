@@ -477,6 +477,45 @@ expect @tursopg {
     c_pid_fkey|t|2|1
 }
 
+# FK without parent columns: confkey holds the parent primary key columns
+@compat-gap "syntax:catalog"
+test fk-without-parent-columns-confkey-is-parent-primary-key {
+    CREATE TABLE p1 (a int, id int PRIMARY KEY);
+    CREATE TABLE c1 (r int REFERENCES p1);
+    CREATE TABLE p2 (x int, a int, b int, PRIMARY KEY (b, a));
+    CREATE TABLE c2 (r int, s int, FOREIGN KEY (r, s) REFERENCES p2);
+    SELECT conname, conkey::text, confkey::text, pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f' ORDER BY conname;
+}
+expect {
+    c1_r_fkey|{1}|{2}|FOREIGN KEY (r) REFERENCES p1(id)
+    c2_r_s_fkey|{1,2}|{3,2}|FOREIGN KEY (r, s) REFERENCES p2(b, a)
+}
+expect @tursopg {
+    c1_r_fkey|1|2|FOREIGN KEY (r) REFERENCES p1(id)
+    c2_r_s_fkey|1 2|3 2|FOREIGN KEY (r, s) REFERENCES p2(b, a)
+}
+
+# CHECK conkey lists every column that the CHECK expression uses
+@compat-gap "syntax:catalog"
+test check-conkey-is-columns-of-expression {
+    CREATE TABLE t (a int, b int CHECK (b > a), CHECK (a > 0 AND a < 10), c int CHECK (c > 0), CHECK (1 > 0), CONSTRAINT t_bc CHECK (t.c > b + a));
+    SELECT conname, conkey::text FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'c' ORDER BY conname;
+}
+expect {
+    t_a_check|{1}
+    t_bc|{3,2,1}
+    t_c_check|{3}
+    t_check|{2,1}
+    t_check1|
+}
+expect @tursopg {
+    t_a_check|1
+    t_bc|3 2 1
+    t_c_check|3
+    t_check|2 1
+    t_check1|
+}
+
 # E-40: COMMENT ON TABLE + obj_description
 test comment-on-table-obj-description {
     CREATE TABLE t (id int);
