@@ -777,10 +777,11 @@ fn table_column_type(table: &Table, column: &Column, env: &TypeEnv) -> ExprType 
         });
     if declared {
         if let Some(type_def) = schema.get_type_def_unchecked(&column.ty_str) {
-            return ExprType::Custom {
+            let declared_type = ExprType::Custom {
                 type_def: Arc::clone(type_def),
                 params: column.ty_params.clone(),
             };
+            return ExprType::array(declared_type, column.array_dimensions());
         }
     }
     column_type(column, table.is_strict(), schema)
