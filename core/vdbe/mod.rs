@@ -1710,7 +1710,15 @@ impl ProgramState {
         if self.mv_store(connection).is_some() {
             // MVCC keeps one tx id on the connection. A writer waits for
             // sibling readers, and a reader waits for sibling readers/writers.
-            return self.auto_txn_cleanup == TxnCleanup::RollbackTxn
+            // The last active statement also ends an attached MVCC
+            // transaction that is open in autocommit mode, like the rule for
+            // attached pagers below. A statement can leave one open: when the
+            // begin on the main database fails, the begin on the attached
+            // database has already run, and a sibling statement that is still
+            // active keeps the abort from ending the transaction.
+            let ends_txn = self.auto_txn_cleanup == TxnCleanup::RollbackTxn
+                || (connection.get_auto_commit() && connection.next_attached_mv_tx().is_some());
+            return ends_txn
                 && connection.n_active_root_statements.load(Ordering::SeqCst)
                     == i32::from(self_counted)
                 && (self.is_active_write || active_writers == 0);

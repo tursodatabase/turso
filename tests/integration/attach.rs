@@ -1368,3 +1368,105 @@ fn test_database_full_on_attached_db_rolls_back_only_the_statement() -> anyhow::
     }
     Ok(())
 }
+
+/// An autocommit INSERT into an attached MVCC database begins the transaction
+/// on the attached database before the one on the main database. When the
+/// begin on the main database fails with Busy, the abort must also roll back
+/// the transaction on the attached database.
+#[test]
+fn test_busy_insert_into_attached_mvcc_db_rolls_back_attached_tx() -> anyhow::Result<()> {
+    busy_insert_into_attached_mvcc_db(false)
+}
+
+/// As above, but first a SELECT on the attached database of the same
+/// connection fails with Busy, and the application keeps it. The abort of the
+/// INSERT cannot end the transaction while the SELECT is active. The SELECT is
+/// then the last active statement, and must end the transaction when it is
+/// dropped.
+#[test]
+fn test_busy_insert_next_to_pending_select_rolls_back_attached_mvcc_tx() -> anyhow::Result<()> {
+    busy_insert_into_attached_mvcc_db(true)
+}
+
+/// Runs an INSERT into an attached MVCC database while a DDL statement on the
+/// main database makes the begin on the main database fail with Busy. With
+/// `pending_select`, a SELECT on the attached database fails with Busy first
+/// and stays alive until after the INSERT.
+fn busy_insert_into_attached_mvcc_db(pending_select: bool) -> anyhow::Result<()> {
+    use crate::queued_io::QueuedIo;
+    use rusqlite::types::Value;
+    use turso_core::{LimboError, OpenOptions, PlatformIO, StepResult};
+
+    let opts = || {
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(DatabaseOpts::new().with_mvcc(true).with_attach(true))
+    };
+    let dir = TempDir::new()?;
+    let io = Arc::new(QueuedIo::new_with_io(Arc::new(PlatformIO::new()?)));
+    let main_path = dir.path().join("main.db");
+    let main_path = main_path.to_str().context("non-UTF-8 temp path")?;
+    let aux_path = dir.path().join("aux.db");
+    let aux_path = aux_path.to_str().context("non-UTF-8 temp path")?;
+    let connect = |db: &Arc<Database>| db.connect(ConnectOpts::new(SessionRole::Superuser));
+
+    let db = Database::open(io.clone(), main_path, opts())?;
+    let owner = connect(&db)?;
+    owner.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?;
+    for i in 0..100 {
+        owner.execute(format!("INSERT INTO t VALUES ({i}, 'z')"))?;
+    }
+    {
+        let aux = Database::open(io.clone(), aux_path, opts())?;
+        let conn = connect(&aux)?;
+        conn.execute("CREATE TABLE at(id INTEGER PRIMARY KEY, v TEXT)")?;
+        conn.close()?;
+    }
+    let y = connect(&db)?;
+    y.execute(format!("ATTACH '{aux_path}' AS aux"))?;
+    let z = connect(&db)?;
+    z.execute(format!("ATTACH '{aux_path}' AS aux"))?;
+
+    // A DDL statement on the main database waits for I/O on another
+    // connection, so the begin on the main database fails with Busy.
+    let d = connect(&db)?;
+    let mut ddl = d.prepare("CREATE INDEX ix ON t(v)")?;
+    assert!(matches!(ddl.step()?, StepResult::IO));
+    let select = if pending_select {
+        let mut select = y.prepare("SELECT id FROM aux.at")?;
+        let res = select.step();
+        assert!(
+            matches!(res, Ok(StepResult::Busy) | Err(LimboError::Busy)),
+            "the SELECT must fail while the DDL runs: {res:?}"
+        );
+        Some(select)
+    } else {
+        None
+    };
+    let err = y
+        .execute("INSERT INTO aux.at VALUES (1, 'a')")
+        .expect_err("the INSERT must fail while the DDL runs");
+    assert!(matches!(err, LimboError::Busy), "{err:?}");
+    drop(select);
+    loop {
+        match ddl.step()? {
+            StepResult::IO => {
+                io.step_one()?;
+            }
+            StepResult::Done => break,
+            _ => {}
+        }
+    }
+    drop(ddl);
+
+    // The failed INSERT left no transaction open on the attached database,
+    // and its connection can still write to the main database.
+    y.execute("DETACH aux")?;
+    y.execute("INSERT INTO t VALUES (100, 'y')")?;
+    z.execute("INSERT INTO aux.at VALUES (5, 'b')")?;
+    let rows = limbo_exec_rows(&z, "SELECT id, v FROM aux.at");
+    assert_eq!(
+        rows,
+        vec![vec![Value::Integer(5), Value::Text("b".to_string())]]
+    );
+    Ok(())
+}
