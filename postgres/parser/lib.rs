@@ -190,7 +190,7 @@ fn restore_stored_relation_names(
         // name. Applying its identifier limit again can sever table/index and
         // foreign-key references when loading a schema.
         if relation.schemaname.is_empty()
-            && relation.relname.starts_with("__turso_ns")
+            && names::is_mangled_name(&relation.relname)
             && relation.location >= 0
         {
             let start = relation.location as usize;

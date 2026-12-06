@@ -8,7 +8,7 @@ use crate::functions::{
 };
 use crate::names::{
     extract_key_columns, is_default_schema, is_pg_catalog, object_name, schema_qualifier,
-    unqualified_name,
+    strip_mangled_prefix, unqualified_name,
 };
 use crate::policy_condition::written_condition;
 use crate::sqlstate::{
@@ -7071,7 +7071,7 @@ fn serial_sequence_namespace(tbl_name: &ast::QualifiedName) -> String {
 /// stored text of a CREATE TABLE names it so; a constraint is named after
 /// the bare name, as PostgreSQL names it. See docs/internals/namespaces.md.
 fn bare_table_name(name: &str) -> &str {
-    let Some(rest) = name.strip_prefix("__turso_ns") else {
+    let Some(rest) = strip_mangled_prefix(name) else {
         return name;
     };
     let digits = rest

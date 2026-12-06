@@ -53,6 +53,17 @@ pub(crate) fn unqualified_name(
     }
 }
 
+/// What the name of an object of a namespace starts with in stored text.
+const MANGLED_NAME_PREFIX: &str = "__turso_ns";
+
+pub(crate) fn is_mangled_name(name: &str) -> bool {
+    name.starts_with(MANGLED_NAME_PREFIX)
+}
+
+pub(crate) fn strip_mangled_prefix(name: &str) -> Option<&str> {
+    name.strip_prefix(MANGLED_NAME_PREFIX)
+}
+
 pub(crate) fn is_pg_catalog(schema: &str) -> bool {
     schema == "pg_catalog"
 }
