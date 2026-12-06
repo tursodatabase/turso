@@ -4810,6 +4810,7 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// write-out phase, cleared on completion/error. Commits racing `should_checkpoint()`
     /// contend on it; only one wins. Needed because the lock no longer guards the start
     /// of the checkpoint (it's acquired after the pager-write phase, not before).
+    /// VACUUM also sets it while it holds the vacuum gate.
     checkpoint_in_progress: AtomicBool,
     pub checkpoint_dirty_table_keys: SkipMap<RowID, AtomicU64, BasicComparator, A>,
     pub checkpoint_dirty_index_keys: SkipMap<RowID, AtomicU64, BasicComparator, A>,
@@ -5246,6 +5247,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         if !self.blocking_checkpoint_lock.write() {
             return Err(LimboError::Busy);
         }
+        // A passive checkpoint does not hold the lock while it collects rows. It keeps the
+        // table ids it read before, and VACUUM changes them. Claim the flag that a passive
+        // checkpoint claims when it starts, so that only one of them runs.
+        if self
+            .checkpoint_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.blocking_checkpoint_lock.unlock();
+            return Err(LimboError::Busy);
+        }
         turso_assert!(
             self.txs.is_empty(),
             "MVCC vacuum gate acquired while transactions are still active"
@@ -5255,6 +5267,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     /// Release the MVCC stop-the-world gate acquired by `try_begin_vacuum_gate`.
     pub(crate) fn release_vacuum_gate(&self) {
+        self.checkpoint_in_progress.store(false, Ordering::Release);
         self.blocking_checkpoint_lock.unlock();
     }
 

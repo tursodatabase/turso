@@ -243,6 +243,7 @@ pub enum CheckpointYieldPoint {
     BeforePagerCommit,
     BeforePublishWindow,
     BeforeCollectTableRows,
+    BeforePrepareCheckpoint,
 }
 
 #[cfg(any(test, injected_yields))]
@@ -854,6 +855,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     }
 
     fn refresh_schema_metadata(&mut self) {
+        // Use the shared schema, not the per-connection cache, which may be stale: the
+        // checkpoint writes into the pager of this database, so the schema must match it.
         let schema = self.connection.clone_shared_schema(self.database_id);
         self.index_id_to_index = schema
             .all_indexes()
@@ -866,6 +869,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 )
             })
             .collect();
+        self.refresh_mvcc_meta_table(&schema);
+    }
+
+    fn refresh_mvcc_meta_table(&mut self, schema: &Schema) {
         self.mvcc_meta_table = schema
             .get_btree_table(NamespaceId::ROOT, MVCC_META_TABLE_NAME)
             .map(|table| {
@@ -906,40 +913,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         };
         let checkpoint_lock = mvstore.blocking_checkpoint_lock.clone();
         let database = connection.get_source_database(database_id);
-        // Use the shared DB schema (not the per-connection cache, which may be
-        // stale) for the database whose pager we're checkpointing. Unlike WAL
-        // mode, MVCC checkpoint writes from the mv store back to the pager —
-        // so the schema must match the pager being checkpointed.
-        let schema = connection.clone_shared_schema(database_id);
-        let index_id_to_index = if mvstore.uses_passive_checkpoint() {
-            HashMap::default()
-        } else {
-            schema
-                .all_indexes()
-                .filter(|index| index.is_btree_backed())
-                .map(|index| {
-                    turso_assert!(index.root_page != 0, "index root_page must be non-zero");
-                    (
-                        mvstore.get_table_id_from_root_page(index.root_page),
-                        index.clone(),
-                    )
-                })
-                .collect()
-        };
-
-        let mvcc_meta_table = schema
-            .get_btree_table(NamespaceId::ROOT, MVCC_META_TABLE_NAME)
-            .map(|table| {
-                turso_assert!(
-                    table.root_page != 0,
-                    "mvcc meta table root_page must be non-zero"
-                );
-                (
-                    mvstore.get_table_id_from_root_page(table.root_page),
-                    table.columns().len(),
-                )
-            });
-        let durable_mvcc_metadata = !database.is_in_memory_db() && mvcc_meta_table.is_some();
         let durable_tx_max = mvstore.durable_txid_max.load(Ordering::SeqCst);
         let durable_txid_max_old = NonZeroU64::new(durable_tx_max);
         #[cfg(any(test, injected_yields))]
@@ -969,13 +942,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             destroyed_tables: HashSet::default(),
             destroyed_indexes: HashSet::default(),
             index_write_set: crate::alloc::vec![],
-            index_id_to_index,
+            // Set when the checkpoint starts, from the schema at that time: VACUUM can
+            // change the table id of each table before the first step.
+            index_id_to_index: HashMap::default(),
             checkpoint_result: None,
             update_transaction_state,
             sync_mode,
             mode,
-            mvcc_meta_table,
-            durable_mvcc_metadata,
+            // Set when the checkpoint starts, as `index_id_to_index` is.
+            mvcc_meta_table: None,
+            durable_mvcc_metadata: false,
             staged_checkpoint_header: None,
             header_staged_for_commit: false,
             pager_commit_done: false,
@@ -2448,6 +2424,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     fn step_inner(&mut self, _context: &()) -> Result<TransitionResult<CheckpointResult>> {
         match &self.state {
             CheckpointState::PrepareCheckpoint => {
+                inject_transition_yield!(self, CheckpointYieldPoint::BeforePrepareCheckpoint);
                 let passive = self.mvstore.uses_passive_checkpoint();
                 if passive {
                     // The passive checkpoint acquires the blocking lock only after
@@ -2483,8 +2460,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     self.snapshot_ts = self.mvstore.checkpoint_snapshot_ts();
                     self.full_scan_generation = self.mvstore.checkpoint_full_scan_generation();
                     // Checkpoint state machines can be created before they are run.
-                    // Resample after serializing so already-durable index deletes are not replayed.
+                    // Resample after serializing so already-durable index deletes are not replayed,
+                    // and so the metadata row goes into the meta table after a VACUUM moved it.
                     self.refresh_checkpoint_bounds();
+                    let schema = self.connection.clone_shared_schema(self.database_id);
+                    self.refresh_mvcc_meta_table(&schema);
                     self.state = CheckpointState::BuildLocalSchemaView;
                 } else {
                     self.state = CheckpointState::AcquireLock;
