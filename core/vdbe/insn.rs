@@ -2063,6 +2063,14 @@ pub enum Insn {
         index: NonZero<usize>,
         dest: usize,
     },
+    /// Move the value of register `src` into parameter `index` of a
+    /// subprogram: the register of its caller that [Insn::Param] reads.
+    /// Register `src` holds NULL after the move. A BEFORE trigger sets a
+    /// column of NEW with this opcode.
+    SetParam {
+        index: NonZero<usize>,
+        src: usize,
+    },
     /// If either register is null put null else put 0
     ZeroOrNull {
         /// Source register (P1).
@@ -2661,6 +2669,7 @@ impl InsnVariants {
             InsnVariants::AddImm => execute::op_add_imm,
             InsnVariants::Variable => execute::op_variable,
             InsnVariants::Param => execute::op_param,
+            InsnVariants::SetParam => execute::op_set_param,
             InsnVariants::ZeroOrNull => execute::op_zero_or_null,
             InsnVariants::Not => execute::op_not,
             InsnVariants::IsTrue => execute::op_is_true,
