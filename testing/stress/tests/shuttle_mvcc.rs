@@ -836,6 +836,93 @@ async fn begin_publish_window_gc_scenario(num_readers: usize, rounds: i64) {
 }
 
 #[test]
+fn shuttle_test_create_table_during_passive_checkpoint() {
+    let scheduler = RandomScheduler::new(100);
+    let runner = shuttle::Runner::new(scheduler, shuttle_config());
+    runner.run(|| shuttle::future::block_on(create_table_during_passive_checkpoint_scenario(2, 3)));
+}
+
+/// CREATE TABLE during a passive checkpoint.
+///
+/// A passive checkpoint stages the page-1 header and then publishes it with no lock
+/// against commits. A CREATE TABLE that commits between the two steps increments the
+/// schema cookie. The publish must keep the new cookie. If it moves the cookie back,
+/// each later write fails with "Database schema changed", also after reprepare.
+///
+/// The test runs one checkpoint only: the next checkpoint stages the cookie from the
+/// schema again and hides the bug. The writes after the join must all succeed.
+async fn create_table_during_passive_checkpoint_scenario(
+    num_creators: usize,
+    tables_per_creator: usize,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Builder::new_local(dir.path().join("test.db").to_str().unwrap())
+        .experimental_mvcc_passive_checkpoint(true)
+        .build()
+        .await
+        .unwrap();
+    let setup = db.connect().unwrap();
+    let mut rows = setup
+        .query("PRAGMA journal_mode = 'experimental_mvcc'", ())
+        .await
+        .unwrap();
+    while let Ok(Some(_)) = rows.next().await {}
+    drop(rows);
+    setup
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1", ())
+        .await
+        .unwrap();
+    // Rows in the log, so that the checkpoint has work also when it runs first.
+    setup
+        .execute_batch("CREATE TABLE seed(x); INSERT INTO seed VALUES (1);")
+        .await
+        .unwrap();
+
+    let checkpointer = {
+        let conn = db.connect().unwrap();
+        turso_stress::future::spawn(async move {
+            let _ = conn.execute("PRAGMA wal_checkpoint(PASSIVE)", ()).await;
+        })
+    };
+
+    let mut creators = Vec::new();
+    for creator in 0..num_creators {
+        let conn = db.connect().unwrap();
+        creators.push(turso_stress::future::spawn(async move {
+            let mut created = Vec::new();
+            for i in 0..tables_per_creator {
+                let name = format!("t_{creator}_{i}");
+                if conn
+                    .execute(&format!("CREATE TABLE {name}(x)"), ())
+                    .await
+                    .is_ok()
+                {
+                    created.push(name);
+                }
+            }
+            created
+        }));
+    }
+
+    let mut tables = vec!["seed".to_string()];
+    for creator in creators {
+        tables.extend(creator.await.unwrap());
+    }
+    checkpointer.await.unwrap();
+
+    let conn = db.connect().unwrap();
+    for name in &tables {
+        conn.execute(&format!("INSERT INTO {name} VALUES (2)"), ())
+            .await
+            .unwrap_or_else(|e| panic!("INSERT INTO {name} after the checkpoint: {e}"));
+    }
+    conn.execute("CREATE TABLE t_after(x)", ())
+        .await
+        .unwrap_or_else(|e| panic!("CREATE TABLE after the checkpoint: {e}"));
+    assert_eq!(query_string(&conn, "PRAGMA integrity_check").await, "ok");
+}
+
+#[test]
 fn shuttle_test_index_scan_after_concurrent_delete_rollback() {
     let scheduler = RunUntilYieldScheduler::default();
     let runner = shuttle::Runner::new(scheduler, shuttle_config());
