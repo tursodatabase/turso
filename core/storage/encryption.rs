@@ -170,26 +170,6 @@ impl Drop for EncryptionKey {
     }
 }
 
-/// Reads the cipher from the first bytes of a database file without a key.
-/// Returns `None` when the bytes do not start with the Turso prefix, and
-/// `NotADB` when they start with it but are not a header that this version
-/// writes. A Turso header is not authenticated before a key decrypts page 1,
-/// so the caller must not do anything that cannot be undone because of it.
-pub(crate) fn cipher_of_turso_header(header: &[u8]) -> Option<Result<CipherMode>> {
-    if !header.starts_with(TURSO_HEADER_PREFIX) {
-        return None;
-    }
-    let valid = header.len() >= TURSO_HEADER_SIZE
-        && header[VERSION_OFFSET] == TURSO_VERSION
-        && header[CIPHER_OFFSET + 1..TURSO_HEADER_SIZE]
-            .iter()
-            .all(|&byte| byte == 0);
-    if !valid {
-        return Some(Err(LimboError::NotADB));
-    }
-    Some(CipherMode::from_cipher_id(header[CIPHER_OFFSET]).map_err(|_| LimboError::NotADB))
-}
-
 /// A value that `PRAGMA cipher` or `PRAGMA hexkey` assigns.
 #[derive(Debug, Clone)]
 pub enum EncryptionSetting {
@@ -1088,6 +1068,26 @@ impl EncryptionContext {
             "encryption is not enabled, cannot decrypt page. enable via passing `--features encryption`".into(),
         ))
     }
+}
+
+/// Reads the cipher from the first bytes of a database file without a key.
+/// Returns `None` when the bytes do not start with the Turso prefix, and
+/// `NotADB` when they start with it but are not a header that this version
+/// writes. A Turso header is not authenticated before a key decrypts page 1,
+/// so the caller must not do anything that cannot be undone because of it.
+pub(crate) fn cipher_of_turso_header(header: &[u8]) -> Option<Result<CipherMode>> {
+    if !header.starts_with(TURSO_HEADER_PREFIX) {
+        return None;
+    }
+    let valid = header.len() >= TURSO_HEADER_SIZE
+        && header[VERSION_OFFSET] == TURSO_VERSION
+        && header[CIPHER_OFFSET + 1..TURSO_HEADER_SIZE]
+            .iter()
+            .all(|&byte| byte == 0);
+    if !valid {
+        return Some(Err(LimboError::NotADB));
+    }
+    Some(CipherMode::from_cipher_id(header[CIPHER_OFFSET]).map_err(|_| LimboError::NotADB))
 }
 
 fn generate_secure_nonce<const N: usize>() -> [u8; N] {
