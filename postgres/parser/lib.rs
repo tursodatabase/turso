@@ -796,6 +796,32 @@ fn identity_constraint_end(sql: &str, location: usize) -> Result<usize, ParseErr
     Ok(end)
 }
 
+/// The offset of the name that `CREATE TYPE`, `CREATE DOMAIN` or `ALTER TYPE`
+/// makes or changes: the token after the two first words of `sql`.
+pub(crate) fn type_statement_target_location(sql: &str) -> Option<usize> {
+    use pg_query::protobuf::Token;
+
+    let scan = pg_query::scan(sql).ok()?;
+    let mut tokens = scan.tokens.iter().filter(|token| {
+        token.token != Token::CComment as i32 && token.token != Token::SqlComment as i32
+    });
+    let first = tokens.next()?.token;
+    let second = tokens.next()?.token;
+    let makes_or_changes = first == Token::Create as i32 || first == Token::Alter as i32;
+    let is_type = second == Token::TypeP as i32 || second == Token::DomainP as i32;
+    (makes_or_changes && is_type)
+        .then(|| tokens.next().map(|token| token.start as usize))
+        .flatten()
+}
+
+/// The identifier at byte offset `location` of `sql`, read whole: the name
+/// that pg_query cut at its identifier limit.
+pub(crate) fn name_at_location(sql: &str, location: usize) -> Option<String> {
+    let end = qualified_name_end(sql, location).ok()?;
+    sql.get(location..end)
+        .map(|text| turso_ast::Name::from_string(text).as_str().to_string())
+}
+
 /// The byte offset just past the name that starts at byte offset
 /// `location` of `sql`, with the schema that may be in front of it.
 fn qualified_name_end(sql: &str, location: usize) -> Result<usize, ParseError> {

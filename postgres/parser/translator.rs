@@ -6206,8 +6206,11 @@ impl PostgreSQLTranslator {
         use pg_query::protobuf::node::Node;
         use pg_query::protobuf::ConstrType;
 
-        let domain_name =
-            self.type_target_name(&domain.domainname, None, TypeResolution::Created)?;
+        let domain_name = self.type_target_name(
+            &domain.domainname,
+            self.statement_target_location(),
+            TypeResolution::Created,
+        )?;
 
         // Extract base type from type_name and map PG type names to Turso names
         let type_name_node = domain
@@ -8037,8 +8040,11 @@ impl PostgreSQLTranslator {
     ) -> Result<ast::Stmt, ParseError> {
         use pg_query::protobuf::node::Node;
 
-        let type_name =
-            self.type_target_name(&enum_stmt.type_name, None, TypeResolution::Created)?;
+        let type_name = self.type_target_name(
+            &enum_stmt.type_name,
+            self.statement_target_location(),
+            TypeResolution::Created,
+        )?;
 
         // check_enum_labels checks the labels once the type's name is known to be
         // free, as PostgreSQL does.
@@ -8108,7 +8114,11 @@ impl PostgreSQLTranslator {
         &self,
         alter: &pg_query::protobuf::AlterEnumStmt,
     ) -> Result<ast::Stmt, ParseError> {
-        let type_name = self.type_target_name(&alter.type_name, None, TypeResolution::Existing)?;
+        let type_name = self.type_target_name(
+            &alter.type_name,
+            self.statement_target_location(),
+            TypeResolution::Existing,
+        )?;
         let check_label = |label: &str| {
             if label.len() > MAX_IDENTIFIER_BYTES {
                 return Err(ParseError::sqlstate(

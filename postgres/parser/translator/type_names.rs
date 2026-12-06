@@ -1,7 +1,9 @@
 //! How the translator reads the name of a type.
 
 use super::{check_array_dimensions, PostgreSQLTranslator};
-use crate::names::{extract_key_columns, is_default_schema, is_pg_catalog, object_name};
+use crate::names::{
+    extract_key_columns, is_default_schema, is_mangled_name, is_pg_catalog, object_name,
+};
 use crate::ParseError;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -26,6 +28,8 @@ type TypeResolver =
 pub(super) struct TypeNaming {
     resolver: Option<TypeResolver>,
     splices: RefCell<BTreeMap<usize, String>>,
+    written_keys: RefCell<BTreeMap<usize, String>>,
+    source: Option<String>,
 }
 
 /// A type name that the statement wrote, read once.
@@ -60,9 +64,21 @@ impl PostgreSQLTranslator {
         self
     }
 
+    /// Reads the names of types from `sql`, so that a long key is read whole.
+    pub fn with_source_text(mut self, sql: &str) -> Self {
+        self.type_naming.source = Some(sql.to_string());
+        self
+    }
+
     /// The byte offsets of the replaced names with their keys, last first.
     pub fn type_name_splices(&self) -> Vec<(usize, String)> {
         last_first(&self.type_naming.splices)
+    }
+
+    /// The byte offsets of the keys that the text of the statement has, with
+    /// the keys, last first.
+    pub fn written_type_keys(&self) -> Vec<(usize, String)> {
+        last_first(&self.type_naming.written_keys)
     }
 
     pub(super) fn read_type_name(
@@ -75,6 +91,8 @@ impl PostgreSQLTranslator {
             Some(key) => key,
             None => {
                 let name = object_name(&type_name.names, is_default_schema, "type")?;
+                let name = self.whole_key(name, location);
+                self.note_written_key(&name, location);
                 check_type_is_supported(&name, dimensions)?;
                 name
             }
@@ -96,6 +114,12 @@ impl PostgreSQLTranslator {
         Ok(self.read_type_name(type_name)?.sql_name())
     }
 
+    /// The offset of the name of the type that CREATE TYPE, CREATE DOMAIN or
+    /// ALTER TYPE makes or changes.
+    pub(super) fn statement_target_location(&self) -> Option<usize> {
+        crate::type_statement_target_location(self.type_naming.source.as_ref()?)
+    }
+
     /// The name of a type that a statement makes, changes or drops.
     pub(super) fn type_target_name(
         &self,
@@ -105,7 +129,10 @@ impl PostgreSQLTranslator {
     ) -> Result<String, ParseError> {
         match self.resolve(names, location, resolution)? {
             Some(key) => Ok(key),
-            None => object_name(names, is_default_schema, "type"),
+            None => {
+                let name = object_name(names, is_default_schema, "type")?;
+                Ok(self.whole_key(name, location))
+            }
         }
     }
 
@@ -135,6 +162,25 @@ impl PostgreSQLTranslator {
                 .insert(location, key.clone());
         }
         Ok(key)
+    }
+
+    fn note_written_key(&self, name: &str, location: Option<usize>) {
+        if let (true, Some(location)) = (is_mangled_name(name), location) {
+            self.type_naming
+                .written_keys
+                .borrow_mut()
+                .insert(location, name.to_string());
+        }
+    }
+
+    /// `name` read whole from the text when pg_query cut it.
+    fn whole_key(&self, name: String, location: Option<usize>) -> String {
+        match (&self.type_naming.source, location) {
+            (Some(source), Some(location)) if is_mangled_name(&name) => {
+                crate::name_at_location(source, location).unwrap_or(name)
+            }
+            _ => name,
+        }
     }
 }
 
@@ -262,13 +308,18 @@ pub(super) fn check_type_is_supported(
 mod tests {
     use super::*;
 
+    const LONG_NAME: &str = "a_type_whose_name_has_sixty_two_characters_in_total_aaaaaaaa";
+
     fn resolver_of_s_color(
         schema: Option<&str>,
         name: &str,
-        _: TypeResolution,
+        resolution: TypeResolution,
     ) -> Result<Option<String>, ParseError> {
         Ok(match (schema, name) {
             (None | Some("s"), "color") => Some("__turso_ns2_color".to_string()),
+            (Some("s"), LONG_NAME) if resolution == TypeResolution::Created => {
+                Some(format!("__turso_ns2_{LONG_NAME}"))
+            }
             _ => None,
         })
     }
@@ -278,6 +329,7 @@ mod tests {
         translator: PostgreSQLTranslator,
     ) -> (ast::Stmt, Vec<(usize, String)>) {
         let parsed = crate::parse(sql).unwrap();
+        let translator = translator.with_source_text(sql);
         let stmt = translator.translate(&parsed).unwrap();
         (stmt, translator.type_name_splices())
     }
@@ -331,6 +383,58 @@ mod tests {
         let (_, splices) = translate_with(sql, translator);
         assert_eq!(splices.len(), 2);
         assert!(splices.iter().all(|(_, key)| key == "__turso_ns2_color"));
+    }
+
+    #[test]
+    fn the_name_that_create_type_makes_is_spliced_with_its_key() {
+        let sql = "-- a comment\nCREATE TYPE s.color AS ENUM ('a')";
+        let translator = PostgreSQLTranslator::new().with_type_resolver(resolver_of_s_color);
+        let (stmt, splices) = translate_with(sql, translator);
+        let ast::Stmt::CreateType { type_name, .. } = stmt else {
+            panic!("not a CREATE TYPE");
+        };
+        assert_eq!(type_name, "__turso_ns2_color");
+        assert_eq!(
+            splices,
+            [(
+                sql.find("s.color").unwrap(),
+                "__turso_ns2_color".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_not_after_the_two_first_words_has_no_target_location() {
+        assert_eq!(
+            crate::type_statement_target_location("CREATE TABLE t (a int)"),
+            None
+        );
+        assert_eq!(crate::type_statement_target_location("SELECT 1"), None);
+        assert_eq!(
+            crate::type_statement_target_location("ALTER TYPE s.color ADD VALUE 'x'"),
+            Some(11)
+        );
+    }
+
+    #[test]
+    fn a_key_that_pg_query_cut_is_read_whole_from_the_text() {
+        let key = format!("__turso_ns2_{LONG_NAME}");
+        assert!(key.len() > 63);
+        let sql = format!("CREATE TABLE t (c {key})");
+        let (stmt, splices) = translate_with(&sql, PostgreSQLTranslator::new());
+        assert_eq!(column_type(&stmt, 0), key);
+        assert!(splices.is_empty());
+    }
+
+    #[test]
+    fn a_created_key_longer_than_the_limit_is_read_whole_when_the_statement_is_translated_again() {
+        let key = format!("__turso_ns2_{LONG_NAME}");
+        let sql = format!("CREATE TYPE {key} AS ENUM ('a')");
+        let (stmt, _) = translate_with(&sql, PostgreSQLTranslator::new());
+        let ast::Stmt::CreateType { type_name, .. } = stmt else {
+            panic!("not a CREATE TYPE");
+        };
+        assert_eq!(type_name, key);
     }
 
     #[test]
