@@ -446,6 +446,7 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
     } else if msg.contains("no such column")
         || msg.contains("column not found")
         || msg.starts_with("cannot join using column ")
+        || (msg.starts_with("table ") && msg.contains(" has no column named "))
     {
         SQLSTATE_UNDEFINED_COLUMN
     } else if msg.contains("no such function") || msg.contains("no such window") {
@@ -845,6 +846,7 @@ mod tests {
                 "table plain has no column named no such column already exists",
                 SQLSTATE_UNDEFINED_COLUMN,
             ),
+            ("table t has no column named c", SQLSTATE_UNDEFINED_COLUMN),
             ("malformed JSON", SQLSTATE_INVALID_TEXT_REPRESENTATION),
             (
                 "error in table t after drop column: no such column: a",
