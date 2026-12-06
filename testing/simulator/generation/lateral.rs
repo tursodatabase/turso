@@ -1,6 +1,9 @@
 use rand::Rng;
 use sql_generation::{
-    generation::{Arbitrary, ArbitraryFrom, GenerationContext, pick, pick_index, pick_n_unique},
+    generation::{
+        Arbitrary, ArbitraryFrom, GenerationContext, pick, pick_index, pick_n_unique,
+        query::MAX_JOIN_ROWS,
+    },
     model::{
         query::predicate::Predicate,
         table::{ColumnType, Table},
@@ -17,7 +20,6 @@ use crate::model::lateral::{
 const TABLE_ALIAS: &str = "o";
 const MAX_JOINS: usize = 3;
 const MAX_JOINED_TABLES: usize = 2;
-const MAX_RESULT_ROWS: usize = 10_000;
 const MAX_SELECTED_COLUMNS: usize = 3;
 const COMPARISON_OPERATORS: [ast::Operator; 8] = [
     ast::Operator::Equals,
@@ -60,7 +62,7 @@ impl Arbitrary for LateralSelect {
     fn arbitrary<R: Rng + ?Sized, C: GenerationContext>(rng: &mut R, context: &C) -> Self {
         let tables: Vec<&Table> = context.tables().iter().collect();
         let smallest_table = *tables.iter().min_by_key(|table| table.rows.len()).unwrap();
-        let row_limit = MAX_RESULT_ROWS / smallest_table.rows.len().max(1);
+        let row_limit = MAX_JOIN_ROWS / smallest_table.rows.len().max(1);
         let table = pick_table(rng, &tables, 2, row_limit).unwrap_or(smallest_table);
         let aliased_table = with_alias(table, TABLE_ALIAS);
         let mut visible_columns = table_columns(&aliased_table);
@@ -68,7 +70,7 @@ impl Arbitrary for LateralSelect {
         let mut used_tables = vec![table];
         let mut joins = Vec::new();
         for position in 0..rng.random_range(1..=MAX_JOINS) {
-            let row_limit = MAX_RESULT_ROWS / max_rows;
+            let row_limit = MAX_JOIN_ROWS / max_rows;
             let inner_table = match pick_subquery_table(rng, &tables, &used_tables, row_limit) {
                 Some(inner_table) => inner_table,
                 None if joins.is_empty() => smallest_table,
@@ -78,7 +80,7 @@ impl Arbitrary for LateralSelect {
             used_tables.push(inner_table);
             let mut subquery_tables = vec![inner_table];
             for _ in 0..rng.random_range(0..=MAX_JOINED_TABLES) {
-                let row_limit = MAX_RESULT_ROWS / max_rows;
+                let row_limit = MAX_JOIN_ROWS / max_rows;
                 let Some(table) = pick_subquery_table(rng, &tables, &used_tables, row_limit) else {
                     break;
                 };
