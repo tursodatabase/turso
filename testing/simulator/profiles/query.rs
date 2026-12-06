@@ -39,6 +39,8 @@ pub struct QueryProfile {
     pub nextval_weight: u32,
     #[garde(skip)]
     pub setval_weight: u32,
+    #[garde(skip)]
+    pub create_trigger_weight: u32,
 }
 
 impl Default for QueryProfile {
@@ -60,6 +62,7 @@ impl Default for QueryProfile {
             drop_sequence_weight: 1,
             nextval_weight: 10,
             setval_weight: 2,
+            create_trigger_weight: 0,
         }
     }
 }
@@ -88,6 +91,7 @@ macro_rules! named_weights {
             drop_sequence_weight,
             nextval_weight,
             setval_weight,
+            create_trigger_weight,
         } = $profile;
         [
             ("select", select_weight),
@@ -104,6 +108,7 @@ macro_rules! named_weights {
             ("drop_sequence", drop_sequence_weight),
             ("nextval", nextval_weight),
             ("setval", setval_weight),
+            ("create_trigger", create_trigger_weight),
         ]
     }};
 }
@@ -114,12 +119,12 @@ impl QueryProfile {
     }
 
     /// Each statement weight with its field name without the `_weight` suffix.
-    pub fn weights(&self) -> [(&'static str, u32); 14] {
+    pub fn weights(&self) -> [(&'static str, u32); 15] {
         named_weights!(self).map(|(name, weight)| (name, *weight))
     }
 
     /// The list of [`Self::weights`], with weights that the caller can change.
-    pub fn weights_mut(&mut self) -> [(&'static str, &mut u32); 14] {
+    pub fn weights_mut(&mut self) -> [(&'static str, &mut u32); 15] {
         named_weights!(self)
     }
 }

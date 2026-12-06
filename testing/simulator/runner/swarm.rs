@@ -316,9 +316,10 @@ mod tests {
             .map(|seed| weights(&swarm(seed, &base).profile))
             .collect();
         for (index, (name, base_weight)) in weights(&base.profile).into_iter().enumerate() {
-            assert!(base_weight > 0, "{name} is off in the default profile");
             let runs_on = runs.iter().filter(|run| run[index].1 > 0).count();
-            if ["select", "insert"].contains(&name) {
+            if base_weight == 0 {
+                assert_eq!(runs_on, 0, "{name} must stay off");
+            } else if ["select", "insert"].contains(&name) {
                 assert_eq!(runs_on, 100, "{name} must stay on");
             } else {
                 assert!(

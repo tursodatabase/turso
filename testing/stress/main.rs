@@ -16,6 +16,7 @@ use rand::rngs::StdRng;
 use rand::SeedableRng;
 #[cfg(shuttle)]
 use shuttle::scheduler::Scheduler;
+use sql_generation::model::query::CreateTrigger;
 use std::collections::HashSet;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
@@ -636,11 +637,19 @@ async fn async_main(opts: Opts) -> Result<(), Box<dyn std::error::Error + Send +
         gen_schema(&mut main_rng, opts.tables)
     };
 
-    let ddl_statements = if opts.fts {
+    let mut ddl_statements = if opts.fts {
         fts::schema(opts.tables.unwrap_or(1))
     } else {
         schema.to_sql()
     };
+    if opts.triggers {
+        ddl_statements.extend(
+            schema
+                .tables
+                .iter()
+                .map(|table| CreateTrigger::for_table(&mut *main_rng, &table.name).to_string()),
+        );
+    }
     let schema = Arc::new(schema);
 
     let mut stop = false;

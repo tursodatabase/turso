@@ -16,6 +16,7 @@ pub struct Remaining {
     pub insert: u32,
     pub create: u32,
     pub create_index: u32,
+    pub create_trigger: u32,
     pub delete: u32,
     pub update: u32,
     pub drop: u32,
@@ -126,6 +127,8 @@ impl Remaining {
             insert: remaining_insert,
             create: remaining_create,
             create_index: remaining_create_index,
+            create_trigger: ((max_interactions * opts.create_trigger_weight) / total_weight)
+                .saturating_sub(stats.create_trigger_count),
             delete: remaining_delete,
             drop: remaining_drop,
             update: remaining_update,
@@ -149,6 +152,7 @@ pub(crate) struct InteractionStats {
     pub update_count: u32,
     pub create_count: u32,
     pub create_index_count: u32,
+    pub create_trigger_count: u32,
     pub drop_count: u32,
     pub begin_count: u32,
     pub commit_count: u32,
@@ -181,6 +185,7 @@ impl InteractionStats {
             Query::Drop(_) => self.drop_count += 1,
             Query::Update(_) => self.update_count += 1,
             Query::CreateIndex(_) => self.create_index_count += 1,
+            Query::CreateTrigger(_) => self.create_trigger_count += 1,
             Query::Begin(_) => self.begin_count += 1,
             Query::Commit(_) => self.commit_count += 1,
             Query::Rollback(_) => self.rollback_count += 1,
@@ -203,7 +208,7 @@ impl Display for InteractionStats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Read: {}, Insert: {}, Delete: {}, Update: {}, Create: {}, CreateIndex: {}, Drop: {}, Begin: {}, Commit: {}, Rollback: {}, Alter Table: {}, Drop Index: {}, CreateSeq: {}, DropSeq: {}, Nextval: {}, Setval: {}",
+            "Read: {}, Insert: {}, Delete: {}, Update: {}, Create: {}, CreateIndex: {}, Drop: {}, Begin: {}, Commit: {}, Rollback: {}, Alter Table: {}, Drop Index: {}, CreateSeq: {}, DropSeq: {}, Nextval: {}, Setval: {}, CreateTrigger: {}",
             self.select_count,
             self.insert_count,
             self.delete_count,
@@ -220,6 +225,7 @@ impl Display for InteractionStats {
             self.drop_sequence_count,
             self.nextval_count,
             self.setval_count,
+            self.create_trigger_count,
         )
     }
 }

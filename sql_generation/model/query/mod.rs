@@ -1,5 +1,6 @@
 pub use create::Create;
 pub use create_index::CreateIndex;
+pub use create_trigger::{CreateTrigger, TriggerEvent};
 pub use delete::Delete;
 pub use drop::Drop;
 pub use drop_index::DropIndex;
@@ -9,6 +10,7 @@ pub use select::Select;
 pub mod alter_table;
 pub mod create;
 pub mod create_index;
+pub mod create_trigger;
 pub mod delete;
 pub mod drop;
 pub mod drop_index;
