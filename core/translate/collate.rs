@@ -2206,4 +2206,182 @@ mod tests {
         });
         table_references
     }
+
+    #[derive(Clone, Debug)]
+    struct ArbCollateValue(crate::types::Value);
+
+    impl quickcheck::Arbitrary for ArbCollateValue {
+        fn arbitrary(g: &mut quickcheck::Gen) -> Self {
+            use crate::types::Value;
+            let tag = u8::arbitrary(g) % 8;
+            let val = match tag {
+                0 => Value::Null,
+                1 => {
+                    const INT_EDGES: [i64; 10] = [
+                        0,
+                        1,
+                        -1,
+                        1i64 << 53,
+                        (1i64 << 53) + 1,
+                        i64::MIN,
+                        i64::MIN + 1,
+                        i64::MAX - 1024,
+                        i64::MAX - 1,
+                        i64::MAX,
+                    ];
+                    Value::from_i64(*g.choose(&INT_EDGES).unwrap())
+                }
+                2 => Value::from_i64(i64::arbitrary(g)),
+                3 => {
+                    const FLOAT_EDGES: [f64; 10] = [
+                        0.0,
+                        -0.0,
+                        1.0,
+                        -1.0,
+                        (1i64 << 53) as f64,
+                        i64::MIN as f64,
+                        i64::MAX as f64,
+                        f64::INFINITY,
+                        f64::NEG_INFINITY,
+                        f64::NAN,
+                    ];
+                    Value::from_f64(*g.choose(&FLOAT_EDGES).unwrap())
+                }
+                4..=6 => {
+                    let len = match u8::arbitrary(g) % 4 {
+                        0 => usize::arbitrary(g) % 24,
+                        1 => 56 + (usize::arbitrary(g) % 16),
+                        2 => 120 + (usize::arbitrary(g) % 24),
+                        _ => usize::arbitrary(g) % 200,
+                    };
+                    let mut s = String::with_capacity(len);
+                    for _ in 0..len {
+                        let b = u8::arbitrary(g);
+                        s.push(match b % 6 {
+                            0 => '\0',
+                            1 => ' ',
+                            2 => (b'a' + (b % 26)) as char,
+                            3 => (b'A' + (b % 26)) as char,
+                            4 => 'Ä',
+                            _ => 'ä',
+                        });
+                    }
+                    Value::build_text(s)
+                }
+                _ => {
+                    let len = usize::arbitrary(g) % 32;
+                    let mut bytes = std::vec::Vec::with_capacity(len);
+                    for _ in 0..len {
+                        bytes.push(u8::arbitrary(g));
+                    }
+                    Value::from_slice(&bytes).unwrap()
+                }
+            };
+            Self(val)
+        }
+    }
+
+    #[quickcheck_macros::quickcheck]
+    fn prop_collation_hash_agrees_with_compare(a: ArbCollateValue, b: ArbCollateValue) -> bool {
+        // Given two arbitrary SQLite values spanning int/float edges, NaNs, blobs, NULs, spaces, and UTF-8
+        use rapidhash::fast::RapidHasher;
+        use std::collections::hash_map::DefaultHasher;
+        let hash_default = |c: &CollationSeq, v: ValueRef| {
+            let mut h = DefaultHasher::new();
+            c.hash_value(v, &mut h);
+            h.finish()
+        };
+        let hash_rapid = |c: &CollationSeq, v: ValueRef| {
+            let mut h = RapidHasher::new(0x1234_5678_9abc_def0);
+            c.hash_value(v, &mut h);
+            h.finish()
+        };
+
+        // When comparing and hashing under BINARY, NOCASE, and RTRIM
+        for collation in [
+            CollationSeq::BINARY,
+            CollationSeq::NOCASE,
+            CollationSeq::RTRIM,
+        ] {
+            if collation.compare(a.0.as_ref(), b.0.as_ref()).is_eq()
+                && (hash_default(&collation, a.0.as_ref())
+                    != hash_default(&collation, b.0.as_ref())
+                    || hash_rapid(&collation, a.0.as_ref()) != hash_rapid(&collation, b.0.as_ref()))
+            {
+                // Then equal values must always hash identically on both hashers
+                return false;
+            }
+        }
+        true
+    }
+
+    #[quickcheck_macros::quickcheck]
+    fn prop_nocase_hash_matches_case_flips_and_nul_tails(
+        prefix_seed: std::vec::Vec<u8>,
+        tail_seed: std::vec::Vec<u8>,
+        flip_bits: std::vec::Vec<bool>,
+    ) -> bool {
+        // Given arbitrary mixed-case strings spanning multiple 64-byte chunks and optional embedded NULs
+        use rapidhash::fast::RapidHasher;
+        let mut s_orig = String::new();
+        let mut s_flipped = String::new();
+        for (idx, &b) in prefix_seed.iter().take(260).enumerate() {
+            let ch = match b % 5 {
+                0 => (b'a' + (b % 26)) as char,
+                1 => (b'A' + (b % 26)) as char,
+                2 => ' ',
+                3 => '0',
+                _ => 'é',
+            };
+            s_orig.push(ch);
+            let flip = flip_bits.get(idx).copied().unwrap_or(false);
+            if flip && ch.is_ascii_alphabetic() {
+                s_flipped.push(if ch.is_ascii_lowercase() {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch.to_ascii_lowercase()
+                });
+            } else {
+                s_flipped.push(ch);
+            }
+        }
+        let tail_len = tail_seed.len().min(80);
+        let mut nul_a = s_orig.clone();
+        let mut nul_b = s_flipped.clone();
+        nul_a.push('\0');
+        nul_b.push('\0');
+        for &b in &tail_seed[..tail_len] {
+            nul_a.push((b'a' + (b % 26)) as char);
+            nul_b.push((b'A' + ((b.wrapping_add(7)) % 26)) as char);
+        }
+
+        let hash_nocase = |s: &str| {
+            let mut h = RapidHasher::new(0);
+            let v = ValueRef::Text(crate::types::TextRef::new(
+                s,
+                crate::types::TextSubtype::Text,
+            ));
+            CollationSeq::NOCASE.hash_value(v, &mut h);
+            h.finish()
+        };
+        let eq_nocase = |a: &str, b: &str| {
+            let va = ValueRef::Text(crate::types::TextRef::new(
+                a,
+                crate::types::TextSubtype::Text,
+            ));
+            let vb = ValueRef::Text(crate::types::TextRef::new(
+                b,
+                crate::types::TextSubtype::Text,
+            ));
+            CollationSeq::NOCASE.compare(va, vb).is_eq()
+        };
+
+        // When comparing and hashing case-flipped pairs and equal-length post-NUL-divergent pairs
+        let direct_ok =
+            eq_nocase(&s_orig, &s_flipped) && hash_nocase(&s_orig) == hash_nocase(&s_flipped);
+        let nul_ok = eq_nocase(&nul_a, &nul_b) && hash_nocase(&nul_a) == hash_nocase(&nul_b);
+
+        // Then NOCASE equality and hashing agree on every pair
+        direct_ok && nul_ok
+    }
 }
