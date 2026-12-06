@@ -18,7 +18,7 @@ use crate::{
     storage::{pager::CreateBTreeFlags, wal::CheckpointMode},
     sync::{Arc, OnceLock, Weak},
     translate::{collate::CollationSeq, emitter::TransactionMode, plan::BitSet},
-    types::KeyInfo,
+    types::{KeyInfo, SeekOp},
     vdbe::affinity::Affinity,
     PreparedProgram, Value,
 };
@@ -1355,6 +1355,19 @@ pub enum Insn {
         cursor_id: CursorID,
     },
 
+    /// Gives the cursor the end of the range that the loop after the next seek, rewind or
+    /// last on the cursor reads. The loop stops at the first key that compares with the key
+    /// in registers `start_reg..start_reg+num_regs` as `end_op` tells: `GT` stops a forward
+    /// loop at the first key greater than the key in the registers. The cursor can then
+    /// stop at the end too. It is only a hint: the loop still checks each key.
+    /// The positioning instruction must come directly after this instruction.
+    CursorHint {
+        cursor_id: CursorID,
+        start_reg: usize,
+        num_regs: usize,
+        end_op: SeekOp,
+    },
+
     /// P1 is an open index cursor and P3 is a cursor on the corresponding table. This opcode does a deferred seek of the P3 table cursor to the row that corresponds to the current row of P1.
     /// This is a deferred seek. Nothing actually happens until the cursor is used to read a record. That way, if no reads occur, no unnecessary I/O happens.
     DeferredSeek {
@@ -2590,6 +2603,7 @@ impl InsnVariants {
             | InsnVariants::SeekLE
             | InsnVariants::SeekLT => execute::op_seek,
             InsnVariants::SeekEnd => execute::op_seek_end,
+            InsnVariants::CursorHint => execute::op_cursor_hint,
             InsnVariants::IdxGE => execute::op_idx_ge,
             InsnVariants::IdxGT => execute::op_idx_gt,
             InsnVariants::IdxLE => execute::op_idx_le,

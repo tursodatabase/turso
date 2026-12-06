@@ -1,0 +1,667 @@
+@database :temp:
+@skip-file-if sqlite "MVCC is not supported in SQLite"
+
+# The loop of a range scan gives the MVCC cursor the end of its range (CursorHint), so
+# the cursor does not walk past the end. The results must not change. The B-tree holds
+# the rows of the checkpoint, and the MvStore holds the changes after it: deleted B-tree
+# rows, an update that moves a row, and new rows.
+
+setup range-end-data {
+    PRAGMA journal_mode='MVCC';
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT COLLATE NOCASE);
+    CREATE INDEX ia ON t(a);
+    CREATE INDEX iab ON t(a, b);
+    CREATE INDEX iad ON t(a DESC);
+    CREATE INDEX ibn ON t(b);
+    INSERT INTO t VALUES (1,1,'a'),(2,2,'B'),(3,3,'c'),(4,4,'D'),(5,5,'e'),(6,6,'F'),(7,7,'g'),(8,8,'H'),(9,9,'i'),(10,10,'J'),(11,5,'k'),(12,5,'L'),(13,5,'m'),(14,NULL,'n'),(15,NULL,NULL),(16,12,'P'),(17,14,'q'),(18,16,'R'),(19,18,'s'),(20,20,'T');
+    PRAGMA wal_checkpoint(TRUNCATE);
+    DELETE FROM t WHERE id IN (4, 9, 17);
+    UPDATE t SET a = 11 WHERE id = 6;
+    INSERT INTO t VALUES (21, 7, 'Ab'), (22, 13, 'ab'), (23, NULL, 'x'), (24, 5, 'Zz');
+}
+
+# A forward scan of an index ends at the end of its range, with an inclusive, an
+# exclusive and a NULL end. The first query checks that the setup turned MVCC on.
+@setup range-end-data
+test mvcc-range-end-index-forward {
+    PRAGMA journal_mode;
+    SELECT a, id FROM t INDEXED BY ia WHERE a >= 5 AND a <= 11;
+    SELECT a, id FROM t INDEXED BY ia WHERE a > 5 AND a < 11;
+    SELECT a, id FROM t INDEXED BY ia WHERE a < 7;
+    SELECT a, id FROM t INDEXED BY ia WHERE a <= NULL;
+    SELECT a, id FROM t INDEXED BY ia WHERE a > 3 AND a < NULL;
+}
+expect {
+    mvcc
+    5|5
+    5|11
+    5|12
+    5|13
+    5|24
+    7|7
+    7|21
+    8|8
+    10|10
+    11|6
+    7|7
+    7|21
+    8|8
+    10|10
+    1|1
+    2|2
+    3|3
+    5|5
+    5|11
+    5|12
+    5|13
+    5|24
+}
+
+# A backward scan of an index ends at the end of its range.
+@setup range-end-data
+test mvcc-range-end-index-backward {
+    SELECT a, id FROM t INDEXED BY ia WHERE a >= 5 AND a <= 11 ORDER BY a DESC;
+    SELECT a, id FROM t INDEXED BY ia WHERE a > 5 AND a < 11 ORDER BY a DESC;
+    SELECT a, id FROM t INDEXED BY ia WHERE a < 7 ORDER BY a DESC;
+}
+expect {
+    11|6
+    10|10
+    8|8
+    7|21
+    7|7
+    5|24
+    5|13
+    5|12
+    5|11
+    5|5
+    10|10
+    8|8
+    7|21
+    7|7
+    5|24
+    5|13
+    5|12
+    5|11
+    5|5
+    3|3
+    2|2
+    1|1
+}
+
+# The end of the range is a key with fewer columns than the index. The rows compare
+# with it by their first columns.
+@setup range-end-data
+test mvcc-range-end-index-prefix {
+    SELECT a, b, id FROM t INDEXED BY iab WHERE a = 5 AND b > 'e' AND b <= 'm';
+    SELECT a, b, id FROM t INDEXED BY iab WHERE a = 5 AND b < 'm' ORDER BY a DESC, b DESC;
+    SELECT a, b, id FROM t INDEXED BY iab WHERE a = 5 AND b >= 'L';
+    SELECT a, b, id FROM t INDEXED BY iab WHERE a = 5 ORDER BY a DESC, b DESC;
+}
+expect {
+    5|k|11
+    5|L|12
+    5|m|13
+    5|L|12
+    5|k|11
+    5|e|5
+    5|L|12
+    5|m|13
+    5|Zz|24
+    5|Zz|24
+    5|m|13
+    5|L|12
+    5|k|11
+    5|e|5
+}
+
+# The end of the range on a DESC index.
+@setup range-end-data
+test mvcc-range-end-desc-index {
+    SELECT a, id FROM t INDEXED BY iad WHERE a >= 5 AND a < 12;
+    SELECT a, id FROM t INDEXED BY iad WHERE a > 5 AND a <= 12 ORDER BY a;
+    SELECT a, id FROM t INDEXED BY iad WHERE a < 8;
+}
+expect {
+    11|6
+    10|10
+    8|8
+    7|7
+    7|21
+    5|5
+    5|11
+    5|12
+    5|13
+    5|24
+    7|21
+    7|7
+    8|8
+    10|10
+    11|6
+    12|16
+    7|7
+    7|21
+    5|5
+    5|11
+    5|12
+    5|13
+    5|24
+    3|3
+    2|2
+    1|1
+}
+
+# The end of the range compares with NOCASE, the collation of the index.
+@setup range-end-data
+test mvcc-range-end-nocase {
+    SELECT b, id FROM t INDEXED BY ibn WHERE b >= 'c' AND b <= 'k';
+    SELECT b, id FROM t INDEXED BY ibn WHERE b > 'AB' AND b < 'L' ORDER BY b DESC;
+}
+expect {
+    c|3
+    e|5
+    F|6
+    g|7
+    H|8
+    J|10
+    k|11
+    k|11
+    J|10
+    H|8
+    g|7
+    F|6
+    e|5
+    c|3
+    B|2
+}
+
+# A rowid range ends at an integer end. A real, a text or a NULL end gives no hint,
+# and the loop still ends correctly.
+@setup range-end-data
+test mvcc-range-end-rowid {
+    SELECT id FROM t WHERE id >= 5 AND id <= 18;
+    SELECT id FROM t WHERE id > 5 AND id < 18 ORDER BY id DESC;
+    SELECT id FROM t WHERE id < 10;
+    SELECT id FROM t WHERE id > 15 ORDER BY id DESC;
+    SELECT id FROM t WHERE id > 3 AND id < 10.5;
+    SELECT id FROM t WHERE id >= 3 AND id <= '12';
+    SELECT id FROM t WHERE id > 20 AND id < 'abc';
+    SELECT id FROM t WHERE id >= 18 AND id <= NULL;
+    SELECT id FROM t WHERE id BETWEEN 12 AND 3;
+}
+expect {
+    5
+    6
+    7
+    8
+    10
+    11
+    12
+    13
+    14
+    15
+    16
+    18
+    16
+    15
+    14
+    13
+    12
+    11
+    10
+    8
+    7
+    6
+    1
+    2
+    3
+    5
+    6
+    7
+    8
+    24
+    23
+    22
+    21
+    20
+    19
+    18
+    16
+    5
+    6
+    7
+    8
+    10
+    3
+    5
+    6
+    7
+    8
+    10
+    11
+    12
+    21
+    22
+    23
+    24
+}
+
+# The inner loop of a join gets a new end for each outer row, also a NULL end.
+@setup range-end-data
+test mvcc-range-end-join {
+    CREATE TABLE o(k INT);
+    INSERT INTO o VALUES (2), (NULL), (5), (11), (19);
+    SELECT o.k, t.id FROM o JOIN t INDEXED BY ia ON t.a > o.k AND t.a <= o.k + 3 ORDER BY o.rowid, t.a, t.id;
+    SELECT o.k, t.id FROM o JOIN t ON t.id >= o.k AND t.id < o.k + 3 ORDER BY o.rowid, t.id;
+    SELECT o.k, t.id FROM o LEFT JOIN t INDEXED BY ia ON t.a >= o.k AND t.a < o.k + 1 ORDER BY o.rowid, t.id;
+}
+expect {
+    2|3
+    2|5
+    2|11
+    2|12
+    2|13
+    2|24
+    5|7
+    5|21
+    5|8
+    11|16
+    11|22
+    19|20
+    2|2
+    2|3
+    5|5
+    5|6
+    5|7
+    11|11
+    11|12
+    11|13
+    19|19
+    19|20
+    19|21
+    2|2
+    |
+    5|5
+    5|11
+    5|12
+    5|13
+    5|24
+    11|6
+    19|
+}
+
+# The rows past the end of the range are hidden: the transaction added and deleted them.
+@setup range-end-data
+test mvcc-range-end-hidden-rows-past-end {
+    BEGIN;
+    INSERT INTO t VALUES (101,30,'h'),(102,31,'h'),(103,32,'h'),(104,33,'h'),(105,34,'h'),(106,35,'h'),(107,36,'h'),(108,37,'h');
+    INSERT INTO t VALUES (109,6,'h'),(110,6,'h');
+    DELETE FROM t WHERE id > 100;
+    SELECT a, id FROM t INDEXED BY ia WHERE a >= 5 AND a <= 8;
+    SELECT a, id FROM t INDEXED BY ia WHERE a >= 20 AND a < 32 ORDER BY a DESC;
+    SELECT id FROM t WHERE id >= 18 AND id <= 102;
+    SELECT id FROM t WHERE id > 19 AND id < 110 ORDER BY id DESC;
+    COMMIT;
+}
+expect {
+    5|5
+    5|11
+    5|12
+    5|13
+    5|24
+    7|7
+    7|21
+    8|8
+    20|20
+    18
+    19
+    20
+    21
+    22
+    23
+    24
+    24
+    23
+    22
+    21
+    20
+}
+
+# UPDATE and DELETE with a range scan write while the cursor has the end of the range.
+@setup range-end-data
+test mvcc-range-end-writes {
+    UPDATE t SET b = b || '!' WHERE a BETWEEN 5 AND 7;
+    SELECT a, b, id FROM t INDEXED BY ia WHERE a BETWEEN 4 AND 8;
+    DELETE FROM t WHERE a > 10 AND a <= 16;
+    SELECT a, id FROM t INDEXED BY ia WHERE a > 8;
+    DELETE FROM t WHERE id > 2 AND id < 6;
+    SELECT id FROM t WHERE id < 8;
+}
+expect {
+    5|e!|5
+    5|k!|11
+    5|L!|12
+    5|m!|13
+    5|Zz!|24
+    7|g!|7
+    7|Ab!|21
+    8|H|8
+    10|10
+    18|19
+    20|20
+    1
+    2
+    7
+}
+
+# An UPDATE through the index moves keys of the range to keys ahead of the cursor,
+# before the end of the range. The writes of the own transaction make the cursor
+# position its MvStore source again while the end of the range still holds.
+@setup range-end-data
+test mvcc-range-end-own-update-moves-keys-ahead {
+    UPDATE t SET a = a + 1 WHERE a BETWEEN 5 AND 7;
+    SELECT a, id FROM t INDEXED BY ia WHERE a BETWEEN 4 AND 9;
+}
+expect {
+    6|5
+    6|11
+    6|12
+    6|13
+    6|24
+    8|7
+    8|8
+    8|21
+}
+
+# INSERT ... SELECT reads a range of the table that it writes. The new rows have
+# keys in the range, ahead of the cursor.
+@setup range-end-data
+test mvcc-range-end-own-insert-in-range {
+    BEGIN;
+    INSERT INTO t(id, a, b) SELECT id + 100, a, b FROM t INDEXED BY ia WHERE a BETWEEN 5 AND 7;
+    SELECT a, id FROM t INDEXED BY ia WHERE a BETWEEN 4 AND 9;
+    UPDATE t SET a = a - 1 WHERE a > 5 AND a <= 8;
+    SELECT a, id FROM t INDEXED BY ia WHERE a >= 4 AND a < 9 ORDER BY a DESC;
+    INSERT INTO t(id, a, b) SELECT id + 1000, a + 1, b FROM t INDEXED BY ia WHERE a >= 4 AND a < 8 ORDER BY a DESC;
+    SELECT a, id FROM t INDEXED BY ia WHERE a >= 4 AND a < 9;
+    COMMIT;
+}
+expect {
+    5|5
+    5|11
+    5|12
+    5|13
+    5|24
+    5|105
+    5|111
+    5|112
+    5|113
+    5|124
+    7|7
+    7|21
+    7|107
+    7|121
+    8|8
+    7|8
+    6|121
+    6|107
+    6|21
+    6|7
+    5|124
+    5|113
+    5|112
+    5|111
+    5|105
+    5|24
+    5|13
+    5|12
+    5|11
+    5|5
+    5|5
+    5|11
+    5|12
+    5|13
+    5|24
+    5|105
+    5|111
+    5|112
+    5|113
+    5|124
+    6|7
+    6|21
+    6|107
+    6|121
+    6|1005
+    6|1011
+    6|1012
+    6|1013
+    6|1024
+    6|1105
+    6|1111
+    6|1112
+    6|1113
+    6|1124
+    7|8
+    7|1007
+    7|1021
+    7|1107
+    7|1121
+    8|1008
+}
+
+# A trigger of an UPDATE with a range inserts rows into the same range while the
+# UPDATE scans it.
+@setup range-end-data
+test mvcc-range-end-trigger-inserts-in-range {
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr AFTER UPDATE OF b ON t WHEN new.a = 5 BEGIN
+        INSERT INTO t(id, a, b) VALUES (new.id + 5000, 6, 'trig');
+        INSERT INTO log VALUES (new.id);
+    END;
+    UPDATE t SET b = b || '+' WHERE a BETWEEN 5 AND 7;
+    SELECT a, b, id FROM t INDEXED BY ia WHERE a BETWEEN 5 AND 7;
+    SELECT x FROM log ORDER BY x;
+}
+expect {
+    5|e+|5
+    5|k+|11
+    5|L+|12
+    5|m+|13
+    5|Zz+|24
+    6|trig|5005
+    6|trig|5011
+    6|trig|5012
+    6|trig|5013
+    6|trig|5024
+    7|g+|7
+    7|Ab+|21
+    5
+    11
+    12
+    13
+    24
+}
+
+# A second data set: u has an index with a DESC column and an index whose second
+# column has NULL values. v has a NOCASE column, with 'K' and 'k' rows at the end of the
+# range.
+setup range-end-composite {
+    PRAGMA journal_mode='MVCC';
+    CREATE TABLE u(id INTEGER PRIMARY KEY, a INT, b TEXT, c INT);
+    CREATE INDEX u_ab ON u(a, b DESC);
+    CREATE INDEX u_ac ON u(a, c);
+    INSERT INTO u VALUES (1,5,'a',1),(2,5,'c',NULL),(3,5,'e',3),(4,5,'f',NULL),(5,5,'h',5),(6,5,'K',6),(7,5,'k',7),(8,5,'m',NULL),(9,6,'a',1),(10,4,'z',2),(11,5,'J',999),(12,5,'L',1000),(13,5,'g',NULL);
+    CREATE TABLE v(id INTEGER PRIMARY KEY, a INT, b TEXT COLLATE NOCASE);
+    CREATE INDEX v_ab ON v(a, b);
+    INSERT INTO v SELECT id, a, b FROM u;
+    PRAGMA wal_checkpoint(TRUNCATE);
+    DELETE FROM u WHERE id IN (3, 8);
+    INSERT INTO u VALUES (20,5,'Kz',NULL),(21,5,'k',20),(22,5,'d',NULL),(23,5,'ka',998),(24,5,'K',NULL);
+    UPDATE u SET b = 'j' WHERE id = 5;
+    INSERT INTO v VALUES (20,5,'Kz'),(21,5,'k'),(22,5,'d'),(23,5,'ka'),(24,5,'K'),(25,6,'k');
+    DELETE FROM v WHERE id IN (3, 8);
+    UPDATE v SET b = 'j' WHERE id = 5;
+}
+
+# The range is in the DESC second column of a composite index, after an equality
+# prefix. The scans go in both directions.
+@setup range-end-composite
+test mvcc-range-end-desc-column-prefix {
+    SELECT a, b, id FROM u INDEXED BY u_ab WHERE a = 5 AND b > 'e';
+    SELECT a, b, id FROM u INDEXED BY u_ab WHERE a = 5 AND b > 'e' ORDER BY a, b;
+    SELECT a, b, id FROM u INDEXED BY u_ab WHERE a = 5 AND b > 'e' ORDER BY a DESC, b DESC;
+    SELECT a, b, id FROM u INDEXED BY u_ab WHERE a = 5 AND b <= 'k' AND b >= 'c' ORDER BY a, b;
+}
+expect {
+    5|ka|23
+    5|k|7
+    5|k|21
+    5|j|5
+    5|g|13
+    5|f|4
+    5|f|4
+    5|g|13
+    5|j|5
+    5|k|21
+    5|k|7
+    5|ka|23
+    5|ka|23
+    5|k|7
+    5|k|21
+    5|j|5
+    5|g|13
+    5|f|4
+    5|c|2
+    5|d|22
+    5|f|4
+    5|g|13
+    5|j|5
+    5|k|21
+    5|k|7
+}
+
+# The range is in a NOCASE column after an equality prefix. 'K' and 'k' rows are at
+# the end of the range, so an inclusive end includes all of them and an exclusive end
+# includes none of them.
+@setup range-end-composite
+test mvcc-range-end-nocase-column-prefix {
+    SELECT b, id FROM v INDEXED BY v_ab WHERE a = 5 AND b <= 'k' ORDER BY a, b, id;
+    SELECT b, id FROM v INDEXED BY v_ab WHERE a = 5 AND b < 'k' ORDER BY a, b, id;
+    SELECT b, id FROM v INDEXED BY v_ab WHERE a = 5 AND b <= 'K' ORDER BY a DESC, b DESC, id DESC;
+    SELECT b, id FROM v INDEXED BY v_ab WHERE a = 5 AND b < 'K' ORDER BY a DESC, b DESC, id DESC;
+    SELECT b, id FROM v INDEXED BY v_ab WHERE a = 5 AND b > 'f' AND b <= 'k';
+}
+expect {
+    a|1
+    c|2
+    d|22
+    f|4
+    g|13
+    j|5
+    J|11
+    K|6
+    k|7
+    k|21
+    K|24
+    a|1
+    c|2
+    d|22
+    f|4
+    g|13
+    j|5
+    J|11
+    K|24
+    k|21
+    k|7
+    K|6
+    J|11
+    j|5
+    g|13
+    f|4
+    d|22
+    c|2
+    a|1
+    J|11
+    j|5
+    g|13
+    f|4
+    d|22
+    c|2
+    a|1
+    g|13
+    j|5
+    J|11
+    K|6
+    k|7
+    k|21
+    K|24
+}
+
+# A range in a column with NULL values. A forward scan starts after the NULL values,
+# and a backward scan ends at the first NULL value.
+@setup range-end-composite
+test mvcc-range-end-null-region {
+    SELECT c, id FROM u INDEXED BY u_ac WHERE a = 5 AND c <= 999;
+    SELECT c, id FROM u INDEXED BY u_ac WHERE a = 5 AND c <= 999 ORDER BY a DESC, c DESC;
+    SELECT c, id FROM u INDEXED BY u_ac WHERE a = 5 AND c < 7 ORDER BY a DESC, c DESC;
+    SELECT c, id FROM u INDEXED BY u_ac WHERE a = 5 AND c IS NULL;
+    SELECT c, id FROM u INDEXED BY u_ac WHERE a = 5 AND c > 3 ORDER BY a DESC, c DESC;
+}
+expect {
+    1|1
+    5|5
+    6|6
+    7|7
+    20|21
+    998|23
+    999|11
+    999|11
+    998|23
+    20|21
+    7|7
+    6|6
+    5|5
+    1|1
+    6|6
+    5|5
+    1|1
+    |2
+    |4
+    |13
+    |20
+    |22
+    |24
+    1000|12
+    999|11
+    998|23
+    20|21
+    7|7
+    6|6
+    5|5
+}
+
+# A DELETE with a rowid range deletes each row where the scan is. Each delete is a
+# write of the own transaction, so the cursor positions its MvStore source again
+# while the end of the range holds, also after the end ended that source.
+@setup range-end-data
+test mvcc-range-end-own-delete-in-scan {
+    DELETE FROM t WHERE id > 2 AND id < 21;
+    SELECT id FROM t ORDER BY id;
+    BEGIN;
+    INSERT INTO t VALUES (30, 1, 'x'), (31, 1, 'y');
+    DELETE FROM t WHERE id >= 22 AND id <= 30;
+    SELECT id FROM t ORDER BY id;
+    COMMIT;
+}
+expect {
+    1
+    2
+    21
+    22
+    23
+    24
+    1
+    2
+    21
+    31
+}

@@ -42,7 +42,7 @@ use crate::translate::collate::CollationSeq;
 use crate::types::IOResultOr;
 use crate::types::{
     compare_immutable, compare_record, AsValueRef, Extendable, IOCompletions, IOResult,
-    ImmutableRecord, IndexInfo, SeekResult, Text,
+    ImmutableRecord, IndexInfo, RangeEndHint, SeekResult, Text,
 };
 use crate::types::{StorageClass, StrictType};
 use crate::util::{escape_sql_string_literal, normalize_ident, trim_ascii_whitespace};
@@ -6785,6 +6785,53 @@ pub enum OpSeekState {
     MoveLast,
 }
 
+/// Gives a B-tree cursor the end of the range that the loop after the next seek, rewind or
+/// last reads. See [`Insn::CursorHint`].
+pub fn op_cursor_hint(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        CursorHint {
+            cursor_id,
+            start_reg,
+            num_regs,
+            end_op,
+        },
+        insn
+    );
+    let (cursors, registers) = (&mut state.cursors, &state.registers);
+    if let Some(Some(cursor @ (Cursor::BTree(..) | Cursor::Dyn(..)))) = cursors.get_mut(*cursor_id)
+    {
+        let cursor = cursor.as_btree_mut();
+        // Only an MVCC cursor uses the hint, so other cursors do not pay for the key.
+        if cursor.is_mvcc() {
+            let registers = &registers[*start_reg..*start_reg + *num_regs];
+            let record;
+            let key = if cursor.index_info().is_some() {
+                record = ImmutableRecord::from_registers(registers, registers.len())?;
+                Some(SeekKey::IndexKey(record.as_record_ref()))
+            } else {
+                // The loop compares the rowid with the value in the register. Only an
+                // integer is a rowid, and the comparison of two integers needs no
+                // conversion. Other values give no hint.
+                match registers.first().map(Register::get_value) {
+                    Some(Value::Numeric(Numeric::Integer(rowid))) if registers.len() == 1 => {
+                        Some(SeekKey::TableRowId(*rowid))
+                    }
+                    _ => None,
+                }
+            };
+            cursor.set_range_end_hint(key.map(|key| RangeEndHint::from_end_op(key, *end_op)))?;
+        }
+    }
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
 pub fn op_seek(
     program: &Program,
     state: &mut ProgramState,
@@ -6859,6 +6906,7 @@ pub fn op_seek(
         // If any key column is NULL, the comparison is unknown, so no row can match.
         // Translation often emits IsNull guards earlier, but outer joins can still
         // null-extend these registers at runtime after non-null analysis has run.
+        drop_untaken_range_end_hint(state, *cursor_id)?;
         state.pc = target_pc.as_offset_int();
         return Ok(InsnFunctionStepResult::Step);
     }
@@ -7060,6 +7108,7 @@ pub fn seek_internal(
                                 match op {
                                     SeekOp::GT | SeekOp::GE { .. } => {
                                         // No integers are > or >= non-numeric text
+                                        drop_untaken_range_end_hint(state, cursor_id)?;
                                         return Ok(SeekInternalResult::NotFound);
                                     }
                                     SeekOp::LT | SeekOp::LE { .. } => {
@@ -7076,6 +7125,7 @@ pub fn seek_internal(
                         op
                     };
                     let rowid = if matches!(original_value, Value::Null) {
+                        drop_untaken_range_end_hint(state, cursor_id)?;
                         match actual_op {
                             SeekOp::GE { .. } | SeekOp::GT => {
                                 return Ok(SeekInternalResult::NotFound);
@@ -7239,6 +7289,17 @@ pub fn seek_internal(
         state.seek_state = OpSeekState::Start;
     }
     result
+}
+
+/// Removes a range end hint that a seek did not take, because the seek found its result
+/// without a call to the cursor. Else the hint can stay for a later seek of another loop.
+fn drop_untaken_range_end_hint(state: &mut ProgramState, cursor_id: usize) -> Result<()> {
+    if let Some(Some(cursor @ (Cursor::BTree(..) | Cursor::Dyn(..)))) =
+        state.cursors.get_mut(cursor_id)
+    {
+        cursor.as_btree_mut().set_range_end_hint(None)?;
+    }
+    Ok(())
 }
 
 /// Returns the tie-breaker ordering for SQLite index comparison opcodes.

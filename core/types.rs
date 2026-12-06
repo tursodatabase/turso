@@ -4197,6 +4197,40 @@ impl<'a> SeekKey<'a> {
     }
 }
 
+/// The end of the range that a scan reads after a seek, rewind or last. The VDBE stops the
+/// scan at the first row past this end, so the cursor can stop its walk there too. See
+/// [`CursorTrait::set_range_end_hint`].
+#[derive(Clone, Debug)]
+pub struct RangeEndHint<'a> {
+    /// The key at the end. An index key can have fewer columns than the index. Then an index
+    /// key compares with it by its first columns only, as `IdxGT` and the other `Idx*`
+    /// instructions compare.
+    pub key: SeekKey<'a>,
+    /// Whether the rows with the key `key` are in the range.
+    pub inclusive: bool,
+    /// The direction of the scan.
+    pub direction: IterationDirection,
+}
+
+impl<'a> RangeEndHint<'a> {
+    /// The end that the termination check `end_op` of a seek loop gives: the loop stops at
+    /// the first row whose key compares with `key` as `end_op` tells. For example,
+    /// `SeekOp::GT` stops a forward scan at the first key greater than `key`.
+    pub fn from_end_op(key: SeekKey<'a>, end_op: SeekOp) -> Self {
+        let (inclusive, direction) = match end_op {
+            SeekOp::GT => (true, IterationDirection::Forwards),
+            SeekOp::GE { .. } => (false, IterationDirection::Forwards),
+            SeekOp::LT => (true, IterationDirection::Backwards),
+            SeekOp::LE { .. } => (false, IterationDirection::Backwards),
+        };
+        Self {
+            key,
+            inclusive,
+            direction,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum DatabaseChangeType {
     Delete,

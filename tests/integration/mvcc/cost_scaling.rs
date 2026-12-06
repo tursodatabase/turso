@@ -22,7 +22,7 @@
 //! There are three tests:
 //!
 //! - [`test_mvcc_query_cost_scaling`]: a state of N hidden or visible rows of one shape,
-//!   placed before, after or around the probe rows, and 34 queries. The indexes include a
+//!   placed before, after or around the probe rows, and 40 queries. The indexes include a
 //!   NOCASE index with long keys (so hidden entries are in interior pages), a DESC index
 //!   and an index whose first column is NULL. Each index query checks that its plan
 //!   searches the index that its name says.
@@ -992,6 +992,12 @@ enum Query {
     RangeIndexDesc,
     RangeDescIndexAsc,
     RangeDescIndexDesc,
+    RangePastEndRowidAsc,
+    RangePastEndRowidDesc,
+    RangePastEndIndexAsc,
+    RangePastEndIndexDesc,
+    RangePastEndDescIndexAsc,
+    RangePastEndDescIndexDesc,
     JoinRowid,
     JoinUnique,
     JoinNonUnique,
@@ -1015,7 +1021,7 @@ enum Query {
     InsertAutoRowid,
 }
 
-const QUERIES: [Query; 34] = [
+const QUERIES: [Query; 40] = [
     Query::PointRowid,
     Query::PointUnique,
     Query::PointNonUnique,
@@ -1029,6 +1035,12 @@ const QUERIES: [Query; 34] = [
     Query::RangeIndexDesc,
     Query::RangeDescIndexAsc,
     Query::RangeDescIndexDesc,
+    Query::RangePastEndRowidAsc,
+    Query::RangePastEndRowidDesc,
+    Query::RangePastEndIndexAsc,
+    Query::RangePastEndIndexDesc,
+    Query::RangePastEndDescIndexAsc,
+    Query::RangePastEndDescIndexDesc,
     Query::JoinRowid,
     Query::JoinUnique,
     Query::JoinNonUnique,
@@ -1067,6 +1079,12 @@ const QUERY_CELLS: &[(Query, Class)] = &[
     (Query::RangeIndexDesc, Class::Constant),
     (Query::RangeDescIndexAsc, Class::Constant),
     (Query::RangeDescIndexDesc, Class::Constant),
+    (Query::RangePastEndRowidAsc, Class::Constant),
+    (Query::RangePastEndRowidDesc, Class::Constant),
+    (Query::RangePastEndIndexAsc, Class::Constant),
+    (Query::RangePastEndIndexDesc, Class::Constant),
+    (Query::RangePastEndDescIndexAsc, Class::Constant),
+    (Query::RangePastEndDescIndexDesc, Class::Constant),
     (Query::JoinRowid, Class::Constant),
     (Query::JoinUnique, Class::Constant),
     (Query::JoinNonUnique, Class::Constant),
@@ -1116,6 +1134,12 @@ fn run_query(state: &State, query: Query) -> QueryRun {
     let conn = &state.reader;
     let one_param = |keys: Vec<i64>| keys.into_iter().map(|k| vec![int(k)]).collect::<Vec<_>>();
     let range = format!("BETWEEN {} AND {}", SENTINEL_LOW + 1, SENTINEL_HIGH - 1);
+    // A range that ends past the last sentinel in the direction of its scan, and before
+    // the rows of the state. No visible row comes between the end of the range and the
+    // rows of the state, so only the end of the range stops the walk of the cursor
+    // before them.
+    let past_end_asc = format!("BETWEEN {} AND {}", SENTINEL_LOW + 1, SENTINEL_HIGH + 1);
+    let past_end_desc = format!("BETWEEN {} AND {}", SENTINEL_LOW - 1, SENTINEL_HIGH - 1);
     let (sql, params, expected_rows): (String, Vec<Vec<Value>>, Option<usize>) = match query {
         Query::PointNocase => (
             "SELECT id FROM t WHERE w = ?".into(),
@@ -1184,6 +1208,36 @@ fn run_query(state: &State, query: Query) -> QueryRun {
             format!("SELECT k FROM t WHERE k {range} ORDER BY k DESC"),
             vec![],
             Some(2 * PROBES),
+        ),
+        Query::RangePastEndRowidAsc => (
+            format!("SELECT id FROM t WHERE id {past_end_asc} ORDER BY id"),
+            vec![],
+            Some(2 * PROBES + 1),
+        ),
+        Query::RangePastEndRowidDesc => (
+            format!("SELECT id FROM t WHERE id {past_end_desc} ORDER BY id DESC"),
+            vec![],
+            Some(2 * PROBES + 1),
+        ),
+        Query::RangePastEndIndexAsc => (
+            format!("SELECT k FROM t WHERE k {past_end_asc} ORDER BY k"),
+            vec![],
+            Some(2 * PROBES + 1),
+        ),
+        Query::RangePastEndIndexDesc => (
+            format!("SELECT k FROM t WHERE k {past_end_desc} ORDER BY k DESC"),
+            vec![],
+            Some(2 * PROBES + 1),
+        ),
+        Query::RangePastEndDescIndexAsc => (
+            format!("SELECT kd FROM t WHERE kd {past_end_asc} ORDER BY kd"),
+            vec![],
+            Some(2 * PROBES + 1),
+        ),
+        Query::RangePastEndDescIndexDesc => (
+            format!("SELECT kd FROM t WHERE kd {past_end_desc} ORDER BY kd DESC"),
+            vec![],
+            Some(2 * PROBES + 1),
         ),
         Query::JoinRowid => (
             "SELECT t.v FROM p CROSS JOIN t ON t.id = p.x".into(),
@@ -1279,11 +1333,15 @@ fn query_index(query: Query) -> Option<&'static str> {
         | Query::EqualityLoop
         | Query::RangeIndexAsc
         | Query::RangeIndexDesc
+        | Query::RangePastEndIndexAsc
+        | Query::RangePastEndIndexDesc
         | Query::JoinNonUnique => Some("t_k"),
         Query::PointNocase => Some("t_w"),
-        Query::PointDescIndex | Query::RangeDescIndexAsc | Query::RangeDescIndexDesc => {
-            Some("t_kd")
-        }
+        Query::PointDescIndex
+        | Query::RangeDescIndexAsc
+        | Query::RangeDescIndexDesc
+        | Query::RangePastEndDescIndexAsc
+        | Query::RangePastEndDescIndexDesc => Some("t_kd"),
         Query::PointNullPrefix => Some("t_nk"),
         _ => None,
     }
@@ -2161,6 +2219,12 @@ const WORK_CEILINGS: &[(&str, [u64; 5])] = &[
     ("RangeDescIndexDesc", [717, 699, 63, 42, 1386]),
     ("RangeIndexAsc", [717, 699, 63, 42, 1386]),
     ("RangeIndexDesc", [705, 699, 42, 42, 1386]),
+    ("RangePastEndDescIndexAsc", [717, 705, 42, 42, 1386]),
+    ("RangePastEndDescIndexDesc", [729, 705, 63, 42, 1392]),
+    ("RangePastEndIndexAsc", [729, 705, 63, 42, 1392]),
+    ("RangePastEndIndexDesc", [717, 705, 42, 42, 1386]),
+    ("RangePastEndRowidAsc", [717, 705, 42, 42, 1386]),
+    ("RangePastEndRowidDesc", [717, 705, 42, 42, 1386]),
     ("RangeRowidAsc", [705, 699, 42, 42, 1386]),
     ("RangeRowidDesc", [705, 699, 42, 42, 1386]),
     ("UpdateIndexKey", [3351, 0, 4704, 1344, 2688]),
@@ -2564,6 +2628,17 @@ fn test_mvcc_query_cost_scaling() {
                 &mut report,
                 &mut totals,
             );
+            if source == ProbeSource::Btree && NO_MVSTORE_ENTRY_IN_RANGE.contains(&query) {
+                for run in [&small[i], &large[i]] {
+                    if run.work.mvcc_entries_examined > 2 {
+                        failures.push(format!(
+                            "{name}: examines {} MvStore entries, but the MvStore has no \
+                             entry in the range",
+                            run.work.mvcc_entries_examined
+                        ));
+                    }
+                }
+            }
             if source == ProbeSource::MvStore && READS_ONE_MVSTORE_ROW.contains(&query) {
                 for run in [&small[i], &large[i]] {
                     // A join may rewind its outer table once.
@@ -2580,6 +2655,20 @@ fn test_mvcc_query_cost_scaling() {
     }
     finish(&report, &failures, &totals);
 }
+
+/// Range scans whose range has no MvStore entry when the B-tree holds the probe rows: the
+/// rows of the state are outside the range. The cursor knows the end of the range, so it
+/// examines only the first MvStore entry past the end: once in its MvStore walk, and once
+/// in the forward scan that checks the B-tree rows of an index. It does not compare each
+/// B-tree row with an MvStore entry.
+const NO_MVSTORE_ENTRY_IN_RANGE: [Query; 6] = [
+    Query::RangePastEndRowidAsc,
+    Query::RangePastEndRowidDesc,
+    Query::RangePastEndIndexAsc,
+    Query::RangePastEndIndexDesc,
+    Query::RangePastEndDescIndexAsc,
+    Query::RangePastEndDescIndexDesc,
+];
 
 /// Queries whose probes each match at most one row (a rowid or a UNIQUE key). When the
 /// MvStore holds a visible row with that key, the B-tree cannot hold another visible match,

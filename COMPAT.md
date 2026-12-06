@@ -898,6 +898,7 @@ Modifiers:
 | Copy           | ✅ Yes    |         |
 | Count          | ✅ Yes    |         |
 | CreateBTree    | ✅ Yes    |         |
+| CursorHint     | ✅ Yes    | Gives the end of a range scan to an MVCC cursor |
 | DecrJumpZero   | ✅ Yes    |         |
 | Delete         | ✅ Yes    |         |
 | Destroy        | ✅ Yes    |         |

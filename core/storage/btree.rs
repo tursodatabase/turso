@@ -48,8 +48,8 @@ use crate::{
     numeric::Numeric,
     return_corrupt, return_if_io,
     types::{
-        compare_immutable_iter, AsValueRef, IOResult, ImmutableRecord, ImmutableRecordRef, SeekKey,
-        SeekOp, Value, ValueRef,
+        compare_immutable_iter, AsValueRef, IOResult, ImmutableRecord, ImmutableRecordRef,
+        RangeEndHint, SeekKey, SeekOp, Value, ValueRef,
     },
     LimboError, Result,
 };
@@ -847,6 +847,18 @@ pub trait CursorTrait: Any + Send + Sync {
     /// Returns true if this cursor operates in MVCC mode.
     fn is_mvcc(&self) -> bool {
         false
+    }
+
+    /// Gives the end of the range that the scan after the next `seek`, `rewind` or `last`
+    /// reads. The VDBE stops that scan at the first row past the end, so the cursor can
+    /// stop there too and not read the entries past the end. This is only an
+    /// optimization: the cursor can also ignore the hint, as the default does.
+    ///
+    /// The next `seek`, `rewind` or `last` takes the hint, and the hint then lasts until the
+    /// one after it. A `seek`, `rewind` or `last` with no hint before it clears the hint.
+    /// `None` removes a hint that no `seek`, `rewind` or `last` took yet.
+    fn set_range_end_hint(&mut self, _hint: Option<RangeEndHint<'_>>) -> Result<()> {
+        Ok(())
     }
 
     // --- start: BTreeCursor specific functions ----
