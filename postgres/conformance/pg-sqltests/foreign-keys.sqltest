@@ -523,3 +523,47 @@ test fk-delete-all-still-allowed-when-truncate-refused {
 expect {
     0
 }
+
+test fk-truncate-parent-and-child-in-one-statement {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (id int PRIMARY KEY, pid int REFERENCES parent(id));
+    CREATE TABLE grandchild (cid int REFERENCES child(id));
+    INSERT INTO parent VALUES (1);
+    INSERT INTO child VALUES (10, 1);
+    INSERT INTO grandchild VALUES (10);
+    TRUNCATE parent, child, grandchild;
+    SELECT (SELECT count(*) FROM parent), (SELECT count(*) FROM child), (SELECT count(*) FROM grandchild);
+}
+expect {
+    0|0|0
+}
+
+test fk-truncate-several-refuses-when-outside-fk-references-one {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES parent(id));
+    CREATE TABLE extra (pid int REFERENCES parent(id));
+    INSERT INTO parent VALUES (1);
+    INSERT INTO child VALUES (1);
+    INSERT INTO extra VALUES (1);
+    TRUNCATE parent, child;
+}
+@sqlstate 0A000
+expect error {cannot truncate a table referenced in a foreign key constraint}
+
+test fk-truncate-duplicate-table-in-list {
+    CREATE TABLE a (id int);
+    INSERT INTO a VALUES (1), (2);
+    TRUNCATE a, a;
+    SELECT count(*) FROM a;
+}
+expect {
+    0
+}
+
+test fk-truncate-several-fails-when-one-table-is-missing {
+    CREATE TABLE a (id int);
+    INSERT INTO a VALUES (1);
+    TRUNCATE a, nosuch;
+}
+@sqlstate 42P01
+expect error {}
