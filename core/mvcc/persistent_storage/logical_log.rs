@@ -5206,7 +5206,7 @@ mod tests {
                     io.wait_for_completion(log.log_tx(tx).expect("write"))
                         .expect("complete write");
                 }
-                let stored = read_file_bytes(file, &io);
+                let stored = read_file_to_vec(&file);
                 let header = validate_log_header(&stored[..LOG_HDR_SIZE]).expect("header");
                 let mut source_crc = header.initial_crc();
                 let mut wire_crc = source_crc;
@@ -5287,7 +5287,7 @@ mod tests {
         );
         tx.portable_changes_enabled = true;
         write_first_encrypted_tx(file.clone(), &io, &crypto, tx);
-        let stored = read_file_bytes(file, &io);
+        let stored = read_file_to_vec(&file);
         let header = validate_log_header(&stored[..LOG_HDR_SIZE]).expect("header");
         let frame = &stored[LOG_HDR_SIZE..];
         let mut output = Vec::new();
@@ -5371,7 +5371,7 @@ mod tests {
         );
         tx.portable_changes_enabled = true;
         write_first_encrypted_tx(file.clone(), &io, &crypto, tx);
-        let stored = read_file_bytes(file, &io);
+        let stored = read_file_to_vec(&file);
         let log_header = validate_log_header(&stored[..LOG_HDR_SIZE]).unwrap();
         let frame = &stored[LOG_HDR_SIZE..];
         let mut plaintext = Vec::new();
@@ -5632,11 +5632,6 @@ mod tests {
             }
         }
         None
-    }
-
-    fn read_file_bytes(file: Arc<dyn crate::File>, io: &Arc<dyn crate::IO>) -> Vec<u8> {
-        let _ = io;
-        read_file_to_vec(&file)
     }
 
     fn overwrite_file_bytes(file: Arc<dyn crate::File>, io: &Arc<dyn crate::IO>, bytes: &[u8]) {
@@ -6395,7 +6390,7 @@ mod tests {
         let c = log.log_tx(tx).unwrap();
         io.wait_for_completion(c).unwrap();
 
-        let frame = read_file_bytes(file, &io);
+        let frame = read_file_to_vec(&file);
         let header = LogHeader::decode(&frame[..LOG_HDR_SIZE]).unwrap();
         assert_eq!(header.version, LOG_VERSION);
         assert_eq!(
@@ -6428,7 +6423,7 @@ mod tests {
             io.wait_for_completion(c).unwrap();
         }
 
-        let frame = read_file_bytes(file, &io);
+        let frame = read_file_to_vec(&file);
         let header = LogHeader::decode(&frame[..LOG_HDR_SIZE]).unwrap();
         assert_eq!(header.version, LOG_VERSION);
         assert_eq!(
@@ -6480,8 +6475,8 @@ mod tests {
         log
     }
 
-    fn file_header_version(file: Arc<dyn crate::File>, io: &Arc<dyn crate::IO>) -> u8 {
-        let bytes = read_file_bytes(file, io);
+    fn file_header_version(file: Arc<dyn crate::File>) -> u8 {
+        let bytes = read_file_to_vec(&file);
         LogHeader::decode(&bytes[..LOG_HDR_SIZE]).unwrap().version
     }
 
@@ -6504,7 +6499,7 @@ mod tests {
         let mut log = lml2_logical_log(file.clone(), &io);
         let c = log.log_tx(test_tx(10, 1)).unwrap();
         io.wait_for_completion(c).unwrap();
-        assert_eq!(file_header_version(file, &io), LOG_VERSION);
+        assert_eq!(file_header_version(file), LOG_VERSION);
         assert_eq!(log.header.as_ref().unwrap().version, LOG_VERSION);
     }
 
@@ -6516,10 +6511,10 @@ mod tests {
         let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
         let file = open_test_file(&io, "non-empty-lml2-append.db-log");
         let mut log = non_empty_lml2_logical_log(file.clone(), &io, test_tx(10, 1));
-        assert_eq!(file_header_version(file.clone(), &io), LOG_VERSION_V2);
+        assert_eq!(file_header_version(file.clone()), LOG_VERSION_V2);
         let c = log.log_tx(test_tx(20, 2)).unwrap();
         io.wait_for_completion(c).unwrap();
-        assert_eq!(file_header_version(file, &io), LOG_VERSION_V2);
+        assert_eq!(file_header_version(file), LOG_VERSION_V2);
         assert_eq!(log.header.as_ref().unwrap().version, LOG_VERSION_V2);
     }
 
@@ -6538,7 +6533,7 @@ mod tests {
 
         let c = log.log_tx(test_tx(20, 2)).unwrap();
         io.wait_for_completion(c).unwrap();
-        assert_eq!(file_header_version(file.clone(), &io), LOG_VERSION);
+        assert_eq!(file_header_version(file.clone()), LOG_VERSION);
 
         let mut portable_tx = test_tx(30, 3);
         portable_tx.portable_changes_enabled = true;
@@ -6549,7 +6544,7 @@ mod tests {
             .is_none());
         let c = log.log_tx(portable_tx).unwrap();
         io.wait_for_completion(c).unwrap();
-        assert_eq!(file_header_version(file, &io), LOG_VERSION);
+        assert_eq!(file_header_version(file), LOG_VERSION);
     }
 
     /// What this test checks: a fresh-header reset of an LML2 log leaves a
@@ -6563,7 +6558,7 @@ mod tests {
         let c = log.reset_to_fresh_header().unwrap();
         io.wait_for_completion(c).unwrap();
         assert_eq!(file.size().unwrap(), LOG_HDR_SIZE as u64);
-        assert_eq!(file_header_version(file, &io), LOG_VERSION);
+        assert_eq!(file_header_version(file), LOG_VERSION);
         assert_eq!(log.header.as_ref().unwrap().version, LOG_VERSION);
     }
 
@@ -6606,7 +6601,7 @@ mod tests {
         let c = log.log_tx(portable_tx).unwrap();
         io.wait_for_completion(c).unwrap();
 
-        let frame = read_file_bytes(file, &io);
+        let frame = read_file_to_vec(&file);
         let header = LogHeader::decode(&frame[..LOG_HDR_SIZE]).unwrap();
         assert_eq!(header.version, LOG_VERSION);
 
@@ -6676,7 +6671,7 @@ mod tests {
             .is_none());
         assert_eq!(log.header.as_ref().unwrap().version, LOG_VERSION);
 
-        let bytes = read_file_bytes(inner, &io);
+        let bytes = read_file_to_vec(&inner);
         let header = LogHeader::decode(&bytes[..LOG_HDR_SIZE]).unwrap();
         assert_eq!(header.version, LOG_VERSION);
     }
@@ -6709,7 +6704,7 @@ mod tests {
         let c = log.update_header().unwrap();
         io.wait_for_completion(c).unwrap();
         let published = log.header.as_ref().unwrap().clone();
-        let bytes = read_file_bytes(inner, &io);
+        let bytes = read_file_to_vec(&inner);
         let on_disk = LogHeader::decode(&bytes[..LOG_HDR_SIZE]).unwrap();
         assert_eq!(published.version, on_disk.version);
         assert_eq!(published.salt, on_disk.salt);
@@ -6748,7 +6743,7 @@ mod tests {
         assert_eq!(log.header.as_ref().unwrap().salt, before.salt);
         assert_eq!(log.offset, 0);
         assert_eq!(log.running_crc, derive_initial_crc(before.salt));
-        let bytes = read_file_bytes(inner.clone(), &io);
+        let bytes = read_file_to_vec(&inner);
         assert_eq!(bytes.len(), LOG_HDR_SIZE);
         assert_eq!(LogHeader::decode(&bytes).unwrap().salt, before.salt);
 
@@ -6759,7 +6754,7 @@ mod tests {
         let after = log.header.as_ref().unwrap().clone();
         assert_ne!(after.salt, before.salt);
         assert_eq!(log.running_crc, derive_initial_crc(after.salt));
-        let bytes = read_file_bytes(inner, &io);
+        let bytes = read_file_to_vec(&inner);
         assert_eq!(
             LogHeader::decode(&bytes[..LOG_HDR_SIZE]).unwrap().salt,
             after.salt
@@ -6949,7 +6944,7 @@ mod tests {
         let c = log.log_tx(tx).unwrap();
         io.wait_for_completion(c).unwrap();
 
-        let frame = read_file_bytes(file, &io);
+        let frame = read_file_to_vec(&file);
         let tx_header_start = LOG_HDR_SIZE;
         let body_start = LOG_HDR_SIZE + TX_EXT_HEADER_SIZE;
         assert_eq!(
@@ -7071,7 +7066,7 @@ mod tests {
                 tx,
             );
 
-            let frame_bytes = read_file_bytes(file.clone(), &io);
+            let frame_bytes = read_file_to_vec(&file);
             let actual_payload_size = u64::from_le_bytes(
                 frame_bytes[LOG_HDR_SIZE + 4..LOG_HDR_SIZE + 12]
                     .try_into()
@@ -7109,7 +7104,7 @@ mod tests {
         );
         append_encrypted_tx(&mut log, &io, tx);
 
-        let frame_bytes = read_file_bytes(file.clone(), &io);
+        let frame_bytes = read_file_to_vec(&file);
         let payload_size = u64::from_le_bytes(
             frame_bytes[LOG_HDR_SIZE + 4..LOG_HDR_SIZE + 12]
                 .try_into()
@@ -7159,7 +7154,7 @@ mod tests {
                 tx,
             );
 
-            let frame_hdr = read_file_bytes(file.clone(), &io);
+            let frame_hdr = read_file_to_vec(&file);
             let payload_size = u64::from_le_bytes(
                 frame_hdr[LOG_HDR_SIZE + 4..LOG_HDR_SIZE + 12]
                     .try_into()
@@ -7353,7 +7348,7 @@ mod tests {
         let tx = crate::mvcc::database::LogRecord::for_test(250, &[row_version], None);
         let file = write_single_encrypted_tx(&io, "enc-index-boundary.db-log", &enc_ctx, tx);
 
-        let frame_bytes = read_file_bytes(file.clone(), &io);
+        let frame_bytes = read_file_to_vec(&file);
         let payload_size = u64::from_le_bytes(
             frame_bytes[LOG_HDR_SIZE + 4..LOG_HDR_SIZE + 12]
                 .try_into()
@@ -7597,7 +7592,7 @@ mod tests {
         assert_eq!(base_ops.len(), 1);
         assert_upsert_table_op(&base_ops[0], (-2).into(), 1, &expected_record_bytes, 333);
 
-        let base_bytes = read_file_bytes(base_file, &io);
+        let base_bytes = read_file_to_vec(&base_file);
         let payload_size = u64::from_le_bytes(
             base_bytes[LOG_HDR_SIZE + 4..LOG_HDR_SIZE + 12]
                 .try_into()
@@ -7733,7 +7728,7 @@ mod tests {
         let c = log.log_tx(second_tx).unwrap();
         io.wait_for_completion(c).unwrap();
 
-        let base_bytes = read_file_bytes(file.clone(), &io);
+        let base_bytes = read_file_to_vec(&file);
         let second_payload_size = u64::from_le_bytes(
             base_bytes[second_frame_start + 4..second_frame_start + 12]
                 .try_into()
