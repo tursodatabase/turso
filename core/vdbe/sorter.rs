@@ -3,8 +3,8 @@ use crate::types::IOResultOr;
 use crate::{turso_assert, turso_assert_eq};
 use branches::mark_unlikely;
 
+use crate::sync::Arc;
 use crate::sync::RwLock;
-use crate::sync::{atomic, Arc};
 use bumpalo::Bump;
 use std::cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd, Reverse};
 use std::ptr::NonNull;
@@ -18,13 +18,16 @@ use crate::types::compare_immutable_iter;
 use crate::types::{cmp_in_column, IOCompletions, ValueIterator};
 use crate::{
     error::LimboError,
-    io::{start_in_group, Buffer, Completion, CompletionGroup, File, IO},
-    storage::sqlite3_ondisk::{read_varint, varint_len, write_varint},
+    io::{drive_decoder, Buffer, Completion, CompletionGroup, File, InFlightRead, IO},
+    storage::sqlite3_ondisk::{varint_len, write_varint},
     translate::collate::CollationSeq,
     types::{IOResult, ImmutableRecord, KeyInfo, RecordBuf, ValueRef},
     Result,
 };
 use crate::{io_yield_one, return_if_io, CompletionError};
+
+mod chunk_decoder;
+use chunk_decoder::ChunkDecoder;
 
 /// Bit position of the 3-bit class rank in a normalized key.
 const NORM_CLASS_SHIFT: u32 = 61;
@@ -186,7 +189,7 @@ pub struct Sorter {
     /// State machine for [Sorter::init_chunk_heap]
     init_chunk_heap_state: InitChunkHeapState,
     /// Pending IO completion along with the chunk index that needs to be retried after IO completes.
-    pending_completion: Option<(Completion, usize)>,
+    pending_chunk: Option<usize>,
     /// Temp storage mode (memory vs file) for spilled data
     temp_store: crate::TempStore,
 }
@@ -231,7 +234,7 @@ impl Sorter {
             sort_state: SortState::Start,
             insert_state: InsertState::Start,
             init_chunk_heap_state: InitChunkHeapState::Start,
-            pending_completion: None,
+            pending_chunk: None,
             temp_store,
         };
         Ok(this)
@@ -279,9 +282,11 @@ impl Sorter {
                 }
                 SortState::InitHeap => {
                     // Check for write errors before proceeding
-                    if self.chunks.iter().any(|chunk| {
-                        matches!(*chunk.io_state.read(), SortedChunkIOState::WriteError)
-                    }) {
+                    if self
+                        .chunks
+                        .iter()
+                        .any(|chunk| matches!(*chunk.write_state.read(), ChunkWriteState::Error))
+                    {
                         return Err(CompletionError::IOError(
                             std::io::ErrorKind::WriteZero,
                             "sorter write",
@@ -290,7 +295,7 @@ impl Sorter {
                     }
                     turso_assert!(
                         !self.chunks.iter().any(|chunk| {
-                            matches!(*chunk.io_state.read(), SortedChunkIOState::WaitingForWrite)
+                            matches!(*chunk.write_state.read(), ChunkWriteState::Waiting)
                         }),
                         "chunks should been written"
                     );
@@ -417,7 +422,7 @@ impl Sorter {
                         }
                         // Check for write errors immediately after flush completes
                         if self.chunks.iter().any(|chunk| {
-                            matches!(*chunk.io_state.read(), SortedChunkIOState::WriteError)
+                            matches!(*chunk.write_state.read(), ChunkWriteState::Error)
                         }) {
                             return Err(CompletionError::IOError(
                                 std::io::ErrorKind::WriteZero,
@@ -456,11 +461,11 @@ impl Sorter {
                 let read_buffer_size = self.max_buffer_size / self.chunks.len();
                 self.chunk_heap.try_reserve(self.chunks.len())?;
                 for chunk in self.chunks.iter_mut() {
-                    chunk.grow_buffer(read_buffer_size)?;
+                    chunk.decoder.grow_buffer(read_buffer_size)?;
                 }
                 let mut group = CompletionGroup::new(|_| {});
                 for chunk in self.chunks.iter_mut() {
-                    if let Err(e) = chunk.read(Some(&mut group)) {
+                    if let Err(e) = chunk.start_read(&mut group) {
                         tracing::error!("Failed to read chunk: {e}");
                         group.cancel();
                         self.io.drain_completions(group.completions())?;
@@ -472,12 +477,14 @@ impl Sorter {
                 io_yield_one!(completion);
             }
             InitChunkHeapState::PushChunk { mut chunk_idx } => {
-                // Make sure all chunks read at least one record into their buffer.
+                // The first read of each chunk is in the group of the
+                // `Start` state. A later read is the read of one chunk, and
+                // the loop below yields on it.
                 turso_assert!(
-                    !self.chunks.iter().any(|chunk| matches!(
-                        *chunk.io_state.read(),
-                        SortedChunkIOState::WaitingForRead
-                    )),
+                    self.chunks[chunk_idx..]
+                        .iter()
+                        .skip(1)
+                        .all(|chunk| !chunk.read_is_pending()),
                     "chunks should have been read"
                 );
                 while chunk_idx < self.chunks.len() {
@@ -496,33 +503,27 @@ impl Sorter {
     /// Returns the next record from the chunk heap in sorted order.
     ///
     /// The heap contains at most one record per chunk. When we pop a record, we try to refill
-    /// from that chunk. If IO is needed, we store it in `pending_completion` and wait for it
-    /// on the next call before popping again - this ensures all non-exhausted chunks have
+    /// from that chunk. If IO is needed, we store the chunk in `pending_chunk` and refill from
+    /// it on the next call before popping again - this ensures all non-exhausted chunks have
     /// a record in the heap before we decide which is smallest.
     fn next_from_chunk_heap(&mut self) -> IOResultOr<Option<Box<BoxedSortableRecord>>> {
-        // If there is a pending IO, we must wait for it before popping from the heap,
+        // If a refill is pending, we must complete it before popping from the heap,
         // otherwise we might return records out of order.
-        while let Some((completion, chunk_idx)) = self.pending_completion.take() {
-            if !completion.succeeded() {
-                // IO not complete - put it back and yield
-                self.pending_completion = Some((completion.clone(), chunk_idx));
-                return Ok(IOResult::IO(IOCompletions(completion)));
+        if let Some(chunk_idx) = self.pending_chunk {
+            if let Some(completion) = self.push_to_chunk_heap(chunk_idx)? {
+                io_yield_one!(completion);
             }
-            // IO completed - push result to heap and retry
-            if let Some(c) = self.push_to_chunk_heap(chunk_idx)? {
-                self.pending_completion = Some((c, chunk_idx));
-            }
+            self.pending_chunk = None;
         }
 
-        // No pending IO - safe to pop from heap
         if let Some((next_record, chunk_idx)) = self.chunk_heap.pop() {
-            if let Some(c) = self.push_to_chunk_heap(chunk_idx)? {
-                self.pending_completion = Some((c, chunk_idx));
+            if self.push_to_chunk_heap(chunk_idx)?.is_some() {
+                self.pending_chunk = Some(chunk_idx);
             }
             return Ok(IOResult::Done(Some(next_record.0)));
         }
 
-        // Heap empty and no pending IO - sorter exhausted
+        // Heap empty and no pending refill - sorter exhausted
         Ok(IOResult::Done(None))
     }
 
@@ -532,7 +533,7 @@ impl Sorter {
         let chunk = &mut self.chunks[chunk_idx];
 
         match chunk.next()? {
-            ChunkNextResult::Done(Some(record)) => {
+            IOResult::Done(Some(record)) => {
                 self.chunk_heap.try_push((
                     Reverse(Box::new(BoxedSortableRecord::new(
                         record,
@@ -543,8 +544,8 @@ impl Sorter {
                 ))?;
                 Ok(None)
             }
-            ChunkNextResult::Done(None) => Ok(None),
-            ChunkNextResult::IO(io) => Ok(Some(io)),
+            IOResult::Done(None) => Ok(None),
+            IOResult::IO(IOCompletions(completion)) => Ok(Some(completion)),
         }
     }
 
@@ -594,8 +595,13 @@ impl Sorter {
             chunk_size += size_len + record_size;
         }
 
-        let mut chunk = SortedChunk::new(chunk_file, self.next_chunk_offset, chunk_buffer_size)?;
-        let c = chunk.write(&self.records, record_size_lengths, chunk_size)?;
+        let mut chunk = SortedChunk::new(
+            chunk_file,
+            self.next_chunk_offset,
+            chunk_size,
+            chunk_buffer_size,
+        )?;
+        let c = chunk.write(&self.records, record_size_lengths)?;
         self.chunks.try_push(chunk)?;
 
         self.records.clear();
@@ -610,267 +616,77 @@ impl Sorter {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum NextState {
-    Start,
-    Finish,
-}
-
 /// A sorted chunk represents a portion of sorted data that has been written to disk
 /// during external merge sort. When the in-memory buffer fills up, records are sorted
 /// and flushed to a chunk file. During the merge phase, chunks are read back and merged
 /// using a heap to produce the final sorted output.
 ///
-/// # Buffer management
-///
-/// The chunk uses a read buffer (`buffer`) to read data from disk. The buffer
-/// has two relevant sizes:
-/// - `buffer.len()` (capacity): The total allocated size of the buffer. It is set at
-///   creation and can only grow with [SortedChunk::grow_buffer] before the first read.
-/// - `buffer_len`: The amount of valid data currently in the buffer (0 to capacity)
-///
-/// The difference `buffer.len() - buffer_len` is the free space available for reading
-/// more data from disk.
-///
-/// # Reading progress
-///
-/// - `chunk_size`: Total bytes of this chunk on disk (set when chunk is written)
-/// - `total_bytes_read`: Cumulative bytes read from disk so far (0 to chunk_size)
-///
-/// The difference `chunk_size - total_bytes_read` is the remaining data on disk that
-/// hasn't been read yet. When `total_bytes_read == chunk_size`, we've read all data.
-///
-/// # Record parsing
-///
-/// Data flows: disk -> buffer -> records -> caller
-///
-/// 1. `read()` fills `buffer` from disk, updates `total_bytes_read`
-/// 2. `next()` parses records from `buffer` into `records` vec, updates `buffer_len`
-/// 3. `next()` returns records one at a time from `records`
-///
-/// Incomplete records at the end of the buffer are kept (buffer compacted) until
-/// more data is read to complete them.
+/// This type does only the IO: it writes the chunk, issues the reads and gives
+/// back their completions. [`ChunkDecoder`] has the rules of the chunk format
+/// and gets the bytes from this type.
 struct SortedChunk {
     /// The file containing the chunk data.
     file: Arc<dyn File>,
-    /// Byte offset where this chunk starts in the file.
-    start_offset: u64,
-    /// Total size of this chunk in bytes (set during write, used to detect EOF during read).
-    chunk_size: usize,
-    /// Buffer for reading data from disk. The capacity (`buffer.len()`) does not change
-    /// once reading starts; use `buffer_len` for the amount of valid data.
-    buffer: Arc<RwLock<Vec<u8>>>,
-    /// Amount of valid (unparsed) data in `buffer`, from index 0 to buffer_len.
-    /// This is separate from buffer.len() because we reuse the same allocation.
-    buffer_len: Arc<atomic::AtomicUsize>,
-    /// Records parsed from the buffer, waiting to be returned by `next()`.
-    /// Stored in reverse order so we can efficiently pop from the end.
-    records: Vec<ImmutableRecord>,
-    /// Current async IO state (None, WaitingForRead, ReadComplete, ReadEOF, etc).
-    io_state: Arc<RwLock<SortedChunkIOState>>,
-    /// Cumulative bytes read from disk. When this equals `chunk_size`, we've read everything.
-    total_bytes_read: Arc<atomic::AtomicUsize>,
-    /// State machine for the `next()` method.
-    next_state: NextState,
-}
-
-enum ChunkNextResult {
-    Done(Option<ImmutableRecord>),
-    IO(Completion),
+    decoder: ChunkDecoder,
+    /// A read that the decoder did not get yet.
+    in_flight_read: Option<InFlightRead>,
+    write_state: Arc<RwLock<ChunkWriteState>>,
 }
 
 impl SortedChunk {
-    fn new(file: Arc<dyn File>, start_offset: usize, buffer_size: usize) -> Result<Self> {
+    fn new(
+        file: Arc<dyn File>,
+        start_offset: usize,
+        chunk_size: usize,
+        buffer_size: usize,
+    ) -> Result<Self> {
         Ok(Self {
             file,
-            start_offset: start_offset as u64,
-            chunk_size: 0,
-            buffer: Arc::new(RwLock::new(try_vec![0; buffer_size]?)),
-            buffer_len: Arc::new(atomic::AtomicUsize::new(0)),
-            records: vec![],
-            io_state: Arc::new(RwLock::new(SortedChunkIOState::None)),
-            total_bytes_read: Arc::new(atomic::AtomicUsize::new(0)),
-            next_state: NextState::Start,
+            decoder: ChunkDecoder::new(start_offset as u64, chunk_size, buffer_size)?,
+            in_flight_read: None,
+            write_state: Arc::new(RwLock::new(ChunkWriteState::None)),
         })
-    }
-
-    fn buffer_len(&self) -> usize {
-        self.buffer_len.load(atomic::Ordering::SeqCst)
-    }
-
-    /// Grows the read buffer to `size` bytes, but never past the size of the
-    /// chunk. Must be called before the first read.
-    fn grow_buffer(&mut self, size: usize) -> Result<()> {
-        turso_assert_eq!(self.total_bytes_read.load(atomic::Ordering::SeqCst), 0);
-        let size = size.min(self.chunk_size);
-        let mut buffer = self.buffer.write();
-        if size > buffer.len() {
-            let additional = size - buffer.len();
-            buffer.try_reserve_exact(additional)?;
-            buffer.resize(size, 0);
-        }
-        Ok(())
-    }
-
-    fn set_buffer_len(&self, len: usize) {
-        self.buffer_len.store(len, atomic::Ordering::SeqCst);
     }
 
     /// Returns the next record from this chunk, or None if exhausted.
     ///
-    /// May return `ChunkNextResult::IO` if async IO is needed, in which case
-    /// the caller should wait for the completion and call `next()` again.
-    ///
-    /// Internally manages a two-phase state machine:
-    /// - `Start`: Parse records from buffer, issue prefetch read if needed
-    /// - `Finish`: Return the next parsed record
-    fn next(&mut self) -> Result<ChunkNextResult> {
-        loop {
-            match self.next_state {
-                NextState::Start => {
-                    let mut buffer_len = self.buffer_len();
-                    if self.records.is_empty() && buffer_len == 0 {
-                        return Ok(ChunkNextResult::Done(None));
-                    }
-
-                    if self.records.is_empty() {
-                        let mut buffer_ref = self.buffer.write();
-                        let buffer = buffer_ref.as_mut_slice();
-                        let mut buffer_offset = 0;
-                        while buffer_offset < buffer_len {
-                            // Extract records from the buffer until we run out of the buffer or we hit an incomplete record.
-                            let (record_size, bytes_read) =
-                                match read_varint(&buffer[buffer_offset..buffer_len]) {
-                                    Ok((record_size, bytes_read)) => {
-                                        (record_size as usize, bytes_read)
-                                    }
-                                    Err(LimboError::Corrupt(_))
-                                        if *self.io_state.read() != SortedChunkIOState::ReadEOF =>
-                                    {
-                                        // Failed to decode a partial varint.
-                                        break;
-                                    }
-                                    Err(e) => {
-                                        return Err(e);
-                                    }
-                                };
-                            if record_size > buffer_len - (buffer_offset + bytes_read) {
-                                if *self.io_state.read() == SortedChunkIOState::ReadEOF {
-                                    crate::bail_corrupt_error!("Incomplete record");
-                                }
-                                break;
-                            }
-                            buffer_offset += bytes_read;
-
-                            let mut record = ImmutableRecord::new(record_size)?;
-                            record.start_serialization(
-                                &buffer[buffer_offset..buffer_offset + record_size],
-                            )?;
-                            buffer_offset += record_size;
-
-                            self.records.try_push(record)?;
-                        }
-                        if buffer_offset < buffer_len {
-                            buffer.copy_within(buffer_offset..buffer_len, 0);
-                            buffer_len -= buffer_offset;
-                        } else {
-                            buffer_len = 0;
-                        }
-                        self.set_buffer_len(buffer_len);
-
-                        self.records.reverse();
-                    }
-
-                    self.next_state = NextState::Finish;
-                    // Prefetch: if down to last record, try to read more data into the buffer.
-                    if self.records.len() == 1
-                        && *self.io_state.read() != SortedChunkIOState::ReadEOF
-                    {
-                        if let Some(c) = self.read(None)? {
-                            if !c.succeeded() {
-                                return Ok(ChunkNextResult::IO(c));
-                            }
-                        }
-                    }
-                }
-                NextState::Finish => {
-                    self.next_state = NextState::Start;
-                    return Ok(ChunkNextResult::Done(self.records.pop()));
-                }
-            }
-        }
+    /// Does not block: when a read is not complete, returns its completion.
+    /// The caller waits for the completion and calls `next()` again.
+    fn next(&mut self) -> Result<IOResult<Option<ImmutableRecord>>> {
+        drive_decoder(
+            self.file.as_ref(),
+            &mut self.in_flight_read,
+            &mut self.decoder,
+            ChunkDecoder::feed,
+            ChunkDecoder::next_record,
+        )
     }
 
-    /// Issues an async read to fill the buffer with more data from the chunk file.
-    ///
-    /// Reads up to `min(free_buffer_space, remaining_chunk_bytes)` bytes. Returns `None`
-    /// if there's no room in the buffer or no data left to read (no IO issued).
-    ///
-    /// On completion, appends data to `buffer` and updates `buffer_len` and `total_bytes_read`.
-    /// Reads more of the chunk file into the buffer. The read is added to
-    /// `group`, when given, before it is submitted.
-    fn read(&mut self, group: Option<&mut CompletionGroup>) -> Result<Option<Completion>> {
-        let free_buffer_space = self.buffer.read().len() - self.buffer_len();
-        let remaining_chunk_bytes =
-            self.chunk_size - self.total_bytes_read.load(atomic::Ordering::SeqCst);
-        let read_buffer_size = free_buffer_space.min(remaining_chunk_bytes);
-
-        // If there's no room in the buffer or nothing left to read, skip the read.
-        if read_buffer_size == 0 {
-            if remaining_chunk_bytes == 0 {
-                // No more data in the chunk file.
-                *self.io_state.write() = SortedChunkIOState::ReadEOF;
-            }
-            return Ok(None);
+    /// Starts the first read of the chunk before the decoder asks for it, so
+    /// that the first reads of all chunks run together in `group`.
+    fn start_read(&mut self, group: &mut CompletionGroup) -> Result<()> {
+        turso_assert!(self.in_flight_read.is_none(), "a read is in flight");
+        if let Some(request) = self.decoder.read_request() {
+            self.in_flight_read = Some(InFlightRead::start(
+                self.file.as_ref(),
+                request,
+                Some(group),
+            )?);
         }
+        Ok(())
+    }
 
-        *self.io_state.write() = SortedChunkIOState::WaitingForRead;
-
-        let read_buffer = Buffer::new_temporary(read_buffer_size);
-        let read_buffer_ref = Arc::new(read_buffer);
-
-        let chunk_io_state_copy = self.io_state.clone();
-        let stored_buffer_copy = self.buffer.clone();
-        let stored_buffer_len_copy = self.buffer_len.clone();
-        let total_bytes_read_copy = self.total_bytes_read.clone();
-        let read_complete = Box::new(move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
-            let Ok((buf, bytes_read)) = res else {
-                return None;
-            };
-            let read_buf = buf.as_slice();
-
-            let bytes_read = bytes_read as usize;
-            if bytes_read == 0 {
-                *chunk_io_state_copy.write() = SortedChunkIOState::ReadEOF;
-                return None;
-            }
-            *chunk_io_state_copy.write() = SortedChunkIOState::ReadComplete;
-
-            let mut stored_buf_ref = stored_buffer_copy.write();
-            let stored_buf = stored_buf_ref.as_mut_slice();
-            let mut stored_buf_len = stored_buffer_len_copy.load(atomic::Ordering::SeqCst);
-
-            stored_buf[stored_buf_len..stored_buf_len + bytes_read]
-                .copy_from_slice(&read_buf[..bytes_read]);
-            stored_buf_len += bytes_read;
-
-            stored_buffer_len_copy.store(stored_buf_len, atomic::Ordering::SeqCst);
-            total_bytes_read_copy.fetch_add(bytes_read, atomic::Ordering::SeqCst);
-            None
-        });
-
-        let c = Completion::new_read(read_buffer_ref, read_complete);
-        let offset =
-            self.start_offset + self.total_bytes_read.load(atomic::Ordering::SeqCst) as u64;
-        let c = start_in_group(group, c, |c| self.file.pread(offset, c))?;
-        Ok(Some(c))
+    fn read_is_pending(&self) -> bool {
+        self.in_flight_read
+            .as_ref()
+            .is_some_and(|read| !read.completion().finished())
     }
 
     #[turso_macros::spec(requires: [
         records_in_order(records.iter()),
         record_size_lengths.len() == records.len(),
         // SAFETY: the caller keeps the arena of `records` alive.
-        chunk_size == records.iter().zip(&record_size_lengths)
+        self.decoder.chunk_size() == records.iter().zip(&record_size_lengths)
             .map(|(r, len)| len + unsafe { r.as_ref() }.payload().len())
             .sum::<usize>(),
     ])]
@@ -878,13 +694,11 @@ impl SortedChunk {
         &mut self,
         records: &[NonNull<ArenaSortableRecord>],
         record_size_lengths: Vec<usize>,
-        chunk_size: usize,
     ) -> Result<Completion> {
-        turso_assert_eq!(*self.io_state.read(), SortedChunkIOState::None);
-        *self.io_state.write() = SortedChunkIOState::WaitingForWrite;
-        self.chunk_size = chunk_size;
+        turso_assert_eq!(*self.write_state.read(), ChunkWriteState::None);
+        *self.write_state.write() = ChunkWriteState::Waiting;
 
-        let buffer = Buffer::new_temporary(self.chunk_size);
+        let buffer = Buffer::new_temporary(self.decoder.chunk_size());
 
         let mut buf_pos = 0;
         let buf = buffer.as_mut_slice();
@@ -902,23 +716,25 @@ impl SortedChunk {
         let buffer_ref = Arc::new(buffer);
 
         let buffer_ref_copy = buffer_ref.clone();
-        let chunk_io_state_copy = self.io_state.clone();
+        let write_state_copy = self.write_state.clone();
         let write_complete = Box::new(move |res: Result<i32, CompletionError>| {
             let Ok(bytes_written) = res else {
-                *chunk_io_state_copy.write() = SortedChunkIOState::WriteError;
+                *write_state_copy.write() = ChunkWriteState::Error;
                 return;
             };
             let buf_len = buffer_ref_copy.len();
             if bytes_written < buf_len as i32 {
                 tracing::error!("wrote({bytes_written}) less than expected({buf_len})");
-                *chunk_io_state_copy.write() = SortedChunkIOState::WriteError;
+                *write_state_copy.write() = ChunkWriteState::Error;
             } else {
-                *chunk_io_state_copy.write() = SortedChunkIOState::WriteComplete;
+                *write_state_copy.write() = ChunkWriteState::Complete;
             }
         });
 
         let c = Completion::new_write(write_complete);
-        let c = self.file.pwrite(self.start_offset, buffer_ref, c)?;
+        let c = self
+            .file
+            .pwrite(self.decoder.start_offset(), buffer_ref, c)?;
         Ok(c)
     }
 }
@@ -1168,15 +984,13 @@ impl PartialEq for BoxedSortableRecord {
 
 impl Eq for BoxedSortableRecord {}
 
+/// The state of the write of a chunk to its file.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-enum SortedChunkIOState {
-    WaitingForRead,
-    ReadComplete,
-    WaitingForWrite,
-    WriteComplete,
-    WriteError,
-    ReadEOF,
+enum ChunkWriteState {
     None,
+    Waiting,
+    Complete,
+    Error,
 }
 
 #[cfg(test)]
@@ -1414,7 +1228,9 @@ mod tests {
         let read_buffer_size = max_buffer_size / sorter.chunks.len();
         assert!(read_buffer_size > min_read_buffer_size);
         for chunk in sorter.chunks.iter() {
-            assert!(chunk.buffer.read().len() >= read_buffer_size.min(chunk.chunk_size));
+            assert!(
+                chunk.decoder.buffer_size() >= read_buffer_size.min(chunk.decoder.chunk_size())
+            );
         }
 
         for i in 0..n {
@@ -1427,58 +1243,233 @@ mod tests {
         assert!(!sorter.has_more());
     }
 
+    /// What a [`FaultyReadFile`] does to its reads.
+    #[derive(Clone, Copy)]
+    enum ReadFault {
+        /// A read returns at most this many bytes.
+        Short(usize),
+        /// The file ends at this offset.
+        EndOfFile(u64),
+        /// Each read fails.
+        Error,
+        /// The first record of the file has a size that is larger than the
+        /// file.
+        DamagedRecordSize,
+    }
+
+    /// A file with a fault in its reads.
+    struct FaultyReadFile {
+        inner: Arc<dyn File>,
+        fault: ReadFault,
+    }
+
+    impl File for FaultyReadFile {
+        fn lock_file(&self, exclusive: bool) -> Result<()> {
+            self.inner.lock_file(exclusive)
+        }
+
+        fn unlock_file(&self) -> Result<()> {
+            self.inner.unlock_file()
+        }
+
+        fn pread(&self, pos: u64, c: Completion) -> Result<Completion> {
+            let requested = c.as_read().buf().len();
+            let len = match self.fault {
+                ReadFault::Short(max_read) => requested.min(max_read),
+                ReadFault::EndOfFile(end) => requested.min(end.saturating_sub(pos) as usize),
+                ReadFault::Error => {
+                    c.error(CompletionError::Aborted);
+                    return Ok(c);
+                }
+                ReadFault::DamagedRecordSize => requested,
+            };
+            if len == 0 {
+                c.complete(0);
+                return Ok(c);
+            }
+            let damage_size = matches!(self.fault, ReadFault::DamagedRecordSize) && pos == 0;
+            let caller = c.clone();
+            let inner_read = Completion::new_read(
+                Arc::new(Buffer::new_temporary(len)),
+                move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
+                    match res {
+                        Ok((buf, n)) => {
+                            let n = n.max(0) as usize;
+                            let out = &mut caller.as_read().buf().as_mut_slice()[..n];
+                            out.copy_from_slice(&buf.as_slice()[..n]);
+                            if damage_size {
+                                // The largest varint.
+                                out[..9].fill(0xff);
+                            }
+                            caller.complete(n as i32);
+                        }
+                        Err(err) => caller.error(err),
+                    }
+                    None
+                },
+            );
+            drop(self.inner.pread(pos, inner_read)?);
+            Ok(c)
+        }
+
+        fn pwrite(&self, pos: u64, buffer: Arc<Buffer>, c: Completion) -> Result<Completion> {
+            self.inner.pwrite(pos, buffer, c)
+        }
+
+        fn sync(&self, c: Completion, sync_type: crate::io::FileSyncType) -> Result<Completion> {
+            self.inner.sync(c, sync_type)
+        }
+
+        fn size(&self) -> Result<u64> {
+            self.inner.size()
+        }
+
+        fn truncate(&self, len: u64, c: Completion) -> Result<Completion> {
+            self.inner.truncate(len, c)
+        }
+    }
+
+    /// Spills `num_records` records of 800 KB, largest key first, and puts
+    /// `fault` in the reads of each chunk. Returns the sorter and the
+    /// records.
+    fn spilled_sorter_with_read_fault(
+        io: Arc<dyn IO>,
+        temp_store: crate::TempStore,
+        num_records: i64,
+        fault: ReadFault,
+    ) -> (Sorter, std::vec::Vec<ImmutableRecord>) {
+        let mut sorter = Sorter::new(
+            &[SortOrder::Asc],
+            try_vec![CollationSeq::BINARY].unwrap(),
+            try_vec![None].unwrap(),
+            2000 * 1024,
+            4096,
+            io.clone(),
+            temp_store,
+        )
+        .unwrap();
+        let payload = try_vec![0; 800_000].unwrap();
+        let mut initial_records = Vec::new();
+        for i in (0..num_records).rev() {
+            let values =
+                try_vec![Value::from_i64(i), Value::from_slice(&payload).unwrap()].unwrap();
+            let record = ImmutableRecord::from_values(&values, values.len()).unwrap();
+            io.block(|| sorter.insert(&record)).unwrap();
+            initial_records.push(record);
+        }
+        if let Some(completion) = sorter.flush().unwrap() {
+            io.drain_completions(&[completion]).unwrap();
+        }
+        assert!(sorter.chunks.len() > 1);
+        for chunk in sorter.chunks.iter_mut() {
+            chunk.file = Arc::new(FaultyReadFile {
+                inner: chunk.file.clone(),
+                fault,
+            });
+        }
+        (sorter, initial_records)
+    }
+
+    /// Sorts spilled records whose reads return at most `max_read` bytes.
+    /// Returns how many times `sort` yielded.
+    fn sort_spilled_with_short_reads(
+        io: Arc<dyn IO>,
+        temp_store: crate::TempStore,
+        num_records: i64,
+        max_read: usize,
+    ) -> usize {
+        let (mut sorter, initial_records) = spilled_sorter_with_read_fault(
+            io.clone(),
+            temp_store,
+            num_records,
+            ReadFault::Short(max_read),
+        );
+        let mut yields = 0;
+        loop {
+            match sorter.sort().unwrap() {
+                IOResult::Done(()) => break,
+                IOResult::IO(completion) => {
+                    yields += 1;
+                    completion.wait(io.as_ref()).unwrap();
+                }
+            }
+        }
+        for expected in initial_records.iter().rev() {
+            assert_eq!(sorter.record(), Some(expected));
+            io.block(|| sorter.next()).unwrap();
+        }
+        assert!(!sorter.has_more());
+        yields
+    }
+
+    /// Sorts spilled records with `fault` in the reads. The sort must fail:
+    /// returns its error.
+    fn spilled_sort_error(fault: ReadFault) -> LimboError {
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+        let (mut sorter, initial_records) =
+            spilled_sorter_with_read_fault(io.clone(), crate::TempStore::Default, 6, fault);
+        let mut sort = || -> Result<usize> {
+            io.block(|| sorter.sort())?;
+            let mut records = 0;
+            while sorter.has_more() {
+                records += 1;
+                io.block(|| sorter.next())?;
+            }
+            Ok(records)
+        };
+        match sort() {
+            Err(error) => error,
+            Ok(records) => panic!(
+                "the sort returned {records} of {} records and no error",
+                initial_records.len()
+            ),
+        }
+    }
+
+    #[test]
+    fn spilled_sort_returns_each_record_when_reads_are_short() {
+        for num_records in [3, 6, 7] {
+            for max_read in [1 << 20, 300_000, 4096] {
+                let io = Arc::new(PlatformIO::new().unwrap());
+                sort_spilled_with_short_reads(io, crate::TempStore::Default, num_records, max_read);
+            }
+        }
+    }
+
+    #[test]
+    fn spilled_sort_fails_when_the_file_is_shorter_than_its_chunks() {
+        // The file ends in the first chunk, so the reads of the other chunks
+        // return no bytes.
+        let error = spilled_sort_error(ReadFault::EndOfFile(1_000_000));
+        assert!(matches!(error, LimboError::Corrupt(_)), "{error}");
+    }
+
+    #[test]
+    fn spilled_sort_fails_when_a_record_is_larger_than_the_read_buffer() {
+        let error = spilled_sort_error(ReadFault::DamagedRecordSize);
+        assert!(matches!(error, LimboError::Corrupt(_)), "{error}");
+    }
+
+    #[test]
+    fn spilled_sort_fails_when_a_read_fails() {
+        spilled_sort_error(ReadFault::Error);
+    }
+
     #[cfg(all(
         feature = "io_memory_yield",
         feature = "fs",
         not(target_family = "wasm")
     ))]
     #[test]
-    fn spilled_sort_resumes_heap_initialization_after_prefetch() {
+    fn spilled_sort_resumes_heap_initialization_after_a_read() {
         for num_records in [3, 6, 7] {
+            // The first read of a chunk gives no complete record, so the
+            // heap initialization must read each chunk again. One yield is
+            // for the first reads of all chunks.
             let io = Arc::new(crate::io::MemoryYieldIO::new());
-            let mut sorter = Sorter::new(
-                &[SortOrder::Asc],
-                try_vec![CollationSeq::BINARY].unwrap(),
-                try_vec![None].unwrap(),
-                2000 * 1024,
-                4096,
-                io.clone(),
-                crate::TempStore::File,
-            )
-            .unwrap();
-            let payload = try_vec![0; 800_000].unwrap();
-            let mut initial_records = Vec::new();
-            for i in (0..num_records).rev() {
-                let values =
-                    try_vec![Value::from_i64(i), Value::from_slice(&payload).unwrap()].unwrap();
-                let record = ImmutableRecord::from_values(&values, values.len()).unwrap();
-                io.block(|| sorter.insert(&record)).unwrap();
-                initial_records.push(record);
-            }
-
-            let mut prefetch_yields = 0;
-            loop {
-                match sorter.sort().unwrap() {
-                    IOResult::Done(()) => break,
-                    IOResult::IO(completion) => {
-                        if sorter.chunks.iter().any(|chunk| {
-                            matches!(chunk.next_state, NextState::Finish)
-                                && *chunk.io_state.read() == SortedChunkIOState::WaitingForRead
-                        }) {
-                            prefetch_yields += 1;
-                        }
-                        completion.wait(io.as_ref()).unwrap();
-                    }
-                }
-            }
-            assert!(prefetch_yields > 0);
-            assert!(sorter.chunks.len() > 1);
-
-            for expected in initial_records.iter().rev() {
-                assert_eq!(sorter.record(), Some(expected));
-                io.block(|| sorter.next()).unwrap();
-            }
-            assert!(!sorter.has_more());
+            let yields =
+                sort_spilled_with_short_reads(io, crate::TempStore::File, num_records, 300_000);
+            assert!(yields > 1);
         }
     }
 
@@ -1508,29 +1499,26 @@ mod tests {
         let completion = sorter.flush().unwrap().unwrap();
         io.drain_completions(&[completion]).unwrap();
         assert_eq!(sorter.chunks.len(), 2);
-        assert!(sorter.chunks[0].buffer.read().len() < sorter.chunks[0].chunk_size);
+        assert!(sorter.chunks[0].decoder.buffer_size() < sorter.chunks[0].decoder.chunk_size());
 
+        // The buffer of the second chunk cannot grow to the size of the
+        // chunk, which is the limit of the growth.
         sorter.max_buffer_size = usize::MAX;
-        sorter.chunks[1].chunk_size = usize::MAX;
-        let buffers: Vec<_> = sorter
-            .chunks
-            .iter()
-            .map(|chunk| Arc::downgrade(&chunk.buffer))
-            .try_collect()
-            .unwrap();
+        let file = sorter.chunks[1].file.clone();
+        sorter.chunks[1] = SortedChunk::new(file, 0, usize::MAX, 64).unwrap();
         let error = sorter.init_chunk_heap().unwrap_err();
         assert!(matches!(*error, LimboError::OutOfMemory));
         assert_eq!(
-            sorter.chunks[0].buffer.read().len(),
-            sorter.chunks[0].chunk_size
+            sorter.chunks[0].decoder.buffer_size(),
+            sorter.chunks[0].decoder.chunk_size()
         );
-        drop(sorter);
-        for buffer in buffers {
-            assert!(
-                buffer.upgrade().is_none(),
-                "pending read retained its buffer"
-            );
-        }
+        assert!(
+            sorter
+                .chunks
+                .iter()
+                .all(|chunk| chunk.in_flight_read.is_none()),
+            "a read started before each buffer had its size"
+        );
     }
 
     fn generate_value_types<R: RngCore>(rng: &mut R, num_values: usize) -> Vec<ValueType> {

@@ -14,6 +14,7 @@
 //! Thus a test can decode a log from memory in any split of the bytes, and
 //! the same decoder can run on any IO backend.
 
+use crate::io::{Decode, ReadRequest};
 use crate::storage::encryption::EncryptionContext;
 use crate::turso_assert;
 use crate::{LimboError, Result};
@@ -27,28 +28,6 @@ use super::{
     EXTENSION_TYPE_PORTABLE_CHANGES, EXT_FRAME_MAGIC, FRAME_MAGIC, LOG_HDR_SIZE, LOG_VERSION_V2,
     TX_EXT_HEADER_SIZE, TX_HEADER_SIZE, TX_MIN_FRAME_SIZE, TX_TRAILER_SIZE,
 };
-
-/// A range of the log that the decoder needs. The caller reads the range and
-/// gives the bytes to [`LogDecoder::feed`]. A read can return fewer bytes
-/// than `len`; the decoder then asks for the remaining bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ReadRequest {
-    /// Offset of the first byte in the log.
-    pub(super) offset: u64,
-    /// Number of bytes. It is not zero and the range ends at or before the
-    /// end of the log.
-    pub(super) len: usize,
-}
-
-/// The result of one call into the decoder.
-#[derive(Debug)]
-pub(super) enum Decode<T> {
-    /// The call is complete.
-    Done(T),
-    /// The decoder cannot continue without more bytes of the log. Answer the
-    /// request with [`LogDecoder::feed`] and make the same call again.
-    NeedData(ReadRequest),
-}
 
 /// Errors are boxed, as in [`crate::types::IOResultOr`], to keep the result
 /// of each consume call small.
