@@ -5261,7 +5261,7 @@ fn ddl_with_user_names(
         ddl = if target == namespace {
             renamed
         } else {
-            turso_pg_parser::qualify_create_table_name(
+            turso_pg_parser::qualify_name_at(
                 &renamed,
                 table.location,
                 schema_name_of(schema, target),

@@ -309,9 +309,9 @@ pub fn quote_identifier(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
-/// `sql` with `schema` in front of the table name that starts at byte
+/// `sql` with `schema` in front of the name that starts at byte
 /// offset `location`.
-pub fn qualify_create_table_name(sql: &str, location: usize, schema: &str) -> String {
+pub fn qualify_name_at(sql: &str, location: usize, schema: &str) -> String {
     let mut sql = sql.to_string();
     sql.insert_str(location, &format!("{}.", quote_identifier(schema)));
     sql

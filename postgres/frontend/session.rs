@@ -555,9 +555,7 @@ fn translate_statement<'a>(
     let rewritten_sql = if let Some((location, schema)) =
         create_table_schema_from_search_path(pg_conn, &parse_result)?
     {
-        Some(turso_pg_parser::qualify_create_table_name(
-            sql, location, &schema,
-        ))
+        Some(turso_pg_parser::qualify_name_at(sql, location, &schema))
     } else {
         unnamed_index_name(sql, &parse_result, |schema, table, name| {
             relation_name_is_taken(&pg_conn.conn, schema, table, name)
