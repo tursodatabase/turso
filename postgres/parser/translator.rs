@@ -357,6 +357,8 @@ impl PostgreSQLTranslator {
             }
             NodeRef::CreateSeqStmt(seq) => self.translate_create_sequence(seq)?,
             NodeRef::AlterSeqStmt(alter) => self.translate_alter_sequence(alter)?,
+            #[cfg(feature = "test_assign")]
+            NodeRef::CreateTrigStmt(trigger) => self.translate_create_trigger(trigger)?,
             _ => {
                 let error = ParseError::not_supported(node_ref_name(&node));
                 return Err(match unsupported_statement_hint(&node) {
@@ -365,6 +367,137 @@ impl PostgreSQLTranslator {
                 });
             }
         })
+    }
+
+    /// Translates `CREATE TRIGGER name BEFORE INSERT ON table FOR EACH ROW
+    /// EXECUTE FUNCTION test_assign('column', 'expression', ...)`. For each
+    /// pair of arguments, the trigger sets the column of NEW to the value of the
+    /// expression, as the PL/pgSQL function test_assign of the conformance tests
+    /// does in PostgreSQL. tursopg has no trigger functions, so this is the only
+    /// trigger that it creates, and only in test builds.
+    #[cfg(feature = "test_assign")]
+    fn translate_create_trigger(
+        &self,
+        stmt: &pg_query::protobuf::CreateTrigStmt,
+    ) -> Result<ast::Stmt, ParseError> {
+        // The bits of a trigger type in PostgreSQL (catalog/pg_trigger.h).
+        const TRIGGER_TYPE_BEFORE: i32 = 1 << 1;
+        const TRIGGER_TYPE_INSERT: i32 = 1 << 2;
+
+        // FIXME(pg-plpgsql): tursopg cannot call a trigger function, so it
+        // does what the PL/pgSQL function test_assign does. PostgreSQL gives a
+        // trigger function its arguments as text (TG_ARGV). When tursopg runs
+        // PL/pgSQL, the tests can define test_assign for tursopg too.
+        let function = extract_key_columns(&stmt.funcname)?;
+        let arguments = extract_key_columns(&stmt.args)?;
+        if function != [TEST_ASSIGN_FUNCTION]
+            || stmt.replace
+            || stmt.isconstraint
+            || !stmt.row
+            || stmt.timing != TRIGGER_TYPE_BEFORE
+            || stmt.events != TRIGGER_TYPE_INSERT
+            || stmt.when_clause.is_some()
+            || !stmt.transition_rels.is_empty()
+            || arguments.is_empty()
+            || arguments.len() % 2 != 0
+        {
+            return Err(ParseError::not_supported("CREATE TRIGGER"));
+        }
+        let relation = stmt
+            .relation
+            .as_ref()
+            .ok_or_else(|| ParseError::internal_error("CREATE TRIGGER missing table name"))?;
+        // Core reads the command `SELECT test_assign('column', value)` as an
+        // assignment (see Dialect::trigger_assign_function).
+        let commands = arguments
+            .chunks(2)
+            .map(|pair| {
+                let column = format!("'{}'", pair[0].replace('\'', "''"));
+                let call = ast::Expr::FunctionCall {
+                    name: exact_name(TEST_ASSIGN_FUNCTION),
+                    distinctness: None,
+                    args: vec![
+                        Box::new(ast::Expr::Literal(ast::Literal::String(column))),
+                        Box::new(self.translate_test_assign_value(&pair[1])?),
+                    ],
+                    order_by: vec![],
+                    within_group: vec![],
+                    filter_over: ast::FunctionTail {
+                        filter_clause: None,
+                        over_clause: None,
+                    },
+                    schema_expr: Default::default(),
+                };
+                Ok(ast::TriggerCmd::Select(ast::Select {
+                    with: None,
+                    body: ast::SelectBody {
+                        select: ast::OneSelect::Select {
+                            distinctness: None,
+                            columns: vec![ast::ResultColumn::Expr(Box::new(call), None)],
+                            from: None,
+                            where_clause: None,
+                            group_by: None,
+                            window_clause: vec![],
+                        },
+                        compounds: vec![],
+                    },
+                    order_by: vec![],
+                    limit: None,
+                }))
+            })
+            .collect::<Result<Vec<_>, ParseError>>()?;
+        Ok(ast::Stmt::CreateTrigger {
+            temporary: false,
+            if_not_exists: false,
+            trigger_name: ast::QualifiedName::single(exact_name(&stmt.trigname)),
+            time: Some(ast::TriggerTime::Before),
+            event: ast::TriggerEvent::Insert,
+            tbl_name: self.qualified_name_from_range_var(relation)?,
+            for_each_row: true,
+            when_clause: None,
+            commands,
+        })
+    }
+
+    /// The value that a test_assign trigger gives a column, from the text of
+    /// its expression. As in the PL/pgSQL function, the expression reads the
+    /// row as `new`.
+    #[cfg(feature = "test_assign")]
+    fn translate_test_assign_value(&self, expression: &str) -> Result<ast::Expr, ParseError> {
+        use pg_query::NodeEnum;
+
+        let not_one_value =
+            || ParseError::not_supported(format!("the test_assign value \"{expression}\""));
+        let parsed = crate::parse(&format!("SELECT {expression}"))?;
+        let [statement] = parsed.protobuf.stmts.as_slice() else {
+            return Err(not_one_value());
+        };
+        let Some(NodeEnum::SelectStmt(select)) =
+            statement.stmt.as_ref().and_then(|stmt| stmt.node.as_ref())
+        else {
+            return Err(not_one_value());
+        };
+        // The PL/pgSQL function puts the text in `SELECT <text> AS v FROM ...`,
+        // so PostgreSQL refuses a text with a clause, such as `1 WHERE false`.
+        let only_targets = pg_query::protobuf::SelectStmt {
+            target_list: select.target_list.clone(),
+            limit_option: select.limit_option,
+            op: select.op,
+            ..Default::default()
+        };
+        if **select != only_targets {
+            return Err(not_one_value());
+        }
+        let [target] = select.target_list.as_slice() else {
+            return Err(not_one_value());
+        };
+        let Some(NodeEnum::ResTarget(target)) = &target.node else {
+            return Err(not_one_value());
+        };
+        let Some(value) = target.val.as_deref() else {
+            return Err(not_one_value());
+        };
+        self.translate_expr(value)
     }
 
     fn translate_explain(
@@ -7765,6 +7898,12 @@ struct PgForeignKey {
 /// cluster. In turso it is the built-in superuser role, which every
 /// connection starts as.
 pub const BOOTSTRAP_SUPERUSER_NAME: &str = "postgres";
+
+/// The trigger function that a test build of tursopg runs without PL/pgSQL.
+/// A trigger stores each of its assignments as the command
+/// `SELECT test_assign('column', value)`.
+#[cfg(feature = "test_assign")]
+pub const TEST_ASSIGN_FUNCTION: &str = "test_assign";
 
 fn translate_create_role(
     stmt: &pg_query::protobuf::CreateRoleStmt,
@@ -15947,6 +16086,61 @@ mod tests {
                 );
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[cfg(feature = "test_assign")]
+    #[test]
+    fn create_trigger_with_test_assign_assigns_to_new() {
+        let sql = "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW \
+                   EXECUTE FUNCTION test_assign('b', 'new.a * 10', 'c', '1')";
+        let stmt = PostgreSQLTranslator::new()
+            .translate(&crate::parse(sql).unwrap())
+            .unwrap();
+        let ast::Stmt::CreateTrigger { commands, .. } = stmt else {
+            panic!("expected CREATE TRIGGER, got {stmt:?}");
+        };
+        let commands: Vec<String> = commands.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            commands,
+            [
+                "SELECT test_assign ('b', new.a * 10)",
+                "SELECT test_assign ('c', 1)"
+            ]
+        );
+    }
+
+    #[cfg(feature = "test_assign")]
+    #[test]
+    fn create_trigger_refuses_what_test_assign_does_not_do() {
+        for sql in [
+            "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '1')",
+            "CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '1')",
+            "CREATE TRIGGER tr BEFORE INSERT OR UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '1')",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH STATEMENT EXECUTE FUNCTION test_assign('b', '1')",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW WHEN (new.a > 0) EXECUTE FUNCTION test_assign('b', '1')",
+            "CREATE OR REPLACE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '1')",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION other('b', '1')",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION s.test_assign('b', '1')",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign()",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b')",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '1, 2')",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '1 FROM u')",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '1 WHERE false')",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '1 LIMIT 1')",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '1 UNION SELECT 2')",
+        ] {
+            let result = PostgreSQLTranslator::new().translate(&crate::parse(sql).unwrap());
+            assert!(
+                matches!(
+                    result,
+                    Err(ParseError::Sqlstate {
+                        sqlstate: SQLSTATE_FEATURE_NOT_SUPPORTED,
+                        ..
+                    })
+                ),
+                "{sql}: {result:?}"
+            );
         }
     }
 }

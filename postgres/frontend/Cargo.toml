@@ -35,5 +35,9 @@ turso_sqlite = { workspace = true }
 [dev-dependencies]
 turso_core = { workspace = true, features = ["allocation_metric", "io_memory_yield", "test_helper"] }
 
+[features]
+# See the feature with the same name in turso_pg_parser.
+test_assign = ["turso_pg_parser/test_assign"]
+
 [lints]
 workspace = true

@@ -57,6 +57,8 @@ windows-sys = { workspace = true, features = [
 default = ["io_uring", "mimalloc"]
 io_uring = ["turso_core/io_uring"]
 mimalloc = ["dep:mimalloc"]
+# See the feature with the same name in turso_pg_parser.
+test_assign = ["turso_pg/test_assign"]
 
 [dev-dependencies]
 tempfile = { workspace = true }
