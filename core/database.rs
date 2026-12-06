@@ -854,9 +854,6 @@ pub struct Database<
     #[cfg(host_shared_wal)]
     shared_wal_coordination: OnceLock<Arc<MappedSharedWalCoordination>>,
     pub(crate) open_flags: OpenFlags,
-    /// Whether the opener asked for a read-only open. `open_flags` can also
-    /// turn read-only later (an autovacuum database); this field does not.
-    readonly_requested_at_open: bool,
     // Use parking lot RwLock here and not `crate::sync::RwLock` because it relies on `data_ptr` and that is experimental
     // in std.
     pub builtin_syms: parking_lot::RwLock<SymbolTable>,
@@ -1037,7 +1034,6 @@ impl Database {
             dialect,
             io: io.clone(),
             open_flags: flags,
-            readonly_requested_at_open: flags.contains(OpenFlags::ReadOnly),
             opts,
             buffer_pool: BufferPool::begin_init(io, arena_size),
             n_connections: AtomicUsize::new(0),
@@ -1314,30 +1310,12 @@ impl Database {
         Ok(())
     }
 
-    /// Check that a registry hit can serve the access mode the caller
-    /// requested. The access mode of a read-write request is a property of
-    /// the shared file handle, so a database that was opened read-only cannot
-    /// serve it. The opposite case is fine: a read-only request on a
-    /// read-write database gets a read-only connection (see
-    /// [`ConnectOpts::with_flags`]), as in SQLite where the access mode is
-    /// per connection.
-    fn check_registry_access_mode(db: &Database, requested: OpenFlags) -> Result<()> {
-        if db.readonly_requested_at_open && !requested.contains(OpenFlags::ReadOnly) {
-            return Err(LimboError::InvalidArgument(format!(
-                "database '{}' is already open read-only in this process; cannot open it read-write",
-                db.path
-            )));
-        }
-        Ok(())
-    }
-
     /// Look up a database in the process-wide registry by file identity.
     /// Returns the cached Database if found, with encryption validation.
     /// This avoids opening a file (and acquiring a file lock) when the
     /// database is already open in this process.
     fn lookup_in_registry(
         path: &str,
-        flags: OpenFlags,
         encryption_opts: &Option<EncryptionOpts>,
         dialect: &dyn Dialect,
         page_codec: Option<&dyn PageCodec>,
@@ -1365,7 +1343,6 @@ impl Database {
         db.validate_page_codec(page_codec)?;
 
         Self::check_registry_dialect(&db, dialect)?;
-        Self::check_registry_access_mode(&db, flags)?;
         db.validate_requested_page_size(requested_page_size)?;
 
         Ok(Some(db))
@@ -1472,7 +1449,6 @@ impl Database {
         if use_registry {
             if let Some(db) = Self::lookup_in_registry(
                 path,
-                options.flags,
                 &options.encryption,
                 options.dialect.as_ref(),
                 options.page_codec.as_deref(),
@@ -1638,7 +1614,6 @@ impl Database {
                             db.validate_encryption_options(options.encryption.as_ref())?;
                             db.validate_page_codec(options.page_codec.as_deref())?;
                             Self::check_registry_dialect(&db, options.dialect.as_ref())?;
-                            Self::check_registry_access_mode(&db, flags)?;
                             db.validate_requested_page_size(options.page_size)?;
                             return Ok(IOResult::Done(db));
                         }

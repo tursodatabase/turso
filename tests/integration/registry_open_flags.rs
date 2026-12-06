@@ -254,7 +254,7 @@ fn attach_uri_read_only_is_read_only() {
 }
 
 #[test]
-fn read_write_open_fails_while_file_is_open_readonly() {
+fn read_write_open_while_file_is_open_readonly_keeps_main_behavior() {
     let tmp_dir = tempfile::TempDir::new().unwrap();
     let path = tmp_dir.path().join("ro_then_rw.db");
     let path = path.to_str().unwrap();
@@ -262,16 +262,28 @@ fn read_write_open_fails_while_file_is_open_readonly() {
     create_db_with_table(&io, path);
 
     let db_ro = open(&io, path, OpenFlags::ReadOnly).unwrap();
-    let _conn_ro = db_ro
+    let conn_ro = db_ro
         .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     assert!(db_ro.is_readonly());
 
-    let err = open(&io, path, OpenFlags::default())
-        .expect_err("read-write open returned the cached read-only Database");
-    assert!(matches!(err, LimboError::InvalidArgument(_)), "{err:?}");
+    // The process-wide Database stays read-only while it is cached, so the
+    // read-write open returns it, as before this change. A write through the
+    // new connection still fails.
+    let db_rw = open(&io, path, OpenFlags::default()).unwrap();
+    assert!(Arc::ptr_eq(&db_rw, &db_ro));
+    let conn_rw = db_rw
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let err = conn_rw
+        .execute("INSERT INTO t VALUES (2)")
+        .expect_err("read-write open of a cached read-only Database wrote to it");
+    assert!(matches!(err, LimboError::ReadOnly), "{err:?}");
 
-    drop(_conn_ro);
+    // Once the read-only Database is gone, a read-write open works.
+    drop(conn_rw);
+    drop(conn_ro);
+    drop(db_rw);
     drop(db_ro);
     let db_rw = open(&io, path, OpenFlags::default()).unwrap();
     assert!(!db_rw.is_readonly());
