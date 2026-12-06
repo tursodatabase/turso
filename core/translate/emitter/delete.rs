@@ -230,7 +230,11 @@ fn emit_row_loop_delete(
         )?;
     }
     program.preassign_label_to_next_insn(after_main_loop_label);
-    emit_cdc_autocommit_commit(program, resolver, t_ctx.cdc_cursor_id)?;
+    // The DELETE that DROP TABLE runs does not end the statement. DROP TABLE
+    // writes the COMMIT record after its own changes.
+    if !program.flags.deletes_rows_of_dropped_table() {
+        emit_cdc_autocommit_commit(program, resolver, t_ctx.cdc_cursor_id)?;
+    }
     // Emit scan-back loop for buffered RETURNING results.
     // All DML is complete at this point; now yield the buffered rows to the caller.
     // FkCheck must come before the scan-back so that FK violations prevent
@@ -290,11 +294,12 @@ fn emit_delete_rowset(
         });
 
         // Open all indexes for writing (needed for DELETE)
-        let write_indices: Vec<_> = resolver.with_schema(table_ref.namespace.database_id, |s| {
-            s.get_indices(table_ref.namespace.id, table_ref.table.name())
-                .cloned()
-                .collect()
-        });
+        let write_indices = indexes_written_by_delete(
+            program,
+            resolver,
+            table_ref.namespace,
+            table_ref.table.name(),
+        );
         for index in &write_indices {
             let index_cursor_id = program.alloc_cursor_index(
                 Some(CursorKey::index(table_ref.internal_id, index.clone())),
@@ -377,10 +382,12 @@ fn emit_clear_btree_delete(
     Ok(true)
 }
 
+/// Subtracts from the FK counters the violations of the foreign keys of
+/// `child_tbl` that go away with the current row, which is being deleted.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_fk_child_decrement_on_delete(
     program: &mut ProgramBuilder,
-    child_tbl: &BTreeTable,
+    child_tbl: &Arc<BTreeTable>,
     child_table_name: &str,
     child_cursor_id: usize,
     child_rowid_reg: usize,
@@ -388,6 +395,23 @@ pub fn emit_fk_child_decrement_on_delete(
     resolver: &Resolver,
 ) -> crate::Result<()> {
     let database_id = namespace.database_id;
+    if program.flags.deletes_rows_of_dropped_table() {
+        for (fk, fk_ref) in resolver.with_schema(database_id, |s| {
+            s.resolved_fks_for_dropped_child(namespace.id, child_tbl)
+        })? {
+            emit_fk_child_decrement_for_key(
+                program,
+                child_tbl,
+                child_cursor_id,
+                child_rowid_reg,
+                &fk,
+                fk_ref.as_ref(),
+                database_id,
+                resolver,
+            )?;
+        }
+        return Ok(());
+    }
     for fk_ref in resolver.with_schema(database_id, |s| {
         s.resolved_fks_for_child(namespace.id, child_table_name, None)
     })? {
@@ -588,18 +612,9 @@ fn emit_delete_insns<'a>(
     let main_table_cursor_id = program.resolve_cursor_id(&CursorKey::table(internal_id));
     let iteration_index = unsafe { &*table_reference }.op.index();
     let has_returning = !result_columns.is_empty();
-    let has_delete_triggers = if let Some(btree_table) = btree_table {
-        has_triggers_including_temp(
-            &t_ctx.resolver,
-            namespace,
-            TriggerEvent::Delete,
-            None,
-            &btree_table,
-            connection,
-        )
-    } else {
-        false
-    };
+    let has_delete_triggers = btree_table.as_ref().is_some_and(|btree_table| {
+        delete_fires_triggers(program, &t_ctx.resolver, namespace, btree_table, connection)
+    });
 
     let cols_len = unsafe { &*table_reference }.columns().len();
     let (columns_start_reg, rowid_reg): (Option<usize>, usize) = {
@@ -758,13 +773,8 @@ fn emit_delete_row_common(
     } else {
         // Delete from all indexes before deleting from the main table.
         let delete_namespace = unsafe { (*table_reference).namespace };
-        let all_indices: Vec<_> = t_ctx
-            .resolver
-            .with_schema(delete_namespace.database_id, |s| {
-                s.get_indices(delete_namespace.id, &table_name)
-                    .cloned()
-                    .collect()
-            });
+        let all_indices =
+            indexes_written_by_delete(program, &t_ctx.resolver, delete_namespace, &table_name);
 
         // Get indexes to delete from (skip the iteration index if specified)
         let indexes_to_delete = all_indices
@@ -954,18 +964,9 @@ fn emit_delete_insns_when_triggers_present(
     let btree_table = unsafe { &*table_reference }.btree();
     let namespace = unsafe { (*table_reference).namespace };
     let has_returning = !result_columns.is_empty();
-    let has_delete_triggers = if let Some(btree_table) = btree_table {
-        has_triggers_including_temp(
-            &t_ctx.resolver,
-            namespace,
-            TriggerEvent::Delete,
-            None,
-            &btree_table,
-            connection,
-        )
-    } else {
-        false
-    };
+    let has_delete_triggers = btree_table.as_ref().is_some_and(|btree_table| {
+        delete_fires_triggers(program, &t_ctx.resolver, namespace, btree_table, connection)
+    });
     let cols_len = unsafe { &*table_reference }.columns().len();
 
     let columns_start_reg = if !has_returning && !has_delete_triggers {
@@ -986,7 +987,7 @@ fn emit_delete_insns_when_triggers_present(
     let cols_len = unsafe { &*table_reference }.columns().len();
 
     // Fire BEFORE DELETE triggers
-    if let Some(btree_table) = unsafe { &*table_reference }.btree() {
+    if let Some(btree_table) = btree_table.clone().filter(|_| has_delete_triggers) {
         let relevant_triggers = get_triggers_including_temp(
             &t_ctx.resolver,
             namespace,
@@ -1053,7 +1054,7 @@ fn emit_delete_insns_when_triggers_present(
     )?;
 
     // Fire AFTER DELETE triggers
-    if let Some(btree_table) = unsafe { &*table_reference }.btree() {
+    if let Some(btree_table) = btree_table.filter(|_| has_delete_triggers) {
         let relevant_triggers = get_triggers_including_temp(
             &t_ctx.resolver,
             namespace,
@@ -1096,6 +1097,45 @@ fn emit_delete_insns_when_triggers_present(
     program.preassign_label_to_next_insn(skip_not_found_label);
 
     Ok(())
+}
+
+/// Whether a DELETE of a row of `table` fires triggers. The DELETE that DROP
+/// TABLE runs does not fire them.
+pub fn delete_fires_triggers(
+    program: &ProgramBuilder,
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    table: &BTreeTable,
+    connection: &Connection,
+) -> bool {
+    !program.flags.deletes_rows_of_dropped_table()
+        && has_triggers_including_temp(
+            resolver,
+            namespace,
+            TriggerEvent::Delete,
+            None,
+            table,
+            connection,
+        )
+}
+
+/// The indexes of `table_name` that a DELETE of its rows writes. The DELETE
+/// that DROP TABLE runs leaves out the index methods, because DROP TABLE
+/// destroys them next, and an index method permits one writer per statement,
+/// which a foreign key action of the table on itself needs.
+pub fn indexes_written_by_delete(
+    program: &ProgramBuilder,
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    table_name: &str,
+) -> Vec<Arc<Index>> {
+    let skips_index_methods = program.flags.deletes_rows_of_dropped_table();
+    resolver.with_schema(namespace.database_id, |s| {
+        s.get_indices(namespace.id, table_name)
+            .filter(|index| !skips_index_methods || index.index_method.is_none())
+            .cloned()
+            .collect()
+    })
 }
 
 fn emit_deleted_row(

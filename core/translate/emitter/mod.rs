@@ -456,6 +456,11 @@ impl<'a> Resolver<'a> {
         self.subquery_unnesting_mode
     }
 
+    /// Whether `PRAGMA defer_foreign_keys` is enabled on this connection.
+    pub fn foreign_keys_are_deferred(&self) -> bool {
+        self.defer_foreign_keys
+    }
+
     /// Whether violations of `fk` are counted until the transaction commits
     /// instead of failing the statement.
     pub fn fk_is_deferred(&self, fk: &ForeignKey) -> bool {

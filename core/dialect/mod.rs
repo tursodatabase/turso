@@ -132,6 +132,7 @@ impl dyn Dialect {
             .schema_builder(enable_custom_types)?
             .supports_namespaces(self.supports_namespaces())
             .default_namespaces(self.default_namespaces())
+            .foreign_key_order(self.foreign_key_order())
             .build())
     }
 }
@@ -570,6 +571,30 @@ pub trait Dialect: Send + Sync + 'static {
     /// PostgreSQL has the schema public. SQLite has no namespaces.
     fn default_namespaces(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// The order in which the foreign keys that reference a row apply to it
+    /// when a statement deletes the row or changes its key. The order decides
+    /// the result when one key has `RESTRICT` and the action of another key
+    /// removes the reference.
+    ///
+    /// SQLite puts each key that it reads from the schema at the front of
+    /// the list of the keys of the parent table, so the newest key comes
+    /// first. PostgreSQL fires the triggers of the keys in the order in which
+    /// the keys were created.
+    fn foreign_key_order(&self) -> ForeignKeyOrder {
+        ForeignKeyOrder::NewestFirst
+    }
+
+    /// Whether `ON DELETE RESTRICT` and `ON UPDATE RESTRICT` fail a statement
+    /// before the row is deleted or updated and before the action of any
+    /// other key runs, when a child row references the old key.
+    ///
+    /// In SQLite, RESTRICT is one step in [Dialect::foreign_key_order]. It
+    /// runs after the row is deleted or updated, and fails only if a child
+    /// row still references the old key at its turn.
+    fn checks_restrict_before_actions(&self) -> bool {
+        false
     }
 
     /// Whether `INSERT ... ON CONFLICT DO UPDATE` fails when the conflicting
@@ -1216,6 +1241,16 @@ pub enum ResultAliases {
     AnyName,
 }
 
+/// The order in which the foreign keys that reference a row apply to it. A
+/// key is newer than another key when its table was created later, or when it
+/// comes later in the definition of the same table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignKeyOrder {
+    /// The newest key comes first, as in SQLite.
+    NewestFirst,
+    /// The oldest key comes first, as in PostgreSQL.
+    OldestFirst,
+}
 /// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
 /// constraint that names the dropped column. A `REFERENCES` clause in the
 /// definition of the column always goes away with the column.

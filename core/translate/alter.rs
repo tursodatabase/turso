@@ -2155,6 +2155,11 @@ pub(crate) fn owned_relation(
 /// Adds the FOREIGN KEY of an inline `REFERENCES` clause on column
 /// `column_name` to `table`. `constraint` must be a
 /// [ast::ColumnConstraint::ForeignKey].
+///
+/// The key comes after the keys of the other columns and before the
+/// `FOREIGN KEY` table constraints, where it is when the schema is read from
+/// the stored SQL again: ADD COLUMN puts the new column before the table
+/// constraints, as SQLite does.
 fn add_column_foreign_key(
     table: &mut BTreeTable,
     column_name: &str,
@@ -2164,9 +2169,17 @@ fn add_column_foreign_key(
     let decl_order = table
         .foreign_keys
         .iter()
+        .filter(|fk| fk.placement == ConstraintPlacement::Column)
         .map(|fk| fk.decl_order)
         .max()
         .map_or(0, |order| order + 1);
+    for fk in &mut table.foreign_keys {
+        if fk.decl_order >= decl_order {
+            let mut later = ForeignKey::clone(fk);
+            later.decl_order += 1;
+            *fk = Arc::new(later);
+        }
+    }
     let fk = ForeignKey::from_column_constraint(
         column_name,
         constraint,
