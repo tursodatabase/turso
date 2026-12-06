@@ -3251,8 +3251,7 @@ impl Connection {
             .index_to_data
             .get(&database_id)
             .expect("Database ID should be valid after resolve_namespace");
-        let schema = entry.db.schema.lock().clone();
-        schema
+        entry.schema()
     }
 
     /// Publish a connection-local non-main schema after commit.
@@ -3274,6 +3273,31 @@ impl Connection {
             }
             self.bump_prepare_context_generation();
         }
+    }
+
+    /// Keeps the schema of the read snapshot that the connection holds on
+    /// attached database `database_id`, whose schema cookie is `cookie`.
+    /// Another connection can publish a newer shared schema while the
+    /// snapshot is open, and a statement that this connection prepares before
+    /// the snapshot ends must still compile against the schema the snapshot
+    /// reads, as SQLite keeps one schema per connection.
+    pub(crate) fn keep_snapshot_schema(&self, database_id: usize, cookie: u32) {
+        let attached_dbs = self.attached_databases.read();
+        let entry = attached_dbs
+            .index_to_data
+            .get(&database_id)
+            .expect("the attached database is open");
+        let shared = entry.db.clone_schema();
+        let mut kept = entry.snapshot_schema.lock();
+        if kept
+            .as_ref()
+            .is_some_and(|schema| schema.schema_version == cookie)
+        {
+            return;
+        }
+        // When the shared schema does not match the snapshot either, the
+        // statement fails with SchemaUpdated and is prepared again.
+        *kept = (shared.schema_version == cookie).then_some(shared);
     }
 
     pub(crate) fn attached_databases(&self) -> &RwLock<DatabaseCatalog> {

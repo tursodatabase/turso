@@ -5257,6 +5257,9 @@ pub fn op_transaction_inner(
                 let res = get_schema_cookie(&pager, mv_store.as_ref(), connection, *db);
                 match res {
                     Ok(IOResult::Done(header_schema_cookie)) => {
+                        if is_secondary_db && *db != crate::TEMP_DB_ID && mv_store.is_none() {
+                            connection.keep_snapshot_schema(*db, header_schema_cookie);
+                        }
                         if header_schema_cookie != *schema_cookie {
                             tracing::debug!(
                                 "schema changed, force reprepare: {} != {}",

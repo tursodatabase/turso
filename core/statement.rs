@@ -1154,6 +1154,16 @@ impl Statement {
 
     fn rollback_autocommit_txn(&mut self) -> Result<()> {
         let conn = self.connection.clone();
+        // The implicit transaction belongs to every active statement of the
+        // connection. While another statement still uses it, keep it, as
+        // SQLite's sqlite3VdbeHalt ends a transaction only when no other
+        // statement needs it. The reprepare then compiles against the schema
+        // in the snapshot of that transaction.
+        if conn.n_active_root_statements.load(Ordering::SeqCst)
+            > i32::from(self.counted_as_active_root)
+        {
+            return Ok(());
+        }
         let main_pager = conn.pager.load().clone();
 
         // SchemaUpdated bypasses the normal abort rollback path, so in

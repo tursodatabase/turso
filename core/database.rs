@@ -4177,6 +4177,26 @@ pub(crate) struct AttachedDatabase {
     pub(crate) db: Arc<Database>,
     pub(crate) pager: Arc<Pager>,
     pub(crate) sync_mode: SyncMode,
+    /// The schema of the read snapshot that the connection holds on this
+    /// database. The shared `db.schema` is newer when another connection
+    /// changed the schema after the snapshot started. Set by
+    /// `Connection::keep_snapshot_schema`.
+    pub(crate) snapshot_schema: Mutex<Option<Arc<Schema>>>,
+}
+
+impl AttachedDatabase {
+    /// The schema that the connection compiles statements against when it has
+    /// no uncommitted schema changes on this database.
+    pub(crate) fn schema(&self) -> Arc<Schema> {
+        // The kept schema is valid only while its read snapshot is open. The
+        // next read transaction replaces it in `keep_snapshot_schema`.
+        if self.pager.holds_read_lock() {
+            if let Some(schema) = self.snapshot_schema.lock().clone() {
+                return schema;
+            }
+        }
+        self.db.clone_schema()
+    }
 }
 
 /// The databases of a connection other than main and temp, by database id.
@@ -4212,6 +4232,7 @@ impl DatabaseCatalog {
                 db,
                 pager,
                 sync_mode: SyncMode::Full,
+                snapshot_schema: Mutex::new(None),
             },
         );
         idx

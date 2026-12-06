@@ -248,8 +248,7 @@ impl<'a> CatalogContext<'a> {
                     .index_to_data
                     .get(&database_id)
                     .expect("Database ID should be valid after resolve_namespace");
-                let schema = entry.db.schema.lock().clone();
-                schema
+                entry.schema()
             }
         };
 
