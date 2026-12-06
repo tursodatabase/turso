@@ -108,7 +108,8 @@ pub fn plan_delete(
     };
     let namespace = resolver.resolve_queried_table(tbl_name)?;
     let database_id = namespace.database_id;
-    let normalized_table_name = normalize_ident(tbl_name.name.as_str());
+    let normalized_table_name =
+        normalize_ident(resolver.schema().ident_rules(), tbl_name.name.as_str());
     let table = validate_delete(
         resolver,
         &normalized_table_name,

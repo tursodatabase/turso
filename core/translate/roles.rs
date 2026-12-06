@@ -327,7 +327,7 @@ fn relation_owner(resolver: &Resolver, namespace: NamespaceRef, name: &str) -> O
     if namespace.database_id != MAIN_DB_ID {
         return None;
     }
-    let normalized = crate::util::normalize_ident(name);
+    let normalized = crate::util::normalize_ident(resolver.schema().ident_rules(), name);
     resolver.with_schema(MAIN_DB_ID, |schema| {
         resolver
             .catalog
@@ -611,7 +611,10 @@ pub fn translate_grant(
     };
     let mut main_database_relations = Vec::with_capacity(relations.len());
     for qualified_name in relations {
-        let normalized_name = crate::util::normalize_ident(qualified_name.name.as_str());
+        let normalized_name = crate::util::normalize_ident(
+            resolver.schema().ident_rules(),
+            qualified_name.name.as_str(),
+        );
         // A schema that does not exist is reported as such, not as a
         // missing relation.
         if qualified_name.namespace.is_some() {

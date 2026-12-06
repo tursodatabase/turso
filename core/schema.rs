@@ -1447,6 +1447,7 @@ impl SchemaBuilder {
     /// The rules that say when two names in the schema are the same name.
     pub(crate) fn ident_rules(mut self, rules: &'static dyn IdentRules) -> Self {
         self.schema.ident_rules = rules;
+        self.schema.analyze_stats = AnalyzeStats::new(rules);
         self
     }
 
@@ -1570,7 +1571,7 @@ impl RangeOffsets {
 
 impl Schema {
     fn normalize_table_lookup_name(&self, name: &str) -> String {
-        let name = normalize_ident(name);
+        let name = normalize_ident(self.ident_rules, name);
         if name.eq(SCHEMA_TABLE_NAME_ALT)
             || name.eq(TEMP_SCHEMA_TABLE_NAME)
             || name.eq(TEMP_SCHEMA_TABLE_NAME_ALT)
@@ -1896,7 +1897,7 @@ impl Schema {
 
     /// Takes the table named `name` out of the namespace.
     pub fn take_table(&mut self, namespace: NamespaceId, name: &str) -> Option<Arc<Table>> {
-        let name = normalize_ident(name);
+        let name = normalize_ident(self.ident_rules, name);
         self.namespace_mut(namespace).tables.remove(&name)
     }
 
@@ -1917,14 +1918,14 @@ impl Schema {
     }
 
     pub fn view_mut(&mut self, namespace: NamespaceId, name: &str) -> Option<&mut Arc<View>> {
-        let name = normalize_ident(name);
+        let name = normalize_ident(self.ident_rules, name);
         self.namespace_mut(namespace).views.get_mut(&name)
     }
 
     pub fn is_incompatible_view(&self, namespace: NamespaceId, name: &str) -> bool {
         self.namespace(namespace)
             .incompatible_views
-            .contains(&normalize_ident(name))
+            .contains(&normalize_ident(self.ident_rules, name))
     }
 
     pub fn is_broken_view(&self, namespace: NamespaceId, name: &str) -> bool {
@@ -1972,7 +1973,7 @@ impl Schema {
         name: &str,
         root_page: i64,
     ) -> Option<(NamespaceId, Arc<BTreeTable>)> {
-        let name = normalize_ident(name);
+        let name = normalize_ident(self.ident_rules, name);
         let mut found = None;
         for (namespace, objects) in &self.namespaces {
             let Some(table) = objects.tables.get(&name).and_then(|table| table.btree()) else {
@@ -2019,7 +2020,7 @@ impl Schema {
         namespace: NamespaceId,
         table_name: &str,
     ) -> Option<VecDeque<Arc<Index>>> {
-        let name = normalize_ident(table_name);
+        let name = normalize_ident(self.ident_rules, table_name);
         self.namespace_mut(namespace).indexes.take_table(&name)
     }
 
@@ -2060,7 +2061,7 @@ impl Schema {
         namespace: NamespaceId,
         table_name: &str,
     ) -> Option<VecDeque<Arc<Trigger>>> {
-        let name = normalize_ident(table_name);
+        let name = normalize_ident(self.ident_rules, table_name);
         self.namespace_mut(namespace).triggers.remove(&name)
     }
 
@@ -2117,7 +2118,7 @@ impl Schema {
     }
 
     pub fn add_sequence(&mut self, namespace: NamespaceId, sequence: Sequence) {
-        let name = normalize_ident(&sequence.name);
+        let name = normalize_ident(self.ident_rules, &sequence.name);
         self.namespace_mut(namespace)
             .sequences
             .insert(name, Arc::new(sequence));
@@ -2139,7 +2140,7 @@ impl Schema {
 
     /// Takes the sequence named `name` out of the namespace.
     pub fn take_sequence(&mut self, namespace: NamespaceId, name: &str) -> Option<Arc<Sequence>> {
-        let name = normalize_ident(name);
+        let name = normalize_ident(self.ident_rules, name);
         self.namespace_mut(namespace).sequences.remove(&name)
     }
 
@@ -2166,10 +2167,11 @@ impl Schema {
     where
         T: crate::vtab::InternalVirtualTable + 'static,
     {
+        let rules = self.ident_rules;
         let objects = self.namespace_mut(NamespaceId::ROOT);
         let vtab = crate::vtab::VirtualTable::wrap_internal_table(table)?;
         let name = vtab.name.clone();
-        let lookup_name = normalize_ident(&name);
+        let lookup_name = normalize_ident(rules, &name);
         objects
             .tables
             .insert(lookup_name, Arc::new(Table::Virtual(vtab)));
@@ -2807,7 +2809,7 @@ impl Schema {
         view: IncrementalView,
         table: Arc<Table>,
     ) {
-        let name = normalize_ident(view.name());
+        let name = normalize_ident(self.ident_rules, view.name());
 
         // Add to tables (so it appears as a regular table)
         #[cfg(feature = "conn_raw_api")]
@@ -2827,7 +2829,7 @@ impl Schema {
         name: &str,
     ) -> Option<Arc<Mutex<IncrementalView>>> {
         let objects = self.namespace(namespace);
-        let name = normalize_ident(name);
+        let name = normalize_ident(self.ident_rules, name);
         objects.incremental_views.get(&name).cloned()
     }
 
@@ -2839,7 +2841,7 @@ impl Schema {
         view_name: &str,
     ) -> bool {
         let objects = self.namespace(namespace);
-        let view_name = normalize_ident(view_name);
+        let view_name = normalize_ident(self.ident_rules, view_name);
         objects
             .tables
             .contains_key(&dbsp_version_marker_table_name(&view_name))
@@ -2854,7 +2856,7 @@ impl Schema {
         view_name: &str,
     ) -> bool {
         let objects = self.namespace(namespace);
-        let view_name = normalize_ident(view_name);
+        let view_name = normalize_ident(self.ident_rules, view_name);
         objects.tables.keys().any(|table_name| {
             if let Some((version_str, stored_view_name)) = table_name
                 .strip_prefix(DBSP_METADATA_TABLE_PREFIX)
@@ -2883,7 +2885,7 @@ impl Schema {
 
     pub fn is_materialized_view(&self, namespace: NamespaceId, name: &str) -> bool {
         let objects = self.namespace(namespace);
-        let name = normalize_ident(name);
+        let name = normalize_ident(self.ident_rules, name);
         objects.incremental_views.contains_key(&name)
     }
 
@@ -2895,7 +2897,7 @@ impl Schema {
         let objects = self.namespace(namespace);
         objects
             .incompatible_materialized_view_roots
-            .get(&normalize_ident(name))
+            .get(&normalize_ident(self.ident_rules, name))
             .copied()
     }
 
@@ -2917,7 +2919,7 @@ impl Schema {
         F: FnOnce(&[&String]) -> T,
     {
         let objects = self.namespace(namespace);
-        let table_name = normalize_ident(table_name);
+        let table_name = normalize_ident(self.ident_rules, table_name);
         let mut views: SmallVec<[&String; 8]> = SmallVec::with_capacity(8);
 
         // Get all materialized views that depend on this table
@@ -2935,7 +2937,7 @@ impl Schema {
     }
 
     pub fn remove_view(&mut self, namespace: NamespaceId, name: &str) -> Result<()> {
-        let name = normalize_ident(name);
+        let name = normalize_ident(self.ident_rules, name);
         let objects = self.namespace_mut(namespace);
 
         if objects.views.contains_key(&name) {
@@ -3002,8 +3004,9 @@ impl Schema {
         table_name: &str,
         view_key: &str,
     ) {
+        let rules = self.ident_rules;
         let objects = self.namespace_mut(namespace);
-        let table_name = normalize_ident(table_name);
+        let table_name = normalize_ident(rules, table_name);
         let view_name = view_key.to_string();
 
         let views = objects
@@ -3028,7 +3031,7 @@ impl Schema {
         if objects.table_to_materialized_views.is_empty() {
             return vec![];
         }
-        let table_name = normalize_ident(table_name);
+        let table_name = normalize_ident(self.ident_rules, table_name);
         objects
             .table_to_materialized_views
             .get(&table_name)
@@ -3079,7 +3082,7 @@ impl Schema {
     /// Add a regular (non-materialized) view
     pub fn add_view(&mut self, namespace: NamespaceId, view: View) -> Result<()> {
         self.check_object_name_conflict(namespace, &view.name, SchemaObjectType::View)?;
-        let name = normalize_ident(&view.name);
+        let name = normalize_ident(self.ident_rules, &view.name);
         let objects = self.namespace_mut(namespace);
         objects.view_order.try_push_back(name.clone())?;
         objects.views.insert(name, Arc::new(view));
@@ -3089,7 +3092,7 @@ impl Schema {
     /// Get a regular view by name
     pub fn get_view(&self, namespace: NamespaceId, name: &str) -> Option<Arc<View>> {
         let objects = self.namespace(namespace);
-        let name = normalize_ident(name);
+        let name = normalize_ident(self.ident_rules, name);
         objects.views.get(&name).cloned()
     }
 
@@ -3099,10 +3102,11 @@ impl Schema {
         trigger: Trigger,
         table_name: &str,
     ) -> Result<()> {
+        let rules = self.ident_rules;
         let objects = self.namespace_mut(namespace);
         // Triggers have their own namespace and duplicate trigger names
         // are checked in `translate_create_trigger`
-        let table_name = normalize_ident(table_name);
+        let table_name = normalize_ident(rules, table_name);
 
         // See [Schema::add_index] for why we push to the front of the deque.
         objects
@@ -3115,14 +3119,15 @@ impl Schema {
     }
 
     pub fn remove_trigger(&mut self, namespace: NamespaceId, name: &str) -> Result<()> {
+        let rules = self.ident_rules;
         let objects = self.namespace_mut(namespace);
-        let name = normalize_ident(name);
+        let name = normalize_ident(rules, name);
 
         let mut removed = false;
         for triggers_list in objects.triggers.values_mut() {
             for i in 0..triggers_list.len() {
                 let trigger = &triggers_list[i];
-                if normalize_ident(&trigger.name) == name {
+                if normalize_ident(rules, &trigger.name) == name {
                     removed = true;
                     triggers_list.remove(i);
                     break;
@@ -3140,8 +3145,9 @@ impl Schema {
         Ok(())
     }
     pub fn remove_triggers_for_table(&mut self, namespace: NamespaceId, table_name: &str) {
+        let rules = self.ident_rules;
         let objects = self.namespace_mut(namespace);
-        let table_name = normalize_ident(table_name);
+        let table_name = normalize_ident(rules, table_name);
         objects.triggers.remove(&table_name);
     }
 
@@ -3151,13 +3157,14 @@ impl Schema {
         trigger_name: &str,
         target_database_id: usize,
     ) -> Result<()> {
+        let rules = self.ident_rules;
         let objects = self.namespace_mut(namespace);
-        let trigger_name = normalize_ident(trigger_name);
+        let trigger_name = normalize_ident(rules, trigger_name);
         let trigger = objects
             .triggers
             .values_mut()
             .flatten()
-            .find(|trigger| normalize_ident(&trigger.name) == trigger_name)
+            .find(|trigger| normalize_ident(rules, &trigger.name) == trigger_name)
             .ok_or_else(|| {
                 crate::LimboError::InternalError(format!(
                     "new trigger {trigger_name} was not loaded into the schema"
@@ -3180,8 +3187,9 @@ impl Schema {
         table_name: &str,
         target_db: usize,
     ) {
+        let rules = self.ident_rules;
         let objects = self.namespace_mut(namespace);
-        let table_name = normalize_ident(table_name);
+        let table_name = normalize_ident(rules, table_name);
         let Some(bucket) = objects.triggers.get_mut(&table_name) else {
             return;
         };
@@ -3207,7 +3215,7 @@ impl Schema {
         namespace: NamespaceId,
         table_name: &str,
     ) -> impl Iterator<Item = &Arc<Trigger>> + Clone {
-        let table_name = normalize_ident(table_name);
+        let table_name = normalize_ident(self.ident_rules, table_name);
         self.namespace(namespace)
             .triggers
             .get(&table_name)
@@ -3217,7 +3225,7 @@ impl Schema {
 
     pub fn get_trigger(&self, namespace: NamespaceId, name: &str) -> Option<Arc<Trigger>> {
         let objects = self.namespace(namespace);
-        let name = normalize_ident(name);
+        let name = normalize_ident(self.ident_rules, name);
         objects
             .triggers
             .values()
@@ -3267,7 +3275,7 @@ impl Schema {
         table: Arc<VirtualTable>,
     ) -> Result<()> {
         self.check_object_name_conflict(namespace, &table.name, SchemaObjectType::Table)?;
-        let name = normalize_ident(&table.name);
+        let name = normalize_ident(self.ident_rules, &table.name);
         self.namespace_mut(namespace)
             .tables
             .insert(name, Table::Virtual(table).into());
@@ -3287,7 +3295,7 @@ impl Schema {
     }
 
     pub fn remove_table(&mut self, namespace: NamespaceId, table_name: &str) {
-        let name = normalize_ident(table_name);
+        let name = normalize_ident(self.ident_rules, table_name);
         let objects = self.namespace_mut(namespace);
         #[cfg(feature = "conn_raw_api")]
         let removed = objects.tables.remove(&name);
@@ -3307,7 +3315,7 @@ impl Schema {
     pub fn register_table_root_page(&mut self, name: &str, table: &Table) {
         if let Table::BTree(table) = table {
             self.table_names_by_root_page
-                .insert(table.root_page, normalize_ident(name));
+                .insert(table.root_page, normalize_ident(self.ident_rules, name));
         }
     }
 
@@ -3329,7 +3337,7 @@ impl Schema {
 
     pub fn add_index(&mut self, namespace: NamespaceId, index: Arc<Index>) -> Result<()> {
         self.check_object_name_conflict(namespace, index.name.as_str(), SchemaObjectType::Index)?;
-        let table_name = normalize_ident(&index.table_name);
+        let table_name = normalize_ident(self.ident_rules, &index.table_name);
         self.namespace_mut(namespace)
             .indexes
             .insert(table_name, index);
@@ -3341,7 +3349,7 @@ impl Schema {
         namespace: NamespaceId,
         table_name: &str,
     ) -> impl Iterator<Item = &Arc<Index>> {
-        let name = normalize_ident(table_name);
+        let name = normalize_ident(self.ident_rules, table_name);
         self.namespace(namespace)
             .indexes
             .by_table()
@@ -3356,7 +3364,7 @@ impl Schema {
         namespace: NamespaceId,
         table_name: &str,
     ) -> impl Iterator<Item = &Arc<Index>> {
-        let name = normalize_ident(table_name);
+        let name = normalize_ident(self.ident_rules, table_name);
         self.namespace(namespace)
             .indexes
             .by_table()
@@ -3379,7 +3387,8 @@ impl Schema {
             .filter(|method| !method.definition().backing_btree)
             .any(|method| {
                 method.backing_schema().indexes.iter().any(|owned| {
-                    normalize_ident(&owned.name) == normalize_ident(backing_btree.name.as_str())
+                    normalize_ident(self.ident_rules, &owned.name)
+                        == normalize_ident(self.ident_rules(), backing_btree.name.as_str())
                 })
             })
     }
@@ -3399,7 +3408,7 @@ impl Schema {
         table_name: &str,
         index_name: &str,
     ) -> Option<&Arc<Index>> {
-        let name = normalize_ident(table_name);
+        let name = normalize_ident(self.ident_rules, table_name);
         self.namespace(namespace)
             .indexes
             .by_table()
@@ -3411,20 +3420,23 @@ impl Schema {
     /// The index of the namespace named `name`, in any case of ASCII
     /// letters.
     pub fn get_index_by_name(&self, namespace: NamespaceId, name: &str) -> Option<&Arc<Index>> {
-        self.namespace(namespace).indexes.by_name(name)
+        self.namespace(namespace)
+            .indexes
+            .by_name(self.ident_rules, name)
     }
 
     pub fn remove_indices_for_table(&mut self, namespace: NamespaceId, table_name: &str) {
-        let name = normalize_ident(table_name);
+        let name = normalize_ident(self.ident_rules, table_name);
         self.namespace_mut(namespace).indexes.take_table(&name);
         self.analyze_stats.remove_table(namespace, &name);
     }
 
     pub fn remove_index(&mut self, namespace: NamespaceId, idx: &Index) {
-        let name = normalize_ident(&idx.table_name);
+        let rules = self.ident_rules;
+        let name = normalize_ident(rules, &idx.table_name);
         self.namespace_mut(namespace)
             .indexes
-            .remove(&name, idx.name.as_str());
+            .remove(rules, &name, idx.name.as_str());
         self.analyze_stats
             .remove_index(namespace, &name, idx.name.as_str());
     }
@@ -4160,7 +4172,7 @@ impl Schema {
             seen: &mut HashSet<(NamespaceId, String)>,
             out: &mut Vec<(NamespaceId, String)>,
         ) {
-            let name = normalize_ident(name);
+            let name = normalize_ident(schema.ident_rules(), name);
             if !seen.insert((namespace, name.clone())) {
                 return;
             }
@@ -4190,7 +4202,7 @@ impl Schema {
         select: &ast::Select,
     ) -> Vec<(NamespaceId, String)> {
         let mut tables = vec![];
-        for (qualifier, name) in view::referenced_tables(select) {
+        for (qualifier, name) in view::referenced_tables(self.ident_rules, select) {
             let table_namespace = match qualifier.as_deref() {
                 None => namespace,
                 Some("main") => NamespaceId::ROOT,
@@ -4599,7 +4611,7 @@ impl Schema {
         sequence_name: &str,
         metadata: SequenceMetadata,
     ) -> crate::Result<()> {
-        let normalized_name = normalize_ident(sequence_name);
+        let normalized_name = normalize_ident(self.ident_rules, sequence_name);
         let (namespace, name) = self.demangle_name(&normalized_name);
         let seq = Sequence::new(
             name.to_string(),
@@ -4644,6 +4656,7 @@ impl Schema {
         resolve_attached_db: &dyn Fn(&str) -> Option<usize>,
         dialect: &dyn crate::dialect::Dialect,
     ) -> Result<()> {
+        let rules = self.ident_rules;
         match ty {
             "table" => {
                 let sql = maybe_sql.expect("sql should be present for table");
@@ -4761,7 +4774,7 @@ impl Schema {
                         if let std::collections::hash_map::Entry::Vacant(e) = self
                             .namespace_mut(NamespaceId::ROOT)
                             .sequences
-                            .entry(normalize_ident(&seq_name))
+                            .entry(normalize_ident(rules, &seq_name))
                         {
                             let seq = Sequence::new(
                                 seq_name.clone(),
@@ -4855,7 +4868,7 @@ impl Schema {
                             // normalized as the keys of its state tables are:
                             // the row keeps the case that CREATE gave the name.
                             unbuilt.views.view_info.insert(
-                                normalize_ident(name),
+                                normalize_ident(rules, name),
                                 (namespace, sql.to_string(), root_page),
                             );
                         }
@@ -4869,7 +4882,7 @@ impl Schema {
                                 // Normalized like the key of a materialized
                                 // view, so the dependencies of views match.
                                 unbuilt.views.view_info.insert(
-                                    normalize_ident(name),
+                                    normalize_ident(rules, name),
                                     (namespace, sql.to_string(), root_page),
                                 );
                             } else {
@@ -4893,7 +4906,7 @@ impl Schema {
                 let (namespace, trigger_name) = self.demangle_name(name);
                 // The schema row keeps the case that CREATE TRIGGER gave the
                 // name. The schema looks up triggers by normalized name.
-                let trigger_name = normalize_ident(trigger_name);
+                let trigger_name = normalize_ident(rules, trigger_name);
                 if !namespace.is_root() {
                     self.add_namespace_of_object(namespace);
                 }
@@ -4978,7 +4991,7 @@ impl Schema {
         namespace: NamespaceId,
         table_name: &str,
     ) -> Result<Vec<ResolvedFkRef>> {
-        let target = normalize_ident(table_name);
+        let target = normalize_ident(self.ident_rules, table_name);
         let parent_tbl = self
             .get_btree_table(namespace, &target)
             .ok_or_else(|| fk_mismatch_err("<unknown>", &target))?;
@@ -5031,7 +5044,7 @@ impl Schema {
         child_table: &str,
         updated_cols: Option<&ColumnMask>,
     ) -> crate::Result<Vec<ResolvedFkRef>> {
-        let child_name = normalize_ident(child_table);
+        let child_name = normalize_ident(self.ident_rules, child_table);
         let child = self
             .get_btree_table(namespace, &child_name)
             .ok_or_else(|| fk_mismatch_err(&child_name, "<unknown>"))?;
@@ -5050,7 +5063,7 @@ impl Schema {
                 .ok_or_else(|| {
                     fk_mismatch_err(
                         &child.name.to_ascii_lowercase(),
-                        &normalize_ident(fk.parent_table.as_str()),
+                        &normalize_ident(self.ident_rules, fk.parent_table.as_str()),
                     )
                 })?;
             out.push_within_capacity(resolved)
@@ -5068,7 +5081,7 @@ impl Schema {
         fk: &Arc<ForeignKey>,
         child: &Arc<BTreeTable>,
     ) -> crate::Result<Option<(ResolvedFkRef, Arc<BTreeTable>)>> {
-        let parent_name = normalize_ident(fk.parent_table.as_str());
+        let parent_name = normalize_ident(self.ident_rules, fk.parent_table.as_str());
         let Some(parent_tbl) = self.get_btree_table(fk.parent_namespace, &parent_name) else {
             if self.get_table(fk.parent_namespace, &parent_name).is_some()
                 || self.get_view(fk.parent_namespace, &parent_name).is_some()
@@ -5104,7 +5117,7 @@ impl Schema {
         let mut out = Vec::try_with_capacity_ext(foreign_keys.len())?;
         for (fkid, fk) in foreign_keys.into_iter().enumerate() {
             let Some((resolved, parent_tbl)) = self.resolve_child_fk(namespace, fk, child)? else {
-                let parent_name = normalize_ident(fk.parent_table.as_str());
+                let parent_name = normalize_ident(self.ident_rules, fk.parent_table.as_str());
                 let mut child_pos = Vec::try_with_capacity_ext(fk.child_columns.len())?;
                 for column_name in fk.child_columns.iter() {
                     let (pos, _) = child.get_column(column_name).ok_or_else(|| {
@@ -5331,7 +5344,7 @@ impl Schema {
     pub fn get_sequence(&self, namespace: NamespaceId, name: &str) -> Option<&Arc<Sequence>> {
         self.namespace(namespace)
             .sequences
-            .get(&normalize_ident(name))
+            .get(&normalize_ident(self.ident_rules, name))
     }
 
     /// Whether namespace `namespace` has the sequence `name`. Unlike
@@ -5339,14 +5352,16 @@ impl Schema {
     /// table of a sequence is in the root namespace, so a loader can meet it
     /// before anything has added the sequence's namespace.
     pub fn has_sequence(&self, namespace: NamespaceId, name: &str) -> bool {
-        self.namespaces
-            .get(&namespace)
-            .is_some_and(|objects| objects.sequences.contains_key(&normalize_ident(name)))
+        self.namespaces.get(&namespace).is_some_and(|objects| {
+            objects
+                .sequences
+                .contains_key(&normalize_ident(self.ident_rules, name))
+        })
     }
 
     /// Remove a sequence and its backing table from the in-memory schema.
     pub fn remove_sequence(&mut self, namespace: NamespaceId, name: &str) {
-        let normalized = normalize_ident(name);
+        let normalized = normalize_ident(self.ident_rules, name);
         self.namespace_mut(namespace).sequences.remove(&normalized);
         let backing_table = crate::translate::sequence::sequence_backing_table_name(&mangle_name(
             namespace,
@@ -5378,7 +5393,7 @@ impl Schema {
             return Some(SchemaObjectType::View);
         }
 
-        if objects.indexes.by_name(name).is_some() {
+        if objects.indexes.by_name(self.ident_rules, name).is_some() {
             return Some(SchemaObjectType::Index);
         }
 
@@ -5857,6 +5872,15 @@ impl Table {
     /// The name of the table. For a B-tree table, it is the name as the
     /// statement that made the table wrote it. Compare it with
     /// `eq_ignore_ascii_case`.
+    pub fn ident_rules(&self) -> &'static dyn IdentRules {
+        match self {
+            Self::BTree(table) => table.name.rules(),
+            Self::Virtual(_) | Self::FromClauseSubquery(_) | Self::RecursiveCteInput(_) => {
+                SqliteIdentRules::get()
+            }
+        }
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Self::BTree(table) => table.name.as_str(),
@@ -6689,7 +6713,13 @@ impl BTreeTable {
         let cmd = crate::dialect::parse_statement(dialect, sql)?;
         match cmd {
             Some(Cmd::Stmt(Stmt::CreateTable { tbl_name, body, .. })) => {
-                Self::from_create_table_ast(&tbl_name, &body, root_page, supports_namespaces)
+                Self::from_create_table_ast(
+                    &tbl_name,
+                    &body,
+                    root_page,
+                    supports_namespaces,
+                    dialect.ident_rules(),
+                )
             }
             Some(Cmd::Stmt(Stmt::CreateVirtualTable(vtab))) => Err(LimboError::Corrupt(format!(
                 "sqlite_schema root_page must be 0 for virtual table {}, got {root_page}",
@@ -6709,6 +6739,7 @@ impl BTreeTable {
         body: &CreateTableBody,
         root_page: i64,
         supports_namespaces: bool,
+        rules: &'static dyn IdentRules,
     ) -> Result<BTreeTable> {
         // CREATE TABLE refused a stored table whose foreign key columns do
         // not match, so checking them when parsed finds nothing new.
@@ -6717,6 +6748,7 @@ impl BTreeTable {
             body,
             root_page,
             supports_namespaces,
+            rules,
             ForeignKeyColumnCountCheck::WhenParsed,
         )
     }
@@ -7546,16 +7578,16 @@ impl FromClauseSubquery {
 /// Extract all column name references from an expression as a set.
 /// `expr` is a schema expression as written, which names its columns.
 //TODO all this usage of [normalize_ident] should be replaced with a proper [Identifier] domain type.
-pub fn collect_column_dependencies_of_expr(expr: &Expr) -> HashSet<String> {
+pub fn collect_column_dependencies_of_expr(rules: &dyn IdentRules, expr: &Expr) -> HashSet<String> {
     let mut refs = HashSet::default();
 
     let _ = walk_expr(expr, &mut |e| match e {
         Expr::Id(name) | Expr::Name(name) => {
-            refs.insert(normalize_ident(name.as_str()));
+            refs.insert(normalize_ident(rules, name.as_str()));
             Ok(WalkControl::Continue)
         }
         Expr::Qualified(_, col) | Expr::DoublyQualified(_, _, col) => {
-            refs.insert(normalize_ident(col.as_str()));
+            refs.insert(normalize_ident(rules, col.as_str()));
             Ok(WalkControl::Continue)
         }
         Expr::Subquery(_)
@@ -7631,9 +7663,10 @@ pub fn create_table(
     body: &CreateTableBody,
     root_page: i64,
     supports_namespaces: bool,
+    rules: &dyn IdentRules,
     fk_column_count_check: ForeignKeyColumnCountCheck,
 ) -> Result<BTreeTable> {
-    let table_name = normalize_ident(tbl_name);
+    let table_name = normalize_ident(rules, tbl_name);
     trace!("Creating table {}", table_name);
     let has_rowid;
     let mut has_autoincrement = false;
@@ -7690,7 +7723,7 @@ pub fn create_table(
                     for column in columns {
                         let (expr, collation) = constraint_column_collation(column.expr.as_ref())?;
                         let col_name = match expr {
-                            Expr::Id(id) => normalize_ident(id.as_str()),
+                            Expr::Id(id) => normalize_ident(rules, id.as_str()),
                             Expr::Literal(Literal::True) => "true".to_owned(),
                             Expr::Literal(Literal::False) => "false".to_owned(),
                             Expr::Literal(Literal::String(value)) => {
@@ -7763,7 +7796,7 @@ pub fn create_table(
                         .map(|ic| ic.col_name.as_str().to_owned())
                         .try_collect()?;
                     // derive parent columns: explicit or default to parent PK
-                    let mangled_parent_table = normalize_ident(clause.tbl_name.as_str());
+                    let mangled_parent_table = normalize_ident(rules, clause.tbl_name.as_str());
                     let (parent_namespace, _) =
                         demangle_name(supports_namespaces, &mangled_parent_table);
                     // The foreign key keeps the name of the parent table as
@@ -7776,7 +7809,7 @@ pub fn create_table(
                     let parent_columns: Box<[String]> = clause
                         .columns
                         .iter()
-                        .map(|ic| normalize_ident(ic.col_name.as_str()))
+                        .map(|ic| normalize_ident(rules, ic.col_name.as_str()))
                         .try_collect()?;
 
                     // Only check arity if parent columns were explicitly listed
@@ -7998,6 +8031,7 @@ pub fn create_table(
                                 c_def,
                                 column_fk_order,
                                 supports_namespaces,
+                                rules,
                                 fk_column_count_check,
                             )?;
                             foreign_keys.try_push(Arc::new(fk))?;
@@ -8023,8 +8057,8 @@ pub fn create_table(
                         );
                     }
 
-                    let referenced_cols = collect_column_dependencies_of_expr(gen_expr);
-                    let current_col_name = normalize_ident(&name);
+                    let referenced_cols = collect_column_dependencies_of_expr(rules, gen_expr);
+                    let current_col_name = normalize_ident(rules, &name);
 
                     if referenced_cols.iter().any(|c| c == &current_col_name) {
                         bail_parse_error!("generated column \"{}\" cannot reference itself", name);
@@ -8321,6 +8355,7 @@ impl ForeignKey {
         constraint: &ast::NamedColumnConstraint,
         decl_order: usize,
         supports_namespaces: bool,
+        rules: &dyn IdentRules,
         column_count_check: ForeignKeyColumnCountCheck,
     ) -> Result<Self> {
         let ast::ColumnConstraint::ForeignKey {
@@ -8338,7 +8373,7 @@ impl ForeignKey {
                 clause.tbl_name.as_str()
             );
         }
-        let mangled_parent_table = normalize_ident(clause.tbl_name.as_str());
+        let mangled_parent_table = normalize_ident(rules, clause.tbl_name.as_str());
         let (parent_namespace, _) = demangle_name(supports_namespaces, &mangled_parent_table);
         let find_action = |on_delete: bool| {
             clause
@@ -8364,7 +8399,7 @@ impl ForeignKey {
             parent_columns: clause
                 .columns
                 .iter()
-                .map(|c| normalize_ident(c.col_name.as_str()))
+                .map(|c| normalize_ident(rules, c.col_name.as_str()))
                 .try_collect()?,
             on_delete: find_action(true),
             on_update: find_action(false),
@@ -9439,7 +9474,7 @@ impl Index {
                 with_clause,
                 ..
             })) => {
-                let index_name = normalize_ident(idx_name.name.as_str());
+                let index_name = normalize_ident(schema.ident_rules(), idx_name.name.as_str());
                 let index_columns = resolve_sorted_columns(table, &columns, schema, syms, dialect)?;
                 if let Some(using) = using {
                     if where_clause.is_some() {
@@ -9461,7 +9496,7 @@ impl Index {
                     let descriptor = module.attach(dialect, &configuration)?;
                     Ok(Index {
                         name: Ident::new(idx_name.name.as_str().to_string()),
-                        table_name: normalize_ident(tbl_name.as_str()),
+                        table_name: normalize_ident(schema.ident_rules(), tbl_name.as_str()),
                         root_page,
                         columns: index_columns,
                         unique: false,
@@ -9477,7 +9512,7 @@ impl Index {
                 } else {
                     Ok(Index {
                         name: Ident::new(idx_name.name.as_str().to_string()),
-                        table_name: normalize_ident(tbl_name.as_str()),
+                        table_name: normalize_ident(schema.ident_rules(), tbl_name.as_str()),
                         root_page,
                         columns: index_columns,
                         unique,
@@ -9572,7 +9607,7 @@ impl Index {
             let explicit_collation = constraint_columns.get(i).and_then(|c| c.collation);
             primary_keys
                 .push_within_capacity(IndexColumn {
-                    name: normalize_ident(col_name),
+                    name: normalize_ident(table.name.rules(), col_name),
                     order: *order,
                     nulls_order: constraint_columns.get(i).and_then(|c| c.nulls_order),
                     pos_in_table,
@@ -9630,7 +9665,7 @@ impl Index {
             let explicit_collation = constraint_columns.get(i).and_then(|c| c.collation);
             unique_cols
                 .push_within_capacity(IndexColumn {
-                    name: normalize_ident(col.name.as_ref().unwrap()),
+                    name: normalize_ident(table.name.rules(), col.name.as_ref().unwrap()),
                     order: *sort_order,
                     nulls_order: constraint_columns.get(i).and_then(|c| c.nulls_order),
                     pos_in_table,

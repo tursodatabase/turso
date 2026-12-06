@@ -1481,6 +1481,7 @@ fn emit_fk_action_subprogram(
                 )
             },
         )?;
+        subprogram_builder.set_ident_rules(program.ident_rules());
         subprogram_builder
             .flags
             .set_writes_stored_values(ctx.new_key_is_stored);

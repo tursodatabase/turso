@@ -369,7 +369,10 @@ pub(crate) fn names_mangled_sequence(args: &[Box<ast::Expr>], resolver: &Resolve
         return false;
     };
     resolver.with_schema(crate::MAIN_DB_ID, |schema| {
-        !schema.demangle_name(&normalize_ident(&name)).0.is_root()
+        !schema
+            .demangle_name(&normalize_ident(resolver.schema().ident_rules(), &name))
+            .0
+            .is_root()
     })
 }
 
@@ -381,7 +384,7 @@ pub(crate) fn qualify_sequence_argument(
     if seq_name_raw.contains('.') {
         return None;
     }
-    let name = normalize_ident(&seq_name_raw);
+    let name = normalize_ident(resolver.schema().ident_rules(), &seq_name_raw);
     let (namespace, name) = match resolver.sequence_of_mangled_name(&name) {
         Some(sequence) => sequence,
         None => (resolver.find_existing_sequence(&name)?, name),

@@ -112,6 +112,7 @@ pub fn translate(
             )
         })?;
     program.set_mvcc_enabled(connection.mvcc_enabled());
+    program.set_ident_rules(schema.ident_rules());
     program.flags.set_reads_stored_values(matches!(
         origin,
         crate::statement::StatementOrigin::InternalHelper

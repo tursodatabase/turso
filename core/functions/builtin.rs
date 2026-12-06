@@ -68,7 +68,7 @@ pub(crate) fn resolve_builtin_function_name(
     name: &str,
     arg_count: usize,
 ) -> crate::Result<Option<Func>> {
-    let normalized_name = crate::util::normalize_ident(name);
+    let normalized_name = crate::util::fold_ascii_case(name);
     match normalized_name.as_str() {
         "avg" => {
             if arg_count != 1 {
@@ -953,7 +953,10 @@ pub fn call_builtin_scalar(
                 connection
                     .mv_store_for_db(namespace.database_id)
                     .and_then(|mv_store| {
-                        mv_store.sequence_watermark(&mangle_name(namespace.id, &sequence.name))
+                        mv_store.sequence_watermark(
+                            connection.ident_rules(),
+                            &mangle_name(namespace.id, &sequence.name),
+                        )
                     });
             Ok(match watermark {
                 Some(watermark) => Value::from_i64(watermark),

@@ -1623,11 +1623,16 @@ fn emit_update_insns<'a>(
         let virtual_col_names: HashSet<String> = cols
             .iter()
             .filter(|c| c.is_virtual_generated())
-            .filter_map(|c| c.name.as_ref().map(|n| normalize_ident(n)))
+            .filter_map(|c| {
+                c.name
+                    .as_ref()
+                    .map(|n| normalize_ident(connection.ident_rules(), n))
+            })
             .collect();
         let expr_references_virtual = |expr: &ast::Expr| {
             !virtual_col_names.is_empty()
-                && !collect_column_dependencies_of_expr(expr).is_disjoint(&virtual_col_names)
+                && !collect_column_dependencies_of_expr(connection.ident_rules(), expr)
+                    .is_disjoint(&virtual_col_names)
         };
         let index_references_virtual_column = indexes_to_update.iter().any(|idx| {
             idx.columns.iter().any(|col| {

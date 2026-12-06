@@ -1,6 +1,7 @@
 use crate::alloc::TursoIteratorExt;
 use crate::ast;
 use crate::namespace::NamespaceId;
+use crate::schema::ident::IdentRules;
 use crate::schema::ColDef;
 use crate::translate::expand::star_column_uses_merged_value;
 use crate::translate::expr::{skip_parens_and_collate, unwrap_parens, WalkControl};
@@ -112,8 +113,10 @@ fn view_source_from_select_table(
 ) -> Result<ViewSource> {
     match select_table {
         ast::SelectTable::Table(name, alias, _) => {
-            let table_name = normalize_ident(name.name.as_str());
-            let table_alias = alias.as_ref().map(|a| normalize_ident(a.name().as_str()));
+            let table_name = normalize_ident(schema.ident_rules(), name.name.as_str());
+            let table_alias = alias
+                .as_ref()
+                .map(|a| normalize_ident(schema.ident_rules(), a.name().as_str()));
             let qualifiers = table_alias
                 .clone()
                 .map_or_else(|| vec![table_name.clone()], |alias| vec![alias]);
@@ -134,7 +137,7 @@ fn view_source_from_select_table(
                 db_name: name
                     .namespace
                     .as_ref()
-                    .map(|db| normalize_ident(db.as_str())),
+                    .map(|db| normalize_ident(schema.ident_rules(), db.as_str())),
                 alias: table_alias,
             });
             let table_namespace = view_source_namespace(schema, namespace, name);
@@ -178,7 +181,7 @@ fn view_source_from_select_table(
             Ok(ViewSource {
                 qualifiers: alias
                     .as_ref()
-                    .map(|a| vec![normalize_ident(a.name().as_str())])
+                    .map(|a| vec![normalize_ident(schema.ident_rules(), a.name().as_str())])
                     .unwrap_or_default(),
                 columns: append_view_column_schema(derived, tables),
                 join_info: None,
@@ -202,15 +205,17 @@ fn view_source_from_select_table(
             Ok(ViewSource {
                 qualifiers: alias
                     .as_ref()
-                    .map(|a| vec![normalize_ident(a.name().as_str())])
+                    .map(|a| vec![normalize_ident(schema.ident_rules(), a.name().as_str())])
                     .unwrap_or_default(),
                 columns: expand_view_star(&sources),
                 join_info: None,
             })
         }
         ast::SelectTable::TableCall(name, _, alias) => {
-            let table_name = normalize_ident(name.name.as_str());
-            let table_alias = alias.as_ref().map(|a| normalize_ident(a.name().as_str()));
+            let table_name = normalize_ident(schema.ident_rules(), name.name.as_str());
+            let table_alias = alias
+                .as_ref()
+                .map(|a| normalize_ident(schema.ident_rules(), a.name().as_str()));
             let qualifiers = table_alias
                 .clone()
                 .map_or_else(|| vec![table_name.clone()], |alias| vec![alias]);
@@ -220,7 +225,7 @@ fn view_source_from_select_table(
                 db_name: name
                     .namespace
                     .as_ref()
-                    .map(|db| normalize_ident(db.as_str())),
+                    .map(|db| normalize_ident(schema.ident_rules(), db.as_str())),
                 alias: table_alias,
             });
             let columns = schema
@@ -259,7 +264,7 @@ fn view_source_namespace(
         return view_namespace;
     };
     schema
-        .namespace_named(&normalize_ident(qualifier.as_str()))
+        .namespace_named(&normalize_ident(schema.ident_rules(), qualifier.as_str()))
         .unwrap_or(NamespaceId::ROOT)
 }
 
@@ -321,14 +326,14 @@ fn view_sources_from_clause(
                 .filter_map(view_column_name)
             {
                 if has_left_view_using_column(&sources, right_name, true, has_right_or_full_join)? {
-                    merged.push(normalize_ident(right_name));
+                    merged.push(normalize_ident(schema.ident_rules(), right_name));
                 }
             }
             merged
         } else if let Some(ast::JoinConstraint::Using(names)) = &join.constraint {
             let mut merged = Vec::with_capacity(names.len());
             for name in names {
-                let normalized = normalize_ident(name.as_str());
+                let normalized = normalize_ident(schema.ident_rules(), name.as_str());
                 // SQLite checks the new right source first. This order controls the error text.
                 let in_right = right
                     .columns
@@ -527,7 +532,7 @@ fn extract_view_columns_inner(
                     .as_ref()
                     .filter(|alias| !matches!(alias, ast::As::ImplicitColumnName(_)))
                     .map(|alias| alias.name().as_str().to_string())
-                    .or_else(|| view_column_reference_name(expr, &sources))
+                    .or_else(|| view_column_reference_name(schema.ident_rules(), expr, &sources))
                     .unwrap_or_else(|| expr.to_string());
                 let mut column = view_result_column(expr, &sources);
                 column.column.name = Some(name);
@@ -548,7 +553,7 @@ fn extract_view_columns_inner(
                 columns.extend(expanded);
             }
             ast::ResultColumn::TableStar(table_ref) => {
-                let qualifier = normalize_ident(table_ref.as_str());
+                let qualifier = normalize_ident(schema.ident_rules(), table_ref.as_str());
                 if let Some(source_index) = sources.iter().position(|source| {
                     source
                         .qualifiers
@@ -590,7 +595,10 @@ pub(crate) fn extract_cte_columns(
         for (column, explicit_name) in derived.columns.iter_mut().zip(&cte.columns) {
             column.column.name = Some(explicit_name.col_name.as_str().to_string());
         }
-        ctes.insert(normalize_ident(cte.tbl_name.as_str()), derived);
+        ctes.insert(
+            normalize_ident(schema.ident_rules(), cte.tbl_name.as_str()),
+            derived,
+        );
     }
     Ok(ctes)
 }
@@ -607,7 +615,7 @@ pub(crate) fn select_table_column_names(
         .columns
         .iter()
         .filter_map(view_column_name)
-        .map(normalize_ident)
+        .map(|name| normalize_ident(schema.ident_rules(), name))
         .collect())
 }
 
@@ -622,7 +630,11 @@ pub(crate) fn select_table_column_names(
 /// the name that it had before COLLATE was skipped: `"x"` is named x, as a
 /// column, and `"x" COLLATE nocase` by its text, as a string. When the
 /// tables of main are found here, SQLite's name replaces both.
-fn view_column_reference_name(expr: &ast::Expr, sources: &[ViewSource]) -> Option<String> {
+fn view_column_reference_name(
+    rules: &dyn IdentRules,
+    expr: &ast::Expr,
+    sources: &[ViewSource],
+) -> Option<String> {
     let reference = skip_parens_and_collate(expr);
     if let ast::Expr::Id(name) = reference {
         if view_referenced_column(reference, sources).is_none() {
@@ -633,7 +645,7 @@ fn view_column_reference_name(expr: &ast::Expr, sources: &[ViewSource]) -> Optio
             }
         }
     }
-    extract_column_name_from_expr(expr)
+    extract_column_name_from_expr(rules, expr)
 }
 
 fn view_result_column(expr: &ast::Expr, sources: &[ViewSource]) -> ViewColumn {
@@ -727,25 +739,28 @@ pub fn extract_view_columns(
 
 /// The tables `select` reads, each with the namespace it is written
 /// with, if any. A name that is a CTE of the select is not a table.
-pub fn referenced_tables(select: &ast::Select) -> std::vec::Vec<(Option<String>, String)> {
-    #[derive(Default)]
-    struct TablesRead {
+pub fn referenced_tables(
+    rules: &dyn IdentRules,
+    select: &ast::Select,
+) -> std::vec::Vec<(Option<String>, String)> {
+    struct TablesRead<'a> {
+        rules: &'a dyn IdentRules,
         /// The names of the CTEs of each enclosing WITH clause.
         ctes_in_scope: Vec<Vec<String>>,
         tables: HashSet<(Option<String>, String)>,
     }
 
-    impl AstVisitor for TablesRead {
+    impl AstVisitor for TablesRead<'_> {
         fn expr(&mut self, _expr: &ast::Expr) -> Result<WalkControl> {
             Ok(WalkControl::Continue)
         }
 
         fn table(&mut self, name: &ast::QualifiedName) -> Result<()> {
-            let table = normalize_ident(name.name.as_str());
+            let table = normalize_ident(self.rules, name.name.as_str());
             let qualifier = name
                 .namespace
                 .as_ref()
-                .map(|qualifier| normalize_ident(qualifier.as_str()));
+                .map(|qualifier| normalize_ident(self.rules, qualifier.as_str()));
             let is_cte =
                 qualifier.is_none() && self.ctes_in_scope.iter().flatten().any(|cte| *cte == table);
             if !is_cte {
@@ -758,7 +773,7 @@ pub fn referenced_tables(select: &ast::Select) -> std::vec::Vec<(Option<String>,
             self.ctes_in_scope.push(
                 with.ctes
                     .iter()
-                    .map(|cte| normalize_ident(cte.tbl_name.as_str()))
+                    .map(|cte| normalize_ident(self.rules, cte.tbl_name.as_str()))
                     .collect(),
             );
         }
@@ -768,7 +783,11 @@ pub fn referenced_tables(select: &ast::Select) -> std::vec::Vec<(Option<String>,
         }
     }
 
-    let mut tables_read = TablesRead::default();
+    let mut tables_read = TablesRead {
+        rules,
+        ctes_in_scope: Vec::new(),
+        tables: HashSet::default(),
+    };
     visit_select(select, &mut tables_read).expect("collecting the tables of a query cannot fail");
     tables_read.tables.into_iter().collect()
 }

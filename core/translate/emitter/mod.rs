@@ -785,7 +785,7 @@ impl<'a> Resolver<'a> {
             .catalog
             .symbol_table
             .table_overlays
-            .get(&normalize_ident(table_name))?;
+            .get(&normalize_ident(self.schema().ident_rules(), table_name))?;
         self.with_schema(namespace.database_id, |schema| {
             schema.get_btree_table(namespace.id, table_name)
         })?;

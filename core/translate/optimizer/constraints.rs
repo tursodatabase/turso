@@ -445,7 +445,7 @@ fn estimate_selectivity(
                     return selectivity_when_unique;
                 }
                 if let Some(stats) = table_stats {
-                    if let Some(idx_stat) = stats.index_stat(index.name.as_str()) {
+                    if let Some(idx_stat) = stats.index_stat(&index.name) {
                         if let (Some(total), Some(&avg_rows)) = (
                             idx_stat.total_rows,
                             idx_stat.avg_rows_per_distinct_prefix.first(),
@@ -531,17 +531,15 @@ fn selectivity_index_for_column<'a>(
             let Some(table_stats) = table_stats else {
                 return true;
             };
-            table_stats
-                .index_stat(index.name.as_str())
-                .is_some_and(|idx_stat| {
-                    matches!(
-                        (
-                            idx_stat.total_rows,
-                            idx_stat.avg_rows_per_distinct_prefix.first()
-                        ),
-                        (Some(total), Some(&avg_rows)) if total > 0 && avg_rows > 0
-                    )
-                })
+            table_stats.index_stat(&index.name).is_some_and(|idx_stat| {
+                matches!(
+                    (
+                        idx_stat.total_rows,
+                        idx_stat.avg_rows_per_distinct_prefix.first()
+                    ),
+                    (Some(total), Some(&avg_rows)) if total > 0 && avg_rows > 0
+                )
+            })
         })
 }
 

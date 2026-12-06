@@ -347,6 +347,8 @@ pub struct ProgramBuilder {
     capture_data_changes_info: Option<CaptureDataChangesInfo>,
     /// Whether the main database uses MVCC journal mode, set once at translation time from the connection.
     mvcc_enabled: bool,
+    /// The rules that compare the names of schema objects, columns and scopes in the statement.
+    ident_rules: &'static dyn crate::schema::ident::IdentRules,
     // TODO: when we support multiple dbs, this should be a write mask to track which DBs need to be written
     txn_mode: TransactionMode,
     /// Set of database IDs that need write transactions (for attached databases).
@@ -929,6 +931,7 @@ impl ProgramBuilder {
             start_offset: BranchOffset::Placeholder,
             capture_data_changes_info,
             mvcc_enabled,
+            ident_rules: crate::schema::ident::SqliteIdentRules::get(),
             txn_mode: TransactionMode::None,
             write_databases: BitSet::default(),
             read_databases: BitSet::default(),
@@ -1172,6 +1175,14 @@ impl ProgramBuilder {
     /// Whether the main database uses MVCC journal mode. See `Self::mvcc_enabled`.
     pub const fn is_mvcc_enabled(&self) -> bool {
         self.mvcc_enabled
+    }
+
+    pub fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
+        self.ident_rules
+    }
+
+    pub fn set_ident_rules(&mut self, rules: &'static dyn crate::schema::ident::IdentRules) {
+        self.ident_rules = rules;
     }
 
     pub fn set_mvcc_enabled(&mut self, enabled: bool) {

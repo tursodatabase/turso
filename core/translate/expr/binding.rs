@@ -842,7 +842,7 @@ fn bind_named_window(
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    let name = normalize_ident(name.as_str());
+    let name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
     // The terms are taken out of the list while they are bound, so that no
     // borrow of `windows` is held during the binding.
     let Some(mut bound) = windows
@@ -1056,7 +1056,7 @@ fn bind_node(
             let Some(referenced_tables) = referenced_tables else {
                 crate::bail_parse_error!("no such column: {}", id.as_str());
             };
-            let normalized_id = normalize_ident(id.as_str());
+            let normalized_id = normalize_ident(resolver.schema().ident_rules(), id.as_str());
 
             let alias = find_result_column_by_alias(scope.aliases, &normalized_id);
             if alias.is_none() || !scope.aliases_before_columns {
@@ -1208,8 +1208,9 @@ fn bind_node(
             let Some(referenced_tables) = referenced_tables else {
                 crate::bail_parse_error!("no such column: {}.{}", tbl.as_str(), id.as_str());
             };
-            let normalized_table_name = normalize_ident(tbl.as_str());
-            let normalized_id = normalize_ident(id.as_str());
+            let normalized_table_name =
+                normalize_ident(resolver.schema().ident_rules(), tbl.as_str());
+            let normalized_id = normalize_ident(resolver.schema().ident_rules(), id.as_str());
 
             let qualified_match = resolve_qualified_name(
                 referenced_tables,
@@ -1236,7 +1237,7 @@ fn bind_node(
                 // We do NOT reject ambiguous schemas at CREATE TABLE time because
                 // the combinatorial explosion (CREATE TYPE, CREATE TABLE, ALTER TABLE)
                 // makes that impractical. Deterministic precedence is sufficient.
-                let field_name = normalize_ident(id.as_str());
+                let field_name = normalize_ident(resolver.schema().ident_rules(), id.as_str());
                 if let Some(m) = find_custom_type_column(
                     referenced_tables,
                     &normalized_table_name,
@@ -1299,7 +1300,8 @@ fn bind_node(
                     col_name_str
                 );
             };
-            let normalized_col_name = normalize_ident(&col_name_str);
+            let normalized_col_name =
+                normalize_ident(resolver.schema().ident_rules(), &col_name_str);
 
             // DoublyQualified: `a.b.c` — DuckDB-style precedence:
             //   1. a=database, b=table, c=column     (tried first)
@@ -1374,7 +1376,8 @@ fn bind_node(
                     if let Some(col_idx) = col_idx {
                         let col = table.columns().get(col_idx).unwrap();
                         let is_rowid_alias = col.is_rowid_alias();
-                        let normalized_tbl_name = normalize_ident(&tbl_name_str);
+                        let normalized_tbl_name =
+                            normalize_ident(resolver.schema().ident_rules(), &tbl_name_str);
                         let matching_tbl = referenced_tables
                             .find_table_and_internal_id_by_identifier(&normalized_tbl_name)
                             .filter(|(tbl_id, _)| !excluded.contains(tbl_id));
@@ -1400,9 +1403,11 @@ fn bind_node(
             }
             if !resolved_as_db_table_col {
                 // db.table.column failed — try table.column.field for struct/union
-                let normalized_tbl_name = normalize_ident(&db_name_str);
-                let normalized_col = normalize_ident(&tbl_name_str);
-                let field_name = normalize_ident(&col_name_str);
+                let normalized_tbl_name =
+                    normalize_ident(resolver.schema().ident_rules(), &db_name_str);
+                let normalized_col =
+                    normalize_ident(resolver.schema().ident_rules(), &tbl_name_str);
+                let field_name = normalize_ident(resolver.schema().ident_rules(), &col_name_str);
                 let matching_tbl = referenced_tables
                     .find_table_and_internal_id_by_identifier(&normalized_tbl_name)
                     .filter(|(tbl_id, _)| !excluded.contains(tbl_id));
@@ -1441,9 +1446,9 @@ fn bind_node(
                 // Handles:
                 //   data.telegram.chat_id — UNION column, variant with struct type
                 //   data.sub.a            — STRUCT column, struct-typed field, sub-field
-                let col_name_norm = normalize_ident(&db_name_str);
-                let mid_name = normalize_ident(&tbl_name_str);
-                let leaf_field = normalize_ident(&col_name_str);
+                let col_name_norm = normalize_ident(resolver.schema().ident_rules(), &db_name_str);
+                let mid_name = normalize_ident(resolver.schema().ident_rules(), &tbl_name_str);
+                let leaf_field = normalize_ident(resolver.schema().ident_rules(), &col_name_str);
                 if let Some((nested_expr, tbl_id, col_idx)) = try_resolve_nested_field_access(
                     referenced_tables,
                     &col_name_norm,
@@ -2308,7 +2313,7 @@ fn record_of_named_row(
         Expr::Id(table) => (table, false),
         _ => return Ok(None),
     };
-    let identifier = normalize_ident(identifier.as_str());
+    let identifier = normalize_ident(tables.ident_rules(), identifier.as_str());
     let excluded = scope.hidden_tables;
     if !is_star
         && (resolve_unqualified_column_except(tables.joined_tables(), &identifier, excluded)?
@@ -2322,7 +2327,9 @@ fn record_of_named_row(
         .iter()
         .any(|table| excluded.contains(&table.internal_id) && table.identifier == identifier);
     let mut star = Vec::new();
-    if !excluded_has_name && append_table_star(tables, &mut star, &identifier, false)? {
+    if !excluded_has_name
+        && append_table_star(tables.ident_rules(), tables, &mut star, &identifier, false)?
+    {
         let Some(table) = tables
             .joined_tables()
             .iter()
@@ -3115,7 +3122,8 @@ pub(super) fn resolve_struct_from_expr(
             filter_over: _filter_over,
             schema_expr: _schema_expr,
         } => {
-            let normalized = crate::util::normalize_ident(name.as_str());
+            let normalized =
+                crate::util::normalize_ident(resolver.schema().ident_rules(), name.as_str());
             match normalized.as_str() {
                 // union_extract(col, 'tag') → variant's type
                 "union_extract" if args.len() == 2 => {
@@ -3352,7 +3360,7 @@ pub(super) fn validate_custom_type_function_call(
     args: &[Box<ast::Expr>],
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    let normalized = crate::util::normalize_ident(name);
+    let normalized = crate::util::normalize_ident(resolver.schema().ident_rules(), name);
     match normalized.as_str() {
         // Arrays
         "array" | "array_element" | "array_set_element" | "array_length" | "cardinality"

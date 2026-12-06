@@ -290,15 +290,18 @@ impl<'a> CteScope<'a> {
     ) -> Result<Self> {
         let mut definitions = Vec::with_capacity(with.ctes.len());
         for cte in with.ctes {
-            let name = normalize_ident(cte.tbl_name.as_str());
+            let name = normalize_ident(program.ident_rules(), cte.tbl_name.as_str());
             if definitions
                 .iter()
                 .any(|definition: &CteDefinition| definition.name == name)
             {
                 crate::bail_parse_error!("duplicate WITH table name: {}", cte.tbl_name.as_str());
             }
-            let references_itself = RecursiveRefCounter { cte_name: &name }
-                .count_select(&cte.select, &mut RecursiveRefScope::new())
+            let references_itself = RecursiveRefCounter {
+                cte_name: &name,
+                rules: program.ident_rules(),
+            }
+            .count_select(&cte.select, &mut RecursiveRefScope::new())
                 > 0;
             definitions.push(CteDefinition {
                 cte_id: program.alloc_cte_id(),
@@ -307,7 +310,7 @@ impl<'a> CteScope<'a> {
                 explicit_columns: cte
                     .columns
                     .iter()
-                    .map(|column| normalize_ident(column.col_name.as_str()))
+                    .map(|column| normalize_ident(program.ident_rules(), column.col_name.as_str()))
                     .collect(),
                 materialize_hint: cte.materialized == Materialized::Yes,
                 references_itself,
@@ -348,6 +351,7 @@ impl<'a> CteScope<'a> {
 ///   contains.
 struct RecursiveRefCounter<'a> {
     cte_name: &'a str,
+    rules: &'a dyn crate::schema::ident::IdentRules,
 }
 
 /// Names visible at the current point, innermost last. Each entry carries the
@@ -374,7 +378,7 @@ impl RecursiveRefCounter<'_> {
             return;
         };
         for cte in &with.ctes {
-            let name = normalize_ident(cte.tbl_name.as_str());
+            let name = normalize_ident(self.rules, cte.tbl_name.as_str());
             // The CTE's own name is visible inside its body, where it refers
             // to the nested CTE itself rather than the recursive table.
             scope.push((name, 0));
@@ -462,14 +466,14 @@ impl RecursiveRefCounter<'_> {
         match table {
             ast::SelectTable::Table(name, _, _) => {
                 if name.namespace.is_none() {
-                    self.name_weight(&normalize_ident(name.name.as_str()), scope)
+                    self.name_weight(&normalize_ident(self.rules, name.name.as_str()), scope)
                 } else {
                     0
                 }
             }
             ast::SelectTable::TableCall(name, args, _) => {
                 let mut count = if name.namespace.is_none() {
-                    self.name_weight(&normalize_ident(name.name.as_str()), scope)
+                    self.name_weight(&normalize_ident(self.rules, name.name.as_str()), scope)
                 } else {
                     0
                 };
@@ -550,7 +554,7 @@ impl RecursiveRefCounter<'_> {
                     if name.namespace.is_some() {
                         return 0;
                     }
-                    let name = normalize_ident(name.name.as_str());
+                    let name = normalize_ident(counter.rules, name.name.as_str());
                     // A direct reference only counts when nothing shadows the
                     // recursive table's name.
                     usize::from(
@@ -718,7 +722,7 @@ fn prepare_recursive_cte_plan(
 ) -> Result<Plan> {
     let select = &cte_definition.select;
     let (first_recursive_query_index, recursive_compound_operator) =
-        find_recursive_cte_queries(cte_definition)?;
+        find_recursive_cte_queries(resolver.schema().ident_rules(), cte_definition)?;
     // Both arms read the same CTEs of the WITH clause of the body, so that a
     // MATERIALIZED CTE is computed once, as in SQLite.
     let ctes = select
@@ -791,12 +795,14 @@ fn prepare_recursive_cte_plan(
 /// the index of the first recursive query and the operator in front of it.
 #[inline(never)]
 fn find_recursive_cte_queries(
+    rules: &dyn crate::schema::ident::IdentRules,
     cte_definition: &CteDefinition,
 ) -> Result<(usize, ast::CompoundOperator)> {
     let select = &cte_definition.select;
     let mut first_recursive_query_index = None;
     let ref_counter = RecursiveRefCounter {
         cte_name: &cte_definition.name,
+        rules,
     };
     // Nested CTEs defined at the body level are visible in every arm; bring
     // them into scope so shadowing and use-through-nested-CTE references are
@@ -1281,7 +1287,7 @@ fn add_subquery_table(
     let cur_table_index = table_references.joined_tables().len();
     let identifier = maybe_alias
         .as_ref()
-        .map(|a| normalize_ident(a.name().as_str()))
+        .map(|a| normalize_ident(resolver.schema().ident_rules(), a.name().as_str()))
         .unwrap_or_else(|| format!("(subquery-{cur_table_index})"));
     let mut joined_table = JoinedTable::new_subquery_from_plan(
         identifier,
@@ -1361,7 +1367,7 @@ fn add_join_group_table(
     resolver: &Resolver,
     program: &mut ProgramBuilder,
 ) -> Result<()> {
-    let identifier = normalize_ident(alias.name().as_str());
+    let identifier = normalize_ident(resolver.schema().ident_rules(), alias.name().as_str());
     let (columns, column_types, join_columns) =
         parenthesized_join_output_columns(&mut subplan, resolver)?;
     let mut joined_table = JoinedTable::new_from_clause_subquery(
@@ -1586,7 +1592,10 @@ fn parse_table(
     indexed: Option<ast::Indexed>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    let normalized_qualified_name = normalize_ident(qualified_name.name.as_str());
+    let normalized_qualified_name = normalize_ident(
+        resolver.schema().ident_rules(),
+        qualified_name.name.as_str(),
+    );
     let table_name = &qualified_name.name;
 
     if qualified_name.namespace.is_none() {
@@ -1701,6 +1710,7 @@ fn parse_cte_table(
             crate::bail_parse_error!("too many arguments on {}() - max 0", table_name.as_str());
         }
         add_recursive_input_table(
+            resolver.schema().ident_rules(),
             table_references,
             &cte_definition.name,
             input_table,
@@ -1724,7 +1734,12 @@ fn parse_cte_table(
         program,
         connection,
     )?;
-    add_cte_table(table_references, cte_table, maybe_alias);
+    add_cte_table(
+        resolver.schema().ident_rules(),
+        table_references,
+        cte_table,
+        maybe_alias,
+    );
     Ok(())
 }
 
@@ -1733,12 +1748,13 @@ fn parse_cte_table(
 /// [parse_cte_table].
 #[inline(never)]
 fn add_cte_table(
+    rules: &dyn crate::schema::ident::IdentRules,
     table_references: &mut TableReferences,
     mut cte_table: Box<JoinedTable>,
     maybe_alias: Option<&As>,
 ) {
     if let Some(a) = maybe_alias {
-        cte_table.identifier = normalize_ident(a.name().as_str());
+        cte_table.identifier = normalize_ident(rules, a.name().as_str());
         cte_table.has_alias = true;
     }
     table_references.add_joined_table(*cte_table);
@@ -1749,13 +1765,14 @@ fn add_cte_table(
 /// keeps the ID of the input table.
 #[inline(never)]
 fn add_recursive_input_table(
+    rules: &dyn crate::schema::ident::IdentRules,
     table_references: &mut TableReferences,
     cte_name: &str,
     input_table: Table,
     input_table_id: TableInternalId,
     maybe_alias: Option<&As>,
 ) {
-    let alias = maybe_alias.map(|a| normalize_ident(a.name().as_str()));
+    let alias = maybe_alias.map(|a| normalize_ident(rules, a.name().as_str()));
     table_references.add_joined_table(JoinedTable {
         op: Operation::default_scan_for(&input_table),
         unmatched_right_rows_plan: None,
@@ -1791,7 +1808,8 @@ fn add_schema_table(
     indexed: Option<ast::Indexed>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    let alias = maybe_alias.map(|a| normalize_ident(a.name().as_str()));
+    let alias =
+        maybe_alias.map(|a| normalize_ident(resolver.schema().ident_rules(), a.name().as_str()));
     let internal_id = program.table_reference_counter.next();
     let tbl_ref = if let Table::Virtual(tbl) = table {
         if let VirtualTableType::Pragma(pragma) = &tbl.vtab_type {
@@ -1978,8 +1996,8 @@ fn add_view_table(
 ) -> Result<()> {
     let has_alias = maybe_alias.is_some();
     let view_alias = maybe_alias
-        .map(|a| normalize_ident(a.name().as_str()))
-        .unwrap_or_else(|| normalize_ident(table_name.as_str()));
+        .map(|a| normalize_ident(resolver.schema().ident_rules(), a.name().as_str()))
+        .unwrap_or_else(|| normalize_ident(resolver.schema().ident_rules(), table_name.as_str()));
     let mut joined_table = JoinedTable::new_subquery_from_plan(
         view_alias,
         view_plan,
@@ -2063,7 +2081,8 @@ fn add_materialized_view_table(
     ));
     drop(view_guard);
 
-    let alias = maybe_alias.map(|a| normalize_ident(a.name().as_str()));
+    let alias =
+        maybe_alias.map(|a| normalize_ident(resolver.schema().ident_rules(), a.name().as_str()));
 
     table_references.add_joined_table(JoinedTable {
         op: Operation::Scan(Scan::BTreeTable {
@@ -2298,7 +2317,8 @@ fn plan_join_constraint(
             ast::JoinConstraint::Using(distinct_names) => {
                 // USING join is replaced with a list of equality predicates
                 for distinct_name in distinct_names.iter() {
-                    let name_normalized = normalize_ident(distinct_name.as_str());
+                    let name_normalized =
+                        normalize_ident(resolver.schema().ident_rules(), distinct_name.as_str());
                     let cur_table_idx = table_references.joined_tables().len() - 1;
                     let left_tables =
                         &table_references.joined_tables()[first_visible_table..cur_table_idx];
@@ -2467,9 +2487,13 @@ fn expand_result_columns(
             ResultColumn::Star => {
                 expand_star(table_references, &mut expanded, long_names, resolver)?
             }
-            ResultColumn::TableStar(name) => {
-                expand_table_star(table_references, &mut expanded, name.as_str(), long_names)?
-            }
+            ResultColumn::TableStar(name) => expand_table_star(
+                resolver.schema().ident_rules(),
+                table_references,
+                &mut expanded,
+                name.as_str(),
+                long_names,
+            )?,
             ResultColumn::Expr(..) => expanded.push(column),
         }
     }
@@ -2597,12 +2621,13 @@ pub(super) fn expand_star(
 
 /// Add the columns selected by `<table>.*` and record each column read.
 fn expand_table_star(
+    rules: &dyn crate::schema::ident::IdentRules,
     table_references: &mut TableReferences,
     out_columns: &mut Vec<ResultColumn>,
     table_name: &str,
     long_names: bool,
 ) -> crate::Result<()> {
-    if !append_table_star(table_references, out_columns, table_name, long_names)? {
+    if !append_table_star(rules, table_references, out_columns, table_name, long_names)? {
         crate::bail_parse_error!("no such table: {}", table_name);
     }
     Ok(())
@@ -2612,12 +2637,13 @@ fn expand_table_star(
 /// [expand_table_star] does, and returns false when no table of the query
 /// has that name.
 pub(crate) fn append_table_star(
+    rules: &dyn crate::schema::ident::IdentRules,
     table_references: &mut TableReferences,
     out_columns: &mut Vec<ResultColumn>,
     table_name: &str,
     long_names: bool,
 ) -> crate::Result<bool> {
-    let normalized_name = crate::util::normalize_ident(table_name);
+    let normalized_name = crate::util::normalize_ident(rules, table_name);
     let tables = table_references.joined_tables();
 
     let mut direct_matches = tables.iter().enumerate().filter(|(_, table)| {

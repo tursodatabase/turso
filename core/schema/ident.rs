@@ -93,6 +93,11 @@ impl Ident {
         self.text.to_ascii_lowercase()
     }
 
+    /// The form of the name that decides equality, to key a map.
+    pub fn key(&self) -> String {
+        self.rules.key(&self.text).into_owned()
+    }
+
     /// Whether `name` is this name under the rules of this name.
     pub fn is(&self, name: &str) -> bool {
         self.rules.key(&self.text) == self.rules.key(name)

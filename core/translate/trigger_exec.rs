@@ -406,8 +406,8 @@ fn rewrite_trigger_expr_single_for_subprogram(
             return Ok(());
         }
         Expr::Qualified(ns, col) | Expr::DoublyQualified(_, ns, col) => {
-            let ns = normalize_ident(ns.as_str());
-            let col = normalize_ident(col.as_str());
+            let ns = normalize_ident(ctx.table.name.rules(), ns.as_str());
+            let col = normalize_ident(ctx.table.name.rules(), col.as_str());
 
             if let Some(row) = TriggerRow::from_qualifier(&ns) {
                 let mut param_alloc = ctx.param_alloc.borrow_mut();
@@ -516,6 +516,7 @@ fn execute_trigger_commands(
             )
         },
     )?;
+    subprogram_builder.set_ident_rules(program.ident_rules());
     // If we have an override_conflict (e.g. from UPSERT DO UPDATE context),
     // propagate it to the subprogram so that nested trigger firing will also use it.
     if let Some(override_conflict) = ctx.override_conflict {
@@ -1044,7 +1045,7 @@ fn rewrite_trigger_expr_single_for_when_clause(
         // Bare column references are not valid in trigger WHEN clauses.
         // Per SQLite docs, columns must be qualified with NEW or OLD.
         Expr::Id(name) if !allow_non_trigger_qualified => {
-            let ident = normalize_ident(name.as_str());
+            let ident = normalize_ident(ctx.table.name.rules(), name.as_str());
             if table.get_column(&ident).is_some()
                 || ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&ident))
             {
@@ -1065,8 +1066,8 @@ fn rewrite_trigger_expr_single_for_when_clause(
             return Ok(());
         }
         Expr::Qualified(ns, col) | Expr::DoublyQualified(_, ns, col) => {
-            let ns = normalize_ident(ns.as_str());
-            let col = normalize_ident(col.as_str());
+            let ns = normalize_ident(ctx.table.name.rules(), ns.as_str());
+            let col = normalize_ident(ctx.table.name.rules(), col.as_str());
 
             if let Some(row) = TriggerRow::from_qualifier(&ns) {
                 let Some(registers) = ctx.row_registers(row) else {

@@ -368,7 +368,7 @@ fn policy_for(
     table_name: &str,
     command: Command,
 ) -> Policy {
-    let table_name = normalize_ident(table_name);
+    let table_name = normalize_ident(schema.ident_rules(), table_name);
     if bypass_rls
         || !dialect.table_rls_enabled(schema, namespace, &table_name)
         || dialect
@@ -688,8 +688,8 @@ pub(crate) fn reject_change_of_policy_column(
     if namespace.database_id != MAIN_DB_ID {
         return Ok(());
     }
-    let table_name = normalize_ident(table_name);
-    let column_name = normalize_ident(column_name);
+    let table_name = normalize_ident(resolver.schema().ident_rules(), table_name);
+    let column_name = normalize_ident(resolver.schema().ident_rules(), column_name);
     let schema = resolver.schema();
     let Some(table) = schema.get_btree_table(namespace.id, &table_name) else {
         return Ok(());
@@ -733,7 +733,10 @@ fn row_security_table(
     resolver: &Resolver,
 ) -> Result<(NamespaceRef, Arc<BTreeTable>)> {
     let namespace = resolver.resolve_existing_table(qualified_name)?;
-    let table_name = normalize_ident(qualified_name.name.as_str());
+    let table_name = normalize_ident(
+        resolver.schema().ident_rules(),
+        qualified_name.name.as_str(),
+    );
     if namespace.database_id != MAIN_DB_ID {
         bail_parse_error!("row-level security is only supported for tables in the main database");
     }
@@ -804,7 +807,9 @@ fn prepare_policy_expr(
                 bail_parse_error!("subqueries in policies are not supported")
             }
             ast::Expr::Qualified(qualifier, name) => {
-                if normalize_ident(qualifier.as_str()) != table_name {
+                if normalize_ident(resolver.schema().ident_rules(), qualifier.as_str())
+                    != table_name
+                {
                     bail_parse_error!(
                         "a policy of table \"{table_name}\" can only refer to the columns of that table"
                     );
@@ -812,8 +817,12 @@ fn prepare_policy_expr(
                 *expr = policy_column(name, table)?;
             }
             ast::Expr::DoublyQualified(schema, qualifier, name) => {
-                if resolver.namespace_named(&normalize_ident(schema.as_str())) != Some(namespace)
-                    || normalize_ident(qualifier.as_str()) != table_name
+                if resolver.namespace_named(&normalize_ident(
+                    resolver.schema().ident_rules(),
+                    schema.as_str(),
+                )) != Some(namespace)
+                    || normalize_ident(resolver.schema().ident_rules(), qualifier.as_str())
+                        != table_name
                 {
                     bail_parse_error!(
                         "a policy of table \"{table_name}\" can only refer to the columns of that table"

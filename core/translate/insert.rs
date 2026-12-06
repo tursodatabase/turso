@@ -1421,7 +1421,7 @@ fn any_trigger_inserts_into(
             .flat_map(|trigger| trigger.commands.iter())
             .any(|command| {
                 matches!(command, ast::TriggerCmd::Insert { tbl_name, .. }
-                    if normalize_ident(tbl_name.as_str()).eq_ignore_ascii_case(table_name))
+                    if normalize_ident(resolver.schema().ident_rules(), tbl_name.as_str()).eq_ignore_ascii_case(table_name))
             })
     };
     resolver.with_schema(namespace.database_id, |schema| {
@@ -2217,7 +2217,7 @@ fn insert_target_column<'a>(
             .nth(position);
     }
     columns.get(position).and_then(|name| {
-        let name = crate::util::normalize_ident(name.as_str());
+        let name = crate::util::normalize_ident(table.ident_rules(), name.as_str());
         table.get_column_by_name(&name).map(|(_, col)| col)
     })
 }
@@ -2775,7 +2775,7 @@ fn build_insertion<'a>(
         // Case 2: Columns specified - map named columns to their values
         // Map each named column to its value index
         for (value_index, column_name) in columns.iter().enumerate() {
-            let column_name = normalize_ident(column_name.as_str());
+            let column_name = normalize_ident(program.ident_rules(), column_name.as_str());
             if let Some((idx_in_table, col_in_table)) = table.get_column_by_name(&column_name) {
                 // Generated columns cannot be written to directly
                 col_in_table.ensure_not_generated("INSERT into", &column_name)?;
@@ -2857,7 +2857,7 @@ fn rowid_value_index(table: &Table, columns: &[ast::Name]) -> Option<usize> {
             .position(|c| c.is_rowid_alias())
     } else {
         columns.iter().rposition(|name| {
-            let name = normalize_ident(name.as_str());
+            let name = normalize_ident(table.ident_rules(), name.as_str());
             match table.get_column_by_name(&name) {
                 Some((_, column)) => column.is_rowid_alias(),
                 None => ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&name)),
@@ -3799,7 +3799,7 @@ fn plan_insert_returning(
     let mut table_references = TableReferences::new(
         vec![JoinedTable {
             table: table.clone(),
-            identifier: normalize_ident(table_name),
+            identifier: normalize_ident(resolver.schema().ident_rules(), table_name),
             has_alias: false,
             internal_id: program.table_reference_counter.next(),
             op: Operation::default_scan_for(table),

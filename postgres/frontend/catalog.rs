@@ -151,7 +151,13 @@ impl Dialect for PostgresDialect {
             else {
                 unreachable!("canonical_table_sql_ast returned a non-CREATE TABLE statement");
             };
-            let table = BTreeTable::from_create_table_ast(&tbl_name, &body, root_page, true)?;
+            let table = BTreeTable::from_create_table_ast(
+                &tbl_name,
+                &body,
+                root_page,
+                true,
+                self.ident_rules(),
+            )?;
             if !table.has_rowid {
                 return Err(sqlstate_error(
                     SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -173,7 +179,13 @@ impl Dialect for PostgresDialect {
             .map_err(sql_parse_error)?;
         match stmt {
             turso_core::ast::Stmt::CreateTable { tbl_name, body, .. } => {
-                let table = BTreeTable::from_create_table_ast(&tbl_name, &body, root_page, true)?;
+                let table = BTreeTable::from_create_table_ast(
+                    &tbl_name,
+                    &body,
+                    root_page,
+                    true,
+                    self.ident_rules(),
+                )?;
                 Ok(table)
             }
             _ => Err(sqlstate_error(

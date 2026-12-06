@@ -81,8 +81,12 @@ fn display_table_list_name(database_id: usize, name: &str) -> String {
     }
 }
 
-fn normalize_table_pragma_lookup_name(database_id: usize, name: &str) -> String {
-    let normalized = normalize_ident(name);
+fn normalize_table_pragma_lookup_name(
+    rules: &dyn crate::schema::ident::IdentRules,
+    database_id: usize,
+    name: &str,
+) -> String {
+    let normalized = normalize_ident(rules, name);
     if (database_id == crate::TEMP_DB_ID
         && (normalized.eq_ignore_ascii_case(crate::schema::TEMP_SCHEMA_TABLE_NAME)
             || normalized.eq_ignore_ascii_case(crate::schema::TEMP_SCHEMA_TABLE_NAME_ALT)))
@@ -176,7 +180,8 @@ fn emit_table_list_rows_for_schema(
     };
 
     if let Some(filter_name) = filter_name {
-        let lookup_name = normalize_table_pragma_lookup_name(database_id, filter_name);
+        let lookup_name =
+            normalize_table_pragma_lookup_name(schema.ident_rules(), database_id, filter_name);
         if let Some(table) = schema.get_table(namespace, &lookup_name) {
             let (wr, strict) = match table.btree() {
                 Some(bt) => (!bt.has_rowid, bt.is_strict),
@@ -983,7 +988,7 @@ fn query_pragma(
                 .is_none_or(|mv_store| mv_store.uses_passive_checkpoint());
             let mode = match value {
                 Some(ast::Expr::Name(name)) => {
-                    let mode_name = normalize_ident(name.as_str());
+                    let mode_name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
                     let mode = CheckpointMode::from_str(&mode_name).map_err(|e| {
                         LimboError::ParseError(format!("Unknown Checkpoint Mode: {e}"))
                     })?;
@@ -1116,7 +1121,10 @@ fn query_pragma(
         }
         PragmaName::IndexInfo => {
             let index_name = match value {
-                Some(ast::Expr::Name(name)) => Some(normalize_ident(name.as_str())),
+                Some(ast::Expr::Name(name)) => Some(normalize_ident(
+                    resolver.schema().ident_rules(),
+                    name.as_str(),
+                )),
                 _ => None,
             };
 
@@ -1155,7 +1163,10 @@ fn query_pragma(
         }
         PragmaName::IndexXinfo => {
             let index_name = match value {
-                Some(ast::Expr::Name(name)) => Some(normalize_ident(name.as_str())),
+                Some(ast::Expr::Name(name)) => Some(normalize_ident(
+                    resolver.schema().ident_rules(),
+                    name.as_str(),
+                )),
                 _ => None,
             };
 
@@ -1233,7 +1244,10 @@ fn query_pragma(
         }
         PragmaName::IndexList => {
             let table_name = match value {
-                Some(ast::Expr::Name(name)) => Some(normalize_ident(name.as_str())),
+                Some(ast::Expr::Name(name)) => Some(normalize_ident(
+                    resolver.schema().ident_rules(),
+                    name.as_str(),
+                )),
                 _ => None,
             };
 
@@ -1399,7 +1413,10 @@ fn query_pragma(
         }
         PragmaName::TableList => {
             let name = match value {
-                Some(ast::Expr::Name(name)) => Some(normalize_ident(name.as_str())),
+                Some(ast::Expr::Name(name)) => Some(normalize_ident(
+                    resolver.schema().ident_rules(),
+                    name.as_str(),
+                )),
                 _ => None,
             };
 
@@ -1439,7 +1456,10 @@ fn query_pragma(
         }
         PragmaName::TableInfo => {
             let name = match value {
-                Some(ast::Expr::Name(name)) => Some(normalize_ident(name.as_str())),
+                Some(ast::Expr::Name(name)) => Some(normalize_ident(
+                    resolver.schema().ident_rules(),
+                    name.as_str(),
+                )),
                 _ => None,
             };
 
@@ -1453,8 +1473,11 @@ fn query_pragma(
                     schema_was_explicit,
                     &name,
                 )?;
-                let lookup_name =
-                    normalize_table_pragma_lookup_name(table_namespace.database_id, &name);
+                let lookup_name = normalize_table_pragma_lookup_name(
+                    resolver.schema().ident_rules(),
+                    table_namespace.database_id,
+                    &name,
+                );
                 resolver.with_schema(table_namespace.database_id, |db_schema| -> Result<()> {
                     if let Some(table) = db_schema.get_table(table_namespace.id, &lookup_name) {
                         let primary_key_columns = match table.as_ref() {
@@ -1504,7 +1527,10 @@ fn query_pragma(
         }
         PragmaName::TableXinfo => {
             let name = match value {
-                Some(ast::Expr::Name(name)) => Some(normalize_ident(name.as_str())),
+                Some(ast::Expr::Name(name)) => Some(normalize_ident(
+                    resolver.schema().ident_rules(),
+                    name.as_str(),
+                )),
                 _ => None,
             };
 
@@ -1518,8 +1544,11 @@ fn query_pragma(
                     schema_was_explicit,
                     &name,
                 )?;
-                let lookup_name =
-                    normalize_table_pragma_lookup_name(table_namespace.database_id, &name);
+                let lookup_name = normalize_table_pragma_lookup_name(
+                    resolver.schema().ident_rules(),
+                    table_namespace.database_id,
+                    &name,
+                );
                 resolver.with_schema(table_namespace.database_id, |db_schema| -> Result<()> {
                     if let Some(table) = db_schema.get_table(table_namespace.id, &lookup_name) {
                         let primary_key_columns = match table.as_ref() {

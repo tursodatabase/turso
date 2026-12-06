@@ -390,7 +390,10 @@ fn try_match_index_method_pattern(
             if let Some(ast::As::As(alias)) = alias {
                 result_columns.push(ResultSetColumn {
                     expr: (**e).clone(),
-                    alias: Some(normalize_ident(alias.as_str())),
+                    alias: Some(normalize_ident(
+                        resolver.schema().ident_rules(),
+                        alias.as_str(),
+                    )),
                     implicit_column_name: None,
                     written_name: None,
                     contains_aggregates: false,

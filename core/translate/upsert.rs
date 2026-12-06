@@ -187,7 +187,10 @@ pub fn resolve_upsert_target(
         vec![JoinedTable {
             op: Operation::default_scan_for(table),
             table: table.clone(),
-            identifier: normalize_ident(alias.map_or(table.name(), |alias| alias.as_str())),
+            identifier: normalize_ident(
+                resolver.schema().ident_rules(),
+                alias.map_or(table.name(), |alias| alias.as_str()),
+            ),
             has_alias: alias.is_some(),
             internal_id: ast::TableInternalId::SELF_TABLE,
             unmatched_right_rows_plan: None,
@@ -336,7 +339,7 @@ pub fn bind_do_update(
     let mut tables = insert_tables.clone();
     let target = &mut tables.joined_tables_mut()[0];
     if let Some(alias) = table_alias {
-        target.identifier = normalize_ident(alias);
+        target.identifier = normalize_ident(resolver.schema().ident_rules(), alias);
         target.has_alias = true;
     }
     let namespace = target.namespace;
@@ -1808,7 +1811,7 @@ fn collect_set_clauses_for_upsert(
         let values = split_update_set_values(set.expr.as_ref().clone(), set.col_names.len())?;
         for (cn, e) in set.col_names.iter().zip(values) {
             let mut e = Box::new(e);
-            let ident = normalize_ident(cn.as_str());
+            let ident = normalize_ident(resolver.schema().ident_rules(), cn.as_str());
             let idx = match lookup.get(&ident) {
                 Some(idx) => {
                     let col = &table.columns()[*idx];

@@ -1106,6 +1106,12 @@ impl Connection {
         self._prepare(sql)
     }
 
+    /// The rules that say when two names are the same name in the databases
+    /// of this connection.
+    pub fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
+        self.dialect().ident_rules()
+    }
+
     /// Prepares `sql`, which is in SQLite syntax whatever the dialect of the
     /// database is.
     pub fn prepare_sqlite(self: &Arc<Connection>, sql: impl AsRef<str>) -> Result<Statement> {
@@ -2843,7 +2849,7 @@ impl Connection {
 
             let attached_resolver = |name: &str| -> Option<usize> {
                 self.qualifiers
-                    .database_id(&crate::util::normalize_ident(name))
+                    .database_id(&crate::util::normalize_ident(self.ident_rules(), name))
             };
             for (ty, name, table_name, root_page, sql) in &rows_data {
                 match schema.handle_schema_row(
@@ -3176,7 +3182,7 @@ impl Connection {
     /// Get the database id for a schema name ("main", "temp", or an attached db alias).
     pub fn get_database_id_by_name(&self, name: &str) -> Result<usize> {
         self.current_qualifiers()
-            .database_id(&crate::util::normalize_ident(name))
+            .database_id(&crate::util::normalize_ident(self.ident_rules(), name))
             .ok_or_else(|| LimboError::InvalidArgument(format!("no such database: {name}")))
     }
 
@@ -3738,12 +3744,12 @@ impl Connection {
         if let Some((namespace, seq)) = name.split_once('.') {
             let namespace = self
                 .current_qualifiers()
-                .get(&crate::util::normalize_ident(namespace))
+                .get(&crate::util::normalize_ident(self.ident_rules(), namespace))
                 .ok_or_else(|| not_found(name))?;
-            let seq_name = crate::util::normalize_ident(seq);
+            let seq_name = crate::util::normalize_ident(self.ident_rules(), seq);
             return get(namespace.target, &seq_name).ok_or_else(|| not_found(&seq_name));
         }
-        let seq_name = crate::util::normalize_ident(name);
+        let seq_name = crate::util::normalize_ident(self.ident_rules(), name);
         let mut namespaces = Vec::new();
         if self.temp.database.read().is_some() {
             namespaces.push(NamespaceRef::root_of(TEMP_DB_ID));
@@ -3761,7 +3767,7 @@ impl Connection {
 
     /// Record that this connection has seen a value from the named sequence (for currval).
     pub fn set_sequence_currval(&self, database_id: usize, name: &str, value: i64) {
-        let normalized = crate::util::normalize_ident(name);
+        let normalized = crate::util::normalize_ident(self.ident_rules(), name);
         self.sequence_currvals
             .write()
             .insert((database_id, normalized), value);
@@ -3769,7 +3775,7 @@ impl Connection {
 
     /// Get the last value returned by nextval/setval for the named sequence on this connection.
     pub fn get_sequence_currval(&self, database_id: usize, name: &str) -> Option<i64> {
-        let normalized = crate::util::normalize_ident(name);
+        let normalized = crate::util::normalize_ident(self.ident_rules(), name);
         self.sequence_currvals
             .read()
             .get(&(database_id, normalized))
@@ -3783,7 +3789,7 @@ impl Connection {
     /// on the fresh sequence must error with "not yet defined in this
     /// session" until a nextval/setval establishes it.
     pub fn clear_sequence_currval(&self, database_id: usize, name: &str) {
-        let normalized = crate::util::normalize_ident(name);
+        let normalized = crate::util::normalize_ident(self.ident_rules(), name);
         self.sequence_currvals
             .write()
             .remove(&(database_id, normalized));
@@ -3874,7 +3880,7 @@ impl Connection {
                         pending[*idx].clone()
                     };
                     let (backing_table_name, seq_name) = entry;
-                    let normalized = crate::util::normalize_ident(&seq_name);
+                    let normalized = crate::util::normalize_ident(self.ident_rules(), &seq_name);
                     let (namespace, sequence_name) = crate::namespace::demangle_name(
                         self.dialect().supports_namespaces(),
                         &normalized,
@@ -3918,7 +3924,7 @@ impl Connection {
                         *watermark_row,
                     )?;
                     if let Some(mv_store) = self.db.get_mv_store().as_ref() {
-                        mv_store.set_sequence_watermark(&normalized, watermark);
+                        mv_store.set_sequence_watermark(self.ident_rules(), &normalized, watermark);
                     }
                     let sequence = seq.take().expect("sequence set above");
                     self.with_database_schema_mut(MAIN_DB_ID, |schema| {
@@ -4241,7 +4247,8 @@ impl Connection {
                             // the normalized name. A row with another
                             // spelling names no table, as in SQLite.
                             let row_name = &rows[*idx].0;
-                            let normalized_name = crate::util::normalize_ident(row_name);
+                            let normalized_name =
+                                crate::util::normalize_ident(self.ident_rules(), row_name);
                             let names_table = *row_name == normalized_name
                                 || self.with_schema(MAIN_DB_ID, |s| {
                                     s.written_table_row_name(&normalized_name).as_ref()
@@ -4329,6 +4336,7 @@ impl Connection {
                                 let first_unsafe =
                                     last_used_id.checked_add(1).unwrap_or(last_used_id);
                                 mv_store.set_sequence_watermark(
+                                    self.ident_rules(),
                                     &autoincrement_sequence_name(&rows[*idx].0),
                                     first_unsafe,
                                 );
@@ -4440,7 +4448,7 @@ impl Connection {
         callback: crate::ContextCollationFunction,
         context_destructor: Option<crate::ContextDestructor>,
     ) {
-        let normalized_name = crate::util::normalize_ident(&name);
+        let normalized_name = crate::util::fold_ascii_case(&name);
         self.syms.write().collations.insert(
             normalized_name.clone(),
             function::ExternalCollation::new(
@@ -4458,7 +4466,7 @@ impl Connection {
             .syms
             .write()
             .collations
-            .remove(&crate::util::normalize_ident(name))
+            .remove(&crate::util::fold_ascii_case(name))
             .is_some()
         {
             self.bump_prepare_context_generation();
@@ -5270,12 +5278,12 @@ impl SymbolTable {
     pub(crate) fn function_named(&self, name: &str) -> Option<&Arc<function::ExternalFunc>> {
         self.functions
             .get(name)
-            .or_else(|| self.functions.get(&crate::util::normalize_ident(name)))
+            .or_else(|| self.functions.get(&crate::util::fold_ascii_case(name)))
     }
 
     pub fn resolve_collation(&self, name: &str) -> Option<TextCollation> {
         self.collations
-            .get(&crate::util::normalize_ident(name))
+            .get(&crate::util::fold_ascii_case(name))
             .map(|external| external.collation)
     }
 

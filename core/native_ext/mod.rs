@@ -33,7 +33,7 @@ impl OpenOptions {
         kind: VTabKind,
         module: M,
     ) -> Self {
-        let name = crate::util::normalize_ident(name);
+        let name = crate::util::fold_ascii_case(name);
         let module = Arc::new(crate::ext::VTabImpl {
             module_kind: kind,
             implementation: crate::ext::ModuleImplementation::Native(Arc::new(module)),
@@ -64,7 +64,7 @@ impl OpenOptions {
     /// which no policy limits. A dialect must not let policies apply to a
     /// table that has an overlay.
     pub fn table_overlay<M: VirtualTableModule + 'static>(mut self, name: &str, module: M) -> Self {
-        let name = crate::util::normalize_ident(name);
+        let name = crate::util::fold_ascii_case(name);
         let module = Arc::new(crate::ext::VTabImpl {
             module_kind: VTabKind::TableValuedFunction,
             implementation: crate::ext::ModuleImplementation::Native(Arc::new(module)),

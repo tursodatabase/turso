@@ -375,10 +375,11 @@ fn prepare_update_plan(
     }
 
     let target_identifier = body.tbl_name.alias.as_ref().map_or_else(
-        || normalize_ident(body.tbl_name.name.as_str()),
-        |alias| normalize_ident(alias.as_str()),
+        || normalize_ident(resolver.schema().ident_rules(), body.tbl_name.name.as_str()),
+        |alias| normalize_ident(resolver.schema().ident_rules(), alias.as_str()),
     );
-    let target_table_name = normalize_ident(body.tbl_name.name.as_str());
+    let target_table_name =
+        normalize_ident(resolver.schema().ident_rules(), body.tbl_name.name.as_str());
     // The subqueries of RETURNING, and for a plain UPDATE also those of SET
     // and WHERE.
     let mut non_from_clause_subqueries = vec![];
@@ -388,7 +389,8 @@ fn prepare_update_plan(
     // Reject fairly specific cases like UPDATE t SET x=5 FROM t.
     let illegal_target_reference = from_tables.joined_tables().iter().any(|joined| {
         joined.namespace == namespace
-            && normalize_ident(joined.identifier.as_str()) == target_identifier
+            && normalize_ident(resolver.schema().ident_rules(), joined.identifier.as_str())
+                == target_identifier
             && joined.table.name().eq_ignore_ascii_case(&target_table_name)
     });
     if illegal_target_reference {
@@ -816,7 +818,7 @@ fn collect_update_set_clauses(
 
         for (col_name, expr) in set.col_names.iter().zip(values.into_iter()) {
             let mut expr = Box::new(expr);
-            let ident = normalize_ident(col_name.as_str());
+            let ident = normalize_ident(resolver.schema().ident_rules(), col_name.as_str());
 
             let col_index = match column_lookup.get(&ident) {
                 Some(idx) => {
@@ -1025,7 +1027,7 @@ fn check_update_from_column_ambiguity(
             _ => continue,
         };
         for using_col in using {
-            let col_name = normalize_ident(using_col.as_str());
+            let col_name = normalize_ident(connection.ident_rules(), using_col.as_str());
 
             // Count how many *other* tables expose this column without it
             // being covered by their own USING clause.

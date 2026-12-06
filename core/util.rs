@@ -120,10 +120,15 @@ const QUOTE_PAIRS: &[(char, char)] = &[
     ('\'', '\''), // string sometimes used as identifier quoting
 ];
 
-pub fn normalize_ident(identifier: &str) -> String {
-    // quotes normalization already happened in the parser layer (see Name ast node implementation)
-    // so, we only need to apply SQLite's ASCII-only identifier case folding.
-    identifier.to_ascii_lowercase()
+pub fn normalize_ident(rules: &dyn crate::schema::ident::IdentRules, identifier: &str) -> String {
+    rules.key(identifier).into_owned()
+}
+
+/// The name of a function, module, collation or pragma without the case of
+/// its ASCII letters. These names are not names of schema objects, so the
+/// rules of the dialect do not apply to them.
+pub fn fold_ascii_case(name: &str) -> String {
+    name.to_ascii_lowercase()
 }
 
 /// Escape a SQL string literal payload for safe interpolation inside single quotes.
@@ -1524,7 +1529,7 @@ pub fn parse_pragma_bool(expr: &Expr) -> Result<bool> {
             return Ok(x != 0);
         }
     } else if let Expr::Name(name) = expr {
-        let ident = normalize_ident(name.as_str());
+        let ident = fold_ascii_case(name.as_str());
         if TRUE_VALUES.contains(&ident.as_str()) {
             return Ok(true);
         }
@@ -1541,11 +1546,14 @@ pub fn parse_pragma_bool(expr: &Expr) -> Result<bool> {
 /// Extract column name from an expression (e.g., for SELECT clauses).
 /// Like SQLite's sqlite3ColumnsFromExprList(), it looks through parentheses
 /// and COLLATE, so `(x)` and `x COLLATE nocase` are named x.
-pub fn extract_column_name_from_expr(expr: &ast::Expr) -> Option<String> {
+pub fn extract_column_name_from_expr(
+    rules: &dyn crate::schema::ident::IdentRules,
+    expr: &ast::Expr,
+) -> Option<String> {
     let name = crate::translate::expr::column_reference_name(expr)?;
     match crate::translate::expr::skip_parens_and_collate(expr) {
         ast::Expr::Id(_) => Some(name.as_str().to_string()),
-        _ => Some(normalize_ident(name.as_str())),
+        _ => Some(normalize_ident(rules, name.as_str())),
     }
 }
 
@@ -2496,10 +2504,10 @@ fn reject_cross_db_qualified_name(
         return Ok(());
     }
     if let Some(table_db_name) = &qualified_name.namespace {
-        let is_cross_db = resolver
-            .catalog
-            .namespace_database_id(&normalize_ident(table_db_name.as_str()))
-            != Some(view_database_id);
+        let is_cross_db = resolver.catalog.namespace_database_id(&normalize_ident(
+            resolver.schema().ident_rules(),
+            table_db_name.as_str(),
+        )) != Some(view_database_id);
         if is_cross_db {
             return Err(crate::LimboError::ParseError(format!(
                 "view cannot reference table in attached database: {qualified_name}"
@@ -2548,11 +2556,23 @@ pub mod tests {
 
     #[test]
     fn test_normalize_ident() {
-        assert_eq!(normalize_ident("foo"), "foo");
-        assert_eq!(normalize_ident("FOO"), "foo");
+        assert_eq!(
+            normalize_ident(crate::schema::ident::SqliteIdentRules::get(), "foo"),
+            "foo"
+        );
+        assert_eq!(
+            normalize_ident(crate::schema::ident::SqliteIdentRules::get(), "FOO"),
+            "foo"
+        );
         // SQLite folds only ASCII; non-ASCII bytes pass through untouched.
-        assert_eq!(normalize_ident("ὈΔΥΣΣΕΎΣ"), "ὈΔΥΣΣΕΎΣ");
-        assert_eq!(normalize_ident("Foo_ΔΥΣ"), "foo_ΔΥΣ");
+        assert_eq!(
+            normalize_ident(crate::schema::ident::SqliteIdentRules::get(), "ὈΔΥΣΣΕΎΣ"),
+            "ὈΔΥΣΣΕΎΣ"
+        );
+        assert_eq!(
+            normalize_ident(crate::schema::ident::SqliteIdentRules::get(), "Foo_ΔΥΣ"),
+            "foo_ΔΥΣ"
+        );
     }
 
     #[test]

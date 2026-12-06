@@ -137,8 +137,11 @@ pub fn translate_create_index(
         None => resolver.resolve_existing_table_named(original_tbl_name.as_str())?,
     };
     let database_id = namespace.database_id;
-    let idx_name = normalize_ident(original_idx_name.name.as_str());
-    let tbl_name = normalize_ident(original_tbl_name.as_str());
+    let idx_name = normalize_ident(
+        resolver.schema().ident_rules(),
+        original_idx_name.name.as_str(),
+    );
+    let tbl_name = normalize_ident(resolver.schema().ident_rules(), original_tbl_name.as_str());
 
     validate(
         &tbl_name,
@@ -851,7 +854,7 @@ fn resolve_reindex_targets(
         return Ok(collect_all_reindex_targets(resolver, connection));
     };
 
-    let normalized_name = normalize_ident(name.name.as_str());
+    let normalized_name = normalize_ident(connection.ident_rules(), name.name.as_str());
     if name.namespace.is_none() {
         let collation = CollationSeq::new(&normalized_name).ok();
         if let Some(collation) = &collation {
@@ -1357,7 +1360,10 @@ pub fn translate_drop_index(
     connection: &Arc<crate::Connection>,
     program: &mut ProgramBuilder,
 ) -> crate::Result<()> {
-    let idx_name = normalize_ident(qualified_name.name.as_str());
+    let idx_name = normalize_ident(
+        resolver.schema().ident_rules(),
+        qualified_name.name.as_str(),
+    );
     let opts = ProgramBuilderOpts::new(5, 40, 5);
     program.extend(&opts);
 
@@ -1473,7 +1479,7 @@ pub fn translate_optimize(
 
     if let Some(name) = idx_name {
         // Optimize a specific index
-        let idx_name = normalize_ident(name.name.as_str());
+        let idx_name = normalize_ident(resolver.schema().ident_rules(), name.name.as_str());
         let namespace = resolver.resolve_existing_index(&name)?;
         let database_id = namespace.database_id;
         let mut found = false;

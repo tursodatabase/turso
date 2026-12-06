@@ -40,12 +40,13 @@ fn resolve_analyze_targets(
 ) -> Result<(NamespaceRef, Vec<AnalyzeTarget>)> {
     match target_opt {
         Some(target) => {
-            let normalized = normalize_ident(target.name.as_str());
+            let normalized = normalize_ident(resolver.schema().ident_rules(), target.name.as_str());
 
             // If db_name is specified, resolve to that database
             if let Some(db_name) = &target.namespace {
                 let namespace = resolver.resolve_namespace(target)?;
-                let db_normalized = normalize_ident(db_name.as_str());
+                let db_normalized =
+                    normalize_ident(resolver.schema().ident_rules(), db_name.as_str());
 
                 // "ANALYZE db.table" — the name part is the table/index
                 // But first check if the name is actually a database name too (shouldn't be with db_name set)

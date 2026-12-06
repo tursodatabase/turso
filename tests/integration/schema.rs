@@ -53,7 +53,14 @@ fn test_column_definition_matches_create_table() -> Result<()> {
         else {
             panic!("expected CREATE TABLE: {sql}");
         };
-        let table = create_table("t", &body, 0, false, ForeignKeyColumnCountCheck::WhenParsed)?;
+        let table = create_table(
+            "t",
+            &body,
+            0,
+            false,
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            ForeignKeyColumnCountCheck::WhenParsed,
+        )?;
         let CreateTableBody::ColumnsAndConstraints { columns, .. } = body else {
             panic!("expected column definitions: {sql}");
         };
