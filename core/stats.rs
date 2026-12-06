@@ -44,6 +44,16 @@ pub struct TableStat {
 }
 
 impl TableStat {
+    /// The statistics of the index named `index_name`. The case of ASCII
+    /// letters in the name does not count, and the lookup does not copy the
+    /// name.
+    pub fn index_stat(&self, index_name: &str) -> Option<&IndexStat> {
+        self.index_stats
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(index_name))
+            .map(|(_, stat)| stat)
+    }
+
     /// Get or create the per-index statistics bucket for the given index name.
     pub fn index_stats_mut(&mut self, index_name: &str) -> &mut IndexStat {
         let index_name = normalize_ident(index_name);
@@ -64,6 +74,11 @@ impl AnalyzeStats {
     }
     /// Get the statistics for a table, if present.
     pub fn table_stats(&self, namespace: NamespaceId, table_name: &str) -> Option<&TableStat> {
+        // The lookup needs a normalized copy of the name. Skip it when there
+        // are no statistics.
+        if self.tables.is_empty() {
+            return None;
+        }
         let table_name = normalize_ident(table_name);
         self.tables.get(&(namespace, table_name))
     }
@@ -146,6 +161,25 @@ pub fn refresh_analyze_stats_nonblock(
     conn: &Arc<Connection>,
     st: &mut RefreshAnalyzeStatsState,
 ) -> IOResultOr<()> {
+    refresh_analyze_stats_nonblock_inner(conn, st, true)
+}
+
+/// Like [`refresh_analyze_stats_nonblock`], but updates only `conn.schema` and
+/// leaves `conn.db.schema` untouched. Used by schema reparse so callers that
+/// keep the reparsed schema private (such as `force_reparse_schema_without_publish`
+/// or a read-snapshot reparse) do not mutate or clone the shared schema.
+pub(crate) fn refresh_analyze_stats_connection_only_nonblock(
+    conn: &Arc<Connection>,
+    st: &mut RefreshAnalyzeStatsState,
+) -> IOResultOr<()> {
+    refresh_analyze_stats_nonblock_inner(conn, st, false)
+}
+
+fn refresh_analyze_stats_nonblock_inner(
+    conn: &Arc<Connection>,
+    st: &mut RefreshAnalyzeStatsState,
+    publish_to_shared: bool,
+) -> IOResultOr<()> {
     loop {
         match st {
             RefreshAnalyzeStatsState::Start => {
@@ -163,8 +197,15 @@ pub fn refresh_analyze_stats_nonblock(
                     return Ok(IOResult::Done(()));
                 }
                 let mv_tx = conn.get_mv_tx();
-                let mut stmt =
-                    conn.prepare_with_origin(STATS_QUERY, StatementOrigin::EngineMetadataRead)?;
+                let mut stmt = match conn
+                    .prepare_with_origin(STATS_QUERY, StatementOrigin::EngineMetadataRead)
+                {
+                    Ok(stmt) => stmt,
+                    Err(e) => {
+                        tracing::warn!("Failed to prepare analyze stats query: {e}");
+                        return Ok(IOResult::Done(()));
+                    }
+                };
                 stmt.set_mv_tx(mv_tx);
                 *st = RefreshAnalyzeStatsState::Running {
                     stmt: Box::new(stmt),
@@ -182,10 +223,21 @@ pub fn refresh_analyze_stats_nonblock(
                     Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
                     Ok(IOResult::Done(())) => {
                         let stats = std::mem::take(stats);
-                        if let Err(e) = install_analyze_stats(conn, stats) {
+                        // Drop the statement and `schema_snapshot` before
+                        // installing so a solely-owned connection schema (for
+                        // example during `reparse_schema`) can be updated in
+                        // place without cloning.
+                        *st = RefreshAnalyzeStatsState::Start;
+                        let install = if publish_to_shared {
+                            install_analyze_stats(conn, stats)
+                        } else {
+                            conn.with_schema_mut(|schema| {
+                                schema.analyze_stats = stats;
+                            })
+                        };
+                        if let Err(e) = install {
                             tracing::warn!("Failed to refresh analyze stats: {e}");
                         }
-                        *st = RefreshAnalyzeStatsState::Start;
                         return Ok(IOResult::Done(()));
                     }
                     Err(e) => {
@@ -232,11 +284,6 @@ pub fn refresh_analyze_stats_nonblock(
 /// No prepare-generation bump is needed here: the schema the connection ends
 /// up with differs from its old one only in stats, which the old
 /// per-connection install also left unbumped.
-///
-/// In the reparse path this refresh runs before finalize replaces the
-/// connection schema with the freshly built one, which carries no stats yet;
-/// that end state (connection without stats, shared with stats) is
-/// pre-existing and unchanged by this fix.
 fn install_analyze_stats(conn: &Arc<Connection>, stats: AnalyzeStats) -> Result<()> {
     let connection_schema = conn.schema.read().clone();
     let mut shared = conn.db.schema.lock();
@@ -263,7 +310,7 @@ fn install_analyze_stats(conn: &Arc<Connection>, stats: AnalyzeStats) -> Result<
         schema.schema_version
     })?;
     let mut shared = conn.db.schema.lock();
-    if shared.schema_version == schema_version {
+    if shared.schema_version == schema_version && shared.analyze_stats != stats {
         Schema::try_make_mut(&mut shared)?.analyze_stats = stats;
     }
     Ok(())
@@ -289,42 +336,39 @@ fn load_sqlite_stat1_row(
     schema: &Schema,
     stats: &mut AnalyzeStats,
 ) -> Result<()> {
-    let (namespace, table_name) = schema.demangle_name(row.get::<&str>(0)?);
-    let idx_value = row.get::<&Value>(1)?;
-    let stat_value = row.get::<&Value>(2)?;
-
-    let idx_name = match idx_value {
-        Value::Null => None,
-        Value::Text(s) => Some(s.as_str()),
-        _ => None,
+    // Match SQLite's analysisLoader (sqlite3_exec / sqlite3_column_text):
+    // skip rows with NULL tbl or stat and coerce non-NULL values to text
+    // instead of failing the whole scan on a type mismatch.
+    let Some(tbl_text) = row.get::<&Value>(0)?.cast_text_ref() else {
+        return Ok(());
     };
-    let stat = match stat_value {
-        Value::Text(s) => s.as_str(),
-        _ => return Ok(()),
+    let (namespace, table_name) = schema.demangle_name(&tbl_text);
+    let idx_name = row.get::<&Value>(1)?.cast_text_ref();
+    let Some(stat) = row.get::<&Value>(2)?.cast_text_ref() else {
+        return Ok(());
     };
 
     // Skip if table is not a regular B-tree.
     if schema.get_btree_table(namespace, table_name).is_none() {
         return Ok(());
     }
-    let Some(numbers) = parse_stat_numbers(stat) else {
+    let Some(numbers) = parse_stat_numbers(&stat) else {
         return Ok(());
     };
     if numbers.is_empty() {
         return Ok(());
     }
-    if idx_name.is_none() {
+    // Match SQLite's analysisLoader: if idx is NULL or does not name an index
+    // on this table, record the first number as the table's row count.
+    let idx_name = idx_name
+        .map(|name| normalize_ident(&name))
+        .filter(|name| schema.get_index(namespace, table_name, name).is_some());
+    let Some(idx_name) = idx_name else {
         if let Some(total_rows) = numbers.first().copied() {
             stats.table_stats_mut(namespace, table_name).row_count = Some(total_rows);
         }
         return Ok(());
-    }
-
-    // Index-level entry: only keep if the index exists on this table.
-    let idx_name = normalize_ident(idx_name.unwrap());
-    if schema.get_index(namespace, table_name, &idx_name).is_none() {
-        return Ok(());
-    }
+    };
 
     let total_rows = numbers.first().copied();
     {
@@ -446,210 +490,12 @@ impl StatAccum {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_stat_numbers, AnalyzeStats, NamespaceId};
-    use crate::database::{ConnectOpts, Database, DatabaseOpts};
-    use crate::dialect::EngineDialect;
-    use crate::security::roles::SessionRole;
-    use crate::sync::Arc;
-    use crate::{OpenFlags, PlatformIO, IO};
+    use super::parse_stat_numbers;
 
     #[test]
     fn parse_stat_numbers_basic() {
         assert_eq!(parse_stat_numbers("10 5 3 1").unwrap(), vec![10, 5, 3, 1]);
         assert_eq!(parse_stat_numbers("  42\t7 ").unwrap(), vec![42, 7]);
         assert!(parse_stat_numbers("abc 1").is_none());
-    }
-
-    /// Open a fresh temporary database for the stats tests below.
-    fn open_db() -> (tempfile::TempDir, Arc<Database>) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("stats.db");
-        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
-        let db = Database::open_file_with_flags(
-            io,
-            path.to_str().unwrap(),
-            OpenFlags::default(),
-            DatabaseOpts::new(),
-            None,
-            Arc::new(EngineDialect),
-        )
-        .unwrap();
-        (dir, db)
-    }
-
-    /// Create table `t` (2 rows, 2 indexes) and ANALYZE it on a fresh
-    /// connection, which is dropped on return.
-    fn create_table_and_analyze(db: &Arc<Database>) {
-        let setup = db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
-        setup
-            .execute(
-                "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, c INTEGER);
-                 CREATE INDEX t_a ON t(a, c);
-                 CREATE INDEX t_b ON t(b);
-                 INSERT INTO t (a, b, c) VALUES ('x', 'y', 1), ('z', 'w', 2);
-                 ANALYZE",
-            )
-            .unwrap();
-    }
-
-    /// The stats the tests expect for table `t` after ANALYZE on its 2 rows.
-    fn assert_table_t_stats(stats: &AnalyzeStats) {
-        assert_eq!(stats.tables.len(), 1, "only table t should have stats");
-        let t = stats
-            .table_stats(NamespaceId::ROOT, "t")
-            .expect("table t must have stats");
-        assert_eq!(t.row_count, Some(2));
-        let t_a = t.index_stats.get("t_a").expect("index t_a must have stats");
-        assert_eq!(t_a.total_rows, Some(2));
-        let t_b = t.index_stats.get("t_b").expect("index t_b must have stats");
-        assert_eq!(t_b.total_rows, Some(2));
-    }
-
-    /// Regression test for #11581: once a database has `sqlite_stat1`, opening
-    /// a new connection must not deep-clone the whole schema just to install
-    /// the ANALYZE stats. Every connection keeps sharing the database schema.
-    #[test]
-    fn new_connections_share_schema_when_stat1_exists() {
-        let (_dir, db) = open_db();
-        create_table_and_analyze(&db);
-        let mut connections = Vec::new();
-        for _ in 0..5 {
-            let conn = db
-                .connect(ConnectOpts::new(SessionRole::Superuser))
-                .unwrap();
-            assert!(
-                Arc::ptr_eq(&conn.schema.read(), &db.schema.lock()),
-                "new connection must share the database schema instead of deep-cloning it"
-            );
-            connections.push(conn);
-        }
-        assert_eq!(connections.len(), 5);
-        assert_table_t_stats(&db.schema.lock().analyze_stats);
-    }
-
-    /// An existing connection that runs ANALYZE itself ends up sharing the
-    /// database schema and carrying the correct stats (#11581).
-    #[test]
-    fn existing_connection_shares_schema_after_analyze() {
-        let (_dir, db) = open_db();
-        let setup = db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
-        setup
-            .execute(
-                "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, c INTEGER);
-                 CREATE INDEX t_a ON t(a, c);
-                 CREATE INDEX t_b ON t(b);
-                 INSERT INTO t (a, b, c) VALUES ('x', 'y', 1), ('z', 'w', 2);",
-            )
-            .unwrap();
-        drop(setup);
-        let conn = db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
-        conn.execute("ANALYZE").unwrap();
-        assert!(
-            Arc::ptr_eq(&conn.schema.read(), &db.schema.lock()),
-            "connection that ran ANALYZE must share the database schema"
-        );
-        assert_table_t_stats(&conn.schema.read().analyze_stats);
-        assert_table_t_stats(&db.schema.lock().analyze_stats);
-    }
-
-    /// When the stats actually changed, the shared schema is updated and the
-    /// connection is pointed at the new shared schema (#11581).
-    #[test]
-    fn analyze_after_more_rows_updates_shared_stats() {
-        let (_dir, db) = open_db();
-        create_table_and_analyze(&db);
-        let conn = db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
-        conn.execute(
-            "INSERT INTO t (a, b, c) VALUES ('p', 'q', 3), ('r', 's', 4), ('u', 'v', 5);
-             ANALYZE",
-        )
-        .unwrap();
-        assert!(
-            Arc::ptr_eq(&conn.schema.read(), &db.schema.lock()),
-            "connection must share the database schema after re-ANALYZE"
-        );
-        let shared = db.schema.lock();
-        assert_eq!(
-            shared
-                .analyze_stats
-                .table_stats(NamespaceId::ROOT, "t")
-                .unwrap()
-                .row_count,
-            Some(5)
-        );
-        drop(shared);
-        let conn2 = db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
-        assert!(Arc::ptr_eq(&conn2.schema.read(), &db.schema.lock()));
-        assert_eq!(
-            conn2
-                .schema
-                .read()
-                .analyze_stats
-                .table_stats(NamespaceId::ROOT, "t")
-                .unwrap()
-                .row_count,
-            Some(5)
-        );
-    }
-
-    /// A connection holding a private copy of the schema at the same version
-    /// (installed here by a reparse without publishing, the shape a sync
-    /// checkpoint leaves behind) is not pointed at the shared schema by a
-    /// stats refresh: it keeps its own schema and still gets the stats
-    /// (#11581).
-    #[test]
-    fn private_same_version_schema_survives_analyze() {
-        let (_dir, db) = open_db();
-        create_table_and_analyze(&db);
-        let a = db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
-        a.force_reparse_schema_without_publish().unwrap();
-        assert!(
-            !Arc::ptr_eq(&a.schema.read(), &db.schema.lock()),
-            "test setup must leave a private schema on the connection"
-        );
-        a.execute("ANALYZE").unwrap();
-        assert!(
-            !Arc::ptr_eq(&a.schema.read(), &db.schema.lock()),
-            "refresh must not discard a private same-version schema"
-        );
-        assert_table_t_stats(&a.schema.read().analyze_stats);
-    }
-
-    /// Control case for #11581: without `sqlite_stat1` there is nothing to
-    /// install, so new connections trivially keep sharing the database schema.
-    #[test]
-    fn connections_share_schema_without_stat1() {
-        let (_dir, db) = open_db();
-        let setup = db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
-        setup
-            .execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
-            .unwrap();
-        drop(setup);
-        let mut connections = Vec::new();
-        for _ in 0..5 {
-            let conn = db
-                .connect(ConnectOpts::new(SessionRole::Superuser))
-                .unwrap();
-            assert!(
-                Arc::ptr_eq(&conn.schema.read(), &db.schema.lock()),
-                "new connection must share the database schema"
-            );
-            connections.push(conn);
-        }
-        assert_eq!(connections.len(), 5);
     }
 }

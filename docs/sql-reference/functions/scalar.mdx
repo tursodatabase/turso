@@ -95,7 +95,7 @@ Scalar functions accept one or more arguments and return a single value. They ca
 
 | Function | Description |
 |----------|-------------|
-| `likelihood(X, Y)` | Returns X unchanged. Hints to the query planner that X is true with probability Y (0.0 to 1.0) |
+| `likelihood(X, Y)` | Returns X unchanged. Hints to the query planner that X is true with probability Y. Y must be a floating point literal from 0.0 to 1.0, such as `0.5`, `(0.5)` or `625e-4` |
 | `likely(X)` | Returns X unchanged. Equivalent to `likelihood(X, 0.9375)` |
 | `unlikely(X)` | Returns X unchanged. Equivalent to `likelihood(X, 0.0625)` |
 

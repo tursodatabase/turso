@@ -22,7 +22,7 @@ test lateral-first-cannot-read-a-table-on-its-right {
     SELECT * FROM LATERAL (SELECT t1.a) AS s, t1;
 }
 expect error {
-    no such table: t1
+    no such column: t1\.a
 }
 @sqlstate 42P01
 expect @tursopg error {
@@ -38,7 +38,7 @@ test lateral-cannot-read-a-table-after-it-in-a-comma-list {
     SELECT * FROM t1, LATERAL (SELECT t2.c) AS s, t2;
 }
 expect error {
-    no such table: t2
+    no such column: t2\.c
 }
 @sqlstate 42P01
 expect @tursopg error {
@@ -54,7 +54,7 @@ test lateral-cannot-read-a-table-joined-after-it {
     SELECT * FROM t1 JOIN LATERAL (SELECT t2.c) AS s ON true JOIN t2 ON t2.a = t1.a;
 }
 expect error {
-    no such table: t2
+    no such column: t2\.c
 }
 @sqlstate 42P01
 expect @tursopg error {
@@ -70,7 +70,7 @@ test lateral-cannot-read-a-later-lateral {
     SELECT * FROM t1, LATERAL (SELECT u.v AS w) AS s, LATERAL (SELECT 1 AS v) AS u;
 }
 expect error {
-    no such table: u
+    no such column: u\.v
 }
 @sqlstate 42P01
 expect @tursopg error {
@@ -86,7 +86,7 @@ test lateral-cannot-read-its-own-alias {
     SELECT * FROM t1, LATERAL (SELECT s.x AS x) AS s;
 }
 expect error {
-    no such table: s
+    no such column: s\.x
 }
 @sqlstate 42P01
 expect @tursopg error {
@@ -102,7 +102,7 @@ test lateral-in-a-where-subquery-cannot-read-a-later-table {
     SELECT * FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.c = t3.c) AS s, t3;
 }
 expect error {
-    no such table: t3
+    no such column: t3\.c
 }
 @sqlstate 42P01
 expect @tursopg error {
@@ -118,7 +118,7 @@ test nested-lateral-cannot-read-a-table-on-the-right-of-the-outer-lateral {
     SELECT * FROM t1, LATERAL (SELECT u.v FROM LATERAL (SELECT t3.c AS v) AS u) AS s, t3;
 }
 expect error {
-    no such table: t3
+    no such column: t3\.c
 }
 @sqlstate 42P01
 expect @tursopg error {
@@ -134,7 +134,7 @@ test lateral-cannot-read-a-table-name-hidden-by-an-alias {
     SELECT * FROM t1 AS x, LATERAL (SELECT t1.a AS v) AS s;
 }
 expect error {
-    no such table: t1
+    no such column: t1\.a
 }
 @sqlstate 42P01
 expect @tursopg error {
@@ -166,7 +166,7 @@ test lateral-cannot-read-an-unknown-table {
     SELECT * FROM t1, LATERAL (SELECT t9.a AS v) AS s;
 }
 expect error {
-    no such table: t9
+    no such column: t9\.a
 }
 @sqlstate 42P01
 expect @tursopg error {
@@ -342,11 +342,11 @@ test aggregate-in-where-of-lateral-is-not-allowed {
     SELECT * FROM t1, LATERAL (SELECT c FROM t2 WHERE count(*) > 1) AS s;
 }
 expect error {
-    misuse of aggregate function count\(\*\)
+    misuse of aggregate function count\(\)
 }
 @sqlstate 42803
 expect @tursopg error {
-    misuse of aggregate function count\(\*\)
+    misuse of aggregate function count\(\)
 }
 @sqlstate 42803
 expect @postgres error {
@@ -358,7 +358,7 @@ test subquery-without-lateral-cannot-read-the-left-table {
     SELECT * FROM t1, (SELECT t1.a AS v) AS s;
 }
 expect error {
-    no such table: t1
+    no such column: t1\.a
 }
 @sqlstate 42P01
 expect @tursopg error {
@@ -374,7 +374,7 @@ test joined-subquery-without-lateral-cannot-read-the-left-table {
     SELECT * FROM t1 JOIN (SELECT c FROM t2 WHERE t2.a = t1.a) AS s ON true;
 }
 expect error {
-    no such table: t1
+    no such column: t1\.a
 }
 @sqlstate 42P01
 expect @tursopg error {
@@ -390,7 +390,7 @@ test left-joined-subquery-without-lateral-cannot-read-the-left-table {
     SELECT * FROM t1 LEFT JOIN (SELECT c FROM t2 WHERE t2.a = t1.a) AS s ON true;
 }
 expect error {
-    no such table: t1
+    no such column: t1\.a
 }
 @sqlstate 42P01
 expect @tursopg error {
@@ -406,7 +406,7 @@ test subquery-without-lateral-cannot-read-an-earlier-lateral {
     SELECT * FROM t1, LATERAL (SELECT t1.a AS v) AS x, (SELECT x.v AS w) AS y;
 }
 expect error {
-    no such table: x
+    no such column: x\.v
 }
 @sqlstate 42P01
 expect @tursopg error {
@@ -422,7 +422,7 @@ test values-without-lateral-cannot-read-the-left-table {
     SELECT * FROM t1, (VALUES (t1.a)) AS s;
 }
 expect error {
-    no such table: t1
+    no such column: t1\.a
 }
 @sqlstate 42P01
 expect @tursopg error {
@@ -486,7 +486,7 @@ test on-clause-cannot-read-a-later-lateral {
     SELECT * FROM t1 JOIN t2 ON t2.c = s.v, LATERAL (SELECT t1.a * 10 AS v) AS s;
 }
 expect error {
-    no such table: s
+    no such column: s\.v
 }
 @sqlstate 42P01
 expect @tursopg error {
@@ -543,4 +543,21 @@ expect {
     1|1
     2|2
     3|0
+}
+
+# A CTE that a subquery reads does not make its columns visible in a LATERAL
+# subquery whose FROM clause does not name it.
+test lateral-cannot-read-columns-of-a-cte-it-does-not-select-from {
+    WITH c AS (SELECT 5 AS x) SELECT * FROM (SELECT 1 AS y) AS s, LATERAL (SELECT x WHERE EXISTS (SELECT 1 FROM c)) AS l;
+}
+expect error {
+    no such column: x
+}
+@sqlstate 42703
+expect @tursopg error {
+    no such column: x
+}
+@sqlstate 42703
+expect @postgres error {
+    column "x" does not exist
 }

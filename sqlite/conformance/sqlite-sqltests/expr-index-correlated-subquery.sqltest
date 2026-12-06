@@ -173,3 +173,41 @@ expect {
     1
     4
 }
+
+# An outer-query column in the term must not match the index expression
+# by its column position.
+test expr-index-outer-column-not-matched-scalar {
+    CREATE TABLE t(a, b);
+    CREATE INDEX i ON t(a + b);
+    INSERT INTO t VALUES(1, 10), (2, 20);
+    CREATE TABLE o(x, y);
+    INSERT INTO o VALUES(0, 100);
+    SELECT (SELECT count(*) FROM t WHERE t.a + o.y = 11) FROM o;
+}
+expect {
+    0
+}
+
+test expr-index-outer-column-not-matched-exists {
+    CREATE TABLE t(a, b);
+    CREATE INDEX i ON t(a + b);
+    INSERT INTO t VALUES(1, 10), (2, 20);
+    CREATE TABLE o(x, y);
+    INSERT INTO o VALUES(0, 100);
+    SELECT * FROM o WHERE EXISTS (SELECT 1 FROM t WHERE t.a + o.y = 11);
+}
+expect {
+}
+
+# The same holds for the rowid of an outer table.
+test expr-index-outer-rowid-not-matched {
+    CREATE TABLE t(a, rowid);
+    CREATE INDEX i ON t(a + rowid);
+    INSERT INTO t VALUES(1, 10), (2, 20);
+    CREATE TABLE o(x, y);
+    INSERT INTO o VALUES(0, 100);
+    SELECT (SELECT count(*) FROM t WHERE t.a + o.rowid = 11) FROM o;
+}
+expect {
+    0
+}

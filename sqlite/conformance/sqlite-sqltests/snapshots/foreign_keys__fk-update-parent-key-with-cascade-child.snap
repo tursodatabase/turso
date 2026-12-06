@@ -13,76 +13,121 @@ QUERY PLAN
 `--SEARCH parent USING INTEGER PRIMARY KEY (rowid=?)
 
 BYTECODE
-addr  opcode             p1  p2  p3  p4                 p5  comment
-   0  Init                0  43   0                      0  Start at 43
-   1  OpenEphemeral       0   1   0                      0  cursor=0 is_table=true
-   2  OpenRead            1   2   0  k(3,B,B,B)          0  table=parent, root=2, iDb=0
-   3    SeekRowid         1   2   7                      0  if (r[2]!=cursor 1 for table parent.rowid) goto 7
-   4    RowId             1   1   0                      0  r[1]=parent.rowid
-   5    MakeRecord        1   1   3                      0  r[3]=mkrec(r[1..1]); for ephemeral_scratch
-   6    Insert            0   3   1  ephemeral_scratch   6  intkey=r[1] data=r[3]
-   7    OpenWrite         1   2   0                      0  root=2; iDb=0
-   8    OpenWrite         2   3   0                      0  root=3; iDb=0
-   9    Rewind            0  42   0                      0  Rewind table ephemeral(ephemeral_scratch)
-  10      RowId           0   5   0                      0  r[5]=ephemeral(ephemeral_scratch).rowid
-  11      NotExists       1  41   5                      0
-  12      Null            0   6   0                      0  r[6]=NULL
-  13      Column          1   1   9                      0  r[9]=parent.k
-  14      Add             9  10   7                      0  r[7]=r[9]+r[10]
-  15      Column          1   2   8                      0  r[8]=parent.v
-  16      Affinity        6   3   0                      0  r[6..9] = D, D, D
-  17      RowId           1  11   0                      0  r[11]=parent.rowid
-  18      ColumnRange     1   1  12  2                   0  r[12..13]=parent.k..v
-  19      Copy            5   6   0                      0  r[6]=r[5]
-  20      Copy            7  14   0                      0  r[14]=r[7]
-  21      Copy            5  15   0                      0  r[15]=r[5]
-  22      Affinity       14   1   0                      0  r[14..15] = D
-  23      MakeRecord     14   2   4                      0  r[4]=mkrec(r[14..15]); for sqlite_autoindex_parent_1
-  24      NoConflict      2  28  14  1                   0  key=r[14..14]
-  25      IdxRowId        2  16   0                      0  r[16]=cursor 2.rowid
-  26      Eq              5  16  28  Binary              0  if r[5]==r[16] goto 28
-  27      Halt         2067   0   0  parent.k            0
-  28      Column          1   1  17                      0  r[17]=parent.k
-  29      RowId           1  18   0                      0  r[18]=parent.rowid
-  30      IdxDelete       2  17   2                      1
-  31      IdxInsert       2   4  14                      2  key=r[4]
-  32      MakeRecord      6   3  19                      0  r[19]=mkrec(r[6..8])
-  33      NotExists       1  41   5                      0
-  34      Delete          1   0   0  parent              0
-  35      Insert          1  19   5  parent             11  intkey=r[5] data=r[19]
-  36      Copy           12  20   0                      0  r[20]=r[12]
-  37      Copy            7  21   0                      0  r[21]=r[7]
-  38      Eq             20  21  41  Binary              0  if r[20]==r[21] goto 41
-  39      Goto            0  40   0                      0
-  40      Program        20  41   2  fk cascade update   0  subprogram=fk cascade update
-  41    Next              0  10   0                      1
-  42    Halt              0   0   0                      0
-  43    Transaction       0   2   2                      0  iDb=0 tx_mode=Write
-  44    Integer           1   2   0                      0  r[2]=1
-  45    Integer           1  10   0                      0  r[10]=1
-  46    Goto              0   1   0                      0
-   0    Init              0   1   0                      0  Start at 1
-   1    OpenWrite         0   4   0                      0  root=4; iDb=0
-   2    Rewind            0  24   0                      0  Rewind table child
-   3    Variable          1   2   0                      0  r[2]=parameter(1)
-   4    Column            0   1   3                      0  r[3]=child.pk
-   5    Ne                2   3  23  Binary              0  if r[2]!=r[3] goto 23
-   6    RowId             0   4   0                      0  r[4]=child.rowid
-   7    IsNull            4  24   0                      0  if (r[4]==NULL) goto 24
-   8    Null              0   5   0                      0  r[5]=NULL
-   9    Variable          2   6   0                      0  r[6]=parameter(2)
-  10    Affinity          5   2   0                      0  r[5..7] = D, D
-  11    Copy              4   5   0                      0  r[5]=r[4]
-  12    IsNull            6  21   0                      0  if (r[6]==NULL) goto 21
-  13    OpenRead          1   3   0  k(2,B)              0  =sqlite_autoindex_parent_1, root=3, iDb=0
-  14    Copy              6   7   0                      0  r[7]=r[6]
-  15    Affinity          7   1   0                      0  r[7..8] = D
-  16    Found             1  19   7                      0  if found goto 19
-  17    FkCounter         1   0   0                      0
-  18    Goto              0  19   0                      0
-  19    Close             1   0   0                      0
-  20    Goto              0  21   0                      0
-  21    MakeRecord        5   2   8                      0  r[8]=mkrec(r[5..6])
-  22    Insert            0   8   4  child               8  intkey=r[4] data=r[8]
-  23  Next                0   3   0                      1
-  24  Halt                0   0   0  fk action           0
+addr  opcode               p1  p2  p3  p4                 p5  comment
+   0  Init                  0  68   0                      0  Start at 68
+   1  OpenEphemeral         0   1   0                      0  cursor=0 is_table=true
+   2  OpenRead              1   2   0  k(3,B,B,B)          0  table=parent, root=2, iDb=0
+   3  SeekRowid             1   2   7                      0  if (r[2]!=cursor 1 for table parent.rowid) goto 7
+   4    RowId               1   1   0                      0  r[1]=parent.rowid
+   5    MakeRecord          1   1   3                      0  r[3]=mkrec(r[1..1]); for ephemeral_scratch
+   6    Insert              0   3   1  ephemeral_scratch   6  intkey=r[1] data=r[3]
+   7    OpenWrite           1   2   0                      0  root=2; iDb=0
+   8    OpenWrite           2   3   0                      0  root=3; iDb=0
+   9    Rewind              0  67   0                      0  Rewind table ephemeral(ephemeral_scratch)
+  10      RowId             0   5   0                      0  r[5]=ephemeral(ephemeral_scratch).rowid
+  11      NotExists         1  66   5                      0
+  12      Null              0   6   0                      0  r[6]=NULL
+  13        Column          1   1   9                      0  r[9]=parent.k
+  14        Add             9  10   7                      0  r[7]=r[9]+r[10]
+  15        Column          1   2   8                      0  r[8]=parent.v
+  16        Affinity        6   3   0                      0  r[6..9] = D, D, D
+  17        RowId           1  11   0                      0  r[11]=parent.rowid
+  18        ColumnRange     1   1  12  2                   0  r[12..13]=parent.k..v
+  19        Copy            7  14   0                      0  r[14]=r[7]
+  20        Copy            5  15   0                      0  r[15]=r[5]
+  21        Affinity       14   1   0                      0  r[14..15] = D
+  22        MakeRecord     14   2   4                      0  r[4]=mkrec(r[14..15]); for sqlite_autoindex_parent_1
+  23        NoConflict      2  27  14  1                   0  key=r[14..14]
+  24        IdxRowId        2  16   0                      0  r[16]=cursor 2.rowid
+  25        Eq              5  16  27  Binary              0  if r[5]==r[16] goto 27
+  26        Halt         2067   0   0  parent.k            0
+  27        Column          1   1  17                      0  r[17]=parent.k
+  28        Copy            7  18   0                      0  r[18]=r[7]
+  29        Eq             17  18  53  Binary              0  if r[17]==r[18] goto 53
+  30        Goto            0  31   0                      0
+  31        IsNull         17  41   0                      0  if (r[17]==NULL) goto 41
+  32        OpenRead        3   4   0  k(2,B,B)            0  =child, root=4, iDb=0
+  33        Rewind          3  40   0                      0  Rewind  child
+  34          Column        3   1  19                      0  r[19]=child.pk
+  35          IsNull       19  39   0                      0  if (r[19]==NULL) goto 39
+  36          Eq           19  17  38  Binary              0  if r[19]==r[17] goto 38
+  37          Goto          0  39   0                      0
+  38          FkCounter     1   0   0                      0
+  39        Next            3  34   0                      0
+  40        Close           3   0   0                      0
+  41        FkIfZero       53   0   0                      0
+  42        IsNull         18  53   0                      0  if (r[18]==NULL) goto 53
+  43        OpenRead        4   4   0  k(2,B,B)            0  =child, root=4, iDb=0
+  44        Rewind          4  52   0                      0  Rewind  child
+  45          Column        4   1  20                      0  r[20]=child.pk
+  46          IsNull       20  51   0                      0  if (r[20]==NULL) goto 51
+  47          Eq           20  18  49  Binary              0  if r[20]==r[18] goto 49
+  48          Goto          0  51   0                      0
+  49          FkIfZero     51   0   0                      0
+  50          FkCounter    -1   0   0                      0
+  51        Next            4  45   0                      0
+  52        Close           4   0   0                      0
+  53        Column          1   1  21                      0  r[21]=parent.k
+  54        RowId           1  22   0                      0  r[22]=parent.rowid
+  55        IdxDelete       2  21   2                      1
+  56        IdxInsert       2   4  14                      2  key=r[4]
+  57        MakeRecord      6   3  23                      0  r[23]=mkrec(r[6..8])
+  58        NotExists       1  66   5                      0
+  59        Delete          1   0   0  parent              0
+  60        Insert          1  23   5  parent              3  intkey=r[5] data=r[23]
+  61        Copy           12  24   0                      0  r[24]=r[12]
+  62        Copy            7  25   0                      0  r[25]=r[7]
+  63        Eq             24  25  66  Binary              0  if r[24]==r[25] goto 66
+  64        Goto            0  65   0                      0
+  65        Program        24  66   2  fk cascade update   0  subprogram=fk cascade update
+  66      Next              0  10   0                      1
+  67      Halt              0   0   0                      0
+  68      Transaction       0   2   2                      0  iDb=0 tx_mode=Write
+  69      Integer           1   2   0                      0  r[2]=1
+  70      Integer           1  10   0                      0  r[10]=1
+  71      Goto              0   1   0                      0
+   0      Init              0   1   0                      0  Start at 1
+   1      OpenEphemeral     0   1   0                      0  cursor=0 is_table=true
+   2      OpenRead          1   4   0  k(2,B,B)            0  table=child, root=4, iDb=0
+   3      Rewind            1  11   0                      0  Rewind table child
+   4      Param             1   3   0                      0  r[3]=caller_parameter(1)
+   5      Column            1   1   4                      0  r[4]=child.pk
+   6      Ne                3   4  10  Binary              0  if r[3]!=r[4] goto 10
+   7      RowId             1   1   0                      0  r[1]=child.rowid
+   8      MakeRecord        1   1   5                      0  r[5]=mkrec(r[1..1]); for ephemeral_scratch
+   9      Insert            0   5   1  ephemeral_scratch   6  intkey=r[1] data=r[5]
+  10    Next                1   4   0                      1
+  11    OpenWrite           1   4   0                      0  root=4; iDb=0
+  12    Rewind              0  44   0                      0  Rewind table ephemeral(ephemeral_scratch)
+  13    RowId               0   6   0                      0  r[6]=ephemeral(ephemeral_scratch).rowid
+  14    NotExists           1  43   6                      0
+  15    Null                0   7   0                      0  r[7]=NULL
+  16    Param               2   8   0                      0  r[8]=caller_parameter(2)
+  17    Affinity            7   2   0                      0  r[7..9] = D, D
+  18    RowId               1   9   0                      0  r[9]=child.rowid
+  19    FkIfZero           30   0   0                      0
+  20    Column              1   1  10                      0  r[10]=child.pk
+  21    IsNull             10  30   0                      0  if (r[10]==NULL) goto 30
+  22    OpenRead            2   3   0  k(2,B)              0  =sqlite_autoindex_parent_1, root=3, iDb=0
+  23    Copy               10  11   0                      0  r[11]=r[10]
+  24    Affinity           11   1   0                      0  r[11..12] = D
+  25    Found               2  29  11                      0  if found goto 29
+  26    Close               2   0   0                      0
+  27    FkIfZero           29   0   0                      0
+  28    FkCounter          -1   0   0                      0
+  29    Close               2   0   0                      0
+  30    IsNull              8  39   0                      0  if (r[8]==NULL) goto 39
+  31    OpenRead            3   3   0  k(2,B)              0  =sqlite_autoindex_parent_1, root=3, iDb=0
+  32    Copy                8  12   0                      0  r[12]=r[8]
+  33    Affinity           12   1   0                      0  r[12..13] = D
+  34    Found               3  37  12                      0  if found goto 37
+  35    FkCounter           1   0   0                      0
+  36    Goto                0  37   0                      0
+  37    Close               3   0   0                      0
+  38    Goto                0  39   0                      0
+  39    MakeRecord          7   2  13                      0  r[13]=mkrec(r[7..8])
+  40    NotExists           1  43   6                      0
+  41    Delete              1   0   0  child               0
+  42    Insert              1  13   6  child               3  intkey=r[6] data=r[13]
+  43  Next                  0  13   0                      1
+  44  Halt                  0   0   0  fk action           0

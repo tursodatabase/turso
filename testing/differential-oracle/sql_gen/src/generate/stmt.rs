@@ -8,7 +8,7 @@ use crate::ast::{
     TriggerBodyStmtKind, TriggerEvent, TriggerEventKind, TriggerStmt, TriggerTiming, UpdateStmt,
 };
 use crate::capabilities::Capabilities;
-use crate::context::Context;
+use crate::context::{Context, TransactionState};
 use crate::error::GenError;
 use crate::generate::expr::{generate_condition, generate_expr};
 use crate::generate::literal::generate_literal;
@@ -23,19 +23,22 @@ pub fn generate_statement<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Stmt, GenError> {
-    let candidates = build_stmt_candidates::<C>(generator)?;
+    let candidates = build_stmt_candidates::<C>(generator, ctx)?;
 
     let kind = generator
         .policy()
         .select_stmt_kind(ctx, &candidates, generator.schema())?;
     ctx.record_stmt(kind);
 
-    dispatch_stmt_generation(generator, ctx, kind)
+    let stmt = dispatch_stmt_generation(generator, ctx, kind)?;
+    ctx.transaction_mut().apply(&stmt);
+    Ok(stmt)
 }
 
 /// Build list of allowed statement kinds based on capabilities, policy weights, and schema validity.
 fn build_stmt_candidates<C: Capabilities>(
     generator: &SqlGen<C>,
+    ctx: &Context,
 ) -> Result<Vec<StmtKind>, GenError> {
     let capability_candidates = collect_capability_allowed_stmts::<C>();
 
@@ -48,8 +51,9 @@ fn build_stmt_candidates<C: Capabilities>(
 
     let weighted_candidates = filter_by_policy_weight(generator, capability_candidates);
 
-    let valid_candidates: Vec<StmtKind> =
-        filter_by_schema_validity(generator, weighted_candidates).collect();
+    let valid_candidates: Vec<StmtKind> = filter_by_schema_validity(generator, weighted_candidates)
+        .filter(|kind| is_stmt_valid_for_transaction(*kind, ctx.transaction()))
+        .collect();
 
     if valid_candidates.is_empty() {
         return Err(GenError::exhausted(
@@ -186,13 +190,28 @@ fn is_stmt_valid_for_schema(
         // DROP TRIGGER requires triggers to exist
         StmtKind::DropTrigger => has_triggers,
         // These are always valid
-        StmtKind::CreateTable | StmtKind::Begin | StmtKind::Commit | StmtKind::Rollback => true,
+        StmtKind::CreateTable => true,
+        // Transaction statements depend on the transaction state, not the schema.
+        StmtKind::Begin
+        | StmtKind::Commit
+        | StmtKind::Rollback
+        | StmtKind::Savepoint
+        | StmtKind::Release => true,
         // Stubs — always valid (would require tables for views but weight is 0 anyway)
         StmtKind::CreateView => has_tables,
         StmtKind::DropView => true,
         StmtKind::Vacuum | StmtKind::Analyze => true,
         StmtKind::Reindex => has_tables || has_indexes,
-        StmtKind::Savepoint | StmtKind::Release => true,
+    }
+}
+
+/// Check if a statement kind can succeed in the current transaction state.
+fn is_stmt_valid_for_transaction(kind: StmtKind, transaction: &TransactionState) -> bool {
+    match kind {
+        StmtKind::Begin => !transaction.is_open(),
+        StmtKind::Commit | StmtKind::Rollback => transaction.is_open(),
+        StmtKind::Release => !transaction.savepoints().is_empty(),
+        _ => true,
     }
 }
 
@@ -215,7 +234,9 @@ fn dispatch_stmt_generation<C: Capabilities>(
         StmtKind::PragmaForeignKeyList => generate_pragma_foreign_key_list(generator, ctx),
         StmtKind::Begin => Ok(Stmt::Begin),
         StmtKind::Commit => Ok(Stmt::Commit),
-        StmtKind::Rollback => Ok(Stmt::Rollback),
+        StmtKind::Rollback => Ok(generate_rollback(ctx)),
+        StmtKind::Savepoint => Ok(Stmt::Savepoint(ctx.transaction_mut().new_savepoint_name())),
+        StmtKind::Release => generate_release(ctx),
         StmtKind::CreateTrigger => generate_create_trigger(generator, ctx),
         StmtKind::DropTrigger => generate_drop_trigger(generator, ctx),
         // Stubs
@@ -224,9 +245,28 @@ fn dispatch_stmt_generation<C: Capabilities>(
         StmtKind::Vacuum => todo!("VACUUM generation"),
         StmtKind::Reindex => todo!("REINDEX generation"),
         StmtKind::Analyze => todo!("ANALYZE generation"),
-        StmtKind::Savepoint => todo!("SAVEPOINT generation"),
-        StmtKind::Release => todo!("RELEASE generation"),
     }
+}
+
+/// Generate `ROLLBACK`, or, when a savepoint is open, `ROLLBACK TO` one of the
+/// open savepoints half of the time.
+fn generate_rollback(ctx: &mut Context) -> Stmt {
+    let open_savepoints = ctx.transaction().savepoints().len();
+    if open_savepoints > 0 && ctx.gen_bool() {
+        let index = ctx.gen_range(open_savepoints);
+        return Stmt::Rollback(Some(ctx.transaction().savepoints()[index].clone()));
+    }
+    Stmt::Rollback(None)
+}
+
+/// Generate `RELEASE` of one of the open savepoints.
+fn generate_release(ctx: &mut Context) -> Result<Stmt, GenError> {
+    let open_savepoints = ctx.transaction().savepoints().len();
+    if open_savepoints == 0 {
+        return Err(GenError::exhausted("release", "no savepoint is open"));
+    }
+    let index = ctx.gen_range(open_savepoints);
+    Ok(Stmt::Release(ctx.transaction().savepoints()[index].clone()))
 }
 
 /// Generate an INSERT statement.
@@ -342,6 +382,7 @@ fn generate_insert_values<C: Capabilities>(
 
     // Read table columns from scope
     let table_columns = ctx.tables_in_scope()[0].table.columns.clone();
+    let table_name = ctx.tables_in_scope()[0].table.name.clone();
 
     for _ in 0..num_rows {
         let mut row = Vec::with_capacity(columns.len());
@@ -356,6 +397,7 @@ fn generate_insert_values<C: Capabilities>(
                 }
             }
             let lit = generate_literal(ctx, col.data_type, generator.policy());
+            ctx.remember_stored_literal(&table_name, &col.name, &lit);
             row.push(Expr::literal(ctx, lit));
         }
         values.push(row);
@@ -506,6 +548,7 @@ fn generate_update_sets<C: Capabilities>(
 
     // Read table columns from scope
     let table_columns = ctx.tables_in_scope()[0].table.columns.clone();
+    let table_name = ctx.tables_in_scope()[0].table.name.clone();
 
     // Collect FROM-side tables for cross-table references
     let from_tables: Vec<_> = if ctx.tables_in_scope().len() > 1 {
@@ -603,6 +646,7 @@ fn generate_update_sets<C: Capabilities>(
             }
         }
         let lit = generate_literal(ctx, col.data_type, generator.policy());
+        ctx.remember_stored_literal(&table_name, &col.name, &lit);
         sets.push((col.name.clone(), Expr::literal(ctx, lit)));
     }
 
@@ -780,6 +824,7 @@ pub fn generate_create_table<C: Capabilities>(
     columns.push(ColumnDefStmt {
         name: pk_name,
         data_type: DataType::Integer,
+        type_name: None,
         primary_key: true,
         not_null: true,
         unique: false,
@@ -807,9 +852,12 @@ pub fn generate_create_table<C: Capabilities>(
                 DataType::Real,
                 DataType::Text,
                 DataType::Blob,
+                DataType::Numeric,
+                DataType::Any,
             ];
             *ctx.choose(&base_types).unwrap()
         };
+        let type_name = choose_type_name(ctx, data_type);
         let mut not_null = ctx.gen_bool_with_prob(create_table_config.not_null_probability);
         let mut unique = ctx.gen_bool_with_prob(create_table_config.unique_probability);
         let default = if ctx.gen_bool_with_prob(create_table_config.default_probability) {
@@ -828,10 +876,15 @@ pub fn generate_create_table<C: Capabilities>(
         };
 
         // Generated columns cannot have DEFAULT, NOT NULL, or UNIQUE.
+        // A generated column without a declared type is not generated: the
+        // bundled SQLite 3.50.2 stores an integral REAL that such a column
+        // copies from a REAL column as an INTEGER, while Turso and SQLite 3.54
+        // keep the REAL.
         let generated = if default.is_none()
             && !matches!(
                 data_type,
-                DataType::Blob
+                DataType::Any
+                    | DataType::Blob
                     | DataType::Null
                     | DataType::IntegerArray
                     | DataType::RealArray
@@ -851,6 +904,7 @@ pub fn generate_create_table<C: Capabilities>(
         columns.push(ColumnDefStmt {
             name,
             data_type,
+            type_name,
             primary_key: false,
             not_null,
             unique,
@@ -888,12 +942,17 @@ pub fn generate_create_table<C: Capabilities>(
     let has_array_column = columns.iter().any(|c| c.data_type.is_array());
     let strict = has_array_column || ctx.gen_bool_with_prob(create_table_config.strict_probability);
 
-    // STRICT tables don't allow untyped (Null) columns — convert to Integer.
+    // STRICT tables allow only INT, INTEGER, REAL, TEXT, BLOB and ANY:
+    // convert the other types to Integer and declare an untyped column ANY.
     // The bundled SQLite does not type-check generated columns in STRICT tables, so drop them.
     if strict {
         for col in &mut columns {
-            if col.data_type == DataType::Null {
+            if matches!(col.data_type, DataType::Null | DataType::Numeric) {
                 col.data_type = DataType::Integer;
+                col.type_name = None;
+            }
+            if col.data_type == DataType::Any {
+                col.type_name = Some("ANY");
             }
             col.generated = None;
         }
@@ -906,6 +965,23 @@ pub fn generate_create_table<C: Capabilities>(
         strict,
         temporary,
     }))
+}
+
+/// Pick the type name to declare a column of type `data_type` with, when it
+/// is not the name of the type itself. A NUMERIC column is declared with one
+/// of several type names that SQLite gives NUMERIC affinity.
+fn choose_type_name(ctx: &mut Context, data_type: DataType) -> Option<&'static str> {
+    const NUMERIC_NAMES: [&str; 5] = [
+        "NUMERIC",
+        "DECIMAL(10,2)",
+        "BOOLEAN",
+        "DATETIME",
+        "NUMERIC(5)",
+    ];
+    match data_type {
+        DataType::Numeric => Some(NUMERIC_NAMES[ctx.gen_range(NUMERIC_NAMES.len())]),
+        _ => None,
+    }
 }
 
 /// Generate a DROP TABLE statement.
@@ -1010,13 +1086,21 @@ fn generate_alter_table_action<C: Capabilities>(
                 DataType::Real,
                 DataType::Text,
                 DataType::Blob,
+                DataType::Numeric,
+                DataType::Any,
             ];
             let data_type = *ctx.choose(&types).unwrap();
+            let type_name = match data_type {
+                DataType::Any if table.strict => Some("ANY"),
+                DataType::Numeric if table.strict => Some("INTEGER"),
+                _ => choose_type_name(ctx, data_type),
+            };
             let not_null = ctx.gen_bool_with_prob(config.not_null_probability);
 
             Ok(AlterTableAction::AddColumn(Box::new(ColumnDefStmt {
                 name: col_name,
                 data_type,
+                type_name,
                 primary_key: false,
                 not_null,
                 unique: false,
@@ -1445,10 +1529,25 @@ fn generate_update_from<C: Capabilities>(
     };
 
     let from_clause = crate::ast::FromClause {
-        table: if use_subquery_source {
-            format!("(SELECT * FROM {})", from_table.qualified_name())
+        source: if use_subquery_source {
+            crate::ast::FromSource::Derived(Box::new(crate::ast::SelectStmt {
+                with_clause: None,
+                distinct: false,
+                columns: vec![],
+                from: Some(crate::ast::FromClause {
+                    source: crate::ast::FromSource::Table(from_table.qualified_name()),
+                    alias: None,
+                }),
+                joins: vec![],
+                where_clause: None,
+                group_by: None,
+                compounds: vec![],
+                order_by: vec![],
+                limit: None,
+                offset: None,
+            }))
         } else {
-            from_table.qualified_name()
+            crate::ast::FromSource::Table(from_table.qualified_name())
         },
         alias: alias.clone(),
     };
@@ -1662,9 +1761,11 @@ fn generate_check_constraint<C: Capabilities>(
             };
             Ok(Some(expr))
         }
-        // Blob, Null, and array types don't have useful check constraints
+        // Blob, Null, Numeric, Any and array types don't have useful check constraints
         DataType::Blob
         | DataType::Null
+        | DataType::Numeric
+        | DataType::Any
         | DataType::IntegerArray
         | DataType::RealArray
         | DataType::TextArray => Ok(None),
@@ -1760,7 +1861,7 @@ fn generate_expression_index<C: Capabilities>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::Policy;
+    use crate::policy::{Policy, StmtWeights};
     use crate::schema::{ColumnDef, SchemaBuilder, Table};
     use crate::{DmlOnly, Full, SelectOnly};
 
@@ -2282,5 +2383,68 @@ mod tests {
             }
         }
         assert!(found_cte, "Should generate DELETE with CTE");
+    }
+
+    /// Check the generated transaction statements against SQLite's rules,
+    /// tracked here independently of `TransactionState`.
+    #[test]
+    fn transaction_statements_are_well_formed() {
+        let weights = StmtWeights {
+            select: 2,
+            begin: 3,
+            commit: 2,
+            rollback: 3,
+            savepoint: 4,
+            release: 3,
+            ..StmtWeights::select_only()
+        };
+        let generator = SqlGen::<Full>::new(
+            test_generator().schema().clone(),
+            Policy::default().with_stmt_weights(weights),
+        );
+        let mut ctx = Context::new_with_seed(7);
+        let mut open = false;
+        let mut opened_by_savepoint = false;
+        let mut savepoints: Vec<String> = Vec::new();
+        let mut rollbacks_to = 0;
+        for _ in 0..2000 {
+            let stmt = generate_statement(&generator, &mut ctx).unwrap();
+            match &stmt {
+                Stmt::Begin => {
+                    assert!(!open, "BEGIN inside a transaction");
+                    open = true;
+                }
+                Stmt::Commit | Stmt::Rollback(None) => {
+                    assert!(open, "{stmt} without a transaction");
+                    open = false;
+                    opened_by_savepoint = false;
+                    savepoints.clear();
+                }
+                Stmt::Rollback(Some(name)) => {
+                    let position = savepoints.iter().rposition(|s| s == name);
+                    assert!(position.is_some(), "{stmt} of an unknown savepoint");
+                    savepoints.truncate(position.unwrap() + 1);
+                    rollbacks_to += 1;
+                }
+                Stmt::Savepoint(name) => {
+                    if !open {
+                        open = true;
+                        opened_by_savepoint = true;
+                    }
+                    savepoints.push(name.clone());
+                }
+                Stmt::Release(name) => {
+                    let position = savepoints.iter().rposition(|s| s == name);
+                    assert!(position.is_some(), "{stmt} of an unknown savepoint");
+                    savepoints.truncate(position.unwrap());
+                    if savepoints.is_empty() && opened_by_savepoint {
+                        open = false;
+                        opened_by_savepoint = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(rollbacks_to > 0, "no ROLLBACK TO was generated");
     }
 }

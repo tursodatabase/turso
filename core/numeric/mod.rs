@@ -1,9 +1,10 @@
-use crate::{types::AsValueRef, Value, ValueRef};
+use crate::util::trim_ascii_whitespace;
+use crate::{turso_debug_assert, types::AsValueRef, Value, ValueRef};
 
 pub mod decimal;
-pub mod nonnan;
+pub mod double;
 
-use nonnan::NonNan;
+use double::Double;
 
 // TODO: Remove when https://github.com/rust-lang/libs-team/issues/230 is available
 trait SaturatingShl {
@@ -43,7 +44,7 @@ impl SaturatingShr for i64 {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Numeric {
     Integer(i64),
-    Float(NonNan),
+    Float(Double),
 }
 
 impl Numeric {
@@ -95,7 +96,7 @@ impl Numeric {
     pub fn to_bool(&self) -> bool {
         match self {
             Numeric::Integer(0) => false,
-            Numeric::Float(non_nan) if *non_nan == 0.0 => false,
+            Numeric::Float(real) if *real == 0.0 => false,
             _ => true,
         }
     }
@@ -107,7 +108,7 @@ impl Numeric {
                 None => Numeric::Float(lhs.into()).checked_add(Numeric::Float(rhs.into())),
                 Some(i) => Some(Numeric::Integer(i)),
             },
-            (Numeric::Float(lhs), Numeric::Float(rhs)) => (lhs + rhs).map(Numeric::Float),
+            (Numeric::Float(lhs), Numeric::Float(rhs)) => Some(Numeric::Float(lhs + rhs)),
             (f @ Numeric::Float(_), Numeric::Integer(i))
             | (Numeric::Integer(i), f @ Numeric::Float(_)) => {
                 f.checked_add(Numeric::Float(i.into()))
@@ -118,7 +119,7 @@ impl Numeric {
     #[inline]
     pub fn checked_sub(self, rhs: Self) -> Option<Self> {
         match (self, rhs) {
-            (Numeric::Float(lhs), Numeric::Float(rhs)) => (lhs - rhs).map(Numeric::Float),
+            (Numeric::Float(lhs), Numeric::Float(rhs)) => Some(Numeric::Float(lhs - rhs)),
             (Numeric::Integer(lhs), Numeric::Integer(rhs)) => match lhs.checked_sub(rhs) {
                 None => Numeric::Float(lhs.into()).checked_sub(Numeric::Float(rhs.into())),
                 Some(i) => Some(Numeric::Integer(i)),
@@ -131,7 +132,7 @@ impl Numeric {
     #[inline]
     pub fn checked_mul(self, rhs: Self) -> Option<Self> {
         match (self, rhs) {
-            (Numeric::Float(lhs), Numeric::Float(rhs)) => (lhs * rhs).map(Numeric::Float),
+            (Numeric::Float(lhs), Numeric::Float(rhs)) => Some(Numeric::Float(lhs * rhs)),
             (Numeric::Integer(lhs), Numeric::Integer(rhs)) => match lhs.checked_mul(rhs) {
                 None => Numeric::Float(lhs.into()).checked_mul(Numeric::Float(rhs.into())),
                 Some(i) => Some(Numeric::Integer(i)),
@@ -146,10 +147,9 @@ impl Numeric {
     #[inline]
     pub fn checked_div(self, rhs: Self) -> Option<Self> {
         match (self, rhs) {
-            (Numeric::Float(lhs), Numeric::Float(rhs)) => match lhs / rhs {
-                Some(v) if rhs != 0.0 => Some(Numeric::Float(v)),
-                _ => None,
-            },
+            (Numeric::Float(lhs), Numeric::Float(rhs)) => {
+                (rhs != 0.0).then(|| Numeric::Float(lhs / rhs))
+            }
             (Numeric::Integer(lhs), Numeric::Integer(rhs)) => match lhs.checked_div(rhs) {
                 None => Numeric::Float(lhs.into()).checked_div(Numeric::Float(rhs.into())),
                 Some(v) => Some(Numeric::Integer(v)),
@@ -253,14 +253,7 @@ impl Ord for Numeric {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         match (self, other) {
             (Numeric::Integer(a), Numeric::Integer(b)) => a.cmp(b),
-            (Numeric::Float(a), Numeric::Float(b)) => {
-                let fa: f64 = (*a).into();
-                let fb: f64 = (*b).into();
-                // NonNan guarantees no NaN, so partial_cmp always returns Some.
-                // SQLite's float-vs-float uses raw IEEE 754 < and > operators,
-                // which both return false for NaN, resulting in "equal".
-                fa.partial_cmp(&fb).unwrap_or(std::cmp::Ordering::Equal)
-            }
+            (Numeric::Float(a), Numeric::Float(b)) => a.cmp(b),
             (Numeric::Integer(int), Numeric::Float(float)) => {
                 sqlite_int_float_cmp(*int, f64::from(*float))
             }
@@ -273,14 +266,13 @@ impl Ord for Numeric {
 
 /// Compare an integer and a float following SQLite semantics.
 ///
-/// SQLite treats NaN as NULL, so int > NaN. In practice, NonNan prevents NaN
-/// from appearing in Numeric::Float, but we check defensively.
+/// NaN is greater than every number, as PostgreSQL orders it. SQLite never
+/// holds a NaN, so its comparisons do not reach this case.
 ///
 /// See sqlite3IntFloatCompare in src/vdbeaux.c.
 fn sqlite_int_float_cmp(int_val: i64, float_val: f64) -> std::cmp::Ordering {
     if float_val.is_nan() {
-        // NaN is treated as NULL; all integers are greater than NULL
-        return std::cmp::Ordering::Greater;
+        return std::cmp::Ordering::Less;
     }
 
     if float_val < -9_223_372_036_854_775_808.0 {
@@ -433,8 +425,6 @@ impl std::ops::Rem for NullableInteger {
 // Maximum u64 that can survive a f64 round trip
 const MAX_EXACT: u64 = u64::MAX << 11;
 
-const VERTICAL_TAB: char = '\u{b}';
-
 /// Encapsulates Dekker's arithmetic for higher precision. This is spiritually the same as using a
 /// f128 for arithmetic, but cross platform and compatible with sqlite.
 #[derive(Debug, Clone, Copy)]
@@ -542,9 +532,7 @@ pub enum IntOverflow {
 /// Like [`str_to_i64`] but distinguishes overflow from a successful parse.
 /// Returns `Err(_)` when the leading numeric prefix does not fit in i64.
 pub fn str_to_i64_checked(input: impl AsRef<str>) -> Result<i64, IntOverflow> {
-    let input = input
-        .as_ref()
-        .trim_matches(|ch: char| ch.is_ascii_whitespace() || ch == VERTICAL_TAB);
+    let input = trim_ascii_whitespace(input.as_ref());
 
     let mut iter = input.chars().enumerate().peekable();
 
@@ -569,10 +557,10 @@ pub fn str_to_i64_checked(input: impl AsRef<str>) -> Result<i64, IntOverflow> {
 
 #[derive(Debug, Clone, Copy)]
 pub enum StrToF64 {
-    Fractional(NonNan),
-    Decimal(NonNan),
-    FractionalPrefix(NonNan),
-    DecimalPrefix(NonNan),
+    Fractional(Double),
+    Decimal(Double),
+    FractionalPrefix(Double),
+    DecimalPrefix(Double),
 }
 
 impl From<StrToF64> for f64 {
@@ -587,79 +575,56 @@ impl From<StrToF64> for f64 {
 }
 
 pub fn str_to_f64(input: impl AsRef<str>) -> Option<StrToF64> {
-    let mut input = input
-        .as_ref()
-        .trim_matches(|ch: char| ch.is_ascii_whitespace() || ch == VERTICAL_TAB)
-        .chars()
-        .peekable();
+    // Every character that the parser looks for is ASCII, so it reads bytes.
+    // A byte of a character that is not ASCII matches nothing, as the
+    // character does, so the parser stops at the same place.
+    let input = trim_ascii_whitespace(input.as_ref()).as_bytes();
+    let digit_at = |pos: usize| match input.get(pos) {
+        Some(&byte @ b'0'..=b'9') => Some(byte - b'0'),
+        _ => None,
+    };
+    let mut pos = 0;
 
-    let sign = match input.next_if(|ch| matches!(ch, '-' | '+')) {
-        Some('-') => -1.0,
+    let sign = match input.first() {
+        Some(b'-') => {
+            pos += 1;
+            -1.0
+        }
+        Some(b'+') => {
+            pos += 1;
+            1.0
+        }
         _ => 1.0,
     };
 
-    let mut had_digits = false;
-    let mut is_fractional = false;
-
-    let mut significant: u64 = 0;
-
-    // Copy as many significant digits as we can
-    while let Some(digit) = input.peek().and_then(|ch| ch.to_digit(10)) {
-        had_digits = true;
-
-        match significant
-            .checked_mul(10)
-            .and_then(|v| v.checked_add(digit as u64))
-        {
-            Some(new) => significant = new,
-            None => break,
-        }
-
-        input.next();
-    }
-
-    let mut exponent = 0;
-
-    // Increment the exponent for every non significant digit we skipped
-    while input.next_if(char::is_ascii_digit).is_some() {
-        exponent += 1
-    }
-
-    if input.next_if(|ch| matches!(ch, '.')).is_some() {
-        if had_digits {
-            is_fractional = true;
-        }
-
-        if input.peek().is_some_and(char::is_ascii_digit) {
-            is_fractional = true;
-        }
-
-        while let Some(digit) = input.peek().and_then(|ch| ch.to_digit(10)) {
-            if significant < (u64::MAX - 9) / 10 {
-                significant = significant * 10 + digit as u64;
-                exponent -= 1;
-            }
-
-            input.next();
-        }
-    };
+    let scanned = scan_significand(input, pos);
+    pos = scanned.end;
+    let had_digits = scanned.has_integer_digits;
+    let mut is_fractional =
+        scanned.has_decimal_point && (had_digits || scanned.has_fraction_digits);
+    let significant = scanned.significand;
+    let mut exponent = scanned.exponent;
 
     let mut valid_exponent = true;
 
-    if (had_digits || is_fractional) && input.next_if(|ch| matches!(ch, 'e' | 'E')).is_some() {
-        let sign = match input.next_if(|ch| matches!(ch, '-' | '+')) {
-            Some('-') => -1,
+    if (had_digits || is_fractional) && matches!(input.get(pos), Some(b'e' | b'E')) {
+        pos += 1;
+        let sign = match input.get(pos) {
+            Some(b'-') => {
+                pos += 1;
+                -1
+            }
+            Some(b'+') => {
+                pos += 1;
+                1
+            }
             _ => 1,
         };
 
-        if input.peek().is_some_and(char::is_ascii_digit) {
+        if digit_at(pos).is_some() {
             is_fractional = true;
-            let mut e = 0;
-
-            while let Some(ch) = input.next_if(char::is_ascii_digit) {
-                e = (e * 10 + ch.to_digit(10).unwrap() as i32).min(1000);
-            }
-
+            let (e, end) = scan_exponent_digits(input, pos);
+            pos = end;
             exponent += sign * e;
         } else {
             valid_exponent = false;
@@ -670,17 +635,135 @@ pub fn str_to_f64(input: impl AsRef<str>) -> Option<StrToF64> {
         return None;
     }
 
-    while exponent.is_positive() && significant < MAX_EXACT / 10 {
-        significant *= 10;
-        exponent -= 1;
+    let result = Double::non_nan(significand_exponent_to_f64(
+        significant,
+        exponent,
+        sign < 0.0,
+    ))
+    .expect("significand_exponent_to_f64 never returns NaN");
+
+    if !valid_exponent || pos < input.len() {
+        if is_fractional {
+            return Some(StrToF64::FractionalPrefix(result));
+        } else {
+            return Some(StrToF64::DecimalPrefix(result));
+        }
     }
 
-    while exponent.is_negative() && significant % 10 == 0 {
-        significant /= 10;
+    Some(if is_fractional {
+        StrToF64::Fractional(result)
+    } else {
+        StrToF64::Decimal(result)
+    })
+}
+
+/// sqlite3AtoF stops adding digits to the significand once it reaches this
+/// value, so that one more digit cannot overflow a u64.
+const SIGNIFICAND_DIGIT_LIMIT: u64 = (u64::MAX - 9) / 10;
+
+/// The digits and the decimal point at the start of a number, read as
+/// sqlite3AtoF reads them.
+pub(crate) struct ScannedSignificand {
+    /// The leading digits, as many as sqlite3AtoF keeps.
+    pub significand: u64,
+    /// The power of ten to multiply `significand` by: plus one for each dropped
+    /// digit before the decimal point and minus one for each kept digit after it.
+    pub exponent: i32,
+    /// True when there is a digit before the decimal point.
+    pub has_integer_digits: bool,
+    /// True when there is a decimal point after the integer digits.
+    pub has_decimal_point: bool,
+    /// True when there is a digit after the decimal point.
+    pub has_fraction_digits: bool,
+    /// The position after the last digit or the decimal point.
+    pub end: usize,
+}
+
+/// Reads the digits, an optional decimal point and more digits from
+/// `bytes[pos..]`. CAST and affinity both use this function, so that a text
+/// converts to the same REAL by both, as in SQLite.
+#[inline]
+pub(crate) fn scan_significand(bytes: &[u8], mut pos: usize) -> ScannedSignificand {
+    let mut significand: u64 = 0;
+    let mut exponent: i32 = 0;
+    let mut has_integer_digits = false;
+    let mut has_decimal_point = false;
+    let mut has_fraction_digits = false;
+
+    // Before the decimal point, sqlite3AtoF keeps digits while the significand
+    // is below the limit and increments the exponent for each other digit.
+    while let Some(&byte @ b'0'..=b'9') = bytes.get(pos) {
+        has_integer_digits = true;
+        if significand < SIGNIFICAND_DIGIT_LIMIT {
+            significand = significand * 10 + u64::from(byte - b'0');
+        } else {
+            exponent = exponent.saturating_add(1);
+        }
+        pos += 1;
+    }
+
+    if bytes.get(pos) == Some(&b'.') {
+        has_decimal_point = true;
+        pos += 1;
+        // After the decimal point, sqlite3AtoF drops the digits that do not fit.
+        while let Some(&byte @ b'0'..=b'9') = bytes.get(pos) {
+            has_fraction_digits = true;
+            if significand < SIGNIFICAND_DIGIT_LIMIT {
+                significand = significand * 10 + u64::from(byte - b'0');
+                exponent = exponent.saturating_sub(1);
+            }
+            pos += 1;
+        }
+    }
+
+    ScannedSignificand {
+        significand,
+        exponent,
+        has_integer_digits,
+        has_decimal_point,
+        has_fraction_digits,
+        end: pos,
+    }
+}
+
+/// Reads the digits of an exponent from `bytes[pos..]` and returns their value
+/// and the position after them. The value is capped at 10000 as in
+/// sqlite3AtoF. A lower cap changes the result when many leading zeros offset
+/// a large exponent.
+pub(crate) fn scan_exponent_digits(bytes: &[u8], mut pos: usize) -> (i32, usize) {
+    let mut e: i32 = 0;
+    while let Some(&byte @ b'0'..=b'9') = bytes.get(pos) {
+        e = if e < 10000 {
+            e * 10 + i32::from(byte - b'0')
+        } else {
+            10000
+        };
+        pos += 1;
+    }
+    (e, pos)
+}
+
+/// Returns the double nearest, as SQLite's sqlite3AtoF computes it, to
+/// `significand * 10^exponent`, negated when `negative` is true. The result is
+/// never NaN: an overflow gives an infinity.
+pub(crate) fn significand_exponent_to_f64(
+    mut significand: u64,
+    mut exponent: i32,
+    negative: bool,
+) -> f64 {
+    // SQLite moves the exponent toward zero before the Dekker multiplications.
+    // Fewer multiplications by powers of ten change the rounding of the
+    // result, so the steps here must be the same as in sqlite3AtoF.
+    while exponent > 0 && significand < MAX_EXACT / 10 {
+        significand *= 10;
+        exponent -= 1;
+    }
+    while exponent < 0 && significand % 10 == 0 {
+        significand /= 10;
         exponent += 1;
     }
 
-    let mut result = DoubleDouble::from(significant);
+    let mut result = DoubleDouble::from(significand);
 
     if exponent > 0 {
         while exponent >= 100 {
@@ -710,22 +793,15 @@ pub fn str_to_f64(input: impl AsRef<str>) -> Option<StrToF64> {
         }
     }
 
-    let result = NonNan::new(f64::from(result) * sign)
-        .unwrap_or_else(|| NonNan::new(sign * f64::INFINITY).unwrap());
-
-    if !valid_exponent || input.count() > 0 {
-        if is_fractional {
-            return Some(StrToF64::FractionalPrefix(result));
-        } else {
-            return Some(StrToF64::DecimalPrefix(result));
-        }
+    let mut result = f64::from(result);
+    if result.is_nan() {
+        result = f64::INFINITY;
     }
-
-    Some(if is_fractional {
-        StrToF64::Fractional(result)
+    if negative {
+        -result
     } else {
-        StrToF64::Decimal(result)
-    })
+        result
+    }
 }
 
 pub fn round_half_away_from_zero_tie(f: f64, precision: usize) -> Option<f64> {
@@ -770,14 +846,17 @@ enum FloatParts {
     Special(String),
     Normal {
         negative: bool,
-        digits: Vec<u8>,
+        digits: DecimalDigits,
         exp: i32,
     },
 }
 
+// Inlined, so that the rounding arguments that `format_float` passes to
+// `decode_float` are constants there.
+#[inline(always)]
 fn decompose_float(v: f64, precision: usize) -> FloatParts {
     if v.is_nan() {
-        return FloatParts::Special("".to_string());
+        return FloatParts::Special("NaN".to_string());
     }
 
     if v.is_infinite() {
@@ -788,10 +867,29 @@ fn decompose_float(v: f64, precision: usize) -> FloatParts {
         return FloatParts::Special("0.0".to_string());
     }
 
-    let negative = v < 0.0;
-    let mut d = DoubleDouble(v.abs(), 0.0);
+    let (digits, decimal_pos) = decode_float(v.abs(), precision as i32, precision);
+    FloatParts::Normal {
+        negative: v < 0.0,
+        digits,
+        exp: decimal_pos - 1,
+    }
+}
+
+/// The decimal digits of the positive finite float `v`, and the number of
+/// digits before the decimal point, as SQLite's `sqlite3FpDecode` computes
+/// them. The digits are rounded to `i_round` significant digits, or for
+/// `i_round <= 0` to `-i_round` digits after the point, and to at most
+/// `max_round` significant digits. Trailing zeros are removed, except for a
+/// single digit.
+// Inlined: a call here made `format_float` and printf('%e') slower.
+#[inline(always)]
+pub(crate) fn decode_float(v: f64, i_round: i32, max_round: usize) -> (DecimalDigits, i32) {
+    turso_debug_assert!(v > 0.0 && v.is_finite());
+    turso_debug_assert!(max_round > 0);
+    let mut d = DoubleDouble(v, 0.0);
     let mut exp = 0;
 
+    // Scale `d` to the range of a u64 with 19 digits.
     if d.0 > 9.223_372_036_854_775e18 {
         while d.0 > 9.223_372_036_854_774e118 {
             exp += 100;
@@ -820,37 +918,95 @@ fn decompose_float(v: f64, precision: usize) -> FloatParts {
         }
     }
 
-    let mut digits = u64::from(d).to_string().into_bytes();
+    let mut digits = DecimalDigits::new(u64::from(d));
     let mut decimal_pos = digits.len() as i32 + exp;
 
-    'out: {
-        if digits.len() > precision {
-            let round_up = digits[precision] >= b'5';
-            digits.truncate(precision);
-
-            if round_up {
-                for i in (0..precision).rev() {
-                    if digits[i] < b'9' {
-                        digits[i] += 1;
-                        break 'out;
-                    }
-                    digits[i] = b'0';
+    let mut i_round = i_round;
+    if i_round <= 0 {
+        i_round = decimal_pos - i_round;
+        if i_round == 0 && digits[0] >= b'5' {
+            digits.push_carry(b'0');
+            decimal_pos += 1;
+            i_round = 1;
+        }
+    }
+    let keep = (i_round.max(0) as usize).min(max_round);
+    if keep > 0 && digits.len() > keep {
+        let round_up = digits[keep] >= b'5';
+        digits.truncate(keep);
+        if round_up {
+            let kept: &mut [u8] = &mut digits;
+            match kept.iter().rposition(|&digit| digit < b'9') {
+                Some(i) => {
+                    kept[i] += 1;
+                    kept[i + 1..].fill(b'0');
                 }
-
-                digits.insert(0, b'1');
-                decimal_pos += 1;
+                None => {
+                    kept.fill(b'0');
+                    digits.push_carry(b'1');
+                    decimal_pos += 1;
+                }
             }
         }
     }
 
-    while digits.len() > 1 && digits[digits.len() - 1] == b'0' {
-        digits.pop();
+    let trailing_zeros = digits[1..]
+        .iter()
+        .rev()
+        .take_while(|&&digit| digit == b'0')
+        .count();
+    digits.truncate(digits.len() - trailing_zeros);
+
+    (digits, decimal_pos)
+}
+
+/// The decimal digits of a float as ASCII bytes, in `buf[start..end]`. A
+/// `u64` has at most 20 digits, which go after the first byte of `buf`. The
+/// first byte stays free for the carry digit of a rounding.
+pub(crate) struct DecimalDigits {
+    buf: [u8; 21],
+    start: usize,
+    end: usize,
+}
+
+impl DecimalDigits {
+    /// The decimal digits of `n`, with no leading zeros.
+    pub(crate) fn new(n: u64) -> Self {
+        let mut buf = [0u8; 21];
+        let after_carry: &mut [u8; 20] = (&mut buf[1..])
+            .try_into()
+            .expect("the buffer has 20 bytes after the carry byte");
+        let len = write_decimal_digits(after_carry, n).len();
+        Self {
+            buf,
+            start: 21 - len,
+            end: 21,
+        }
     }
 
-    FloatParts::Normal {
-        negative,
-        digits,
-        exp: decimal_pos - 1,
+    fn truncate(&mut self, len: usize) {
+        self.end = self.end.min(self.start + len);
+    }
+
+    /// Put `digit` before the other digits.
+    fn push_carry(&mut self, digit: u8) {
+        turso_debug_assert!(self.start > 0, "a rounding adds only one carry digit");
+        self.start -= 1;
+        self.buf[self.start] = digit;
+    }
+}
+
+impl std::ops::Deref for DecimalDigits {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.buf[self.start..self.end]
+    }
+}
+
+impl std::ops::DerefMut for DecimalDigits {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.buf[self.start..self.end]
     }
 }
 
@@ -861,23 +1017,7 @@ fn format_float_scientific(v: f64, precision: usize) -> String {
             negative,
             digits,
             exp,
-        } => {
-            let first = digits.first().cloned().unwrap_or(b'0') as char;
-            let rest = digits
-                .get(1..)
-                .filter(|v| !v.is_empty())
-                .map(|v| unsafe { str::from_utf8_unchecked(v) })
-                .unwrap_or("0");
-            format!(
-                "{}{}.{}e{}{:0width$}",
-                if negative { "-" } else { "" },
-                first,
-                rest,
-                if exp >= 0 { "+" } else { "-" },
-                exp.abs(),
-                width = if exp.abs() > 99 { 3 } else { 2 }
-            )
-        }
+        } => format_scientific(negative, &digits, exp),
     }
 }
 
@@ -889,34 +1029,134 @@ pub fn format_float(v: f64) -> String {
             digits,
             exp,
         } => {
-            let decimal_pos = exp + 1;
             if (-4..=14).contains(&exp) {
-                format!(
-                    "{}{}.{}{}",
-                    if negative { "-" } else { Default::default() },
-                    if decimal_pos > 0 {
-                        let zeroes = (decimal_pos - digits.len() as i32).max(0) as usize;
-                        let digits = digits
-                            .get(0..(decimal_pos.min(digits.len() as i32) as usize))
-                            .unwrap();
-                        (unsafe { str::from_utf8_unchecked(digits) }).to_owned()
-                            + &"0".repeat(zeroes)
-                    } else {
-                        "0".to_string()
-                    },
-                    "0".repeat(decimal_pos.min(0).unsigned_abs() as usize),
-                    digits
-                        .get((decimal_pos.max(0) as usize)..)
-                        .filter(|v| !v.is_empty())
-                        .map(|v| unsafe { str::from_utf8_unchecked(v) })
-                        .unwrap_or("0")
-                )
+                format_decimal(negative, &digits, exp)
             } else {
-                format_float_scientific(v, 15)
+                format_scientific(negative, &digits, exp)
             }
         }
     }
 }
+
+/// Format `0.d1d2d3... * 10^(exp + 1)`, where `digits` are d1, d2, d3 and so
+/// on, as `[-]i.f`. Both `i` and `f` have at least one digit.
+fn format_decimal(negative: bool, digits: &[u8], exp: i32) -> String {
+    let decimal_pos = exp + 1;
+    let mut out = String::with_capacity(digits.len() + 24);
+    if negative {
+        out.push('-');
+    }
+    if decimal_pos > 0 {
+        let int_len = (decimal_pos as usize).min(digits.len());
+        push_ascii_digits(&mut out, &digits[..int_len]);
+        for _ in int_len..decimal_pos as usize {
+            out.push('0');
+        }
+    } else {
+        out.push('0');
+    }
+    out.push('.');
+    for _ in 0..decimal_pos.min(0).unsigned_abs() {
+        out.push('0');
+    }
+    match digits.get(decimal_pos.max(0) as usize..) {
+        Some(frac) if !frac.is_empty() => push_ascii_digits(&mut out, frac),
+        _ => out.push('0'),
+    }
+    out
+}
+
+/// Format the same value as [format_decimal] as `[-]d.ddde[+-]xx`. The
+/// exponent has at least two digits, and three when it is more than 99.
+fn format_scientific(negative: bool, digits: &[u8], exp: i32) -> String {
+    let mut out = String::with_capacity(digits.len() + 10);
+    if negative {
+        out.push('-');
+    }
+    out.push(digits.first().copied().unwrap_or(b'0') as char);
+    out.push('.');
+    match digits.get(1..) {
+        Some(rest) if !rest.is_empty() => push_ascii_digits(&mut out, rest),
+        _ => out.push('0'),
+    }
+    out.push('e');
+    out.push(if exp >= 0 { '+' } else { '-' });
+    let mut buf = [0u8; 20];
+    let exp_digits = write_decimal_digits(&mut buf, u64::from(exp.unsigned_abs()));
+    let width = if exp.unsigned_abs() > 99 { 3 } else { 2 };
+    for _ in exp_digits.len()..width {
+        out.push('0');
+    }
+    push_ascii_digits(&mut out, exp_digits);
+    out
+}
+
+fn push_ascii_digits(out: &mut String, digits: &[u8]) {
+    // SAFETY: `digits` holds only the ASCII bytes b'0'..=b'9'.
+    out.push_str(unsafe { str::from_utf8_unchecked(digits) });
+}
+
+/// The decimal text of an `i64`, the same text as `i64::to_string()`, in a
+/// stack buffer.
+pub(crate) struct IntegerText {
+    buf: [u8; 20],
+    start: usize,
+}
+
+impl IntegerText {
+    // Not inlined, so that its callers, such as the operands of `||`, stay
+    // small enough for the compiler to inline them.
+    #[inline(never)]
+    pub(crate) fn new(value: i64) -> Self {
+        let mut buf = [0u8; 20];
+        let digits = write_decimal_digits(&mut buf, value.unsigned_abs()).len();
+        let mut start = buf.len() - digits;
+        if value < 0 {
+            start -= 1;
+            buf[start] = b'-';
+        }
+        Self { buf, start }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        // SAFETY: the text is ASCII digits, after a minus sign when negative.
+        unsafe { str::from_utf8_unchecked(&self.buf[self.start..]) }
+    }
+}
+
+/// Write the decimal digits of `n` at the end of `buf`, and return them.
+// Not inlined: in a caller that owns `buf`, the compiler unrolls the loop for
+// all 20 digits and keeps each byte of `buf` in a register. That makes the
+// caller several kilobytes larger, and each byte of the result is moved one at
+// a time.
+#[inline(never)]
+pub(crate) fn write_decimal_digits(buf: &mut [u8; 20], mut n: u64) -> &[u8] {
+    let mut start = buf.len();
+    // Two digits for each division, from a table of the pairs.
+    while n >= 100 {
+        let pair = usize::from((n % 100) as u8) * 2;
+        n /= 100;
+        start -= 2;
+        buf[start..start + 2].copy_from_slice(&DIGIT_PAIRS.as_bytes()[pair..pair + 2]);
+    }
+    if n >= 10 {
+        let pair = usize::from(n as u8) * 2;
+        start -= 2;
+        buf[start..start + 2].copy_from_slice(&DIGIT_PAIRS.as_bytes()[pair..pair + 2]);
+    } else {
+        start -= 1;
+        buf[start] = b'0' + n as u8;
+    }
+    &buf[start..]
+}
+
+/// The numbers from 0 to 99, each as two ASCII digits.
+pub(crate) const DIGIT_PAIRS: &str = "\
+    0001020304050607080910111213141516171819\
+    2021222324252627282930313233343536373839\
+    4041424344454647484950515253545556575859\
+    6061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
 
 pub fn format_float_for_quote(v: f64) -> String {
     if v.is_nan() {
@@ -945,6 +1185,24 @@ fn test_decode_float() {
     assert_eq!(format_float(0.0), "0.0");
     assert_eq!(format_float(4.94e-322), "4.94065645841247e-322");
     assert_eq!(format_float(-20228007.0), "-20228007.0");
+    // The rounding carries into a new leading digit.
+    assert_eq!(format_float(9.999999999999998), "10.0");
+}
+
+#[test]
+fn integer_text_matches_to_string() {
+    for value in (-100_000i64..100_000).chain([
+        i64::MIN,
+        i64::MIN + 1,
+        i64::MAX,
+        i64::MAX - 1,
+        i64::from(i32::MIN),
+        i64::from(u32::MAX),
+        10_i64.pow(18),
+        -(10_i64.pow(18)),
+    ]) {
+        assert_eq!(IntegerText::new(value).as_str(), value.to_string());
+    }
 }
 
 #[test]
@@ -965,4 +1223,45 @@ fn test_round_half_away_from_zero_tie() {
     assert_eq!(round_half_away_from_zero_tie(2.35, 1), None);
     assert_eq!(round_half_away_from_zero_tie(1.005, 2), None);
     assert_eq!(round_half_away_from_zero_tie(5e-320, 10), None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn str_to_f64_reads_the_number_at_the_start_of_the_text() {
+        let parts = |text: &str| {
+            str_to_f64(text).map(|result| match result {
+                StrToF64::Decimal(v) => ("Decimal", f64::from(v)),
+                StrToF64::Fractional(v) => ("Fractional", f64::from(v)),
+                StrToF64::DecimalPrefix(v) => ("DecimalPrefix", f64::from(v)),
+                StrToF64::FractionalPrefix(v) => ("FractionalPrefix", f64::from(v)),
+            })
+        };
+        let cases = [
+            ("12", Some(("Decimal", 12.0))),
+            (" +12.5e+3 ", Some(("Fractional", 12500.0))),
+            ("-0.25", Some(("Fractional", -0.25))),
+            ("12.5e", Some(("FractionalPrefix", 12.5))),
+            ("12.5e+", Some(("FractionalPrefix", 12.5))),
+            ("1\u{e9}", Some(("DecimalPrefix", 1.0))),
+            ("\u{e9}1", None),
+            (".e1", None),
+            ("1.e1", Some(("Fractional", 10.0))),
+            ("0x10", Some(("DecimalPrefix", 0.0))),
+            (
+                "18446744073709551616",
+                Some(("Decimal", 1.8446744073709552e19)),
+            ),
+            ("1e400", Some(("Fractional", f64::INFINITY))),
+            ("\u{b}7\u{b}", Some(("Decimal", 7.0))),
+            ("", None),
+            ("-", None),
+            (".", None),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(parts(text), expected, "{text:?}");
+        }
+    }
 }

@@ -239,3 +239,86 @@ test rowid-keeps-integer-affinity {
 expect {
     fired
 }
+# In the trigger body too, a reference to the rowid or its INTEGER PRIMARY KEY
+# alias has INTEGER affinity, so the text '1' in an untyped column matches it.
+# Other columns of OLD and NEW have no affinity.
+test body-old-rowid-alias-keeps-integer-affinity {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER);
+    CREATE TABLE u(ref);
+    CREATE TABLE v(ref TEXT);
+    INSERT INTO t VALUES(1, 1), (2, 2);
+    INSERT INTO u VALUES('1');
+    INSERT INTO v VALUES('2');
+    CREATE TRIGGER ct AFTER DELETE ON t BEGIN DELETE FROM u WHERE ref = OLD.id; END;
+    CREATE TRIGGER cv AFTER DELETE ON t BEGIN DELETE FROM v WHERE ref = OLD.id; END;
+    DELETE FROM t WHERE id = 1;
+    DELETE FROM t WHERE id = 2;
+    SELECT (SELECT count(*) FROM u), (SELECT count(*) FROM v);
+}
+expect {
+    0|0
+}
+
+test body-new-rowid-alias-keeps-integer-affinity {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER);
+    CREATE TABLE u(ref);
+    INSERT INTO u VALUES('1'), ('2');
+    CREATE TRIGGER ci AFTER INSERT ON t BEGIN DELETE FROM u WHERE ref = NEW.id; END;
+    CREATE TRIGGER cu AFTER UPDATE ON t BEGIN DELETE FROM u WHERE ref = NEW.id; END;
+    INSERT INTO t VALUES(1, 1);
+    SELECT ref FROM u;
+    UPDATE t SET id = 2;
+    SELECT count(*) FROM u;
+}
+expect {
+    2
+    0
+}
+
+test body-before-trigger-update-old-rowid-keeps-integer-affinity {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER);
+    CREATE TABLE u1(ref);
+    CREATE TABLE u2(ref);
+    CREATE TABLE u3(ref);
+    INSERT INTO t VALUES(1, 1);
+    INSERT INTO u1 VALUES('1');
+    INSERT INTO u2 VALUES('1');
+    INSERT INTO u3 VALUES('1');
+    CREATE TRIGGER cb BEFORE DELETE ON t BEGIN
+        UPDATE u1 SET ref = 'matched' WHERE ref = OLD.id;
+        UPDATE u2 SET ref = 'matched' WHERE OLD.rowid = ref;
+        UPDATE u3 SET ref = 'matched' WHERE ref = (SELECT OLD._rowid_);
+    END;
+    DELETE FROM t;
+    SELECT u1.ref, u2.ref, u3.ref FROM u1, u2, u3;
+}
+expect {
+    matched|matched|matched
+}
+
+test body-indexed-column-matches-old-rowid {
+    CREATE TABLE t(id INTEGER PRIMARY KEY);
+    CREATE TABLE u(ref);
+    CREATE INDEX u_ref ON u(ref);
+    INSERT INTO t VALUES(1);
+    INSERT INTO u VALUES('1');
+    CREATE TRIGGER ct AFTER DELETE ON t BEGIN DELETE FROM u WHERE ref = OLD.id; END;
+    DELETE FROM t;
+    SELECT count(*) FROM u;
+}
+expect {
+    0
+}
+
+test body-old-integer-column-has-no-affinity {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER);
+    CREATE TABLE u(ref);
+    INSERT INTO t VALUES(1, 5);
+    INSERT INTO u VALUES('5');
+    CREATE TRIGGER c AFTER DELETE ON t BEGIN DELETE FROM u WHERE ref = OLD.n; END;
+    DELETE FROM t;
+    SELECT ref FROM u;
+}
+expect {
+    5
+}

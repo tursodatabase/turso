@@ -1,0 +1,53 @@
+name: Install cargo-codspeed (cached)
+description: >
+  Install a pinned cargo-codspeed, restoring it from the Actions cache when
+  possible. Without the cache, every benchmark job downloads cargo-codspeed
+  from a GitHub release, and a failed download fails the job. On 2026-11-30
+  GitHub release downloads returned HTTP 618 "jwt:expired" for hours.
+  cargo-binstall does not treat 618 as an error, so it installed the HTML
+  error page as the cargo-codspeed binary. With the cache, GitHub is only
+  contacted when the pinned version changes or the cache entry is evicted.
+inputs:
+  version:
+    description: >
+      cargo-codspeed version to install. Pinned so that the cache key is
+      stable and a new CodSpeed release does not change CI by itself.
+    required: false
+    default: "6.1.0"
+runs:
+  using: composite
+  steps:
+    - name: Restore cargo-codspeed
+      id: cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.cargo/bin/cargo-codspeed
+        key: cargo-codspeed-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}
+
+    - name: Install cargo-codspeed
+      if: steps.cache.outputs.cache-hit != 'true'
+      uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-codspeed@${{ inputs.version }}
+
+    # A failed download can leave an HTML error page in place of the binary.
+    # This step fails the job here with a clear error, and it runs before the
+    # save step, so a bad file never goes into the cache. It checks the ELF
+    # header and does not run the binary, because `cargo codspeed --help`
+    # exits with status 1.
+    - name: Check cargo-codspeed
+      shell: bash
+      run: |
+        bin="${CARGO_HOME:-$HOME/.cargo}/bin/cargo-codspeed"
+        if [ "$(head -c 4 "$bin")" != "$(printf '\177ELF')" ]; then
+          echo "::error::$bin is not an ELF binary. The download probably returned an error page:"
+          head -c 500 "$bin"
+          exit 1
+        fi
+
+    - name: Save cargo-codspeed
+      if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.cargo/bin/cargo-codspeed
+        key: cargo-codspeed-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}

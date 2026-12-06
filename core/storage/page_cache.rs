@@ -8,6 +8,7 @@ use crate::{
     storage::{btree::PinGuard, sqlite3_ondisk::DatabaseHeader},
     turso_assert,
 };
+use turso_macros::spec;
 
 use super::pager::PageRef;
 
@@ -114,6 +115,10 @@ pub struct PageCache {
     /// Conservative estimation of pages that are evictable based on dirty/spilled state.
     #[cfg_attr(feature = "aristo-instr", inspect)]
     evictable_count: usize,
+    /// The number of times a spec asked whether to walk all entries. See
+    /// `skips_spec_walk`.
+    #[cfg(anodized_panic)]
+    spec_walk_asks: std::sync::atomic::AtomicUsize,
 }
 
 unsafe impl Send for PageCache {}
@@ -169,6 +174,8 @@ impl PageCache {
             spill_threshold: spill_threshold.max(1),
             spill_enabled,
             evictable_count: 0,
+            #[cfg(anodized_panic)]
+            spec_walk_asks: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -205,6 +212,9 @@ impl PageCache {
     }
 
     #[inline]
+    #[spec(
+        ensures: |out| out.is_err() || self.len() <= self.capacity,
+    )]
     pub fn insert(&mut self, key: PageCacheKey, value: PageRef) -> Result<(), CacheError> {
         self._insert(key, value, false, false)
     }
@@ -222,6 +232,10 @@ impl PageCache {
     /// of dirty pages that cannot be evicted yet. Normal cache insertions still
     /// enforce capacity and will drain the temporary excess as pages become
     /// spillable or clean.
+    #[spec(
+        captures: Arc::as_ptr(&value) as new_page,
+        ensures: |out| out.is_err() || self.entry_page(&key).is_some_and(|p| Arc::as_ptr(p) == new_page),
+    )]
     pub fn force_upsert_page(
         &mut self,
         key: PageCacheKey,
@@ -243,6 +257,9 @@ impl PageCache {
     /// already allocated — it can only fail the statement. Admit the page
     /// over capacity instead; subsequent inserts drain the excess back under
     /// capacity as pages become evictable again.
+    #[spec(
+        ensures: |out| out.is_err() || self.contains_key(&key),
+    )]
     pub fn force_insert_page(
         &mut self,
         key: PageCacheKey,
@@ -254,6 +271,17 @@ impl PageCache {
         }
     }
 
+    #[spec(
+        maintains: [
+            self.counters_ok(),
+        ],
+        captures: Arc::as_ptr(&value) as new_page,
+        ensures: [
+            !self.clock_hand.is_null() || self.map.is_empty(),
+            |out| out.is_err() || self.entry_page(&key).is_some_and(|p| Arc::as_ptr(p) == new_page),
+            |out| out.is_err() || update_in_place || bypass_capacity || self.len() <= self.capacity,
+        ],
+    )]
     fn _insert(
         &mut self,
         key: PageCacheKey,
@@ -330,6 +358,13 @@ impl PageCache {
         Ok(())
     }
 
+    #[spec(
+        captures: self.len() as old_len,
+        ensures: [
+            |out| out.is_err() || !self.contains_key(&key),
+            |out| out.is_ok() || (self.contains_key(&key) && self.len() == old_len),
+        ],
+    )]
     fn _delete(&mut self, key: PageCacheKey, clean_page: bool) -> Result<(), CacheError> {
         let Some(&entry_ptr) = self.map.get(&key) else {
             return Ok(());
@@ -358,6 +393,11 @@ impl PageCache {
         Ok(())
     }
 
+    #[spec(
+        requires: self.map.get(&key) == Some(&entry_ptr),
+        captures: self.len() as old_len,
+        ensures: [!self.contains_key(&key), self.len() + 1 == old_len],
+    )]
     fn remove_entry(
         &mut self,
         key: PageCacheKey,
@@ -401,6 +441,12 @@ impl PageCache {
 
     #[inline]
     /// Deletes a page from the cache
+    #[spec(
+        maintains: [
+            self.counters_ok(),
+        ],
+        ensures: self.spec_cache_integrity_ok(),
+    )]
     pub fn delete(&mut self, key: PageCacheKey) -> Result<(), CacheError> {
         trace!("cache_delete(key={:?})", key);
         self._delete(key, true)
@@ -409,7 +455,7 @@ impl PageCache {
     /// Test-only: evict every clean, unpinned page, exactly as sustained cache
     /// pressure through `evict_one` eventually would (buffer taken, page unloaded),
     /// but deterministically and without the clock's second-chance heuristics.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test_helper"))]
     pub fn test_evict_all_unpinned_clean(&mut self) {
         let keys: Vec<PageCacheKey> = self.map.keys().copied().collect();
         for key in keys {
@@ -418,6 +464,12 @@ impl PageCache {
     }
 
     #[inline]
+    #[spec(
+        ensures: |out| match out {
+            Ok(Some(page)) => page.is_loaded() || page.is_locked(),
+            _ => true,
+        },
+    )]
     pub fn get(&mut self, key: &PageCacheKey) -> crate::Result<Option<PageRef>> {
         let Some(&entry_ptr) = self.map.get(key) else {
             return Ok(None);
@@ -452,6 +504,19 @@ impl PageCache {
 
     /// Resizes the cache to a new capacity.
     /// If shrinking, attempts to evict pages. if growing, increases capacity.
+    #[spec(
+        maintains: [
+            self.counters_ok(),
+        ],
+        captures: self.capacity as old_cap,
+        ensures: [
+            self.spec_cache_integrity_ok(),
+            |out| match out {
+                CacheResizeResult::Done => self.capacity == new_cap && self.len() <= new_cap,
+                CacheResizeResult::PendingEvictions => self.capacity == old_cap,
+            },
+        ],
+    )]
     pub fn resize(&mut self, new_cap: usize) -> CacheResizeResult {
         if new_cap == self.capacity {
             return CacheResizeResult::Done;
@@ -552,7 +617,11 @@ impl PageCache {
 
     /// Notify the cache that a page has become dirty.
     /// This should be called when a page transitions from clean/spilled to dirty.
-    /// The page must already be in the cache.
+    /// If the page is not in the cache, this does nothing: a new page is made
+    /// dirty before it is inserted.
+    #[spec(
+        requires: self.entry_page(&key).is_none_or(|p| !p.is_dirty() || p.is_spilled()),
+    )]
     pub fn notify_page_dirty(&mut self, key: PageCacheKey) {
         if let Some(&entry_ptr) = self.map.get(&key) {
             let entry = unsafe { &*entry_ptr };
@@ -570,6 +639,9 @@ impl PageCache {
     /// Notify the cache that a page has been spilled.
     /// This should be called when a page transitions from dirty to spilled.
     /// The page must already be in the cache.
+    #[spec(
+        requires: self.entry_page(&key).is_some_and(|p| p.is_dirty() && !p.is_spilled()),
+    )]
     pub fn notify_page_spilled(&mut self, key: PageCacheKey) {
         if let Some(&entry_ptr) = self.map.get(&key) {
             let entry = unsafe { &*entry_ptr };
@@ -646,6 +718,7 @@ impl PageCache {
         feature = "aristo-instr",
         aristo::instrument::expose_pub(as = "inspect_make_room_for")
     )]
+    #[spec(ensures: |out| out.is_err() || bypass_capacity || self.len() + n <= self.capacity)]
     fn make_room_for(&mut self, n: usize, bypass_capacity: bool) -> Result<(), CacheError> {
         if bypass_capacity {
             return Ok(());
@@ -671,6 +744,13 @@ impl PageCache {
     }
 
     /// Evicts a single page using the SIEVE algorithm
+    #[spec(
+        captures: [self.len() as old_len, (!self.skips_spec_walk()).then(|| self.unevictable_len()) as old_unevictable],
+        ensures: [
+            |out| self.len() + usize::from(out.is_ok()) == old_len,
+            old_unevictable.is_none_or(|old| self.unevictable_len() == old),
+        ],
+    )]
     fn evict_one(&mut self) -> Result<(), CacheError> {
         if self.len() == 0 {
             return Err(CacheError::InternalError(
@@ -739,6 +819,16 @@ impl PageCache {
         Err(CacheError::Full)
     }
 
+    #[spec(
+        maintains: [
+            self.counters_ok(),
+        ],
+        captures: self.len() as old_len,
+        ensures: [
+            self.spec_cache_integrity_ok(),
+            |out| if out.is_ok() { self.len() == 0 && self.evictable_count == 0 } else { self.len() == old_len },
+        ],
+    )]
     pub fn clear(&mut self, clear_dirty: bool) -> Result<(), CacheError> {
         // Check all pages are clean
         for &entry_ptr in self.map.values() {
@@ -765,6 +855,15 @@ impl PageCache {
     }
 
     /// Removes all pages from the cache with pgno greater than max_page_num
+    #[spec(
+        maintains: [
+            self.counters_ok(),
+        ],
+        ensures: [
+            self.spec_cache_integrity_ok(),
+            |out| out.is_err() || self.map.keys().all(|k| k.0 <= max_page_num),
+        ],
+    )]
     pub fn truncate(&mut self, max_page_num: usize) -> Result<(), CacheError> {
         for key in self
             .map
@@ -782,6 +881,18 @@ impl PageCache {
     /// rollback target. Dirty pages are preserved because they may contain
     /// restored transaction-local state that still needs to be committed or
     /// rolled back by an outer savepoint.
+    #[spec(
+        maintains: [
+            self.counters_ok(),
+        ],
+        ensures: [
+            self.spec_cache_integrity_ok(),
+            |out| out.is_err() || self.map.values().all(|&entry_ptr| {
+            let page = unsafe { &(*entry_ptr).page };
+            page.is_dirty() || !page.has_wal_tag() || page.wal_tag_pair().0 <= max_frame
+        }),
+        ],
+    )]
     pub fn delete_clean_pages_after_wal_frame(&mut self, max_frame: u64) -> Result<(), CacheError> {
         for key in self
             .map
@@ -814,6 +925,23 @@ impl PageCache {
         "After rollback, every cached page holds committed data, is loaded, and is not pinned.",
         verify = "full",
         id = "rollback_leaves_only_committed_pages_in_cache"
+    )]
+    #[spec(
+        maintains: [
+            self.counters_ok(),
+        ],
+        ensures: [
+            self.spec_cache_integrity_ok(),
+            self.map.iter().all(|(key, &entry_ptr)| {
+            let page = unsafe { &(*entry_ptr).page };
+            !tx_dirty_pages.contains(key.0 as u32)
+                && !page.is_dirty()
+                && !page.is_locked()
+                && page.is_loaded()
+                && !page.is_pinned()
+                && (!page.has_wal_tag() || page.wal_tag_pair().0 <= committed_max_frame)
+        }),
+        ],
     )]
     pub fn discard_uncommitted_pages(
         &mut self,
@@ -920,58 +1048,96 @@ impl PageCache {
         }
     }
 
-    /// Non-panicking twin of `verify_cache_integrity`: returns whether
-    /// every cache invariant holds instead of asserting. Used by the
-    /// aretta-books differential-testing harness, which needs a boolean it
-    /// can compare against the model rather than a panic. Exposed publicly
-    /// through `expose_pub` as `inspect_cache_integrity_ok` (aretta-books
-    /// accessor A-04). NEVER use in production.
-    #[cfg(feature = "aristo-instr")]
-    #[aristo::instrument::expose_pub(as = "inspect_cache_integrity_ok")]
+    /// Returns true if `map` and `queue` hold the same entries, each key maps to
+    /// its own entry, and `clock_hand` points at one of them (or is null when the
+    /// cache is empty). It does not allocate, so specs can call it on hot paths.
+    /// The aretta-books differential-testing harness reads it through
+    /// `expose_pub` as `inspect_cache_integrity_ok` (accessor A-04). NEVER use in
+    /// production.
+    #[cfg(any(feature = "aristo-instr", anodized_panic))]
+    #[cfg_attr(
+        feature = "aristo-instr",
+        aristo::instrument::expose_pub(as = "inspect_cache_integrity_ok")
+    )]
     fn cache_integrity_ok(&self) -> bool {
-        use rustc_hash::FxHashSet as HashSet;
-
-        let map_len = self.map.len();
-
-        // Walk the queue: count entries and collect distinct keys.
         let mut queue_len = 0;
-        let mut cursor = self.queue.front();
-        let mut seen_keys = HashSet::default();
-        while let Some(entry) = cursor.get() {
+        for entry in self.queue.iter() {
             queue_len += 1;
-            seen_keys.insert(entry.key);
-            cursor.move_next();
+            let entry_ptr = entry as *const PageCacheEntry as *mut PageCacheEntry;
+            if self.map.get(&entry.key) != Some(&entry_ptr) {
+                return false;
+            }
         }
+        if queue_len != self.map.len() {
+            return false;
+        }
+        if self.clock_hand.is_null() {
+            return self.map.is_empty();
+        }
+        let hand_key = unsafe { (*self.clock_hand).key };
+        self.map.get(&hand_key) == Some(&self.clock_hand)
+    }
 
-        // map.len() == queue length.
-        if map_len != queue_len {
+    /// Returns true if a spec must not walk all entries this time.
+    ///
+    /// The specs check each insert, delete and eviction. A walk of all entries
+    /// on each check makes a workload with many cache operations quadratic. A
+    /// cache of at most `SPEC_WALK_BUDGET` entries is walked on each check. A
+    /// larger cache is walked on one check in `len / SPEC_WALK_BUDGET`, so a
+    /// check visits about `SPEC_WALK_BUDGET` entries on average and each cache
+    /// size is still walked often.
+    #[cfg(anodized_panic)]
+    fn skips_spec_walk(&self) -> bool {
+        let len = self.map.len();
+        if len <= SPEC_WALK_BUDGET {
             return false;
         }
-        // map.len() == count of distinct keys seen in queue (no duplicates).
-        if map_len != seen_keys.len() {
-            return false;
-        }
-        // Every map key present in the queue.
-        for &key in self.map.keys() {
-            if !seen_keys.contains(&key) {
-                return false;
-            }
-        }
-        // clock_hand consistency: non-null => map non-empty AND hand key
-        // in map; null => map empty.
-        if !self.clock_hand.is_null() {
-            if map_len == 0 {
-                return false;
-            }
-            let hand_key = unsafe { (*self.clock_hand).key };
-            if !self.map.contains_key(&hand_key) {
-                return false;
-            }
-        } else if map_len != 0 {
-            return false;
-        }
+        let asks = self
+            .spec_walk_asks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        !spec_walk_due(asks, len)
+    }
 
-        true
+    /// `cache_integrity_ok` for specs: true without a check when
+    /// `skips_spec_walk` says so.
+    #[cfg(anodized_panic)]
+    fn spec_cache_integrity_ok(&self) -> bool {
+        self.skips_spec_walk() || self.cache_integrity_ok()
+    }
+
+    /// Returns true if `evictable_count` does not count more entries than are
+    /// evictable and `spill_threshold` matches `capacity`. It does not count
+    /// the evictable entries when `skips_spec_walk` says so.
+    #[cfg(anodized_panic)]
+    fn counters_ok(&self) -> bool {
+        (self.skips_spec_walk() || self.evictable_count <= self.counted_as_evictable_len())
+            && self.spill_threshold
+                == ((self.capacity * DEFAULT_SPILL_THRESHOLD_PERCENT) / 100).max(1)
+    }
+
+    /// Number of entries that `evictable_count` must count.
+    #[cfg(anodized_panic)]
+    fn counted_as_evictable_len(&self) -> usize {
+        self.map
+            .values()
+            .filter(|&&entry_ptr| Self::counted_as_evictable(unsafe { &(*entry_ptr).page }))
+            .count()
+    }
+
+    /// Number of entries that eviction must not remove.
+    #[cfg(anodized_panic)]
+    fn unevictable_len(&self) -> usize {
+        self.map
+            .values()
+            .filter(|&&entry_ptr| !Self::evictable(unsafe { &(*entry_ptr).page }))
+            .count()
+    }
+
+    #[cfg(anodized_panic)]
+    fn entry_page(&self, key: &PageCacheKey) -> Option<&PageRef> {
+        self.map
+            .get(key)
+            .map(|&entry_ptr| unsafe { &(*entry_ptr).page })
     }
 
     #[cfg(test)]
@@ -986,8 +1152,42 @@ impl Default for PageCache {
     }
 }
 
+/// Number of cache entries that a spec walks on each check, on average.
+#[cfg(anodized_panic)]
+const SPEC_WALK_BUDGET: usize = 256;
+
+/// Returns true if the `asks`-th question of a spec must walk all entries.
+/// One operation asks more than once, so the choice mixes `asks` first.
+/// Otherwise the same check of each operation would always land on the same
+/// answer.
+#[cfg(anodized_panic)]
+fn spec_walk_due(asks: usize, len: usize) -> bool {
+    let mut mixed = (asks as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    mixed ^= mixed >> 31;
+    mixed % (len / SPEC_WALK_BUDGET) as u64 == 0
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(anodized_panic)]
+    #[test]
+    fn spec_walk_reaches_every_check_of_an_operation() {
+        let len = 800;
+        let operations = 3000;
+        for check in 0..3 {
+            let walks = (0..operations)
+                .filter(|op| spec_walk_due(op * 3 + check, len))
+                .count();
+            let expected = operations / (len / SPEC_WALK_BUDGET);
+            assert!(
+                walks > expected / 2 && walks < expected * 2,
+                "check {check} walked {walks} times, expected about {expected}"
+            );
+        }
+    }
+
     use super::*;
     use crate::storage::page_cache::CacheError;
     use crate::storage::pager::{Page, PageRef};
@@ -1227,8 +1427,10 @@ mod tests {
         let key2 = insert_page(&mut cache, 2);
 
         // Make both pages dirty (unevictable)
-        cache.get(&key1).unwrap().unwrap().set_dirty();
-        cache.get(&key2).unwrap().unwrap().set_dirty();
+        for key in [key1, key2] {
+            cache.notify_page_dirty(key);
+            cache.get(&key).unwrap().unwrap().set_dirty();
+        }
 
         // Try to insert a third page, should fail because can't evict dirty pages
         let key3 = create_key(3);
@@ -1680,8 +1882,10 @@ mod tests {
         assert!(matches!(c.ref_of(&k2), Some(REF_MAX)));
 
         // Make other pages unevictable; clock must keep revisiting k2.
-        c.get(&k3).unwrap().unwrap().set_dirty();
-        c.get(&k4).unwrap().unwrap().set_dirty();
+        for k in [k3, k4] {
+            c.notify_page_dirty(k);
+            c.get(&k).unwrap().unwrap().set_dirty();
+        }
 
         // Insert 5 -> sweep rotates as needed, draining k2 and evicting it.
         let k5 = insert_page(&mut c, 5);
@@ -1945,10 +2149,12 @@ mod tests {
 
         // Make page 2 dirty - it becomes non-evictable
         cache.notify_page_dirty(key2);
+        cache.peek(&key2, false).unwrap().set_dirty();
         assert_eq!(cache.evictable_count(), 1);
 
         // Make page 2 spilled - it becomes evictable again
         cache.notify_page_spilled(key2);
+        cache.peek(&key2, false).unwrap().set_spilled();
         assert_eq!(cache.evictable_count(), 2);
 
         // Delete page 3 - evictable count decreases

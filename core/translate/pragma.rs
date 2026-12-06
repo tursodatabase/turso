@@ -2,13 +2,14 @@
 //! More info: <https://www.sqlite.org/pragma.html>.
 
 use crate::alloc::TursoIteratorExt;
+use crate::ast::PragmaName;
+use crate::ast::{self, Expr, Literal};
 use crate::sync::Arc;
 use crate::turso_soft_unreachable;
 use chrono::Datelike;
 use turso_macros::{match_ignore_ascii_case, turso_debug_assert};
-use turso_parser::ast::PragmaName;
-use turso_parser::ast::{self, Expr, Literal};
 
+use super::foreign_key_check::translate_foreign_key_check;
 use super::integrity_check::{
     translate_integrity_check, translate_quick_check, MAX_INTEGRITY_CHECK_ERRORS,
 };
@@ -16,7 +17,6 @@ use crate::function::Func;
 use crate::namespace::{mangle_name, NamespaceId, NamespaceRef};
 use crate::pragma::pragma_for;
 use crate::schema::{BTreeTable, Index, IndexColumn, Schema, Table, EXPR_INDEX_SENTINEL};
-use crate::storage::encryption::{CipherMode, EncryptionKey};
 use crate::storage::pager::AutoVacuumMode;
 use crate::storage::pager::Pager;
 use crate::storage::sqlite3_ondisk::CacheSize;
@@ -184,7 +184,7 @@ fn emit_table_list_rows_for_schema(
             };
             emit_table_row(
                 program,
-                table.get_name(),
+                table.name(),
                 "table",
                 table.columns().len(),
                 wr,
@@ -209,7 +209,7 @@ fn emit_table_list_rows_for_schema(
         };
         emit_table_row(
             program,
-            &bt.name,
+            bt.name.as_str(),
             "table",
             bt.columns().len(),
             !bt.has_rowid,
@@ -282,6 +282,7 @@ pub fn translate_pragma(
             PragmaName::IndexInfo
             | PragmaName::IndexXinfo
             | PragmaName::IndexList
+            | PragmaName::ForeignKeyCheck
             | PragmaName::ForeignKeyList
             | PragmaName::TableList
             | PragmaName::TableInfo
@@ -615,42 +616,12 @@ fn update_pragma(
                 ));
             };
             pager.persist_auto_vacuum_mode(auto_vacuum_mode)?;
-            let largest_root_page_number_reg = program.alloc_register();
-            program.emit_insn(Insn::ReadCookie {
-                db: database_id,
-                dest: largest_root_page_number_reg,
-                cookie: Cookie::LargestRootPageNumber,
-            });
-            let set_cookie_label = program.allocate_label();
-            program.emit_insn(Insn::If {
-                reg: largest_root_page_number_reg,
-                target_pc: set_cookie_label,
-                jump_if_null: false,
-            });
-            program.emit_insn(Insn::Halt {
-                constraint_info: None,
-                err_code: 0,
-                description: "Early halt because auto vacuum mode is not enabled".to_string(),
-                on_error: None,
-                description_reg: None,
-            });
-            program.preassign_label_to_next_insn(set_cookie_label);
-            program.emit_insn(Insn::SetCookie {
-                db: database_id,
-                cookie: Cookie::IncrementalVacuum,
-                value: i32::from(u8::from(auto_vacuum_mode)) - 1,
-                p5: 0,
-            });
             Ok(TransactionMode::None)
         }
         PragmaName::IntegrityCheck => unreachable!("integrity_check cannot be set"),
         PragmaName::QuickCheck => unreachable!("quick_check cannot be set"),
         PragmaName::CaptureDataChangesConn | PragmaName::UnstableCaptureDataChangesConn => {
-            if !connection.dialect().supports_capture_data_changes() {
-                crate::bail_parse_error!(
-                    "capture_data_changes is not supported with this frontend"
-                );
-            }
+            connection.dialect().checks().check_capture_data_changes()?;
             let value = parse_string(&value)?;
             let opts = CaptureDataChangesInfo::parse(&value, Some(CDC_VERSION_CURRENT))?;
             // InitCdcVersion handles everything at execution time:
@@ -672,6 +643,7 @@ fn update_pragma(
         PragmaName::IndexInfo => unreachable!("index_info cannot be set"),
         PragmaName::IndexXinfo => unreachable!("index_xinfo cannot be set"),
         PragmaName::IndexList => unreachable!("index_list cannot be set"),
+        PragmaName::ForeignKeyCheck => unreachable!("foreign_key_check cannot be set"),
         PragmaName::ForeignKeyList => unreachable!("foreign_key_list cannot be set"),
         PragmaName::TableList => unreachable!("table_list cannot be set"),
         PragmaName::QueryOnly => query_pragma(
@@ -694,17 +666,10 @@ fn update_pragma(
             schema_was_explicit,
             program,
         ),
-        PragmaName::EncryptionKey => {
-            let value = parse_string(&value)?;
-            let key = EncryptionKey::from_hex_string(&value)?;
-            connection.set_encryption_key(key)?;
-            Ok(TransactionMode::None)
-        }
-        PragmaName::EncryptionCipher => {
-            let value = parse_string(&value)?;
-            let cipher = CipherMode::try_from(value.as_str())?;
-            connection.set_encryption_cipher(cipher)?;
-            Ok(TransactionMode::None)
+        PragmaName::EncryptionKey | PragmaName::EncryptionCipher => {
+            Err(LimboError::InvalidArgument(
+                "encryption must be configured when opening the database".into(),
+            ))
         }
         PragmaName::Synchronous => {
             use crate::SyncMode;
@@ -789,6 +754,11 @@ fn update_pragma(
         PragmaName::CountChanges => {
             let enabled = parse_pragma_enabled(&value);
             connection.set_count_changes(enabled);
+            Ok(TransactionMode::None)
+        }
+        PragmaName::DeferForeignKeys => {
+            let enabled = parse_pragma_enabled(&value);
+            connection.set_defer_foreign_keys(enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::IgnoreCheckConstraints => {
@@ -1296,14 +1266,14 @@ fn query_pragma(
                                 .is_some_and(|bt| bt.is_primary_key_index(index))
                             {
                                 "pk"
-                            } else if index.name.starts_with("sqlite_autoindex_") {
+                            } else if index.name.as_str().starts_with("sqlite_autoindex_") {
                                 "u"
                             } else {
                                 "c"
                             };
 
                             program.emit_int(seq as i64, base_reg);
-                            program.emit_string8(index.name.clone(), base_reg + 1);
+                            program.emit_string8(index.name.as_str().to_string(), base_reg + 1);
                             program.emit_int(index.unique as i64, base_reg + 2);
                             program.emit_string8(origin.to_string(), base_reg + 3);
                             program.emit_int(index.where_clause.is_some() as i64, base_reg + 4);
@@ -1313,6 +1283,35 @@ fn query_pragma(
                     Ok(())
                 })?;
             }
+
+            let pragma_meta = pragma_for(&pragma);
+            for col_name in pragma_meta.columns.iter() {
+                program.add_pragma_result_column(col_name.to_string());
+            }
+            Ok(TransactionMode::Read)
+        }
+        PragmaName::ForeignKeyCheck => {
+            let table_name = match value {
+                Some(ast::Expr::Name(name)) => Some(name.as_str().to_string()),
+                Some(other) => Some(other.to_string()),
+                None => None,
+            };
+            let mut check_namespace = namespace;
+            if let Some(table_name) = &table_name {
+                check_namespace = resolve_table_pragma_namespace(
+                    resolver,
+                    namespace,
+                    schema_was_explicit,
+                    table_name,
+                )?;
+            }
+            translate_foreign_key_check(
+                program,
+                resolver,
+                check_namespace.database_id,
+                check_namespace.id,
+                table_name.as_deref(),
+            )?;
 
             let pragma_meta = pragma_for(&pragma);
             for col_name in pragma_meta.columns.iter() {
@@ -1355,17 +1354,28 @@ fn query_pragma(
                                 || fk.parent_columns.len() == fk.child_columns.len()
                         );
                         for (idx, child_column) in fk.child_columns.iter().enumerate() {
-                            let parent_column = fk
-                                .parent_columns
-                                .get(idx)
-                                .map(String::as_str)
-                                .unwrap_or_default();
-
                             program.emit_int(id as i64, base_reg);
                             program.emit_int(idx as i64, base_reg + 1);
-                            program.emit_string8(fk.parent_table.clone(), base_reg + 2);
-                            program.emit_string8(child_column.clone(), base_reg + 3);
-                            program.emit_string8(parent_column.to_string(), base_reg + 4);
+                            // SQLite shows the name as the REFERENCES clause wrote it.
+                            program
+                                .emit_string8(fk.parent_table.as_str().to_string(), base_reg + 2);
+                            // SQLite shows the child column as its definition
+                            // spells it. A database from an older Turso can
+                            // name a column that does not exist; it shows the
+                            // name as the foreign key wrote it.
+                            let from = table
+                                .get_column(child_column)
+                                .and_then(|(_, column)| column.name.as_deref())
+                                .unwrap_or(child_column);
+                            program.emit_string8(from.to_owned(), base_reg + 3);
+                            // A foreign key that names no parent column refers to the
+                            // primary key of the parent. SQLite reports NULL in "to" for it.
+                            match fk.parent_columns.get(idx) {
+                                Some(parent_column) => {
+                                    program.emit_string8(parent_column.clone(), base_reg + 4)
+                                }
+                                None => program.emit_null(base_reg + 4, None),
+                            }
                             program.emit_string8(
                                 foreign_key_action_name(fk.on_update).to_string(),
                                 base_reg + 5,
@@ -1716,7 +1726,7 @@ fn query_pragma(
         }
         PragmaName::EncryptionKey => {
             let msg = {
-                if connection.encryption_key.read().is_some() {
+                if connection.encryption_key.is_some() {
                     "encryption key is set for this session"
                 } else {
                     "encryption key is not set for this session"
@@ -1809,6 +1819,14 @@ fn query_pragma(
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
+        PragmaName::DeferForeignKeys => {
+            let enabled = connection.defer_foreign_keys();
+            let register = program.alloc_register();
+            program.emit_int(enabled as i64, register);
+            program.emit_result_row(register, 1);
+            program.add_pragma_result_column(pragma.to_string());
+            Ok(TransactionMode::None)
+        }
         PragmaName::IgnoreCheckConstraints => {
             let ignored = connection.check_constraints_ignored();
             let register = program.alloc_register();
@@ -1843,13 +1861,13 @@ fn query_pragma(
         }
         PragmaName::ListTypes => {
             let base_reg = register;
-            program.alloc_registers(6); // 7 total (1 already allocated)
+            program.alloc_registers(5); // 6 total (1 already allocated)
 
-            // Built-in types: NULL parent, encode, coerce, decode, default, operators
+            // Built-in types: NULL parent, encode, coerce, default, operators
             for builtin in &["INTEGER", "REAL", "TEXT", "BLOB", "ANY"] {
                 program.emit_string8(builtin.to_string(), base_reg);
-                program.emit_null(base_reg + 1, Some(base_reg + 6));
-                program.emit_result_row(base_reg, 7);
+                program.emit_null(base_reg + 1, Some(base_reg + 5));
+                program.emit_result_row(base_reg, 6);
             }
 
             // Custom types from the type registry are only shown when strict mode is enabled
@@ -1857,16 +1875,16 @@ fn query_pragma(
             {
                 // Skip aliases where key != canonical name
                 let mut type_names: Vec<_> = schema
-                    .type_registry
+                    .type_registry()
                     .iter()
-                    .filter(|(key, td)| *key == &td.name.to_lowercase())
+                    .filter(|(key, td)| **key == td.registry_key())
                     .map(|(key, _)| key)
                     .collect();
                 type_names.sort();
                 for type_name in type_names {
-                    let type_def = &schema.type_registry[type_name];
+                    let type_def = &schema.type_registry()[type_name];
                     let display_name = if type_def.params().is_empty() {
-                        type_def.name.clone()
+                        type_def.display_name().to_string()
                     } else {
                         let params: Vec<String> = type_def
                             .params()
@@ -1876,24 +1894,23 @@ fn query_pragma(
                                 None => p.name.clone(),
                             })
                             .collect();
-                        format!("{}({})", type_def.name, params.join(", "))
+                        format!("{}({})", type_def.display_name(), params.join(", "))
                     };
                     program.emit_string8(display_name, base_reg);
                     program.emit_string8(type_def.base().to_string(), base_reg + 1);
                     let clauses = [
-                        type_def.encode(),
-                        type_def.coerce(),
-                        type_def.decode(),
-                        type_def.default_expr(),
+                        type_def.encode().map(ToString::to_string),
+                        type_def.coerce().map(ToString::to_string),
+                        type_def.default_expr().map(ToString::to_string),
                     ];
                     for (i, clause) in clauses.into_iter().enumerate() {
                         match clause {
-                            Some(expr) => program.emit_string8(expr.to_string(), base_reg + 2 + i),
+                            Some(text) => program.emit_string8(text, base_reg + 2 + i),
                             None => program.emit_null(base_reg + 2 + i, None),
                         }
                     }
                     if type_def.operators().is_empty() {
-                        program.emit_null(base_reg + 6, None);
+                        program.emit_null(base_reg + 5, None);
                     } else {
                         let ops: Vec<String> = type_def
                             .operators()
@@ -1903,9 +1920,9 @@ fn query_pragma(
                                 None => format!("'{}'", op.op),
                             })
                             .collect();
-                        program.emit_string8(ops.join(", "), base_reg + 6);
+                        program.emit_string8(ops.join(", "), base_reg + 5);
                     }
-                    program.emit_result_row(base_reg, 7);
+                    program.emit_result_row(base_reg, 6);
                 }
             }
 
@@ -1937,10 +1954,7 @@ fn find_index_by_name(
     namespace: NamespaceId,
     index_name: &str,
 ) -> Result<Option<Arc<Index>>> {
-    if let Some(index) = schema
-        .indexes(namespace)
-        .find(|idx| idx.name.eq_ignore_ascii_case(index_name))
-    {
+    if let Some(index) = schema.get_index_by_name(namespace, index_name) {
         return Ok(Some(index.clone()));
     }
     let Some(table) = index_name
@@ -1961,7 +1975,10 @@ fn without_rowid_primary_key_index(table: &BTreeTable) -> Result<Option<Index>> 
     let index = Index::automatic_from_primary_key(
         table,
         (
-            format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_1", table.name),
+            format!(
+                "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_1",
+                table.name.to_ascii_lowercase()
+            ),
             table.root_page,
         ),
         table.primary_key_columns.len(),
@@ -1987,7 +2004,7 @@ fn emit_index_column_cid_and_name(program: &mut ProgramBuilder, col: &IndexColum
 /// 0-based index of `column` within `primary_key_columns`, if present.
 fn column_pk_index(
     column: &crate::schema::Column,
-    primary_key_columns: &[(String, turso_parser::ast::SortOrder)],
+    primary_key_columns: &[(String, crate::ast::SortOrder)],
 ) -> Option<usize> {
     let name = column.name.as_deref()?;
     primary_key_columns
@@ -2000,7 +2017,7 @@ fn column_pk_index(
 fn emit_columns_for_table_info(
     program: &mut ProgramBuilder,
     columns: &[crate::schema::Column],
-    primary_key_columns: Option<&[(String, turso_parser::ast::SortOrder)]>,
+    primary_key_columns: Option<&[(String, crate::ast::SortOrder)]>,
     base_reg: usize,
     extended: bool,
 ) {
@@ -2042,34 +2059,7 @@ fn emit_columns_for_table_info(
         program.emit_string8(column.name.clone().unwrap_or_default(), base_reg + 1);
 
         // type
-        let mut declared_type = column.ty_str.clone();
-        let written_type = column.written_ty_str.as_deref().unwrap_or(&column.ty_str);
-        if !column.ty_params.is_empty()
-            && !matches!(
-                written_type.as_bytes().first(),
-                Some(b'"' | b'\'' | b'`' | b'[')
-            )
-        {
-            declared_type.push('(');
-            for (i, param) in column.ty_params.iter().enumerate() {
-                if i > 0 {
-                    declared_type.push(',');
-                }
-                match param.as_ref() {
-                    Expr::Unary(ast::UnaryOperator::Negative, inner) => {
-                        declared_type.push('-');
-                        declared_type.push_str(&inner.to_string());
-                    }
-                    Expr::Unary(ast::UnaryOperator::Positive, inner) => {
-                        declared_type.push('+');
-                        declared_type.push_str(&inner.to_string());
-                    }
-                    _ => declared_type.push_str(&param.to_string()),
-                }
-            }
-            declared_type.push(')');
-        }
-        program.emit_string8(declared_type, base_reg + 2);
+        program.emit_string8(column.declared_type(), base_reg + 2);
 
         // notnull
         program.emit_bool(

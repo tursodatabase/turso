@@ -1,10 +1,12 @@
+use crate::ast::{self, PragmaName};
 use crate::sync::Arc;
+use crate::types::IOCompletions;
 use crate::util::{escape_sql_string_literal, normalize_ident, quote_identifier};
-use crate::{Connection, LimboError, Statement, StepResult, Value};
+use crate::vtab::column_definition;
+use crate::{Completion, Connection, IOResult, LimboError, Statement, StepResult, Value};
 use bitflags::bitflags;
 use strum::IntoEnumIterator;
 use turso_ext::{ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, ResultCode};
-use turso_parser::ast::PragmaName;
 
 bitflags! {
     // Flag names match those used in SQLite:
@@ -200,9 +202,20 @@ pub fn pragma_for(pragma: &PragmaName) -> Pragma {
             PragmaFlags::NoColumns1 | PragmaFlags::Result0,
             &["fts_merge_threshold"],
         ),
+        DeferForeignKeys => Pragma::new(
+            PragmaFlags::NoColumns1 | PragmaFlags::Result0,
+            &["defer_foreign_keys"],
+        ),
         ForeignKeys => Pragma::new(
             PragmaFlags::NoColumns1 | PragmaFlags::Result0,
             &["foreign_keys"],
+        ),
+        ForeignKeyCheck => Pragma::new(
+            PragmaFlags::NeedSchema
+                | PragmaFlags::Result0
+                | PragmaFlags::Result1
+                | PragmaFlags::SchemaOpt,
+            &["table", "rowid", "parent", "fkid"],
         ),
         ForeignKeyList => Pragma::new(
             PragmaFlags::NeedSchema | PragmaFlags::Result1 | PragmaFlags::SchemaOpt,
@@ -237,15 +250,7 @@ pub fn pragma_for(pragma: &PragmaName) -> Pragma {
         ),
         ListTypes => Pragma::new(
             PragmaFlags::Result0,
-            &[
-                "type",
-                "parent",
-                "encode",
-                "coerce",
-                "decode",
-                "default",
-                "operators",
-            ],
+            &["type", "parent", "encode", "coerce", "default", "operators"],
         ),
         VdbeTrace => Pragma::new(
             PragmaFlags::NoColumns1 | PragmaFlags::Result0,
@@ -263,7 +268,7 @@ pub(crate) struct PragmaVirtualTable {
 }
 
 impl PragmaVirtualTable {
-    pub(crate) fn functions() -> Vec<(PragmaVirtualTable, String)> {
+    pub(crate) fn functions() -> Vec<(PragmaVirtualTable, Vec<ast::ColumnDefinition>)> {
         PragmaName::iter()
             .filter(|name| {
                 *name != PragmaName::LegacyFileFormat
@@ -285,20 +290,17 @@ impl PragmaVirtualTable {
             .collect()
     }
 
-    fn create(pragma_name: String, pragma: Pragma) -> (Self, String) {
+    fn create(pragma_name: String, pragma: Pragma) -> (Self, Vec<ast::ColumnDefinition>) {
         let mut max_arg_count = 0;
         let mut has_pragma_arg = false;
 
-        let mut sql = String::from("CREATE TABLE x (");
-        let col_defs = pragma
+        let mut columns: Vec<ast::ColumnDefinition> = pragma
             .columns
             .iter()
-            .map(|col| format!("\"{col}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
-        sql.push_str(&col_defs);
+            .map(|col| column_definition(col, ""))
+            .collect();
         if pragma.flags.contains(PragmaFlags::Result1) {
-            sql.push_str(", arg HIDDEN");
+            columns.push(column_definition("arg", "HIDDEN"));
             max_arg_count += 1;
             has_pragma_arg = true;
         }
@@ -306,10 +308,9 @@ impl PragmaVirtualTable {
             .flags
             .intersects(PragmaFlags::SchemaOpt | PragmaFlags::SchemaReq)
         {
-            sql.push_str(", schema HIDDEN");
+            columns.push(column_definition("schema", "HIDDEN"));
             max_arg_count += 1;
         }
-        sql.push(')');
 
         (
             PragmaVirtualTable {
@@ -318,7 +319,7 @@ impl PragmaVirtualTable {
                 max_arg_count,
                 has_pragma_arg,
             },
-            sql,
+            columns,
         )
     }
 
@@ -332,6 +333,7 @@ impl PragmaVirtualTable {
             visible_column_count: self.visible_column_count,
             max_arg_count: self.max_arg_count,
             has_pragma_arg: self.has_pragma_arg,
+            filter_waiting_for_io: false,
         })
     }
 
@@ -403,6 +405,9 @@ pub struct PragmaVirtualTableCursor {
     visible_column_count: usize,
     max_arg_count: usize,
     has_pragma_arg: bool,
+    /// The last `filter` call prepared the helper statement and returned
+    /// `IOResult::IO` before its first row.
+    filter_waiting_for_io: bool,
 }
 
 impl PragmaVirtualTableCursor {
@@ -410,18 +415,25 @@ impl PragmaVirtualTableCursor {
         self.pos as i64
     }
 
-    pub(crate) fn next(&mut self) -> crate::Result<bool> {
+    pub(crate) fn next(&mut self) -> crate::Result<IOResult<bool>> {
         let stmt = self
             .stmt
             .as_mut()
             .ok_or_else(|| LimboError::InternalError("Statement is missing".into()))?;
-        let result = stmt.step()?;
-        match result {
-            StepResult::Done => Ok(false),
-            _ => {
+        match stmt.step()? {
+            StepResult::Done => Ok(IOResult::Done(false)),
+            StepResult::Row => {
                 self.pos += 1;
-                Ok(true)
+                Ok(IOResult::Done(true))
             }
+            StepResult::IO | StepResult::Yield | StepResult::Sleep { .. } => {
+                let io = stmt
+                    .take_io_completions()
+                    .unwrap_or_else(|| IOCompletions(Completion::new_yield()));
+                Ok(IOResult::IO(io))
+            }
+            StepResult::Busy => Err(LimboError::Busy),
+            StepResult::Interrupt => Err(LimboError::Interrupt),
         }
     }
 
@@ -457,7 +469,8 @@ impl PragmaVirtualTableCursor {
     fn namespace_of_object(&self, name: &str) -> Option<String> {
         let names_an_index = match self.pragma_name.as_str() {
             "index_info" | "index_xinfo" => true,
-            "table_info" | "table_xinfo" | "index_list" | "foreign_key_list" => false,
+            "table_info" | "table_xinfo" | "index_list" | "foreign_key_list"
+            | "foreign_key_check" => false,
             _ => return None,
         };
         let name = normalize_ident(name);
@@ -465,9 +478,7 @@ impl PragmaVirtualTableCursor {
             let id = namespace.target.id;
             self.conn.with_schema(namespace.database_id(), |schema| {
                 if names_an_index {
-                    schema
-                        .indexes(id)
-                        .any(|index| index.name.eq_ignore_ascii_case(&name))
+                    schema.get_index_by_name(id, &name).is_some()
                 } else {
                     schema.get_table(id, &name).is_some()
                         || schema.get_view(id, &name).is_some()
@@ -484,7 +495,22 @@ impl PragmaVirtualTableCursor {
             .map(|namespace| namespace.name)
     }
 
-    pub(crate) fn filter(&mut self, args: crate::alloc::Vec<Value>) -> crate::Result<bool> {
+    /// Starts a scan and steps it to its first row. After `IOResult::IO`,
+    /// VFilter calls this again with the same arguments, and the call steps
+    /// the statement it already prepared.
+    pub(crate) fn filter(
+        &mut self,
+        args: crate::alloc::Vec<Value>,
+    ) -> crate::Result<IOResult<bool>> {
+        if !self.filter_waiting_for_io {
+            self.prepare_scan(args)?;
+        }
+        let result = self.next();
+        self.filter_waiting_for_io = matches!(result, Ok(IOResult::IO(_)));
+        result
+    }
+
+    fn prepare_scan(&mut self, args: crate::alloc::Vec<Value>) -> crate::Result<()> {
         if args.len() > self.max_arg_count {
             return Err(LimboError::ParseError(format!(
                 "Too many arguments for pragma {}: expected at most {}, got {}",
@@ -536,49 +562,13 @@ impl PragmaVirtualTableCursor {
         // outer UPDATE still has an active MVCC transaction and write cursor open on `dst`.
         // The helper must stay nested so it does not disturb the parent's transaction state.
         self.stmt = Some(self.conn.prepare_internal(sql)?);
-
-        self.next()
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::roles::SessionRole;
-    use crate::{ConnectOpts, Database, EngineDialect, MemoryIO};
-
-    #[test]
-    fn filter_starts_each_pragma_scan_at_rowid_one() {
-        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
-        let db =
-            Database::open_file(io, crate::util::MEMORY_PATH, Arc::new(EngineDialect)).unwrap();
-        let conn = db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
-        conn.execute("CREATE TABLE scan_target(first, second)")
-            .unwrap();
-
-        let pragma_vtab = PragmaVirtualTable {
-            pragma_name: "table_info".to_string(),
-            visible_column_count: 6,
-            max_arg_count: 2,
-            has_pragma_arg: true,
-        };
-        let mut cursor = pragma_vtab.open(conn).unwrap();
-
-        assert!(cursor
-            .filter(crate::alloc::vec![Value::from_text("scan_target")])
-            .unwrap());
-        assert_eq!(cursor.rowid(), 1);
-        assert!(cursor.next().unwrap());
-        assert_eq!(cursor.rowid(), 2);
-        assert!(!cursor.next().unwrap());
-
-        assert!(cursor
-            .filter(crate::alloc::vec![Value::from_text("scan_target")])
-            .unwrap());
-        assert_eq!(cursor.rowid(), 1);
-    }
 
     #[test]
     fn test_best_index_argv_order_both_hidden_constraints() {

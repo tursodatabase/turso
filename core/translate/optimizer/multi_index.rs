@@ -7,18 +7,18 @@
 //! top.
 
 use crate::alloc::{TryClone, TursoIteratorExt};
+use crate::ast;
 use crate::schema::{Index, Schema};
 use crate::stats::AnalyzeStats;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::expr_references_any_subquery;
 use crate::translate::optimizer::access_method::{
-    choose_best_btree_candidate, choose_best_in_seek_candidate, AccessMethod, AccessMethodParams,
-    BranchReadMode, ChosenInSeekCandidate,
+    choose_best_btree_candidate, choose_best_in_seek_candidate, has_in_seek_constraint,
+    AccessMethod, AccessMethodParams, BranchReadMode, ChosenBtreeCandidate, ChosenInSeekCandidate,
 };
 use crate::translate::optimizer::constraints::{
-    analyze_binary_term_for_index, can_use_partial_index, constraints_from_where_clause,
-    partial_index_predicate_terms, summarize_binary_term_for_index, Constraint, RangeConstraintRef,
-    TableConstraints,
+    analyze_binary_term_for_index, partial_index_predicate_terms, summarize_binary_term_for_index,
+    table_constraints_from_where_clause, Constraint, RangeConstraintRef, TableConstraints,
 };
 use crate::translate::optimizer::cost::{
     estimate_cost_for_scan_or_seek, estimate_rows_per_seek, rows_per_leaf_page_for_index,
@@ -32,9 +32,9 @@ use crate::translate::plan::{
 };
 use crate::translate::planner::{table_mask_from_expr, TableMask};
 use crate::Result;
+use std::cell::OnceCell;
 use std::sync::Arc;
-use turso_macros::turso_assert_eq;
-use turso_parser::ast;
+use turso_macros::{turso_assert_eq, turso_debug_assert};
 
 #[derive(Debug, Clone)]
 /// Parameters for a single branch of a multi-index scan.
@@ -81,6 +81,35 @@ struct AndBranchSummary {
     table_col_pos: Option<usize>,
     index: Option<Arc<Index>>,
 }
+
+/// The parts of the multi-index planning of a table that do not depend on the
+/// tables joined before it.
+///
+/// The join order search plans the access to a table once for each set of
+/// tables that can come before it. It keeps one `MultiIndexTableWork` for each
+/// table, so that it does these parts only once for each table.
+#[derive(Default)]
+pub(crate) struct MultiIndexTableWork<'a> {
+    /// The AND terms that an intersection scan of the table can use.
+    and_terms: OnceCell<Option<AndClauseDecomposition>>,
+    /// The OR terms that a union scan of the table can use.
+    or_terms: OnceCell<Vec<UnionTerm<'a>>>,
+}
+
+/// An OR term that a union scan of a table can use.
+struct UnionTerm<'a> {
+    where_term_idx: usize,
+    /// The position of the table in `TableReferences::joined_tables()`.
+    table_idx: usize,
+    disjuncts: Vec<&'a ast::Expr>,
+    /// For each disjunct, its branch-local terms and constraints, made the
+    /// first time that the disjunct is planned.
+    branches: Vec<OnceCell<UnionBranch>>,
+}
+
+/// The branch-local terms and constraints of one disjunct of a [UnionTerm].
+/// `None` if they cannot be made, or if they give no seek.
+type UnionBranch = Option<(Vec<WhereTerm>, TableConstraints)>;
 
 /// Internal branch representation while evaluating a candidate multi-index plan.
 struct MultiIdxBranch {
@@ -135,71 +164,6 @@ fn flatten_and_expr(expr: &ast::Expr) -> Vec<&ast::Expr> {
         }
         _ => vec![expr],
     }
-}
-
-/// Build temporary `WhereTerm`s from branch-local expressions and extract the
-/// constraints for exactly one target table.
-///
-/// This is narrower than `constraints_from_where_clause()`:
-/// - `exprs` are synthetic planner inputs, not the query's real top-level
-///   `WHERE` terms.
-/// - The returned `WhereTerm`s are only suitable for branch-local planning
-///   and constraint bookkeeping for `table_reference`; they must not be reused
-///   for global predicate consumption or join rewrites.
-///
-/// FIXME: stop synthesizing `WhereTerm`s here just to reuse
-/// `constraints_from_where_clause()`. Branch-local planning should have a
-/// direct constraint-extraction path that does not fabricate top-level planner
-/// terms.
-#[expect(clippy::too_many_arguments)]
-fn get_table_local_constraints_for_branch(
-    exprs: &[ast::Expr],
-    join_origin: Option<JoinOrigin>,
-    table_reference: &JoinedTable,
-    table_references: &TableReferences,
-    available_indexes: &AvailableIndexes,
-    subqueries: &[NonFromClauseSubquery],
-    schema: &Schema,
-    params: &CostModelParams,
-    resolver: &Resolver,
-) -> crate::Result<(Vec<WhereTerm>, TableConstraints)> {
-    let synthetic_where_terms = exprs
-        .iter()
-        .cloned()
-        .map(|expr| WhereTerm {
-            expr,
-            origin: join_origin.map_or(WhereTermOrigin::Where, WhereTermOrigin::Join),
-            consumed: false,
-        })
-        .collect::<Vec<_>>();
-    let table_constraints = constraints_from_where_clause(
-        &synthetic_where_terms,
-        table_references,
-        available_indexes,
-        subqueries,
-        schema,
-        params,
-        resolver,
-    )?
-    .into_iter()
-    .find(|constraints| constraints.table_id == table_reference.internal_id)
-    .expect("constraints_from_where_clause must return constraints for every joined table");
-    let mut table_constraints = table_constraints;
-    // Branch-local constraints originate from synthetic `WhereTerm`s, so copy
-    // out their constraining expressions while those temporary terms still
-    // exist.
-    for constraint in table_constraints.constraints.iter_mut() {
-        if constraint.constraining_expr.is_some() || constraint.operator.as_ast_operator().is_none()
-        {
-            continue;
-        }
-        constraint.constraining_expr = Some(constraint.get_constraining_expr(
-            &synthetic_where_terms,
-            Some(table_references),
-            None,
-        ));
-    }
-    Ok((synthetic_where_terms, table_constraints))
 }
 
 /// Estimate the cost of a multi-index union scan (OR-by-union optimization).
@@ -323,13 +287,19 @@ fn in_seek_source_from_expr(
     chosen: &ChosenInSeekCandidate,
 ) -> Option<InSeekSource> {
     match expr {
-        ast::Expr::InList { rhs, .. } => Some(InSeekSource::LiteralList {
+        ast::Expr::InList {
+            rhs,
+            lhs: _lhs,
+            not: _not,
+        } => Some(InSeekSource::LiteralList {
             values: rhs.iter().map(|e| *e.clone()).collect(),
             affinity: chosen.affinity,
         }),
         ast::Expr::SubqueryResult {
             query_type: ast::SubqueryType::In { cursor_id, .. },
-            ..
+            subquery_id: _subquery_id,
+            lhs: _lhs,
+            not_in: _not_in,
         } => Some(InSeekSource::Subquery {
             cursor_id: *cursor_id,
         }),
@@ -337,116 +307,7 @@ fn in_seek_source_from_expr(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn choose_multi_index_branch_access(
-    rhs_table: &JoinedTable,
-    table_constraints: &TableConstraints,
-    branch_terms: &[WhereTerm],
-    lhs_mask: &TableMask,
-    rhs_idx: usize,
-    schema: &Schema,
-    available_indexes: &AvailableIndexes,
-    table_references: &TableReferences,
-    base_row_count: RowCountEstimate,
-    analyze_stats: &AnalyzeStats,
-    params: &CostModelParams,
-) -> Result<Option<MultiIdxBranch>> {
-    let chosen_seek = choose_best_btree_candidate(
-        rhs_table,
-        table_constraints,
-        lhs_mask,
-        rhs_idx,
-        None,
-        schema,
-        available_indexes,
-        analyze_stats,
-        1.0,
-        base_row_count,
-        params,
-    )?;
-
-    let mut best_branch = chosen_seek
-        .as_ref()
-        .filter(|chosen| !chosen.constraint_refs.is_empty())
-        .map(|chosen| {
-            let index_info = index_info_for_branch(
-                chosen.index.as_deref(),
-                rhs_table,
-                BranchReadMode::RowIdOnly,
-                params.rows_per_table_page,
-            )
-            .expect("multi-index branches always have costable access");
-            let analyze_ctx = AnalyzeCtx {
-                rhs_table,
-                index: chosen.index.as_ref(),
-                stats: analyze_stats,
-            };
-            let branch_cost = estimate_cost_for_scan_or_seek(
-                Some(index_info),
-                &table_constraints.constraints,
-                &chosen.constraint_refs,
-                1.0,
-                base_row_count,
-                false,
-                params,
-                Some(&analyze_ctx),
-            );
-            MultiIdxBranch {
-                index: chosen.index.clone(),
-                access: MultiIdxBranchAccess::Seek {
-                    constraints: table_constraints.constraints.clone(),
-                    constraint_refs: chosen.constraint_refs.to_vec(),
-                },
-                cost: branch_cost,
-                estimated_rows: estimate_rows_per_seek(
-                    index_info,
-                    &table_constraints.constraints,
-                    &chosen.constraint_refs,
-                    base_row_count,
-                    Some(&analyze_ctx),
-                ),
-                union_prepost_filters: None,
-            }
-        });
-
-    let in_seek_threshold = best_branch
-        .as_ref()
-        .map(|branch| branch.cost)
-        .unwrap_or(Cost(f64::INFINITY));
-    if let Some(chosen_in_seek) = choose_best_in_seek_candidate(
-        rhs_table,
-        table_constraints,
-        lhs_mask,
-        branch_terms,
-        table_references,
-        1.0,
-        base_row_count,
-        params,
-        in_seek_threshold,
-        BranchReadMode::RowIdOnly,
-    )? {
-        let Some(source) = in_seek_source_from_expr(
-            &branch_terms[chosen_in_seek.constraint_idx].expr,
-            &chosen_in_seek,
-        ) else {
-            return Ok(None);
-        };
-        best_branch = Some(MultiIdxBranch {
-            index: chosen_in_seek.index,
-            access: MultiIdxBranchAccess::InSeek {
-                source,
-                constraint_idx: chosen_in_seek.constraint_idx,
-            },
-            cost: chosen_in_seek.cost,
-            estimated_rows: chosen_in_seek.estimated_rows_per_outer_row,
-            union_prepost_filters: None,
-        });
-    }
-
-    Ok(best_branch)
-}
-
-/// Residual output from [`partition_residual_multi_or_exprs`].
+/// Residual output from [`MultiIndexSearch::partition_residual_multi_or_exprs`].
 struct MultiOrResidualPrePostFilters {
     pre_filter_exprs: Vec<ast::Expr>,
     post_filter_exprs: Vec<ast::Expr>,
@@ -454,505 +315,505 @@ struct MultiOrResidualPrePostFilters {
     post_mask: TableMask,
 }
 
-/// Classify unconsumed branch conjuncts into pre-filters (outer-table-only,
-/// evaluated before the index seek) and post-filters (evaluated after the seek).
-///
-/// Returns `None` if any residual contains a subquery or has an unresolvable
-/// table mask—matching the old `residual_tables_mask` rejection.
-fn partition_residual_multi_or_exprs(
-    branch_terms: &[WhereTerm],
-    access: &MultiIdxBranchAccess,
-    index: Option<&Index>,
-    rhs_table: &JoinedTable,
-    lhs_mask: &TableMask,
-    table_references: &TableReferences,
-    subqueries: &[NonFromClauseSubquery],
-) -> Result<Option<MultiOrResidualPrePostFilters>> {
-    let mut consumed = vec![false; branch_terms.len()];
-    match access {
-        MultiIdxBranchAccess::Seek {
-            constraints,
-            constraint_refs,
-        } => {
-            for cref in constraint_refs.iter() {
-                for idx in [
-                    cref.eq.as_ref().map(|e| e.constraint_pos),
-                    cref.lower_bound,
-                    cref.upper_bound,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    consumed[constraints[idx].where_clause_pos.0] = true;
-                }
-            }
-        }
-        MultiIdxBranchAccess::InSeek { constraint_idx, .. } => consumed[*constraint_idx] = true,
-    }
-    if let Some(index) = index {
-        if index.where_clause.is_some() {
-            let Some(predicate_terms) =
-                partial_index_predicate_terms(index, rhs_table, branch_terms)
-            else {
-                return Ok(None);
-            };
-            for idx in predicate_terms {
-                consumed[idx] = true;
-            }
-        }
-    }
-
-    let mut pre_filter_exprs = Vec::new();
-    let mut post_filter_exprs = Vec::new();
-    let mut post_mask = TableMask::default();
-
-    for (idx, term) in branch_terms.iter().enumerate() {
-        if consumed[idx] {
-            continue;
-        }
-        let expr = &term.expr;
-        if expr_references_any_subquery(expr) {
-            return Ok(None);
-        }
-        let mask = table_mask_from_expr(expr, table_references, subqueries)?;
-        if lhs_mask.contains_all_set_bits_of(&mask) {
-            pre_filter_exprs.push(expr.clone());
-        } else {
-            post_mask.union_with(&mask)?;
-            post_filter_exprs.push(expr.clone());
-        }
-    }
-
-    Ok(Some(MultiOrResidualPrePostFilters {
-        pre_filter_exprs,
-        post_filter_exprs,
-        post_mask,
-    }))
+/// The inputs of the multi-index planning of one table, for one set of tables
+/// joined before it.
+pub(crate) struct MultiIndexSearch<'a, 'w> {
+    /// The table that the multi-index scan reads.
+    pub rhs_table: &'a JoinedTable,
+    /// The tables joined before `rhs_table`.
+    pub lhs_mask: &'a TableMask,
+    pub where_clause: &'w [WhereTerm],
+    pub table_references: &'a TableReferences,
+    pub available_indexes: &'a AvailableIndexes,
+    pub subqueries: &'a [NonFromClauseSubquery],
+    pub schema: &'a Schema,
+    pub analyze_stats: &'a AnalyzeStats,
+    pub params: &'a CostModelParams,
+    pub resolver: &'a Resolver<'a>,
+    pub input_cardinality: f64,
+    pub base_row_count: RowCountEstimate,
+    /// The parts of the planning that the join order search keeps for
+    /// `rhs_table`, or `None` to do them again.
+    pub work: Option<&'a MultiIndexTableWork<'w>>,
 }
 
-/// Estimate selectivity for a residual predicate that remains after a branch
-/// seek is chosen.
-///
-/// We keep this intentionally heuristic: recurse through boolean structure and,
-/// for leaf predicates, reuse normal constraint selectivity analysis when the
-/// expression can be recognized as a single-table constraint.
-#[allow(clippy::too_many_arguments)]
-fn estimate_residual_expr_selectivity(
-    expr: &ast::Expr,
-    rhs_table: &JoinedTable,
-    table_references: &TableReferences,
-    available_indexes: &AvailableIndexes,
-    subqueries: &[NonFromClauseSubquery],
-    schema: &Schema,
-    params: &CostModelParams,
-    resolver: &Resolver,
-) -> f64 {
-    let Ok(expr) = crate::translate::expr::unwrap_parens(expr) else {
-        return params.sel_other;
-    };
-
-    match expr {
-        ast::Expr::Binary(lhs, ast::Operator::And, rhs) => {
-            estimate_residual_expr_selectivity(
-                lhs,
-                rhs_table,
-                table_references,
-                available_indexes,
-                subqueries,
-                schema,
-                params,
-                resolver,
-            ) * estimate_residual_expr_selectivity(
-                rhs,
-                rhs_table,
-                table_references,
-                available_indexes,
-                subqueries,
-                schema,
-                params,
-                resolver,
-            )
-        }
-        ast::Expr::Binary(lhs, ast::Operator::Or, rhs) => {
-            let lhs_selectivity = estimate_residual_expr_selectivity(
-                lhs,
-                rhs_table,
-                table_references,
-                available_indexes,
-                subqueries,
-                schema,
-                params,
-                resolver,
-            );
-            let rhs_selectivity = estimate_residual_expr_selectivity(
-                rhs,
-                rhs_table,
-                table_references,
-                available_indexes,
-                subqueries,
-                schema,
-                params,
-                resolver,
-            );
-            1.0 - (1.0 - lhs_selectivity) * (1.0 - rhs_selectivity)
-        }
-        ast::Expr::Unary(ast::UnaryOperator::Not, inner) => {
-            1.0 - estimate_residual_expr_selectivity(
-                inner,
-                rhs_table,
-                table_references,
-                available_indexes,
-                subqueries,
-                schema,
-                params,
-                resolver,
-            )
-        }
-        _ => {
-            let Ok((_, table_constraints)) = get_table_local_constraints_for_branch(
-                &[expr.clone()],
-                None,
-                rhs_table,
-                table_references,
-                available_indexes,
-                subqueries,
-                schema,
-                params,
-                resolver,
-            ) else {
-                return params.sel_other;
-            };
-
-            table_constraints
-                .constraints
-                .iter()
-                .filter(|constraint| constraint.where_clause_pos.0 == 0)
-                .map(|constraint| constraint.selectivity)
-                // A single residual expression can sometimes yield multiple
-                // derived constraints (for example, self-comparisons). Use the
-                // strongest single estimate instead of multiplying duplicates.
-                .reduce(f64::min)
-                .unwrap_or(params.sel_other)
-        }
-    }
-    .clamp(0.0, 1.0)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn estimate_multi_or_residual_selectivity(
-    residual_exprs: &[ast::Expr],
-    rhs_table: &JoinedTable,
-    table_references: &TableReferences,
-    available_indexes: &AvailableIndexes,
-    subqueries: &[NonFromClauseSubquery],
-    schema: &Schema,
-    params: &CostModelParams,
-    resolver: &Resolver,
-) -> f64 {
-    residual_exprs
-        .iter()
-        .map(|expr| {
-            estimate_residual_expr_selectivity(
+impl<'w> MultiIndexSearch<'_, 'w> {
+    /// Build temporary `WhereTerm`s from branch-local expressions and extract the
+    /// constraints for exactly one target table.
+    ///
+    /// This is narrower than `constraints_from_where_clause()`:
+    /// - `exprs` are synthetic planner inputs, not the query's real top-level
+    ///   `WHERE` terms.
+    /// - The returned `WhereTerm`s are only suitable for branch-local planning
+    ///   and constraint bookkeeping for `rhs_table`; they must not be reused
+    ///   for global predicate consumption or join rewrites.
+    ///
+    /// FIXME: stop synthesizing `WhereTerm`s here just to reuse
+    /// `table_constraints_from_where_clause()`. Branch-local planning should have a
+    /// direct constraint-extraction path that does not fabricate top-level planner
+    /// terms.
+    fn get_table_local_constraints_for_branch(
+        &self,
+        exprs: &[ast::Expr],
+        join_origin: Option<JoinOrigin>,
+    ) -> crate::Result<(Vec<WhereTerm>, TableConstraints)> {
+        let synthetic_where_terms = exprs
+            .iter()
+            .cloned()
+            .map(|expr| WhereTerm {
                 expr,
-                rhs_table,
-                table_references,
-                available_indexes,
-                subqueries,
-                schema,
-                params,
-                resolver,
-            )
-        })
-        .product::<f64>()
-        .clamp(0.0, 1.0)
-}
-
-#[allow(clippy::too_many_arguments)]
-/// Evaluate a fully decomposed multi-index plan and return it if it beats the
-/// current best non-multi-index access cost.
-fn evaluate_multi_index_branches(
-    branches: Vec<MultiIdxBranch>,
-    set_op: SetOperation,
-    where_term_idx: usize,
-    rhs_table: &JoinedTable,
-    table_references: &TableReferences,
-    available_indexes: &AvailableIndexes,
-    subqueries: &[NonFromClauseSubquery],
-    schema: &Schema,
-    base_row_count: RowCountEstimate,
-    input_cardinality: f64,
-    params: &CostModelParams,
-    best_cost: Cost,
-    resolver: &Resolver,
-) -> Result<Option<AccessMethod>> {
-    let mut branch_costs = Vec::with_capacity(branches.len());
-    let mut branch_rows = Vec::with_capacity(branches.len());
-    let mut branch_params = Vec::with_capacity(branches.len());
-
-    for branch in branches {
-        let where_cost = branch
-            .union_prepost_filters
-            .as_ref()
-            .map(|filters| {
-                let pre_steps: usize = filters.pre_filter_exprs.iter().map(where_expr_steps).sum();
-                let post_steps: usize =
-                    filters.post_filter_exprs.iter().map(where_expr_steps).sum();
-                Cost(
-                    (pre_steps as f64 + branch.estimated_rows * post_steps as f64)
-                        * params.cpu_cost_per_where_step,
-                )
+                origin: join_origin.map_or(WhereTermOrigin::Where, WhereTermOrigin::Join),
+                consumed: false,
             })
-            .unwrap_or(Cost(0.0));
-        let post_filter_exprs = branch
-            .union_prepost_filters
-            .as_ref()
-            .map(|r| &r.post_filter_exprs);
-        let selectivity = if let Some(post_filter_exprs) = post_filter_exprs {
-            estimate_multi_or_residual_selectivity(
-                post_filter_exprs,
-                rhs_table,
-                table_references,
-                available_indexes,
-                subqueries,
-                schema,
-                params,
-                resolver,
-            )
-        } else {
-            1.0
-        };
-        let estimated_rows = branch.estimated_rows * selectivity;
-
-        let params_for_branch = MultiIndexBranchParams {
-            index: branch.index.clone(),
-            access: match branch.access {
-                MultiIdxBranchAccess::Seek {
-                    constraints,
-                    constraint_refs,
-                } => MultiIndexBranchAccessParams::Seek {
-                    constraints,
-                    constraint_refs,
-                },
-                MultiIdxBranchAccess::InSeek { source, .. } => {
-                    MultiIndexBranchAccessParams::InSeek { source }
-                }
-            },
-            estimated_rows,
-            residuals: branch.union_prepost_filters,
-        };
-
-        branch_costs.push(branch.cost + where_cost);
-        branch_rows.push(params_for_branch.estimated_rows);
-        branch_params.push(params_for_branch);
-    }
-
-    let (multi_index_cost, estimated_rows) = match &set_op {
-        SetOperation::Union => estimate_multi_index_scan_cost(
-            &branch_costs,
-            &branch_rows,
-            base_row_count,
-            input_cardinality,
-            params,
-        ),
-        SetOperation::Intersection { .. } => estimate_multi_index_intersection_cost(
-            &branch_costs,
-            &branch_rows,
-            base_row_count,
-            input_cardinality,
-            params,
-        ),
-    };
-
-    if multi_index_cost < best_cost {
-        let mut consumed_where_terms: BitSet<usize> = BitSet::default();
-        consumed_where_terms.set(where_term_idx)?;
-        if let SetOperation::Intersection {
-            additional_consumed_terms,
-        } = &set_op
-        {
-            for term_idx in additional_consumed_terms.iter() {
-                consumed_where_terms.set(term_idx)?;
-            }
-        }
-        for branch in &branch_params {
-            if let MultiIndexBranchAccessParams::Seek { constraints, .. } = &branch.access {
-                for constraint in constraints {
-                    let where_term_idx = constraint.where_clause_pos.0;
-                    consumed_where_terms.set(where_term_idx)?;
-                }
-            }
-        }
-        Ok(Some(AccessMethod {
-            cost: multi_index_cost,
-            estimated_rows_per_outer_row: estimated_rows,
-            consumed_where_terms,
-            params: AccessMethodParams::MultiIndexScan {
-                branches: branch_params,
-                where_term_idx,
-                set_op,
-            },
-        }))
-    } else {
-        Ok(None)
-    }
-}
-
-/// Whether a multi-index scan on `table` may be driven by `term`.
-///
-/// The scan *is* the term's evaluation: rows failing it are never visited, and
-/// the term is marked consumed so nothing checks it again. For a table that an
-/// outer join can null-extend (the right table of a LEFT/FULL JOIN, or any table
-/// on the left side of a RIGHT/FULL JOIN) that only holds for the join's
-/// own ON clause, which defines what counts as a match. Any other term must
-/// also reject the null-extended row the join emits when nothing matched, and
-/// that row is produced by jumping straight past the scan — so consuming such
-/// a term silently drops it.
-fn multi_index_can_consume_term(
-    table: &JoinedTable,
-    term: &WhereTerm,
-    table_references: &TableReferences,
-) -> bool {
-    !table_references.outer_join_may_null_extend(table.internal_id)
-        || term
-            .origin
-            .join_origin()
-            .is_some_and(|origin| origin.right_table() == table.internal_id)
-}
-
-#[allow(clippy::too_many_arguments)]
-/// Analyze top-level AND terms to determine whether they can be executed as an
-/// AND-by-intersection plan.
-///
-/// Returns `Some(...)` only when:
-/// 1. Multiple terms constrain the same table
-/// 2. Each term is individually indexable
-/// 3. No single composite index already covers multiple terms more directly
-/// 4. At least two distinct indexes participate in the final branch set
-fn analyze_and_terms_for_multi_index(
-    table_reference: &JoinedTable,
-    where_clause: &[WhereTerm],
-    available_indexes: &AvailableIndexes,
-    table_references: &TableReferences,
-    subqueries: &[NonFromClauseSubquery],
-    schema: &Schema,
-    params: &CostModelParams,
-    resolver: &Resolver,
-) -> Option<AndClauseDecomposition> {
-    let table_id = table_reference.internal_id;
-    let indexes = available_indexes.indexes_for_table(table_reference.internal_id);
-    let rowid_alias_column = table_reference
-        .columns()
-        .iter()
-        .position(|c| c.is_rowid_alias());
-
-    // Collect AND terms that:
-    // 1. Reference this table
-    // 2. Are simple binary comparisons
-    // 3. Can use an index
-    // 4. Are not already consumed
-    // 5. Are local constraints rather than cross-table join conditions
-    let mut candidate_branches: Vec<AndBranchSummary> = Vec::new();
-
-    for (where_term_idx, term) in where_clause.iter().enumerate() {
-        if term.consumed || matches!(&term.expr, ast::Expr::Binary(_, ast::Operator::Or, _)) {
-            continue;
-        }
-        if !multi_index_can_consume_term(table_reference, term, table_references) {
-            continue;
-        }
-
-        let Some(summary) = summarize_binary_term_for_index(
-            &term.expr,
-            table_id,
-            table_reference,
-            where_clause,
-            indexes,
-            rowid_alias_column,
-            table_references,
-            subqueries,
-            resolver,
-        ) else {
-            continue;
-        };
-
-        if !summary.lhs_mask.is_empty() {
-            continue;
-        }
-
-        candidate_branches.push(AndBranchSummary {
-            where_term_idx,
-            table_col_pos: summary.table_col_pos,
-            index: summary.best_index,
-        });
-    }
-
-    if candidate_branches.len() < 2 {
-        return None;
-    }
-
-    // If a composite index already covers multiple constrained columns, prefer
-    // that single lookup path over intersection.
-    if let Some(indexes) = indexes {
-        for index in indexes.iter().filter(|idx| idx.index_method.is_none()) {
-            // An unproven partial index cannot be the single-index alternative
-            // that suppresses intersection planning.
-            if index.where_clause.is_some()
-                && !can_use_partial_index(index, table_reference, where_clause)
+            .collect::<Vec<_>>();
+        let mut term_collations = vec![None; synthetic_where_terms.len()];
+        let mut table_constraints = table_constraints_from_where_clause(
+            self.rhs_table,
+            &synthetic_where_terms,
+            &mut term_collations,
+            self.table_references,
+            self.available_indexes,
+            self.subqueries,
+            self.schema,
+            self.params,
+            self.resolver,
+        )?;
+        // Branch-local constraints originate from synthetic `WhereTerm`s, so copy
+        // out their constraining expressions while those temporary terms still
+        // exist.
+        for constraint in table_constraints.constraints.iter_mut() {
+            if constraint.constraining_expr.is_some()
+                || constraint.operator.as_ast_operator().is_none()
             {
                 continue;
             }
-            let mut columns_covered = 0;
-            for (i, branch) in candidate_branches.iter().enumerate() {
-                let col_pos = branch.table_col_pos;
-                if let Some(col_pos) = col_pos {
-                    if let Some(idx_pos) = index.column_table_pos_to_index_pos(col_pos) {
-                        if idx_pos < index.columns.len() {
-                            let earlier_covered = candidate_branches[..i]
-                                .iter()
-                                .filter_map(|candidate| candidate.table_col_pos)
-                                .any(|c| {
-                                    index
-                                        .column_table_pos_to_index_pos(c)
-                                        .is_some_and(|p| p < idx_pos)
-                                });
-                            if idx_pos == 0 || earlier_covered {
-                                columns_covered += 1;
-                            }
-                        }
+            constraint.constraining_expr = Some(constraint.get_constraining_expr(
+                &synthetic_where_terms,
+                Some(self.table_references),
+                None,
+            ));
+        }
+        Ok((synthetic_where_terms, table_constraints))
+    }
+
+    fn choose_multi_index_branch_access(
+        &self,
+        table_constraints: &TableConstraints,
+        branch_terms: &[WhereTerm],
+        rhs_idx: usize,
+    ) -> Result<Option<MultiIdxBranch>> {
+        let Self {
+            rhs_table,
+            lhs_mask,
+            base_row_count,
+            params,
+            ..
+        } = *self;
+        let analyze_stats = self.analyze_stats;
+        turso_debug_assert!(branch_can_seek(table_constraints));
+        let mut chosen = ChosenBtreeCandidate::table_scan(base_row_count);
+        let chosen_seek = choose_best_btree_candidate(
+            rhs_table,
+            table_constraints,
+            lhs_mask,
+            rhs_idx,
+            None,
+            self.schema,
+            self.available_indexes,
+            analyze_stats,
+            1.0,
+            base_row_count,
+            params,
+            self.resolver,
+            &mut chosen,
+        )?
+        .then_some(&chosen);
+
+        let mut best_branch = chosen_seek
+            .filter(|chosen| !chosen.constraint_refs.is_empty())
+            .map(|chosen| {
+                let index_info = index_info_for_branch(
+                    chosen.index.as_deref(),
+                    rhs_table,
+                    BranchReadMode::RowIdOnly,
+                    params.rows_per_table_page,
+                )
+                .expect("multi-index branches always have costable access");
+                let analyze_ctx = AnalyzeCtx {
+                    rhs_table,
+                    index: chosen.index.as_ref(),
+                    stats: analyze_stats,
+                };
+                let branch_cost = estimate_cost_for_scan_or_seek(
+                    Some(index_info),
+                    &table_constraints.constraints,
+                    &chosen.constraint_refs,
+                    1.0,
+                    base_row_count,
+                    false,
+                    params,
+                    Some(&analyze_ctx),
+                );
+                MultiIdxBranch {
+                    index: chosen.index.clone(),
+                    access: MultiIdxBranchAccess::Seek {
+                        constraints: table_constraints.constraints.clone(),
+                        constraint_refs: chosen.constraint_refs.to_vec(),
+                    },
+                    cost: branch_cost,
+                    estimated_rows: estimate_rows_per_seek(
+                        index_info,
+                        &table_constraints.constraints,
+                        &chosen.constraint_refs,
+                        base_row_count,
+                        Some(&analyze_ctx),
+                    ),
+                    union_prepost_filters: None,
+                }
+            });
+
+        let in_seek_threshold = best_branch
+            .as_ref()
+            .map(|branch| branch.cost)
+            .unwrap_or(Cost(f64::INFINITY));
+        if let Some(chosen_in_seek) = choose_best_in_seek_candidate(
+            rhs_table,
+            table_constraints,
+            lhs_mask,
+            branch_terms,
+            self.table_references,
+            1.0,
+            base_row_count,
+            params,
+            in_seek_threshold,
+            BranchReadMode::RowIdOnly,
+        )? {
+            let Some(source) = in_seek_source_from_expr(
+                &branch_terms[chosen_in_seek.constraint_idx].expr,
+                &chosen_in_seek,
+            ) else {
+                return Ok(None);
+            };
+            best_branch = Some(MultiIdxBranch {
+                index: chosen_in_seek.index,
+                access: MultiIdxBranchAccess::InSeek {
+                    source,
+                    constraint_idx: chosen_in_seek.constraint_idx,
+                },
+                cost: chosen_in_seek.cost,
+                estimated_rows: chosen_in_seek.estimated_rows_per_outer_row,
+                union_prepost_filters: None,
+            });
+        }
+
+        Ok(best_branch)
+    }
+
+    /// Classify unconsumed branch conjuncts into pre-filters (outer-table-only,
+    /// evaluated before the index seek) and post-filters (evaluated after the seek).
+    ///
+    /// Returns `None` if any residual contains a subquery or has an unresolvable
+    /// table mask—matching the old `residual_tables_mask` rejection.
+    fn partition_residual_multi_or_exprs(
+        &self,
+        branch_terms: &[WhereTerm],
+        access: &MultiIdxBranchAccess,
+        index: Option<&Index>,
+    ) -> Result<Option<MultiOrResidualPrePostFilters>> {
+        let mut consumed = vec![false; branch_terms.len()];
+        match access {
+            MultiIdxBranchAccess::Seek {
+                constraints,
+                constraint_refs,
+            } => {
+                for cref in constraint_refs.iter() {
+                    for idx in [
+                        cref.eq.as_ref().map(|e| e.constraint_pos),
+                        cref.lower_bound,
+                        cref.upper_bound,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        consumed[constraints[idx].where_clause_pos.0] = true;
                     }
                 }
             }
-            if columns_covered >= 2 {
-                return None;
+            MultiIdxBranchAccess::InSeek { constraint_idx, .. } => consumed[*constraint_idx] = true,
+        }
+        if let Some(index) = index {
+            if index.where_clause.is_some() {
+                let Some(predicate_terms) =
+                    partial_index_predicate_terms(index, self.rhs_table, branch_terms)
+                else {
+                    return Ok(None);
+                };
+                for idx in predicate_terms {
+                    consumed[idx] = true;
+                }
             }
         }
-    }
 
-    // Keep only branches that use distinct named indexes. Rowid (`None`) may
-    // still appear more than once because it is not tied to a named index.
-    let mut selected_branches: Vec<AndBranchSummary> = Vec::new();
-    let mut seen_indexes: Vec<*const Index> = Vec::new();
-    for branch in candidate_branches {
-        if let Some(index) = branch.index.as_ref() {
-            let index_ptr = Arc::as_ptr(index);
-            if seen_indexes.contains(&index_ptr) {
+        let mut pre_filter_exprs = Vec::new();
+        let mut post_filter_exprs = Vec::new();
+        let mut post_mask = TableMask::default();
+
+        for (idx, term) in branch_terms.iter().enumerate() {
+            if consumed[idx] {
                 continue;
             }
-            seen_indexes.push(index_ptr);
+            let expr = &term.expr;
+            if expr_references_any_subquery(expr) {
+                return Ok(None);
+            }
+            let mask = table_mask_from_expr(expr, self.table_references, self.subqueries)?;
+            if self.lhs_mask.contains_all_set_bits_of(&mask) {
+                pre_filter_exprs.push(expr.clone());
+            } else {
+                post_mask.union_with(&mask)?;
+                post_filter_exprs.push(expr.clone());
+            }
         }
-        selected_branches.push(branch);
+
+        Ok(Some(MultiOrResidualPrePostFilters {
+            pre_filter_exprs,
+            post_filter_exprs,
+            post_mask,
+        }))
     }
 
-    if selected_branches.len() < 2 {
-        return None;
+    /// Estimate selectivity for a residual predicate that remains after a branch
+    /// seek is chosen.
+    ///
+    /// We keep this intentionally heuristic: recurse through boolean structure and,
+    /// for leaf predicates, reuse normal constraint selectivity analysis when the
+    /// expression can be recognized as a single-table constraint.
+    fn estimate_residual_expr_selectivity(&self, expr: &ast::Expr) -> f64 {
+        let params = self.params;
+        let Ok(expr) = crate::translate::expr::unwrap_parens(expr) else {
+            return params.sel_other;
+        };
+
+        match expr {
+            ast::Expr::Binary(lhs, ast::Operator::And, rhs) => {
+                self.estimate_residual_expr_selectivity(lhs)
+                    * self.estimate_residual_expr_selectivity(rhs)
+            }
+            ast::Expr::Binary(lhs, ast::Operator::Or, rhs) => {
+                let lhs_selectivity = self.estimate_residual_expr_selectivity(lhs);
+                let rhs_selectivity = self.estimate_residual_expr_selectivity(rhs);
+                1.0 - (1.0 - lhs_selectivity) * (1.0 - rhs_selectivity)
+            }
+            ast::Expr::Unary(ast::UnaryOperator::Not, inner) => {
+                1.0 - self.estimate_residual_expr_selectivity(inner)
+            }
+            _ => {
+                let Ok((_, table_constraints)) =
+                    self.get_table_local_constraints_for_branch(&[expr.clone()], None)
+                else {
+                    return params.sel_other;
+                };
+
+                table_constraints
+                    .constraints
+                    .iter()
+                    .filter(|constraint| constraint.where_clause_pos.0 == 0)
+                    .map(|constraint| constraint.selectivity)
+                    // A single residual expression can sometimes yield multiple
+                    // derived constraints (for example, self-comparisons). Use the
+                    // strongest single estimate instead of multiplying duplicates.
+                    .reduce(f64::min)
+                    .unwrap_or(params.sel_other)
+            }
+        }
+        .clamp(0.0, 1.0)
     }
 
-    let unique_branches = selected_branches
-        .into_iter()
-        .map(|branch| {
-            let analyzed = analyze_binary_term_for_index(
-                &where_clause[branch.where_term_idx].expr,
-                branch.where_term_idx,
+    fn estimate_multi_or_residual_selectivity(&self, residual_exprs: &[ast::Expr]) -> f64 {
+        residual_exprs
+            .iter()
+            .map(|expr| self.estimate_residual_expr_selectivity(expr))
+            .product::<f64>()
+            .clamp(0.0, 1.0)
+    }
+
+    /// Evaluate a fully decomposed multi-index plan and return it if it beats the
+    /// current best non-multi-index access cost.
+    fn evaluate_multi_index_branches(
+        &self,
+        branches: Vec<MultiIdxBranch>,
+        set_op: SetOperation,
+        where_term_idx: usize,
+        best_cost: Cost,
+    ) -> Result<Option<AccessMethod>> {
+        let params = self.params;
+        let mut branch_costs = Vec::with_capacity(branches.len());
+        let mut branch_rows = Vec::with_capacity(branches.len());
+        let mut branch_params = Vec::with_capacity(branches.len());
+
+        for branch in branches {
+            let where_cost = branch
+                .union_prepost_filters
+                .as_ref()
+                .map(|filters| {
+                    let pre_steps: usize =
+                        filters.pre_filter_exprs.iter().map(where_expr_steps).sum();
+                    let post_steps: usize =
+                        filters.post_filter_exprs.iter().map(where_expr_steps).sum();
+                    Cost(
+                        (pre_steps as f64 + branch.estimated_rows * post_steps as f64)
+                            * params.cpu_cost_per_where_step,
+                    )
+                })
+                .unwrap_or(Cost(0.0));
+            let post_filter_exprs = branch
+                .union_prepost_filters
+                .as_ref()
+                .map(|r| &r.post_filter_exprs);
+            let selectivity = if let Some(post_filter_exprs) = post_filter_exprs {
+                self.estimate_multi_or_residual_selectivity(post_filter_exprs)
+            } else {
+                1.0
+            };
+            let estimated_rows = branch.estimated_rows * selectivity;
+
+            let params_for_branch = MultiIndexBranchParams {
+                index: branch.index.clone(),
+                access: match branch.access {
+                    MultiIdxBranchAccess::Seek {
+                        constraints,
+                        constraint_refs,
+                    } => MultiIndexBranchAccessParams::Seek {
+                        constraints,
+                        constraint_refs,
+                    },
+                    MultiIdxBranchAccess::InSeek { source, .. } => {
+                        MultiIndexBranchAccessParams::InSeek { source }
+                    }
+                },
+                estimated_rows,
+                residuals: branch.union_prepost_filters,
+            };
+
+            branch_costs.push(branch.cost + where_cost);
+            branch_rows.push(params_for_branch.estimated_rows);
+            branch_params.push(params_for_branch);
+        }
+
+        let (multi_index_cost, estimated_rows) = match &set_op {
+            SetOperation::Union => estimate_multi_index_scan_cost(
+                &branch_costs,
+                &branch_rows,
+                self.base_row_count,
+                self.input_cardinality,
+                params,
+            ),
+            SetOperation::Intersection { .. } => estimate_multi_index_intersection_cost(
+                &branch_costs,
+                &branch_rows,
+                self.base_row_count,
+                self.input_cardinality,
+                params,
+            ),
+        };
+
+        if multi_index_cost < best_cost {
+            let mut consumed_where_terms: BitSet<usize> = BitSet::default();
+            consumed_where_terms.set(where_term_idx)?;
+            if let SetOperation::Intersection {
+                additional_consumed_terms,
+            } = &set_op
+            {
+                for term_idx in additional_consumed_terms.iter() {
+                    consumed_where_terms.set(term_idx)?;
+                }
+            }
+            for branch in &branch_params {
+                if let MultiIndexBranchAccessParams::Seek { constraints, .. } = &branch.access {
+                    for constraint in constraints {
+                        let where_term_idx = constraint.where_clause_pos.0;
+                        consumed_where_terms.set(where_term_idx)?;
+                    }
+                }
+            }
+            Ok(Some(AccessMethod {
+                cost: multi_index_cost,
+                estimated_rows_per_outer_row: estimated_rows,
+                consumed_where_terms,
+                params: AccessMethodParams::MultiIndexScan {
+                    branches: branch_params,
+                    where_term_idx,
+                    set_op,
+                },
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Whether a multi-index scan on `rhs_table` may be driven by `term`.
+    ///
+    /// The scan *is* the term's evaluation: rows failing it are never visited, and
+    /// the term is marked consumed so nothing checks it again. For a table that an
+    /// outer join can null-extend (the right table of a LEFT/FULL JOIN, or any table
+    /// on the left side of a RIGHT/FULL JOIN) that only holds for the join's
+    /// own ON clause, which defines what counts as a match. Any other term must
+    /// also reject the null-extended row the join emits when nothing matched, and
+    /// that row is produced by jumping straight past the scan — so consuming such
+    /// a term silently drops it.
+    fn multi_index_can_consume_term(&self, term: &WhereTerm) -> bool {
+        let table_id = self.rhs_table.internal_id;
+        !self.table_references.outer_join_may_null_extend(table_id)
+            || term
+                .origin
+                .join_origin()
+                .is_some_and(|origin| origin.right_table() == table_id)
+    }
+
+    /// Analyze top-level AND terms to determine whether they can be executed as an
+    /// AND-by-intersection plan.
+    ///
+    /// Returns `Some(...)` only when:
+    /// 1. Multiple terms constrain the same table
+    /// 2. Each term is individually indexable
+    /// 3. No single composite index already covers multiple terms more directly
+    /// 4. At least two distinct indexes participate in the final branch set
+    fn analyze_and_terms_for_multi_index(&self) -> Option<AndClauseDecomposition> {
+        let Self {
+            rhs_table: table_reference,
+            where_clause,
+            table_references,
+            subqueries,
+            resolver,
+            ..
+        } = *self;
+        let table_id = table_reference.internal_id;
+        let indexes = self
+            .available_indexes
+            .indexes_for_table(table_reference.internal_id);
+        let rowid_alias_column = table_reference
+            .columns()
+            .iter()
+            .position(|c| c.is_rowid_alias());
+
+        // Collect AND terms that:
+        // 1. Reference this table
+        // 2. Are simple binary comparisons
+        // 3. Can use an index
+        // 4. Are not already consumed
+        // 5. Are local constraints rather than cross-table join conditions
+        let mut candidate_branches: Vec<AndBranchSummary> = Vec::new();
+
+        for (where_term_idx, term) in where_clause.iter().enumerate() {
+            if term.consumed || matches!(&term.expr, ast::Expr::Binary(_, ast::Operator::Or, _)) {
+                continue;
+            }
+            if !self.multi_index_can_consume_term(term) {
+                continue;
+            }
+
+            let Some(summary) = summarize_binary_term_for_index(
+                &term.expr,
                 table_id,
                 table_reference,
                 where_clause,
@@ -960,302 +821,392 @@ fn analyze_and_terms_for_multi_index(
                 rowid_alias_column,
                 table_references,
                 subqueries,
-                schema,
-                params,
                 resolver,
-            )
-            .expect("multi-index prepass accepted a term that full analysis rejected");
+            ) else {
+                continue;
+            };
 
-            turso_assert_eq!(analyzed.constraint.table_col_pos, branch.table_col_pos);
+            candidate_branches.push(AndBranchSummary {
+                where_term_idx,
+                table_col_pos: summary.table_col_pos,
+                index: summary.best_index,
+            });
+        }
 
-            AndBranch {
-                where_term_idx: branch.where_term_idx,
-                constraint: analyzed.constraint,
-                index: analyzed.best_index,
-                constraint_refs: analyzed.constraint_refs,
+        if candidate_branches.len() < 2 {
+            return None;
+        }
+
+        // If a composite index already covers multiple constrained columns, prefer
+        // that single lookup path over intersection.
+        if let Some(indexes) = indexes {
+            for index in indexes.iter().filter(|idx| idx.index_method.is_none()) {
+                // An unproven partial index cannot be the single-index alternative
+                // that suppresses intersection planning.
+                if index.where_clause.is_some()
+                    && partial_index_predicate_terms(index, table_reference, where_clause).is_none()
+                {
+                    continue;
+                }
+                let mut columns_covered = 0;
+                for (i, branch) in candidate_branches.iter().enumerate() {
+                    let col_pos = branch.table_col_pos;
+                    if let Some(col_pos) = col_pos {
+                        if let Some(idx_pos) = index.column_table_pos_to_index_pos(col_pos) {
+                            if idx_pos < index.columns.len() {
+                                let earlier_covered = candidate_branches[..i]
+                                    .iter()
+                                    .filter_map(|candidate| candidate.table_col_pos)
+                                    .any(|c| {
+                                        index
+                                            .column_table_pos_to_index_pos(c)
+                                            .is_some_and(|p| p < idx_pos)
+                                    });
+                                if idx_pos == 0 || earlier_covered {
+                                    columns_covered += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if columns_covered >= 2 {
+                    return None;
+                }
             }
+        }
+
+        // Keep only branches that use distinct named indexes. Rowid (`None`) may
+        // still appear more than once because it is not tied to a named index.
+        let mut selected_branches: Vec<AndBranchSummary> = Vec::new();
+        let mut seen_indexes: Vec<*const Index> = Vec::new();
+        for branch in candidate_branches {
+            if let Some(index) = branch.index.as_ref() {
+                let index_ptr = Arc::as_ptr(index);
+                if seen_indexes.contains(&index_ptr) {
+                    continue;
+                }
+                seen_indexes.push(index_ptr);
+            }
+            selected_branches.push(branch);
+        }
+
+        if selected_branches.len() < 2 {
+            return None;
+        }
+
+        let unique_branches = selected_branches
+            .into_iter()
+            .map(|branch| {
+                let analyzed = analyze_binary_term_for_index(
+                    &where_clause[branch.where_term_idx].expr,
+                    branch.where_term_idx,
+                    table_id,
+                    table_reference,
+                    where_clause,
+                    indexes,
+                    rowid_alias_column,
+                    table_references,
+                    subqueries,
+                    self.schema,
+                    self.params,
+                    resolver,
+                )
+                .expect("multi-index prepass accepted a term that full analysis rejected");
+
+                turso_assert_eq!(analyzed.constraint.table_col_pos, branch.table_col_pos);
+
+                AndBranch {
+                    where_term_idx: branch.where_term_idx,
+                    constraint: analyzed.constraint,
+                    index: analyzed.best_index,
+                    constraint_refs: analyzed.constraint_refs,
+                }
+            })
+            .collect::<Vec<_>>();
+
+        Some(AndClauseDecomposition {
+            term_indices: unique_branches.iter().map(|b| b.where_term_idx).collect(),
+            branches: unique_branches,
         })
-        .collect::<Vec<_>>();
+    }
 
-    Some(AndClauseDecomposition {
-        term_indices: unique_branches.iter().map(|b| b.where_term_idx).collect(),
-        branches: unique_branches,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-/// Analyze OR clauses for OR-by-union optimization.
-///
-/// Returns a `MultiIndexScan` access method when every disjunct can be planned
-/// as an individual lookup branch and the combined cost beats the current best
-/// non-multi-index alternative.
-pub fn consider_multi_index_union(
-    rhs_table: &JoinedTable,
-    where_clause: &[WhereTerm],
-    available_indexes: &AvailableIndexes,
-    table_references: &TableReferences,
-    subqueries: &[NonFromClauseSubquery],
-    schema: &Schema,
-    input_cardinality: f64,
-    base_row_count: RowCountEstimate,
-    params: &CostModelParams,
-    best_cost: Cost,
-    lhs_mask: &TableMask,
-    analyze_stats: &AnalyzeStats,
-    resolver: &Resolver,
-) -> Result<Option<AccessMethod>> {
-    for (where_term_idx, term) in where_clause.iter().enumerate() {
-        if term.consumed {
-            continue;
-        }
-        let ast::Expr::Binary(_, ast::Operator::Or, _) = &term.expr else {
-            continue;
+    /// Analyze OR clauses for OR-by-union optimization.
+    ///
+    /// Returns a `MultiIndexScan` access method when every disjunct can be planned
+    /// as an individual lookup branch and the combined cost beats `best_cost`, the
+    /// cost of the best non-multi-index alternative.
+    pub fn consider_multi_index_union(&self, best_cost: Cost) -> Result<Option<AccessMethod>> {
+        let Self {
+            lhs_mask,
+            where_clause,
+            ..
+        } = *self;
+        let computed_or_terms;
+        let or_terms = match self.work {
+            Some(work) => work.or_terms.get_or_init(|| self.union_terms()),
+            None => {
+                computed_or_terms = self.union_terms();
+                &computed_or_terms
+            }
         };
-        if !multi_index_can_consume_term(rhs_table, term, table_references) {
-            continue;
+        for or_term in or_terms {
+            // The branch of a disjunct does not depend on the tables before this
+            // table. A disjunct without a branch makes the term unusable for each
+            // set of these tables, so the term is not planned again.
+            if or_term
+                .branches
+                .iter()
+                .any(|branch| matches!(branch.get(), Some(None)))
+            {
+                continue;
+            }
+            let term = &where_clause[or_term.where_term_idx];
+            let rhs_idx = or_term.table_idx;
+            let mut allowed_mask = lhs_mask.try_clone()?;
+            allowed_mask.set(rhs_idx)?;
+
+            // Each disjunct is replanned with branch-local `TableConstraints`, so
+            // compound conjuncts can reuse the same compound-seek analysis as
+            // ordinary btree access.
+            let branches = or_term
+                .disjuncts
+                .iter()
+                .zip(&or_term.branches)
+                .map(|(disjunct_expr, branch)| {
+                    let branch = branch.get_or_init(|| {
+                        self.union_branch_constraints(disjunct_expr, term)
+                            .filter(|(_, table_constraints)| branch_can_seek(table_constraints))
+                    });
+                    let Some((synthetic_where_terms, table_constraints)) = branch else {
+                        return Ok(None);
+                    };
+                    let Some(mut chosen) = self.choose_multi_index_branch_access(
+                        table_constraints,
+                        synthetic_where_terms,
+                        rhs_idx,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    // Partition residuals in a single pass: pre-filters reference
+                    // only outer (lhs) tables and can short-circuit the branch
+                    // before the index seek; post-filters reference the target
+                    // table and are evaluated after the seek.
+                    let Some(partitioned_pre_post) = self.partition_residual_multi_or_exprs(
+                        synthetic_where_terms,
+                        &chosen.access,
+                        chosen.index.as_deref(),
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    if !allowed_mask.contains_all_set_bits_of(&partitioned_pre_post.post_mask) {
+                        return Ok(None);
+                    }
+                    chosen.union_prepost_filters = Some(UnionBranchPrePostFilters {
+                        requires_table_cursor: partitioned_pre_post.post_mask.get(rhs_idx),
+                        pre_filter_exprs: partitioned_pre_post.pre_filter_exprs,
+                        post_filter_exprs: partitioned_pre_post.post_filter_exprs,
+                    });
+                    Ok(Some(chosen))
+                })
+                .collect::<Result<_>>()?;
+
+            let Some(branches) = branches else {
+                continue;
+            };
+
+            if let Some(access_method) = self.evaluate_multi_index_branches(
+                branches,
+                SetOperation::Union,
+                or_term.where_term_idx,
+                best_cost,
+            )? {
+                return Ok(Some(access_method));
+            }
         }
 
-        let disjuncts = flatten_or_expr(&term.expr);
-        if disjuncts.len() < 2 {
-            continue;
-        }
+        Ok(None)
+    }
 
-        let mut allowed_mask = lhs_mask.try_clone()?;
-        let Some(rhs_idx) = table_references
+    /// Find the OR terms of `where_clause` that a union scan of `rhs_table` can use.
+    fn union_terms(&self) -> Vec<UnionTerm<'w>> {
+        let rhs_table = self.rhs_table;
+        let Some(table_idx) = self
+            .table_references
             .joined_tables()
             .iter()
             .position(|t| t.internal_id == rhs_table.internal_id)
         else {
-            continue;
+            return Vec::new();
         };
-        allowed_mask.set(rhs_idx)?;
+        let mut or_terms = Vec::new();
+        for (where_term_idx, term) in self.where_clause.iter().enumerate() {
+            if term.consumed {
+                continue;
+            }
+            let ast::Expr::Binary(_, ast::Operator::Or, _) = &term.expr else {
+                continue;
+            };
+            if !self.multi_index_can_consume_term(term) {
+                continue;
+            }
 
-        // Each disjunct is replanned with branch-local `TableConstraints`, so
-        // compound conjuncts can reuse the same compound-seek analysis as
-        // ordinary btree access.
-        let branches = disjuncts
-            .into_iter()
-            .map(|disjunct_expr| {
-                let Ok(disjunct_expr) = crate::translate::expr::unwrap_parens(disjunct_expr) else {
-                    return Ok(None);
-                };
-                let conjuncts = flatten_and_expr(disjunct_expr)
-                    .into_iter()
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let Some((synthetic_where_terms, table_constraints)) =
-                    get_table_local_constraints_for_branch(
-                        &conjuncts,
-                        term.origin.join_origin(),
-                        rhs_table,
-                        table_references,
-                        available_indexes,
-                        subqueries,
-                        schema,
-                        params,
-                        resolver,
-                    )
-                    .ok()
-                else {
-                    return Ok(None);
-                };
-                let Some(mut chosen) = choose_multi_index_branch_access(
-                    rhs_table,
-                    &table_constraints,
-                    &synthetic_where_terms,
-                    lhs_mask,
-                    rhs_idx,
-                    schema,
-                    available_indexes,
-                    table_references,
-                    base_row_count,
-                    analyze_stats,
-                    params,
-                )?
-                else {
-                    return Ok(None);
-                };
-                // Partition residuals in a single pass: pre-filters reference
-                // only outer (lhs) tables and can short-circuit the branch
-                // before the index seek; post-filters reference the target
-                // table and are evaluated after the seek.
-                let Some(partitioned_pre_post) = partition_residual_multi_or_exprs(
-                    &synthetic_where_terms,
-                    &chosen.access,
-                    chosen.index.as_deref(),
-                    rhs_table,
-                    lhs_mask,
-                    table_references,
-                    subqueries,
-                )?
-                else {
-                    return Ok(None);
-                };
-                if !allowed_mask.contains_all_set_bits_of(&partitioned_pre_post.post_mask) {
-                    return Ok(None);
-                }
-                chosen.union_prepost_filters = Some(UnionBranchPrePostFilters {
-                    requires_table_cursor: partitioned_pre_post.post_mask.get(rhs_idx),
-                    pre_filter_exprs: partitioned_pre_post.pre_filter_exprs,
-                    post_filter_exprs: partitioned_pre_post.post_filter_exprs,
-                });
-                Ok(Some(chosen))
-            })
-            .collect::<Result<_>>()?;
-
-        let Some(branches) = branches else {
-            continue;
-        };
-
-        if let Some(access_method) = evaluate_multi_index_branches(
-            branches,
-            SetOperation::Union,
-            where_term_idx,
-            rhs_table,
-            table_references,
-            available_indexes,
-            subqueries,
-            schema,
-            base_row_count,
-            input_cardinality,
-            params,
-            best_cost,
-            resolver,
-        )? {
-            return Ok(Some(access_method));
+            let disjuncts = flatten_or_expr(&term.expr);
+            if disjuncts.len() < 2 {
+                continue;
+            }
+            or_terms.push(UnionTerm {
+                where_term_idx,
+                table_idx,
+                branches: disjuncts.iter().map(|_| OnceCell::new()).collect(),
+                disjuncts,
+            });
         }
+        or_terms
     }
 
-    Ok(None)
+    /// Make the branch-local terms and constraints of one disjunct of the OR term
+    /// `term`. Return `None` if the disjunct cannot be planned as a branch.
+    fn union_branch_constraints(
+        &self,
+        disjunct_expr: &ast::Expr,
+        term: &WhereTerm,
+    ) -> Option<(Vec<WhereTerm>, TableConstraints)> {
+        let disjunct_expr = crate::translate::expr::unwrap_parens(disjunct_expr).ok()?;
+        let conjuncts = flatten_and_expr(disjunct_expr)
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        self.get_table_local_constraints_for_branch(&conjuncts, term.origin.join_origin())
+            .ok()
+    }
+
+    /// Analyze top-level AND terms for AND-by-intersection optimization.
+    ///
+    /// This is more restrictive than OR-by-union because every branch must be a
+    /// local term on the current table, and the final plan only survives if it
+    /// beats `best_cost`, the cost of the best ordinary access path.
+    pub fn consider_multi_index_intersection(
+        &self,
+        best_cost: Cost,
+    ) -> Result<Option<AccessMethod>> {
+        let Self {
+            rhs_table,
+            lhs_mask,
+            base_row_count,
+            params,
+            ..
+        } = *self;
+        let analyze_stats = self.analyze_stats;
+        let analyze = || self.analyze_and_terms_for_multi_index();
+        let computed_decomposition;
+        let decomposition = match self.work {
+            Some(work) => work.and_terms.get_or_init(analyze),
+            None => {
+                computed_decomposition = analyze();
+                &computed_decomposition
+            }
+        };
+        let Some(decomposition) = decomposition else {
+            return Ok(None);
+        };
+
+        if decomposition.branches.len() < 2 {
+            return Ok(None);
+        }
+
+        let all_usable = decomposition
+            .branches
+            .iter()
+            .all(|b| lhs_mask.contains_all_set_bits_of(&b.constraint.lhs_mask));
+        if !all_usable {
+            return Ok(None);
+        }
+
+        let branches: Vec<_> = decomposition
+            .branches
+            .iter()
+            .map(|b| {
+                let constraints = vec![b.constraint.clone()];
+                let index_info = index_info_for_branch(
+                    b.index.as_deref(),
+                    rhs_table,
+                    BranchReadMode::RowIdOnly,
+                    params.rows_per_table_page,
+                )
+                .expect("intersection branches always have costable access");
+                let analyze_ctx = AnalyzeCtx {
+                    rhs_table,
+                    index: b.index.as_ref(),
+                    stats: analyze_stats,
+                };
+                MultiIdxBranch {
+                    index: b.index.clone(),
+                    access: MultiIdxBranchAccess::Seek {
+                        constraints: constraints.clone(),
+                        constraint_refs: b.constraint_refs.clone(),
+                    },
+                    cost: estimate_cost_for_scan_or_seek(
+                        Some(index_info),
+                        &constraints,
+                        &b.constraint_refs,
+                        1.0,
+                        base_row_count,
+                        false,
+                        params,
+                        Some(&analyze_ctx),
+                    ),
+                    estimated_rows: estimate_rows_per_seek(
+                        index_info,
+                        &constraints,
+                        &b.constraint_refs,
+                        base_row_count,
+                        Some(&analyze_ctx),
+                    ),
+                    union_prepost_filters: None,
+                }
+            })
+            .collect();
+
+        let where_term_idx = decomposition.term_indices[0];
+        let additional_consumed_terms: BitSet = decomposition
+            .term_indices
+            .iter()
+            .skip(1)
+            .copied()
+            .try_collect()?;
+
+        self.evaluate_multi_index_branches(
+            branches,
+            SetOperation::Intersection {
+                additional_consumed_terms,
+            },
+            where_term_idx,
+            best_cost,
+        )
+    }
 }
 
-/// Analyze top-level AND terms for AND-by-intersection optimization.
-///
-/// This is more restrictive than OR-by-union because every branch must be a
-/// local term on the current table, and the final plan only survives if it
-/// beats the best ordinary access path.
-#[expect(clippy::too_many_arguments)]
-pub fn consider_multi_index_intersection(
-    rhs_table: &JoinedTable,
-    where_clause: &[WhereTerm],
-    available_indexes: &AvailableIndexes,
-    table_references: &TableReferences,
-    subqueries: &[NonFromClauseSubquery],
-    schema: &Schema,
-    input_cardinality: f64,
-    base_row_count: RowCountEstimate,
-    params: &CostModelParams,
-    best_cost: Cost,
-    lhs_mask: &TableMask,
-    analyze_stats: &AnalyzeStats,
-    resolver: &Resolver,
-) -> Result<Option<AccessMethod>> {
-    let Some(decomposition) = analyze_and_terms_for_multi_index(
-        rhs_table,
-        where_clause,
-        available_indexes,
-        table_references,
-        subqueries,
-        schema,
-        params,
-        resolver,
-    ) else {
-        return Ok(None);
-    };
-
-    if decomposition.branches.len() < 2 {
-        return Ok(None);
-    }
-
-    let all_usable = decomposition
-        .branches
+/// Whether `table_constraints` can drive a branch. A branch needs an index
+/// seek or an IN seek. Without a constraint that an index can use, and without
+/// an IN constraint, it has neither.
+fn branch_can_seek(table_constraints: &TableConstraints) -> bool {
+    table_constraints
+        .candidates
         .iter()
-        .all(|b| lhs_mask.contains_all_set_bits_of(&b.constraint.lhs_mask));
-    if !all_usable {
-        return Ok(None);
-    }
-
-    let branches: Vec<_> = decomposition
-        .branches
-        .iter()
-        .map(|b| {
-            let constraints = vec![b.constraint.clone()];
-            let index_info = index_info_for_branch(
-                b.index.as_deref(),
-                rhs_table,
-                BranchReadMode::RowIdOnly,
-                params.rows_per_table_page,
-            )
-            .expect("intersection branches always have costable access");
-            let analyze_ctx = AnalyzeCtx {
-                rhs_table,
-                index: b.index.as_ref(),
-                stats: analyze_stats,
-            };
-            MultiIdxBranch {
-                index: b.index.clone(),
-                access: MultiIdxBranchAccess::Seek {
-                    constraints: constraints.clone(),
-                    constraint_refs: b.constraint_refs.clone(),
-                },
-                cost: estimate_cost_for_scan_or_seek(
-                    Some(index_info),
-                    &constraints,
-                    &b.constraint_refs,
-                    1.0,
-                    base_row_count,
-                    false,
-                    params,
-                    Some(&analyze_ctx),
-                ),
-                estimated_rows: estimate_rows_per_seek(
-                    index_info,
-                    &constraints,
-                    &b.constraint_refs,
-                    base_row_count,
-                    Some(&analyze_ctx),
-                ),
-                union_prepost_filters: None,
-            }
-        })
-        .collect();
-
-    let where_term_idx = decomposition.term_indices[0];
-    let additional_consumed_terms: BitSet = decomposition
-        .term_indices
-        .iter()
-        .skip(1)
-        .copied()
-        .try_collect()?;
-
-    evaluate_multi_index_branches(
-        branches,
-        SetOperation::Intersection {
-            additional_consumed_terms,
-        },
-        where_term_idx,
-        rhs_table,
-        table_references,
-        available_indexes,
-        subqueries,
-        schema,
-        base_row_count,
-        input_cardinality,
-        params,
-        best_cost,
-        resolver,
-    )
+        .any(|candidate| !candidate.refs.is_empty())
+        || has_in_seek_constraint(table_constraints)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        consider_multi_index_intersection, consider_multi_index_union, AnalyzeStats,
-        MultiIndexBranchParams,
-    };
+    use super::{AnalyzeStats, MultiIndexBranchParams, MultiIndexSearch};
     use crate::alloc::TursoIteratorExt;
     use crate::alloc::TursoSliceExt;
+    use crate::ast::{self, Expr, Operator, TableInternalId};
     use crate::namespace::NamespaceRef;
+    use crate::schema::ident::Ident;
     use crate::translate::emitter::Resolver;
     use crate::{
         schema::{
@@ -1279,7 +1230,6 @@ mod tests {
         MAIN_DB_ID,
     };
     use std::{collections::VecDeque, sync::Arc};
-    use turso_parser::ast::{self, Expr, Operator, TableInternalId};
 
     struct TestColumn {
         name: String,
@@ -1333,7 +1283,7 @@ mod tests {
         join_info: Option<JoinInfo>,
         internal_id: TableInternalId,
     ) -> JoinedTable {
-        let name = table.name.clone();
+        let name = table.name.to_ascii_lowercase();
         let table = Table::BTree(table);
         JoinedTable {
             op: Operation::default_scan_for(&table),
@@ -1437,9 +1387,10 @@ mod tests {
             &joined_tables,
             "item",
             VecDeque::from([Arc::new(Index {
-                name: "idx_item_id".to_string(),
+                name: Ident::new("idx_item_id".to_string()),
                 table_name: "item".to_string(),
                 where_clause: None,
+                prefilter: None,
                 columns: IndexColumn::new_many(vec!["id"]),
                 unique: false,
                 ephemeral: false,
@@ -1448,6 +1399,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             })]),
         );
 
@@ -1537,21 +1489,22 @@ mod tests {
         let base_row_count = RowCountEstimate::hardcoded_fallback(&DEFAULT_PARAMS);
         let lhs_mask: TableMask = [LINK].into_iter().try_collect().unwrap();
 
-        let access_method = consider_multi_index_union(
-            &table_references.joined_tables()[ITEM],
-            &where_clause,
-            &available_indexes,
-            &table_references,
-            &[],
-            &empty_schema(),
-            1.0,
+        let access_method = MultiIndexSearch {
+            rhs_table: &table_references.joined_tables()[ITEM],
+            lhs_mask: &lhs_mask,
+            where_clause: &where_clause,
+            table_references: &table_references,
+            available_indexes: &available_indexes,
+            subqueries: &[],
+            schema: &empty_schema(),
+            analyze_stats: &AnalyzeStats::default(),
+            params: &DEFAULT_PARAMS,
+            resolver: &Resolver::empty_for_tests(),
+            input_cardinality: 1.0,
             base_row_count,
-            &DEFAULT_PARAMS,
-            Cost(f64::INFINITY),
-            &lhs_mask,
-            &AnalyzeStats::default(),
-            &Resolver::empty_for_tests(),
-        )
+            work: None,
+        }
+        .consider_multi_index_union(Cost(f64::INFINITY))
         .unwrap();
 
         assert!(
@@ -1583,9 +1536,10 @@ mod tests {
             &joined_tables,
             "item",
             VecDeque::from([Arc::new(Index {
-                name: "idx_item_a".to_string(),
+                name: Ident::new("idx_item_a".to_string()),
                 table_name: "item".to_string(),
                 where_clause: None,
+                prefilter: None,
                 columns: crate::alloc::vec![IndexColumn::new(
                     "a",
                     1,
@@ -1598,6 +1552,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             })]),
         );
 
@@ -1625,21 +1580,22 @@ mod tests {
         let table_references = TableReferences::new(joined_tables, vec![]);
         let base_row_count = RowCountEstimate::hardcoded_fallback(&DEFAULT_PARAMS);
 
-        let access_method = consider_multi_index_intersection(
-            &table_references.joined_tables()[0],
-            &where_clause,
-            &available_indexes,
-            &table_references,
-            &[],
-            &empty_schema(),
-            1.0,
+        let access_method = MultiIndexSearch {
+            rhs_table: &table_references.joined_tables()[0],
+            lhs_mask: &TableMask::default(),
+            where_clause: &where_clause,
+            table_references: &table_references,
+            available_indexes: &available_indexes,
+            subqueries: &[],
+            schema: &empty_schema(),
+            analyze_stats: &AnalyzeStats::default(),
+            params: &DEFAULT_PARAMS,
+            resolver: &Resolver::empty_for_tests(),
+            input_cardinality: 1.0,
             base_row_count,
-            &DEFAULT_PARAMS,
-            Cost(f64::INFINITY),
-            &TableMask::default(),
-            &AnalyzeStats::default(),
-            &Resolver::empty_for_tests(),
-        )
+            work: None,
+        }
+        .consider_multi_index_intersection(Cost(f64::INFINITY))
         .unwrap()
         .expect("rowid and secondary-index terms should be eligible for intersection");
 
@@ -1698,9 +1654,10 @@ mod tests {
             &joined_tables,
             "item",
             VecDeque::from([Arc::new(Index {
-                name: "idx_item_id_kind".to_string(),
+                name: Ident::new("idx_item_id_kind".to_string()),
                 table_name: "item".to_string(),
                 where_clause: None,
+                prefilter: None,
                 columns: IndexColumn::new_many(vec!["id", "kind"]),
                 unique: false,
                 ephemeral: false,
@@ -1709,6 +1666,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             })]),
         );
 
@@ -1801,21 +1759,22 @@ mod tests {
         let lhs_mask = [LINK].into_iter().try_collect().unwrap();
         let base_row_count = RowCountEstimate::hardcoded_fallback(&DEFAULT_PARAMS);
 
-        let access_method = consider_multi_index_union(
-            &table_references.joined_tables()[ITEM],
-            &where_clause,
-            &available_indexes,
-            &table_references,
-            &[],
-            &empty_schema(),
-            1.0,
+        let access_method = MultiIndexSearch {
+            rhs_table: &table_references.joined_tables()[ITEM],
+            lhs_mask: &lhs_mask,
+            where_clause: &where_clause,
+            table_references: &table_references,
+            available_indexes: &available_indexes,
+            subqueries: &[],
+            schema: &empty_schema(),
+            analyze_stats: &AnalyzeStats::default(),
+            params: &DEFAULT_PARAMS,
+            resolver: &Resolver::empty_for_tests(),
+            input_cardinality: 1.0,
             base_row_count,
-            &DEFAULT_PARAMS,
-            Cost(f64::INFINITY),
-            &lhs_mask,
-            &AnalyzeStats::default(),
-            &Resolver::empty_for_tests(),
-        )
+            work: None,
+        }
+        .consider_multi_index_union(Cost(f64::INFINITY))
         .unwrap()
         .expect("compound OR branches should produce a multi-index union");
 
@@ -1882,9 +1841,10 @@ mod tests {
             &joined_tables,
             "item",
             VecDeque::from([Arc::new(Index {
-                name: "idx_item_id".to_string(),
+                name: Ident::new("idx_item_id".to_string()),
                 table_name: "item".to_string(),
                 where_clause: None,
+                prefilter: None,
                 columns: IndexColumn::new_many(vec!["id"]),
                 unique: false,
                 ephemeral: false,
@@ -1893,6 +1853,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             })]),
         );
 
@@ -1941,39 +1902,41 @@ mod tests {
         let lhs_mask = [LINK].into_iter().try_collect().unwrap();
         let base_row_count = RowCountEstimate::hardcoded_fallback(&DEFAULT_PARAMS);
 
-        let without_residual = consider_multi_index_union(
-            &table_references.joined_tables()[ITEM],
-            &make_join_expr(None),
-            &available_indexes,
-            &table_references,
-            &[],
-            &empty_schema(),
-            1.0,
+        let without_residual = MultiIndexSearch {
+            rhs_table: &table_references.joined_tables()[ITEM],
+            lhs_mask: &lhs_mask,
+            where_clause: &make_join_expr(None),
+            table_references: &table_references,
+            available_indexes: &available_indexes,
+            subqueries: &[],
+            schema: &empty_schema(),
+            analyze_stats: &AnalyzeStats::default(),
+            params: &DEFAULT_PARAMS,
+            resolver: &Resolver::empty_for_tests(),
+            input_cardinality: 1.0,
             base_row_count,
-            &DEFAULT_PARAMS,
-            Cost(f64::INFINITY),
-            &lhs_mask,
-            &AnalyzeStats::default(),
-            &Resolver::empty_for_tests(),
-        )
+            work: None,
+        }
+        .consider_multi_index_union(Cost(f64::INFINITY))
         .unwrap()
         .expect("plain OR branches should produce a multi-index union");
 
-        let with_residual = consider_multi_index_union(
-            &table_references.joined_tables()[ITEM],
-            &make_join_expr(Some("7")),
-            &available_indexes,
-            &table_references,
-            &[],
-            &empty_schema(),
-            1.0,
+        let with_residual = MultiIndexSearch {
+            rhs_table: &table_references.joined_tables()[ITEM],
+            lhs_mask: &lhs_mask,
+            where_clause: &make_join_expr(Some("7")),
+            table_references: &table_references,
+            available_indexes: &available_indexes,
+            subqueries: &[],
+            schema: &empty_schema(),
+            analyze_stats: &AnalyzeStats::default(),
+            params: &DEFAULT_PARAMS,
+            resolver: &Resolver::empty_for_tests(),
+            input_cardinality: 1.0,
             base_row_count,
-            &DEFAULT_PARAMS,
-            Cost(f64::INFINITY),
-            &lhs_mask,
-            &AnalyzeStats::default(),
-            &Resolver::empty_for_tests(),
-        )
+            work: None,
+        }
+        .consider_multi_index_union(Cost(f64::INFINITY))
         .unwrap()
         .expect("residual-filtered OR branches should still produce a multi-index union");
 

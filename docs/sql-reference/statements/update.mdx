@@ -34,6 +34,8 @@ The optional `OR` clause specifies how to handle constraint violations during th
 | `IGNORE` | Skip the row that caused the constraint violation and continue processing remaining rows. |
 | `REPLACE` | Delete the conflicting row before updating the current row. If a NOT NULL constraint fails and there is no DEFAULT value, the statement behaves as `ABORT`. |
 
+Conflict algorithms do not apply to foreign key violations. If a statement leaves a violation of an immediate foreign key, it fails with `FOREIGN KEY constraint failed` and its changes are undone. In autocommit mode, a violation of a deferred foreign key has the same result. Thus `FAIL` does not keep the changes of a statement that leaves one of these violations.
+
 ```sql
 UPDATE OR IGNORE employees
 SET department = 'Engineering'
@@ -57,6 +59,28 @@ UPDATE products
 SET (price, updated_at) = (price * 1.10, datetime('now'));
 ```
 
+### DEFAULT Keyword in SET
+
+<Info>
+**Turso extension** -- This feature follows the SQL standard (SQL:2016) but is not supported by SQLite. It is the same extension as [`DEFAULT` in INSERT VALUES](/docs/sql-reference/statements/insert#default-keyword-in-values).
+</Info>
+
+The `DEFAULT` keyword can be used in place of the whole expression of an assignment. It sets the column to its default value as defined in the CREATE TABLE statement, or to NULL if no default is defined. It works in the single-column form and for a column in a parenthesized column list, and also in the `DO UPDATE SET` clause of an `ON CONFLICT` upsert.
+
+```sql
+CREATE TABLE tasks (
+  id INTEGER PRIMARY KEY,
+  status TEXT DEFAULT 'pending',
+  priority INTEGER DEFAULT 0
+);
+
+UPDATE tasks SET status = DEFAULT WHERE id = 1;
+
+UPDATE tasks SET (status, priority) = (DEFAULT, 5) WHERE id = 2;
+```
+
+`DEFAULT` is only accepted as the whole expression. An expression that contains it, such as `priority = DEFAULT + 1`, produces an error.
+
 ### FROM Clause
 
 The `FROM` clause allows the `UPDATE` to reference other tables. Columns from the joined tables can be used in `SET` expressions and the `WHERE` clause. This is useful for updating a table based on matching rows from another table.
@@ -71,6 +95,8 @@ WHERE inventory.product_id = order_items.product_id
 
 When the target table also appears in the `FROM` clause, it refers to a second instance of that table that can be used for self-joins.
 
+As in SQLite, an aggregate function in a `SET` expression of an `UPDATE ... FROM` aggregates over all the joined rows. This includes an aggregate in a subquery that names only columns of the target or of the `FROM` tables, such as `(SELECT max(u.v))`. The join then gives one row, so the statement updates at most one target row. Without `FROM`, such an aggregate is an error. The PostgreSQL frontend refuses an aggregate in `SET` also with `FROM`, as PostgreSQL does.
+
 ### WHERE Clause
 
 The `WHERE` clause restricts which rows are updated. Only rows where the expression evaluates to true are modified. If the `WHERE` clause is omitted, every row in the table is updated.
@@ -79,6 +105,8 @@ The `WHERE` clause restricts which rows are updated. Only rows where the express
 
 The `RETURNING` clause causes the `UPDATE` statement to return the new values of each modified row. The result columns can be expressions referencing the updated column values.
 
+If the table has an alias, `RETURNING` names the table by its table name, as in SQLite: after `UPDATE t AS x SET ...`, `RETURNING t.a` works and `RETURNING x.a` fails. The PostgreSQL frontend names the table by its alias, as PostgreSQL does: `RETURNING x.a` works and `RETURNING t.a` fails.
+
 ```sql
 UPDATE accounts
 SET balance = balance - 100
@@ -86,6 +114,8 @@ WHERE account_id = 42
 RETURNING account_id, balance;
 -- Returns: 42|900
 ```
+
+An `UPDATE` of a virtual table cannot have a `RETURNING` clause. It fails with `UPDATE RETURNING is not available on virtual tables`, as in SQLite.
 
 <Info>
 `ORDER BY` and `LIMIT` clauses are not supported on `UPDATE` statements. This matches default SQLite builds, which only accept them when compiled with `SQLITE_ENABLE_UPDATE_DELETE_LIMIT`. To update a bounded number of rows in a specific order, select the target rows with a subquery:

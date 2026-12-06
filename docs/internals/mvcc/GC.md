@@ -30,7 +30,6 @@ incremental GC, and Finalize sweeps.
    - Truncate: tombstone / `btree_resident` / `ckpt_max` guards (#7638).
 3. **Sole current** (`end` unpacks as `None`, chain length 1) — `clear()` the
    chain when:
-   - `drop_current_if_in_btree` is true (every live path),
    - the version is stamped and reachable by every reader mark
      (`materialized_for_readers`),
    - Truncate also requires `b ≤ ckpt_max`,
@@ -81,8 +80,8 @@ clock while holding a chain lock. Passive publish takes the clock then
 1. **Incremental** (`gc_incremental` on commit): bounded table + index sweeps.
 2. **Checkpoint write-set** (`gc_checkpointed_*`): stamp then GC keys this
    checkpoint wrote.
-3. **Finalize**: Truncate uses `drop_unused_row_versions_and_slots`; Passive
-   uses `drop_unused_row_versions_unlink_empty_at(gc_floor_reader_mark())`.
+3. **Finalize**: `drop_unused_row_versions_unlink_empty_at`. Truncate passes
+   `WalPos::STAGED`; Passive passes `gc_floor_reader_mark()`.
 
 ## Dual cursor / write buffer
 
@@ -117,5 +116,5 @@ db-file reader might still need the SkipMap copy.
 | File | Contents |
 |------|----------|
 | `core/mvcc/database/mod.rs` | `sample_gc_lwm`, `gc_chain_now`, `gc_version_chain`, `stamp_chain_materialized`, incremental + Finalize sweeps |
-| `core/mvcc/database/checkpoint_state_machine.rs` | `written_*`, stamp sites, `gc_checkpointed_*`, `gc_floor_reader_mark` |
+| `core/mvcc/database/checkpoint.rs` | `written_*`, stamp sites, `gc_checkpointed_*`, `gc_floor_reader_mark` |
 | `core/mvcc/database/tests.rs` | Rule 2/3 unit tests, Passive transfer / unique-miss regressions |

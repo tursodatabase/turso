@@ -1,5 +1,6 @@
 use super::{
-    BackendError, DatabaseFileHandle, DatabaseInstance, QueryResult, SqlBackend, parse_list_output,
+    BackendError, DatabaseFileHandle, DatabaseInstance, QueryResult, SqlBackend,
+    check_process_crash, parse_list_output,
 };
 use crate::backends::DefaultDatabaseResolver;
 use crate::parser::ast::{Backend, Capability, DatabaseConfig, DatabaseLocation};
@@ -16,7 +17,6 @@ use tokio::time::timeout;
 
 const TURSO_CLI_EXPERIMENTAL_FLAGS: &[&str] = &[
     "--experimental-views",
-    "--experimental-custom-types",
     "--experimental-attach",
     "--experimental-index-method",
     "--experimental-vacuum",
@@ -99,7 +99,9 @@ impl SqlBackend for CliBackend {
     }
 
     fn capabilities(&self) -> HashSet<Capability> {
-        Capability::all_set()
+        let mut capabilities = Capability::all_set();
+        capabilities.remove(&Capability::CustomTypes);
+        capabilities
     }
 
     fn is_sqlite(&self) -> bool {
@@ -224,10 +226,12 @@ impl CliDatabaseInstance {
     }
 
     fn normalize_sqlite_dot_command_output(dot_command: &str, stdout: &str) -> Vec<Vec<String>> {
+        // The command can have arguments, such as `.schema foo`.
+        let command = dot_command.split_whitespace().next().unwrap_or_default();
         stdout
             .lines()
             .filter(|line| !line.is_empty())
-            .map(|line| match dot_command {
+            .map(|line| match command {
                 ".tables" => vec![Self::collapse_repeated_spaces(line)],
                 ".schema" => vec![Self::normalize_sqlite_schema_line(line)],
                 _ => vec![line.to_string()],
@@ -321,6 +325,7 @@ impl CliDatabaseInstance {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let exit_success = output.status.success();
+        check_process_crash(output.status, &stderr)?;
 
         // Detect errors from output text
         let has_stderr_error =

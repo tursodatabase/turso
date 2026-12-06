@@ -1,3 +1,4 @@
+import array
 import logging
 import os
 import sqlite3
@@ -1336,6 +1337,61 @@ def test_blob_data(provider):
 
 
 @pytest.mark.parametrize("provider", ["sqlite3", "turso"])
+def test_binary_constructor(provider):
+    module = turso if provider == "turso" else sqlite3
+    conn = connect(provider, ":memory:")
+    cursor = conn.cursor()
+    cursor.execute("CREATE TABLE test (id INTEGER, data BLOB)")
+
+    blob_data = b"\x00\x01\x02\x03\x04"
+    binary = module.Binary(blob_data)
+    assert isinstance(binary, memoryview)
+    cursor.execute("INSERT INTO test VALUES (?, ?)", (1, binary))
+
+    cursor.execute("SELECT data FROM test")
+    row = cursor.fetchone()
+    assert row[0] == blob_data
+
+    conn.close()
+
+
+@pytest.mark.parametrize("provider", ["sqlite3", "turso"])
+def test_bytearray_and_memoryview_blob_parameters(provider):
+    conn = connect(provider, ":memory:")
+    cursor = conn.cursor()
+    cursor.execute("CREATE TABLE test (id INTEGER, data BLOB)")
+
+    blob_data = b"\x00\x01\x02\x03\x04"
+    cursor.execute("INSERT INTO test VALUES (?, ?)", (1, bytearray(blob_data)))
+    cursor.execute("INSERT INTO test VALUES (?, ?)", (2, memoryview(blob_data)))
+    cursor.execute("INSERT INTO test VALUES (?, ?)", (3, memoryview(blob_data)[1:4]))
+
+    cursor.execute("SELECT data, typeof(data) FROM test ORDER BY id")
+    assert cursor.fetchall() == [
+        (blob_data, "blob"),
+        (blob_data, "blob"),
+        (b"\x01\x02\x03", "blob"),
+    ]
+
+    conn.close()
+
+
+@pytest.mark.parametrize("provider", ["sqlite3", "turso"])
+def test_array_blob_parameter(provider):
+    conn = connect(provider, ":memory:")
+    cursor = conn.cursor()
+    cursor.execute("CREATE TABLE test (data BLOB)")
+
+    values = array.array("i", [1, 2, 3])
+    cursor.execute("INSERT INTO test VALUES (?)", (values,))
+
+    cursor.execute("SELECT data, typeof(data) FROM test")
+    assert cursor.fetchall() == [(values.tobytes(), "blob")]
+
+    conn.close()
+
+
+@pytest.mark.parametrize("provider", ["sqlite3", "turso"])
 def test_limit_offset(provider):
     conn = connect(provider, ":memory:")
     cursor = conn.cursor()
@@ -2547,4 +2603,17 @@ def test_batch_rejects_invalid_mode_and_statements():
         conn.batch(["SELECT 1", 42])
     with pytest.raises(turso.ProgrammingError, match="one statement at a time"):
         conn.batch(["SELECT 1; SELECT 2"])
+    conn.close()
+
+
+@pytest.mark.parametrize("provider", ["sqlite3", "turso"])
+def test_datatype_mismatch_raises_integrity_error(provider):
+    # CPython's sqlite3 raises IntegrityError for SQLITE_MISMATCH.
+    conn = connect(provider, ":memory:")
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INT)")
+    conn.execute("INSERT INTO t VALUES (1, 1)")
+    with pytest.raises(Exception) as excinfo:
+        conn.execute("UPDATE t SET id = NULL")
+    assert type(excinfo.value).__name__ == "IntegrityError"
+    assert "datatype mismatch" in str(excinfo.value)
     conn.close()

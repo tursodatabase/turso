@@ -24,18 +24,22 @@
 //! completion (or before an in-statement view read), or inside the CREATE
 //! MATERIALIZED VIEW statement for initial population.
 
+use crate::alloc::StatementAllocationSite;
+use crate::ast;
 use crate::namespace::NamespaceRef;
 use rustc_hash::FxHashMap;
-use turso_parser::ast;
 
 use crate::incremental::dag;
-use crate::schema::Schema;
+use crate::namespace::NamespaceId;
+use crate::namespace::Qualifiers;
+use crate::schema::{BTreeTable, Index, Schema};
 use crate::security::roles::RoleId;
 use crate::sync::Arc;
 use crate::translate::emitter::Resolver;
+use crate::translate::{build_program, new_program_builder};
 use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts};
 use crate::vdbe::{PreparedProgram, Program};
-use crate::{Connection, LimboError, QueryMode, Result};
+use crate::{Connection, LimboError, QueryMode, Result, SymbolTable};
 
 mod stream;
 
@@ -145,7 +149,7 @@ pub(crate) fn compile_maintenance_program(
         input,
     };
     if let Some(prepared) = connection.maintenance_program_cache.get(&key, connection) {
-        return Ok(prepared.bind(connection.clone()));
+        return Ok(Program::from_prepared(prepared));
     }
     let plan = build_plan_for_connection(view_name, select, schema, connection)?;
     let program = compile_maintenance_plan(
@@ -172,16 +176,20 @@ fn compile_maintenance_plan(
     schema: &Schema,
     connection: &Arc<Connection>,
 ) -> Result<Program> {
-    let mut program = ProgramBuilder::new_for_subprogram(
-        QueryMode::Normal,
-        None,
-        ProgramBuilderOpts {
-            num_cursors: 13,
-            approx_num_insns: 128 + 64 * num_view_columns,
-            approx_num_labels: 48,
-        },
-        connection.mvcc_enabled(),
-    );
+    let mut program =
+        new_program_builder(connection, StatementAllocationSite::ProgramBuilder, || {
+            ProgramBuilder::new_for_subprogram(
+                QueryMode::Normal,
+                None,
+                ProgramBuilderOpts {
+                    num_cursors: 13,
+                    approx_num_insns: 128 + 64 * num_view_columns,
+                    approx_num_labels: 48,
+                },
+                connection.mvcc_enabled(),
+                0,
+            )
+        })?;
     program.prologue();
     emit_plan_to_sink(
         &mut program,
@@ -196,8 +204,9 @@ fn compile_maintenance_plan(
         connection,
     )?;
     program.epilogue(schema);
-    program.build(
-        connection.clone(),
+    build_program(
+        program,
+        connection,
         false,
         "materialized view DAG maintenance",
     )
@@ -246,19 +255,7 @@ fn build_plan_for_connection(
 ) -> Result<MaintenancePlan> {
     let syms = connection.syms.read();
     let qualifiers = connection.qualifiers(schema);
-    let resolver = Resolver::new(
-        schema,
-        connection.database_schemas(),
-        &connection.temp.database,
-        connection.attached_databases(),
-        &qualifiers,
-        &syms,
-        connection.experimental_custom_types_enabled(),
-        connection.get_dqs_dml().into(),
-        Arc::new(crate::dialect::EngineDialect),
-        None,
-        RoleId::SUPERUSER,
-    );
+    let resolver = maintenance_resolver(schema, connection, &qualifiers, &syms);
     // Re-planning for maintenance must resolve the view's unqualified table
     // names the same way CREATE did: within the view's own database, never
     // through a TEMP table that happens to share a source table's name
@@ -289,24 +286,26 @@ fn emit_plan_nodes(
 ) -> Result<NodeOutput> {
     let dag = plan.dag();
     let operator_states = plan.operator_states();
+    let syms = connection.syms.read();
+    let qualifiers = connection.qualifiers(schema);
+    // Each operator gets its own resolver, so its expression cache starts empty.
+    let new_resolver = || maintenance_resolver(schema, connection, &qualifiers, &syms);
     let mut outputs: Vec<Option<NodeOutput>> = vec![None; dag.nodes.len()];
     for node_id in 0..dag.nodes.len() {
         let operator_state = operator_states.for_node(node_id)?;
         let output_contract = &operator_state.output;
+        // The delta stream of input `upstream_id` of a node of kind `kind`.
+        let input_stream = |program: &mut ProgramBuilder, kind: &str, upstream_id| {
+            let upstream = compiled_input(&outputs, kind, node_id, upstream_id)?;
+            materialize_node_output(program, view_name, upstream_id, upstream, input)
+        };
         let output = match &dag.nodes[node_id] {
             dag::OpNode::Scan { .. } => scan_node_output(dag, node_id, output_contract, schema)?,
             dag::OpNode::Filter {
                 input: upstream,
                 predicate,
             } => {
-                let upstream_id = *upstream;
-                let upstream = outputs[upstream_id].as_ref().ok_or_else(|| {
-                    LimboError::InternalError(format!(
-                        "filter DAG node {node_id} input {upstream} was not compiled"
-                    ))
-                })?;
-                let upstream =
-                    materialize_node_output(program, view_name, upstream_id, upstream, input)?;
+                let upstream = input_stream(program, "filter", *upstream)?;
                 emit_filter(
                     program,
                     view_name,
@@ -314,27 +313,14 @@ fn emit_plan_nodes(
                     &upstream,
                     output_contract,
                     predicate,
-                    schema,
-                    connection,
+                    &mut new_resolver(),
                 )?
             }
             dag::OpNode::Project {
                 input: upstream,
                 projections,
             } => {
-                let upstream_id = *upstream;
-                let upstream_output = outputs[upstream_id].as_ref().ok_or_else(|| {
-                    LimboError::InternalError(format!(
-                        "project DAG node {node_id} input {upstream} was not compiled"
-                    ))
-                })?;
-                let upstream = materialize_node_output(
-                    program,
-                    view_name,
-                    upstream_id,
-                    upstream_output,
-                    input,
-                )?;
+                let upstream = input_stream(program, "project", *upstream)?;
                 emit_project(
                     program,
                     view_name,
@@ -342,37 +328,20 @@ fn emit_plan_nodes(
                     &upstream,
                     projections,
                     output_contract,
-                    schema,
-                    connection,
+                    &mut new_resolver(),
                 )?
             }
             dag::OpNode::Alias {
                 input: upstream, ..
             } => {
-                let upstream_id = *upstream;
-                let upstream_output = outputs[upstream_id].as_ref().ok_or_else(|| {
-                    LimboError::InternalError(format!(
-                        "alias DAG node {node_id} input {upstream} was not compiled"
-                    ))
-                })?;
-                let upstream = materialize_node_output(
-                    program,
-                    view_name,
-                    upstream_id,
-                    upstream_output,
-                    input,
-                )?;
+                let upstream = input_stream(program, "alias", *upstream)?;
                 emit_alias(program, view_name, node_id, &upstream, output_contract)?
             }
             dag::OpNode::Join { inputs, on, kind } => {
-                let declared_input = |input_id: dag::NodeId| {
-                    outputs[input_id].as_ref().ok_or_else(|| {
-                        LimboError::InternalError(format!(
-                            "join DAG node {node_id} input {input_id} was not compiled"
-                        ))
-                    })
-                };
-                let declared_inputs = [declared_input(inputs[0])?, declared_input(inputs[1])?];
+                let declared_inputs = [
+                    compiled_input(&outputs, "join", node_id, inputs[0])?,
+                    compiled_input(&outputs, "join", node_id, inputs[1])?,
+                ];
                 let contract = JoinContract::from_outputs(declared_inputs, on)?;
                 match kind {
                     dag::JoinKind::Inner => emit_inner_join(
@@ -382,8 +351,7 @@ fn emit_plan_nodes(
                         output_contract,
                         &contract,
                         input,
-                        schema,
-                        connection,
+                        &mut new_resolver(),
                     )?,
                     dag::JoinKind::Semi | dag::JoinKind::Anti => emit_semi_or_anti_join(
                         program,
@@ -395,7 +363,7 @@ fn emit_plan_nodes(
                         input,
                         operator_state,
                         schema,
-                        connection,
+                        &mut new_resolver(),
                     )?,
                 }
             }
@@ -404,19 +372,7 @@ fn emit_plan_nodes(
                 before,
                 ..
             } => {
-                let upstream_id = *upstream;
-                let upstream_output = outputs[upstream_id].as_ref().ok_or_else(|| {
-                    LimboError::InternalError(format!(
-                        "pad DAG node {node_id} input {upstream} was not compiled"
-                    ))
-                })?;
-                let upstream = materialize_node_output(
-                    program,
-                    view_name,
-                    upstream_id,
-                    upstream_output,
-                    input,
-                )?;
+                let upstream = input_stream(program, "pad", *upstream)?;
                 emit_pad(
                     program,
                     view_name,
@@ -435,18 +391,7 @@ fn emit_plan_nodes(
             } => {
                 let mut channels = Vec::with_capacity(set_inputs.len());
                 for upstream_id in set_inputs {
-                    let upstream = outputs[*upstream_id].as_ref().ok_or_else(|| {
-                        LimboError::InternalError(format!(
-                            "set-op DAG node {node_id} input {upstream_id} was not compiled"
-                        ))
-                    })?;
-                    channels.push(materialize_node_output(
-                        program,
-                        view_name,
-                        *upstream_id,
-                        upstream,
-                        input,
-                    )?);
+                    channels.push(input_stream(program, "set-op", *upstream_id)?);
                 }
                 emit_set_op(
                     program,
@@ -470,14 +415,7 @@ fn emit_plan_nodes(
                 scalar,
                 ..
             } => {
-                let upstream_id = *upstream;
-                let upstream = outputs[upstream_id].as_ref().ok_or_else(|| {
-                    LimboError::InternalError(format!(
-                        "aggregate DAG node {node_id} input {upstream} was not compiled"
-                    ))
-                })?;
-                let upstream =
-                    materialize_node_output(program, view_name, upstream_id, upstream, input)?;
+                let upstream = input_stream(program, "aggregate", *upstream)?;
                 emit_group_aggregate(
                     program,
                     view_name,
@@ -492,7 +430,7 @@ fn emit_plan_nodes(
                     output_contract,
                     operator_state,
                     schema,
-                    connection,
+                    &mut new_resolver(),
                 )?
             }
         };
@@ -514,6 +452,73 @@ fn emit_plan_nodes(
             dag.root
         ))
     })
+}
+
+/// The output of input `upstream_id` of DAG node `node_id`, a node of kind
+/// `kind`. Inputs have smaller ids than the node, so the loop of
+/// [`emit_plan_nodes`] has compiled them already.
+fn compiled_input<'o>(
+    outputs: &'o [Option<NodeOutput>],
+    kind: &str,
+    node_id: dag::NodeId,
+    upstream_id: dag::NodeId,
+) -> Result<&'o NodeOutput> {
+    outputs[upstream_id].as_ref().ok_or_else(|| {
+        LimboError::InternalError(format!(
+            "{kind} DAG node {node_id} input {upstream_id} was not compiled"
+        ))
+    })
+}
+
+/// The hidden table `table_name` of view `view_name` and its index. `kind`
+/// names the table in the errors, such as "state table".
+fn operator_table_and_index(
+    schema: &Schema,
+    kind: &str,
+    table_name: &str,
+    view_name: &str,
+) -> Result<(Arc<BTreeTable>, Arc<Index>)> {
+    let table = schema
+        .get_btree_table(NamespaceId::ROOT, table_name)
+        .ok_or_else(|| {
+            LimboError::InternalError(format!(
+                "{kind} {table_name} of materialized view {view_name} not found"
+            ))
+        })?;
+    let index = schema
+        .get_indices(NamespaceId::ROOT, table_name)
+        .next()
+        .cloned()
+        .ok_or_else(|| {
+            LimboError::InternalError(format!(
+                "{kind} {table_name} of materialized view {view_name} has no index"
+            ))
+        })?;
+    Ok((table, index))
+}
+
+/// A resolver for the expressions of a maintenance program: the connection's
+/// catalog, the internal dialect, and the rights of the superuser.
+fn maintenance_resolver<'a>(
+    schema: &'a Schema,
+    connection: &'a Connection,
+    qualifiers: &'a Qualifiers,
+    syms: &'a SymbolTable,
+) -> Resolver<'a> {
+    Resolver::new(
+        schema,
+        connection.database_schemas(),
+        &connection.temp.database,
+        connection.attached_databases(),
+        qualifiers,
+        syms,
+        connection.experimental_custom_types_enabled(),
+        connection.get_dqs_dml().into(),
+        connection.dialect().get_internal_dialect(),
+        None,
+        RoleId::SUPERUSER,
+        crate::statement::StatementOrigin::InternalHelper,
+    )
 }
 
 fn emit_plan_to_sink(

@@ -33,6 +33,7 @@ typedef enum
     TURSO_NOTADB = 132,
     TURSO_CORRUPT = 133,
     TURSO_IOERR = 134,
+    TURSO_MISMATCH = 135,
 } turso_status_code_t;
 
 // enumeration of value types supported by the database

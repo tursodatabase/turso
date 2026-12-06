@@ -1,0 +1,108 @@
+@database :temp:
+
+# LIKE with a literal pattern and an ESCAPE that is not constant. The escape
+# must be read for each row, not once before the loop opens its cursors or
+# before the subquery runs.
+
+setup schema {
+    CREATE TABLE t(s TEXT, p TEXT, e TEXT);
+    CREATE TABLE u(id INTEGER PRIMARY KEY, s TEXT);
+    CREATE TABLE c(esc TEXT);
+    INSERT INTO t VALUES('a','a','#');
+    INSERT INTO u VALUES(1,'a%'),(2,'ax'),(3,'b');
+    INSERT INTO c VALUES('#');
+}
+
+@setup schema
+test like-literal-pattern-column-escape-select {
+    SELECT s LIKE 'a' ESCAPE e FROM t;
+}
+expect {
+    1
+}
+
+@setup schema
+test like-literal-pattern-column-escape-where {
+    SELECT s FROM t WHERE s LIKE 'a' ESCAPE e;
+}
+expect {
+    a
+}
+
+@setup schema
+test like-literal-pattern-column-escape-update {
+    UPDATE t SET p = s LIKE 'a' ESCAPE e;
+    SELECT p FROM t;
+}
+expect {
+    1
+}
+
+@setup schema
+test like-literal-pattern-column-escape-delete {
+    DELETE FROM t WHERE s LIKE 'a' ESCAPE e;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+@setup schema
+test like-literal-pattern-column-escape-create-index {
+    CREATE INDEX ix ON t(s LIKE 'a' ESCAPE e);
+    SELECT s FROM t WHERE (s LIKE 'a' ESCAPE e) = 1;
+}
+expect {
+    a
+}
+
+@setup schema
+test like-literal-pattern-subquery-escape-delete {
+    DELETE FROM u WHERE s NOT LIKE 'a#%' ESCAPE (SELECT esc FROM c);
+    SELECT id FROM u;
+}
+expect {
+    1
+}
+
+@setup schema
+test like-literal-pattern-literal-escape {
+    SELECT s LIKE 'a' ESCAPE '#' FROM t;
+}
+expect {
+    1
+}
+
+@setup schema
+test like-column-pattern-column-escape {
+    SELECT s LIKE p ESCAPE e FROM t;
+}
+expect {
+    1
+}
+
+@setup schema
+test not-like-column-pattern-subquery-escape {
+    SELECT s NOT LIKE p ESCAPE (SELECT esc FROM c) FROM t;
+}
+expect {
+    0
+}
+
+# As in SQLite, GLOB takes no ESCAPE: `x GLOB y ESCAPE z` is the call
+# glob(y, x, z), and glob() takes 2 arguments.
+@setup schema
+test glob-column-escape-error {
+    SELECT s GLOB 'a' ESCAPE e FROM t;
+}
+expect error {
+    wrong number of arguments to function GLOB()
+}
+
+@setup schema
+test glob-literal-escape-error {
+    SELECT s GLOB 'a' ESCAPE '#' FROM t;
+}
+expect error {
+    wrong number of arguments to function GLOB()
+}

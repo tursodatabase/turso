@@ -482,8 +482,6 @@ Kiitos kaikille Turson kumppaneille!
 
 <a href="https://blacksmith.sh"><img src="assets/blacksmith.svg" width="400"></a>
 
-<a href="https://nyrkio.com/"><img src="assets/turso-nyrkio.png" width="400"></a>
-
 ## Kehittäjät
 
 Kiitos kaikille Turso-tietokannan kehittämiseen osallistuneille!

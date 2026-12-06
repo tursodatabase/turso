@@ -1787,3 +1787,42 @@ test materialized-hash-build-keeps-index-search {
 expect pattern {
     (?s)"detail":"MATERIALIZE hash build input for selected_hash_build AS build_rows".*"detail":"SEARCH build_rows USING INDEX selected_hash_build_selected.*"detail":"HASH JOIN selected_hash_probe AS probe_rows"
 }
+
+# ON terms are bound after the result columns, so they can name result aliases,
+# and an inner join can name tables to its right.
+
+setup on-names {
+    CREATE TABLE on_names_t(a, b);
+    INSERT INTO on_names_t VALUES (1, 10), (2, 20), (3, 5);
+    CREATE TABLE on_names_u(x, y);
+    INSERT INTO on_names_u VALUES (2, 1), (4, 2);
+}
+
+@setup on-names
+test on-reads-result-alias {
+    SELECT a + 1 AS k FROM on_names_t JOIN on_names_u ON k = x;
+}
+expect {
+    2
+    4
+}
+
+@setup on-names
+test inner-join-on-reads-table-to-its-right {
+    SELECT t.a, u.x
+    FROM on_names_t AS t JOIN on_names_u AS u ON u.x = t2.a JOIN on_names_t AS t2;
+}
+expect {
+    1|2
+    2|2
+    3|2
+}
+
+@setup on-names
+test left-join-on-cannot-read-table-to-its-right {
+    SELECT t.a
+    FROM on_names_t AS t LEFT JOIN on_names_u AS u ON u.x = t2.a JOIN on_names_t AS t2;
+}
+expect error {
+    ON clause references tables to its right
+}

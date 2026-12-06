@@ -1,0 +1,215 @@
+# Known tursopg gaps against PostgreSQL: arrays
+#
+# Each test with a `@compat-gap "<kind>:<object>"` label records a known
+# difference: its default `expect` block is PostgreSQL 18's answer and its
+# `expect @tursopg` block is tursopg's current wrong answer. When tursopg
+# gives the PostgreSQL answer, the tursopg run fails with "gap fixed": then
+# delete only `@compat-gap` and the `expect @tursopg` block, and keep the
+# test.
+#
+# While a query runs, an array is a binary record. tursopg converts it to
+# the text the client sees at the end of every SELECT, including a SELECT
+# inside a subquery or one that feeds CREATE TABLE AS, so the outer query
+# receives text and reads it as no array.
+
+@database :memory:
+
+setup t_arr {
+    CREATE TABLE t (id int, a int[]);
+    INSERT INTO t VALUES (2, ARRAY[7]), (1, ARRAY[5,6]);
+}
+
+@compat-gap "syntax:array subscript of a subquery column"
+test array-subscript-of-subquery-literal {
+    SELECT s.e[1] FROM (SELECT ARRAY[10,20,30] AS e) s;
+}
+expect {
+    10
+}
+expect @tursopg {
+
+}
+
+@compat-gap "syntax:array subscript of a subquery column"
+@setup t_arr
+test array-subscript-of-ordered-subquery-column {
+    SELECT x[1] FROM (SELECT a AS x FROM t ORDER BY id) s;
+}
+expect {
+    5
+    7
+}
+expect @tursopg {
+
+
+}
+
+# tursopg returns the bytes of the binary record as text.
+@compat-gap "cast:int[] -> text"
+@setup t_arr
+test array-column-cast-to-text {
+    SELECT CASE WHEN a::text = '{5,6}' THEN '{5,6}' ELSE 'other text' END FROM t WHERE id = 1;
+}
+expect {
+    {5,6}
+}
+expect @tursopg {
+    other text
+}
+
+@compat-gap "cast:int[] -> integer"
+test array-cast-to-int {
+    SELECT CAST(ARRAY[1,2] AS int);
+}
+@sqlstate 42846
+expect error {}
+expect @tursopg {
+    0
+}
+
+@compat-gap "syntax:create table as with array column"
+@setup t_arr
+test ctas-array-column-subscript {
+    CREATE TABLE c AS SELECT a FROM t;
+    SELECT a[1] FROM c ORDER BY 1;
+}
+expect {
+    5
+    7
+}
+expect @tursopg {
+
+
+}
+
+# An array of more than one dimension is an array of arrays in a record.
+# tursopg accepts inner arrays of different lengths and reads the length of
+# a dimension from the first inner array.
+@compat-gap "type:_int4"
+test ragged-array-is-refused {
+    SELECT array_length(ARRAY[ARRAY[1,2],ARRAY[3]], 2);
+}
+@sqlstate 2202E
+expect error {
+    multidimensional arrays must have array expressions with matching dimensions
+}
+expect @tursopg {
+    2
+}
+
+# tursopg has no text form for an array of more than one dimension. It
+# refuses the text of one, and it prints each inner array as the bytes of
+# its record. The texts below are joined from parts, because the test files
+# read two braces in a row as a macro.
+@compat-gap "type:_int4"
+test two-dimensional-array-text-input {
+    SELECT array_length(('{' || '{1,2},{3,4}' || '}')::int[][], 1);
+}
+expect {
+    2
+}
+@sqlstate 23000
+expect @tursopg error {
+    cannot cast a non-array value to an array
+}
+
+@compat-gap "type:_bool"
+test two-dimensional-boolean-array-text-output {
+    SELECT ARRAY[ARRAY[true,false],ARRAY[false,true]];
+}
+expect {
+    {{repeat:1:{}}{t,f},{f,t}}
+}
+expect @tursopg {
+    {"\\\\x030908","\\\\x030809"}
+}
+
+test boolean-array-prints-t-and-f {
+    SELECT ARRAY[true, false], ARRAY[1 < 2];
+}
+expect {
+    {t,f}|{t}
+}
+
+@compat-gap "type:_int4"
+test two-dimensional-array-text-output {
+    SELECT ARRAY[ARRAY[1,2],ARRAY[3,4]]::text = '{' || '{1,2},{3,4}' || '}';
+}
+expect {
+    t
+}
+expect @tursopg {
+    f
+}
+
+@compat-gap "function:array_dims"
+test array-dims {
+    SELECT array_dims(ARRAY[1,2]), array_dims(ARRAY[ARRAY[1,2],ARRAY[3,4]]);
+}
+expect {
+    [1:2]|[1:2][1:2]
+}
+@sqlstate 42883
+expect @tursopg error {
+    no such function: array_dims
+}
+
+test enum-comparison-uses-the-order-of-the-labels {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    SELECT 'sad'::mood < 'happy'::mood, 'ok'::mood > 'sad'::mood;
+}
+expect {
+    t|t
+}
+
+@compat-gap "type:_mood"
+test enum-array-sorts-by-the-order-of-the-labels {
+    CREATE TYPE mood AS ENUM ('sad', 'happy');
+    ALTER TYPE mood ADD VALUE 'ok' BEFORE 'happy';
+    CREATE TABLE e (id int, a mood[]);
+    INSERT INTO e VALUES (1, '{happy}'), (2, '{sad}'), (3, '{ok}');
+    SELECT id FROM e ORDER BY a;
+}
+expect {
+    2
+    3
+    1
+}
+expect @tursopg {
+    2
+    1
+    3
+}
+
+# PostgreSQL has int2vector[]. tursopg refuses an array of a type that has
+# its own order, because the elements of the array would not compare in it,
+# and it gives the SQLSTATE of a syntax error.
+@compat-gap "type:_int2vector"
+test array-of-int2vector {
+    SELECT '{"1 2"}'::int2vector[];
+}
+expect {
+    {"1 2"}
+}
+@sqlstate 42601
+expect @tursopg error {
+    arrays of type int2vector are not supported, because their elements would not compare in the order of int2vector
+}
+
+# The array operators take two arrays of any element types in tursopg.
+# PostgreSQL has them only for arrays of the same element type.
+test concatenation-of-arrays-of-different-element-types {
+    SELECT ARRAY[1,2]::int[] || ARRAY['a']::text[];
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer\[\] \|\| text\[\]
+}
+
+test equality-of-arrays-of-different-element-types {
+    SELECT ARRAY[1,2]::int[] = ARRAY['1','2']::text[];
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer\[\] = text\[\]
+}

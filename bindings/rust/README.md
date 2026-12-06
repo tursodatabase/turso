@@ -31,6 +31,18 @@ turso = { version = "0.4.3", features = ["sync"] }
 tokio = { version = "1.0", features = ["full"] }
 ```
 
+Sync uses rustls for TLS. The `tls-aws-lc` feature (default) selects the
+aws-lc-rs crypto provider. aws-lc-rs builds C code with CMake, which can be
+difficult when you cross-compile, for example for Android. To use ring
+instead, turn off the default features and enable `tls-ring`:
+
+```toml
+turso = { version = "0.4.3", default-features = false, features = ["sync", "tls-ring", "mimalloc", "fts", "simd"] }
+```
+
+If the application installs a process-level rustls `CryptoProvider`, sync uses
+that provider instead.
+
 ## Quick Start
 
 ### In-Memory Database

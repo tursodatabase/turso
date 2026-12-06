@@ -17,15 +17,16 @@
 //!
 //! <https://www.sqlite.org/opcode.html>
 
+pub(crate) mod registers;
+
 use crate::alloc::{TryReserveError, TursoFromIterator};
 use crate::translate::plan::BitSet;
 use crate::types::IOResultOr;
-use crate::types::{Extendable, Text, ValueBlob};
-use crate::{turso_assert, turso_assert_ne, turso_debug_assert, NonNan};
+use crate::types::{Extendable, NanPolicy, Text, ValueBlob};
+use crate::{turso_assert, turso_assert_ne, turso_debug_assert, Double};
 pub mod affinity;
 pub mod array;
-#[cfg(test)]
-mod blob_io_tests;
+pub mod array_value;
 pub mod bloom_filter;
 pub mod builder;
 pub mod execute;
@@ -34,12 +35,8 @@ pub mod explain;
 pub mod hash_table;
 pub mod insn;
 pub mod metrics;
-#[cfg(test)]
-mod native_extension_tests;
 pub mod rowset;
 pub mod sorter;
-#[cfg(test)]
-mod statement_lifecycle_tests;
 pub mod vacuum;
 pub mod value;
 #[allow(unused_imports)] // for benchmarks
@@ -64,13 +61,14 @@ use crate::{
             VacuumIntoOpContext,
         },
         hash_table::HashTable,
-        metrics::StatementMetrics,
+        metrics::{cursor_work, new_cursor_work_handle, CursorWorkHandle, StatementMetrics},
         vacuum::VacuumInPlaceOpContext,
     },
     ValueRef, WalAutoActions,
 };
 use smallvec::SmallVec;
 
+use crate::ast::{EqpFormat, ResolveType};
 #[cfg(feature = "json")]
 use crate::json::JsonCacheCell;
 use crate::sync::RwLock;
@@ -89,7 +87,6 @@ use execute::{
     InsnFunction, InsnFunctionStepResult, OpIdxDeleteState, OpIntegrityCheckState,
     OpOpenEphemeralState,
 };
-use turso_parser::ast::{EqpFormat, ResolveType};
 
 use crate::io::TempFile;
 use crate::storage::sqlite3_ondisk::split_varint;
@@ -99,8 +96,11 @@ use explain::{
     insn_to_row_with_comment, ExplainInfo, EXPLAIN_COLUMNS, EXPLAIN_QUERY_PLAN_COLUMNS,
     EXPLAIN_QUERY_PLAN_JSON_COLUMNS,
 };
+// The maps of ProgramState have keys that are register, cursor or instruction
+// numbers, and some opcodes read them for each row. SipHash, the hash of the
+// standard HashMap, costs much more than FxHash for these keys.
+use rustc_hash::FxHashMap;
 use std::{
-    collections::HashMap,
     num::NonZero,
     ops::Deref,
     sync::{
@@ -112,6 +112,15 @@ use std::{
 use tracing::{instrument, Level};
 
 const MAX_CHECK_INTERVAL: u64 = 256;
+
+/// Maximum number of trigger and foreign key action programs that execute one
+/// inside the other, the same as SQLite's `SQLITE_MAX_TRIGGER_DEPTH` (1000).
+/// The compilation and the execution of these programs recurse one time for
+/// each level, so this limit bounds their stack use.
+pub(crate) const MAX_TRIGGER_DEPTH: usize = 1000;
+
+/// The error when a statement goes past [MAX_TRIGGER_DEPTH], the same as in SQLite.
+pub(crate) const TRIGGER_DEPTH_ERROR: &str = "too many levels of trigger recursion";
 
 pub(crate) type MvccCommitStateMachine = CommitStateMachine<MvccClock, DynAllocator>;
 
@@ -234,12 +243,13 @@ pub(crate) fn step_view_delta_batch(
                         )?;
                     *stmt = Some(Box::new(crate::statement::Statement::new_with_origin(
                         program,
+                        connection.clone(),
                         pager.clone(),
                         crate::QueryMode::Normal,
                         0,
                         crate::statement::StatementOrigin::Subprogram,
                         false,
-                    )));
+                    )?));
                 }
 
                 let statement = stmt.as_mut().expect("maintenance statement was just built");
@@ -598,7 +608,7 @@ impl Register {
     /// Set the value of the register to a floating point,
     /// reusing Register::Value(Value::Numeric(Numeric::Float(_))) if possible.
     #[inline(always)]
-    pub fn set_float(&mut self, val: NonNan) {
+    pub fn set_float(&mut self, val: Double) {
         match self {
             Register::Value(Value::Numeric(Numeric::Float(existing))) => {
                 *existing = val;
@@ -1071,10 +1081,45 @@ impl WriteBaseline {
     }
 }
 
+/// The registers of a program that runs a subprogram, which the program lends
+/// to the subprogram for one step. A NEW or OLD column of a trigger, and a key
+/// of a foreign key action, is a register of the caller. The Param opcode of
+/// the subprogram reads it here, so the subprogram gets no copy of it.
+#[derive(Debug)]
+pub(crate) struct CallerRegisters {
+    registers: registers::Registers,
+    /// For each parameter of the subprogram, the caller register that holds
+    /// its value.
+    param_registers: crate::sync::Arc<[usize]>,
+}
+
+impl CallerRegisters {
+    /// The value of parameter `index` of the subprogram.
+    fn parameter(&self, index: NonZero<usize>) -> Value {
+        let register = *self
+            .param_registers
+            .get(index.get() - 1)
+            .expect("the caller gives a register for each parameter of a subprogram");
+        self.registers[register].get_value().clone()
+    }
+}
+
 pub struct ProgramState {
     /// Instructions left before the next interrupt/progress check of
     /// normal_step; reloaded with `check_interval` each time it reaches zero.
+    /// Each instruction that the dispatch loop runs takes one step of the
+    /// countdown, so the countdown also counts the instructions that are not
+    /// yet in `metrics.vm_steps` and `metrics.insn_executed` (see
+    /// [Self::sync_step_counts]).
     check_countdown: u64,
+    /// The value of `check_countdown` when the dispatched instructions were
+    /// last added to the metrics. `countdown_synced - check_countdown`
+    /// instructions were dispatched since then.
+    countdown_synced: u64,
+    /// The instructions dispatched since the last sync that did not finish:
+    /// they returned IO, an interrupt or an error. They count as VM steps but
+    /// not as executed instructions.
+    unfinished_dispatches: u64,
     /// The interval the countdown was last reloaded with, re-derived from
     /// the progress handler's interval each time the check runs.
     check_interval: u64,
@@ -1103,7 +1148,10 @@ pub struct ProgramState {
     pub(crate) index_method_finalize_subprogram: usize,
     pub(crate) index_methods_finalized: bool,
     cursor_seqs: Vec<i64>,
-    registers: Box<[Register]>,
+    registers: registers::Registers,
+    /// The registers of the program that runs this program as a subprogram,
+    /// while the caller lends them for one step. None at all other times.
+    caller: Option<CallerRegisters>,
     /// Trace state: register snapshot for diffing.
     pre_op_registers: Option<Box<[String]>>,
     pub(crate) result_row: Option<Row>,
@@ -1150,12 +1198,21 @@ pub struct ProgramState {
     /// The time "now" means for the date and time functions during the
     /// current step. See `StatementClock`.
     pub(crate) current_time: Option<crate::WallClockInstant>,
+    /// See `ScalarFuncContext::statement_times`.
+    pub(crate) statement_times: Option<crate::dialect::StatementTimes>,
     #[cfg(feature = "json")]
     json_cache: JsonCacheCell,
     active_op_state: ActiveOpStateSlot,
     seek_state: OpSeekState,
     /// Metrics collected for the lifetime of this prepared statement.
+    /// `vm_steps` and `insn_executed` leave out the instructions that the
+    /// dispatch loop counted after the last `sync_step_counts`. Read them
+    /// with `metrics()` or `with_metrics()`, or call `sync_step_counts`
+    /// first.
     pub metrics: StatementMetrics,
+    /// Live work counters of the MVCC cursors that this statement opens. Read them with
+    /// `metrics()`. They are not in `metrics` itself.
+    pub(crate) cursor_work: CursorWorkHandle,
     op_vacuum_state: VacuumOpState,
     /// State machine for committing view deltas with I/O handling
     view_delta_state: ViewDeltaApplyState,
@@ -1168,25 +1225,23 @@ pub struct ProgramState {
     pub explain_state: RwLock<ExplainState>,
     /// Scratch buffer for [Insn::HashDistinct] to avoid per-row allocations.
     distinct_key_values: Vec<Value>,
-    hash_tables: HashMap<usize, HashTable>,
+    hash_tables: FxHashMap<usize, HashTable>,
     /// TempFile handles for ephemeral cursors, keyed by cursor_id.
     /// Dropping removes the temp file from disk.
-    ephemeral_temp_files: HashMap<usize, TempFile>,
+    ephemeral_temp_files: FxHashMap<usize, TempFile>,
     /// Attached pagers that have open savepoints for statement rollback.
     attached_savepoint_pagers: Vec<Arc<Pager>>,
-    /// Pending error to return after FAIL mode commit completes.
-    /// When a constraint error occurs with FAIL resolve type in autocommit mode,
-    /// we need to commit partial changes before returning the error.
-    pub(crate) pending_fail_error: Option<LimboError>,
     /// A FAIL-mode error ends the statement without reaching the normal
     /// Halt completion, but keeps the rows written before it. Keep the error
-    /// here while those rows reach the materialized views and their
-    /// index-method writes finish, through the normal resumable I/O path.
-    pending_fail_prepare_error: Option<LimboError>,
+    /// here while those rows reach the materialized views, their index-method
+    /// writes finish and, in autocommit mode, the transaction commits them.
+    /// Each of these steps can wait for I/O (see
+    /// `Program::finish_pending_fail`).
+    pending_fail_error: Option<LimboError>,
     /// True once the Halt opcode has started finishing the statement. The
     /// statement's outcome is decided at that point, so an interrupt request
     /// arriving during Halt's resumable work (staging index-method writes,
-    /// committing the rows FAIL keeps) must not preempt it — it would replace
+    /// committing the transaction) must not preempt it — it would replace
     /// the promised outcome and drop staged work. The connection-level flag
     /// stays set and clears once no root statement is active.
     pub(crate) halt_in_progress: bool,
@@ -1199,14 +1254,17 @@ pub struct ProgramState {
     pub(crate) pending_cdc_info: Option<Option<CaptureDataChangesInfo>>,
     /// Cached subprogram Statements keyed by the PC of the Program instruction.
     /// Avoids re-allocating ProgramState on each trigger/FK-action fire.
-    pub(crate) subprogram_stmt_cache: HashMap<usize, Box<Statement>>,
+    pub(crate) subprogram_stmt_cache: FxHashMap<usize, crate::alloc::DynBox<Statement>>,
+    /// Number of trigger and foreign key action programs that execute this
+    /// program, one inside the other. It is 0 for the program of a statement.
+    pub(crate) subprogram_depth: usize,
     /// RowSet objects stored by register index
-    rowsets: HashMap<usize, RowSet>,
+    rowsets: FxHashMap<usize, RowSet>,
     // Cache of unused allocated Vecs
     pub(crate) spare_agg_payloads: Vec<crate::alloc::Vec<Value>>,
     /// Bloom filters stored by cursor ID for probabilistic set membership testing
     /// Used to avoid unnecessary seeks on ephemeral indexes and hash tables
-    pub(crate) bloom_filters: HashMap<usize, BloomFilter>,
+    pub(crate) bloom_filters: FxHashMap<usize, BloomFilter>,
     /// Number of deferred foreign key violations when the statement started.
     /// When a statement subtransaction rolls back, the connection's deferred foreign key violations counter
     /// is reset to this value.
@@ -1276,16 +1334,24 @@ unsafe impl Sync for ProgramState {}
 crate::assert::assert_send_sync!(ProgramState);
 
 impl ProgramState {
+    #[cfg(test)]
     pub fn new(max_registers: usize, max_cursors: usize) -> Self {
+        Self::new_with_nan_policy(max_registers, max_cursors, NanPolicy::Null)
+    }
+
+    pub(crate) fn new_with_nan_policy(
+        max_registers: usize,
+        max_cursors: usize,
+        nan_policy: NanPolicy,
+    ) -> Self {
         let cursors: Vec<Option<Cursor>> = (0..max_cursors).map(|_| None).collect();
         let cursor_databases = vec![None; max_cursors];
         let cursor_seqs = vec![0i64; max_cursors];
-        let registers = (0..max_registers)
-            .map(|_| Register::Value(Value::Null))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        let registers = registers::Registers::new(max_registers, nan_policy);
         Self {
             check_countdown: 1,
+            countdown_synced: 1,
+            unfinished_dispatches: 0,
             check_interval: MAX_CHECK_INTERVAL,
             io_completions: None,
             extension_state: crate::native_ext::ExtensionState::None,
@@ -1300,6 +1366,7 @@ impl ProgramState {
             index_methods_finalized: false,
             cursor_seqs,
             registers,
+            caller: None,
             pre_op_registers: None,
             result_row: None,
             last_compare: None,
@@ -1315,11 +1382,13 @@ impl ProgramState {
             sequence_inner_tx_pending: None,
             sequence_inner_retry_count: 0,
             current_time: None,
+            statement_times: None,
             #[cfg(feature = "json")]
             json_cache: JsonCacheCell::new(),
             active_op_state: ActiveOpStateSlot::default(),
             seek_state: OpSeekState::Start,
             metrics: StatementMetrics::new(),
+            cursor_work: new_cursor_work_handle(),
             distinct_key_values: Vec::new(),
             op_vacuum_state: VacuumOpState::None,
             view_delta_state: ViewDeltaApplyState::NotStarted,
@@ -1328,11 +1397,11 @@ impl ProgramState {
             fk_deferred_violations_when_stmt_started: AtomicIsize::new(0),
             fk_immediate_violations_during_stmt: AtomicIsize::new(0),
             fk_immediate_violation: None,
-            rowsets: HashMap::default(),
+            rowsets: FxHashMap::default(),
             spare_agg_payloads: Vec::new(),
-            bloom_filters: HashMap::default(),
-            hash_tables: HashMap::default(),
-            ephemeral_temp_files: HashMap::default(),
+            bloom_filters: FxHashMap::default(),
+            hash_tables: FxHashMap::default(),
+            ephemeral_temp_files: FxHashMap::default(),
             uses_subjournal: false,
             is_active_write: false,
             is_active_read: false,
@@ -1345,17 +1414,17 @@ impl ProgramState {
             n_total_change: AtomicI64::new(0),
             explain_state: RwLock::new(ExplainState::default()),
             pending_fail_error: None,
-            pending_fail_prepare_error: None,
             halt_in_progress: false,
             pending_cdc_info: None,
-            subprogram_stmt_cache: HashMap::default(),
+            subprogram_stmt_cache: FxHashMap::default(),
+            subprogram_depth: 0,
             mv_store_cache: None,
             pending_fresh_tx: None,
         }
     }
 
     pub fn set_register(&mut self, idx: usize, value: Register) {
-        self.registers[idx] = value;
+        *self.registers.write(idx) = value;
     }
 
     pub fn get_register(&self, idx: usize) -> &Register {
@@ -1370,15 +1439,28 @@ impl ProgramState {
         Some(format!("{:?}", self.registers[i]))
     }
 
+    /// Stops the statement at the next instruction it runs, after any IO it
+    /// is waiting for finishes. SQLite makes the same check at the start of
+    /// sqlite3VdbeExec. Does nothing once Halt has started finishing the
+    /// statement (see `halt_in_progress`): a commit that has started finishes.
     pub fn interrupt(&mut self) {
+        if self.halt_in_progress {
+            return;
+        }
         self.execution_state = ProgramExecutionState::Interrupting;
+        // The countdown also counts the dispatched instructions, so they are
+        // added to the metrics before the countdown changes.
+        self.sync_step_counts();
+        self.check_countdown = 1;
+        self.countdown_synced = 1;
     }
 
     pub fn is_interrupted(&self) -> bool {
         matches!(self.execution_state, ProgramExecutionState::Interrupting)
     }
 
-    pub fn bind_at(&mut self, index: NonZero<usize>, value: Value) -> Result<()> {
+    pub fn bind_at(&mut self, index: NonZero<usize>, mut value: Value) -> Result<()> {
+        self.registers.nan_policy().normalize(&mut value);
         let i = index.get() - 1;
         if i >= self.parameters.len() {
             self.parameters.resize(i + 1, Value::Null);
@@ -1399,6 +1481,32 @@ impl ProgramState {
         Ok(())
     }
 
+    /// Lends `registers`, the registers of the program that runs this program
+    /// as a subprogram, to this program for one step. `param_registers` has
+    /// the caller register of each parameter of this program.
+    pub(crate) fn lend_caller_registers(
+        &mut self,
+        registers: registers::Registers,
+        param_registers: crate::sync::Arc<[usize]>,
+    ) {
+        turso_assert!(
+            self.caller.is_none(),
+            "a subprogram already holds the registers of its caller"
+        );
+        self.caller = Some(CallerRegisters {
+            registers,
+            param_registers,
+        });
+    }
+
+    /// Gives back the registers that [Self::lend_caller_registers] lent.
+    pub(crate) fn take_caller_registers(&mut self) -> registers::Registers {
+        self.caller
+            .take()
+            .expect("the caller lent its registers for this step")
+            .registers
+    }
+
     pub fn clear_bindings(&mut self) {
         self.parameters.clear();
     }
@@ -1408,10 +1516,24 @@ impl ProgramState {
         self.parameters.get(i).cloned().unwrap_or(Value::Null)
     }
 
+    /// Whether this statement is stepping an MVCC commit state machine: its
+    /// own commit, or the commit of the transaction `nextval()` opens.
+    pub(crate) fn has_active_mvcc_commit(&self) -> bool {
+        self.sequence_inner_commit.is_some()
+            || matches!(
+                self.commit_state,
+                CommitState::CommittingMvcc { .. } | CommitState::CommittingAttachedMvcc { .. }
+            )
+    }
+
     pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
         turso_assert!(
             !self.is_active_read && !self.is_active_destroy,
             "resetting a statement still counted as an active reader"
+        );
+        turso_assert!(
+            self.caller.is_none(),
+            "resetting a subprogram that holds the registers of its caller"
         );
         self.io_completions = None;
         self.extension_state = crate::native_ext::ExtensionState::None;
@@ -1426,11 +1548,8 @@ impl ProgramState {
         }
         self.result_row = None;
         if let Some(max_registers) = max_registers {
-            // into_vec and into_boxed_slice do not allocate
-            let mut registers = std::mem::take(&mut self.registers).into_vec();
-            // As we are dropping whatever is in the result row, we can be sure that no one is referencing values from `*const Register` inside `Row`.
-            registers.resize_with(max_registers, || Register::Value(Value::Null));
-            self.registers = registers.into_boxed_slice();
+            // The previous result row was cleared, so its pointers are no longer used.
+            self.registers.resize(max_registers);
         }
         // reset cursors as they can have cached information which will be no longer relevant on next program execution
         self.cursor_databases.fill(None);
@@ -1463,12 +1582,7 @@ impl ProgramState {
         self.index_method_finalize_subprogram_keys = None;
         self.index_method_finalize_subprogram = 0;
         self.index_methods_finalized = false;
-        for r in self.registers.iter_mut() {
-            match r {
-                Register::Value(v) => *v = Value::Null,
-                _ => r.set_null(),
-            }
-        }
+        self.registers.clear(..);
         self.last_compare = None;
         self.deferred_seeks.iter_mut().for_each(|s| *s = None);
         self.ended_coroutine.clear();
@@ -1477,6 +1591,7 @@ impl ProgramState {
         self.query_deadline = None;
         self.explicit_checkpoint_guard = None;
         self.current_time = None;
+        self.statement_times = None;
         #[cfg(feature = "json")]
         self.json_cache.clear();
 
@@ -1525,7 +1640,6 @@ impl ProgramState {
         // reset has exclusive access, so no lock or atomic store is needed.
         self.explain_state.get_mut().clear();
         self.pending_fail_error = None;
-        self.pending_fail_prepare_error = None;
         self.halt_in_progress = false;
         self.pending_cdc_info = None;
         self.subprogram_stmt_cache.clear();
@@ -1712,7 +1826,10 @@ impl ProgramState {
             self.active_op_state.program_ref(),
             Some(OpProgramState::Step { .. })
         );
-        if has_active_subprogram {
+        if has_active_subprogram
+            || self.has_pending_counts()
+            || !cursor_work(&self.cursor_work).is_zero()
+        {
             f(&self.metrics())
         } else {
             f(&self.metrics)
@@ -1721,6 +1838,10 @@ impl ProgramState {
 
     pub(crate) fn metrics(&self) -> StatementMetrics {
         let mut metrics = self.metrics.clone();
+        self.pending_counts().add_to(&mut metrics);
+        metrics
+            .cursor_work
+            .merge(&cursor_work(&self.cursor_work).get());
         if let Some(OpProgramState::Step { statement, .. }) = self.active_op_state.program_ref() {
             metrics.merge(&statement.metrics());
         }
@@ -1728,13 +1849,16 @@ impl ProgramState {
     }
 
     pub(crate) fn reset_metrics(&mut self) {
+        self.sync_step_counts();
         self.metrics.reset();
+        cursor_work(&self.cursor_work).reset();
         if let Some(OpProgramState::Step { statement, .. }) = self.active_op_state.program_mut() {
             statement.reset_metrics();
         }
     }
 
     pub(crate) fn reset_stmt_status(&mut self, counter: crate::statement::StatementStatusCounter) {
+        self.sync_step_counts();
         match counter {
             crate::statement::StatementStatusCounter::FullscanStep => {
                 self.metrics.fullscan_steps = 0
@@ -1748,6 +1872,31 @@ impl ProgramState {
         }
         if let Some(OpProgramState::Step { statement, .. }) = self.active_op_state.program_mut() {
             statement.reset_stmt_status(counter);
+        }
+    }
+
+    /// Moves the counts that the dispatch loop keeps out of `metrics` into
+    /// `metrics`. For each instruction, the dispatch loop takes a step of
+    /// `check_countdown` only. The readers of the metrics add these counts
+    /// (see [Self::metrics]), and the code that changes the metrics or the
+    /// countdown moves them first.
+    fn sync_step_counts(&mut self) {
+        if self.has_pending_counts() {
+            self.pending_counts().add_to(&mut self.metrics);
+            self.countdown_synced = self.check_countdown;
+            self.unfinished_dispatches = 0;
+        }
+    }
+
+    fn has_pending_counts(&self) -> bool {
+        self.countdown_synced != self.check_countdown || self.unfinished_dispatches != 0
+    }
+
+    /// The counts that are not yet in `self.metrics`.
+    fn pending_counts(&self) -> PendingCounts {
+        PendingCounts {
+            dispatched: self.countdown_synced.wrapping_sub(self.check_countdown),
+            unfinished: self.unfinished_dispatches,
         }
     }
 
@@ -1992,18 +2141,6 @@ impl ProgramState {
         self.bloom_filters.entry(cursor_id).or_default()
     }
 
-    /// Gets or creates a bloom filter with a specific capacity for the given cursor ID.
-    pub fn get_or_create_bloom_filter_with_capacity(
-        &mut self,
-        cursor_id: usize,
-        expected_items: u32,
-        false_positive_rate: f32,
-    ) -> &mut BloomFilter {
-        self.bloom_filters
-            .entry(cursor_id)
-            .or_insert_with(|| BloomFilter::with_capacity(expected_items, false_positive_rate))
-    }
-
     /// Gets an existing bloom filter for the given cursor ID.
     pub fn get_bloom_filter(&self, cursor_id: usize) -> Option<&BloomFilter> {
         self.bloom_filters.get(&cursor_id)
@@ -2012,16 +2149,6 @@ impl ProgramState {
     /// Gets a mutable reference to an existing bloom filter for the given cursor ID.
     pub fn get_bloom_filter_mut(&mut self, cursor_id: usize) -> Option<&mut BloomFilter> {
         self.bloom_filters.get_mut(&cursor_id)
-    }
-
-    /// Removes and drops the bloom filter for the given cursor ID.
-    pub fn remove_bloom_filter(&mut self, cursor_id: usize) {
-        self.bloom_filters.remove(&cursor_id);
-    }
-
-    /// Checks if a bloom filter exists for the given cursor ID.
-    pub fn has_bloom_filter(&self, cursor_id: usize) -> bool {
-        self.bloom_filters.contains_key(&cursor_id)
     }
 
     pub fn get_fk_immediate_violations_during_stmt(&self) -> isize {
@@ -2038,6 +2165,43 @@ impl ProgramState {
     pub fn increment_fk_immediate_violations_during_stmt(&self, v: isize) {
         self.fk_immediate_violations_during_stmt
             .fetch_add(v, Ordering::AcqRel);
+    }
+
+    /// Sets the statement's immediate FK violation counter and first error.
+    pub(crate) fn set_fk_immediate_violations(
+        &mut self,
+        count: isize,
+        violation: Option<LimboError>,
+    ) {
+        *self.fk_immediate_violations_during_stmt.get_mut() = count;
+        self.fk_immediate_violation = violation;
+    }
+
+    /// Takes the statement's immediate FK violation counter and first error,
+    /// resetting them to zero and `None`.
+    pub(crate) fn take_fk_immediate_violations(&mut self) -> (isize, Option<LimboError>) {
+        let count = std::mem::replace(self.fk_immediate_violations_during_stmt.get_mut(), 0);
+        let violation = self.fk_immediate_violation.take();
+        (count, violation)
+    }
+}
+
+/// The counts of a [ProgramState] that are not yet in its metrics (see
+/// [ProgramState::sync_step_counts]).
+#[derive(Clone, Copy)]
+struct PendingCounts {
+    /// Instructions dispatched.
+    dispatched: u64,
+    /// The dispatched instructions that did not finish.
+    unfinished: u64,
+}
+
+impl PendingCounts {
+    fn add_to(self, metrics: &mut StatementMetrics) {
+        metrics.vm_steps = metrics.vm_steps.wrapping_add(self.dispatched);
+        metrics.insn_executed = metrics
+            .insn_executed
+            .wrapping_add(self.dispatched.wrapping_sub(self.unfinished));
     }
 }
 
@@ -2143,9 +2307,7 @@ impl ExplainState {
 #[derive(Debug, Clone)]
 pub struct PreparedProgram {
     pub max_registers: usize,
-    // we store original indices because we don't want to create new vec from
-    // ProgramBuilder
-    pub insns: Vec<(Insn, usize)>,
+    pub insns: Vec<Insn>,
     pub cursor_ref: Vec<(Option<CursorKey>, CursorType)>,
     pub explain: ExplainInfo,
     pub parameters: crate::parameters::Parameters,
@@ -2153,6 +2315,9 @@ pub struct PreparedProgram {
     /// Flag that detect if the sqlite statement will directly manipulate the database file.\
     /// mirrors: <https://sqlite.org/c3ref/stmt_readonly.html>.
     pub readonly: bool,
+    /// Whether the program reads or writes a database file, like SQLite's
+    /// `Vdbe.bIsReader`.
+    pub reads_database_file: bool,
     pub result_columns: Vec<ResultSetColumn>,
     pub result_column_types: Vec<Option<crate::statement::ColumnTypeInfo>>,
     pub table_references: TableReferences,
@@ -2202,7 +2367,6 @@ pub struct PreparedProgram {
 #[derive(Clone)]
 pub struct Program {
     pub(crate) prepared: Arc<PreparedProgram>,
-    pub connection: Arc<Connection>,
 }
 
 /// Captures connection settings at statement preparation time for cache invalidation.
@@ -2244,13 +2408,6 @@ impl PrepareContext {
 }
 
 impl PreparedProgram {
-    pub fn bind(self: Arc<Self>, connection: Arc<Connection>) -> Program {
-        Program {
-            prepared: self,
-            connection,
-        }
-    }
-
     pub fn is_compatible_with(&self, connection: &Connection) -> bool {
         self.prepare_context.matches_connection(connection)
     }
@@ -2267,11 +2424,8 @@ impl Program {
         &self.prepared
     }
 
-    pub fn from_prepared(prepared: Arc<PreparedProgram>, connection: Arc<Connection>) -> Self {
-        Self {
-            prepared,
-            connection,
-        }
+    pub fn from_prepared(prepared: Arc<PreparedProgram>) -> Self {
+        Self { prepared }
     }
 
     #[inline]
@@ -2281,14 +2435,16 @@ impl Program {
 }
 
 impl Program {
-    fn get_pager_from_database_index(&self, idx: &usize) -> Result<Arc<Pager>> {
-        self.connection.get_pager_from_database_index(idx)
-    }
-
     // `prev_steps` is the vm_steps value at the previous consultation, so the
     // progress handler sees every crossed multiple of its interval.
     #[inline]
-    fn maybe_request_interrupt<I>(&self, state: &mut ProgramState, io: &I, prev_steps: u64) -> bool
+    fn maybe_request_interrupt<I>(
+        &self,
+        state: &mut ProgramState,
+        connection: &Arc<Connection>,
+        io: &I,
+        prev_steps: u64,
+    ) -> bool
     where
         I: crate::IO + ?Sized,
     {
@@ -2299,13 +2455,12 @@ impl Program {
         if state.halt_in_progress && !state.is_interrupted() {
             return false;
         }
-        let connection_interrupt = self.connection.is_interrupted();
+        let connection_interrupt = connection.is_interrupted();
         let hit_query_deadline = state
             .query_deadline
             .is_some_and(|deadline| io.current_time_monotonic() >= deadline);
-        let progress_interrupt = self
-            .connection
-            .should_interrupt_for_progress(prev_steps, state.metrics.vm_steps);
+        let progress_interrupt =
+            connection.should_interrupt_for_progress(prev_steps, state.metrics.vm_steps);
         if connection_interrupt || hit_query_deadline || progress_interrupt {
             state.interrupt();
         }
@@ -2317,15 +2472,16 @@ impl Program {
     pub fn step(
         &self,
         state: &mut ProgramState,
+        connection: &Arc<Connection>,
         pager: &Arc<Pager>,
         query_mode: QueryMode,
         waker: Option<&Waker>,
     ) -> Result<StepResult, Box<LimboError>> {
         if let QueryMode::Normal = query_mode {
-            return self.normal_step(state, pager, waker).into();
+            return self.normal_step(state, connection, pager, waker).into();
         }
         state.execution_state = ProgramExecutionState::Running;
-        let result = self.explain_step_for_mode(state, pager, query_mode);
+        let result = self.explain_step_for_mode(state, connection, pager, query_mode);
         match &result {
             Ok(StepResult::Done) => {
                 state.execution_state = ProgramExecutionState::Done;
@@ -2345,37 +2501,42 @@ impl Program {
     fn explain_step_for_mode(
         &self,
         state: &mut ProgramState,
+        connection: &Arc<Connection>,
         pager: &Arc<Pager>,
         query_mode: QueryMode,
     ) -> Result<StepResult, Box<LimboError>> {
+        // The explain steps read and add to `metrics.vm_steps` directly.
+        state.sync_step_counts();
         match query_mode {
             QueryMode::Normal => unreachable!("normal queries do not step through explain"),
-            QueryMode::Explain => self.explain_step(state, pager),
+            QueryMode::Explain => self.explain_step(state, connection, pager),
             QueryMode::ExplainQueryPlan {
                 format: EqpFormat::Text,
-            } => self.explain_query_plan_step(state, pager),
+            } => self.explain_query_plan_step(state, connection, pager),
             QueryMode::ExplainQueryPlan {
                 format: EqpFormat::Json,
-            } => self.explain_query_plan_json_step(state, pager),
+            } => self.explain_query_plan_json_step(state, connection, pager),
         }
     }
 
     fn explain_step(
         &self,
         state: &mut ProgramState,
+        connection: &Arc<Connection>,
         pager: &Arc<Pager>,
     ) -> Result<StepResult, Box<LimboError>> {
         turso_debug_assert!(state.column_count() == EXPLAIN_COLUMNS.len());
-        if self.connection.is_closed() {
-            let tx_state = self.connection.get_tx_state();
+        if connection.is_closed() {
+            let tx_state = connection.get_tx_state();
             if let TransactionState::Write { .. } = tx_state {
-                pager.rollback_tx(&self.connection);
+                pager.rollback_tx(connection);
             }
             return Err(LimboError::InternalError("Connection closed".to_string()).into());
         }
 
         if self.maybe_request_interrupt(
             state,
+            connection,
             pager.io.as_ref(),
             state.metrics.vm_steps.saturating_sub(1),
         ) {
@@ -2410,7 +2571,7 @@ impl Program {
         // Explain the current instruction from the active program.
         // We collect subprograms separately to avoid borrow conflicts with explain_state.
         let (row, subprogram) = if let Some(ref current) = explain_state.current {
-            let (insn, _) = &current.insns[pc];
+            let insn = &current.insns[pc];
             let sub = if let Insn::Program {
                 program: subprogram,
                 ..
@@ -2423,7 +2584,7 @@ impl Program {
             let comment = current.explain.comment_at(state.pc);
             (insn_to_row_with_comment(current, insn, comment), sub)
         } else {
-            let (insn, _) = &self.insns[pc];
+            let insn = &self.insns[pc];
             let sub = if let Insn::Program {
                 program: subprogram,
                 ..
@@ -2441,14 +2602,14 @@ impl Program {
         }
         let (opcode, p1, p2, p3, p4, p5, comment) = row;
 
-        state.registers[0].set_int(state.pc as i64);
-        state.registers[1].set_value(Value::from_text(opcode));
-        state.registers[2].set_int(p1);
-        state.registers[3].set_int(p2);
-        state.registers[4].set_int(p3);
-        state.registers[5].set_value(p4);
-        state.registers[6].set_int(p5);
-        state.registers[7].set_value(Value::from_text(comment));
+        state.registers.set_int(0, state.pc as i64);
+        state.registers.set_value(1, Value::from_text(opcode));
+        state.registers.set_int(2, p1);
+        state.registers.set_int(3, p2);
+        state.registers.set_int(4, p3);
+        state.registers.set_value(5, p4);
+        state.registers.set_int(6, p5);
+        state.registers.set_value(7, Value::from_text(comment));
         state.result_row = Some(Row {
             values: &state.registers[0] as *const Register,
             count: EXPLAIN_COLUMNS.len(),
@@ -2460,21 +2621,23 @@ impl Program {
     fn explain_query_plan_step(
         &self,
         state: &mut ProgramState,
+        connection: &Arc<Connection>,
         pager: &Arc<Pager>,
     ) -> Result<StepResult, Box<LimboError>> {
         turso_debug_assert!(state.column_count() == EXPLAIN_QUERY_PLAN_COLUMNS.len());
         loop {
-            if self.connection.is_closed() {
+            if connection.is_closed() {
                 // Connection is closed for whatever reason, rollback the transaction.
-                let state = self.connection.get_tx_state();
+                let state = connection.get_tx_state();
                 if let TransactionState::Write { .. } = state {
-                    pager.rollback_tx(&self.connection);
+                    pager.rollback_tx(connection);
                 }
                 return Err(LimboError::InternalError("Connection closed".to_string()).into());
             }
 
             if self.maybe_request_interrupt(
                 state,
+                connection,
                 pager.io.as_ref(),
                 state.metrics.vm_steps.saturating_sub(1),
             ) {
@@ -2488,16 +2651,18 @@ impl Program {
                 return Ok(StepResult::Done);
             }
 
-            let Insn::Explain { p1, p2, detail } = &self.insns[state.pc as usize].0 else {
+            let Insn::Explain { p1, p2, detail } = &self.insns[state.pc as usize] else {
                 state.pc += 1;
                 continue;
             };
 
-            state.registers[0].set_int(*p1 as i64);
-            state.registers[1] =
+            state.registers.set_int(0, *p1 as i64);
+            *state.registers.write(1) =
                 Register::Value(Value::from_i64(p2.as_ref().map(|p| *p).unwrap_or(0) as i64));
-            state.registers[2].set_int(0);
-            state.registers[3].set_value(Value::from_text(detail.to_string()));
+            state.registers.set_int(2, 0);
+            state
+                .registers
+                .set_value(3, Value::from_text(detail.to_string()));
             state.result_row = Some(Row {
                 values: &state.registers[0] as *const Register,
                 count: EXPLAIN_QUERY_PLAN_COLUMNS.len(),
@@ -2512,19 +2677,21 @@ impl Program {
     fn explain_query_plan_json_step(
         &self,
         state: &mut ProgramState,
+        connection: &Arc<Connection>,
         pager: &Arc<Pager>,
     ) -> Result<StepResult, Box<LimboError>> {
         turso_debug_assert!(state.column_count() == EXPLAIN_QUERY_PLAN_JSON_COLUMNS.len());
-        if self.connection.is_closed() {
+        if connection.is_closed() {
             // Connection is closed for whatever reason, rollback the transaction.
-            let tx_state = self.connection.get_tx_state();
+            let tx_state = connection.get_tx_state();
             if let TransactionState::Write { .. } = tx_state {
-                pager.rollback_tx(&self.connection);
+                pager.rollback_tx(connection);
             }
             return Err(LimboError::InternalError("Connection closed".to_string()).into());
         }
         if self.maybe_request_interrupt(
             state,
+            connection,
             pager.io.as_ref(),
             state.metrics.vm_steps.saturating_sub(1),
         ) {
@@ -2534,9 +2701,10 @@ impl Program {
         if state.pc != 0 {
             return Ok(StepResult::Done);
         }
-        state.registers[0].set_value(Value::from_text(crate::translate::eqp::program_plan_json(
-            self,
-        )));
+        state.registers.set_value(
+            0,
+            Value::from_text(crate::translate::eqp::program_plan_json(self)),
+        );
         state.result_row = Some(Row {
             values: &state.registers[0] as *const Register,
             count: EXPLAIN_QUERY_PLAN_JSON_COLUMNS.len(),
@@ -2595,22 +2763,39 @@ impl Program {
     pub(crate) fn normal_step(
         &self,
         state: &mut ProgramState,
+        connection: &Arc<Connection>,
         pager: &Arc<Pager>,
         waker: Option<&Waker>,
     ) -> ProgramStep {
-        state.execution_state = ProgramExecutionState::Running;
+        // An interrupt requested between two steps stays pending until the
+        // next instruction checks it.
+        if !state.is_interrupted() {
+            state.execution_state = ProgramExecutionState::Running;
+        }
         let enable_tracing = tracing::enabled!(tracing::Level::TRACE);
-        let vdbe_trace = self.connection.get_vdbe_trace();
+        let vdbe_trace = connection.get_vdbe_trace();
         let result = if enable_tracing || vdbe_trace {
-            dispatch_loop_traced(self, state, pager, waker, enable_tracing, vdbe_trace)
+            dispatch_loop_traced(
+                self,
+                state,
+                connection,
+                pager,
+                waker,
+                enable_tracing,
+                vdbe_trace,
+            )
         } else {
-            dispatch_loop::<false>(self, state, pager, waker, false, false)
+            dispatch_loop::<false>(self, state, connection, pager, waker, false, false)
         };
         match &result {
             ProgramStep::Row => {}
             ProgramStep::Done => {
                 crate::native_ext::close_cursors(&mut state.cursors);
                 state.execution_state = ProgramExecutionState::Done;
+                // The metrics of a statement are read when it is done (see
+                // Statement::step), so they are synced one time here, and
+                // not for each row.
+                state.sync_step_counts();
             }
             ProgramStep::Interrupt => {
                 state.execution_state = ProgramExecutionState::Interrupted;
@@ -2629,18 +2814,28 @@ impl Program {
         fn dispatch_loop_traced(
             program: &Program,
             state: &mut ProgramState,
+            connection: &Arc<Connection>,
             pager: &Arc<Pager>,
             waker: Option<&Waker>,
             enable_tracing: bool,
             vdbe_trace: bool,
         ) -> ProgramStep {
-            dispatch_loop::<true>(program, state, pager, waker, enable_tracing, vdbe_trace)
+            dispatch_loop::<true>(
+                program,
+                state,
+                connection,
+                pager,
+                waker,
+                enable_tracing,
+                vdbe_trace,
+            )
         }
 
         #[inline(always)]
         fn dispatch_loop<const TRACE: bool>(
             program: &Program,
             state: &mut ProgramState,
+            connection: &Arc<Connection>,
             pager: &Arc<Pager>,
             waker: Option<&Waker>,
             enable_tracing: bool,
@@ -2659,31 +2854,35 @@ impl Program {
             // instructions without re-inspecting the completion slot every time.
             'io_check: loop {
                 if state.io_completions.is_some() {
-                    if let Some(result) = program.finish_pending_io(state, pager, waker) {
+                    if let Some(result) = program.finish_pending_io(state, connection, pager, waker)
+                    {
                         return result;
                     }
                 }
-                if state.pending_fail_prepare_error.is_some() {
-                    match program.prepare_pending_fail(state, pager, waker) {
+                if state.pending_fail_error.is_some() {
+                    match program.finish_pending_fail(state, connection, pager, waker) {
                         Some(result) => return result,
                         None => continue 'io_check,
                     }
                 }
                 loop {
+                    // This step of the countdown also counts the instruction
+                    // as a VM step (see ProgramState::sync_step_counts).
                     state.check_countdown = state.check_countdown.wrapping_sub(1);
                     if state.check_countdown == 0 {
-                        if let Some(result) = program.periodic_checks(state, pager) {
+                        if let Some(result) = program.periodic_checks(state, connection, pager) {
                             return result;
                         }
+                        // periodic_checks reloaded the countdown and synced
+                        // the metrics without this instruction, which runs
+                        // now without a countdown step of its own.
+                        state.countdown_synced = state.countdown_synced.wrapping_add(1);
                     }
 
-                    let (insn, _) = &insns[state.pc as usize];
+                    let insn = &insns[state.pc as usize];
                     if TRACE {
                         program.trace_step(state, insn, enable_tracing, vdbe_trace);
                     }
-
-                    // Always increment VM steps for every loop iteration
-                    state.metrics.vm_steps = state.metrics.vm_steps.wrapping_add(1);
 
                     // The opcodes that run once per row of a scan are matched here
                     // so LLVM inlines them into the loop, and each one tests its
@@ -2691,19 +2890,13 @@ impl Program {
                     // constant: tested after a shared merge point, the constant
                     // reaches the compare through a phi and stays a runtime test.
                     // Every other opcode goes through the function table.
+                    // A finished instruction needs no metrics write: the
+                    // countdown step counted it.
                     macro_rules! step_inline {
                         ($op:path) => {
-                            match $op(program, state, insn, pager) {
-                                Ok(InsnFunctionStepResult::Step) => {
-                                    state.metrics.insn_executed =
-                                        state.metrics.insn_executed.wrapping_add(1);
-                                    continue;
-                                }
-                                Ok(InsnFunctionStepResult::Row) => {
-                                    state.metrics.insn_executed =
-                                        state.metrics.insn_executed.wrapping_add(1);
-                                    return ProgramStep::Row;
-                                }
+                            match $op(program, state, insn, connection, pager) {
+                                Ok(InsnFunctionStepResult::Step) => continue,
+                                Ok(InsnFunctionStepResult::Row) => return ProgramStep::Row,
                                 other => other,
                             }
                         };
@@ -2727,21 +2920,19 @@ impl Program {
                         Insn::Gosub { .. } => step_inline!(execute::op_gosub),
                         Insn::Return { .. } => step_inline!(execute::op_return),
                         Insn::Integer { .. } => step_inline!(execute::op_integer),
-                        _ => insn.to_function()(program, state, insn, pager),
+                        _ => insn.to_function()(program, state, insn, connection, pager),
                     };
                     // The two outcomes of every row are tested here, one compare
                     // each; the rest settles out of line.
                     if let Ok(InsnFunctionStepResult::Step) = result {
                         // Instruction completed, moving to next
-                        state.metrics.insn_executed = state.metrics.insn_executed.wrapping_add(1);
                         continue;
                     }
                     if let Ok(InsnFunctionStepResult::Row) = result {
                         // Instruction completed (ResultRow already incremented PC)
-                        state.metrics.insn_executed = state.metrics.insn_executed.wrapping_add(1);
                         return ProgramStep::Row;
                     }
-                    match dispatch_cold(program, state, pager, waker, result) {
+                    match dispatch_cold(program, state, connection, pager, waker, result) {
                         Some(result) => return result,
                         None => continue 'io_check,
                     }
@@ -2752,6 +2943,7 @@ impl Program {
             fn dispatch_cold(
                 program: &Program,
                 state: &mut ProgramState,
+                connection: &Arc<Connection>,
                 pager: &Arc<Pager>,
                 waker: Option<&Waker>,
                 result: execute::InsnResult,
@@ -2759,19 +2951,24 @@ impl Program {
                 match result {
                     Ok(InsnFunctionStepResult::Done) => {
                         // Instruction completed execution
-                        state.metrics.insn_executed = state.metrics.insn_executed.wrapping_add(1);
                         state.auto_txn_cleanup = TxnCleanup::None;
                         Some(ProgramStep::Done)
                     }
                     Ok(InsnFunctionStepResult::IO) => {
+                        // The instruction runs again when its IO is done.
+                        state.unfinished_dispatches += 1;
                         let io = state.take_suspended_io();
                         program.park_on_io(state, io, waker)
                     }
                     Ok(InsnFunctionStepResult::Interrupt) => {
+                        state.unfinished_dispatches += 1;
                         state.interrupt();
-                        program.interrupted_during_step(state, pager)
+                        program.interrupted_during_step(state, connection, pager)
                     }
-                    Err(boxed_err) => program.fail_step(state, pager, *boxed_err),
+                    Err(boxed_err) => {
+                        state.unfinished_dispatches += 1;
+                        program.fail_step(state, connection, pager, *boxed_err)
+                    }
                     Ok(InsnFunctionStepResult::Step) | Ok(InsnFunctionStepResult::Row) => {
                         unreachable!("the dispatch loop settles steps and rows itself")
                     }
@@ -2787,6 +2984,7 @@ impl Program {
     fn finish_pending_io(
         &self,
         state: &mut ProgramState,
+        connection: &Arc<Connection>,
         pager: &Arc<Pager>,
         waker: Option<&Waker>,
     ) -> Option<ProgramStep> {
@@ -2807,7 +3005,9 @@ impl Program {
                 // the write itself succeeded.
                 let checkpoint_err = LimboError::CheckpointFailed(err.to_string());
                 tracing::error!("Checkpoint failed: {checkpoint_err}");
-                if let Err(abort_err) = self.abort(pager, Some(&checkpoint_err), state, true) {
+                if let Err(abort_err) =
+                    self.abort(connection, pager, Some(&checkpoint_err), state, true)
+                {
                     tracing::error!(
                         "Abort also failed during checkpoint error handling: {abort_err}"
                     );
@@ -2816,7 +3016,7 @@ impl Program {
                 return Some(ProgramStep::Error(checkpoint_err.into()));
             }
             let err = err.into();
-            if let Err(abort_err) = self.abort(pager, Some(&err), state, true) {
+            if let Err(abort_err) = self.abort(connection, pager, Some(&err), state, true) {
                 tracing::error!("Abort failed during error handling: {abort_err}");
             }
             return Some(ProgramStep::Error(err.into()));
@@ -2828,45 +3028,56 @@ impl Program {
     /// A FAIL-mode error (ON CONFLICT FAIL, or RAISE(FAIL) in a trigger)
     /// ended the statement before the normal Halt completion. FAIL keeps
     /// changes made by earlier rows, so they must reach the materialized
-    /// views and their index-method writes must finish before abort()
-    /// releases the statement savepoint and commits those partial changes.
-    /// None means this work finished its IO inline and the loop starts over.
+    /// views and their index-method writes must finish before the statement
+    /// savepoint is released. In autocommit mode the transaction then
+    /// commits them. Every step can wait for IO. The loop then calls this
+    /// function again, and the steps that are done do nothing the second
+    /// time. None means the IO finished inline and the loop starts over.
+    /// A foreign key violation replaces the FAIL error and keeps nothing.
     #[cold]
     #[inline(never)]
-    fn prepare_pending_fail(
+    fn finish_pending_fail(
         &self,
         state: &mut ProgramState,
+        connection: &Arc<Connection>,
         pager: &Arc<Pager>,
         waker: Option<&Waker>,
     ) -> Option<ProgramStep> {
         let fail_error = state
-            .pending_fail_prepare_error
+            .pending_fail_error
             .take()
             .expect("the caller checked the pending error");
-        let prepared = match self.maintain_views_for_kept_changes(state, pager) {
+        // While the commit waits for IO, `commit_state` is not `Ready`, so
+        // this is true again when the loop calls this function again.
+        let can_autocommit_now = state.can_autocommit_now(connection, true);
+        // FAIL does not apply to foreign key violations. As in SQLite
+        // (sqlite3VdbeHalt), a statement that leaves an immediate violation,
+        // or an autocommit statement that leaves a deferred violation, fails
+        // with the foreign key error, and its changes roll back as for ABORT.
+        if connection.foreign_keys_enabled() {
+            let fk_error = if state.get_fk_immediate_violations_during_stmt() > 0 {
+                Some(state.immediate_foreign_key_error())
+            } else if can_autocommit_now && connection.get_deferred_foreign_key_violations() > 0 {
+                Some(LimboError::ForeignKeyConstraint(
+                    "FOREIGN KEY constraint failed".to_string(),
+                ))
+            } else {
+                None
+            };
+            if let Some(fk_error) = fk_error {
+                return self.fail_step(state, connection, pager, fk_error);
+            }
+        }
+        let prepared = match self.maintain_views_for_kept_changes(state, connection, pager) {
             Ok(IOResult::Done(())) => execute::index_method_stage_statement_all(state),
             Ok(IOResult::IO(io)) => Ok(IOResult::IO(io)),
             Err(err) => Err(Box::new(err)),
         };
         match prepared {
-            Ok(IOResult::Done(())) => {
-                if let Err(abort_err) = self.abort(pager, Some(&fail_error), state, true) {
-                    tracing::error!("Abort failed after preparing FAIL index methods: {abort_err}");
-                }
-                Some(ProgramStep::Error(fail_error.into()))
-            }
+            Ok(IOResult::Done(())) => {}
             Ok(IOResult::IO(io)) => {
-                state.pending_fail_prepare_error = Some(fail_error);
-                io.set_waker(waker);
-                if io.is_explicit_yield() {
-                    return Some(ProgramStep::Yield);
-                }
-                let finished = io.finished();
-                state.io_completions = Some(io);
-                if !finished {
-                    return Some(ProgramStep::IO);
-                }
-                None
+                state.pending_fail_error = Some(fail_error);
+                return self.park_on_io(state, io, waker);
             }
             Err(prepare_error) => {
                 // FAIL may keep earlier base-table rows only when every
@@ -2879,61 +3090,138 @@ impl Program {
                 // returning the real preparation error to the caller.
                 let rollback_error =
                     LimboError::Raise(ResolveType::Rollback, prepare_error.clone());
-                if let Err(abort_err) = self.abort(pager, Some(&rollback_error), state, true) {
+                if let Err(abort_err) =
+                    self.abort(connection, pager, Some(&rollback_error), state, true)
+                {
                     tracing::error!(
                         "Abort also failed after FAIL index-method preparation: \
                          {abort_err}"
                     );
                 }
-                Some(ProgramStep::Error(prepare_error))
+                return Some(ProgramStep::Error(prepare_error));
             }
         }
+        if can_autocommit_now {
+            match self.commit_kept_changes(state, connection, pager) {
+                Ok(IOResult::Done(())) => {}
+                Ok(IOResult::IO(io)) => {
+                    state.pending_fail_error = Some(fail_error);
+                    return self.park_on_io(state, io, waker);
+                }
+                Err(commit_error) => {
+                    // The same as when the commit of a Halt fails: a busy
+                    // commit runs again on the next step, and any other
+                    // error replaces the FAIL error and ends the statement.
+                    let step = self.fail_step(state, connection, pager, *commit_error);
+                    turso_assert!(step.is_some(), "a commit error is not a FAIL error");
+                    if matches!(step, Some(ProgramStep::Busy)) {
+                        state.pending_fail_error = Some(fail_error);
+                    }
+                    return step;
+                }
+            }
+        }
+        if let Err(abort_err) = self.abort(connection, pager, Some(&fail_error), state, true) {
+            tracing::error!("Abort failed after keeping the FAIL changes: {abort_err}");
+        }
+        Some(ProgramStep::Error(fail_error.into()))
+    }
+
+    /// Commits the autocommit transaction of a statement that keeps its
+    /// changes: a statement that succeeds (see `execute::halt`), or one that
+    /// a FAIL error ends (see `finish_pending_fail`). Every step can wait
+    /// for IO. The caller then calls this function again, and the steps that
+    /// are done do nothing the second time.
+    fn commit_kept_changes(
+        &self,
+        state: &mut ProgramState,
+        connection: &Arc<Connection>,
+        pager: &Arc<Pager>,
+    ) -> IOResultOr<()> {
+        execute::vtab_commit_all(connection)?;
+        return_if_io!(execute::index_method_stage_statement_all(state));
+        state.end_statement(connection, pager, EndStatement::ReleaseSavepoint)?;
+        // Sequence backing-table compaction and sqlite_sequence sync are
+        // emitted as straight-line bytecode inside the nextval / advance_past
+        // / setval translators (`core/translate/sequence.rs`,
+        // `core/translate/expr/functions.rs`). By the time we reach the
+        // commit the backing tables are already single-row and
+        // `sqlite_sequence` is already in sync, so the commit does not invoke
+        // a sequence flush — keeping the commit within the vdbe async
+        // contract.
+        let mv_store = state.mv_store(connection).cloned();
+        return_if_io!(self.commit_txn(connection, pager.clone(), state, mv_store.as_ref(), false));
+        execute::index_method_on_transaction_committed_all(state, connection);
+        // Apply deferred CDC state and reset CDC txn ID after successful commit
+        if let Some(cdc_info) = state.pending_cdc_info.take() {
+            connection.set_capture_data_changes_info(cdc_info);
+        }
+        connection.set_cdc_transaction_id(-1);
+        Ok(IOResult::Done(()))
     }
 
     #[inline(never)]
-    fn periodic_checks(&self, state: &mut ProgramState, pager: &Arc<Pager>) -> Option<ProgramStep> {
-        let progress_ops = self.connection.progress_ops();
+    fn periodic_checks(
+        &self,
+        state: &mut ProgramState,
+        connection: &Arc<Connection>,
+        pager: &Arc<Pager>,
+    ) -> Option<ProgramStep> {
+        // The countdown step that reached zero is the one of the instruction
+        // at pc, which has not run yet: the metrics that the checks read
+        // leave it out, as the progress handler expects.
+        state.countdown_synced = state.countdown_synced.wrapping_sub(1);
+        state.sync_step_counts();
+        let progress_ops = connection.progress_ops();
         state.check_interval = if progress_ops == 0 || progress_ops >= MAX_CHECK_INTERVAL {
             MAX_CHECK_INTERVAL
         } else {
             progress_ops
         };
         state.check_countdown = state.check_interval;
-        if self.connection.is_closed() {
-            return Some(ProgramStep::Error(self.closed_during_step(pager)));
+        state.countdown_synced = state.check_countdown;
+        if connection.is_closed() {
+            return Some(ProgramStep::Error(
+                self.closed_during_step(connection, pager),
+            ));
         }
         // With no interrupt requested, no deadline and no progress handler
         // there is nothing to look at; the full test stays out of this
         // function so it is a leaf.
         let quiet = !state.is_interrupted()
-            && !self.connection.is_interrupted()
+            && !connection.is_interrupted()
             && state.query_deadline.is_none()
             && progress_ops == 0;
         if quiet {
             return None;
         }
-        self.periodic_interrupt_checks(state, pager)
+        self.periodic_interrupt_checks(state, connection, pager)
     }
 
     #[inline(never)]
     fn periodic_interrupt_checks(
         &self,
         state: &mut ProgramState,
+        connection: &Arc<Connection>,
         pager: &Arc<Pager>,
     ) -> Option<ProgramStep> {
         let prev_steps = state.metrics.vm_steps.saturating_sub(state.check_interval);
-        if self.maybe_request_interrupt(state, pager.io.as_ref(), prev_steps) {
-            return self.interrupted_during_step(state, pager);
+        if self.maybe_request_interrupt(state, connection, pager.io.as_ref(), prev_steps) {
+            return self.interrupted_during_step(state, connection, pager);
         }
         None
     }
 
     #[cold]
     #[inline(never)]
-    fn closed_during_step(&self, pager: &Arc<Pager>) -> Box<LimboError> {
+    fn closed_during_step(
+        &self,
+        connection: &Arc<Connection>,
+        pager: &Arc<Pager>,
+    ) -> Box<LimboError> {
         // Connection is closed for whatever reason, rollback the transaction.
-        if let TransactionState::Write { .. } = self.connection.get_tx_state() {
-            pager.rollback_tx(&self.connection);
+        if let TransactionState::Write { .. } = connection.get_tx_state() {
+            pager.rollback_tx(connection);
         }
         LimboError::InternalError("Connection closed".to_string()).into()
     }
@@ -2943,9 +3231,10 @@ impl Program {
     fn interrupted_during_step(
         &self,
         state: &mut ProgramState,
+        connection: &Arc<Connection>,
         pager: &Arc<Pager>,
     ) -> Option<ProgramStep> {
-        Some(match self.abort(pager, None, state, true) {
+        Some(match self.abort(connection, pager, None, state, true) {
             Ok(()) => ProgramStep::Interrupt,
             Err(err) => ProgramStep::Error(err.into()),
         })
@@ -2966,10 +3255,10 @@ impl Program {
         self.trace_registers(state, insn, vdbe_trace);
     }
 
-    /// An instruction that waits for IO: the statement parks on it and
-    /// resumes at the same PC, unless the IO is an explicit yield. None
-    /// means the IO already finished and the loop starts over to observe
-    /// its outcome.
+    /// An instruction, or the finish of a FAIL error, that waits for IO: the
+    /// statement parks on it and resumes the same work, unless the IO is an
+    /// explicit yield. None means the IO already finished and the loop
+    /// starts over to observe its outcome.
     #[inline(never)]
     fn park_on_io(
         &self,
@@ -2995,13 +3284,14 @@ impl Program {
     }
 
     /// An instruction that failed: a busy error retries at the same PC, a
-    /// trigger's FAIL is staged for the loop to prepare (None), and every
-    /// other error aborts the statement.
+    /// FAIL error is staged for the loop to finish (None), and every other
+    /// error aborts the statement.
     #[cold]
     #[inline(never)]
     fn fail_step(
         &self,
         state: &mut ProgramState,
+        connection: &Arc<Connection>,
         pager: &Arc<Pager>,
         err: LimboError,
     ) -> Option<ProgramStep> {
@@ -3009,23 +3299,22 @@ impl Program {
             LimboError::Busy => Some(ProgramStep::Busy),
             LimboError::BusySnapshot
                 if matches!(
-                    self.connection.transaction_state.get(),
+                    connection.transaction_state.get(),
                     TransactionState::None | TransactionState::Pending { .. }
                 ) =>
             {
                 Some(ProgramStep::Busy)
             }
-            err if ((matches!(err, LimboError::Constraint(_))
-                || matches!(err, LimboError::ConstraintViolation(_)))
+            err if (err.is_constraint_failure()
                 && !err.is_foreign_key_constraint()
                 && self.resolve_type == ResolveType::Fail)
                 || matches!(err, LimboError::Raise(ResolveType::Fail, _)) =>
             {
-                state.pending_fail_prepare_error = Some(err);
+                state.pending_fail_error = Some(err);
                 None
             }
             err => {
-                if let Err(abort_err) = self.abort(pager, Some(&err), state, true) {
+                if let Err(abort_err) = self.abort(connection, pager, Some(&err), state, true) {
                     tracing::error!("Abort failed during error handling: {abort_err}");
                 }
                 Some(ProgramStep::Error(err.into()))
@@ -3046,14 +3335,10 @@ impl Program {
         &self,
         state: &mut ProgramState,
         rollback: bool,
+        connection: &Arc<Connection>,
         pager: &Arc<Pager>,
     ) -> Result<IOResult<()>> {
-        match step_view_delta_batch(
-            &self.connection,
-            &mut state.view_delta_state,
-            rollback,
-            pager,
-        )? {
+        match step_view_delta_batch(connection, &mut state.view_delta_state, rollback, pager)? {
             IOResult::IO(io) => Ok(IOResult::IO(io)),
             IOResult::Done(()) => {
                 state.view_delta_state = ViewDeltaApplyState::NotStarted;
@@ -3076,16 +3361,18 @@ impl Program {
     pub(crate) fn maintain_views_for_kept_changes(
         &self,
         state: &mut ProgramState,
+        connection: &Arc<Connection>,
         pager: &Arc<Pager>,
     ) -> Result<IOResult<()>> {
-        if !state.is_active_write || self.connection.transaction_changes.is_empty() {
+        if !state.is_active_write || connection.transaction_changes.is_empty() {
             return Ok(IOResult::Done(()));
         }
-        self.apply_pending_view_deltas(state, false, pager)
+        self.apply_pending_view_deltas(state, false, connection, pager)
     }
 
     pub fn commit_txn(
         &self,
+        connection: &Arc<Connection>,
         pager: Arc<Pager>,
         program_state: &mut ProgramState,
         mv_store: Option<&Arc<MvStore>>,
@@ -3102,7 +3389,7 @@ impl Program {
         }
 
         // Apply any view deltas not already consumed at statement completion.
-        match self.apply_pending_view_deltas(program_state, rollback, &pager)? {
+        match self.apply_pending_view_deltas(program_state, rollback, connection, &pager)? {
             IOResult::IO(io) => return Ok(IOResult::IO(io)),
             IOResult::Done(_) => {}
         }
@@ -3111,7 +3398,7 @@ impl Program {
         // whose guard would otherwise make this top-level statement classify
         // itself as nested and skip transaction finalization entirely.
         program_state.close_virtual_table_cursors();
-        let tx_state = self.connection.get_tx_state();
+        let tx_state = connection.get_tx_state();
         if tx_state == TransactionState::None
             && matches!(program_state.commit_state, CommitState::Ready)
         {
@@ -3119,34 +3406,30 @@ impl Program {
             // any attached/temp database still has an active transaction before
             // bailing out. Defer these checks to here so the common case
             // (active main transaction) doesn't pay for the lock reads.
-            let has_attached_mv_tx = self.connection.next_attached_mv_tx().is_some();
-            let has_attached_wal_tx =
-                self.connection
-                    .with_all_attached_pagers_with_index(|pagers| {
-                        pagers.iter().any(|(_, pager)| pager.holds_read_lock())
-                    });
+            let has_attached_mv_tx = connection.next_attached_mv_tx().is_some();
+            let has_attached_wal_tx = connection.with_all_attached_pagers_with_index(|pagers| {
+                pagers.iter().any(|(_, pager)| pager.holds_read_lock())
+            });
             if !has_attached_mv_tx && !has_attached_wal_tx {
                 return Ok(IOResult::Done(()));
             }
         }
-        if self.connection.is_nested_stmt() {
+        if connection.is_nested_stmt() {
             // We don't want to commit on nested statements. Let parent handle it.
             return Ok(IOResult::Done(()));
         }
         let res = if let Some(mv_store) = mv_store {
-            self.commit_txn_mvcc(pager, program_state, mv_store, rollback)
+            self.commit_txn_mvcc(connection, pager, program_state, mv_store, rollback)
         } else {
-            self.commit_txn_wal(pager, program_state, rollback)
+            self.commit_txn_wal(connection, pager, program_state, rollback)
         }?;
         if !res.is_io() {
             if self.change_cnt_on {
-                self.connection
-                    .set_changes(program_state.n_change.load(Ordering::SeqCst));
-                self.connection
-                    .add_total_changes(program_state.n_total_change.load(Ordering::SeqCst));
+                connection.set_changes(program_state.n_change.load(Ordering::SeqCst));
+                connection.add_total_changes(program_state.n_total_change.load(Ordering::SeqCst));
             }
-            let transaction_finished = self.connection.auto_commit.load(Ordering::SeqCst)
-                && self.connection.get_tx_state() == TransactionState::None;
+            let transaction_finished = connection.auto_commit.load(Ordering::SeqCst)
+                && connection.get_tx_state() == TransactionState::None;
             if transaction_finished {
                 // Finalize the in-memory TEMP schema only when the outer
                 // transaction actually finishes. Updating the committed temp
@@ -3154,22 +3437,38 @@ impl Program {
                 // transaction would make a later full ROLLBACK restore
                 // uncommitted temp DDL.
                 if rollback {
-                    self.connection.rollback_temp_schema();
+                    connection.rollback_temp_schema();
                 } else {
-                    self.connection.commit_temp_schema();
+                    connection.commit_temp_schema();
                 }
             }
         }
         Ok(res)
     }
 
+    /// Like SQLite's `sqlite3VdbeHalt`, `PRAGMA defer_foreign_keys` turns off
+    /// when a statement that reads a database file ends and no transaction is
+    /// left open. That covers COMMIT, ROLLBACK, autocommit statements, and
+    /// statements such as `PRAGMA journal_mode` or EXPLAIN that start no
+    /// transaction.
+    pub(crate) fn reset_defer_foreign_keys_after_statement(&self, connection: &Connection) {
+        if self.reads_database_file
+            && !connection.is_nested_stmt()
+            && connection.auto_commit.load(Ordering::SeqCst)
+            && connection.get_tx_state() == TransactionState::None
+        {
+            connection.set_defer_foreign_keys(false);
+        }
+    }
+
     fn commit_txn_wal(
         &self,
+        connection: &Arc<Connection>,
         pager: Arc<Pager>,
         program_state: &mut ProgramState,
         rollback: bool,
     ) -> IOResultOr<()> {
-        let connection = self.connection.clone();
+        let connection = connection.clone();
         let auto_commit = connection.auto_commit.load(Ordering::SeqCst);
         let tx_state = connection.get_tx_state();
         tracing::debug!(
@@ -3262,12 +3561,13 @@ impl Program {
     /// exists in legacy rollback journal mode, which we do not support.
     fn commit_txn_mvcc(
         &self,
+        connection: &Arc<Connection>,
         pager: Arc<Pager>,
         program_state: &mut ProgramState,
         mv_store: &Arc<MvStore>,
         rollback: bool,
     ) -> IOResultOr<()> {
-        let conn = self.connection.clone();
+        let conn = connection.clone();
         let auto_commit = conn.auto_commit.load(Ordering::SeqCst);
         if !auto_commit {
             return Ok(IOResult::Done(()));
@@ -3551,6 +3851,7 @@ impl Program {
     /// `ProgramState::can_autocommit_now`).
     pub fn abort(
         &self,
+        connection: &Arc<Connection>,
         pager: &Arc<Pager>,
         err: Option<&LimboError>,
         state: &mut ProgramState,
@@ -3595,11 +3896,11 @@ impl Program {
         }
 
         let mut abort_error: Option<LimboError> = None;
-        if let Err(err) = execute::abort_active_subprogram(self, state, err) {
+        if let Err(err) = execute::abort_active_subprogram(connection, state, err) {
             capture_abort_error(&mut abort_error, err, "Failed to abort active subprogram");
         }
         state.extension_state = crate::native_ext::ExtensionState::None;
-        crate::native_ext::abort_aggregates(&mut state.registers);
+        crate::native_ext::abort_aggregates(&mut state.registers.write(..));
         state.explicit_checkpoint_guard = None;
         // PRAGMA journal_mode owns its MVCC checkpoint in active_op_state rather
         // than commit_state. Clean it before transaction abort logic inspects
@@ -3626,9 +3927,7 @@ impl Program {
         // writer parks forever on the leaked `pager_commit_lock`. The
         // following err-match's no-rollback arms (Busy / TxError / etc.)
         // would otherwise skip this cleanup.
-        state
-            .commit_state
-            .cleanup_abandoned_mvcc_commit(&self.connection);
+        state.commit_state.cleanup_abandoned_mvcc_commit(connection);
 
         // ParseSchema owns a nested helper statement on this connection and
         // stores `auto_commit=false` for its duration. If the program aborts
@@ -3640,7 +3939,7 @@ impl Program {
         // (and the cleared auto_commit) into subsequent statements — which
         // then appear to succeed without ever committing.
         if let Some(inner) = state.active_op_state.take_parse_schema_if_active() {
-            self.connection
+            connection
                 .auto_commit
                 .store(inner.previous_auto_commit(), Ordering::SeqCst);
             drop(inner);
@@ -3649,7 +3948,7 @@ impl Program {
         // VACUUM (and VACUUM INTO) state can own internal helper statements whose drop path
         // releases nested guards. Clean it before checking whether this program
         // is itself nested; otherwise abort could skip top-level cleanup.
-        if let Err(err) = execute::cleanup_vacuum_state(&self.connection, state) {
+        if let Err(err) = execute::cleanup_vacuum_state(connection, state) {
             capture_abort_error(
                 &mut abort_error,
                 err,
@@ -3665,14 +3964,14 @@ impl Program {
         // trigger's index-method writes and the kept rows keep their index
         // entries — so it must not discard staged index-method work here.
         // FAIL-class errors likewise keep the changes made before the error:
-        // their index-method writes were staged by the interception in
-        // `program_step` before abort() was called (and, on the autocommit
-        // path, already committed by halt()), so discarding cursor state here
-        // would deliver a rollback outcome for work that commits below.
+        // `finish_pending_fail` staged their index-method writes before
+        // abort() was called (and, on the autocommit path, already
+        // committed them), so discarding cursor state here would deliver a
+        // rollback outcome for work that is kept.
         let keeps_prior_changes = match err {
             Some(LimboError::RaiseIgnore) => true,
             Some(LimboError::Raise(ResolveType::Fail, _)) => true,
-            Some(error @ (LimboError::Constraint(_) | LimboError::ConstraintViolation(_))) => {
+            Some(error) if error.is_constraint_failure() => {
                 !error.is_foreign_key_constraint() && self.resolve_type == ResolveType::Fail
             }
             _ => false,
@@ -3686,7 +3985,7 @@ impl Program {
         // was already ended by op_program; calling end again would pop the wrong
         // entry from the executing_triggers stack.
         if self.is_trigger_subprogram() && state.execution_state.is_running() {
-            self.connection.end_trigger_execution();
+            connection.executing_triggers.pop();
         }
         // Roll back any in-flight autonomous sequence inner-tx and restore
         // the connection's `mv_tx` slot to the saved outer tx BEFORE the
@@ -3710,7 +4009,7 @@ impl Program {
         if err.is_some() && !pager.is_checkpointing() {
             if let Some(pending) = state.sequence_inner_tx_pending.as_ref() {
                 if let Some((outer_tx_id, _)) = pending.saved_outer {
-                    if let Some(mv_store) = self.connection.mv_store_for_db(pending.db) {
+                    if let Some(mv_store) = connection.mv_store_for_db(pending.db) {
                         if let Err(e) = mv_store.rollback_first_savepoint(outer_tx_id) {
                             tracing::error!(
                                 "Failed to rollback outer-tx savepoint after sequence \
@@ -3722,11 +4021,11 @@ impl Program {
             }
         }
         // Errors from nested statements are handled by the parent statement.
-        if !self.connection.is_nested_stmt() && !self.is_trigger_subprogram() {
+        if !connection.is_nested_stmt() && !self.is_trigger_subprogram() {
             state.pending_fresh_tx = None;
             let unfinished_statement_reset_or_drop =
                 err.is_none() && state.execution_state.is_running();
-            let inside_explicit_transaction = !self.connection.get_auto_commit();
+            let inside_explicit_transaction = !connection.get_auto_commit();
             let unfinished_writer = state.is_active_write;
             let can_rollback_just_this_statement =
                 state.auto_txn_cleanup == TxnCleanup::RollbackSavepoint;
@@ -3740,18 +4039,18 @@ impl Program {
                 // returns IO before reaching Done. If the caller drops that
                 // statement, we cannot pretend COMMIT is still safe: there is
                 // no statement savepoint to undo only the partial UPDATE.
-                self.connection.mark_tx_poisoned();
+                connection.mark_tx_poisoned();
                 // The transaction can no longer commit. Drop the unfinished
                 // writer's view changes too, so the change log stays empty
                 // while no write statement runs (see
                 // `maintain_views_for_kept_changes`).
-                if !self.connection.transaction_changes.is_empty() {
-                    self.connection.transaction_changes.clear();
+                if !connection.transaction_changes.is_empty() {
+                    connection.transaction_changes.clear();
                 }
             }
 
-            let can_autocommit_now = state.can_autocommit_now(&self.connection, self_counted);
-            let is_mvcc = state.mv_store(&self.connection).is_some();
+            let can_autocommit_now = state.can_autocommit_now(connection, self_counted);
+            let is_mvcc = state.mv_store(connection).is_some();
             let changed_shared_mvcc_auto_txn = !can_autocommit_now
                 && state.auto_txn_cleanup == TxnCleanup::RollbackTxn
                 && state.n_change.load(Ordering::SeqCst) > 0;
@@ -3770,17 +4069,14 @@ impl Program {
                 // For ON CONFLICT FAIL, do NOT rollback the statement savepoint —
                 // changes made before the error should persist.
                 // For all other resolve types (ABORT, ROLLBACK, etc.), rollback the statement.
-                let is_fail_constraint = ((matches!(err, Some(LimboError::Constraint(_)))
-                    || matches!(err, Some(LimboError::ConstraintViolation(_))))
+                let is_fail_constraint = (err.is_some_and(LimboError::is_constraint_failure)
                     && !err.is_some_and(LimboError::is_foreign_key_constraint)
                     && self.resolve_type == ResolveType::Fail)
                     || matches!(err, Some(LimboError::Raise(ResolveType::Fail, _)));
                 if !is_fail_constraint {
-                    if let Err(end_stmt_err) = state.end_statement(
-                        &self.connection,
-                        pager,
-                        EndStatement::RollbackSavepoint,
-                    ) {
+                    if let Err(end_stmt_err) =
+                        state.end_statement(connection, pager, EndStatement::RollbackSavepoint)
+                    {
                         capture_abort_error(
                             &mut abort_error,
                             end_stmt_err,
@@ -3810,28 +4106,32 @@ impl Program {
                 // Schema updated errors do not cause a rollback; the statement will be reprepared and retried,
                 // and the caller is expected to handle transaction cleanup explicitly if needed.
                 Some(LimboError::SchemaUpdated) => {}
-                Some(LimboError::WriteWriteConflict | LimboError::SchemaConflict) => {
+                Some(
+                    LimboError::WriteWriteConflict
+                    | LimboError::SchemaConflict
+                    | LimboError::CommitDependencyAborted,
+                ) => {
                     // These MVCC errors mean the current transaction cannot
                     // commit. Roll it back even if this statement opened a
                     // statement savepoint, as DDL does.
-                    if let Err(err) = self.rollback_pending_sequence_outer_tx(state) {
+                    if let Err(err) = self.rollback_pending_sequence_outer_tx(state, connection) {
                         capture_abort_error(
                             &mut abort_error,
                             err,
                             "Failed to rollback saved outer transaction after sequence conflict",
                         );
                     }
-                    self.rollback_current_txn(pager);
-                    self.connection.set_changes(0);
+                    self.rollback_current_txn(connection, pager);
+                    connection.set_changes(0);
                 }
                 // Foreign key constraint errors: ON CONFLICT does NOT apply to FK violations.
                 // FK errors always behave like ABORT: rollback statement,
                 // rollback transaction in autocommit mode.
                 Some(error) if error.is_foreign_key_constraint() => {
                     if must_rollback_tx_if_needed {
-                        self.rollback_current_txn(pager);
+                        self.rollback_current_txn(connection, pager);
                     }
-                    self.connection.set_changes(0);
+                    connection.set_changes(0);
                 }
                 // Constraint and RAISE errors: behavior depends on the effective resolve type.
                 // For normal constraints, the resolve type comes from the statement (ON CONFLICT).
@@ -3839,24 +4139,27 @@ impl Program {
                 // - ROLLBACK: rollback the entire transaction regardless of autocommit mode
                 // - FAIL: don't rollback anything - changes persist, transaction stays active
                 // - ABORT (default): rollback statement, rollback txn if autocommit
-                Some(LimboError::Constraint(_))
-                | Some(LimboError::ConstraintViolation(_))
-                | Some(LimboError::Raise(_, _)) => {
+                Some(error)
+                    if error.is_constraint_failure()
+                        || matches!(error, LimboError::Raise(_, _)) =>
+                {
                     let effective_resolve = match err {
                         Some(LimboError::Raise(rt, _)) => *rt,
                         _ => self.resolve_type,
                     };
                     match effective_resolve {
                         ResolveType::Rollback => {
-                            self.rollback_current_txn(pager);
+                            self.rollback_current_txn(connection, pager);
                             // All deferred FK violations are undone by the full rollback.
-                            self.connection.clear_deferred_foreign_key_violations();
+                            connection.clear_deferred_foreign_key_violations();
                         }
                         ResolveType::Fail => {
                             // FAIL: Don't rollback the transaction.
-                            // Changes made before the error persist.
+                            // Changes made before the error persist. In
+                            // autocommit mode `finish_pending_fail` already
+                            // released the savepoint and committed them.
                             if let Err(end_stmt_err) = state.end_statement(
-                                &self.connection,
+                                connection,
                                 pager,
                                 EndStatement::ReleaseSavepoint,
                             ) {
@@ -3871,75 +4174,10 @@ impl Program {
                             // Clear it so rollback_pending_fresh_tx_if_needed does not
                             // undo it after abort() returns.
                             state.pending_fresh_tx = None;
-                            if can_autocommit_now {
-                                // Autocommit FAIL: commit partial changes.
-                                // This matches halt()'s FAIL+autocommit path.
-                                // Index-method writes were already staged by
-                                // the FAIL interception in `program_step`
-                                // (the resumable path) before abort() ran, so
-                                // there is nothing left to stage here.
-                                let mv_store = self.connection.mv_store();
-                                if let Err(e) = execute::vtab_commit_all(&self.connection) {
-                                    capture_abort_error(
-                                        &mut abort_error,
-                                        e,
-                                        "vtab_commit_all failed during FAIL abort",
-                                    );
-                                }
-                                let mut committed = false;
-                                loop {
-                                    match self.commit_txn(
-                                        pager.clone(),
-                                        state,
-                                        mv_store.as_ref(),
-                                        false,
-                                    ) {
-                                        Ok(IOResult::Done(_)) => {
-                                            committed = true;
-                                            break;
-                                        }
-                                        Ok(IOResult::IO(io)) => {
-                                            if let Err(e) = io.wait(pager.io.as_ref()) {
-                                                capture_abort_error(
-                                                    &mut abort_error,
-                                                    e,
-                                                    "IO error during FAIL commit in abort",
-                                                );
-                                                break;
-                                            }
-                                        }
-                                        Err(e) => {
-                                            capture_abort_error(
-                                                &mut abort_error,
-                                                *e,
-                                                "commit_txn failed during FAIL abort",
-                                            );
-                                            break;
-                                        }
-                                    }
-                                }
-                                // Deliver the committed outcome exactly once.
-                                // For a plain constraint error with FAIL
-                                // resolution, halt() already committed and
-                                // delivered it before returning the error;
-                                // only the trigger RAISE(FAIL) shape reaches
-                                // the commit through this arm.
-                                let halt_already_delivered = matches!(
-                                    err,
-                                    Some(LimboError::Constraint(_))
-                                        | Some(LimboError::ConstraintViolation(_))
-                                );
-                                if committed && !halt_already_delivered {
-                                    execute::index_method_on_transaction_committed_all(
-                                        state,
-                                        &self.connection,
-                                    );
-                                }
-                            }
                         }
                         _ => {
                             if must_rollback_tx_if_needed {
-                                self.rollback_current_txn(pager);
+                                self.rollback_current_txn(connection, pager);
                             }
                         }
                     }
@@ -3947,12 +4185,12 @@ impl Program {
                         ResolveType::Fail => state.n_change.load(Ordering::SeqCst),
                         _ => 0,
                     };
-                    self.connection.set_changes(last_change);
+                    connection.set_changes(last_change);
                     // The rows FAIL keeps also count in total_changes(). An
                     // autocommit statement added them when it committed; one
                     // inside an open transaction adds them here.
                     if matches!(effective_resolve, ResolveType::Fail) && !can_autocommit_now {
-                        self.connection
+                        connection
                             .add_total_changes(state.n_total_change.swap(0, Ordering::SeqCst));
                     }
                 }
@@ -3968,7 +4206,7 @@ impl Program {
                 _ => match state.auto_txn_cleanup {
                     TxnCleanup::RollbackTxn => {
                         if must_rollback_tx_if_needed {
-                            self.rollback_current_txn(pager);
+                            self.rollback_current_txn(connection, pager);
                         }
                     }
                     TxnCleanup::RollbackSavepoint => {
@@ -3979,10 +4217,10 @@ impl Program {
                         // SQLite on SQLITE_IOERR.
                         let io_error = matches!(err, Some(LimboError::CompletionError(_)));
                         if can_autocommit_now || io_error {
-                            self.rollback_current_txn(pager);
+                            self.rollback_current_txn(connection, pager);
                         } else if err.is_none() && !pager.is_checkpointing() {
                             if let Err(end_stmt_err) = state.end_statement(
-                                &self.connection,
+                                connection,
                                 pager,
                                 EndStatement::RollbackSavepoint,
                             ) {
@@ -4024,8 +4262,8 @@ impl Program {
                             && !forces_rollback
                             && {
                                 let baseline = state.write_baseline;
-                                let mv_store = state.mv_store(&self.connection).cloned();
-                                baseline.advanced(mv_store.as_deref(), &self.connection, pager)
+                                let mv_store = state.mv_store(connection).cloned();
+                                baseline.advanced(mv_store.as_deref(), connection, pager)
                             };
                         if wrote_without_savepoint {
                             tracing::error!(
@@ -4039,16 +4277,16 @@ impl Program {
                             );
                         }
                         if can_autocommit_now || forces_rollback || wrote_without_savepoint {
-                            self.rollback_current_txn(pager);
+                            self.rollback_current_txn(connection, pager);
                         }
                     }
                 },
             }
             if (must_rollback_tx_if_needed || inside_explicit_transaction)
                 && !keeps_prior_changes
-                && self.connection.get_auto_commit()
+                && connection.get_auto_commit()
             {
-                if let Err(err) = execute::vtab_rollback_all(&self.connection) {
+                if let Err(err) = execute::vtab_rollback_all(connection) {
                     capture_abort_error(
                         &mut abort_error,
                         err,
@@ -4068,9 +4306,9 @@ impl Program {
         Ok(())
     }
 
-    fn rollback_current_txn(&self, pager: &Arc<Pager>) {
-        self.connection.rollback_current_txn_state(pager, true);
-        self.connection.set_cdc_transaction_id(-1);
+    fn rollback_current_txn(&self, connection: &Arc<Connection>, pager: &Arc<Pager>) {
+        connection.rollback_current_txn_state(pager, true);
+        connection.set_cdc_transaction_id(-1);
     }
 
     /// MVCC sequence operations run in a separate inner tx, which temporarily
@@ -4079,7 +4317,11 @@ impl Program {
     /// `saved_outer`, not in `connection.mv_tx`. Roll it back here and clear
     /// `saved_outer` so later statement cleanup cannot restore a transaction
     /// that has already been aborted.
-    fn rollback_pending_sequence_outer_tx(&self, state: &mut ProgramState) -> Result<()> {
+    fn rollback_pending_sequence_outer_tx(
+        &self,
+        state: &mut ProgramState,
+        connection: &Arc<Connection>,
+    ) -> Result<()> {
         let Some(pending) = state.sequence_inner_tx_pending.as_mut() else {
             return Ok(());
         };
@@ -4091,23 +4333,23 @@ impl Program {
                     .to_string(),
             )
         })?;
-        let mv_store = self.connection.mv_store_for_db(db).ok_or_else(|| {
+        let mv_store = connection.mv_store_for_db(db).ok_or_else(|| {
             LimboError::InternalError(
                 "sequence inner transaction has no MV store during conflict rollback".to_string(),
             )
         })?;
-        let pager = self.connection.get_pager_from_database_index(&db)?;
+        let pager = connection.get_pager_from_database_index(&db)?;
         if !mv_store.is_tx_rollbackable(outer_tx_id) {
             return Err(LimboError::InternalError(format!(
                 "saved sequence outer transaction {outer_tx_id} is not rollbackable during \
                  conflict rollback"
             )));
         }
-        mv_store.rollback_tx(outer_tx_id, pager, &self.connection, db);
+        mv_store.rollback_tx(outer_tx_id, pager, connection, db);
         // `rollback_tx` clears the connection's MVCC tx slot for this db. The caller's
         // generic rollback then has no current tx to inspect, so it will not flip
         // autocommit for us.
-        self.connection.auto_commit.store(true, Ordering::SeqCst);
+        connection.auto_commit.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -4135,22 +4377,6 @@ fn add_to_change_count(count: &AtomicI64, amount: i64) {
         count.load(Ordering::Relaxed).wrapping_add(amount),
         Ordering::Relaxed,
     );
-}
-
-/// Split a register slice into an immutable ref and a mutable ref at two distinct indices.
-pub(crate) fn split_registers(
-    registers: &mut [Register],
-    src: usize,
-    dst: usize,
-) -> (&Register, &mut Register) {
-    debug_assert_ne!(src, dst, "split_registers: src and dst must differ");
-    if src < dst {
-        let (left, right) = registers.split_at_mut(dst);
-        (&left[src], &mut right[0])
-    } else {
-        let (left, right) = registers.split_at_mut(src);
-        (&right[0], &mut left[dst])
-    }
 }
 
 pub fn registers_to_ref_values<'a>(
@@ -4270,19 +4496,35 @@ impl Row {
 pub trait ValueIteratorExt {
     /// Skips `n` elements and writes the value directly to the register.
     /// Returns `Some(Ok(()))` on success, `Some(Err(...))` on parse error,
-    /// or `None` if there are fewer than `n+1` elements.
-    fn nth_into_register(&mut self, n: usize, dest: &mut Register) -> Option<Result<()>>;
+    /// or `None` if there are fewer than `n+1` elements. A NaN follows
+    /// `nan_policy`.
+    fn nth_into_register(
+        &mut self,
+        n: usize,
+        dest: &mut Register,
+        nan_policy: NanPolicy,
+    ) -> Option<Result<()>>;
 
     /// Skips `skip` elements, then decodes one value into each register of `dests` in order.
     /// Returns the number of registers filled, which is less than `dests.len()` when the record
-    /// has fewer elements; registers past the returned count are left untouched.
-    fn decode_into_registers_after(&mut self, skip: usize, dests: &mut [Register])
-        -> Result<usize>;
+    /// has fewer elements; registers past the returned count are left untouched. A NaN follows
+    /// `nan_policy`.
+    fn decode_into_registers_after(
+        &mut self,
+        skip: usize,
+        dests: &mut [Register],
+        nan_policy: NanPolicy,
+    ) -> Result<usize>;
 }
 
 impl<'a> ValueIteratorExt for crate::types::ValueIterator<'a> {
     #[inline(always)]
-    fn nth_into_register(&mut self, n: usize, dest: &mut Register) -> Option<Result<()>> {
+    fn nth_into_register(
+        &mut self,
+        n: usize,
+        dest: &mut Register,
+        nan_policy: NanPolicy,
+    ) -> Option<Result<()>> {
         let mut header = self.header_section_ref();
         let mut data = self.data_section_ref();
 
@@ -4299,7 +4541,7 @@ impl<'a> ValueIteratorExt for crate::types::ValueIterator<'a> {
         };
         // Update iterator state
         self.set_header_section(header);
-        let result = decode_serial_type_into_register(serial_type, &mut data, dest);
+        let result = decode_serial_type_into_register(serial_type, &mut data, dest, nan_policy);
         self.set_data_section(data);
         Some(result)
     }
@@ -4312,6 +4554,7 @@ impl<'a> ValueIteratorExt for crate::types::ValueIterator<'a> {
         &mut self,
         skip: usize,
         dests: &mut [Register],
+        nan_policy: NanPolicy,
     ) -> Result<usize> {
         let mut header = self.header_section_ref();
         let mut data = self.data_section_ref();
@@ -4322,7 +4565,7 @@ impl<'a> ValueIteratorExt for crate::types::ValueIterator<'a> {
                 break;
             }
             let serial_type = read_serial_type(&mut header)?;
-            decode_serial_type_into_register(serial_type, &mut data, dest)?;
+            decode_serial_type_into_register(serial_type, &mut data, dest, nan_policy)?;
             decoded += 1;
         }
         self.set_header_section(header);
@@ -4370,6 +4613,41 @@ fn read_serial_type(header: &mut &[u8]) -> Result<u64> {
     Ok(serial_type)
 }
 
+/// The type of the value that the record `payload` stores in `column`, read
+/// from its serial type, or `None` when the record has fewer columns.
+pub(crate) fn record_column_type(
+    payload: &[u8],
+    column: usize,
+) -> Result<Option<crate::types::ValueType>> {
+    let mut header = crate::types::ValueIterator::new(payload)?.header_section_ref();
+    for _ in 0..column {
+        if header.is_empty() {
+            return Ok(None);
+        }
+        read_serial_type(&mut header)?;
+    }
+    if header.is_empty() {
+        return Ok(None);
+    }
+    use crate::types::{SerialType, SerialTypeKind, ValueType};
+    // Serial type 7 is a REAL even when its bits are a NaN, which reads as NULL.
+    let value_type = match SerialType::try_from(read_serial_type(&mut header)?)?.kind() {
+        SerialTypeKind::Null => ValueType::Null,
+        SerialTypeKind::I8
+        | SerialTypeKind::I16
+        | SerialTypeKind::I24
+        | SerialTypeKind::I32
+        | SerialTypeKind::I48
+        | SerialTypeKind::I64
+        | SerialTypeKind::ConstInt0
+        | SerialTypeKind::ConstInt1 => ValueType::Integer,
+        SerialTypeKind::F64 => ValueType::Float,
+        SerialTypeKind::Text => ValueType::Text,
+        SerialTypeKind::Blob => ValueType::Blob,
+    };
+    Ok(Some(value_type))
+}
+
 /// Puts a TEXT value in a register that does not hold text yet.
 #[cold]
 #[inline(never)]
@@ -4390,12 +4668,13 @@ fn start_blob_register(dest: &mut Register, blob_data: &[u8]) -> Result<()> {
 }
 
 /// Decodes the value of `serial_type` at the front of `data` into `dest`
-/// and moves `data` past it.
+/// and moves `data` past it. A NaN follows `nan_policy`.
 #[inline(always)]
 pub(crate) fn decode_serial_type_into_register(
     serial_type: u64,
     data: &mut &[u8],
     dest: &mut Register,
+    nan_policy: NanPolicy,
 ) -> Result<()> {
     use crate::types::Extendable;
     match serial_type {
@@ -4469,13 +4748,15 @@ pub(crate) fn decode_serial_type_into_register(
             if unlikely(data.len() < 8) {
                 return Err(LimboError::Corrupt("Invalid 8-byte float".into()));
             }
-            let val = f64::from_be_bytes([
+            match crate::Double::from_record_bytes([
                 data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
-            ]);
-            if let Some(nn) = NonNan::new(val) {
-                dest.set_float(nn);
-            } else {
-                dest.set_null();
+            ]) {
+                // Only this type gives a NaN. Where NaN is not a value, it is
+                // NULL here, as NanPolicy::normalize makes it.
+                Some(real) if !(real.is_nan() && nan_policy == NanPolicy::Null) => {
+                    dest.set_float(real)
+                }
+                _ => dest.set_null(),
             }
             *data = &data[8..];
         }
@@ -4537,8 +4818,7 @@ pub(crate) fn decode_serial_type_into_register(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::roles::SessionRole;
-    use crate::ConnectOpts;
+
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     #[test]
@@ -4561,35 +4841,6 @@ mod tests {
         let returned = result.unwrap_err();
         assert_eq!(std::ptr::from_ref(returned.as_ref()), original);
         assert!(matches!(*returned, LimboError::InternalError(ref msg) if msg == "test error"));
-    }
-
-    #[test]
-    fn normal_step_preserves_execution_state_with_and_without_tracing() {
-        for trace in [false, true] {
-            let io = Arc::new(crate::MemoryIO::new());
-            let db =
-                crate::Database::open_file(io, ":memory:", Arc::new(crate::EngineDialect)).unwrap();
-            let conn = db
-                .connect(ConnectOpts::new(SessionRole::Superuser))
-                .unwrap();
-            conn.set_vdbe_trace(trace);
-            let mut stmt = conn.prepare("SELECT 1 UNION ALL SELECT 2").unwrap();
-            assert_eq!(stmt.execution_state(), ProgramExecutionState::Init);
-            assert!(matches!(stmt.step().unwrap(), StepResult::Row));
-            assert_eq!(stmt.execution_state(), ProgramExecutionState::Running);
-            assert!(matches!(stmt.step().unwrap(), StepResult::Row));
-            assert!(matches!(stmt.step().unwrap(), StepResult::Done));
-            assert_eq!(stmt.execution_state(), ProgramExecutionState::Done);
-
-            let mut stmt = conn.prepare("SELECT abs(-9223372036854775808)").unwrap();
-            assert!(matches!(stmt.step(), Err(LimboError::IntegerOverflow)));
-            assert_eq!(stmt.execution_state(), ProgramExecutionState::Failed);
-
-            conn.set_progress_handler(1, Some(Box::new(|| true)));
-            let mut stmt = conn.prepare("WITH RECURSIVE t(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM t WHERE x<1000) SELECT sum(x) FROM t").unwrap();
-            assert!(matches!(stmt.step().unwrap(), StepResult::Interrupt));
-            assert_eq!(stmt.execution_state(), ProgramExecutionState::Interrupted);
-        }
     }
 
     #[test]
@@ -4620,7 +4871,7 @@ mod tests {
     fn decode_one_text(payload: &[u8], destination: &mut Register) -> Result<()> {
         let mut iterator = crate::types::ValueIterator::new(payload)?;
         iterator
-            .nth_into_register(0, destination)
+            .nth_into_register(0, destination, NanPolicy::Null)
             .expect("record contains one value")
     }
 
@@ -4712,7 +4963,7 @@ mod tests {
         let mut destination = Register::Value(Value::Null);
 
         let result = iterator
-            .nth_into_register(0, &mut destination)
+            .nth_into_register(0, &mut destination, NanPolicy::Null)
             .expect("record contains one value");
 
         assert!(
@@ -4875,8 +5126,8 @@ mod shuttle_tests {
                 let mut state = create_test_state(10, 2);
 
                 // Write some data to registers
-                state.registers[0].set_int(42);
-                state.registers[1].set_text(Text::new("test".to_string()));
+                state.registers.set_int(0, 42);
+                state.registers.set_text(1, Text::new("test".to_string()));
 
                 // Send state to another thread
                 let handle = thread::spawn(move || {
@@ -4892,7 +5143,7 @@ mod shuttle_tests {
                     }
 
                     // Modify in new thread
-                    state.registers[2].set_int(100);
+                    state.registers.set_int(2, 100);
                     state
                 });
 
@@ -4915,9 +5166,9 @@ mod shuttle_tests {
                 let mut state = create_test_state(10, 2);
 
                 // Set up registers with test data
-                state.registers[0].set_int(1);
-                state.registers[1].set_int(2);
-                state.registers[2].set_int(3);
+                state.registers.set_int(0, 1);
+                state.registers.set_int(1, 2);
+                state.registers.set_int(2, 3);
 
                 // Create a result_row pointing to registers
                 state.result_row = Some(Row {
@@ -4959,8 +5210,8 @@ mod shuttle_tests {
                 let mut state = create_test_state(10, 2);
 
                 // Set up registers
-                state.registers[0].set_int(42);
-                state.registers[1].set_int(43);
+                state.registers.set_int(0, 42);
+                state.registers.set_int(1, 43);
 
                 // Create result_row
                 state.result_row = Some(Row {
@@ -5011,7 +5262,7 @@ mod shuttle_tests {
 
                 // Set up registers with distinct values
                 for i in 0..5 {
-                    state.registers[i].set_int(i as i64 * 10);
+                    state.registers.set_int(i, i as i64 * 10);
                 }
 
                 state.result_row = Some(Row {
@@ -5053,7 +5304,7 @@ mod shuttle_tests {
             || {
                 let mut state = create_test_state(10, 2);
 
-                state.registers[0].set_int(100);
+                state.registers.set_int(0, 100);
                 state.result_row = Some(Row {
                     values: &state.registers[0] as *const Register,
                     count: 1,
@@ -5084,7 +5335,7 @@ mod shuttle_tests {
             || {
                 let mut state = create_test_state(10, 2);
 
-                state.registers[0].set_int(1);
+                state.registers.set_int(0, 1);
                 state.result_row = Some(Row {
                     values: &state.registers[0] as *const Register,
                     count: 1,
@@ -5094,7 +5345,7 @@ mod shuttle_tests {
                 let _ = state.result_row.take();
 
                 // Now safe to modify registers
-                state.registers[0].set_int(999);
+                state.registers.set_int(0, 999);
 
                 // Create new row pointing to modified registers
                 state.result_row = Some(Row {
@@ -5119,14 +5370,14 @@ mod shuttle_tests {
         shuttle::check_random(
             || {
                 let mut state = create_test_state(10, 2);
-                state.registers[0].set_int(0);
+                state.registers.set_int(0, 0);
 
                 // Thread 1: increment
                 let h1 = thread::spawn(move || {
                     if let Register::Value(Value::Numeric(Numeric::Integer(v))) =
                         &state.registers[0]
                     {
-                        state.registers[0].set_int(v + 1);
+                        state.registers.set_int(0, v + 1);
                     }
                     state
                 });
@@ -5138,7 +5389,7 @@ mod shuttle_tests {
                     if let Register::Value(Value::Numeric(Numeric::Integer(v))) =
                         &state.registers[0]
                     {
-                        state.registers[0].set_int(v + 1);
+                        state.registers.set_int(0, v + 1);
                     }
                     state
                 });
@@ -5150,7 +5401,7 @@ mod shuttle_tests {
                     if let Register::Value(Value::Numeric(Numeric::Integer(v))) =
                         &state.registers[0]
                     {
-                        state.registers[0].set_int(v + 1);
+                        state.registers.set_int(0, v + 1);
                     }
                     state
                 });
@@ -5177,7 +5428,7 @@ mod shuttle_tests {
 
                 // Initialize with test data
                 for i in 0..5 {
-                    state.registers[i].set_int(i as i64);
+                    state.registers.set_int(i, i as i64);
                 }
 
                 let state = Arc::new(state);
@@ -5215,9 +5466,9 @@ mod shuttle_tests {
             || {
                 let mut state = create_test_state(10, 2);
 
-                state.registers[0].set_int(10);
-                state.registers[1].set_int(20);
-                state.registers[2].set_int(30);
+                state.registers.set_int(0, 10);
+                state.registers.set_int(1, 20);
+                state.registers.set_int(2, 30);
 
                 state.result_row = Some(Row {
                     values: &state.registers[0] as *const Register,
@@ -5262,7 +5513,7 @@ mod shuttle_tests {
 
                 // Fill registers with identifiable data
                 for i in 0..20 {
-                    state.registers[i].set_int(i as i64 * 100);
+                    state.registers.set_int(i, i as i64 * 100);
                 }
 
                 state.result_row = Some(Row {

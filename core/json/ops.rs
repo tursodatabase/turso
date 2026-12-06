@@ -1,7 +1,7 @@
 use super::{
-    convert_dbtype_to_jsonb, curry_convert_dbtype_to_jsonb, json_document_to_db_type,
-    json_edit_path, json_path_from_db_value, json_path_text,
-    jsonb::{DeleteOperation, InsertOperation, ReplaceOperation},
+    cached_json_path, convert_dbtype_to_jsonb, curry_convert_dbtype_to_jsonb,
+    json_document_to_db_type, json_edit_path, json_path_text,
+    jsonb::{DeleteOperation, Jsonb, PathOperationMode, SetOperation},
     Conv, JsonCacheCell, OutputVariant,
 };
 use crate::{
@@ -9,6 +9,9 @@ use crate::{
     ValueRef,
 };
 
+/// Implements json_patch, with `output` String, and jsonb_patch, with `output`
+/// Binary.
+///
 /// The function follows RFC 7386 JSON Merge Patch semantics:
 /// * If the patch is null, the target is replaced with null
 /// * If the patch contains a scalar value, the target is replaced with that value
@@ -18,6 +21,7 @@ pub fn json_patch(
     target: impl AsValueRef,
     patch: impl AsValueRef,
     cache: &JsonCacheCell,
+    output: OutputVariant,
 ) -> crate::Result<Value> {
     let (target, patch) = (target.as_value_ref(), patch.as_value_ref());
     if matches!(target, ValueRef::Null) || matches!(patch, ValueRef::Null) {
@@ -39,208 +43,65 @@ pub fn json_patch(
 
     let element_type = target.element_type()?;
 
-    json_document_to_db_type(target, element_type, OutputVariant::String)
+    json_document_to_db_type(target, element_type, output)
 }
 
-pub fn jsonb_patch(
-    target: impl AsValueRef,
-    patch: impl AsValueRef,
-    cache: &JsonCacheCell,
-) -> crate::Result<Value> {
-    let (target, patch) = (target.as_value_ref(), patch.as_value_ref());
-    if matches!(target, ValueRef::Null) || matches!(patch, ValueRef::Null) {
-        return Ok(Value::Null);
-    }
-    let make_jsonb = curry_convert_dbtype_to_jsonb(Conv::Strict);
-    let mut target = cache.get_or_insert_with(target, make_jsonb)?;
-    let make_jsonb = curry_convert_dbtype_to_jsonb(Conv::Strict);
-    let patch = cache.get_or_insert_with(patch, make_jsonb)?;
-
-    if patch.element_type()? != super::jsonb::ElementType::OBJECT {
-        target = patch;
-    } else {
-        if target.element_type()? != super::jsonb::ElementType::OBJECT {
-            target = super::jsonb::Jsonb::make_empty_obj(0)?;
-        }
-        target.patch(&patch)?;
-    }
-
-    let element_type = target.element_type()?;
-
-    json_document_to_db_type(target, element_type, OutputVariant::Binary)
-}
-
-pub fn json_remove<I, E, V>(args: I, json_cache: &JsonCacheCell) -> crate::Result<Value>
+/// Implements json_remove, with `output` String, and jsonb_remove, with
+/// `output` Binary.
+pub fn json_remove<I, E, V>(
+    args: I,
+    json_cache: &JsonCacheCell,
+    output: OutputVariant,
+) -> crate::Result<Value>
 where
     V: AsValueRef,
     E: ExactSizeIterator<Item = V>,
     I: IntoIterator<IntoIter = E, Item = V>,
 {
     let mut args = args.into_iter();
-    if args.len() == 0 {
+    let Some(mut json) = document_to_edit(&mut args, json_cache)? else {
         return Ok(Value::Null);
-    }
-
-    let make_jsonb_fn = curry_convert_dbtype_to_jsonb(Conv::Strict);
-    let first_arg = args.next().ok_or_else(|| {
-        crate::LimboError::InternalError("args should not be empty after length check".to_string())
-    })?;
-    if matches!(first_arg.as_value_ref(), ValueRef::Null) {
-        return Ok(Value::Null);
-    }
-    let mut json = json_cache.get_or_insert_with(first_arg, make_jsonb_fn)?;
+    };
     for arg in args {
         if json_path_text(arg.as_value_ref()).as_deref() == Some("$") {
             return Ok(Value::Null);
         }
-        let Some(path) = json_path_from_db_value(&arg, true)? else {
+        let Some(path) = cached_json_path(json_cache, &arg, true)? else {
             return Ok(Value::Null);
         };
-        let mut op = DeleteOperation::new();
-        let _ = json.operate_on_path(&path, &mut op);
+        let mut op = DeleteOperation;
+        json.operate_on_path(&path, &mut op)?;
     }
 
+    if matches!(output, OutputVariant::Binary) {
+        // The JSONB result is the document itself. Only the text form needs
+        // the element type.
+        return Ok(Value::Blob(json.data()));
+    }
     let el_type = json.element_type()?;
 
-    json_document_to_db_type(json, el_type, OutputVariant::String)
+    json_document_to_db_type(json, el_type, output)
 }
 
-pub fn jsonb_remove<I, E, V>(args: I, json_cache: &JsonCacheCell) -> crate::Result<Value>
+/// Writes each path and value pair of `args` after the first into the
+/// document of the first, as `mode` allows, and returns the document as
+/// `output` says. Implements json_set, json_replace and json_insert, with
+/// `output` String, and their jsonb_ forms, with `output` Binary.
+pub fn json_edit<I, E, V>(
+    args: I,
+    json_cache: &JsonCacheCell,
+    mode: PathOperationMode,
+    output: OutputVariant,
+) -> crate::Result<Value>
 where
     V: AsValueRef,
     E: ExactSizeIterator<Item = V>,
     I: IntoIterator<IntoIter = E, Item = V>,
 {
     let mut args = args.into_iter();
-    if args.len() == 0 {
+    let Some(mut json) = document_to_edit(&mut args, json_cache)? else {
         return Ok(Value::Null);
-    }
-
-    let make_jsonb_fn = curry_convert_dbtype_to_jsonb(Conv::Strict);
-    let first_arg = args.next().ok_or_else(|| {
-        crate::LimboError::InternalError("args should not be empty after length check".to_string())
-    })?;
-    if matches!(first_arg.as_value_ref(), ValueRef::Null) {
-        return Ok(Value::Null);
-    }
-    let mut json = json_cache.get_or_insert_with(first_arg, make_jsonb_fn)?;
-    for arg in args {
-        if json_path_text(arg.as_value_ref()).as_deref() == Some("$") {
-            return Ok(Value::Null);
-        }
-        let Some(path) = json_path_from_db_value(&arg, true)? else {
-            return Ok(Value::Null);
-        };
-        let mut op = DeleteOperation::new();
-        let _ = json.operate_on_path(&path, &mut op);
-    }
-
-    Ok(Value::Blob(json.data()))
-}
-
-pub fn json_replace<I, E, V>(args: I, json_cache: &JsonCacheCell) -> crate::Result<Value>
-where
-    V: AsValueRef,
-    E: ExactSizeIterator<Item = V>,
-    I: IntoIterator<IntoIter = E, Item = V>,
-{
-    let mut args = args.into_iter();
-    if args.len() == 0 {
-        return Ok(Value::Null);
-    }
-
-    let make_jsonb_fn = curry_convert_dbtype_to_jsonb(Conv::Strict);
-    let first_arg = args.next().ok_or_else(|| {
-        crate::LimboError::InternalError("args should not be empty after length check".to_string())
-    })?;
-    if matches!(first_arg.as_value_ref(), ValueRef::Null) {
-        return Ok(Value::Null);
-    }
-    let mut json = json_cache.get_or_insert_with(first_arg, make_jsonb_fn)?;
-    // TODO: when `array_chunks` is stabilized we can chunk by 2 here
-    while args.len() > 1 {
-        let first = args.next().ok_or_else(|| {
-            crate::LimboError::InternalError(
-                "args should have at least 2 elements in loop".to_string(),
-            )
-        })?;
-        let second = args.next().ok_or_else(|| {
-            crate::LimboError::InternalError("args should have second element in loop".to_string())
-        })?;
-        if let Some(path) = json_edit_path(&first, &second)? {
-            let value = convert_dbtype_to_jsonb(&second, Conv::SetValue)?;
-            let mut op = ReplaceOperation::new(value);
-
-            let _ = json.operate_on_path(&path, &mut op);
-        }
-    }
-
-    let el_type = json.element_type()?;
-
-    json_document_to_db_type(json, el_type, OutputVariant::String)
-}
-
-pub fn jsonb_replace<I, E, V>(args: I, json_cache: &JsonCacheCell) -> crate::Result<Value>
-where
-    V: AsValueRef,
-    E: ExactSizeIterator<Item = V>,
-    I: IntoIterator<IntoIter = E, Item = V>,
-{
-    let mut args = args.into_iter();
-    if args.len() == 0 {
-        return Ok(Value::Null);
-    }
-
-    let make_jsonb_fn = curry_convert_dbtype_to_jsonb(Conv::Strict);
-    let first_arg = args.next().ok_or_else(|| {
-        crate::LimboError::InternalError("args should not be empty after length check".to_string())
-    })?;
-    if matches!(first_arg.as_value_ref(), ValueRef::Null) {
-        return Ok(Value::Null);
-    }
-    let mut json = json_cache.get_or_insert_with(first_arg, make_jsonb_fn)?;
-    // TODO: when `array_chunks` is stabilized we can chunk by 2 here
-    while args.len() > 1 {
-        let first = args.next().ok_or_else(|| {
-            crate::LimboError::InternalError(
-                "args should have at least 2 elements in loop".to_string(),
-            )
-        })?;
-        let second = args.next().ok_or_else(|| {
-            crate::LimboError::InternalError("args should have second element in loop".to_string())
-        })?;
-        if let Some(path) = json_edit_path(&first, &second)? {
-            let value = convert_dbtype_to_jsonb(&second, Conv::SetValue)?;
-            let mut op = ReplaceOperation::new(value);
-
-            let _ = json.operate_on_path(&path, &mut op);
-        }
-    }
-
-    let el_type = json.element_type()?;
-
-    json_document_to_db_type(json, el_type, OutputVariant::Binary)
-}
-
-pub fn json_insert<I, E, V>(args: I, json_cache: &JsonCacheCell) -> crate::Result<Value>
-where
-    V: AsValueRef,
-    E: ExactSizeIterator<Item = V>,
-    I: IntoIterator<IntoIter = E, Item = V>,
-{
-    let mut args = args.into_iter();
-    if args.len() == 0 {
-        return Ok(Value::Null);
-    }
-
-    let make_jsonb_fn = curry_convert_dbtype_to_jsonb(Conv::Strict);
-    let first_arg = args.next().ok_or_else(|| {
-        crate::LimboError::InternalError("args should not be empty after length check".to_string())
-    })?;
-    if matches!(first_arg.as_value_ref(), ValueRef::Null) {
-        return Ok(Value::Null);
-    }
-    let mut json = json_cache.get_or_insert_with(first_arg, make_jsonb_fn)?;
+    };
 
     // TODO: when `array_chunks` is stabilized we can chunk by 2 here
     while args.len() > 1 {
@@ -252,65 +113,39 @@ where
         let second = args.next().ok_or_else(|| {
             crate::LimboError::InternalError("args should have second element in loop".to_string())
         })?;
-        if let Some(path) = json_edit_path(&first, &second)? {
+        if let Some(path) = json_edit_path(json_cache, &first, &second)? {
             let value = convert_dbtype_to_jsonb(&second, Conv::SetValue)?;
-            let mut op = InsertOperation::new(value);
-
-            let _ = json.operate_on_path(&path, &mut op);
+            let mut op = SetOperation::new(value, mode);
+            json.operate_on_path(&path, &mut op)?;
         }
     }
 
     let el_type = json.element_type()?;
 
-    json_document_to_db_type(json, el_type, OutputVariant::String)
+    json_document_to_db_type(json, el_type, output)
 }
 
-pub fn jsonb_insert<I, E, V>(args: I, json_cache: &JsonCacheCell) -> crate::Result<Value>
-where
-    V: AsValueRef,
-    E: ExactSizeIterator<Item = V>,
-    I: IntoIterator<IntoIter = E, Item = V>,
-{
-    let mut args = args.into_iter();
-    if args.len() == 0 {
-        return Ok(Value::Null);
-    }
-
-    let make_jsonb_fn = curry_convert_dbtype_to_jsonb(Conv::Strict);
-    let first_arg = args.next().ok_or_else(|| {
-        crate::LimboError::InternalError("args should not be empty after length check".to_string())
-    })?;
+/// The document that json_remove and json_edit change: the first of `args`,
+/// read through the cache. None when there are no arguments or the first is
+/// SQL NULL, which makes the result SQL NULL before any path is read.
+fn document_to_edit<V: AsValueRef>(
+    args: &mut impl Iterator<Item = V>,
+    json_cache: &JsonCacheCell,
+) -> crate::Result<Option<Jsonb>> {
+    let Some(first_arg) = args.next() else {
+        return Ok(None);
+    };
     if matches!(first_arg.as_value_ref(), ValueRef::Null) {
-        return Ok(Value::Null);
+        return Ok(None);
     }
-    let mut json = json_cache.get_or_insert_with(first_arg, make_jsonb_fn)?;
-
-    // TODO: when `array_chunks` is stabilized we can chunk by 2 here
-    while args.len() > 1 {
-        let first = args.next().ok_or_else(|| {
-            crate::LimboError::InternalError(
-                "args should have at least 2 elements in loop".to_string(),
-            )
-        })?;
-        let second = args.next().ok_or_else(|| {
-            crate::LimboError::InternalError("args should have second element in loop".to_string())
-        })?;
-        if let Some(path) = json_edit_path(&first, &second)? {
-            let value = convert_dbtype_to_jsonb(&second, Conv::SetValue)?;
-            let mut op = InsertOperation::new(value);
-
-            let _ = json.operate_on_path(&path, &mut op);
-        }
-    }
-
-    let el_type = json.element_type()?;
-
-    json_document_to_db_type(json, el_type, OutputVariant::Binary)
+    let make_jsonb_fn = curry_convert_dbtype_to_jsonb(Conv::Strict);
+    json_cache
+        .get_or_insert_with(first_arg, make_jsonb_fn)
+        .map(Some)
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::json::{json_set, jsonb_set};
     use crate::types::Text;
 
     use super::*;
@@ -329,7 +164,7 @@ mod tests {
         let patch = create_text(r#"{"age":"31"}"#);
         let cache = JsonCacheCell::new();
 
-        let result = json_patch(&target, &patch, &cache).unwrap();
+        let result = json_patch(&target, &patch, &cache, OutputVariant::String).unwrap();
         assert_eq!(result, create_json(r#"{"name":"John","age":"31"}"#));
     }
 
@@ -339,7 +174,7 @@ mod tests {
         let patch = create_text(r#"{"email":null}"#);
         let cache = JsonCacheCell::new();
 
-        let result = json_patch(&target, &patch, &cache).unwrap();
+        let result = json_patch(&target, &patch, &cache, OutputVariant::String).unwrap();
         assert_eq!(result, create_json(r#"{"name":"John"}"#));
     }
 
@@ -351,7 +186,7 @@ mod tests {
         let patch = create_text(r#"{"user":{"details":{"score":"97.5"}}}"#);
         let cache = JsonCacheCell::new();
 
-        let result = json_patch(&target, &patch, &cache).unwrap();
+        let result = json_patch(&target, &patch, &cache, OutputVariant::String).unwrap();
         assert_eq!(
             result,
             create_json(r#"{"user":{"name":"John","details":{"age":"30","score":"97.5"}}}"#)
@@ -366,7 +201,7 @@ mod tests {
         let patch = create_text("{}");
         let cache = JsonCacheCell::new();
 
-        let result = json_patch(&target, &patch, &cache).unwrap();
+        let result = json_patch(&target, &patch, &cache, OutputVariant::String).unwrap();
         assert_eq!(result, create_json("{}"));
     }
 
@@ -377,7 +212,7 @@ mod tests {
         let patch = create_text(r#"{"level1":{"level2":{"remove":null}}}"#);
         let cache = JsonCacheCell::new();
 
-        let result = json_patch(&target, &patch, &cache).unwrap();
+        let result = json_patch(&target, &patch, &cache, OutputVariant::String).unwrap();
         assert_eq!(
             result,
             create_json(r#"{"level1":{"level2":{"keep":"value"}}}"#)
@@ -390,7 +225,7 @@ mod tests {
         let patch = create_text("{}");
         let cache = JsonCacheCell::new();
 
-        let result = json_patch(&target, &patch, &cache).unwrap();
+        let result = json_patch(&target, &patch, &cache, OutputVariant::String).unwrap();
         assert_eq!(result, target);
     }
 
@@ -400,7 +235,7 @@ mod tests {
         let patch = create_text(r#"{"new":"field"}"#);
         let cache = JsonCacheCell::new();
 
-        let result = json_patch(&target, &patch, &cache).unwrap();
+        let result = json_patch(&target, &patch, &cache, OutputVariant::String).unwrap();
         assert_eq!(result, create_json(r#"{"existing":"value","new":"field"}"#));
     }
 
@@ -410,7 +245,7 @@ mod tests {
         let patch = create_text(r#"{"old":"new_value"}"#);
         let cache = JsonCacheCell::new();
 
-        let result = json_patch(&target, &patch, &cache).unwrap();
+        let result = json_patch(&target, &patch, &cache, OutputVariant::String).unwrap();
         assert_eq!(result, create_json(r#"{"old":"new_value"}"#));
     }
 
@@ -418,7 +253,10 @@ mod tests {
     fn test_json_remove_empty_args() {
         let args: [Value; 0] = [];
         let json_cache = JsonCacheCell::new();
-        assert_eq!(json_remove(&args, &json_cache).unwrap(), Value::Null);
+        assert_eq!(
+            json_remove(&args, &json_cache, OutputVariant::String).unwrap(),
+            Value::Null
+        );
     }
 
     #[test]
@@ -426,7 +264,7 @@ mod tests {
         let args = [create_json(r#"[1,2,3,4,5]"#), create_text("$[2]")];
 
         let json_cache = JsonCacheCell::new();
-        let result = json_remove(&args, &json_cache).unwrap();
+        let result = json_remove(&args, &json_cache, OutputVariant::String).unwrap();
         match result {
             Value::Text(t) => assert_eq!(t.as_str(), "[1,2,4,5]"),
             _ => panic!("Expected Text value"),
@@ -442,7 +280,7 @@ mod tests {
         ];
 
         let json_cache = JsonCacheCell::new();
-        let result = json_remove(&args, &json_cache).unwrap();
+        let result = json_remove(&args, &json_cache, OutputVariant::String).unwrap();
         match result {
             Value::Text(t) => assert_eq!(t.as_str(), r#"{"b":2}"#),
             _ => panic!("Expected Text value"),
@@ -457,7 +295,7 @@ mod tests {
         ];
 
         let json_cache = JsonCacheCell::new();
-        let result = json_remove(&args, &json_cache).unwrap();
+        let result = json_remove(&args, &json_cache, OutputVariant::String).unwrap();
         match result {
             Value::Text(t) => assert_eq!(t.as_str(), r#"{"a":{"b":{"d":2}}}"#),
             _ => panic!("Expected Text value"),
@@ -472,7 +310,7 @@ mod tests {
         ];
 
         let json_cache = JsonCacheCell::new();
-        let result = json_remove(&args, &json_cache).unwrap();
+        let result = json_remove(&args, &json_cache, OutputVariant::String).unwrap();
         match result {
             Value::Text(t) => assert_eq!(t.as_str(), r#"{"a":2,"a":3}"#),
             _ => panic!("Expected Text value"),
@@ -487,7 +325,7 @@ mod tests {
         ];
 
         let json_cache = JsonCacheCell::new();
-        assert!(json_remove(&args, &json_cache).is_err());
+        assert!(json_remove(&args, &json_cache, OutputVariant::String).is_err());
     }
 
     #[test]
@@ -500,7 +338,7 @@ mod tests {
         ];
 
         let json_cache = JsonCacheCell::new();
-        let result = json_remove(&args, &json_cache).unwrap();
+        let result = json_remove(&args, &json_cache, OutputVariant::String).unwrap();
         match result {
             Value::Text(t) => {
                 let value = t.as_str();
@@ -516,193 +354,99 @@ mod tests {
         // SQLite returns SQL NULL as soon as it sees a SQL NULL document, so
         // the invalid path and the value that is not JSON below are never read.
         let args = [Value::Null, create_text("bad path"), create_text("nope")];
-        let cache = JsonCacheCell::new();
-        assert_eq!(json_set(&args, &cache).unwrap(), Value::Null);
-        let cache = JsonCacheCell::new();
-        assert_eq!(jsonb_set(&args, &cache).unwrap(), Value::Null);
-        let cache = JsonCacheCell::new();
-        assert_eq!(json_insert(&args, &cache).unwrap(), Value::Null);
-        let cache = JsonCacheCell::new();
-        assert_eq!(jsonb_insert(&args, &cache).unwrap(), Value::Null);
-        let cache = JsonCacheCell::new();
-        assert_eq!(json_replace(&args, &cache).unwrap(), Value::Null);
-        let cache = JsonCacheCell::new();
-        assert_eq!(jsonb_replace(&args, &cache).unwrap(), Value::Null);
-
         let paths = [Value::Null, create_text("bad path")];
-        let cache = JsonCacheCell::new();
-        assert_eq!(json_remove(&paths, &cache).unwrap(), Value::Null);
-        let cache = JsonCacheCell::new();
-        assert_eq!(jsonb_remove(&paths, &cache).unwrap(), Value::Null);
+        for output in [OutputVariant::String, OutputVariant::Binary] {
+            for mode in [
+                PathOperationMode::Upsert,
+                PathOperationMode::InsertNew,
+                PathOperationMode::ReplaceExisting,
+            ] {
+                let cache = JsonCacheCell::new();
+                assert_eq!(json_edit(&args, &cache, mode, output).unwrap(), Value::Null);
+            }
+            let cache = JsonCacheCell::new();
+            assert_eq!(json_remove(&paths, &cache, output).unwrap(), Value::Null);
+        }
     }
 
     #[test]
     fn test_edited_null_document_is_still_a_document() {
         // A document that is JSON `null` was edited, so SQLite returns the text
         // `null` rather than SQL NULL. json_extract() has to map `null` to SQL
-        // NULL, and the mutators used to share that conversion.
-        for (name, result) in [
-            (
-                "json_set",
-                json_set(
-                    &[create_text("null"), create_text("$.a"), Value::from_i64(1)],
-                    &JsonCacheCell::new(),
-                )
-                .unwrap(),
-            ),
-            (
-                "json_insert",
-                json_insert(
-                    &[create_text("null"), create_text("$.a"), Value::from_i64(1)],
-                    &JsonCacheCell::new(),
-                )
-                .unwrap(),
-            ),
-            (
-                "json_replace",
-                json_replace(
-                    &[create_text("null"), create_text("$.a"), Value::from_i64(1)],
-                    &JsonCacheCell::new(),
-                )
-                .unwrap(),
-            ),
-            (
-                "json_remove",
-                json_remove(&[create_text("null")], &JsonCacheCell::new()).unwrap(),
-            ),
-            (
-                "json_set_root",
-                json_set(
-                    &[create_json("[1]"), create_text("$"), Value::Null],
-                    &JsonCacheCell::new(),
-                )
-                .unwrap(),
-            ),
+        // NULL, and the mutators used to share that conversion. The `jsonb_`
+        // variants return the JSONB encoding of `null` instead.
+        let jsonb_null = Value::Blob(
+            crate::types::value_blob_from_slice(&[0x00]).expect("test blob allocation"),
+        );
+        for (output, expected) in [
+            (OutputVariant::String, create_json("null")),
+            (OutputVariant::Binary, jsonb_null),
         ] {
-            assert_eq!(result, create_json("null"), "{name}");
-        }
+            for mode in [
+                PathOperationMode::Upsert,
+                PathOperationMode::InsertNew,
+                PathOperationMode::ReplaceExisting,
+            ] {
+                let result = json_edit(
+                    &[create_text("null"), create_text("$.a"), Value::from_i64(1)],
+                    &JsonCacheCell::new(),
+                    mode,
+                    output,
+                )
+                .unwrap();
+                assert_eq!(result, expected, "{mode:?}");
+            }
+            let result = json_remove(&[create_text("null")], &JsonCacheCell::new(), output);
+            assert_eq!(result.unwrap(), expected, "remove");
+            let result = json_edit(
+                &[create_json("[1]"), create_text("$"), Value::Null],
+                &JsonCacheCell::new(),
+                PathOperationMode::Upsert,
+                output,
+            );
+            assert_eq!(result.unwrap(), expected, "set root");
 
-        // The `jsonb_` variants return the JSONB encoding of `null` instead.
-        for (name, result) in [
-            (
-                "jsonb_set",
-                jsonb_set(
-                    &[create_text("null"), create_text("$.a"), Value::from_i64(1)],
-                    &JsonCacheCell::new(),
-                )
-                .unwrap(),
-            ),
-            (
-                "jsonb_insert",
-                jsonb_insert(
-                    &[create_text("null"), create_text("$.a"), Value::from_i64(1)],
-                    &JsonCacheCell::new(),
-                )
-                .unwrap(),
-            ),
-            (
-                "jsonb_replace",
-                jsonb_replace(
-                    &[create_text("null"), create_text("$.a"), Value::from_i64(1)],
-                    &JsonCacheCell::new(),
-                )
-                .unwrap(),
-            ),
-            (
-                "jsonb_remove",
-                jsonb_remove(&[create_text("null")], &JsonCacheCell::new()).unwrap(),
-            ),
-            (
-                "jsonb_set_root",
-                jsonb_set(
-                    &[create_json("[1]"), create_text("$"), Value::Null],
-                    &JsonCacheCell::new(),
-                )
-                .unwrap(),
-            ),
-        ] {
+            // Removing the whole document is the one case where SQLite does
+            // give SQL NULL back, even though the edited document is a
+            // document.
+            let cache = JsonCacheCell::new();
             assert_eq!(
-                result,
-                Value::Blob(
-                    crate::types::value_blob_from_slice(&[0x00]).expect("test blob allocation")
-                ),
-                "{name}"
+                json_remove(&[create_json("[1]"), create_text("$")], &cache, output).unwrap(),
+                Value::Null
             );
         }
-
-        // Removing the whole document is the one case where SQLite does give
-        // SQL NULL back, even though the edited document is a document.
-        let cache = JsonCacheCell::new();
-        assert_eq!(
-            json_remove(&[create_json("[1]"), create_text("$")], &cache).unwrap(),
-            Value::Null
-        );
-        let cache = JsonCacheCell::new();
-        assert_eq!(
-            jsonb_remove(&[create_json("[1]"), create_text("$")], &cache).unwrap(),
-            Value::Null
-        );
     }
 
     #[test]
     fn test_null_path_drops_pair_without_reading_value() {
         // A PATH/VALUE pair whose path is SQL NULL is skipped, so the value is
         // never converted and a BLOB in it is not an error.
-        for (name, result) in [
-            (
-                "json_set",
-                json_set(
-                    &[
-                        create_json("[1]"),
-                        Value::Null,
-                        Value::Blob(
-                            crate::types::value_blob_from_slice(&[0xff])
-                                .expect("test blob allocation"),
-                        ),
-                    ],
-                    &JsonCacheCell::new(),
-                )
-                .unwrap(),
-            ),
-            (
-                "json_insert",
-                json_insert(
-                    &[
-                        create_json("[1]"),
-                        Value::Null,
-                        Value::Blob(
-                            crate::types::value_blob_from_slice(&[0xff])
-                                .expect("test blob allocation"),
-                        ),
-                    ],
-                    &JsonCacheCell::new(),
-                )
-                .unwrap(),
-            ),
-            (
-                "json_replace",
-                json_replace(
-                    &[
-                        create_json("[1]"),
-                        Value::Null,
-                        Value::Blob(
-                            crate::types::value_blob_from_slice(&[0xff])
-                                .expect("test blob allocation"),
-                        ),
-                    ],
-                    &JsonCacheCell::new(),
-                )
-                .unwrap(),
-            ),
+        for mode in [
+            PathOperationMode::Upsert,
+            PathOperationMode::InsertNew,
+            PathOperationMode::ReplaceExisting,
         ] {
-            assert_eq!(result, create_json("[1]"), "{name}");
+            let result = json_edit(
+                &[
+                    create_json("[1]"),
+                    Value::Null,
+                    Value::Blob(
+                        crate::types::value_blob_from_slice(&[0xff]).expect("test blob allocation"),
+                    ),
+                ],
+                &JsonCacheCell::new(),
+                mode,
+                OutputVariant::String,
+            )
+            .unwrap();
+            assert_eq!(result, create_json("[1]"), "{mode:?}");
         }
 
         // Only the pair with the NULL path is dropped, whichever side of it the
         // usable pair is on.
         let cache = JsonCacheCell::new();
         assert_eq!(
-            json_set(
+            json_edit(
                 &[
                     create_json("[1]"),
                     Value::Null,
@@ -710,7 +454,9 @@ mod tests {
                     create_text("$[0]"),
                     Value::from_i64(3)
                 ],
-                &cache
+                &cache,
+                PathOperationMode::Upsert,
+                OutputVariant::String
             )
             .unwrap(),
             create_json("[3]")
@@ -720,9 +466,11 @@ mod tests {
         // JSON `null` in the document and not a dropped pair.
         let cache = JsonCacheCell::new();
         assert_eq!(
-            json_set(
+            json_edit(
                 &[create_json(r#"{"a":1}"#), create_text("$.b"), Value::Null],
-                &cache
+                &cache,
+                PathOperationMode::Upsert,
+                OutputVariant::String
             )
             .unwrap(),
             create_json(r#"{"a":1,"b":null}"#)
@@ -739,10 +487,10 @@ mod tests {
             vec![create_json("[1]"), Value::Null, create_text("$")],
             vec![create_json("[1]"), create_text("$[0]"), Value::Null],
         ] {
-            let cache = JsonCacheCell::new();
-            assert_eq!(json_remove(&args, &cache).unwrap(), Value::Null);
-            let cache = JsonCacheCell::new();
-            assert_eq!(jsonb_remove(&args, &cache).unwrap(), Value::Null);
+            for output in [OutputVariant::String, OutputVariant::Binary] {
+                let cache = JsonCacheCell::new();
+                assert_eq!(json_remove(&args, &cache, output).unwrap(), Value::Null);
+            }
         }
     }
 
@@ -750,15 +498,12 @@ mod tests {
     fn test_blob_root_path_makes_json_remove_null() {
         let root =
             Value::Blob(crate::types::value_blob_from_slice(b"$").expect("test blob allocation"));
-        let cache = JsonCacheCell::new();
-        assert_eq!(
-            json_remove(&[create_json("[1]"), root.clone()], &cache).unwrap(),
-            Value::Null
-        );
-        let cache = JsonCacheCell::new();
-        assert_eq!(
-            jsonb_remove(&[create_json("[1]"), root], &cache).unwrap(),
-            Value::Null
-        );
+        for output in [OutputVariant::String, OutputVariant::Binary] {
+            let cache = JsonCacheCell::new();
+            assert_eq!(
+                json_remove(&[create_json("[1]"), root.clone()], &cache, output).unwrap(),
+                Value::Null
+            );
+        }
     }
 }

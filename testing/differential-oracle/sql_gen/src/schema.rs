@@ -12,6 +12,12 @@ pub enum DataType {
     Text,
     Blob,
     Null,
+    /// NUMERIC affinity: declared as NUMERIC, or as another type name that
+    /// SQLite gives NUMERIC affinity, such as DECIMAL(10,2) or BOOLEAN.
+    Numeric,
+    /// No declared type, so the column stores every value as it is given.
+    /// In a STRICT table it is declared ANY.
+    Any,
     IntegerArray,
     RealArray,
     TextArray,
@@ -45,6 +51,8 @@ impl fmt::Display for DataType {
             DataType::Text => write!(f, "TEXT"),
             DataType::Blob => write!(f, "BLOB"),
             DataType::Null => write!(f, "NULL"),
+            DataType::Numeric => write!(f, "NUMERIC"),
+            DataType::Any => Ok(()),
             DataType::IntegerArray => write!(f, "INTEGER[]"),
             DataType::RealArray => write!(f, "REAL[]"),
             DataType::TextArray => write!(f, "TEXT[]"),

@@ -152,15 +152,14 @@ expect error {
 }
 
 # Any other error in a term with a qualified name is reported instead of the
-# "." error. Turso still reports these with its own "invalid expression in
-# CREATE INDEX" message, so the patterns accept either message.
+# "." error.
 
 test create-index-qualified-column-and-unknown-column {
     CREATE TABLE t (a, b);
     CREATE INDEX idx ON t (t.a + zz);
 }
 expect error {
-    zz
+    no such column: zz
 }
 
 test create-index-qualified-column-and-parameter {
@@ -168,7 +167,7 @@ test create-index-qualified-column-and-parameter {
     CREATE INDEX idx ON t (t.a + ?1);
 }
 expect error {
-    parameters prohibited|invalid expression
+    parameters prohibited in index expressions
 }
 
 test create-index-qualified-column-and-non-deterministic-function {
@@ -176,7 +175,7 @@ test create-index-qualified-column-and-non-deterministic-function {
     CREATE INDEX idx ON t (t.a + random());
 }
 expect error {
-    non-deterministic functions prohibited|invalid expression
+    non-deterministic functions prohibited in index expressions
 }
 
 test create-index-qualified-column-and-subquery {
@@ -184,7 +183,7 @@ test create-index-qualified-column-and-subquery {
     CREATE INDEX idx ON t ((SELECT 1) + t.a);
 }
 expect error {
-    subqueries prohibited|invalid expression
+    subqueries prohibited in index expressions
 }
 
 # SQLite stops at the first term with an error.

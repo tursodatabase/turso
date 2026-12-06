@@ -957,3 +957,198 @@ matrix hash-join-result-matrix {
     ORDER BY l.id, r.id
     $limit;
 }
+
+# The hash build input for b is materialized from the join prefix a, d, b,
+# which holds the whole RIGHT JOIN. A WHERE term that reads the RIGHT JOIN's
+# left table and the probe table runs in the probe loop.
+setup right-join-in-hash-build-prefix {
+    CREATE TABLE a(k INTEGER PRIMARY KEY, s);
+    CREATE TABLE b(k INTEGER PRIMARY KEY);
+    CREATE TABLE c(u, r);
+    CREATE TABLE d(x);
+    INSERT INTO a VALUES(1,1);
+    INSERT INTO b VALUES(1);
+    INSERT INTO c VALUES(1,0);
+    INSERT INTO d VALUES(1);
+    ANALYZE;
+}
+
+@setup right-join-in-hash-build-prefix
+@skip-if sqlite "SQLite does not have a hash join plan"
+test right-join-in-hash-build-prefix-materializes-the-build-input {
+    EXPLAIN QUERY PLAN
+    SELECT 1 FROM a RIGHT JOIN d JOIN b ON a.k=b.k JOIN c ON b.k=c.u WHERE c.r OR a.s;
+}
+expect pattern {
+    (?s)MATERIALIZE hash build input for b.*RIGHT-JOIN d.*HASH JOIN c
+}
+
+@setup right-join-in-hash-build-prefix
+test right-join-in-hash-build-prefix-where-reads-left-and-probe-tables {
+    SELECT 1 FROM a RIGHT JOIN d JOIN b ON a.k=b.k JOIN c ON b.k=c.u WHERE c.r OR a.s;
+}
+expect {
+    1
+}
+
+# Unmatched rows of d reach the probe loop with a set to NULL, and the WHERE
+# term must check them too.
+setup right-join-unmatched-rows-in-hash-build-prefix {
+    CREATE TABLE a(k INTEGER PRIMARY KEY, s);
+    CREATE TABLE b(k INTEGER PRIMARY KEY);
+    CREATE TABLE c(u, r);
+    CREATE TABLE d(x);
+    INSERT INTO a VALUES(1,1),(2,0),(3,NULL);
+    INSERT INTO b VALUES(1),(2),(3),(4),(5);
+    INSERT INTO c VALUES(1,0),(2,1),(3,0),(4,1),(5,0),(1,1);
+    INSERT INTO d VALUES(1),(2),(3),(4),(5);
+    ANALYZE;
+}
+
+@setup right-join-unmatched-rows-in-hash-build-prefix
+@skip-if sqlite "SQLite does not have a hash join plan"
+test right-join-unmatched-rows-in-hash-build-prefix-materializes-the-build-input {
+    EXPLAIN QUERY PLAN
+    SELECT a.k, d.x, b.k, c.r
+    FROM a RIGHT JOIN d ON a.k=d.x JOIN b ON d.x=b.k JOIN c ON b.k=c.u
+    WHERE c.r OR a.s;
+}
+expect pattern {
+    (?s)MATERIALIZE hash build input for b.*RIGHT-JOIN d.*HASH JOIN c
+}
+
+@setup right-join-unmatched-rows-in-hash-build-prefix
+@skip-if sqlite "SQLite does not have a hash join plan"
+test full-join-unmatched-rows-in-hash-build-prefix-materializes-the-build-input {
+    EXPLAIN QUERY PLAN
+    SELECT a.k, d.x, b.k, c.r
+    FROM a FULL JOIN d ON a.k=d.x JOIN b ON d.x=b.k JOIN c ON b.k=c.u
+    WHERE c.r OR a.s;
+}
+expect pattern {
+    (?s)MATERIALIZE hash build input for b.*RIGHT-JOIN d.*HASH JOIN c
+}
+
+
+@setup right-join-unmatched-rows-in-hash-build-prefix
+@var join_type { RIGHT JOIN | FULL JOIN }
+@var filter { c.r OR a.s | c.r OR a.s IS NULL | coalesce(a.s, c.r) = c.r }
+matrix right-join-unmatched-rows-in-hash-build-prefix-where-filters-rows {
+    SELECT a.k, d.x, b.k, c.r
+    FROM a $join_type d ON a.k=d.x JOIN b ON d.x=b.k JOIN c ON b.k=c.u
+    WHERE $filter
+    ORDER BY 1, 2, 3, 4;
+}
+
+# The hash build of t reads the rows of t from its table b-tree. An expression
+# that an index of t stores must be computed from those rows, not read from
+# the index cursor, which the build never moves.
+setup hash_build_table_with_expression_index {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT, y INTEGER);
+    CREATE TABLE u(k INTEGER);
+    CREATE TABLE v(g TEXT);
+    INSERT INTO t VALUES(1,'a',1),(2,'b',0),(3,'c',1);
+    INSERT INTO u VALUES(1),(2),(3);
+    CREATE INDEX i ON t(lower(x));
+    CREATE INDEX i_partial ON t(upper(x)) WHERE y=1;
+}
+
+@setup hash_build_table_with_expression_index
+@skip-if sqlite "SQLite does not have a hash join plan"
+test hash-build-table-with-expression-index-scans-the-table {
+    EXPLAIN QUERY PLAN
+    SELECT lower(t.x), count(*) FROM t LEFT JOIN u ON u.k=t.id GROUP BY lower(t.x);
+}
+expect {
+    1|0|0|HASH JOIN u
+    2|0|0|SCAN t
+    5|0|0|USE SORTER FOR GROUP BY
+}
+
+@setup hash_build_table_with_expression_index
+@var source { t | t INDEXED BY i }
+@var join_type { JOIN | LEFT JOIN }
+matrix hash-build-table-group-by-expression-index-value {
+    SELECT lower(t.x), count(*) FROM $source $join_type u ON u.k=t.id GROUP BY lower(t.x);
+}
+
+@setup hash_build_table_with_expression_index
+@var join_type { JOIN | LEFT JOIN }
+matrix hash-build-table-order-by-expression-index-value {
+    SELECT quote(lower(t.x)) FROM t $join_type u ON u.k=t.id ORDER BY lower(t.x) DESC;
+}
+
+@setup hash_build_table_with_expression_index
+@var join_type { JOIN | LEFT JOIN }
+matrix hash-build-table-order-by-partial-expression-index-value {
+    SELECT quote(upper(t.x)) FROM t $join_type u ON u.k=t.id WHERE t.y=1 ORDER BY upper(t.x);
+}
+
+@setup hash_build_table_with_expression_index
+@cross-check-integrity
+test hash-build-table-insert-select-expression-index-value {
+    INSERT INTO v SELECT lower(t.x) FROM t LEFT JOIN u ON u.k=t.id GROUP BY lower(t.x);
+    SELECT count(*), quote(max(g)) FROM v;
+}
+expect {
+    3|'c'
+}
+
+# The materialized build input of b stores the rows of the join prefix a, b. The
+# probe loop over c reads the row of a from that input, so an expression that an
+# index of a stores must be computed from those rows, not read from the index
+# cursor of a, which the probe loop never moves.
+setup hash_build_prefix_with_expression_index {
+    CREATE TABLE a(k INTEGER, x TEXT);
+    CREATE TABLE b(k INTEGER, j INTEGER);
+    CREATE TABLE c(j INTEGER);
+    INSERT INTO a VALUES(1,'A'),(2,'b'),(3,'z');
+    INSERT INTO b VALUES(1,10),(2,20),(3,30);
+    INSERT INTO c VALUES(10),(20),(30);
+    CREATE INDEX ia ON a(lower(x), k);
+}
+
+@setup hash_build_prefix_with_expression_index
+@skip-if sqlite "SQLite does not have a hash join plan"
+test hash-build-prefix-with-expression-index-is-materialized {
+    EXPLAIN QUERY PLAN
+    SELECT lower(a.x), count(*) FROM a JOIN b ON b.k=a.k AND b.k>0 JOIN c ON c.j=b.j
+    WHERE a.k IN (1,2,3) GROUP BY 1;
+}
+expect {
+    1|0|0|MATERIALIZE hash build input for b
+    3|1|0|SCAN a USING INDEX ia
+    4|1|0|SCAN b
+    31|0|0|HASH JOIN c
+    34|0|0|USE SORTER FOR GROUP BY
+}
+
+@setup hash_build_prefix_with_expression_index
+@var join_type { JOIN | LEFT JOIN }
+matrix hash-build-prefix-group-by-expression-index-value {
+    SELECT lower(a.x), count(*) FROM a JOIN b ON b.k=a.k AND b.k>0 $join_type c ON c.j=b.j
+    WHERE a.k IN (1,2,3) GROUP BY 1;
+}
+
+@setup hash_build_prefix_with_expression_index
+test hash-build-prefix-order-by-expression-index-value {
+    SELECT quote(lower(a.x)) FROM a JOIN b ON b.k=a.k AND b.k>0 JOIN c ON c.j=b.j
+    WHERE a.k IN (1,2,3) ORDER BY lower(a.x) DESC;
+}
+expect {
+    'z'
+    'b'
+    'a'
+}
+
+# The search on ia stops at 'z', the first entry after the range. The probe loop
+# must not return that entry.
+@setup hash_build_prefix_with_expression_index
+test hash-build-prefix-range-on-expression-index {
+    SELECT lower(a.x), count(*) FROM a JOIN b ON b.k=a.k AND b.k>0 JOIN c ON c.j=b.j
+    WHERE a.k IN (1,2,3) AND lower(a.x) BETWEEN 'a' AND 'b' GROUP BY 1;
+}
+expect {
+    a|1
+    b|1
+}

@@ -1,0 +1,238 @@
+# Pulls and pushes that interleave with other connections of the same client (WAL mode).
+# Each `interleave` block runs in every order of the yields of its tasks. A task yields
+# when it waits for IO, and an `exec` task also yields between its statements.
+#
+# The checks after each block hold in every order: no change is lost, no change is pushed
+# twice, and a transaction never sees a part of a pull.
+
+test pull-and-local-insert {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    server exec INSERT INTO t VALUES (1, 'remote');
+    interleave {
+        a pull &pull
+        a.w exec INSERT INTO t VALUES (2, 'local'); &insert
+    }
+    wait pull
+    expect {
+        true
+    }
+    or error {
+        busy|locked
+    }
+    wait insert
+    expect {
+    }
+    or error {
+        busy|locked
+    }
+    # Repeat what failed. Both steps are idempotent.
+    a pull
+    a.w exec INSERT OR IGNORE INTO t VALUES (2, 'local');
+    a push
+    a exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote
+        2|local
+    }
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote
+        2|local
+    }
+}
+
+test pull-and-local-transaction {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    server exec INSERT INTO t VALUES (1, 'remote');
+    interleave {
+        a pull &pull
+        a.w exec BEGIN IMMEDIATE;
+            INSERT INTO t VALUES (2, 'local');
+            INSERT INTO t VALUES (3, 'local');
+            COMMIT; &tx
+    }
+    wait pull
+    expect {
+        true
+    }
+    or error {
+        busy|locked
+    }
+    wait tx
+    expect {
+    }
+    or error {
+        busy|locked
+    }
+    # A failed statement leaves the transaction open on the connection: close it.
+    a.w close
+    a pull
+    a exec INSERT OR IGNORE INTO t VALUES (2, 'local'), (3, 'local');
+    a push
+    a exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote
+        2|local
+        3|local
+    }
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote
+        2|local
+        3|local
+    }
+}
+
+test read-transaction-sees-all-or-none-of-a-pull {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    server exec INSERT INTO t VALUES (1, 'old');
+    a init
+    server exec INSERT INTO t VALUES (2, 'new');
+    server exec UPDATE t SET y = 'changed' WHERE x = 1;
+    interleave {
+        a pull &pull
+        a.r exec BEGIN;
+            SELECT count(*), group_concat(y) FROM t;
+            SELECT count(*), group_concat(y) FROM t;
+            COMMIT; &read
+    }
+    wait pull
+    expect {
+        true
+    }
+    or error {
+        busy|locked
+    }
+    wait read
+    expect {
+        1|old
+        1|old
+    }
+    or {
+        2|changed,new
+        2|changed,new
+    }
+    or error {
+        busy|locked
+    }
+}
+
+test push-and-local-insert {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    a exec INSERT INTO t VALUES (1, 'first');
+    interleave {
+        a push &push
+        a.w exec INSERT INTO t VALUES (2, 'second'); &insert
+    }
+    wait push
+    expect {
+    }
+    or error {
+        busy|locked
+    }
+    wait insert
+    expect {
+    }
+    or error {
+        busy|locked
+    }
+    a.w exec INSERT OR IGNORE INTO t VALUES (2, 'second');
+    a push
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|first
+        2|second
+    }
+    # A second push sends nothing new.
+    a push
+    server exec SELECT count(*) FROM t;
+    expect {
+        2
+    }
+}
+
+test two-clients-push-while-one-pulls {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    b init
+    b exec INSERT INTO t VALUES (1, 'b');
+    a exec INSERT INTO t VALUES (2, 'a');
+    interleave {
+        b push &push
+        a sync &sync
+    }
+    wait push
+    wait sync
+    expect {
+        true
+    }
+    or {
+        false
+    }
+    a pull
+    a exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|b
+        2|a
+    }
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|b
+        2|a
+    }
+}
+
+test checkpoint-and-local-insert {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    a exec INSERT INTO t VALUES (1, 'before');
+    interleave {
+        a checkpoint &checkpoint
+        a.w exec INSERT INTO t VALUES (2, 'during'); &insert
+    }
+    wait checkpoint
+    expect {
+    }
+    or error {
+        busy|locked
+    }
+    wait insert
+    expect {
+    }
+    or error {
+        busy|locked
+    }
+    a.w exec INSERT OR IGNORE INTO t VALUES (2, 'during');
+    a push
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|before
+        2|during
+    }
+}
+
+test stepping-a-pull-by-hand {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    server exec INSERT INTO t VALUES (1, 'remote');
+    # Open the connection first: a client cannot open a connection while a sync
+    # operation runs.
+    a exec SELECT 1;
+    a pull &pull
+    # The pull waits for its first HTTP response. A local commit now is not part of it.
+    a exec INSERT INTO t VALUES (2, 'local');
+    step pull 2
+    wait pull
+    expect {
+        true
+    }
+    a push
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote
+        2|local
+    }
+}

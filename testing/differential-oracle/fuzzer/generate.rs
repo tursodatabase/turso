@@ -59,8 +59,9 @@ pub enum WeightProfile {
 }
 
 impl WeightProfile {
-    /// The top-level statement weights for this profile. Transaction and
-    /// not-yet-implemented statements stay at 0, matching the fuzzer's scope.
+    /// The top-level statement weights for this profile. Transaction
+    /// statements keep the sql_gen default weights, and not-yet-implemented
+    /// statements stay at 0.
     fn stmt_weights(self) -> sql_gen::StmtWeights {
         let base = |select,
                     insert,
@@ -159,6 +160,7 @@ impl WeightProfile {
             config.join_config.join_type_weights.right = 25;
             config.join_config.join_type_weights.full = 25;
             config.join_config.join_type_weights.cross = 5;
+            config.join_config.join_type_weights.comma = 10;
             config.join_config.natural_join_probability = 0.2;
             config.join_config.join_constraint_probability = 0.85;
             config.join_config.using_probability = 0.35;
@@ -173,6 +175,10 @@ impl WeightProfile {
 pub trait SqlGenerator {
     /// Generate the next SQL statement given the current schema.
     fn generate(&mut self, schema: &sql_gen::Schema) -> Result<GeneratedStatement>;
+
+    /// Tell the backend whether the connection has a transaction open, so that
+    /// it generates only transaction statements that are valid in that state.
+    fn set_transaction_open(&mut self, _open: bool) {}
 
     /// Take accumulated coverage data, if the backend supports it.
     fn take_coverage(&mut self) -> Option<sql_gen::Coverage> {
@@ -289,6 +295,10 @@ impl SqlGenBackend {
 }
 
 impl SqlGenerator for SqlGenBackend {
+    fn set_transaction_open(&mut self, open: bool) {
+        self.ctx.transaction_mut().set_open(open);
+    }
+
     fn generate(&mut self, schema: &sql_gen::Schema) -> Result<GeneratedStatement> {
         let mut policy = self.policy.clone();
         if !schema.triggers.is_empty() || schema_has_a_shadowed_table_name(schema) {
@@ -312,11 +322,15 @@ impl SqlGenerator for SqlGenBackend {
             .map_err(|e| anyhow::anyhow!("Failed to generate statement: {e}"))?;
         let sql = stmt.to_string();
         let stmt_kind = StmtKind::from(&stmt);
-        let is_ddl = stmt_kind.is_ddl();
-        let mutates_data = matches!(
-            stmt_kind,
-            StmtKind::Insert | StmtKind::Update | StmtKind::Delete
-        );
+        // ROLLBACK and ROLLBACK TO undo changes to data and to the schema, so
+        // the tables are compared and the schema is read again after them.
+        let undoes_changes = stmt_kind == StmtKind::Rollback;
+        let is_ddl = stmt_kind.is_ddl() || undoes_changes;
+        let mutates_data = undoes_changes
+            || matches!(
+                stmt_kind,
+                StmtKind::Insert | StmtKind::Update | StmtKind::Delete
+            );
         let has_unordered_limit =
             stmt.has_unordered_limit() || stmt.non_unique_order_by_reason(schema).is_some();
         let unordered_limit_reason = stmt
@@ -463,6 +477,8 @@ fn to_prop_schema(schema: &sql_gen::Schema) -> sql_gen_prop::Schema {
                     sql_gen::DataType::Text => sql_gen_prop::DataType::Text,
                     sql_gen::DataType::Blob => sql_gen_prop::DataType::Blob,
                     sql_gen::DataType::Null => sql_gen_prop::DataType::Null,
+                    sql_gen::DataType::Numeric => sql_gen_prop::DataType::Real,
+                    sql_gen::DataType::Any => sql_gen_prop::DataType::Blob,
                     // Array types have no prop equivalent — map to Blob
                     sql_gen::DataType::IntegerArray
                     | sql_gen::DataType::RealArray

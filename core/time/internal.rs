@@ -140,37 +140,9 @@ impl Time {
         }
     }
 
-    pub fn fmt_datetime(&self, offset_sec: i32) -> Result<String> {
-        let fmt = "%F %T";
-
-        if offset_sec == 0 {
-            return Ok(self.inner.format(fmt).to_string());
-        }
-        // I do not see how this can error
-        let offset = &FixedOffset::east_opt(offset_sec).ok_or(TimeError::InvalidFormat)?;
-
-        let timezone_date = self.inner.with_timezone(offset);
-
-        Ok(timezone_date.format(fmt).to_string())
-    }
-
-    pub fn fmt_date(&self, offset_sec: i32) -> Result<String> {
-        let fmt = "%F";
-
-        if offset_sec == 0 {
-            return Ok(self.inner.format(fmt).to_string());
-        }
-        // I do not see how this can error
-        let offset = &FixedOffset::east_opt(offset_sec).ok_or(TimeError::InvalidFormat)?;
-
-        let timezone_date = self.inner.with_timezone(offset);
-
-        Ok(timezone_date.format(fmt).to_string())
-    }
-
-    pub fn fmt_time(&self, offset_sec: i32) -> Result<String> {
-        let fmt = "%T";
-
+    /// The time in the timezone `offset_sec` seconds east of UTC, formatted
+    /// with the chrono format string `fmt`.
+    pub fn fmt(&self, offset_sec: i32, fmt: &str) -> Result<String> {
         if offset_sec == 0 {
             return Ok(self.inner.format(fmt).to_string());
         }
@@ -367,12 +339,6 @@ impl Time {
         self.inner
             .checked_add_signed(d.inner)
             .map(|inner| Self { inner })
-    }
-
-    pub fn sub_duration(&self, d: Duration) -> Self {
-        Self {
-            inner: self.inner - d.inner,
-        }
     }
 
     pub fn trunc_duration(&self, d: Duration) -> Result<Self> {

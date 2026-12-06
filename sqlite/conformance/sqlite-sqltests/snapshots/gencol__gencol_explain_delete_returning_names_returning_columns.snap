@@ -1,0 +1,53 @@
+---
+source: gencol.sqltest
+expression: DELETE FROM t RETURNING c, a;
+info:
+  statement_type: DELETE
+  tables:
+  - t
+  setup_blocks:
+  - gencol_stored_columns_after_virtual
+  database: ':memory:'
+---
+QUERY PLAN
+`--SCAN t
+
+BYTECODE
+addr  opcode         p1  p2  p3  p4              p5  comment
+   0  Init            0  34   0                   0  Start at 34
+   1  OpenEphemeral   0   1   0                   0  cursor=0 is_table=true
+   2  OpenWrite       1   2   0                   0  root=2; iDb=0
+   3  Null            0   1   0                   0  r[1]=NULL
+   4  OpenRead        1   2   0  k(6,B,B,B,B,B)   0  table=t, root=2, iDb=0
+   5  Rewind          1   9   0                   0  Rewind table t
+   6    RowId         1   2   0                   0  r[2]=t.rowid
+   7    RowSetAdd     1   2   0                   0
+   8  Next            1   6   0                   1
+   9  Close           1   0   0                   0
+  10  OpenWrite       1   2   0                   0  root=2; iDb=0
+  11    RowSetRead    1  28   3                   0
+  12    NotExists     1  27   3                   0
+  13    ColumnRange   1   0   4  2                0  r[4..5]=t.a..b
+  14    ColumnRange   1   2   7  2                0  r[7..8]=t.c..d
+  15    Copy          4  10   0                   0  r[10]=r[4]
+  16    Multiply     10  11   9                   0  r[9]=r[10]*r[11]
+  17    Copy          5  12   0                   0  r[12]=r[5]
+  18    Add           9  12   6                   0  r[6]=r[9]+r[12]
+  19    Affinity      6   1   0                   0  r[6..7] = D
+  20    NotExists     1  27   3                   0
+  21    Delete        1   0   0  t                0
+  22    Copy          7  13   0                   0  r[13]=r[7]
+  23    Copy          4  14   0                   0  r[14]=r[4]
+  24    MakeRecord   13   2  15                   0  r[15]=mkrec(r[13..14])
+  25    NewRowid      0  16   0                   0  r[16]=rowid
+  26    Insert        0  15  16                   4  intkey=r[16] data=r[15]
+  27  Goto            0  11   0                   0
+  28  FkCheck         0   0   0                   0
+  29  Rewind          0  33   0                   0  Rewind  ephemeral(t)
+  30    ColumnRange   0   0  17  2                0  r[17..18]=ephemeral(t).c..a
+  31    ResultRow    17   2   0                   0  output=r[17..18]
+  32  Next            0  30   0                   0
+  33  Halt            0   0   0                   0
+  34  Transaction     0   2   1                   0  iDb=0 tx_mode=Write
+  35  Integer         2  11   0                   0  r[11]=2
+  36  Goto            0   1   0                   0

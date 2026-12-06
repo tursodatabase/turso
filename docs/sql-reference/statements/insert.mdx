@@ -155,7 +155,7 @@ INSERT INTO tasks (id, title, status, priority) VALUES
 --          (3, 'Code review', 'in_progress', 0)
 ```
 
-The `DEFAULT` keyword is only valid inside INSERT VALUES lists. Using it in other contexts (SELECT, WHERE, UPDATE) produces an error.
+The `DEFAULT` keyword is valid inside INSERT VALUES lists and as the whole expression of an assignment in the `SET` clause of an [UPDATE](/docs/sql-reference/statements/update#default-keyword-in-set) or of `ON CONFLICT DO UPDATE`. Using it in other contexts (SELECT, WHERE) produces an error.
 
 ## Conflict Handling
 
@@ -168,6 +168,8 @@ The `OR` clause specifies what happens when an INSERT violates a uniqueness or N
 | `FAIL` | Stop execution and return an error. Rows already inserted by this statement before the failure are kept |
 | `IGNORE` | Skip the row that caused the violation and continue with the next row |
 | `REPLACE` | Delete the conflicting row and insert the new row in its place |
+
+Conflict actions do not apply to foreign key violations. If a statement leaves a violation of an immediate foreign key, it fails with `FOREIGN KEY constraint failed` and its changes are undone. In autocommit mode, a violation of a deferred foreign key has the same result. Thus `FAIL` does not keep the rows of a statement that leaves one of these violations.
 
 ```sql
 -- Skip rows that violate a UNIQUE constraint

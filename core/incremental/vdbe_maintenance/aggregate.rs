@@ -4,6 +4,7 @@ use super::members::{
     emit_add_to_member, emit_exact_value_record, emit_first_member, emit_member_columns,
     emit_member_key, member_columns_width, MemberTable,
 };
+use super::operator_table_and_index;
 use super::output::{DeltaSource, EmittedNodeOutput, NodeOutputContract};
 use super::plan::{tracks_distinct_values, uses_multiset, OperatorStateDef};
 use super::stream::{
@@ -11,11 +12,11 @@ use super::stream::{
     ArrangementIdentityColumn, DeltaIdentity, EphemeralDelta,
 };
 use super::MaintenanceInput;
+use crate::ast;
 use crate::function::AggFunc;
 use crate::incremental::dag;
 use crate::namespace::NamespaceId;
 use crate::schema::Schema;
-use crate::security::roles::RoleId;
 use crate::sync::Arc;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::Resolver;
@@ -30,8 +31,7 @@ use crate::vdbe::insn::{
     to_u32, CmpInsFlags, IdxInsertFlags, InsertFlags, Insn, IvmSumData, IvmSumFinalizeData,
     IvmSumKind, RegisterOrLiteral,
 };
-use crate::{Connection, LimboError, Result};
-use turso_parser::ast;
+use crate::{LimboError, Result};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_group_aggregate(
@@ -48,7 +48,7 @@ pub(super) fn emit_group_aggregate(
     output_contract: &NodeOutputContract,
     operator_state: &OperatorStateDef,
     schema: &Schema,
-    connection: &Arc<Connection>,
+    resolver: &mut Resolver<'_>,
 ) -> Result<EmittedNodeOutput> {
     let output = open_ephemeral_delta(
         program,
@@ -75,7 +75,7 @@ pub(super) fn emit_group_aggregate(
         input,
         operator_state,
         schema,
-        connection,
+        resolver,
     )?;
 
     let state_table_name = operator_state.state_table_name()?;
@@ -116,7 +116,7 @@ fn emit_group_aggregate_rows(
     input: MaintenanceInput,
     operator_state: &OperatorStateDef,
     schema: &Schema,
-    connection: &Arc<Connection>,
+    resolver: &mut Resolver<'_>,
 ) -> Result<()> {
     let num_view_columns = output.width;
     turso_assert!(
@@ -152,38 +152,8 @@ fn emit_group_aggregate_rows(
     // The state table and its primary-key index are real schema objects
     // created by CREATE MATERIALIZED VIEW and assigned to this DAG node.
     let state_table_name = operator_state.state_table_name()?.to_string();
-    let state_table = schema
-        .get_btree_table(NamespaceId::ROOT, &state_table_name)
-        .ok_or_else(|| {
-            LimboError::InternalError(format!(
-                "state table {state_table_name} of materialized view {view_name} not found"
-            ))
-        })?;
-    let state_index = schema
-        .get_indices(NamespaceId::ROOT, &state_table_name)
-        .next()
-        .cloned()
-        .ok_or_else(|| {
-            LimboError::InternalError(format!(
-                "state table {state_table_name} of materialized view {view_name} has no index"
-            ))
-        })?;
-
-    let syms = connection.syms.read();
-    let qualifiers = connection.qualifiers(schema);
-    let mut resolver = Resolver::new(
-        schema,
-        connection.database_schemas(),
-        &connection.temp.database,
-        connection.attached_databases(),
-        &qualifiers,
-        &syms,
-        connection.experimental_custom_types_enabled(),
-        connection.get_dqs_dml().into(),
-        Arc::new(crate::dialect::EngineDialect),
-        None,
-        RoleId::SUPERUSER,
-    );
+    let (state_table, state_index) =
+        operator_table_and_index(schema, "state table", &state_table_name, view_name)?;
 
     turso_assert!(
         channel.weight_column == channel.value_start + channel.width
@@ -282,6 +252,46 @@ fn emit_group_aggregate_rows(
     let old_out_weight_reg = old_out_start + k + aggregates.len();
     let state_record_reg = program.alloc_register();
     let index_record_reg = program.alloc_register();
+    // Add the index entry of the group in `group_start` and `state_rowid_reg`.
+    let emit_group_index_insert = |program: &mut ProgramBuilder| {
+        program.emit_insn(Insn::Copy {
+            src_reg: group_start,
+            dst_reg: index_rec_start,
+            extra_amount: k.saturating_sub(1),
+        });
+        program.emit_insn(Insn::MakeRecord {
+            start_reg: to_u32(index_rec_start),
+            count: to_u32(k + 1),
+            dest_reg: to_u32(index_record_reg),
+            index_name: Some(state_index.name.as_str().to_string()),
+            affinity_str: None,
+        });
+        program.emit_insn(Insn::IdxInsert {
+            cursor_id: state_index_cursor_id,
+            record_reg: index_record_reg,
+            unpacked_start: Some(index_rec_start),
+            unpacked_count: Some(to_u32(k + 1)),
+            flags: IdxInsertFlags::new(),
+        });
+    };
+    // Write the state row image that starts at `state_rec_start` under
+    // `state_rowid_reg`.
+    let emit_state_row_write = |program: &mut ProgramBuilder| {
+        program.emit_insn(Insn::MakeRecord {
+            start_reg: to_u32(state_rec_start),
+            count: to_u32(k + total_payload + aggregates.len()),
+            dest_reg: to_u32(state_record_reg),
+            index_name: None,
+            affinity_str: None,
+        });
+        program.emit_insn(Insn::Insert {
+            cursor: state_cursor_id,
+            key_reg: state_rowid_reg,
+            record_reg: state_record_reg,
+            flag: InsertFlags(InsertFlags::REQUIRE_SEEK | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT),
+            table_name: state_table_name.clone(),
+        });
+    };
     // A member's count before and after a change.
     let old_count_reg = program.alloc_register();
     let new_count_reg = program.alloc_register();
@@ -336,7 +346,7 @@ fn emit_group_aggregate_rows(
         dest: weight_reg,
         default: None,
     });
-    seed_ephemeral_stream_cache(program, channel, &binding_remap, &mut resolver)?;
+    seed_ephemeral_stream_cache(program, channel, &binding_remap, resolver)?;
 
     for (i, group_expr) in group_exprs.iter().enumerate() {
         let bound = remap_bound_expr(group_expr, &binding_remap)?;
@@ -345,7 +355,7 @@ fn emit_group_aggregate_rows(
             Some(&table_references),
             &bound,
             incoming_group_start + i,
-            &resolver,
+            resolver,
             NoConstantOptReason::RegisterReuse,
         )?;
     }
@@ -389,25 +399,7 @@ fn emit_group_aggregate_rows(
         rowid_reg: state_rowid_reg,
         prev_largest_reg: prev_rowid_scratch,
     });
-    program.emit_insn(Insn::Copy {
-        src_reg: group_start,
-        dst_reg: index_rec_start,
-        extra_amount: k.saturating_sub(1),
-    });
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(index_rec_start),
-        count: to_u32(k + 1),
-        dest_reg: to_u32(index_record_reg),
-        index_name: Some(state_index.name.clone()),
-        affinity_str: None,
-    });
-    program.emit_insn(Insn::IdxInsert {
-        cursor_id: state_index_cursor_id,
-        record_reg: index_record_reg,
-        unpacked_start: Some(index_rec_start),
-        unpacked_count: Some(to_u32(k + 1)),
-        flags: IdxInsertFlags::new(),
-    });
+    emit_group_index_insert(program);
     program.emit_insn(Insn::Goto {
         target_pc: apply_label,
     });
@@ -528,7 +520,7 @@ fn emit_group_aggregate_rows(
                     jump_target_when_false: aggregate_done_label,
                     jump_target_when_null: aggregate_done_label,
                 },
-                &resolver,
+                resolver,
             )?;
             program.preassign_label_to_next_insn(apply_aggregate_label);
         }
@@ -540,7 +532,7 @@ fn emit_group_aggregate_rows(
                     Some(&table_references),
                     &bound,
                     arg_reg,
-                    &resolver,
+                    resolver,
                     NoConstantOptReason::RegisterReuse,
                 )?;
                 Some(arg_reg)
@@ -563,7 +555,9 @@ fn emit_group_aggregate_rows(
         let multiset = multisets[i]
             .as_ref()
             .expect("DAG validation guarantees one multiset per multiset aggregate");
-        let value_key = multiset_keys[i].expect("a multiset aggregate has a value key");
+        let value_key = multiset_keys[i]
+            .clone()
+            .expect("a multiset aggregate has a value key");
         program.emit_insn(Insn::IsNull {
             reg: col_reg,
             target_pc: aggregate_done_label,
@@ -699,24 +693,7 @@ fn emit_group_aggregate_rows(
     // The finalized value columns deliberately remain the values from before
     // the statement, so another contribution to the same group can neither
     // observe nor publish a transient aggregate result.
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(state_rec_start),
-        count: to_u32(k + total_payload + aggregates.len()),
-        dest_reg: to_u32(state_record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: state_cursor_id,
-        key_reg: state_rowid_reg,
-        record_reg: state_record_reg,
-        flag: InsertFlags(
-            InsertFlags::REQUIRE_SEEK
-                | InsertFlags::SKIP_LAST_ROWID
-                | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT,
-        ),
-        table_name: state_table_name.clone(),
-    });
+    emit_state_row_write(program);
 
     // Finalize a fully applied group and publish its natural row. HAVING is an
     // ordinary downstream Filter node in the maintenance DAG.
@@ -760,25 +737,7 @@ fn emit_group_aggregate_rows(
                 dst_reg: group_start,
                 extra_amount: k - 1,
             });
-            program.emit_insn(Insn::Copy {
-                src_reg: group_start,
-                dst_reg: index_rec_start,
-                extra_amount: k - 1,
-            });
-            program.emit_insn(Insn::MakeRecord {
-                start_reg: to_u32(index_rec_start),
-                count: to_u32(k + 1),
-                dest_reg: to_u32(index_record_reg),
-                index_name: Some(state_index.name.clone()),
-                affinity_str: None,
-            });
-            program.emit_insn(Insn::IdxInsert {
-                cursor_id: state_index_cursor_id,
-                record_reg: index_record_reg,
-                unpacked_start: Some(index_rec_start),
-                unpacked_count: Some(to_u32(k + 1)),
-                flags: IdxInsertFlags::new(),
-            });
+            emit_group_index_insert(program);
             program.preassign_label_to_next_insn(unchanged_label);
         }
         for (i, agg) in aggregates.iter().enumerate() {
@@ -789,7 +748,9 @@ fn emit_group_aggregate_rows(
                 let multiset = multisets[i]
                     .as_ref()
                     .expect("MIN/MAX aggregates own a multiset table");
-                let value_key = multiset_keys[i].expect("MIN/MAX aggregates have a value key");
+                let value_key = multiset_keys[i]
+                    .clone()
+                    .expect("MIN/MAX aggregates have a value key");
                 let empty_label = program.allocate_label();
                 let have_label = program.allocate_label();
                 program.emit_insn(Insn::Copy {
@@ -896,24 +857,7 @@ fn emit_group_aggregate_rows(
             dst_reg: persisted_value_start,
             extra_amount: aggregates.len().saturating_sub(1),
         });
-        program.emit_insn(Insn::MakeRecord {
-            start_reg: to_u32(state_rec_start),
-            count: to_u32(k + total_payload + aggregates.len()),
-            dest_reg: to_u32(state_record_reg),
-            index_name: None,
-            affinity_str: None,
-        });
-        program.emit_insn(Insn::Insert {
-            cursor: state_cursor_id,
-            key_reg: state_rowid_reg,
-            record_reg: state_record_reg,
-            flag: InsertFlags(
-                InsertFlags::REQUIRE_SEEK
-                    | InsertFlags::SKIP_LAST_ROWID
-                    | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT,
-            ),
-            table_name: state_table_name.clone(),
-        });
+        emit_state_row_write(program);
 
         if k > 0 {
             program.emit_insn(Insn::Copy {
@@ -1086,30 +1030,11 @@ fn emit_group_aggregate_rows(
             rowid_reg: state_rowid_reg,
             prev_largest_reg: prev_rowid_scratch,
         });
-        program.emit_insn(Insn::Copy {
-            src_reg: group_start,
-            dst_reg: index_rec_start,
-            extra_amount: k.saturating_sub(1),
-        });
-        program.emit_insn(Insn::MakeRecord {
-            start_reg: to_u32(index_rec_start),
-            count: to_u32(k + 1),
-            dest_reg: to_u32(index_record_reg),
-            index_name: Some(state_index.name.clone()),
-            affinity_str: None,
-        });
-        program.emit_insn(Insn::IdxInsert {
-            cursor_id: state_index_cursor_id,
-            record_reg: index_record_reg,
-            unpacked_start: Some(index_rec_start),
-            unpacked_count: Some(to_u32(k + 1)),
-            flags: IdxInsertFlags::new(),
-        });
+        emit_group_index_insert(program);
         emit_row_tail(program)?;
         program.preassign_label_to_next_insn(ensure_done);
     }
 
-    drop(syms);
     Ok(())
 }
 

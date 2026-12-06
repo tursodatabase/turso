@@ -1,0 +1,81 @@
+---
+source: gencol.sqltest
+expression: INSERT INTO t(id, b) VALUES (1, 2) ON CONFLICT(id) DO UPDATE SET b = excluded.b + 1 RETURNING c, d;
+info:
+  statement_type: INSERT
+  tables:
+  - conflict
+  - t
+  setup_blocks:
+  - gencol_virtual_columns_upsert
+  database: ':memory:'
+---
+QUERY PLAN
+
+
+BYTECODE
+addr  opcode         p1  p2  p3  p4  p5  comment
+   0  Init            0  61   0       0  Start at 61
+   1  OpenEphemeral   0   1   0       0  cursor=0 is_table=true
+   2  OpenWrite       1   2   0       0  root=2; iDb=0
+   3  Integer         1   2   0       0  r[2]=1
+   4  SoftNull        3   0   0       0
+   5  Integer         2   4   0       0  r[4]=2
+   6  NotNull         2   8   0       0  r[2]!=NULL -> goto 8
+   7  Goto            0  10   0       0
+   8  MustBeInt       2   0   0       0
+   9  Goto            0  11   0       0
+  10  NewRowid        1   2   0       0  r[2]=rowid
+  11  Affinity        3   2   0       0  r[3..5] = D, D
+  12  Copy            2   8   0       0  r[8]=r[2]
+  13  Copy            4   9   0       0  r[9]=r[4]
+  14  Add             8   9   5       0  r[5]=r[8]+r[9]
+  15  Copy            5  10   0       0  r[10]=r[5]
+  16  Multiply       10  11   6       0  r[6]=r[10]*r[11]
+  17  NotExists       1  20   2       0
+  18  Copy            2   1   0       0  r[1]=r[2]
+  19  Goto            0  28   0       0
+  20  MakeRecord      3   2   7       0  r[7]=mkrec(r[3..4])
+  21  Insert          1   7   2  t    8  intkey=r[2] data=r[7]
+  22  Copy            5  12   0       0  r[12]=r[5]
+  23  Copy            6  13   0       0  r[13]=r[6]
+  24  MakeRecord     12   2  14       0  r[14]=mkrec(r[12..13])
+  25  NewRowid        0  15   0       0  r[15]=rowid
+  26  Insert          0  14  15       4  intkey=r[15] data=r[14]
+  27  Goto            0  54   0       0
+  28  SeekRowid       1   1  54       0  if (r[1]!=cursor 1 for table t.rowid) goto 54
+  29  RowId           1  16   0       0  r[16]=t.rowid
+  30  Column          1   1  17       0  r[17]=t.b
+  31  Copy           16  20   0       0  r[20]=r[16]
+  32  Copy           17  21   0       0  r[21]=r[17]
+  33  Add            20  21  18       0  r[18]=r[20]+r[21]
+  34  Copy           18  22   0       0  r[22]=r[18]
+  35  Multiply       22  11  19       0  r[19]=r[22]*r[11]
+  36  Copy           16  23   3       0  r[23]=r[16]
+  37  Integer         1  27   0       0  r[27]=1
+  38  Add             4  27  24       0  r[24]=r[4]+r[27]
+  39  Affinity       23   2   0       0  r[23..25] = D, D
+  40  Copy            1  28   0       0  r[28]=r[1]
+  41  Copy           24  29   0       0  r[29]=r[24]
+  42  Add            28  29  25       0  r[25]=r[28]+r[29]
+  43  Copy           25  30   0       0  r[30]=r[25]
+  44  Multiply       30  11  26       0  r[26]=r[30]*r[11]
+  45  Null            0  23   0       0  r[23]=NULL
+  46  MakeRecord     23   2  31       0  r[31]=mkrec(r[23..24])
+  47  Insert          1  31   1  t    0  intkey=r[1] data=r[31]
+  48  Copy           25  32   0       0  r[32]=r[25]
+  49  Copy           26  33   0       0  r[33]=r[26]
+  50  MakeRecord     32   2  34       0  r[34]=mkrec(r[32..33])
+  51  NewRowid        0  35   0       0  r[35]=rowid
+  52  Insert          0  34  35       4  intkey=r[35] data=r[34]
+  53  Goto            0  54   0       0
+  54  Goto            0  55   0       0
+  55  FkCheck         0   0   0       0
+  56  Rewind          0  60   0       0  Rewind  ephemeral(t)
+  57    ColumnRange   0   0  36  2    0  r[36..37]=ephemeral(t).c..d
+  58    ResultRow    36   2   0       0  output=r[36..37]
+  59  Next            0  57   0       0
+  60  Halt            0   0   0       0
+  61  Transaction     0   2   1       0  iDb=0 tx_mode=Write
+  62  Integer         2  11   0       0  r[11]=2
+  63  Goto            0   1   0       0

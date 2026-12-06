@@ -1,8 +1,10 @@
+use crate::ast::{Expr, Literal};
 use either::Either;
-use turso_parser::ast::{Expr, Literal};
 
 use crate::{
-    numeric::{format_float, DoubleDouble, Numeric},
+    numeric::{
+        format_float, scan_exponent_digits, scan_significand, significand_exponent_to_f64, Numeric,
+    },
     types::AsValueRef,
     Value, ValueRef,
 };
@@ -184,25 +186,45 @@ impl Affinity {
     /// Note that the order of the rules for determining column affinity is important. A column whose declared type is "CHARINT" will match both rules 1 and 2 but the first rule takes precedence and so the column affinity will be INTEGER.
     #[expect(clippy::self_named_constructors)]
     pub fn affinity(datatype: &str) -> Self {
-        let datatype = datatype.to_ascii_uppercase();
+        const INT: u32 = u32::from_be_bytes([0, b'I', b'N', b'T']);
+        const CHAR: u32 = u32::from_be_bytes(*b"CHAR");
+        const CLOB: u32 = u32::from_be_bytes(*b"CLOB");
+        const TEXT: u32 = u32::from_be_bytes(*b"TEXT");
+        const BLOB: u32 = u32::from_be_bytes(*b"BLOB");
+        const REAL: u32 = u32::from_be_bytes(*b"REAL");
+        const FLOA: u32 = u32::from_be_bytes(*b"FLOA");
+        const DOUB: u32 = u32::from_be_bytes(*b"DOUB");
 
-        // Rule 1: INT -> INTEGER affinity
-        if datatype.contains("INT") {
-            return Affinity::Integer;
+        // One pass finds all the keywords of the rules, as SQLite does: `window`
+        // holds the last four bytes in upper case.
+        let mut window: u32 = 0;
+        let (mut has_text_keyword, mut has_blob, mut has_real_keyword) = (false, false, false);
+        for &byte in datatype.as_bytes() {
+            window = (window << 8) | u32::from(byte.to_ascii_uppercase());
+            // Rule 1: INT -> INTEGER affinity
+            if window & 0x00FF_FFFF == INT {
+                return Affinity::Integer;
+            }
+            match window {
+                CHAR | CLOB | TEXT => has_text_keyword = true,
+                BLOB => has_blob = true,
+                REAL | FLOA | DOUB => has_real_keyword = true,
+                _ => {}
+            }
         }
 
         // Rule 2: CHAR/CLOB/TEXT -> TEXT affinity
-        if datatype.contains("CHAR") || datatype.contains("CLOB") || datatype.contains("TEXT") {
+        if has_text_keyword {
             return Affinity::Text;
         }
 
         // Rule 3: BLOB or empty -> BLOB affinity (historically called NONE)
-        if datatype.contains("BLOB") || datatype.is_empty() {
+        if has_blob || datatype.is_empty() {
             return Affinity::Blob;
         }
 
         // Rule 4: REAL/FLOA/DOUB -> REAL affinity
-        if datatype.contains("REAL") || datatype.contains("FLOA") || datatype.contains("DOUB") {
+        if has_real_keyword {
             return Affinity::Real;
         }
 
@@ -287,6 +309,7 @@ impl Affinity {
     /// in `OP_Eq` (see `applyNumericAffinity` in `vdbeaux.c`); int-vs-real
     /// comparisons fall through to `sqlite3IntFloatCompare`, which keeps the
     /// integer at full 64-bit precision.
+    #[inline]
     pub fn convert_for_compare<'a>(
         &self,
         val: &'a impl AsValueRef,
@@ -298,8 +321,11 @@ impl Affinity {
                 .then(|| apply_numeric_affinity(val_ref, false))
                 .flatten()
                 .map(Either::Left),
-            Affinity::Text => self.convert(val),
-            Affinity::Blob | Affinity::None => None,
+            // TEXT affinity converts only numbers (see `convert`). With this
+            // test first, a comparison of two texts, for example with a
+            // NOCASE collation, does not call `convert`.
+            Affinity::Text if matches!(val_ref, ValueRef::Numeric(_)) => self.convert(val),
+            Affinity::Text | Affinity::Blob | Affinity::None => None,
         }
     }
 
@@ -420,44 +446,13 @@ pub fn try_for_float(bytes: &[u8]) -> (NumericParseResult, ParsedNumber) {
         return (NumericParseResult::NotNumeric, ParsedNumber::None);
     }
 
-    let mut significand = 0u64;
-    let mut decimal_adjust = 0i32;
-    let mut has_digits = false;
-
-    // Parse digits before decimal point
-    while pos < len && bytes[pos].is_ascii_digit() {
-        has_digits = true;
-        let digit = (bytes[pos] - b'0') as u64;
-
-        if significand <= (u64::MAX - 9) / 10 {
-            significand = significand * 10 + digit;
-        } else {
-            // Skip overflow digits but adjust exponent
-            decimal_adjust += 1;
-        }
-        pos += 1;
-    }
-
-    let mut has_decimal = false;
+    let scanned = scan_significand(bytes, pos);
+    pos = scanned.end;
+    let significand = scanned.significand;
+    let decimal_adjust = scanned.exponent;
+    let has_digits = scanned.has_integer_digits || scanned.has_fraction_digits;
+    let has_decimal = scanned.has_decimal_point;
     let mut has_exponent = false;
-
-    // Check for decimal point
-    if pos < len && bytes[pos] == b'.' {
-        has_decimal = true;
-        pos += 1;
-
-        // Parse fractional digits
-        while pos < len && bytes[pos].is_ascii_digit() {
-            has_digits = true;
-            let digit = (bytes[pos] - b'0') as u64;
-
-            if significand <= (u64::MAX - 9) / 10 {
-                significand = significand * 10 + digit;
-                decimal_adjust -= 1;
-            }
-            pos += 1;
-        }
-    }
 
     if !has_digits {
         return (NumericParseResult::NotNumeric, ParsedNumber::None);
@@ -501,17 +496,9 @@ pub fn try_for_float(bytes: &[u8]) -> (NumericParseResult, ParsedNumber) {
             );
         }
 
-        // Parse exponent digits
-        while pos < len && bytes[pos].is_ascii_digit() {
-            let digit = (bytes[pos] - b'0') as i32;
-            if exponent < 10000 {
-                exponent = exponent * 10 + digit;
-            } else {
-                exponent = 10000; // Cap at large value
-            }
-            pos += 1;
-        }
-        exponent *= exp_sign;
+        let (digits, end) = scan_exponent_digits(bytes, pos);
+        pos = end;
+        exponent = digits * exp_sign;
     }
 
     // Skip trailing whitespace
@@ -575,50 +562,9 @@ fn create_result_from_significand(
         return (parse_result, ParsedNumber::Integer(signed_val));
     }
 
-    // Convert to float using Dekker double-double arithmetic for precision
-    // This matches SQLite's sqlite3AtoF implementation
-    let mut result = DoubleDouble::from(significand);
-
-    let mut exp = exponent;
-    match exp.cmp(&0) {
-        std::cmp::Ordering::Greater => {
-            while exp >= 100 {
-                result *= DoubleDouble::E100;
-                exp -= 100;
-            }
-            while exp >= 10 {
-                result *= DoubleDouble::E10;
-                exp -= 10;
-            }
-            while exp >= 1 {
-                result *= DoubleDouble::E1;
-                exp -= 1;
-            }
-        }
-        std::cmp::Ordering::Less => {
-            while exp <= -100 {
-                result *= DoubleDouble::NEG_E100;
-                exp += 100;
-            }
-            while exp <= -10 {
-                result *= DoubleDouble::NEG_E10;
-                exp += 10;
-            }
-            while exp <= -1 {
-                result *= DoubleDouble::NEG_E1;
-                exp += 1;
-            }
-        }
-        std::cmp::Ordering::Equal => {}
-    }
-
-    let mut final_result: f64 = result.into();
-    if final_result.is_nan() {
-        final_result = f64::INFINITY;
-    }
-    if sign < 0 {
-        final_result = -final_result;
-    }
+    // CAST uses the same conversion, so a text converts to the same REAL by
+    // affinity as by CAST, as in SQLite where both call sqlite3AtoF.
+    let final_result = significand_exponent_to_f64(significand, exponent, sign < 0);
 
     (parse_result, ParsedNumber::Float(final_result))
 }
@@ -724,6 +670,88 @@ fn stringify_register(val: ValueRef) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn affinity_matches_upper_case_search() {
+        fn old_affinity(datatype: &str) -> Affinity {
+            let datatype = datatype.to_ascii_uppercase();
+            if datatype.contains("INT") {
+                Affinity::Integer
+            } else if datatype.contains("CHAR")
+                || datatype.contains("CLOB")
+                || datatype.contains("TEXT")
+            {
+                Affinity::Text
+            } else if datatype.contains("BLOB") || datatype.is_empty() {
+                Affinity::Blob
+            } else if datatype.contains("REAL")
+                || datatype.contains("FLOA")
+                || datatype.contains("DOUB")
+            {
+                Affinity::Real
+            } else {
+                Affinity::Numeric
+            }
+        }
+        for datatype in [
+            "",
+            "INT",
+            "int",
+            "Integer",
+            "BIGINT",
+            "VARCHAR(10)",
+            "nvarchar",
+            "clob",
+            "Text",
+            "blob",
+            "BLOB",
+            "real",
+            "Float",
+            "double precision",
+            "DOUB",
+            "numeric",
+            "DECIMAL(10,5)",
+            "boolean",
+            "date",
+            "in",
+            "i",
+            "chr",
+            "\u{130}nt",
+            "\u{131}NT",
+            "\u{e9}text",
+            "x\u{1f600}int",
+            "POINT",
+            "TINYBLOB",
+            "CHARINT",
+            "flo",
+            "FLOA",
+            "ReAlLy",
+            "  int  ",
+        ] {
+            assert_eq!(
+                Affinity::affinity(datatype),
+                old_affinity(datatype),
+                "{datatype:?}"
+            );
+        }
+        // Short names made of the letters of the keywords, in all their combinations.
+        let letters: Vec<char> = "INTCHARLOBEXFDU iz\u{e9}".chars().collect();
+        let mut state: u64 = 1;
+        for _ in 0..100_000 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let len = (state >> 60) as usize % 9;
+            let datatype: String = (0..len)
+                .map(|i| letters[(state >> (i * 6)) as usize % letters.len()])
+                .collect();
+            assert_eq!(
+                Affinity::affinity(&datatype),
+                old_affinity(&datatype),
+                "{datatype:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_apply_numeric_affinity_partial_numbers() {

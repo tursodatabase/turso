@@ -14,7 +14,6 @@ All standard aggregate functions ignore NULL values (except `count(*)`). If ever
 
 | Function | Return Type | Description |
 |----------|-------------|-------------|
-| `array_agg(X)` | BLOB (array) | Collects all values of X into an array (Turso extension) |
 | `avg(X)` | REAL | Average of all non-NULL values of X |
 | `count(X)` | INTEGER | Count of rows where X is not NULL |
 | `count(*)` | INTEGER | Count of all rows in the group |
@@ -200,6 +199,13 @@ GROUP BY region;
 |--------|---------|--------|
 | North | 250.0 | 100.0 |
 | South | 175.0 | 150.0 |
+
+In a query with `max(X)` or `min(X)`, a column outside the aggregate functions takes its value from the last row that set a new maximum or minimum of its group, as in SQLite. When the query has more than one `max()` or `min()`, the last one in the query decides.
+
+```sql
+SELECT region, max(amount), customer FROM sales GROUP BY region;
+-- customer is the customer of the largest sale in each region
+```
 
 <Info>
 When `max(X)` or `min(X)` is called with a single argument in an aggregate context, it acts as an aggregate function. When called with two or more arguments (e.g., `max(a, b, c)`), it acts as a [scalar function](/docs/sql-reference/functions/scalar) and returns the largest argument.
@@ -476,47 +482,6 @@ Text values are ordered using the applicable collation — an explicit `COLLATE`
 - A subquery as the fraction argument is not currently supported.
 - These aggregates work with `GROUP BY`, `FILTER (WHERE ...)`, `HAVING`, subqueries, CTEs, joins, and attached databases.
 - The **percentile** extension also provides non-standard two-argument forms, `percentile_cont(Y, P)` and `percentile_disc(Y, P)` (see [Extension Aggregate Functions](#extension-aggregate-functions)). The `WITHIN GROUP` forms above are the SQL-standard versions and require no extension.
-
-## Turso Extension: array_agg(X)
-
-<Info>
-`array_agg(X)` is a Turso extension and is not part of standard SQLite. It is available by default in Turso without loading any additional extensions.
-</Info>
-
-```sql
-array_agg(X)
-```
-
-Collects all values of X (including NULLs) into an array. Returns NULL if the group is empty.
-
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| X | any | The expression whose values to collect into an array |
-
-**Return type:** BLOB (array)
-
-```sql
-SELECT array_agg(name) FROM users;
--- ["Alice","Bob","Charlie"]
-
-SELECT department, array_agg(name) FROM employees GROUP BY department;
-```
-
-| department | array_agg(name) |
-|------------|-----------------|
-| Engineering | ["Alice","Bob"] |
-| Sales | ["Charlie","Diana","Eve"] |
-
-```sql
--- Control ordering with a subquery
-SELECT array_agg(name) FROM (SELECT name FROM users ORDER BY name);
-
--- Combine with array_length
-SELECT array_length(array_agg(name)) FROM users;
--- 3
-```
-
-For more array functions, see [Array Functions](/docs/sql-reference/functions/array).
 
 ## Turso Extension: stddev(X)
 

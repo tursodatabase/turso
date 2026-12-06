@@ -2,18 +2,25 @@ use crate::assertions::{AssertQueryPlan, NULL};
 use crate::common::{
     compute_dbhash, compute_dbhash_with_database_opts, compute_dbhash_with_options,
     compute_dbhash_with_options_and_database_opts, do_flush, limbo_exec_rows, ExecRows,
-    TempDatabase,
+    SyncCountingIo, TempDatabase,
 };
 use crate::queued_io::{QueuedIo, QueuedIoOpKind};
 use asserting::prelude::*;
 use rusqlite::Connection as SqliteConnection;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering as StdOrdering;
 use std::{path::Path, sync::Arc};
 use tempfile::TempDir;
+use turso_core::ast::Cmd;
+use turso_core::mvcc::yield_hooks::YieldPointMarker;
+use turso_core::mvcc::yield_points::{YieldInjector, YieldPoint};
+use turso_core::vdbe::execute::TransactionYieldPoint;
 use turso_core::{
-    ConnectOpts, Connection, Database, DatabaseOpts, EncryptionOpts, LimboError, SessionRole,
-    StepResult, Value,
+    CompletionError, ConnectOpts, Connection, Database, DatabaseOpts, EncryptionOpts, LimboError,
+    SessionRole, StepResult, Value,
 };
-use turso_parser::{ast::Cmd, parser::Parser};
+use turso_core::{MemoryIO, OpenFlags, IO};
+use turso_parser::parser::Parser;
 use turso_sqlite::SqliteDialect;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,106 +209,6 @@ fn employee_rows(conn: &Arc<Connection>) -> Vec<(i64, String, i64, f64, String)>
     conn.exec_rows("SELECT id, name, age, salary, status FROM employees ORDER BY id")
 }
 
-fn custom_type_sql_snapshot(conn: &Arc<Connection>) -> Vec<(String, String)> {
-    let rows: Vec<(String, String)> =
-        conn.exec_rows("SELECT name, sql FROM sqlite_turso_types ORDER BY name");
-    rows.into_iter()
-        .map(|(name, sql)| (name, normalize_sql_whitespace(&sql)))
-        .collect()
-}
-
-fn create_custom_type_ordering_fixture(conn: &Arc<Connection>) -> anyhow::Result<()> {
-    conn.execute(
-        "CREATE TYPE shout \
-         BASE text \
-         ENCODE upper(value) \
-         OPERATOR '<'",
-    )?;
-    conn.execute(
-        "CREATE TABLE words(
-            id INTEGER PRIMARY KEY,
-            word shout NOT NULL DEFAULT 'banana'
-        ) STRICT",
-    )?;
-    conn.execute("CREATE INDEX words_word_idx ON words(word)")?;
-    // Byte order of the inputs (Cherry < apple < banana) differs from the order
-    // of the stored upper-case values (APPLE < BANANA < CHERRY).
-    conn.execute("INSERT INTO words(id, word) VALUES (1, 'Cherry')")?;
-    conn.execute("INSERT INTO words(id, word) VALUES (2, 'apple')")?;
-    conn.execute("INSERT INTO words(id, word) VALUES (3, 'banana')")?;
-    conn.execute("INSERT INTO words(id) VALUES (4)")?;
-    Ok(())
-}
-
-fn assert_custom_type_ordering_fixture(conn: &Arc<Connection>) {
-    // The type has no DECODE, so words read back as they are stored (upper case).
-    let rows: Vec<(i64, String)> = conn.exec_rows("SELECT id, word FROM words ORDER BY id");
-    assert_eq!(
-        rows,
-        vec![
-            (1, "CHERRY".to_string()),
-            (2, "APPLE".to_string()),
-            (3, "BANANA".to_string()),
-            (4, "BANANA".to_string()),
-        ],
-    );
-
-    let ordered: Vec<(i64, String)> = conn.exec_rows(
-        "SELECT id, word FROM words INDEXED BY words_word_idx ORDER BY word ASC, id ASC",
-    );
-    assert_eq!(
-        ordered,
-        vec![
-            (2, "APPLE".to_string()),
-            (3, "BANANA".to_string()),
-            (4, "BANANA".to_string()),
-            (1, "CHERRY".to_string()),
-        ],
-        "the order should survive when scanning the custom-type index",
-    );
-
-    let desc: Vec<(i64, String)> = conn.exec_rows(
-        "SELECT id, word FROM words INDEXED BY words_word_idx ORDER BY word DESC, id DESC",
-    );
-    assert_eq!(
-        desc,
-        vec![
-            (1, "CHERRY".to_string()),
-            (4, "BANANA".to_string()),
-            (3, "BANANA".to_string()),
-            (2, "APPLE".to_string()),
-        ],
-        "descending scans over the custom-type index should use the same order",
-    );
-}
-
-fn assert_custom_type_reusable_for_new_schema(conn: &Arc<Connection>) -> anyhow::Result<()> {
-    conn.execute(
-        "CREATE TABLE extra_words(
-            id INTEGER PRIMARY KEY,
-            word shout NOT NULL DEFAULT 'kiwi'
-        ) STRICT",
-    )?;
-    conn.execute("CREATE INDEX extra_words_word_idx ON extra_words(word)")?;
-    conn.execute("INSERT INTO extra_words(id) VALUES (1)")?;
-    conn.execute("INSERT INTO extra_words(id, word) VALUES (2, 'apricot')")?;
-    conn.execute("INSERT INTO extra_words(id, word) VALUES (3, 'pear')")?;
-
-    let rows: Vec<(i64, String)> = conn.exec_rows(
-        "SELECT id, word FROM extra_words INDEXED BY extra_words_word_idx ORDER BY word ASC, id ASC",
-    );
-    assert_eq!(
-        rows,
-        vec![
-            (2, "APRICOT".to_string()),
-            (1, "KIWI".to_string()),
-            (3, "PEAR".to_string()),
-        ],
-        "the preserved custom type should remain usable in new tables and indexes after VACUUM",
-    );
-    Ok(())
-}
-
 fn wal_file_size(tmp_db: &TempDatabase) -> u64 {
     let wal_path = format!("{}-wal", tmp_db.path.display());
     std::fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0)
@@ -395,6 +302,46 @@ fn test_auto_vacuum_pragma_applies_to_fresh_database() -> anyhow::Result<()> {
     let reopened = TempDatabase::new_with_existent_with_opts(&tmp_db.path, opts);
     let reopened_conn = reopened.connect_limbo();
     assert_eq!(scalar_i64(&reopened_conn, "PRAGMA auto_vacuum"), 1);
+    Ok(())
+}
+
+/// On a fresh database, `PRAGMA auto_vacuum` runs without a transaction, so it
+/// must not leave page 1 dirty. A dirty page 1 made the rollback of the next
+/// read that was dropped before it finished panic, which kept the statement
+/// counted as active and blocked every later checkpoint on the connection.
+#[test]
+fn test_auto_vacuum_pragma_on_fresh_database_leaves_no_dirty_page() -> anyhow::Result<()> {
+    for (pragma_value, expected_mode) in [("full", 1), ("incremental", 2)] {
+        let opts = DatabaseOpts::new().with_autovacuum(true);
+        let tmp_db = TempDatabase::builder().with_opts(opts).build();
+        let conn = tmp_db.connect_limbo();
+
+        conn.execute(format!("PRAGMA auto_vacuum = {pragma_value}"))?;
+
+        let mut stmt = conn.prepare("PRAGMA page_count")?;
+        loop {
+            match stmt.step()? {
+                StepResult::Row => break,
+                StepResult::IO => stmt._io().step()?,
+                other => panic!("unexpected step result for PRAGMA page_count: {other:?}"),
+            }
+        }
+        drop(stmt);
+
+        let rows: Vec<(i64, i64, i64)> = conn.exec_rows("PRAGMA wal_checkpoint(TRUNCATE)");
+        assert_eq!(rows, vec![(0, 0, 0)], "auto_vacuum = {pragma_value}");
+
+        // Writing page 1 stores the header that the pragma set up.
+        conn.execute("PRAGMA user_version = 1")?;
+        drop(conn);
+        let reopened = TempDatabase::new_with_existent_with_opts(&tmp_db.path, opts);
+        let reopened_conn = reopened.connect_limbo();
+        assert_eq!(
+            scalar_i64(&reopened_conn, "PRAGMA auto_vacuum"),
+            expected_mode,
+            "auto_vacuum = {pragma_value}"
+        );
+    }
     Ok(())
 }
 
@@ -785,6 +732,34 @@ fn test_vacuum_into_error_cases(tmp_db: TempDatabase) -> anyhow::Result<()> {
     );
     conn.set_query_only(false);
 
+    Ok(())
+}
+
+#[test]
+fn test_vacuum_into_open_empty_destination_accepts_pending_page_size() -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::builder()
+        .with_opts(DatabaseOpts::new().with_attach(true))
+        .build();
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT)")?;
+    conn.execute("INSERT INTO t VALUES (1, 'copied')")?;
+
+    let dest_dir = TempDir::new()?;
+    let dest_path = dest_dir.path().join("open-empty.db");
+    let escaped_dest_path = escape_sqlite_string_literal(dest_path.to_str().unwrap());
+    conn.execute(format!(
+        "ATTACH DATABASE '{escaped_dest_path}' AS vacuum_target"
+    ))?;
+    assert_eq!(std::fs::metadata(&dest_path)?.len(), 0);
+
+    conn.execute("PRAGMA page_size = 8192")?;
+    conn.execute(format!("VACUUM INTO '{escaped_dest_path}'"))?;
+
+    let page_size: Vec<(i64,)> = conn.exec_rows("PRAGMA vacuum_target.page_size");
+    assert_eq!(page_size, vec![(8192,)]);
+    let rows: Vec<(i64, String)> =
+        conn.exec_rows("SELECT id, value FROM vacuum_target.t ORDER BY id");
+    assert_eq!(rows, vec![(1, "copied".to_string())]);
     Ok(())
 }
 
@@ -3909,90 +3884,6 @@ fn test_vacuum_into_generated_column_with_rowid_and_deletes() -> anyhow::Result<
     Ok(())
 }
 
-/// VACUUM INTO must preserve custom type definitions so that
-/// STRICT tables with custom type columns are correctly created on the destination
-/// and encode/decode values properly.
-#[test]
-fn test_vacuum_into_preserves_custom_types() -> anyhow::Result<()> {
-    let _ = env_logger::try_init();
-    let opts = turso_core::DatabaseOpts::new().with_custom_types(true);
-    let tmp_db = TempDatabase::builder().with_opts(opts).build();
-    let conn = tmp_db.connect_limbo();
-
-    conn.execute("CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100")?;
-    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, amount cents) STRICT")?;
-    conn.execute("INSERT INTO t VALUES (1, 42)")?;
-    conn.execute("INSERT INTO t VALUES (2, 100)")?;
-
-    // Verify decoded values on source
-    let source_rows: Vec<(i64, i64)> = conn.exec_rows("SELECT id, amount FROM t ORDER BY id");
-    assert_eq!(source_rows, vec![(1, 42), (2, 100)]);
-    let hash_opts = turso_dbhash::DbHashOptions {
-        table_filter: Some("t".to_string()),
-        ..Default::default()
-    };
-    let source_hash = compute_dbhash_with_options_and_database_opts(&tmp_db, &hash_opts, opts);
-
-    let dest_dir = TempDir::new()?;
-    let dest_path = dest_dir.path().join("custom_types.db");
-    let dest_path_str = dest_path.to_str().unwrap();
-
-    conn.execute(format!("VACUUM INTO '{dest_path_str}'"))?;
-
-    let dest_db = TempDatabase::new_with_existent_with_opts(&dest_path, opts);
-    let dest_conn = dest_db.connect_limbo();
-
-    assert_eq!(run_integrity_check(&dest_conn), "ok");
-    assert_eq!(
-        source_hash.hash,
-        compute_dbhash_with_options_and_database_opts(&dest_db, &hash_opts, opts).hash
-    );
-
-    // Destination must decode values correctly (42, 100 - not raw 4200, 10000)
-    let dest_rows: Vec<(i64, i64)> = dest_conn.exec_rows("SELECT id, amount FROM t ORDER BY id");
-    assert_eq!(dest_rows, source_rows);
-
-    Ok(())
-}
-
-/// VACUUM INTO must preserve custom types that carry non-monotonic encoders
-/// and indexes on them. The copied destination must still order
-/// through the preserved index and remain usable for new schema objects that
-/// reference the copied type.
-#[test]
-fn test_vacuum_into_preserves_custom_type_ordering_and_schema_reuse() -> anyhow::Result<()> {
-    let opts = turso_core::DatabaseOpts::new().with_custom_types(true);
-    let tmp_db = TempDatabase::builder().with_opts(opts).build();
-    let conn = tmp_db.connect_limbo();
-
-    create_custom_type_ordering_fixture(&conn)?;
-    assert_custom_type_ordering_fixture(&conn);
-    let source_type_sqls = custom_type_sql_snapshot(&conn);
-    let hash_opts = turso_dbhash::DbHashOptions {
-        table_filter: Some("words".to_string()),
-        ..Default::default()
-    };
-    let source_hash =
-        compute_dbhash_with_options_and_database_opts(&tmp_db, &hash_opts, tmp_db.db_opts).hash;
-
-    let dest_dir = TempDir::new()?;
-    let dest_path = dest_dir.path().join("custom_type_ordering.db");
-    conn.execute(format!("VACUUM INTO '{}'", dest_path.to_str().unwrap()))?;
-
-    let dest_db = TempDatabase::new_with_existent_with_opts(&dest_path, opts);
-    let dest_conn = dest_db.connect_limbo();
-    assert_eq!(run_integrity_check(&dest_conn), "ok");
-    assert_eq!(
-        compute_dbhash_with_options_and_database_opts(&dest_db, &hash_opts, opts).hash,
-        source_hash,
-    );
-    assert_eq!(custom_type_sql_snapshot(&dest_conn), source_type_sqls);
-    assert_custom_type_ordering_fixture(&dest_conn);
-    assert_custom_type_reusable_for_new_schema(&dest_conn)?;
-
-    Ok(())
-}
-
 /// VACUUM INTO must preserve AUTOINCREMENT counters so that new inserts
 /// on both source and destination get the same next rowid, and the
 /// destination's `sqlite_sequence` row mirrors the source watermark.
@@ -4284,166 +4175,6 @@ fn test_plain_vacuum_preserves_generated_columns() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Plain VACUUM must preserve custom type definitions and keep decoded values
-/// usable on both the current and reopened connections.
-#[test]
-fn test_plain_vacuum_preserves_custom_types() -> anyhow::Result<()> {
-    let opts = DatabaseOpts::new().with_custom_types(true);
-    let tmp_db = TempDatabase::builder().with_opts(opts).build();
-    let conn = tmp_db.connect_limbo();
-
-    conn.execute("CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100")?;
-    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, amount cents) STRICT")?;
-    conn.execute("INSERT INTO t VALUES (1, 42), (2, 100)")?;
-
-    let before_rows: Vec<(i64, i64)> = conn.exec_rows("SELECT id, amount FROM t ORDER BY id");
-    assert_eq!(before_rows, vec![(1, 42), (2, 100)]);
-    let before_hash = compute_plain_vacuum_dbhash(&tmp_db).hash;
-
-    conn.execute("VACUUM")?;
-    assert_plain_vacuum_folded_into_db_file(&tmp_db, &conn);
-    assert_eq!(run_integrity_check(&conn), "ok");
-    assert_eq!(compute_plain_vacuum_dbhash(&tmp_db).hash, before_hash);
-
-    let after_rows: Vec<(i64, i64)> = conn.exec_rows("SELECT id, amount FROM t ORDER BY id");
-    assert_eq!(after_rows, before_rows);
-    assert_eq!(run_integrity_check(&conn), "ok");
-
-    let reopened = TempDatabase::new_with_existent_with_opts(&tmp_db.path, opts);
-    let reopened_conn = reopened.connect_limbo();
-    assert_eq!(run_integrity_check(&reopened_conn), "ok");
-    assert_eq!(compute_plain_vacuum_dbhash(&reopened).hash, before_hash);
-    let reopened_rows: Vec<(i64, i64)> =
-        reopened_conn.exec_rows("SELECT id, amount FROM t ORDER BY id");
-    assert_eq!(reopened_rows, before_rows);
-
-    Ok(())
-}
-
-/// Plain VACUUM must copy array values as stored. Converting them to display
-/// text and back turned BLOB[] elements into TEXT and changed ANY[] element
-/// types.
-#[test]
-fn test_plain_vacuum_preserves_array_values() -> anyhow::Result<()> {
-    let opts = DatabaseOpts::new().with_custom_types(true);
-    let tmp_db = TempDatabase::builder().with_opts(opts).build();
-    let conn = tmp_db.connect_limbo();
-
-    conn.execute("CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100")?;
-    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, b BLOB[], a ANY[], c cents[]) STRICT")?;
-    conn.execute(
-        "INSERT INTO t VALUES \
-         (1, ARRAY[], ARRAY[1, '1', x'01'], ARRAY[1, 2]), \
-         (2, ARRAY[x'cafe'], NULL, ARRAY[])",
-    )?;
-
-    let query = "SELECT id, hex(b), hex(a), hex(c), c FROM t ORDER BY id";
-    let before_rows: Vec<(i64, String, String, String, String)> = conn.exec_rows(query);
-    assert_eq!(
-        before_rows,
-        vec![
-            (
-                1,
-                "01".to_string(),
-                "04090F0E3101".to_string(),
-                // c reads as the array of values {1,2}; the stored {100,200}
-                // is checked by the database hash below.
-                "03090102".to_string(),
-                "{1,2}".to_string()
-            ),
-            (
-                2,
-                "0210CAFE".to_string(),
-                String::new(),
-                "01".to_string(),
-                "{}".to_string()
-            ),
-        ]
-    );
-    let before_hash = compute_plain_vacuum_dbhash(&tmp_db).hash;
-
-    conn.execute("VACUUM")?;
-    assert_eq!(run_integrity_check(&conn), "ok");
-    assert_eq!(compute_plain_vacuum_dbhash(&tmp_db).hash, before_hash);
-    let after_rows: Vec<(i64, String, String, String, String)> = conn.exec_rows(query);
-    assert_eq!(after_rows, before_rows);
-
-    Ok(())
-}
-
-/// CREATE TABLE and ALTER TABLE reject a COLLATE on a column whose type has its
-/// own order, but a database written before that check can have one. VACUUM
-/// must keep such a table.
-#[test]
-fn test_vacuum_keeps_a_table_with_collate_on_numeric_column() -> anyhow::Result<()> {
-    let opts = DatabaseOpts::new().with_custom_types(true);
-    let dir = TempDir::new()?;
-    let db_path = dir.path().join("collate_on_numeric.db");
-    let stored_sql = "CREATE TABLE t (id INTEGER PRIMARY KEY, n numeric (10, 2) COLLATE NOCASE, UNIQUE (n COLLATE RTRIM)) STRICT";
-    {
-        let sqlite_conn = SqliteConnection::open(&db_path)?;
-        sqlite_conn.execute_batch(
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, n numeric (10, 2) COLLATE NOCASE, UNIQUE (n COLLATE RTRIM));
-             PRAGMA writable_schema = ON;",
-        )?;
-        sqlite_conn.execute(
-            "UPDATE sqlite_schema SET sql = ?1 WHERE name = 't'",
-            [stored_sql],
-        )?;
-    }
-    let tmp_db = TempDatabase::new_with_existent_with_opts(&db_path, opts);
-    let conn = tmp_db.connect_limbo();
-    conn.execute("INSERT INTO t VALUES (1, 9.5), (2, 10.5)")?;
-
-    conn.execute("VACUUM")?;
-
-    let rows: Vec<(i64,)> = conn.exec_rows("SELECT id FROM t ORDER BY n DESC");
-    assert_eq!(rows, vec![(2,), (1,)]);
-    let schema: Vec<(String,)> = conn.exec_rows("SELECT sql FROM sqlite_schema WHERE name = 't'");
-    assert_eq!(schema, vec![(stored_sql.to_string(),)]);
-    Ok(())
-}
-
-/// VACUUM replays the stored CREATE INDEX and CREATE TABLE, so a key on a lossy
-/// custom type column fails with the same error as the statement that made it.
-#[test]
-fn test_vacuum_refuses_a_key_on_a_lossy_custom_type_column() -> anyhow::Result<()> {
-    let opts = DatabaseOpts::new().with_custom_types(true);
-    // (the table and key SQLite creates, the table SQL stored in its place)
-    let cases = [
-        (
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, c TEXT); CREATE INDEX i ON t (c);",
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, c ci) STRICT",
-        ),
-        (
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, c TEXT UNIQUE);",
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, c ci UNIQUE) STRICT",
-        ),
-    ];
-    for (i, (sqlite_sql, stored_sql)) in cases.into_iter().enumerate() {
-        let dir = TempDir::new()?;
-        let db_path = dir.path().join(format!("lossy_key_{i}.db"));
-        {
-            let sqlite_conn = SqliteConnection::open(&db_path)?;
-            sqlite_conn.execute_batch(&format!("{sqlite_sql} PRAGMA writable_schema = ON;"))?;
-            sqlite_conn.execute(
-                "UPDATE sqlite_schema SET sql = ?1 WHERE name = 't'",
-                [stored_sql],
-            )?;
-        }
-        let tmp_db = TempDatabase::new_with_existent_with_opts(&db_path, opts);
-        let conn = tmp_db.connect_limbo();
-        conn.execute("CREATE TYPE ci BASE text ENCODE value DECODE lower(value) OPERATOR '<'")?;
-
-        let err = conn.execute("VACUUM").unwrap_err().to_string();
-        assert!(
-            err.contains("column 'c' of type 'ci' cannot be a key"),
-            "{stored_sql}: unexpected error: {err}"
-        );
-    }
-    Ok(())
-}
-
 /// CREATE TABLE rejects AUTOINCREMENT on a key not declared INTEGER PRIMARY KEY,
 /// but a database written before that check can have one. VACUUM must keep such
 /// a table.
@@ -4473,40 +4204,6 @@ fn test_vacuum_keeps_a_table_with_autoincrement_on_int_primary_key() -> anyhow::
     assert_eq!(rows, vec![(1,)]);
     let schema: Vec<(String,)> = conn.exec_rows("SELECT sql FROM sqlite_schema WHERE name = 't'");
     assert_eq!(schema, vec![(stored_sql.to_string(),)]);
-    Ok(())
-}
-
-/// Plain VACUUM reparses the live schema on the same connection. Custom types
-/// with an index on a non-monotonic encoding must still order correctly after the
-/// rewrite, and the same connection must remain able to use that type in new
-/// DDL immediately afterward.
-#[test]
-fn test_plain_vacuum_preserves_custom_type_ordering_and_schema_reuse() -> anyhow::Result<()> {
-    let opts = DatabaseOpts::new().with_custom_types(true);
-    let tmp_db = TempDatabase::builder().with_opts(opts).build();
-    let conn = tmp_db.connect_limbo();
-
-    create_custom_type_ordering_fixture(&conn)?;
-    assert_custom_type_ordering_fixture(&conn);
-    let source_type_sqls = custom_type_sql_snapshot(&conn);
-    let hash_opts = turso_dbhash::DbHashOptions {
-        table_filter: Some("words".to_string()),
-        ..Default::default()
-    };
-    let source_hash =
-        compute_dbhash_with_options_and_database_opts(&tmp_db, &hash_opts, tmp_db.db_opts).hash;
-
-    conn.execute("VACUUM")?;
-    assert_plain_vacuum_folded_into_db_file(&tmp_db, &conn);
-    assert_eq!(run_integrity_check(&conn), "ok");
-    assert_eq!(
-        compute_dbhash_with_options_and_database_opts(&tmp_db, &hash_opts, tmp_db.db_opts).hash,
-        source_hash,
-    );
-    assert_eq!(custom_type_sql_snapshot(&conn), source_type_sqls);
-    assert_custom_type_ordering_fixture(&conn);
-    assert_custom_type_reusable_for_new_schema(&conn)?;
-
     Ok(())
 }
 
@@ -4955,6 +4652,97 @@ fn test_plain_vacuum_preserves_sqlite_stat1(tmp_db: TempDatabase) -> anyhow::Res
 
     let count: Vec<(i64,)> = conn.exec_rows("SELECT COUNT(*) FROM t WHERE category = 'even'");
     assert_eq!(count, vec![(25,)]);
+
+    Ok(())
+}
+
+/// Plain VACUUM must keep ANALYZE statistics loaded in the schema so the query
+/// planner continues using them without running ANALYZE again.
+#[turso_macros::test(mvcc)]
+fn test_plain_vacuum_preserves_analyze_stats_for_planner(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    let conn2 = tmp_db.connect_limbo();
+
+    conn.execute("CREATE TABLE t(a, b)")?;
+    conn.execute("CREATE INDEX ia ON t(a)")?;
+    conn.execute("CREATE INDEX ib ON t(b)")?;
+    conn.execute(
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 2000) \
+         INSERT INTO t SELECT 1, x FROM c",
+    )?;
+    conn.execute("ANALYZE")?;
+
+    let plan_before: Vec<(i64, i64, i64, String)> =
+        conn.exec_rows("EXPLAIN QUERY PLAN SELECT * FROM t WHERE a = 1 AND b > 5");
+    assert!(
+        plan_before
+            .iter()
+            .any(|(_, _, _, detail)| detail.contains("USING INDEX ib")),
+        "expected planner to use ib before VACUUM, got: {plan_before:?}"
+    );
+
+    run_plain_vacuum_and_assert_round_trip(&tmp_db, &conn)?;
+
+    assert!(
+        conn.current_schema()
+            .analyze_stats
+            .table_stats(turso_core::namespace::NamespaceId::ROOT, "t")
+            .is_some(),
+        "expected connection schema to keep analyze_stats after VACUUM"
+    );
+
+    let plan_after: Vec<(i64, i64, i64, String)> =
+        conn.exec_rows("EXPLAIN QUERY PLAN SELECT * FROM t WHERE a = 1 AND b > 5");
+    assert!(
+        plan_after
+            .iter()
+            .any(|(_, _, _, detail)| detail.contains("USING INDEX ib")),
+        "expected planner to keep using ib after VACUUM, got: {plan_after:?}"
+    );
+
+    let plan_conn2: Vec<(i64, i64, i64, String)> =
+        conn2.exec_rows("EXPLAIN QUERY PLAN SELECT * FROM t WHERE a = 1 AND b > 5");
+    assert!(
+        plan_conn2
+            .iter()
+            .any(|(_, _, _, detail)| detail.contains("USING INDEX ib")),
+        "expected another connection to keep using ib after VACUUM, got: {plan_conn2:?}"
+    );
+
+    Ok(())
+}
+
+/// Plain VACUUM must stay best-effort when loading `sqlite_stat1`: a malformed
+/// `sqlite_stat1` schema (for example created via `writable_schema`) must not
+/// cause VACUUM to fail, matching SQLite.
+#[turso_macros::test]
+fn test_plain_vacuum_succeeds_with_malformed_sqlite_stat1(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("malformed_stat1.db");
+    {
+        let sqlite = rusqlite::Connection::open(&db_path)?;
+        sqlite.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE t(a);
+             INSERT INTO t VALUES (1);
+             ANALYZE;
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema
+                SET sql = 'CREATE TABLE sqlite_stat1(only_one_col)'
+              WHERE name = 'sqlite_stat1';
+             PRAGMA writable_schema = OFF;",
+        )?;
+    }
+
+    let db = TempDatabase::new_with_existent_with_opts(&db_path, tmp_db.db_opts);
+    let conn = db.connect_limbo();
+    conn.execute("VACUUM")?;
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT a FROM t");
+    assert_eq!(rows, vec![(1,)]);
 
     Ok(())
 }
@@ -5858,11 +5646,10 @@ fn test_plain_vacuum_complex_batched_storage_shapes() -> anyhow::Result<()> {
 fn test_plain_vacuum_encrypted() -> anyhow::Result<()> {
     const HEXKEY: &str = "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327";
 
-    let tmp_db = TempDatabase::new_empty();
+    let tmp_db = crate::common::TempDatabaseBuilder::new()
+        .with_encryption("aegis256", HEXKEY)
+        .build();
     let conn = tmp_db.connect_limbo();
-
-    conn.execute(format!("PRAGMA hexkey = '{HEXKEY}'"))?;
-    conn.execute("PRAGMA cipher = 'aegis256'")?;
 
     let fill = |conn: &Arc<Connection>| -> anyhow::Result<()> {
         conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?;
@@ -5918,11 +5705,11 @@ fn test_plain_vacuum_encrypted() -> anyhow::Result<()> {
 fn test_plain_vacuum_encrypted_existing() -> anyhow::Result<()> {
     const HEXKEY: &str = "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327";
 
-    let tmp_db = TempDatabase::new_empty();
+    let tmp_db = crate::common::TempDatabaseBuilder::new()
+        .with_encryption("aegis256", HEXKEY)
+        .build();
     {
         let conn = tmp_db.connect_limbo();
-        conn.execute(format!("PRAGMA hexkey = '{HEXKEY}'"))?;
-        conn.execute("PRAGMA cipher = 'aegis256'")?;
 
         conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?;
         for i in 0..150 {
@@ -5932,10 +5719,23 @@ fn test_plain_vacuum_encrypted_existing() -> anyhow::Result<()> {
         do_flush(&conn, &tmp_db)?;
     }
 
-    let reopened = TempDatabase::new_with_existent_with_opts(&tmp_db.path, tmp_db.db_opts);
-    let reopened_conn = reopened.connect_limbo();
-    reopened_conn.execute(format!("PRAGMA hexkey = '{HEXKEY}'"))?;
-    reopened_conn.execute("PRAGMA cipher = 'aegis256'")?;
+    let reopen = || -> anyhow::Result<Arc<Connection>> {
+        let db = Database::open(
+            tmp_db.io.clone(),
+            tmp_db.path.to_str().unwrap(),
+            turso_core::OpenOptions::new(Arc::new(SqliteDialect))
+                .db_opts(tmp_db.db_opts)
+                .encryption(EncryptionOpts {
+                    cipher: "aegis256".to_string(),
+                    hexkey: HEXKEY.to_string(),
+                }),
+        )?;
+        Ok(db.connect(
+            ConnectOpts::new(turso_core::SessionRole::Superuser)
+                .with_encryption_key(Some(turso_core::EncryptionKey::from_hex_string(HEXKEY)?)),
+        )?)
+    };
+    let reopened_conn = reopen()?;
 
     reopened_conn.execute("VACUUM")?;
     assert_eq!(run_integrity_check(&reopened_conn), "ok");
@@ -5949,10 +5749,7 @@ fn test_plain_vacuum_encrypted_existing() -> anyhow::Result<()> {
     assert_eq!(last.len(), 1);
     assert_eq!(last[0], (29, "z".repeat(80)));
 
-    let post_vacuum = TempDatabase::new_with_existent_with_opts(&tmp_db.path, tmp_db.db_opts);
-    let post_vacuum_conn = post_vacuum.connect_limbo();
-    post_vacuum_conn.execute(format!("PRAGMA hexkey = '{HEXKEY}'"))?;
-    post_vacuum_conn.execute("PRAGMA cipher = 'aegis256'")?;
+    let post_vacuum_conn = reopen()?;
     assert_eq!(run_integrity_check(&post_vacuum_conn), "ok");
     assert_eq!(scalar_i64(&post_vacuum_conn, "SELECT COUNT(*) FROM t"), 30);
 
@@ -6812,4 +6609,1164 @@ fn test_vacuum_into_followed_by_writes_and_indexed_read() -> anyhow::Result<()> 
     );
 
     Ok(())
+}
+
+/// test to check that vacuum into connection state is reset if it is
+/// interrupted mid way
+#[test]
+fn test_vacuum_into_busy_after_source_begin_rolls_back_source_txn() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = Database::open_file_with_flags(
+        io,
+        ":memory:",
+        OpenFlags::Create,
+        DatabaseOpts::new(),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+
+    let source_txn_progress_calls = Arc::new(AtomicUsize::new(0));
+    let did_interrupt = Arc::new(AtomicBool::new(false));
+    let conn_for_progress = conn.clone();
+    let source_txn_progress_calls_for_handler = source_txn_progress_calls.clone();
+    let did_interrupt_for_handler = did_interrupt.clone();
+    conn.set_progress_handler(
+        1,
+        Some(Box::new(move || {
+            if !conn_for_progress.get_auto_commit() {
+                let calls = source_txn_progress_calls_for_handler.fetch_add(1, Ordering::SeqCst);
+                calls >= 10 && !did_interrupt_for_handler.swap(true, Ordering::SeqCst)
+            } else {
+                false
+            }
+        })),
+    );
+
+    let dest_dir = tempfile::TempDir::new().unwrap();
+    let dest_path = dest_dir.path().join("busy_vacuum.db");
+    let dest_path = dest_path.to_str().expect("temp path should be UTF-8");
+    let mut stmt = conn.prepare(format!("VACUUM INTO '{dest_path}'")).unwrap();
+    let step = stmt.step().unwrap();
+    conn.set_progress_handler(0, None);
+
+    assert!(
+        matches!(step, StepResult::Busy),
+        "progress interruption inside VACUUM INTO should surface as Busy, got {step:?}"
+    );
+    assert!(
+        source_txn_progress_calls.load(Ordering::SeqCst) > 10,
+        "test should interrupt after VACUUM INTO opens the source transaction"
+    );
+    assert!(
+        did_interrupt.load(Ordering::SeqCst),
+        "progress handler should have interrupted VACUUM INTO exactly once"
+    );
+    assert!(
+        conn.get_auto_commit(),
+        "Busy cleanup should roll back the source transaction before returning"
+    );
+}
+
+/// same like `test_vacuum_into_busy_after_source_begin_rolls_back_source_txn`
+/// but for attached dbs
+#[test]
+fn test_cleanup_vacuum_into_rolls_back_attached_only_source_txn() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let main_path = dir.path().join("vacuum-into-cleanup-main.db");
+    let attached_path = dir.path().join("vacuum-into-cleanup-attached.db");
+    let dest_path = dir.path().join("vacuum-into-cleanup-dest.db");
+
+    let io: Arc<dyn IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+    let db = Database::open_file_with_flags(
+        io,
+        main_path.to_str().unwrap(),
+        OpenFlags::Create,
+        DatabaseOpts::new().with_attach(true),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    conn.execute(format!(
+        "ATTACH DATABASE '{}' AS att",
+        attached_path.display()
+    ))
+    .unwrap();
+    conn.execute("CREATE TABLE att.t(x)").unwrap();
+    conn.execute("INSERT INTO att.t VALUES (1)").unwrap();
+
+    let attached_db_id = conn.get_database_id_by_name("att").unwrap();
+    let attached_pager = conn.get_pager_from_database_index(&attached_db_id).unwrap();
+
+    let source_txn_progress_calls = Arc::new(AtomicUsize::new(0));
+    let did_interrupt = Arc::new(AtomicBool::new(false));
+    let main_held_read_lock = Arc::new(AtomicBool::new(false));
+    let attached_held_read_lock = Arc::new(AtomicBool::new(false));
+    let conn_for_progress = conn.clone();
+    let attached_pager_for_progress = attached_pager.clone();
+    let source_txn_progress_calls_for_handler = source_txn_progress_calls.clone();
+    let did_interrupt_for_handler = did_interrupt.clone();
+    let main_held_read_lock_for_handler = main_held_read_lock.clone();
+    let attached_held_read_lock_for_handler = attached_held_read_lock.clone();
+    conn.set_progress_handler(
+        1,
+        Some(Box::new(move || {
+            if conn_for_progress.get_auto_commit() {
+                return false;
+            }
+            let calls = source_txn_progress_calls_for_handler.fetch_add(1, Ordering::SeqCst);
+            let interrupt = calls >= 10 && !did_interrupt_for_handler.swap(true, Ordering::SeqCst);
+            if interrupt {
+                main_held_read_lock_for_handler.store(
+                    conn_for_progress.get_pager().holds_read_lock(),
+                    Ordering::SeqCst,
+                );
+                attached_held_read_lock_for_handler.store(
+                    attached_pager_for_progress.holds_read_lock(),
+                    Ordering::SeqCst,
+                );
+            }
+            interrupt
+        })),
+    );
+
+    let mut stmt = conn
+        .prepare(format!("VACUUM att INTO '{}'", dest_path.display()))
+        .unwrap();
+    let step = stmt.step().unwrap();
+    conn.set_progress_handler(0, None);
+
+    assert!(
+        matches!(step, StepResult::Busy),
+        "progress interruption inside VACUUM INTO should surface as Busy, got {step:?}"
+    );
+    assert!(
+        did_interrupt.load(Ordering::SeqCst),
+        "progress handler should have interrupted VACUUM INTO exactly once"
+    );
+    assert!(
+        !main_held_read_lock.load(Ordering::SeqCst),
+        "attached-only cleanup regression requires the main pager to stay lock-free"
+    );
+    assert!(
+        attached_held_read_lock.load(Ordering::SeqCst),
+        "attached source pager should hold the pinned read snapshot"
+    );
+
+    assert!(
+        conn.get_auto_commit(),
+        "cleanup should restore auto-commit without going through SQL ROLLBACK"
+    );
+    assert!(
+        !attached_pager.holds_read_lock(),
+        "cleanup should release the attached source read snapshot"
+    );
+    drop(stmt);
+
+    conn.execute("INSERT INTO att.t VALUES (2)").unwrap();
+    let mut stmt = conn.prepare("SELECT COUNT(*) FROM att.t").unwrap();
+    let mut count = 0_i64;
+    stmt.run_with_row_callback(|row| {
+        count = row.get(0)?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn test_in_place_vacuum_succeeds_and_releases_source_locks() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = Database::open_file_with_flags(
+        io,
+        "in-place-vacuum-design-b.db",
+        OpenFlags::Create,
+        DatabaseOpts::new().with_vacuum(true),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT)")
+        .unwrap();
+    for i in 0..128 {
+        conn.execute(format!("INSERT INTO t VALUES ({i}, 'value-{i}')"))
+            .unwrap();
+    }
+    conn.execute("DELETE FROM t WHERE id % 2 = 0").unwrap();
+
+    conn.execute("VACUUM").unwrap();
+
+    let mut stmt = conn
+        .prepare("SELECT count(*), coalesce(sum(id), 0) FROM t")
+        .unwrap();
+    let mut count = 0_i64;
+    let mut sum = 0_i64;
+    stmt.run_with_row_callback(|row| {
+        count = row.get(0)?;
+        sum = row.get(1)?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(count, 64);
+    assert_eq!(sum, (1..128).step_by(2).sum::<i64>());
+    assert!(conn.get_auto_commit());
+
+    let pager = conn.get_pager();
+    assert!(!pager.holds_read_lock());
+    assert!(!pager.holds_write_lock());
+}
+
+#[test]
+fn test_in_place_vacuum_busy_before_copyback_restores_source_txn() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = Database::open_file_with_flags(
+        io,
+        "in-place-vacuum-busy-before-copyback.db",
+        OpenFlags::Create,
+        DatabaseOpts::new().with_vacuum(true),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT)")
+        .unwrap();
+    for i in 0..32 {
+        conn.execute(format!("INSERT INTO t VALUES ({i}, 'value-{i}')"))
+            .unwrap();
+    }
+
+    let did_interrupt = Arc::new(AtomicBool::new(false));
+    let conn_for_progress = conn.clone();
+    let did_interrupt_for_handler = did_interrupt.clone();
+    conn.set_progress_handler(
+        1,
+        Some(Box::new(move || {
+            !conn_for_progress.get_auto_commit()
+                && !did_interrupt_for_handler.swap(true, Ordering::SeqCst)
+        })),
+    );
+
+    let mut stmt = conn.prepare("VACUUM").unwrap();
+    let step = stmt.step().unwrap();
+    conn.set_progress_handler(0, None);
+
+    assert!(
+        matches!(step, StepResult::Busy),
+        "progress interruption inside in-place VACUUM should surface as Busy, got {step:?}"
+    );
+    assert!(
+        did_interrupt.load(Ordering::SeqCst),
+        "test should interrupt after in-place VACUUM opens the source snapshot"
+    );
+    assert!(
+        conn.get_auto_commit(),
+        "Busy cleanup should restore auto-commit before returning"
+    );
+    let pager = conn.get_pager();
+    assert!(!pager.holds_read_lock());
+    assert!(!pager.holds_write_lock());
+}
+
+#[test]
+fn in_place_vacuum_with_sync_off_syncs_source_db_once_and_wal_twice() -> turso_core::Result<()> {
+    let io = Arc::new(SyncCountingIo::new("vacuum-source.db"));
+    let io_dyn: Arc<dyn IO> = io.clone();
+    let db = Database::open_file_with_flags(
+        io_dyn,
+        "vacuum-source.db",
+        OpenFlags::Create,
+        DatabaseOpts::new().with_vacuum(true),
+        None,
+        Arc::new(SqliteDialect),
+    )?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    conn.set_sync_mode(turso_core::SyncMode::Off);
+
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?;
+    conn.execute("INSERT INTO t VALUES (1, 'x')")?;
+    conn.execute("INSERT INTO t VALUES (2, 'y')")?;
+
+    let before = io.counts();
+    assert_eq!(
+        before.db, 1,
+        "creating the database does exactly one source db fsync (page 1 must be \
+         durable before the first WAL commit, even with synchronous=OFF); \
+         ordinary writes must not add more"
+    );
+
+    conn.execute("VACUUM")?;
+
+    let after = io.counts();
+    assert_eq!(
+        after.db - before.db,
+        1,
+        "in-place VACUUM must do exactly one source DB fsync before truncating WAL"
+    );
+    assert_eq!(
+        after.wal - before.wal,
+        2,
+        "in-place VACUUM with synchronous=OFF must do one WAL fsync before backfill \
+         (the checkpoint crash-atomicity barrier; VACUUM forces the checkpoint to \
+         synchronous=FULL) and one after truncation"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn in_place_vacuum_with_sync_full_adds_pre_publish_wal_sync() -> turso_core::Result<()> {
+    let io = Arc::new(SyncCountingIo::new("vacuum-source-full.db"));
+    let io_dyn: Arc<dyn IO> = io.clone();
+    let db = Database::open_file_with_flags(
+        io_dyn,
+        "vacuum-source-full.db",
+        OpenFlags::Create,
+        DatabaseOpts::new().with_vacuum(true),
+        None,
+        Arc::new(SqliteDialect),
+    )?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    conn.set_sync_mode(turso_core::SyncMode::Off);
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?;
+    conn.execute("INSERT INTO t VALUES (1, 'x')")?;
+    conn.execute("INSERT INTO t VALUES (2, 'y')")?;
+
+    conn.set_sync_mode(turso_core::SyncMode::Full);
+    let before = io.counts();
+
+    conn.execute("VACUUM")?;
+
+    let after = io.counts();
+    assert_eq!(
+        after.db - before.db,
+        1,
+        "in-place VACUUM must still do exactly one source DB fsync under synchronous=FULL"
+    );
+    assert_eq!(
+        after.wal - before.wal,
+        3,
+        "in-place VACUUM with synchronous=FULL must do one WAL fsync before publish, \
+         one before backfill (the checkpoint crash-atomicity barrier), and one after \
+         truncation"
+    );
+
+    Ok(())
+}
+
+/// The statements that VACUUM INTO runs on the source connection, such as
+/// the one that reads its schema, can yield before their transaction starts.
+/// VACUUM INTO must pass such a yield on to its caller.
+#[test]
+fn vacuum_into_passes_on_yields_of_its_nested_statements() -> turso_core::Result<()> {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = Database::open_file_with_flags(
+        io,
+        "vacuum-yield-source.db",
+        OpenFlags::Create,
+        DatabaseOpts::new().with_vacuum(true),
+        None,
+        Arc::new(SqliteDialect),
+    )?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, payload TEXT)")?;
+    conn.execute("CREATE INDEX idx_t_payload ON t(payload)")?;
+    for id in 1..=8 {
+        conn.execute(format!("INSERT INTO t VALUES({id}, 'payload-{id}')"))?;
+    }
+
+    let injector = YieldOnEveryOtherTransactionStart::new();
+    conn.set_yield_injector(Some(injector.clone()));
+    let dest_dir = TempDir::new().unwrap();
+    let dest_path = dest_dir.path().join("vacuum-yield-target.db");
+    let mut stmt = conn.prepare(format!("VACUUM INTO '{}'", dest_path.to_str().unwrap()))?;
+    loop {
+        match stmt.step()? {
+            StepResult::Done => break,
+            StepResult::IO | StepResult::Yield | StepResult::Sleep { .. } => {
+                stmt.get_pager().io.step()?
+            }
+            other => panic!("unexpected step result from VACUUM INTO: {other:?}"),
+        }
+    }
+    drop(stmt);
+    conn.set_yield_injector(None);
+    assert!(
+        injector.yields() > 1,
+        "the statements nested in VACUUM INTO must yield too"
+    );
+
+    let dest_db = TempDatabase::new_with_existent(&dest_path);
+    let dest_conn = dest_db.connect_limbo();
+    assert_eq!(scalar_i64(&dest_conn, "SELECT COUNT(*) FROM t"), 8);
+    Ok(())
+}
+
+/// When a VACUUM target build fails, its cleanup ends the open transaction
+/// and drops the statement it holds, so the target connection holds no locks
+/// and can run statements again.
+#[test]
+fn vacuum_target_build_cleanup_clears_target_connection_state() -> turso_core::Result<()> {
+    let io: Arc<dyn IO> = Arc::new(turso_core::PlatformIO::new()?);
+    let target_dir = TempDir::new().unwrap();
+    let target_path = target_dir.path().join("target.db");
+    let target_db = Database::open_file_with_flags(
+        io,
+        target_path.to_str().unwrap(),
+        OpenFlags::Create,
+        DatabaseOpts::new(),
+        None,
+        Arc::new(SqliteDialect),
+    )?;
+    let target_conn = target_db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    target_conn.execute("CREATE TABLE seed(x)")?;
+
+    let helper_stmt = target_conn.prepare_internal("SELECT 1")?;
+    target_conn.execute("BEGIN IMMEDIATE")?;
+    target_conn.execute("INSERT INTO seed VALUES (1)")?;
+    let pager = target_conn.get_pager();
+
+    assert!(!target_conn.get_auto_commit());
+    assert!(target_conn.is_nested_stmt());
+
+    turso_core::vdbe::vacuum::clean_up_target_build_after_error(target_conn.clone(), helper_stmt)?;
+
+    assert!(target_conn.get_auto_commit());
+    assert_eq!(
+        target_conn.get_tx_state(),
+        turso_core::connection::TransactionState::None
+    );
+    assert!(!target_conn.is_nested_stmt());
+    assert!(!pager.holds_read_lock());
+    assert!(!pager.holds_write_lock());
+    let rows: Vec<(i64,)> = target_conn.exec_rows("SELECT COUNT(*) FROM seed");
+    assert_eq!(
+        rows.len(),
+        1,
+        "target cleanup should leave the connection queryable"
+    );
+
+    Ok(())
+}
+
+/// In-place VACUUM installs the schema it reads back from the rebuilt
+/// database. That schema must keep the tables, the indexes, and the
+/// built-in table-valued functions.
+#[turso_macros::test]
+fn test_plain_vacuum_keeps_tables_indexes_and_table_valued_functions(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?;
+    conn.execute("CREATE INDEX idx_t_v ON t(v)")?;
+    conn.execute("INSERT INTO t VALUES (1, 'x'), (2, 'y')")?;
+
+    conn.execute("VACUUM")?;
+
+    assert_eq!(
+        scalar_i64(&conn, "SELECT id FROM t INDEXED BY idx_t_v WHERE v = 'y'"),
+        2
+    );
+    assert_eq!(
+        scalar_i64(&conn, "SELECT COUNT(*) FROM generate_series(1, 3)"),
+        3
+    );
+    Ok(())
+}
+
+/// Yields at the start of every other transaction that the connection's
+/// statements begin, so that each statement yields once and then goes on.
+#[derive(Debug, Default)]
+struct YieldOnEveryOtherTransactionStart {
+    visits: AtomicUsize,
+}
+
+impl YieldOnEveryOtherTransactionStart {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn yields(&self) -> usize {
+        self.visits.load(StdOrdering::SeqCst).div_ceil(2)
+    }
+}
+
+impl YieldInjector for YieldOnEveryOtherTransactionStart {
+    fn should_yield(&self, _instance_id: u64, _selection_key: u64, point: YieldPoint) -> bool {
+        point == TransactionYieldPoint::BeforeStart.point()
+            && self.visits.fetch_add(1, StdOrdering::SeqCst) % 2 == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted VACUUM tests
+// ---------------------------------------------------------------------------
+
+const VACUUM_ENC_CIPHER: &str = "aegis256";
+const VACUUM_ENC_HEXKEY: &str = "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327";
+
+#[test]
+fn test_vacuum_into_encryption_requires_opt_in() -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::builder()
+        .with_opts(DatabaseOpts::new())
+        .build();
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT)")?;
+    conn.execute("INSERT INTO t VALUES (1, 'secret')")?;
+
+    let dest_dir = TempDir::new()?;
+    let dest_path = dest_dir.path().join("encrypted.db");
+    let uri = format!(
+        "file:{}?cipher={VACUUM_ENC_CIPHER}&hexkey={VACUUM_ENC_HEXKEY}",
+        dest_path.display()
+    );
+    let err = conn
+        .execute(format!("VACUUM INTO '{uri}'"))
+        .expect_err("destination encryption should require the encryption feature");
+
+    assert!(matches!(
+        err,
+        LimboError::InvalidArgument(ref message) if message == "encryption is an opt in feature"
+    ));
+    assert!(
+        !dest_path.exists(),
+        "invalid encryption options must not create a destination file"
+    );
+    Ok(())
+}
+
+/// Without the encryption opt-in, a destination with cipher and hexkey gets the opt-in error,
+/// whichever parameter is wrong. With the opt-in, the error names the wrong parameter. No case
+/// creates a file.
+#[test]
+fn test_vacuum_into_encryption_checks_opt_in_before_key() -> anyhow::Result<()> {
+    let short_key = "00112233445566778899aabbccddeeff";
+    let cases = [
+        (
+            format!("cipher=foo&hexkey={VACUUM_ENC_HEXKEY}"),
+            "Unknown cipher name: foo",
+        ),
+        (
+            "cipher=aegis256&hexkey=zz".to_string(),
+            "Invalid hex string: Invalid character 'z' at position 0",
+        ),
+        (
+            format!("cipher=aegis256&hexkey={short_key}"),
+            "Invalid key size for Aegis256: expected 32 bytes, got 16",
+        ),
+    ];
+    for enable_encryption in [false, true] {
+        let tmp_db = TempDatabase::builder()
+            .with_opts(DatabaseOpts::new().with_encryption(enable_encryption))
+            .build();
+        let conn = tmp_db.connect_limbo();
+        conn.execute("CREATE TABLE t(x)")?;
+        let dir = TempDir::new()?;
+        for (params, message_with_opt_in) in &cases {
+            let dest_path = dir.path().join("encrypted.db");
+            let err = conn
+                .execute(format!(
+                    "VACUUM INTO 'file:{}?{params}'",
+                    dest_path.display()
+                ))
+                .expect_err("invalid encryption parameters must be refused");
+            let expected = if enable_encryption {
+                *message_with_opt_in
+            } else {
+                "encryption is an opt in feature"
+            };
+            assert!(
+                matches!(err, LimboError::InvalidArgument(ref message) if message == expected),
+                "opt-in {enable_encryption}, {params}: {err}"
+            );
+            assert!(!dest_path.exists(), "{params}");
+        }
+    }
+    Ok(())
+}
+
+/// An attached database uses the encryption opt-in of the main database, so VACUUM INTO can
+/// write an encrypted copy of a plaintext attachment.
+#[turso_macros::test]
+fn test_vacuum_into_encrypts_plaintext_attached_source(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    let dir = TempDir::new()?;
+    let aux_path = dir.path().join("aux.db");
+    conn.execute(format!(
+        "ATTACH '{}' AS aux",
+        escape_sqlite_string_literal(aux_path.to_str().unwrap())
+    ))?;
+    let sentinel = "ATTACHED_PLAINTEXT_SENTINEL";
+    conn.execute("CREATE TABLE aux.t(id INTEGER PRIMARY KEY, value TEXT)")?;
+    conn.execute(format!("INSERT INTO aux.t VALUES (1, '{sentinel}')"))?;
+
+    let dest_path = dir.path().join("encrypted.db");
+    let uri = format!(
+        "file:{}?cipher={VACUUM_ENC_CIPHER}&hexkey={VACUUM_ENC_HEXKEY}",
+        dest_path.display()
+    );
+    conn.execute(format!("VACUUM aux INTO '{uri}'"))?;
+
+    assert!(!file_contains(&dest_path, sentinel));
+    let (_io, dest_conn) = Connection::from_uri(
+        &uri,
+        DatabaseOpts::new().with_encryption(true),
+        Arc::new(SqliteDialect),
+    )?;
+    let rows: Vec<(i64, String)> = dest_conn.exec_rows("SELECT id, value FROM t");
+    assert_eq!(rows, vec![(1, sentinel.to_string())]);
+    assert_eq!(run_integrity_check(&dest_conn), "ok");
+    Ok(())
+}
+
+/// Without the encryption opt-in, VACUUM INTO refuses an encrypted copy of a plaintext
+/// attachment before it creates a file. An attachment opened with its own cipher and key can
+/// still be copied with encryption, because ATTACH accepts URI credentials without the opt-in.
+#[test]
+fn test_vacuum_into_attached_source_without_opt_in() -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::builder()
+        .with_opts(DatabaseOpts::new().with_attach(true))
+        .build();
+    let conn = tmp_db.connect_limbo();
+    let dir = TempDir::new()?;
+    let plain_path = dir.path().join("plain.db");
+    conn.execute(format!(
+        "ATTACH '{}' AS plain",
+        escape_sqlite_string_literal(plain_path.to_str().unwrap())
+    ))?;
+    conn.execute("CREATE TABLE plain.t(x)")?;
+    conn.execute("INSERT INTO plain.t VALUES ('plain row')")?;
+    let enc_uri = format!(
+        "file:{}?cipher={VACUUM_ENC_CIPHER}&hexkey={VACUUM_ENC_HEXKEY}",
+        dir.path().join("enc.db").display()
+    );
+    conn.execute(format!("ATTACH '{enc_uri}' AS enc"))?;
+    conn.execute("CREATE TABLE enc.t(x)")?;
+    conn.execute("INSERT INTO enc.t VALUES ('encrypted row')")?;
+
+    let plain_copy = dir.path().join("plain-copy.db");
+    let err = conn
+        .execute(format!(
+            "VACUUM plain INTO 'file:{}?cipher={VACUUM_ENC_CIPHER}&hexkey={VACUUM_ENC_HEXKEY}'",
+            plain_copy.display()
+        ))
+        .expect_err("a plaintext attachment needs the opt-in for an encrypted copy");
+    assert!(matches!(
+        err,
+        LimboError::InvalidArgument(ref message) if message == "encryption is an opt in feature"
+    ));
+    assert!(!plain_copy.exists());
+
+    let enc_copy = dir.path().join("enc-copy.db");
+    let enc_copy_uri = format!(
+        "file:{}?cipher={VACUUM_ENC_CIPHER}&hexkey={VACUUM_ENC_HEXKEY}",
+        enc_copy.display()
+    );
+    conn.execute(format!("VACUUM enc INTO '{enc_copy_uri}'"))?;
+    conn.execute(format!("ATTACH '{enc_copy_uri}' AS enc_copy"))?;
+    let rows: Vec<(String,)> = conn.exec_rows("SELECT x FROM enc_copy.t");
+    assert_eq!(rows, vec![("encrypted row".to_string(),)]);
+    assert!(!file_contains(&enc_copy, "encrypted row"));
+    Ok(())
+}
+
+/// The encryption opt-in for the copy of an attachment comes from the main database of the
+/// connection that runs VACUUM INTO, also when another connection in this process opened the
+/// attached file first.
+#[test]
+fn test_vacuum_into_attached_source_uses_opt_in_of_running_connection() -> anyhow::Result<()> {
+    let with_opt_in = TempDatabase::builder()
+        .with_opts(DatabaseOpts::new().with_attach(true).with_encryption(true))
+        .build();
+    let without_opt_in = TempDatabase::builder()
+        .with_opts(DatabaseOpts::new().with_attach(true))
+        .build();
+    let dir = TempDir::new()?;
+    let encrypted_uri = |path: &Path| {
+        format!(
+            "file:{}?cipher={VACUUM_ENC_CIPHER}&hexkey={VACUUM_ENC_HEXKEY}",
+            path.display()
+        )
+    };
+
+    let first_path = dir.path().join("first-opened-with-opt-in.db");
+    let first_path_sql = escape_sqlite_string_literal(first_path.to_str().unwrap());
+    let opted_in_opener = with_opt_in.connect_limbo();
+    opted_in_opener.execute(format!("ATTACH '{first_path_sql}' AS aux"))?;
+    opted_in_opener.execute("CREATE TABLE aux.t(x)")?;
+    opted_in_opener.execute("INSERT INTO aux.t VALUES ('first row')")?;
+    let plain_runner = without_opt_in.connect_limbo();
+    plain_runner.execute(format!("ATTACH '{first_path_sql}' AS aux"))?;
+    let refused_copy = dir.path().join("refused.db");
+    let err = plain_runner
+        .execute(format!(
+            "VACUUM aux INTO '{}'",
+            encrypted_uri(&refused_copy)
+        ))
+        .expect_err("the connection that runs VACUUM INTO did not opt in to encryption");
+    assert!(
+        matches!(
+            err,
+            LimboError::InvalidArgument(ref message) if message == "encryption is an opt in feature"
+        ),
+        "{err}"
+    );
+    assert!(!refused_copy.exists());
+
+    let second_path = dir.path().join("first-opened-without-opt-in.db");
+    let second_path_sql = escape_sqlite_string_literal(second_path.to_str().unwrap());
+    let plain_opener = without_opt_in.connect_limbo();
+    plain_opener.execute(format!("ATTACH '{second_path_sql}' AS aux"))?;
+    plain_opener.execute("CREATE TABLE aux.t(x)")?;
+    plain_opener.execute("INSERT INTO aux.t VALUES ('second row')")?;
+    let opted_in_runner = with_opt_in.connect_limbo();
+    opted_in_runner.execute(format!("ATTACH '{second_path_sql}' AS aux"))?;
+    let encrypted_copy = dir.path().join("encrypted.db");
+    opted_in_runner.execute(format!(
+        "VACUUM aux INTO '{}'",
+        encrypted_uri(&encrypted_copy)
+    ))?;
+    assert!(!file_contains(&encrypted_copy, "second row"));
+    let (_io, copy_conn) = Connection::from_uri(
+        &encrypted_uri(&encrypted_copy),
+        DatabaseOpts::new().with_encryption(true),
+        Arc::new(SqliteDialect),
+    )?;
+    let rows: Vec<(String,)> = copy_conn.exec_rows("SELECT x FROM t");
+    assert_eq!(rows, vec![("second row".to_string(),)]);
+    Ok(())
+}
+
+/// An empty destination that another connection in this process has open as plaintext cannot
+/// become encrypted. The error names that cause, also when that connection did not opt in to
+/// encryption.
+#[turso_macros::test]
+fn test_vacuum_into_encrypted_destination_open_as_plaintext(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(x)")?;
+    conn.execute("INSERT INTO t VALUES (1)")?;
+
+    let dir = TempDir::new()?;
+    let dest_path = dir.path().join("open-plaintext.db");
+    let (_plain_io, plain_conn) = Connection::from_uri(
+        dest_path.to_str().unwrap(),
+        DatabaseOpts::new(),
+        Arc::new(SqliteDialect),
+    )?;
+    assert_eq!(std::fs::metadata(&dest_path)?.len(), 0);
+
+    let err = conn
+        .execute(format!(
+            "VACUUM INTO 'file:{}?cipher={VACUUM_ENC_CIPHER}&hexkey={VACUUM_ENC_HEXKEY}'",
+            dest_path.display()
+        ))
+        .expect_err("a database that is open as plaintext cannot become encrypted");
+    assert!(
+        matches!(
+            err,
+            LimboError::InvalidArgument(ref message)
+                if message == "database is already open without encryption"
+        ),
+        "{err}"
+    );
+    assert_eq!(std::fs::metadata(&dest_path)?.len(), 0);
+    drop(plain_conn);
+    Ok(())
+}
+
+/// VACUUM INTO with cipher+hexkey produces an encrypted destination: the rows
+/// can be read back with the matching key, and the on-disk bytes do not contain
+/// the plaintext sentinel string.
+#[turso_macros::test(mvcc)]
+fn test_vacuum_into_encrypts_destination(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let _ = env_logger::try_init();
+    let conn = tmp_db.connect_limbo();
+
+    // unique sentinel that should never appear in ciphertext
+    let sentinel = "PLAINTEXT_SENTINEL_QWERTY_12345";
+    conn.execute("CREATE TABLE secrets (id INTEGER PRIMARY KEY, value TEXT)")?;
+    conn.execute("CREATE INDEX secrets_value ON secrets(value)")?;
+    conn.execute(format!("INSERT INTO secrets (value) VALUES ('{sentinel}')"))?;
+    conn.execute("INSERT INTO secrets (value) VALUES ('another secret')")?;
+    conn.execute("PRAGMA page_size = 8192")?;
+
+    let dest_dir = TempDir::new()?;
+    let dest_path = dest_dir.path().join("encrypted_vacuumed.db");
+    let dest_path_str = dest_path.to_str().unwrap();
+
+    conn.execute(format!(
+        "VACUUM INTO 'file:{dest_path_str}?cipher={VACUUM_ENC_CIPHER}&hexkey={VACUUM_ENC_HEXKEY}'"
+    ))?;
+    assert!(dest_path.exists(), "destination file should exist");
+
+    // open destination with matching encryption params and verify rows
+    let uri = format!("file:{dest_path_str}?cipher={VACUUM_ENC_CIPHER}&hexkey={VACUUM_ENC_HEXKEY}");
+    let (_io, dest_conn) = Connection::from_uri(
+        &uri,
+        turso_core::DatabaseOpts::new().with_encryption(true),
+        Arc::new(SqliteDialect),
+    )?;
+    let page_size: Vec<(i64,)> = dest_conn.exec_rows("PRAGMA page_size");
+    assert_eq!(page_size, vec![(8192,)]);
+    let rows: Vec<(i64, String)> = dest_conn.exec_rows("SELECT id, value FROM secrets ORDER BY id");
+    assert_eq!(
+        rows,
+        vec![(1, sentinel.to_string()), (2, "another secret".to_string()),]
+    );
+    let indexed: Vec<(i64,)> = dest_conn.exec_rows(
+        "SELECT id FROM secrets INDEXED BY secrets_value WHERE value = 'another secret'",
+    );
+    assert_eq!(indexed, vec![(2,)]);
+
+    // the raw on-disk bytes, which include the index pages, must not contain the plaintext
+    // sentinel
+    let bytes = std::fs::read(&dest_path)?;
+    let needle = sentinel.as_bytes();
+    let leaked = bytes.windows(needle.len()).any(|w| w == needle);
+    assert!(
+        !leaked,
+        "encrypted VACUUM INTO destination leaked plaintext sentinel"
+    );
+
+    let integrity_result = run_integrity_check(&dest_conn);
+    assert_eq!(
+        integrity_result, "ok",
+        "Destination database with index should pass integrity check"
+    );
+
+    Ok(())
+}
+
+/// VACUUM INTO destination encrypted with a given key cannot be decrypted with
+/// a different key, and cannot be read at all without the cipher/hexkey params.
+#[turso_macros::test]
+fn test_vacuum_into_encrypted_destination_rejects_wrong_key(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let _ = env_logger::try_init();
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE secrets (id INTEGER PRIMARY KEY, value TEXT)")?;
+    conn.execute("INSERT INTO secrets (value) VALUES ('hidden')")?;
+
+    let dest_dir = TempDir::new()?;
+    let dest_path = dest_dir.path().join("encrypted_vacuumed.db");
+    let dest_path_str = dest_path.to_str().unwrap();
+
+    conn.execute(format!(
+        "VACUUM INTO 'file:{dest_path_str}?cipher={VACUUM_ENC_CIPHER}&hexkey={VACUUM_ENC_HEXKEY}'"
+    ))?;
+
+    // The open authenticates page 1, so it fails before any query runs.
+    let open_error = |uri: &str| -> LimboError {
+        match Connection::from_uri(
+            uri,
+            turso_core::DatabaseOpts::new().with_encryption(true),
+            Arc::new(SqliteDialect),
+        ) {
+            Ok(_) => panic!("the encrypted destination opened with {uri}"),
+            Err(err) => err,
+        }
+    };
+
+    // wrong hexkey (last two hex digits flipped from `27` to `77`)
+    let wrong_hexkey = "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76377";
+    let wrong_uri =
+        format!("file:{dest_path_str}?cipher={VACUUM_ENC_CIPHER}&hexkey={wrong_hexkey}");
+    let err = open_error(&wrong_uri);
+    assert!(
+        matches!(
+            err,
+            LimboError::CompletionError(CompletionError::DecryptionError { page_idx: 1 })
+        ),
+        "a wrong hexkey must fail to decrypt page 1: {err}"
+    );
+
+    // no encryption params at all
+    let bare_uri = format!("file:{dest_path_str}");
+    let err = open_error(&bare_uri);
+    assert!(
+        matches!(err, LimboError::NotADB),
+        "without a key the encrypted file is not a database: {err}"
+    );
+
+    Ok(())
+}
+
+/// VACUUM INTO writes an encrypted copy of an encrypted database with the cipher and key of the
+/// source, with another key, and with another cipher. Each copy opens with its own key, has the
+/// reserved bytes of its cipher, and does not hold a row as plaintext. A copy with another key
+/// or cipher does not open with the cipher and key of the source.
+#[test]
+fn test_vacuum_into_encrypts_copy_of_encrypted_source() -> anyhow::Result<()> {
+    let new_key = "2d7a30108d3eb3e45c90a732041fe54778bdcf707c76749fab7da335d1b39c1d";
+    let key_128 = "00112233445566778899aabbccddeeff";
+    let sentinel = "ENCRYPTED_SOURCE_SENTINEL";
+    for mvcc in [false, true] {
+        let tmp_db = TempDatabase::builder()
+            .with_encryption(VACUUM_ENC_CIPHER, VACUUM_ENC_HEXKEY)
+            .with_mvcc(mvcc)
+            .build();
+        let conn = tmp_db.connect_limbo();
+        conn.execute("CREATE TABLE secrets(id INTEGER PRIMARY KEY, value TEXT)")?;
+        conn.execute("CREATE INDEX secrets_value ON secrets(value)")?;
+        conn.execute(format!(
+            "INSERT INTO secrets SELECT value, '{sentinel}' || value FROM generate_series(1, 200)"
+        ))?;
+
+        let dir = TempDir::new()?;
+        // AEGIS-256 reserves 48 bytes on each page, AES-128-GCM 28.
+        for (name, cipher, hexkey, expected_reserved) in [
+            ("same-key", VACUUM_ENC_CIPHER, VACUUM_ENC_HEXKEY, 48),
+            ("new-key", VACUUM_ENC_CIPHER, new_key, 48),
+            ("new-cipher", "aes128gcm", key_128, 28),
+        ] {
+            let case = format!("mvcc {mvcc}, {name}");
+            let dest_path = dir.path().join(format!("{name}.db"));
+            let uri = |cipher: &str, hexkey: &str| {
+                format!(
+                    "file:{}?cipher={cipher}&hexkey={hexkey}",
+                    dest_path.display()
+                )
+            };
+            conn.execute(format!("VACUUM INTO '{}'", uri(cipher, hexkey)))?;
+            assert!(!file_contains(&dest_path, sentinel), "{case}");
+
+            let (_io, dest_conn) = Connection::from_uri(
+                &uri(cipher, hexkey),
+                DatabaseOpts::new().with_encryption(true),
+                Arc::new(SqliteDialect),
+            )?;
+            assert_eq!(
+                dest_conn.get_reserved_bytes(),
+                Some(expected_reserved),
+                "{case}"
+            );
+            assert_eq!(
+                scalar_i64(&dest_conn, "SELECT count(*) FROM secrets"),
+                200,
+                "{case}"
+            );
+            let indexed: Vec<(i64,)> = dest_conn.exec_rows(&format!(
+                "SELECT id FROM secrets INDEXED BY secrets_value WHERE value = '{sentinel}7'"
+            ));
+            assert_eq!(indexed, vec![(7,)], "{case}");
+            assert_eq!(run_integrity_check(&dest_conn), "ok", "{case}");
+            drop(dest_conn);
+
+            if hexkey != VACUUM_ENC_HEXKEY {
+                let source_credentials = Connection::from_uri(
+                    &uri(VACUUM_ENC_CIPHER, VACUUM_ENC_HEXKEY),
+                    DatabaseOpts::new().with_encryption(true),
+                    Arc::new(SqliteDialect),
+                );
+                assert!(source_credentials.is_err(), "{case}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[turso_macros::test]
+fn test_vacuum_into_uri_only_cipher_errors(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    let dest_dir = TempDir::new()?;
+    let dest_path = dest_dir.path().join("missing-key.db");
+    let err = conn
+        .execute(format!(
+            "VACUUM INTO 'file:{}?cipher=aes256'",
+            dest_path.display()
+        ))
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "hexkey is required when cipher is provided"
+    );
+    assert!(matches!(err, LimboError::InvalidArgument(_)));
+    Ok(())
+}
+
+#[turso_macros::test]
+fn test_vacuum_into_uri_only_hexkey_errors(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    let dest_dir = TempDir::new()?;
+    let dest_path = dest_dir.path().join("missing-cipher.db");
+    let err = conn
+        .execute(format!(
+            "VACUUM INTO 'file:{}?hexkey=00112233'",
+            dest_path.display()
+        ))
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "cipher is required when hexkey is provided"
+    );
+    assert!(matches!(err, LimboError::InvalidArgument(_)));
+    Ok(())
+}
+
+#[turso_macros::test]
+fn test_vacuum_into_invalid_mode_does_not_expose_hexkey(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    let dest_dir = TempDir::new()?;
+    let dest_path = dest_dir.path().join("read-only.db");
+    let uri = format!(
+        "file:{}?mode=ro&cipher={VACUUM_ENC_CIPHER}&hexkey={VACUUM_ENC_HEXKEY}",
+        dest_path.display()
+    );
+
+    let err = conn.execute(format!("VACUUM INTO '{uri}'")).unwrap_err();
+
+    assert_eq!(
+        err.to_string(),
+        format!("unable to open database: {}", dest_path.display())
+    );
+    assert!(!err.to_string().contains(VACUUM_ENC_HEXKEY));
+    Ok(())
+}
+
+#[turso_macros::test(mvcc)]
+fn test_vacuum_into_encryption_expands_512_byte_page(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT)")?;
+    conn.execute("INSERT INTO t VALUES (1, 'encrypted value')")?;
+    conn.execute("PRAGMA page_size = 512")?;
+
+    let dest_dir = TempDir::new()?;
+    let dest_path = dest_dir.path().join("encrypted.db");
+    let uri = format!(
+        "file:{}?cipher={VACUUM_ENC_CIPHER}&hexkey={VACUUM_ENC_HEXKEY}",
+        dest_path.display()
+    );
+    let mut stmt = conn.prepare("VACUUM INTO ?")?;
+    stmt.bind_at(1.try_into()?, Value::build_text(uri.clone()))?;
+    stmt.run_ignore_rows()?;
+    drop(stmt);
+
+    let (_io, dest_conn) = Connection::from_uri(
+        &uri,
+        turso_core::DatabaseOpts::new().with_encryption(true),
+        Arc::new(SqliteDialect),
+    )?;
+    let page_size: Vec<(i64,)> = dest_conn.exec_rows("PRAGMA page_size");
+    assert_eq!(page_size, vec![(1024,)]);
+    let rows: Vec<(i64, String)> = dest_conn.exec_rows("SELECT id, value FROM t");
+    assert_eq!(rows, vec![(1, "encrypted value".to_string())]);
+    assert_eq!(run_integrity_check(&dest_conn), "ok");
+    Ok(())
+}
+
+/// A 512-byte page size that is copied from the source, with no PRAGMA page_size request, also
+/// becomes 1024 when the destination cipher needs more than 32 reserved bytes per page.
+#[test]
+fn test_vacuum_into_encryption_expands_512_byte_source_page() -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::builder()
+        .with_opts(DatabaseOpts::new().with_encryption(true))
+        .with_page_size(512)
+        .build();
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT)")?;
+    conn.execute("INSERT INTO t VALUES (1, 'small page')")?;
+    assert_eq!(scalar_i64(&conn, "PRAGMA page_size"), 512);
+
+    let dir = TempDir::new()?;
+    // 48, 28 and 32 reserved bytes.
+    for (cipher, hexkey, expected_page_size) in [
+        ("aegis256", VACUUM_ENC_HEXKEY, 1024),
+        ("aes256gcm", VACUUM_ENC_HEXKEY, 512),
+        ("aegis128l", "00112233445566778899aabbccddeeff", 512),
+    ] {
+        let uri = format!(
+            "file:{}?cipher={cipher}&hexkey={hexkey}",
+            dir.path().join(format!("{cipher}.db")).display()
+        );
+        conn.execute(format!("VACUUM INTO '{uri}'"))?;
+        let (_io, dest_conn) = Connection::from_uri(
+            &uri,
+            DatabaseOpts::new().with_encryption(true),
+            Arc::new(SqliteDialect),
+        )?;
+        let page_size: Vec<(i64,)> = dest_conn.exec_rows("PRAGMA page_size");
+        assert_eq!(page_size, vec![(expected_page_size,)], "{cipher}");
+        let rows: Vec<(i64, String)> = dest_conn.exec_rows("SELECT id, value FROM t");
+        assert_eq!(rows, vec![(1, "small page".to_string())], "{cipher}");
+        assert_eq!(run_integrity_check(&dest_conn), "ok", "{cipher}");
+    }
+    Ok(())
+}
+
+/// An encrypted destination reserves the bytes that its cipher needs, and keeps a requested page
+/// size that leaves enough usable space: 512 for the 28- and 32-byte ciphers, and 65536.
+#[turso_macros::test(mvcc)]
+fn test_vacuum_into_encryption_page_layout_per_cipher(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT)")?;
+    conn.execute("CREATE INDEX t_value ON t(value)")?;
+    conn.execute("INSERT INTO t SELECT value, 'row ' || value FROM generate_series(1, 200)")?;
+
+    let dir = TempDir::new()?;
+    let key_128 = "00112233445566778899aabbccddeeff";
+    for (cipher, hexkey, requested_page_size, expected_page_size, expected_reserved) in [
+        ("aes128gcm", key_128, 512, 512, 28),
+        ("aegis128l", key_128, 512, 512, 32),
+        ("aegis256x2", VACUUM_ENC_HEXKEY, 512, 1024, 48),
+        ("aes256gcm", VACUUM_ENC_HEXKEY, 65536, 65536, 28),
+        ("aegis128x4", key_128, 65536, 65536, 32),
+    ] {
+        conn.execute(format!("PRAGMA page_size = {requested_page_size}"))?;
+        let uri = format!(
+            "file:{}?cipher={cipher}&hexkey={hexkey}",
+            dir.path()
+                .join(format!("{cipher}-{requested_page_size}.db"))
+                .display()
+        );
+        conn.execute(format!("VACUUM INTO '{uri}'"))?;
+
+        let (_io, dest_conn) = Connection::from_uri(
+            &uri,
+            DatabaseOpts::new().with_encryption(true),
+            Arc::new(SqliteDialect),
+        )?;
+        let page_size: Vec<(i64,)> = dest_conn.exec_rows("PRAGMA page_size");
+        assert_eq!(page_size, vec![(expected_page_size,)], "{cipher}");
+        assert_eq!(
+            dest_conn.get_reserved_bytes(),
+            Some(expected_reserved),
+            "{cipher}"
+        );
+        let count: Vec<(i64,)> = dest_conn.exec_rows("SELECT count(*) FROM t");
+        assert_eq!(count, vec![(200,)], "{cipher}");
+        assert_eq!(run_integrity_check(&dest_conn), "ok", "{cipher}");
+    }
+    Ok(())
+}
+
+fn file_contains(path: &Path, needle: &str) -> bool {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    bytes
+        .windows(needle.len())
+        .any(|window| window == needle.as_bytes())
 }

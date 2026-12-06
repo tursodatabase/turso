@@ -1,4 +1,6 @@
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
+mod fts;
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
 mod json;
 
 use crate::assertions::{AssertColumn, AssertQueryPlan, Cell, NULL};
@@ -63,15 +65,18 @@ fn fts_test_stats(
     columns: &[(&str, usize)],
 ) -> turso_core::index_method::IndexMethodTestStats {
     let attachment = FtsIndexMethod
-        .attach(&IndexMethodConfiguration {
-            table_name: table_name.to_string(),
-            index_name: index_name.to_string(),
-            columns: columns
-                .iter()
-                .map(|&(name, index)| IndexColumn::new(name, index, CollationSeq::BINARY))
-                .collect(),
-            parameters: HashMap::default(),
-        })
+        .attach(
+            &turso_sqlite::SqliteDialect,
+            &IndexMethodConfiguration {
+                table_name: table_name.to_string(),
+                index_name: index_name.to_string(),
+                columns: columns
+                    .iter()
+                    .map(|&(name, index)| IndexColumn::new(name, index, CollationSeq::BINARY))
+                    .collect(),
+                parameters: HashMap::default(),
+            },
+        )
         .unwrap();
     let mut cursor = attachment.init().unwrap();
     run(db, || {
@@ -188,12 +193,15 @@ fn test_vector_sparse_ivf_create_destroy(tmp_db: TempDatabase) {
 
     let index = VectorSparseInvertedIndexMethod;
     let attached = index
-        .attach(&IndexMethodConfiguration {
-            table_name: "t".to_string(),
-            index_name: "t_idx".to_string(),
-            columns: vec![IndexColumn::new("embedding", 1, CollationSeq::BINARY)],
-            parameters: HashMap::default(),
-        })
+        .attach(
+            &turso_sqlite::SqliteDialect,
+            &IndexMethodConfiguration {
+                table_name: "t".to_string(),
+                index_name: "t_idx".to_string(),
+                columns: vec![IndexColumn::new("embedding", 1, CollationSeq::BINARY)],
+                parameters: HashMap::default(),
+            },
+        )
         .unwrap();
 
     conn.wal_insert_begin().unwrap();
@@ -280,12 +288,15 @@ fn test_vector_sparse_ivf_insert_query(tmp_db: TempDatabase) {
 
     let index = VectorSparseInvertedIndexMethod;
     let attached = index
-        .attach(&IndexMethodConfiguration {
-            table_name: "t".to_string(),
-            index_name: "t_idx".to_string(),
-            columns: vec![IndexColumn::new("embedding", 1, CollationSeq::BINARY)],
-            parameters: HashMap::default(),
-        })
+        .attach(
+            &turso_sqlite::SqliteDialect,
+            &IndexMethodConfiguration {
+                table_name: "t".to_string(),
+                index_name: "t_idx".to_string(),
+                columns: vec![IndexColumn::new("embedding", 1, CollationSeq::BINARY)],
+                parameters: HashMap::default(),
+            },
+        )
         .unwrap();
 
     conn.wal_insert_begin().unwrap();
@@ -372,12 +383,15 @@ fn test_vector_sparse_ivf_update(tmp_db: TempDatabase) {
 
     let index = VectorSparseInvertedIndexMethod;
     let attached = index
-        .attach(&IndexMethodConfiguration {
-            table_name: "t".to_string(),
-            index_name: "t_idx".to_string(),
-            columns: vec![IndexColumn::new("embedding", 1, CollationSeq::BINARY)],
-            parameters: HashMap::default(),
-        })
+        .attach(
+            &turso_sqlite::SqliteDialect,
+            &IndexMethodConfiguration {
+                table_name: "t".to_string(),
+                index_name: "t_idx".to_string(),
+                columns: vec![IndexColumn::new("embedding", 1, CollationSeq::BINARY)],
+                parameters: HashMap::default(),
+            },
+        )
         .unwrap();
 
     conn.wal_insert_begin().unwrap();
@@ -534,6 +548,45 @@ fn vector_index_rejected_update_rollback(tmp_db: TempDatabase) {
         }
     }
     assert_eq!(integrity_results, vec![vec![row!["ok"]]; 2]);
+}
+
+#[turso_macros::test]
+fn vector_index_refuses_a_vector_whose_components_sum_to_nan(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE v(id INTEGER PRIMARY KEY, e)")
+        .unwrap();
+    conn.execute("CREATE INDEX vi ON v USING toy_vector_sparse_ivf (e)")
+        .unwrap();
+    let rows = limbo_exec_rows(&conn, "SELECT hex(vector32_sparse('[1,2,0]'))");
+    let rusqlite::types::Value::Text(finite) = &rows[0][0] else {
+        panic!("hex() returns text");
+    };
+    let insert = |id: i64, components: [f32; 2]| {
+        let bits: String = components
+            .iter()
+            .flat_map(|component| component.to_le_bytes())
+            .map(|byte| format!("{byte:02X}"))
+            .collect();
+        conn.execute(format!(
+            "INSERT INTO v VALUES({id}, x'{bits}{}')",
+            &finite[16..]
+        ))
+    };
+    for components in [[f32::NAN, 2.0], [f32::INFINITY, f32::NEG_INFINITY]] {
+        let error = insert(1, components).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the sum of the components is NaN"),
+            "{error}"
+        );
+    }
+    insert(1, [f32::INFINITY, 2.0]).unwrap();
+    insert(2, [1.0, 2.0]).unwrap();
+    assert_eq!(
+        limbo_exec_rows(&conn, "PRAGMA integrity_check"),
+        vec![row!["ok"]]
+    );
 }
 
 #[turso_macros::test]
@@ -704,15 +757,18 @@ fn test_fts_create_destroy(tmp_db: TempDatabase) {
 
     let index = FtsIndexMethod;
     let attached = index
-        .attach(&IndexMethodConfiguration {
-            table_name: "docs".to_string(),
-            index_name: "fts_docs".to_string(),
-            columns: vec![
-                IndexColumn::new("title", 1, CollationSeq::BINARY),
-                IndexColumn::new("body", 2, CollationSeq::BINARY),
-            ],
-            parameters: HashMap::default(),
-        })
+        .attach(
+            &turso_sqlite::SqliteDialect,
+            &IndexMethodConfiguration {
+                table_name: "docs".to_string(),
+                index_name: "fts_docs".to_string(),
+                columns: vec![
+                    IndexColumn::new("title", 1, CollationSeq::BINARY),
+                    IndexColumn::new("body", 2, CollationSeq::BINARY),
+                ],
+                parameters: HashMap::default(),
+            },
+        )
         .unwrap();
 
     conn.wal_insert_begin().unwrap();
@@ -755,15 +811,18 @@ fn test_fts_insert_query(tmp_db: TempDatabase) {
 
     let index = FtsIndexMethod;
     let attached = index
-        .attach(&IndexMethodConfiguration {
-            table_name: "docs".to_string(),
-            index_name: "fts_docs".to_string(),
-            columns: vec![
-                IndexColumn::new("title", 1, CollationSeq::BINARY),
-                IndexColumn::new("body", 2, CollationSeq::BINARY),
-            ],
-            parameters: HashMap::default(),
-        })
+        .attach(
+            &turso_sqlite::SqliteDialect,
+            &IndexMethodConfiguration {
+                table_name: "docs".to_string(),
+                index_name: "fts_docs".to_string(),
+                columns: vec![
+                    IndexColumn::new("title", 1, CollationSeq::BINARY),
+                    IndexColumn::new("body", 2, CollationSeq::BINARY),
+                ],
+                parameters: HashMap::default(),
+            },
+        )
         .unwrap();
 
     conn.wal_insert_begin().unwrap();
@@ -5120,12 +5179,15 @@ fn fts_read_cache_is_shared_across_connections_and_bounded() {
         .unwrap();
 
     let attachment = FtsIndexMethod
-        .attach(&IndexMethodConfiguration {
-            table_name: "docs".to_string(),
-            index_name: "docs_fts".to_string(),
-            columns: vec![IndexColumn::new("content", 1, CollationSeq::BINARY)],
-            parameters: HashMap::default(),
-        })
+        .attach(
+            &turso_sqlite::SqliteDialect,
+            &IndexMethodConfiguration {
+                table_name: "docs".to_string(),
+                index_name: "docs_fts".to_string(),
+                columns: vec![IndexColumn::new("content", 1, CollationSeq::BINARY)],
+                parameters: HashMap::default(),
+            },
+        )
         .unwrap();
     let readers = (0..5).map(|_| tmp_db.connect_limbo()).collect::<Vec<_>>();
 

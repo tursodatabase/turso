@@ -3,7 +3,7 @@ use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::schema::GeneratedType;
 use crate::translate::emitter::HashLabels;
 use crate::translate::expr::{comparison_affinity, emit_table_column, maybe_apply_affinity};
-use crate::translate::expr_context::{ExprContext, TableMetadata};
+use crate::translate::expr_context::ExprContext;
 use crate::translate::plan::ColumnUsedMask;
 
 #[derive(Debug, Clone)]
@@ -100,7 +100,7 @@ impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
             let affinity = comparison_affinity(
                 build_expr,
                 probe_expr,
-                &TableMetadata::new(Some(self.table_references)),
+                &ExprContext::new(Some(self.table_references), &self.t_ctx.resolver),
             );
             key_affinities.push(affinity.aff_mask());
         }
@@ -827,11 +827,11 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
         if build_table_cursor_id.is_some() && !payload_has_build_rowid && !build_table_is_live {
             self.t_ctx
                 .resolver
-                .cache_expr_reg(Cow::Owned(rowid_expr), match_reg, false);
+                .cache_expr_reg(Cow::Owned(rowid_expr), match_reg);
         }
         if let Some(payload_reg) = payload_dest_reg {
             for (i, payload) in payload_columns.iter().enumerate() {
-                let (payload_table_id, expr, is_column) = match payload {
+                let (payload_table_id, expr) = match payload {
                     MaterializedColumnRef::Column {
                         table_id,
                         column_idx,
@@ -844,7 +844,6 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
                             column: *column_idx,
                             is_rowid_alias: *is_rowid_alias,
                         },
-                        true,
                     ),
                     MaterializedColumnRef::RowId { table_id } => (
                         *table_id,
@@ -852,21 +851,14 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
                             database: None,
                             table: *table_id,
                         },
-                        false,
                     ),
                 };
                 if self.live_table_ids.contains(&payload_table_id) {
                     continue;
                 }
-                if is_column {
-                    self.t_ctx
-                        .resolver
-                        .cache_expr_reg(Cow::Owned(expr), payload_reg + i, true);
-                } else {
-                    self.t_ctx
-                        .resolver
-                        .cache_expr_reg(Cow::Owned(expr), payload_reg + i, false);
-                }
+                self.t_ctx
+                    .resolver
+                    .cache_expr_reg(Cow::Owned(expr), payload_reg + i);
             }
         } else if let Some(build_table_cursor_id) =
             build_table_cursor_id.filter(|_| !build_table_is_live)

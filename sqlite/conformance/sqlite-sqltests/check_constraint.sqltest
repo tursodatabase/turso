@@ -228,6 +228,19 @@ expect {
     2|30
 }
 
+@cross-check-integrity
+test check_constraint_strict_table_with_collate {
+    CREATE TABLE names (
+        id INTEGER PRIMARY KEY,
+        name TEXT CHECK (name COLLATE NOCASE <> 'admin')
+    ) STRICT;
+    INSERT INTO names VALUES (1, 'alice');
+    INSERT INTO names VALUES (2, 'ADMIN');
+}
+expect error {
+    CHECK constraint failed
+}
+
 @requires strict "uses STRICT tables"  
 @cross-check-integrity
 test check_constraint_strict_type_violation {
@@ -2094,4 +2107,65 @@ test check_constraint_error_has_no_result_code_suffix {
 }
 expect error {
     ^CHECK constraint failed: x<5$
+}
+
+# As in SQLite, an OR in a CHECK constraint does not run its right operand
+# when the left one is true, so abs() does not overflow here.
+test check-or-skips-abs-overflow {
+    CREATE TABLE t_or_abs(a CHECK(a < 0 OR abs(a)));
+    INSERT INTO t_or_abs VALUES(-9223372036854775808);
+    SELECT a FROM t_or_abs;
+}
+expect {
+    -9223372036854775808
+}
+
+# A CHECK that is NULL passes. NULL OR FALSE is NULL, and NULL AND TRUE is NULL.
+test check-null-or-false-passes {
+    CREATE TABLE t_null_or(a, b, CHECK(a > 0 OR b > 0), CHECK(b < 0 AND a < 0 OR a IS NULL AND b < 0));
+    INSERT INTO t_null_or VALUES(NULL, -1);
+    SELECT a, b FROM t_null_or;
+}
+expect {
+    |-1
+}
+
+test check-not-or-false-fails {
+    CREATE TABLE t_not_or(a, CHECK(NOT (a > 0 OR a IS NULL)));
+    INSERT INTO t_not_or VALUES(-1);
+    INSERT INTO t_not_or VALUES(NULL);
+}
+expect error {
+    ^CHECK constraint failed: NOT \(a > 0 OR a IS NULL\)
+}
+
+# NOT is coded as jumps, as in SQLite, so the AND or OR under it does not run
+# an operand that cannot change the result. abs() of the smallest integer
+# overflows, so these fail if abs() runs.
+test partial-index-not-and-skips-abs-overflow {
+    CREATE TABLE t_pi_not_abs(a, b);
+    CREATE INDEX i_pi_not_abs ON t_pi_not_abs(a) WHERE NOT (b > 0 AND abs(b) > 0);
+    INSERT INTO t_pi_not_abs VALUES(1, -9223372036854775808);
+    SELECT count(*) FROM t_pi_not_abs;
+}
+expect {
+    1
+}
+
+test check-not-not-or-skips-abs-overflow {
+    CREATE TABLE t_not_not_abs(b CHECK(NOT NOT (b < 0 OR abs(b) > 0)));
+    INSERT INTO t_not_not_abs VALUES(-9223372036854775808);
+    SELECT b FROM t_not_not_abs;
+}
+expect {
+    -9223372036854775808
+}
+
+test where-not-and-skips-abs-overflow {
+    CREATE TABLE t_where_not_abs(a, b);
+    INSERT INTO t_where_not_abs VALUES(1, -9223372036854775808);
+    SELECT count(*) FROM t_where_not_abs WHERE NOT (b > 0 AND abs(b) > 0);
+}
+expect {
+    1
 }

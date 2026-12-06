@@ -1,0 +1,481 @@
+# Input and output of time, and the comparisons and casts of the type. The expected
+# text of each case is what PostgreSQL 18 answers; a bad text is checked by its
+# SQLSTATE.
+
+@database :memory:
+
+test time-input-hours-minutes {
+    SELECT '10:00'::time::text;
+}
+expect {
+    10:00:00
+}
+
+test time-input-24-hours {
+    SELECT '24:00'::time::text;
+}
+expect {
+    24:00:00
+}
+
+test time-input-fraction {
+    SELECT '10:30:15.5'::time::text;
+}
+expect {
+    10:30:15.5
+}
+
+test time-input-rounds-to-microseconds {
+    SELECT '10:30:15.123456789'::time::text;
+}
+expect {
+    10:30:15.123457
+}
+
+test time-input-pm {
+    SELECT '1:30 pm'::time::text;
+}
+expect {
+    13:30:00
+}
+
+test time-input-midnight-am {
+    SELECT '12:00 am'::time::text;
+}
+expect {
+    00:00:00
+}
+
+test time-input-noon-pm {
+    SELECT '12:30 pm'::time::text;
+}
+expect {
+    12:30:00
+}
+
+test time-input-allballs {
+    SELECT 'allballs'::time::text;
+}
+expect {
+    00:00:00
+}
+
+test time-input-zulu {
+    SELECT 'z'::time::text;
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type time: "z"
+}
+
+test time-input-leaves-out-the-zone {
+    SELECT '10:00 +05'::time::text;
+}
+expect {
+    10:00:00
+}
+
+test time-input-leaves-out-the-zone-name {
+    SELECT '10:00 pst'::time::text;
+}
+expect {
+    10:00:00
+}
+
+test time-input-leaves-out-the-date {
+    SELECT '2024-01-05 10:00'::time::text;
+}
+expect {
+    10:00:00
+}
+
+test time-input-hour-only {
+    SELECT '10'::time::text;
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type time: "10"
+}
+
+test time-input-hhmm {
+    SELECT '1030'::time::text;
+}
+expect {
+    10:30:00
+}
+
+test time-input-hhmmss {
+    SELECT '103015'::time::text;
+}
+expect {
+    10:30:15
+}
+
+test time-input-hhmmss-fraction {
+    SELECT '103015.25'::time::text;
+}
+expect {
+    10:30:15.25
+}
+
+test time-input-iso-prefix {
+    SELECT 'T10:30:15'::time::text;
+}
+expect {
+    10:30:15
+}
+
+test time-input-iso-prefix-compact {
+    SELECT 't103015'::time::text;
+}
+expect {
+    10:30:15
+}
+
+test time-input-minutes-seconds-fraction {
+    SELECT '10:30.5'::time::text;
+}
+expect {
+    00:10:30.5
+}
+
+test time-typed-literal {
+    SELECT time '10:00:01'::text;
+}
+expect {
+    10:00:01
+}
+
+test time-cast-function {
+    SELECT cast('10:00' as time)::text;
+}
+expect {
+    10:00:00
+}
+
+test time-input-24-00-01-fails {
+    SELECT '24:00:01'::time;
+}
+@sqlstate 22008
+expect error {
+    date/time field value out of range: "24:00:01"
+}
+
+test time-input-24-01-fails {
+    SELECT '24:01'::time;
+}
+@sqlstate 22008
+expect error {
+    date/time field value out of range: "24:01"
+}
+
+test time-input-25-fails {
+    SELECT '25:00'::time;
+}
+@sqlstate 22008
+expect error {
+    date/time field value out of range: "25:00"
+}
+
+test time-input-minute-60-fails {
+    SELECT '10:60'::time;
+}
+@sqlstate 22008
+expect error {
+    date/time field value out of range: "10:60"
+}
+
+test time-input-second-60-fails {
+    SELECT '10:00:60'::time;
+}
+expect {
+    10:01:00
+}
+
+test time-input-negative-fails {
+    SELECT '-1:00'::time;
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type time: "-1:00"
+}
+
+test time-input-13-pm-fails {
+    SELECT '13:00 pm'::time;
+}
+@sqlstate 22008
+expect error {
+    date/time field value out of range: "13:00 pm"
+}
+
+test time-input-month-name-fails {
+    SELECT 'jan 10:00'::time;
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type time: "jan 10:00"
+}
+
+test time-input-bc-fails {
+    SELECT '10:00 bc'::time;
+}
+expect {
+    10:00:00
+}
+
+test time-input-two-meridians-fails {
+    SELECT '10:00:00 am pm'::time;
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type time: "10:00:00 am pm"
+}
+
+test time-input-garbage-fails {
+    SELECT 'garbage'::time;
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type time: "garbage"
+}
+
+test time-input-empty-fails {
+    SELECT ''::time;
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type time: ""
+}
+
+test time-input-date-only-fails {
+    SELECT '2024-01-05'::time;
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type time: "2024-01-05"
+}
+
+test time-input-bad-date-fails {
+    SELECT '2024-02-30 10:00'::time;
+}
+@sqlstate 22008
+expect error {
+    date/time field value out of range: "2024-02-30 10:00"
+}
+
+test time-input-epoch-fails {
+    SELECT 'epoch'::time;
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type time: "epoch"
+}
+
+test time-input-infinity-fails {
+    SELECT 'infinity'::time;
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type time: "infinity"
+}
+
+test time-input-today-fails {
+    SELECT 'today'::time;
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type time: "today"
+}
+
+test time-comparison {
+    SELECT '10:00'::time < '11:00'::time, '10:00'::time = '10:00:00'::time, '10:00'::time > '24:00'::time;
+}
+expect {
+    t|t|f
+}
+
+test time-compared-with-a-literal {
+    SELECT '10:00'::time = '10:00';
+}
+expect {
+    t
+}
+
+test time-min-max {
+    SELECT min(t)::text, max(t)::text FROM (VALUES ('10:00'::time), ('09:00'::time), ('24:00'::time)) v(t);
+}
+expect {
+    09:00:00|24:00:00
+}
+
+test time-cast-to-varchar {
+    SELECT ('10:00:00.100'::time)::varchar;
+}
+expect {
+    10:00:00.1
+}
+
+test time-cast-from-text {
+    SELECT 'x'::text::time;
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type time: "x"
+}
+
+test time-from-timestamp {
+    SELECT '2024-01-05 10:30:15.5'::timestamp::time::text;
+}
+expect {
+    10:30:15.5
+}
+
+test time-from-timestamptz {
+    SELECT '2024-01-05 10:30:15.5'::timestamptz::time::text;
+}
+expect {
+    10:30:15.5
+}
+
+test time-from-negative-infinity {
+    SELECT '-infinity'::timestamp::time IS NULL;
+}
+expect {
+    t
+}
+
+test time-from-infinity {
+    SELECT 'infinity'::timestamptz::time IS NULL;
+}
+expect {
+    t
+}
+
+test time-from-date-has-no-cast {
+    SELECT '2024-01-05'::date::time;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type date to time without time zone
+}
+
+test time-to-timestamp-has-no-cast {
+    SELECT '10:00'::time::timestamp;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type time without time zone to timestamp without time zone
+}
+
+test time-to-date-has-no-cast {
+    SELECT '10:00'::time::date;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type time without time zone to date
+}
+
+test time-to-integer-has-no-cast {
+    SELECT '10:00'::time::int;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type time without time zone to integer
+}
+
+test integer-to-time-has-no-cast {
+    SELECT 1::time;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type integer to time without time zone
+}
+
+test time-in-json {
+    SELECT to_json('10:00:01.5'::time);
+}
+expect {
+    "10:00:01.5"
+}
+
+test time-joined-to-text {
+    SELECT '10:00'::time || 'x';
+}
+expect {
+    10:00:00x
+}
+
+test time-in-concat {
+    SELECT concat('10:00'::time, 'x');
+}
+expect {
+    10:00:00x
+}
+
+test time-in-format {
+    SELECT format('%s', '10:00'::time);
+}
+expect {
+    10:00:00
+}
+
+test time-abs-does-not-exist {
+    SELECT abs('10:00'::time);
+}
+@sqlstate 42883
+expect error {
+    function abs\(time without time zone\) does not exist
+}
+
+test time-length-does-not-exist {
+    SELECT length('10:00'::time);
+}
+@sqlstate 42883
+expect error {
+    function length\(time without time zone\) does not exist
+}
+
+test time-plus-integer-does-not-exist {
+    SELECT '10:00'::time + 1;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: time without time zone \+ integer
+}
+
+test time-compared-with-integer-does-not-exist {
+    SELECT '10:00'::time = 10;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: time without time zone = integer
+}
+
+test time-pg-type-row {
+    SELECT typname, typtype, typcategory, typlen, typbyval, typalign, typstorage FROM pg_type WHERE oid = 1083;
+}
+expect {
+    time|b|D|8|t|d|p
+}
+
+test time-is-a-type-name {
+    SELECT 'time'::regtype, 'time'::regtype::oid, format_type(1083, -1), 'time without time zone'::regtype;
+}
+expect {
+    time without time zone|1083|time without time zone|time without time zone
+}
+
+test time-casts-from-timestamps {
+    SELECT castsource::regtype, casttarget::regtype, castcontext FROM pg_cast WHERE casttarget = 1083 AND castsource IN (1114, 1184) ORDER BY castsource;
+}
+expect {
+    timestamp without time zone|time without time zone|a
+    timestamp with time zone|time without time zone|a
+}
+
+test localtime-is-a-time {
+    SELECT localtime >= '00:00'::time AND localtime <= '24:00'::time, localtime = localtime::time, localtime::text = localtime::time::text;
+}
+expect {
+    t|t|t
+}

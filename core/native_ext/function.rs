@@ -1,8 +1,8 @@
 use super::ExtensionState;
+use crate::dialect::ScalarFuncContext;
 use crate::function::ReturnType;
-use crate::sync::Arc;
 use crate::types::{AggContext, IOResultOr, ValueBlob};
-use crate::{Connection, IOResult, LimboError, Register, Result, Value};
+use crate::{IOResult, LimboError, Register, Result, Value};
 use std::fmt::Debug;
 
 pub trait ScalarFunction: Debug + Send + Sync {
@@ -16,8 +16,11 @@ pub trait ScalarCall: Send + Sync {
     /// function cannot declare one type and return another.
     type Output: ScalarReturn;
 
-    fn step(&mut self, connection: &Arc<Connection>, args: &[Register])
-        -> IOResultOr<Self::Output>;
+    fn step(
+        &mut self,
+        context: &ScalarFuncContext<'_>,
+        args: &[Register],
+    ) -> IOResultOr<Self::Output>;
 }
 
 /// A Rust type a native scalar function can return.
@@ -47,7 +50,7 @@ impl ScalarReturn for i64 {
 
 /// Stored as 0 or 1, like SQLite booleans.
 impl ScalarReturn for bool {
-    const TYPE: Option<ReturnType> = Some(ReturnType::Integer);
+    const TYPE: Option<ReturnType> = Some(ReturnType::Boolean);
 
     fn into_value(self) -> Value {
         Value::from_i64(self as i64)
@@ -98,12 +101,12 @@ impl<T: ScalarReturn> ScalarReturn for Option<T> {
 /// `ScalarCall` with its output converted to `Value`, so calls of different
 /// output types can be stored behind one trait object.
 pub trait ScalarStep: Send + Sync {
-    fn step(&mut self, connection: &Arc<Connection>, args: &[Register]) -> IOResultOr<Value>;
+    fn step(&mut self, context: &ScalarFuncContext<'_>, args: &[Register]) -> IOResultOr<Value>;
 }
 
 impl<C: ScalarCall> ScalarStep for C {
-    fn step(&mut self, connection: &Arc<Connection>, args: &[Register]) -> IOResultOr<Value> {
-        Ok(ScalarCall::step(self, connection, args)?.map(ScalarReturn::into_value))
+    fn step(&mut self, context: &ScalarFuncContext<'_>, args: &[Register]) -> IOResultOr<Value> {
+        Ok(ScalarCall::step(self, context, args)?.map(ScalarReturn::into_value))
     }
 }
 
@@ -128,10 +131,10 @@ impl<F: ScalarFunction> ScalarFactory for F {
     }
 }
 
-pub(crate) fn step_scalar(
+pub fn step_scalar(
     state: &mut ExtensionState,
     factory: &dyn ScalarFactory,
-    connection: &Arc<Connection>,
+    context: &ScalarFuncContext<'_>,
     args: &[Register],
 ) -> IOResultOr<Value> {
     if matches!(state, ExtensionState::None) {
@@ -140,7 +143,7 @@ pub(crate) fn step_scalar(
     let ExtensionState::ScalarCall(call) = state else {
         unreachable!("scalar instruction requires scalar call state");
     };
-    let result = call.step(connection, args);
+    let result = call.step(context, args);
     if !matches!(result, Ok(IOResult::IO(_))) {
         *state = ExtensionState::None;
     }
@@ -159,7 +162,7 @@ impl<F: AggregateFunction> AggregateFactory for F {
     }
 }
 
-pub(crate) fn step_aggregate(
+pub fn step_aggregate(
     accumulator: &mut Register,
     factory: &dyn AggregateFactory,
     args: &[Value],
@@ -168,7 +171,7 @@ pub(crate) fn step_aggregate(
     accumulator.step(args)
 }
 
-pub(crate) fn finalize_aggregate(
+pub fn finalize_aggregate(
     accumulator: &mut Register,
     factory: &dyn AggregateFactory,
 ) -> IOResultOr<Value> {
@@ -215,6 +218,7 @@ impl PartialEq for AggregateState {
 pub enum FunctionArity {
     Exact(usize),
     OneOf(&'static [usize]),
+    AtLeast(usize),
     Variadic,
 }
 
@@ -223,6 +227,7 @@ impl FunctionArity {
         match self {
             Self::Exact(expected) => count == expected,
             Self::OneOf(counts) => counts.contains(&count),
+            Self::AtLeast(least) => count >= least,
             Self::Variadic => true,
         }
     }
@@ -233,6 +238,7 @@ impl FunctionArity {
             Self::OneOf(counts) => {
                 !counts.is_empty() && counts.iter().all(|count| i32::try_from(*count).is_ok())
             }
+            Self::AtLeast(count) => i32::try_from(count).is_ok(),
             Self::Variadic => true,
         };
         if !valid {
@@ -250,7 +256,7 @@ impl FunctionArity {
                 .iter()
                 .map(|count| i32::try_from(*count).expect("validated argument count"))
                 .collect(),
-            Self::Variadic => vec![-1],
+            Self::AtLeast(_) | Self::Variadic => vec![-1],
         }
     }
 }

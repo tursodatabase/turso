@@ -64,6 +64,16 @@ path = "mvcc_recovery_benchmark.rs"
 harness = false
 
 [[bench]]
+name = "mvcc_checkpoint_benchmark"
+path = "mvcc_checkpoint_benchmark.rs"
+harness = false
+
+[[bench]]
+name = "mvcc_cursor_benchmark"
+path = "mvcc_cursor_benchmark.rs"
+harness = false
+
+[[bench]]
 name = "checkpoint_n_rows"
 path = "checkpoint_n_rows.rs"
 harness = false
@@ -134,16 +144,6 @@ path = "triggers.rs"
 harness = false
 
 [[bench]]
-name = "struct_union_benchmark"
-path = "struct_union_benchmark.rs"
-harness = false
-
-[[bench]]
-name = "struct_union_profile"
-path = "struct_union_profile.rs"
-harness = false
-
-[[bench]]
 name = "prepare_params_benchmark"
 path = "prepare_params_benchmark.rs"
 harness = false
@@ -156,6 +156,11 @@ harness = false
 [[bench]]
 name = "record_recycling"
 path = "record_recycling.rs"
+harness = false
+
+[[bench]]
+name = "seek_benchmark"
+path = "seek_benchmark.rs"
 harness = false
 
 [[bench]]

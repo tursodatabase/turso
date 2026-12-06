@@ -8,7 +8,7 @@ use crate::error::GenError;
 use crate::functions::{FunctionCategory, FunctionDef};
 use crate::generate::literal::generate_literal;
 use crate::generate::select::{generate_exists_select, generate_in_select, generate_simple_select};
-use crate::schema::DataType;
+use crate::schema::{ColumnDef, DataType};
 use crate::trace::{ExprKind, Origin};
 use sql_gen_macros::trace_gen;
 
@@ -122,8 +122,12 @@ fn filter_by_depth_validity<C: Capabilities>(
     let max_subquery_depth = generator.policy().max_subquery_depth;
     let subquery_depth = ctx.subquery_depth();
     let weights = generator.policy().expr_weights.clone();
+    let has_tables = !ctx.tables_in_scope().is_empty();
 
     candidates.filter_map(move |kind| {
+        if kind == ExprKind::ColumnRef && !has_tables {
+            return None;
+        }
         let valid = is_expr_valid_for_depth(
             kind,
             depth,
@@ -279,7 +283,13 @@ fn generate_literal_expr<C: Capabilities>(
         .map(|c| c.data_type)
         .collect();
     let data_type = if all_cols.is_empty() {
-        DataType::Integer
+        *ctx.choose(&[
+            DataType::Integer,
+            DataType::Real,
+            DataType::Text,
+            DataType::Blob,
+        ])
+        .unwrap()
     } else {
         *ctx.choose(&all_cols).unwrap()
     };
@@ -302,21 +312,37 @@ fn generate_binary_op<C: Capabilities>(
         (OpType::Comparison, category_weights.comparison),
         (OpType::Logical, category_weights.logical),
         (OpType::Arithmetic, category_weights.arithmetic),
+        (OpType::String, category_weights.string),
+        (OpType::Bitwise, category_weights.bitwise),
         (OpType::Array, category_weights.array),
     ];
 
     let op_type = generator.policy().select_weighted(ctx, &candidates)?;
 
-    let ops = match op_type {
-        OpType::Comparison => BinOp::comparison(),
-        OpType::Logical => BinOp::logical(),
-        OpType::Arithmetic => BinOp::arithmetic(),
-        OpType::Array => BinOp::array(),
+    let op = match op_type {
+        OpType::Comparison => *ctx.choose(BinOp::comparison()).unwrap(),
+        OpType::Logical => *ctx.choose(BinOp::logical()).unwrap(),
+        OpType::Arithmetic => *ctx.choose(BinOp::arithmetic()).unwrap(),
+        OpType::Array => *ctx.choose(BinOp::array()).unwrap(),
+        OpType::String | OpType::Bitwise => {
+            let weights = &generator.policy().binop_weights;
+            let ops = if matches!(op_type, OpType::String) {
+                vec![
+                    (BinOp::Concat, weights.concat),
+                    (BinOp::Like, weights.like),
+                    (BinOp::Glob, weights.glob),
+                ]
+            } else {
+                vec![
+                    (BinOp::BitAnd, weights.bit_and),
+                    (BinOp::BitOr, weights.bit_or),
+                    (BinOp::LeftShift, weights.left_shift),
+                    (BinOp::RightShift, weights.right_shift),
+                ]
+            };
+            generator.policy().select_weighted(ctx, &ops)?
+        }
     };
-
-    let op = *ctx
-        .choose(ops)
-        .ok_or_else(|| GenError::exhausted("binary_op", "no operators available"))?;
 
     // For array operators, generate array operands
     if matches!(op_type, OpType::Array) {
@@ -325,17 +351,168 @@ fn generate_binary_op<C: Capabilities>(
         return Ok(Expr::binary_op(ctx, left, op, right));
     }
 
-    let left = generate_binop_left(generator, ctx, depth)?;
-    let right = generate_binop_right(generator, ctx, depth)?;
-
-    // --- LIKE ... ESCAPE (not yet implemented) ---
-    if matches!(op, BinOp::Like)
-        && ctx.gen_bool_with_prob(generator.policy().expr_config.like_escape_probability)
-    {
-        return generate_like_escape(generator, ctx, depth);
+    if matches!(op, BinOp::Like | BinOp::Glob) {
+        return generate_pattern_match(generator, ctx, depth, op);
     }
 
+    let left = generate_binop_left(generator, ctx, depth)?;
+    let right = generate_binop_right(generator, ctx, depth)?;
     Ok(Expr::binary_op(ctx, left, op, right))
+}
+
+/// Generate `x LIKE pattern [ESCAPE c]` or `x GLOB pattern`.
+///
+/// With probability `pattern_from_column_probability`, `x` is a column in
+/// scope and the pattern is built from a value stored in that column, with
+/// some characters replaced by wildcards, so that the pattern matches some
+/// rows. Random operands almost never match each other, which leaves the
+/// matching code mostly untested.
+fn generate_pattern_match<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    depth: usize,
+    op: BinOp,
+) -> Result<Expr, GenError> {
+    let expr_config = &generator.policy().expr_config;
+    let escape = if matches!(op, BinOp::Like)
+        && ctx.gen_bool_with_prob(expr_config.like_escape_probability)
+    {
+        Some(generate_like_escape(ctx))
+    } else {
+        None
+    };
+    let column = if ctx.gen_bool_with_prob(expr_config.pattern_from_column_probability) {
+        choose_pattern_column(ctx)
+    } else {
+        None
+    };
+    let (left, right) = match column {
+        Some((qualifier, table_name, column)) => {
+            let left = Expr::column_ref(ctx, qualifier, column.name.clone());
+            let source = ctx
+                .choose_stored_literal(&table_name, &column.name)
+                .and_then(|lit| literal_pattern_source(&lit))
+                .unwrap_or_else(|| {
+                    let lit = generate_literal(ctx, DataType::Text, generator.policy());
+                    literal_pattern_source(&lit).unwrap_or_default()
+                });
+            let pattern = build_pattern(ctx, &source, op, escape);
+            (left, Expr::literal(ctx, Literal::Text(pattern)))
+        }
+        None => (
+            generate_binop_left(generator, ctx, depth)?,
+            generate_binop_right(generator, ctx, depth)?,
+        ),
+    };
+    Ok(Expr::pattern_match(ctx, left, op, right, escape))
+}
+
+/// Pick a column in scope that LIKE or GLOB can compare. Returns the
+/// qualifier to write before the column, the table name and the column.
+fn choose_pattern_column(ctx: &mut Context) -> Option<(Option<String>, String, ColumnDef)> {
+    let scope = ctx.tables_in_scope();
+    let candidates: Vec<(Option<String>, String, ColumnDef)> = scope
+        .iter()
+        .flat_map(|st| {
+            // Qualify the column when another table is in scope, so that a
+            // column name that two tables share is not ambiguous.
+            let qualifier =
+                (scope.len() > 1 || st.qualifier != st.table.name).then(|| st.qualifier.clone());
+            st.table
+                .filterable_columns()
+                .map(move |c| (qualifier.clone(), st.table.name.clone(), c.clone()))
+        })
+        .collect();
+    ctx.choose(&candidates).cloned()
+}
+
+/// Returns the text that LIKE or GLOB sees for `lit`, or `None` for values
+/// whose text form is not worth building a pattern from.
+fn literal_pattern_source(lit: &Literal) -> Option<String> {
+    match lit {
+        Literal::Text(s) => Some(s.clone()),
+        Literal::Integer(i) => Some(i.to_string()),
+        Literal::Null | Literal::Real(_) | Literal::Blob(_) => None,
+    }
+}
+
+/// Build a LIKE or GLOB pattern that matches `source`, or nearly does: keep a
+/// prefix, a suffix or a middle part and replace the rest with `%` or `*`,
+/// replace single characters with `_` or `?`, change the case of letters (LIKE
+/// ignores case of ASCII letters, GLOB does not), and sometimes append a
+/// character so that the pattern no longer matches. With an escape character,
+/// literal `%` and `_` in `source` are escaped, and an escaped wildcard is
+/// sometimes added.
+fn build_pattern(ctx: &mut Context, source: &str, op: BinOp, escape: Option<char>) -> String {
+    let (any, one) = if matches!(op, BinOp::Glob) {
+        ('*', '?')
+    } else {
+        ('%', '_')
+    };
+    let chars: Vec<char> = source.chars().collect();
+    let len = chars.len();
+    let start = ctx.gen_range(len + 1);
+    let end = ctx.gen_range_inclusive(start, len);
+    let (lead, kept, trail) = match ctx.gen_range(5) {
+        0 => (false, &chars[..end], true),
+        1 => (true, &chars[start..], false),
+        2 => (true, &chars[start..end], true),
+        _ => (false, &chars[..], false),
+    };
+
+    let mut pattern = String::new();
+    if lead {
+        pattern.push(any);
+    }
+    for &c in kept {
+        let roll = ctx.gen_range(10);
+        if roll == 0 {
+            pattern.push(one);
+            continue;
+        }
+        let c = if roll == 1 && matches!(op, BinOp::Like) {
+            flip_ascii_case(c)
+        } else {
+            c
+        };
+        if escape.is_some_and(|e| c == e || c == '%' || c == '_') {
+            pattern.push(escape.unwrap());
+        } else if matches!(op, BinOp::Glob) && matches!(c, '*' | '?' | '[') {
+            pattern.push('[');
+            pattern.push(c);
+            pattern.push(']');
+            continue;
+        }
+        pattern.push(c);
+    }
+    if let Some(e) = escape {
+        if ctx.gen_bool_with_prob(0.2) {
+            pattern.push(e);
+            pattern.push(if ctx.gen_bool_with_prob(0.5) {
+                '%'
+            } else {
+                '_'
+            });
+        }
+    }
+    if matches!(op, BinOp::Glob) && ctx.gen_bool_with_prob(0.1) {
+        pattern.push_str("[a-m]");
+    }
+    if trail {
+        pattern.push(any);
+    }
+    if ctx.gen_bool_with_prob(0.1) {
+        pattern.push('x');
+    }
+    pattern
+}
+
+fn flip_ascii_case(c: char) -> char {
+    if c.is_ascii_lowercase() {
+        c.to_ascii_uppercase()
+    } else {
+        c.to_ascii_lowercase()
+    }
 }
 
 /// Generate an array operand for array binary operators.
@@ -402,6 +579,8 @@ enum OpType {
     Comparison,
     Logical,
     Arithmetic,
+    String,
+    Bitwise,
     Array,
 }
 
@@ -617,7 +796,12 @@ fn generate_cast<C: Capabilities>(
     ctx: &mut Context,
     depth: usize,
 ) -> Result<Expr, GenError> {
-    let types = [DataType::Integer, DataType::Real, DataType::Text];
+    let types = [
+        DataType::Integer,
+        DataType::Real,
+        DataType::Text,
+        DataType::Numeric,
+    ];
     let target_type = *ctx.choose(&types).unwrap();
 
     let expr = generate_expr(generator, ctx, depth + 1)?;
@@ -681,17 +865,178 @@ pub fn generate_condition<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Expr, GenError> {
+    let probability = generator
+        .policy()
+        .expr_config
+        .indexed_column_condition_probability;
+    if ctx.gen_bool_with_prob(probability) {
+        if let Some(condition) = generate_indexed_column_condition(generator, ctx) {
+            return Ok(condition);
+        }
+    }
     generate_expr(generator, ctx, 0)
 }
 
-/// Generate a LIKE ... ESCAPE expression (stub).
+/// Generate a condition that an index on a table in scope can serve: equality
+/// terms on a prefix of the index columns, AND-ed with one comparison, BETWEEN,
+/// IN list or IS NULL term on the next index column. The random expressions
+/// from `generate_expr` rarely compare an indexed column with a constant, so
+/// without this the index seek and range-scan code is seldom tested.
+///
+/// Returns `None` when no table in scope has an index, a PRIMARY KEY or a
+/// UNIQUE column, or when the policy disables the needed expression kinds.
+fn generate_indexed_column_condition<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+) -> Option<Expr> {
+    let weights = &generator.policy().expr_weights;
+    if weights.weight_for(ExprKind::BinaryOp) == 0 || weights.weight_for(ExprKind::Literal) == 0 {
+        return None;
+    }
+    let key_columns = indexed_column_lists(generator, ctx);
+    let (table_name, qualifier, columns) = ctx.choose(&key_columns)?.clone();
+    let prefix_len = ctx.gen_range_inclusive(1, columns.len());
+
+    let mut condition: Option<Expr> = None;
+    for (position, column) in columns[..prefix_len].iter().enumerate() {
+        let column_ref = Expr::column_ref(ctx, qualifier.clone(), column.name.clone());
+        let term = if position + 1 < prefix_len {
+            let value = generate_column_literal(generator, ctx, &table_name, column);
+            Expr::binary_op(ctx, column_ref, BinOp::Eq, value)
+        } else {
+            generate_indexed_column_term(generator, ctx, column_ref, &table_name, column)
+        };
+        condition = Some(match condition {
+            Some(left) => Expr::binary_op(ctx, left, BinOp::And, term),
+            None => term,
+        });
+    }
+    condition
+}
+
+/// Returns, for each table in scope, the column lists that an index can seek
+/// on: the leading columns of each index, and each PRIMARY KEY or UNIQUE
+/// column. Each entry carries the table name and the qualifier to put in
+/// front of the columns.
+fn indexed_column_lists<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &Context,
+) -> Vec<(String, Option<String>, Vec<ColumnDef>)> {
+    let scope = ctx.tables_in_scope();
+    let mut lists = Vec::new();
+    for scoped in scope {
+        let table = &scoped.table;
+        // Qualify the columns when another table is in scope, so that a
+        // column name that two tables share is not ambiguous.
+        let qualifier =
+            (scope.len() > 1 || scoped.qualifier != table.name).then(|| scoped.qualifier.clone());
+        let usable_column = |name: &str| {
+            table
+                .columns
+                .iter()
+                .find(|c| c.name == name && !c.data_type.is_array())
+                .cloned()
+        };
+        for index in generator
+            .schema()
+            .indexes_for_table_in_database(&table.name, table.database.as_deref())
+        {
+            // An expression index lists no column name, so stop at the
+            // first entry that is not a column of the table.
+            let columns: Vec<ColumnDef> = index
+                .columns
+                .iter()
+                .map_while(|name| usable_column(name))
+                .collect();
+            if !columns.is_empty() {
+                lists.push((table.name.clone(), qualifier.clone(), columns));
+            }
+        }
+        for column in &table.columns {
+            if (column.primary_key || column.unique) && !column.data_type.is_array() {
+                lists.push((table.name.clone(), qualifier.clone(), vec![column.clone()]));
+            }
+        }
+    }
+    lists
+}
+
+/// Generate the last term of an indexed-column condition: a comparison, a
+/// BETWEEN, an IN list, an IS NULL test, or, on a text column, a LIKE or GLOB
+/// with a pattern built from a stored value, on `column_ref`. A form whose
+/// expression kind has weight 0 in the policy, or LIKE and GLOB on another
+/// column type, falls back to a comparison.
+fn generate_indexed_column_term<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    column_ref: Expr,
+    table_name: &str,
+    column: &ColumnDef,
+) -> Expr {
+    let weights = &generator.policy().expr_weights;
+    match ctx.gen_range(5) {
+        0 if weights.weight_for(ExprKind::Between) > 0 => {
+            let low = generate_column_literal(generator, ctx, table_name, column);
+            let high = generate_column_literal(generator, ctx, table_name, column);
+            Expr::between(ctx, column_ref, low, high, false)
+        }
+        1 if weights.weight_for(ExprKind::InList) > 0 => {
+            let count = ctx.gen_range_inclusive(1, 4);
+            let values = (0..count)
+                .map(|_| generate_column_literal(generator, ctx, table_name, column))
+                .collect();
+            Expr::in_list(ctx, column_ref, values, false)
+        }
+        2 if weights.weight_for(ExprKind::IsNull) > 0 => Expr::is_null(ctx, column_ref, false),
+        3 if column.data_type == DataType::Text => {
+            let op = if ctx.gen_bool_with_prob(0.5) {
+                BinOp::Like
+            } else {
+                BinOp::Glob
+            };
+            let source = ctx
+                .choose_stored_literal(table_name, &column.name)
+                .and_then(|lit| literal_pattern_source(&lit))
+                .unwrap_or_default();
+            let pattern = build_pattern(ctx, &source, op, None);
+            let pattern = Expr::literal(ctx, Literal::Text(pattern));
+            Expr::pattern_match(ctx, column_ref, op, pattern, None)
+        }
+        _ => {
+            const OPERATORS: [BinOp; 5] = [BinOp::Eq, BinOp::Lt, BinOp::Le, BinOp::Gt, BinOp::Ge];
+            let op = OPERATORS[ctx.gen_range(OPERATORS.len())];
+            let value = generate_column_literal(generator, ctx, table_name, column);
+            Expr::binary_op(ctx, column_ref, op, value)
+        }
+    }
+}
+
+/// Generate a literal of the type of `column`, edge values included, as an
+/// expression. Half of the time it reuses a value that an INSERT or UPDATE
+/// wrote to that column instead. A fresh random value almost never equals a
+/// stored one, and the index seek code handles a key equal to the bound
+/// differently from other keys.
+fn generate_column_literal<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    table_name: &str,
+    column: &ColumnDef,
+) -> Expr {
+    let stored = if ctx.gen_bool_with_prob(0.5) {
+        ctx.choose_stored_literal(table_name, &column.name)
+    } else {
+        None
+    };
+    let literal =
+        stored.unwrap_or_else(|| generate_literal(ctx, column.data_type, generator.policy()));
+    Expr::literal(ctx, literal)
+}
+
+/// Pick the escape character of a LIKE ... ESCAPE expression.
 #[trace_gen(Origin::LikeEscape)]
-fn generate_like_escape<C: Capabilities>(
-    _generator: &SqlGen<C>,
-    _ctx: &mut Context,
-    _depth: usize,
-) -> Result<Expr, GenError> {
-    todo!("LIKE ... ESCAPE expression generation")
+fn generate_like_escape(ctx: &mut Context) -> char {
+    const ESCAPES: [char; 5] = ['!', '\\', '#', '^', 'x'];
+    ESCAPES[ctx.gen_range(ESCAPES.len())]
 }
 
 /// Generate an ARRAY[...] literal expression.
@@ -768,6 +1113,78 @@ mod tests {
 
         let cond = ctx.with_table_scope([(table, None)], |ctx| generate_condition(&generator, ctx));
         assert!(cond.is_ok());
+    }
+
+    #[test]
+    fn patterns_escape_literal_wildcards() {
+        let mut ctx = Context::new_with_seed(3);
+        for _ in 0..200 {
+            let pattern = build_pattern(&mut ctx, "a%b_c!d", BinOp::Like, Some('!'));
+            // A `%` from the source text follows an escape character, and a
+            // `!` from the source is doubled. (A `_` can also be a wildcard
+            // that replaced a source character.)
+            assert!(!pattern.contains("a%b"), "{pattern}");
+            assert!(!pattern.contains("c!d"), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn pattern_matches_compare_a_column_with_a_pattern() {
+        let generator = test_generator();
+        let table = generator.schema().tables[0].clone();
+        let mut ctx = Context::new_with_seed(11);
+        let mut saw_escape = false;
+        for _ in 0..200 {
+            let expr = ctx
+                .with_table_scope([(table.clone(), None)], |ctx| {
+                    generate_pattern_match(&generator, ctx, 0, BinOp::Like)
+                })
+                .unwrap();
+            let sql = expr.to_string();
+            assert!(sql.contains(" LIKE "), "{sql}");
+            saw_escape |= sql.contains(" ESCAPE '");
+        }
+        assert!(saw_escape);
+    }
+
+    #[test]
+    fn indexed_column_conditions_use_index_prefixes() {
+        use crate::schema::Index;
+
+        let schema = SchemaBuilder::new()
+            .table(Table::new(
+                "orders",
+                vec![
+                    ColumnDef::new("id", DataType::Integer).primary_key(),
+                    ColumnDef::new("customer", DataType::Integer),
+                    ColumnDef::new("placed", DataType::Text),
+                    ColumnDef::new("note", DataType::Text),
+                ],
+            ))
+            .index(Index::new(
+                "orders_customer_placed",
+                "orders",
+                vec!["customer".to_string(), "placed".to_string()],
+            ))
+            .build();
+        let generator: SqlGen<Full> = SqlGen::new(schema, Policy::default());
+        let table = generator.schema().tables[0].clone();
+        let mut ctx = Context::new_with_seed(7);
+
+        let mut saw_two_column_prefix = false;
+        for _ in 0..200 {
+            let condition = ctx
+                .with_table_scope([(table.clone(), None)], |ctx| {
+                    generate_indexed_column_condition(&generator, ctx)
+                })
+                .expect("the table has an index");
+            let sql = condition.to_string();
+            assert!(!sql.contains("note"), "an unindexed column was used: {sql}");
+            if sql.starts_with("(customer = ") && sql.contains(" AND placed ") {
+                saw_two_column_prefix = true;
+            }
+        }
+        assert!(saw_two_column_prefix);
     }
 
     #[test]

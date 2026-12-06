@@ -2,12 +2,53 @@
 
 @database :memory:
 
+test pg-attribute-index-and-view-columns-do-not-inherit-not-null {
+    CREATE TABLE source (id int PRIMARY KEY, value text NOT NULL);
+    CREATE INDEX source_value_idx ON source(value);
+    CREATE VIEW source_view AS SELECT id, value FROM source;
+    SELECT c.relname, a.attname, a.attnotnull
+    FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND a.attnum > 0
+    ORDER BY c.relname, a.attnum;
+}
+expect {
+    source|id|t
+    source|value|t
+    source_pkey|id|f
+    source_value_idx|value|f
+    source_view|id|f
+    source_view|value|f
+}
+
 test pg-collation-pgdump-columns {
     SELECT tableoid, oid, collname, collnamespace, collowner, collencoding
     FROM pg_catalog.pg_collation
     WHERE oid >= 16384;
 }
 expect {}
+
+test pg-attribute-view-and-index-user-types {
+    CREATE TYPE mood AS ENUM ('happy', 'sad');
+    CREATE DOMAIN label AS text;
+    CREATE TABLE typed (m mood, l label);
+    CREATE INDEX typed_idx ON typed(m, l);
+    CREATE VIEW typed_view AS SELECT m, l FROM typed;
+    SELECT c.relname, a.attname, t.typname
+    FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+    JOIN pg_type t ON t.oid = a.atttypid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND a.attnum > 0
+    ORDER BY c.relname, a.attnum;
+}
+expect {
+    typed|m|mood
+    typed|l|label
+    typed_idx|m|mood
+    typed_idx|l|label
+    typed_view|m|mood
+    typed_view|l|label
+}
 
 setup indexed_tables {
     CREATE TABLE items (id int, name text, price int);
@@ -108,6 +149,19 @@ test catalog-pg-type-enum-and-domain {
 expect {
     catalog_mood|e|0|2200
     catalog_posint|d|23|2200
+}
+
+# A domain is a type, so DROP TYPE drops it.
+test catalog-drop-type-drops-a-domain {
+    CREATE DOMAIN catalog_dropped AS int CHECK (VALUE > 0);
+    DROP TYPE catalog_dropped;
+    SELECT count(*) FROM pg_type WHERE typname = 'catalog_dropped';
+    CREATE DOMAIN catalog_dropped AS int;
+    SELECT count(*) FROM pg_type WHERE typname = 'catalog_dropped';
+}
+expect {
+    0
+    1
 }
 
 test catalog-pg-attribute-enum-and-domain-columns {
@@ -247,17 +301,13 @@ expect {
     1|updated
 }
 
-@skip-if postgres "PostgreSQL fills pg_init_privs and pg_cast"
+@skip-if postgres "PostgreSQL fills pg_init_privs"
 test pg-function-support-catalogs-are-empty {
     SET search_path TO '';
     SELECT * FROM pg_init_privs;
     SELECT * FROM pg_catalog.pg_init_privs;
     SELECT objoid, classoid, objsubid, privtype, initprivs, tableoid FROM pg_init_privs;
     SELECT objoid, classoid, objsubid, privtype, initprivs, tableoid FROM pg_catalog.pg_init_privs;
-    SELECT * FROM pg_cast;
-    SELECT * FROM pg_catalog.pg_cast;
-    SELECT oid, castsource, casttarget, castfunc, castcontext, castmethod, tableoid FROM pg_cast;
-    SELECT oid, castsource, casttarget, castfunc, castcontext, castmethod, tableoid FROM pg_catalog.pg_cast;
     SELECT * FROM pg_transform;
     SELECT * FROM pg_catalog.pg_transform;
     SELECT oid, trftype, trflang, trffromsql, trftosql, tableoid FROM pg_transform;
@@ -274,6 +324,54 @@ test pg-init-privs-is-read-only {
 expect error {permission denied for table pg_init_privs}
 @sqlstate 42501
 expect @tursopg error {cannot delete from pg_catalog table "pg_init_privs"}
+
+test pg-cast-lists-the-casts-among-the-number-text-boolean-and-timestamp-types {
+    SELECT s.typname, t.typname, c.castcontext, c.castmethod
+    FROM pg_cast c
+    JOIN pg_type s ON s.oid = c.castsource
+    JOIN pg_type t ON t.oid = c.casttarget
+    WHERE s.typname IN ('int2', 'int4', 'int8', 'float4', 'float8', 'numeric', 'text', 'bool', 'timestamp', 'timestamptz')
+      AND t.typname IN ('int2', 'int4', 'int8', 'float4', 'float8', 'numeric', 'text', 'bool', 'timestamp', 'timestamptz')
+      AND s.typname <> t.typname
+    ORDER BY 1, 2;
+}
+expect {
+    bool|int4|e|f
+    bool|text|a|f
+    float4|float8|i|f
+    float4|int2|a|f
+    float4|int4|a|f
+    float4|int8|a|f
+    float4|numeric|a|f
+    float8|float4|a|f
+    float8|int2|a|f
+    float8|int4|a|f
+    float8|int8|a|f
+    float8|numeric|a|f
+    int2|float4|i|f
+    int2|float8|i|f
+    int2|int4|i|f
+    int2|int8|i|f
+    int2|numeric|i|f
+    int4|bool|e|f
+    int4|float4|i|f
+    int4|float8|i|f
+    int4|int2|a|f
+    int4|int8|i|f
+    int4|numeric|i|f
+    int8|float4|i|f
+    int8|float8|i|f
+    int8|int2|a|f
+    int8|int4|a|f
+    int8|numeric|i|f
+    numeric|float4|i|f
+    numeric|float8|i|f
+    numeric|int2|a|f
+    numeric|int4|a|f
+    numeric|int8|a|f
+    timestamp|timestamptz|i|f
+    timestamptz|timestamp|a|f
+}
 
 test pg-cast-is-read-only {
     CREATE ROLE reader_of_cast_is_read_only_role;
@@ -327,16 +425,15 @@ test pg-dump-function-discovery-excludes-builtins {
 }
 expect {}
 
-@skip-if postgres "PostgreSQL has six abs() functions, and pg_is_in_recovery() has the language internal"
 test pg-object-native-function-languages {
     SET search_path TO '';
-    SELECT p.proname, l.lanname, CASE WHEN l.lanispl THEN 1 ELSE 0 END, l.tableoid
+    SELECT DISTINCT p.proname, l.lanname, CASE WHEN l.lanispl THEN 1 ELSE 0 END, l.tableoid
     FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang
     WHERE p.proname IN ('abs', 'pg_is_in_recovery') ORDER BY p.proname;
 }
 expect {
     abs|internal|0|2612
-    pg_is_in_recovery|c|0|2612
+    pg_is_in_recovery|internal|0|2612
 }
 
 @skip-if postgres "PostgreSQL has the plpgsql language"
@@ -351,8 +448,6 @@ expect {}
 @skip-if postgres "PostgreSQL fills these catalogs, and only a superuser can read pg_subscription"
 test pg-object-unsupported-catalogs-are-empty {
     SET search_path TO '';
-    SELECT tableoid FROM pg_operator;
-    SELECT tableoid FROM pg_catalog.pg_operator;
     SELECT tableoid FROM pg_opclass;
     SELECT tableoid FROM pg_catalog.pg_opclass;
     SELECT tableoid FROM pg_opfamily;
@@ -386,8 +481,6 @@ test pg-object-unsupported-catalogs-are-empty {
     SELECT tableoid FROM pg_amproc;
     SELECT tableoid FROM pg_catalog.pg_amproc;
 
-    SELECT tableoid, oid, oprname, oprnamespace, oprowner, oprkind, oprleft,
-           oprright, oprcode::oid AS oprcode FROM pg_operator;
     SELECT tableoid, oid, opcmethod, opcname, opcnamespace, opcowner FROM pg_opclass;
     SELECT tableoid, oid, opfmethod, opfname, opfnamespace, opfowner FROM pg_opfamily;
     SELECT tableoid, oid, prsname, prsnamespace, prsstart::oid, prstoken::oid,
@@ -402,9 +495,6 @@ test pg-object-unsupported-catalogs-are-empty {
              CASE WHEN defaclobjtype = 'S' THEN 's'::"char" ELSE defaclobjtype END,
              defaclrole) ELSE '{}' END AS acldefault FROM pg_default_acl;
     SELECT tableoid, oid, conname, connamespace, conowner FROM pg_conversion;
-    SELECT tableoid, oid, castsource, casttarget, castfunc, castcontext, castmethod
-    FROM pg_cast c WHERE NOT EXISTS (SELECT 1 FROM pg_range r
-      WHERE c.castsource = r.rngtypid AND c.casttarget = r.rngmultitypid) ORDER BY 3,4;
     SELECT s.tableoid, s.oid, s.subname, s.subowner, s.subconninfo, s.subslotname,
            s.subsynccommit, s.subpublications, s.subbinary, s.substream,
            s.subtwophasestate, s.subdisableonerr, s.subpasswordrequired,
@@ -416,6 +506,310 @@ test pg-object-unsupported-catalogs-are-empty {
 }
 expect {}
 
+# pg_operator has the rows of PostgreSQL for the comparison, arithmetic, bit,
+# regular expression and concatenation operators of boolean, the number
+# types, text, date, timestamp, timestamptz and uuid. It leaves out the
+# comparisons of two different date and time types, which tursopg refuses.
+test pg-operator-lists-the-operators-of-the-frontend {
+    SELECT oid, oprname, oprnamespace, oprowner, oprkind, oprcanmerge, oprcanhash,
+           oprleft, oprright, oprresult, oprcom, oprnegate
+    FROM pg_operator
+    WHERE oprname IN ('=', '<>', '<', '<=', '>', '>=', '+', '-', '*', '/', '%',
+                      '&', '|', '<<', '>>', '~', '!~', '~*', '!~*', '||')
+      AND oprleft IN (0, 16, 20, 21, 23, 25, 700, 701, 1082, 1114, 1184, 1700, 2950)
+      AND oprright IN (16, 20, 21, 23, 25, 700, 701, 1082, 1114, 1184, 1700, 2950)
+      AND oprresult IN (16, 20, 21, 23, 25, 700, 701, 1082, 1114, 1184, 1700, 2950)
+      AND (oprleft = oprright
+           OR oprleft NOT IN (1082, 1114, 1184)
+           OR oprright NOT IN (1082, 1114, 1184))
+    ORDER BY oid;
+}
+expect {
+    15|=|11|10|b|t|t|23|20|16|416|36
+    36|<>|11|10|b|f|f|23|20|16|417|15
+    37|<|11|10|b|f|f|23|20|16|419|82
+    58|<|11|10|b|f|f|16|16|16|59|1695
+    59|>|11|10|b|f|f|16|16|16|58|1694
+    76|>|11|10|b|f|f|23|20|16|418|80
+    80|<=|11|10|b|f|f|23|20|16|430|76
+    82|>=|11|10|b|f|f|23|20|16|420|37
+    85|<>|11|10|b|f|f|16|16|16|85|91
+    91|=|11|10|b|t|t|16|16|16|91|85
+    94|=|11|10|b|t|t|21|21|16|94|519
+    95|<|11|10|b|f|f|21|21|16|520|524
+    96|=|11|10|b|t|t|23|23|16|96|518
+    97|<|11|10|b|f|f|23|23|16|521|525
+    98|=|11|10|b|t|t|25|25|16|98|531
+    410|=|11|10|b|t|t|20|20|16|410|411
+    411|<>|11|10|b|f|f|20|20|16|411|410
+    412|<|11|10|b|f|f|20|20|16|413|415
+    413|>|11|10|b|f|f|20|20|16|412|414
+    414|<=|11|10|b|f|f|20|20|16|415|413
+    415|>=|11|10|b|f|f|20|20|16|414|412
+    416|=|11|10|b|t|t|20|23|16|15|417
+    417|<>|11|10|b|f|f|20|23|16|36|416
+    418|<|11|10|b|f|f|20|23|16|76|430
+    419|>|11|10|b|f|f|20|23|16|37|420
+    420|<=|11|10|b|f|f|20|23|16|82|419
+    430|>=|11|10|b|f|f|20|23|16|80|418
+    439|%|11|10|b|f|f|20|20|20|0|0
+    484|-|11|10|l|f|f|0|20|20|0|0
+    514|*|11|10|b|f|f|23|23|23|514|0
+    518|<>|11|10|b|f|f|23|23|16|518|96
+    519|<>|11|10|b|f|f|21|21|16|519|94
+    520|>|11|10|b|f|f|21|21|16|95|522
+    521|>|11|10|b|f|f|23|23|16|97|523
+    522|<=|11|10|b|f|f|21|21|16|524|520
+    523|<=|11|10|b|f|f|23|23|16|525|521
+    524|>=|11|10|b|f|f|21|21|16|522|95
+    525|>=|11|10|b|f|f|23|23|16|523|97
+    526|*|11|10|b|f|f|21|21|21|526|0
+    527|/|11|10|b|f|f|21|21|21|0|0
+    528|/|11|10|b|f|f|23|23|23|0|0
+    529|%|11|10|b|f|f|21|21|21|0|0
+    530|%|11|10|b|f|f|23|23|23|0|0
+    531|<>|11|10|b|f|f|25|25|16|531|98
+    532|=|11|10|b|t|t|21|23|16|533|538
+    533|=|11|10|b|t|t|23|21|16|532|539
+    534|<|11|10|b|f|f|21|23|16|537|542
+    535|<|11|10|b|f|f|23|21|16|536|543
+    536|>|11|10|b|f|f|21|23|16|535|540
+    537|>|11|10|b|f|f|23|21|16|534|541
+    538|<>|11|10|b|f|f|21|23|16|539|532
+    539|<>|11|10|b|f|f|23|21|16|538|533
+    540|<=|11|10|b|f|f|21|23|16|543|536
+    541|<=|11|10|b|f|f|23|21|16|542|537
+    542|>=|11|10|b|f|f|21|23|16|541|534
+    543|>=|11|10|b|f|f|23|21|16|540|535
+    544|*|11|10|b|f|f|21|23|23|545|0
+    545|*|11|10|b|f|f|23|21|23|544|0
+    546|/|11|10|b|f|f|21|23|23|0|0
+    547|/|11|10|b|f|f|23|21|23|0|0
+    550|+|11|10|b|f|f|21|21|21|550|0
+    551|+|11|10|b|f|f|23|23|23|551|0
+    552|+|11|10|b|f|f|21|23|23|553|0
+    553|+|11|10|b|f|f|23|21|23|552|0
+    554|-|11|10|b|f|f|21|21|21|0|0
+    555|-|11|10|b|f|f|23|23|23|0|0
+    556|-|11|10|b|f|f|21|23|23|0|0
+    557|-|11|10|b|f|f|23|21|23|0|0
+    558|-|11|10|l|f|f|0|23|23|0|0
+    559|-|11|10|l|f|f|0|21|21|0|0
+    584|-|11|10|l|f|f|0|700|700|0|0
+    585|-|11|10|l|f|f|0|701|701|0|0
+    586|+|11|10|b|f|f|700|700|700|586|0
+    587|-|11|10|b|f|f|700|700|700|0|0
+    588|/|11|10|b|f|f|700|700|700|0|0
+    589|*|11|10|b|f|f|700|700|700|589|0
+    591|+|11|10|b|f|f|701|701|701|591|0
+    592|-|11|10|b|f|f|701|701|701|0|0
+    593|/|11|10|b|f|f|701|701|701|0|0
+    594|*|11|10|b|f|f|701|701|701|594|0
+    620|=|11|10|b|t|t|700|700|16|620|621
+    621|<>|11|10|b|f|f|700|700|16|621|620
+    622|<|11|10|b|f|f|700|700|16|623|625
+    623|>|11|10|b|f|f|700|700|16|622|624
+    624|<=|11|10|b|f|f|700|700|16|625|623
+    625|>=|11|10|b|f|f|700|700|16|624|622
+    641|~|11|10|b|f|f|25|25|16|0|642
+    642|!~|11|10|b|f|f|25|25|16|0|641
+    654||||11|10|b|f|f|25|25|25|0|0
+    664|<|11|10|b|f|f|25|25|16|666|667
+    665|<=|11|10|b|f|f|25|25|16|667|666
+    666|>|11|10|b|f|f|25|25|16|664|665
+    667|>=|11|10|b|f|f|25|25|16|665|664
+    670|=|11|10|b|t|t|701|701|16|670|671
+    671|<>|11|10|b|f|f|701|701|16|671|670
+    672|<|11|10|b|f|f|701|701|16|674|675
+    673|<=|11|10|b|f|f|701|701|16|675|674
+    674|>|11|10|b|f|f|701|701|16|672|673
+    675|>=|11|10|b|f|f|701|701|16|673|672
+    684|+|11|10|b|f|f|20|20|20|684|0
+    685|-|11|10|b|f|f|20|20|20|0|0
+    686|*|11|10|b|f|f|20|20|20|686|0
+    687|/|11|10|b|f|f|20|20|20|0|0
+    688|+|11|10|b|f|f|20|23|20|692|0
+    689|-|11|10|b|f|f|20|23|20|0|0
+    690|*|11|10|b|f|f|20|23|20|694|0
+    691|/|11|10|b|f|f|20|23|20|0|0
+    692|+|11|10|b|f|f|23|20|20|688|0
+    693|-|11|10|b|f|f|23|20|20|0|0
+    694|*|11|10|b|f|f|23|20|20|690|0
+    695|/|11|10|b|f|f|23|20|20|0|0
+    818|+|11|10|b|f|f|20|21|20|822|0
+    819|-|11|10|b|f|f|20|21|20|0|0
+    820|*|11|10|b|f|f|20|21|20|824|0
+    821|/|11|10|b|f|f|20|21|20|0|0
+    822|+|11|10|b|f|f|21|20|20|818|0
+    823|-|11|10|b|f|f|21|20|20|0|0
+    824|*|11|10|b|f|f|21|20|20|820|0
+    825|/|11|10|b|f|f|21|20|20|0|0
+    1093|=|11|10|b|t|t|1082|1082|16|1093|1094
+    1094|<>|11|10|b|f|f|1082|1082|16|1094|1093
+    1095|<|11|10|b|f|f|1082|1082|16|1097|1098
+    1096|<=|11|10|b|f|f|1082|1082|16|1098|1097
+    1097|>|11|10|b|f|f|1082|1082|16|1095|1096
+    1098|>=|11|10|b|f|f|1082|1082|16|1096|1095
+    1099|-|11|10|b|f|f|1082|1082|23|0|0
+    1100|+|11|10|b|f|f|1082|23|1082|2555|0
+    1101|-|11|10|b|f|f|1082|23|1082|0|0
+    1116|+|11|10|b|f|f|700|701|701|1126|0
+    1117|-|11|10|b|f|f|700|701|701|0|0
+    1118|/|11|10|b|f|f|700|701|701|0|0
+    1119|*|11|10|b|f|f|700|701|701|1129|0
+    1120|=|11|10|b|t|t|700|701|16|1130|1121
+    1121|<>|11|10|b|f|f|700|701|16|1131|1120
+    1122|<|11|10|b|f|f|700|701|16|1133|1125
+    1123|>|11|10|b|f|f|700|701|16|1132|1124
+    1124|<=|11|10|b|f|f|700|701|16|1135|1123
+    1125|>=|11|10|b|f|f|700|701|16|1134|1122
+    1126|+|11|10|b|f|f|701|700|701|1116|0
+    1127|-|11|10|b|f|f|701|700|701|0|0
+    1128|/|11|10|b|f|f|701|700|701|0|0
+    1129|*|11|10|b|f|f|701|700|701|1119|0
+    1130|=|11|10|b|t|t|701|700|16|1120|1131
+    1131|<>|11|10|b|f|f|701|700|16|1121|1130
+    1132|<|11|10|b|f|f|701|700|16|1123|1135
+    1133|>|11|10|b|f|f|701|700|16|1122|1134
+    1134|<=|11|10|b|f|f|701|700|16|1125|1133
+    1135|>=|11|10|b|f|f|701|700|16|1124|1132
+    1228|~*|11|10|b|f|f|25|25|16|0|1229
+    1229|!~*|11|10|b|f|f|25|25|16|0|1228
+    1320|=|11|10|b|t|t|1184|1184|16|1320|1321
+    1321|<>|11|10|b|f|f|1184|1184|16|1321|1320
+    1322|<|11|10|b|f|f|1184|1184|16|1324|1325
+    1323|<=|11|10|b|f|f|1184|1184|16|1325|1324
+    1324|>|11|10|b|f|f|1184|1184|16|1322|1323
+    1325|>=|11|10|b|f|f|1184|1184|16|1323|1322
+    1694|<=|11|10|b|f|f|16|16|16|1695|59
+    1695|>=|11|10|b|f|f|16|16|16|1694|58
+    1751|-|11|10|l|f|f|0|1700|1700|0|0
+    1752|=|11|10|b|t|t|1700|1700|16|1752|1753
+    1753|<>|11|10|b|f|f|1700|1700|16|1753|1752
+    1754|<|11|10|b|f|f|1700|1700|16|1756|1757
+    1755|<=|11|10|b|f|f|1700|1700|16|1757|1756
+    1756|>|11|10|b|f|f|1700|1700|16|1754|1755
+    1757|>=|11|10|b|f|f|1700|1700|16|1755|1754
+    1758|+|11|10|b|f|f|1700|1700|1700|1758|0
+    1759|-|11|10|b|f|f|1700|1700|1700|0|0
+    1760|*|11|10|b|f|f|1700|1700|1700|1760|0
+    1761|/|11|10|b|f|f|1700|1700|1700|0|0
+    1762|%|11|10|b|f|f|1700|1700|1700|0|0
+    1862|=|11|10|b|t|t|21|20|16|1868|1863
+    1863|<>|11|10|b|f|f|21|20|16|1869|1862
+    1864|<|11|10|b|f|f|21|20|16|1871|1867
+    1865|>|11|10|b|f|f|21|20|16|1870|1866
+    1866|<=|11|10|b|f|f|21|20|16|1873|1865
+    1867|>=|11|10|b|f|f|21|20|16|1872|1864
+    1868|=|11|10|b|t|t|20|21|16|1862|1869
+    1869|<>|11|10|b|f|f|20|21|16|1863|1868
+    1870|<|11|10|b|f|f|20|21|16|1865|1873
+    1871|>|11|10|b|f|f|20|21|16|1864|1872
+    1872|<=|11|10|b|f|f|20|21|16|1867|1871
+    1873|>=|11|10|b|f|f|20|21|16|1866|1870
+    1874|&|11|10|b|f|f|21|21|21|1874|0
+    1875|||11|10|b|f|f|21|21|21|1875|0
+    1877|~|11|10|l|f|f|0|21|21|0|0
+    1878|<<|11|10|b|f|f|21|23|21|0|0
+    1879|>>|11|10|b|f|f|21|23|21|0|0
+    1880|&|11|10|b|f|f|23|23|23|1880|0
+    1881|||11|10|b|f|f|23|23|23|1881|0
+    1883|~|11|10|l|f|f|0|23|23|0|0
+    1884|<<|11|10|b|f|f|23|23|23|0|0
+    1885|>>|11|10|b|f|f|23|23|23|0|0
+    1886|&|11|10|b|f|f|20|20|20|1886|0
+    1887|||11|10|b|f|f|20|20|20|1887|0
+    1889|~|11|10|l|f|f|0|20|20|0|0
+    1890|<<|11|10|b|f|f|20|23|20|0|0
+    1891|>>|11|10|b|f|f|20|23|20|0|0
+    1916|+|11|10|l|f|f|0|20|20|0|0
+    1917|+|11|10|l|f|f|0|21|21|0|0
+    1918|+|11|10|l|f|f|0|23|23|0|0
+    1919|+|11|10|l|f|f|0|700|700|0|0
+    1920|+|11|10|l|f|f|0|701|701|0|0
+    1921|+|11|10|l|f|f|0|1700|1700|0|0
+    2060|=|11|10|b|t|t|1114|1114|16|2060|2061
+    2061|<>|11|10|b|f|f|1114|1114|16|2061|2060
+    2062|<|11|10|b|f|f|1114|1114|16|2064|2065
+    2063|<=|11|10|b|f|f|1114|1114|16|2065|2064
+    2064|>|11|10|b|f|f|1114|1114|16|2062|2063
+    2065|>=|11|10|b|f|f|1114|1114|16|2063|2062
+    2555|+|11|10|b|f|f|23|1082|1082|1100|0
+    2972|=|11|10|b|t|t|2950|2950|16|2972|2973
+    2973|<>|11|10|b|f|f|2950|2950|16|2973|2972
+    2974|<|11|10|b|f|f|2950|2950|16|2975|2977
+    2975|>|11|10|b|f|f|2950|2950|16|2974|2976
+    2976|<=|11|10|b|f|f|2950|2950|16|2977|2975
+    2977|>=|11|10|b|f|f|2950|2950|16|2976|2974
+}
+
+test pg-operator-lists-the-comparisons-of-oid {
+    SELECT oid, oprname, oprkind, oprcanmerge, oprcanhash, oprleft, oprright,
+           oprresult, oprcom, oprnegate
+    FROM pg_operator
+    WHERE oprleft = 26 OR oprright = 26
+    ORDER BY oid;
+}
+expect {
+    607|=|b|t|t|26|26|16|607|608
+    608|<>|b|f|f|26|26|16|608|607
+    609|<|b|f|f|26|26|16|610|612
+    610|>|b|f|f|26|26|16|609|611
+    611|<=|b|f|f|26|26|16|612|610
+    612|>=|b|f|f|26|26|16|611|609
+}
+
+test pg-operator-joins-pg-type-on-the-operand-types {
+    SET search_path TO '';
+    SELECT o.tableoid, o.oprname, l.typname, r.typname, t.typname
+    FROM pg_catalog.pg_operator o
+    JOIN pg_catalog.pg_type l ON l.oid = o.oprleft
+    JOIN pg_catalog.pg_type r ON r.oid = o.oprright
+    JOIN pg_catalog.pg_type t ON t.oid = o.oprresult
+    WHERE l.typname = 'date' AND r.typname = 'int4'
+    ORDER BY o.oid;
+}
+expect {
+    2617|+|date|int4|date
+    2617|-|date|int4|date
+}
+
+test pg-operator-prefix-operators-have-no-left-type {
+    SELECT oprname, oprkind, oprleft, oprright, oprresult
+    FROM pg_operator
+    WHERE oprright = 1700 AND oprkind = 'l' AND oprname IN ('+', '-')
+    ORDER BY oid;
+}
+expect {
+    -|l|0|1700|1700
+    +|l|0|1700|1700
+}
+
+# tursopg lists only the operators of the test above.
+@compat-gap "syntax:catalog"
+test pg-operator-lists-every-operator {
+    SELECT count(*) FROM pg_operator;
+}
+expect {
+    799
+}
+expect @tursopg {
+    402
+}
+
+# pg_proc of tursopg does not have the functions of PostgreSQL under their
+# oids, so an operator names no function.
+@compat-gap "syntax:catalog"
+test pg-operator-names-the-function-of-an-operator {
+    SELECT oprcode::oid, oprrest::oid, oprjoin::oid FROM pg_operator WHERE oid = 96;
+}
+expect {
+    65|101|105
+}
+expect @tursopg {
+    0|0|0
+}
+
 test pg-object-operator-is-read-only {
     CREATE ROLE reader_of_object_operator_is_read_only_role;
     SET ROLE reader_of_object_operator_is_read_only_role;
@@ -425,6 +819,93 @@ test pg-object-operator-is-read-only {
 expect error {permission denied for table pg_operator}
 @sqlstate 42501
 expect @tursopg error {cannot delete from pg_catalog table "pg_operator"}
+
+# pg_proc has the row of PostgreSQL for cardinality.
+test pg-proc-lists-cardinality {
+    SELECT oid, proname, pronamespace, proowner, prolang, procost::int, prorows::int, provariadic,
+           prokind, prosecdef, proleakproof, proisstrict, proretset, provolatile, proparallel,
+           pronargs, pronargdefaults, prorettype, proargtypes::text
+    FROM pg_proc
+    WHERE proname = 'cardinality';
+}
+expect {
+    3179|cardinality|11|10|12|1|0|0|f|f|f|t|f|i|s|1|0|23|2277
+}
+
+# pg_proc has the rows of PostgreSQL for the functions of the frontend: the
+# aggregates count, sum, avg, min, max, stddev and string_agg over the number,
+# text, bytea, date and timestamp types, and a few scalar functions.
+test pg-proc-lists-the-functions-of-the-frontend {
+    SELECT oid, proname, pronamespace, proowner, prolang, procost::int, prorows::int, provariadic,
+           prokind, prosecdef, proleakproof, proisstrict, proretset, provolatile, proparallel,
+           pronargs, pronargdefaults, prorettype, proargtypes::text
+    FROM pg_proc
+    WHERE proname IN ('abs', 'avg', 'count', 'format_type', 'max', 'min', 'now', 'pg_get_constraintdef',
+                      'pg_is_in_recovery', 'quote_ident', 'stddev', 'string_agg', 'sum')
+      AND proargtypes::text IN ('', '17', '17 17', '20', '21', '23', '25', '25 25', '26', '26 16',
+                                '26 23', '700', '701', '1082', '1114', '1184', '1700', '2276')
+    ORDER BY oid;
+}
+expect {
+    1081|format_type|11|10|12|1|0|0|f|f|f|f|f|s|s|2|0|25|26 23
+    1282|quote_ident|11|10|12|1|0|0|f|f|f|t|f|i|s|1|0|25|25
+    1299|now|11|10|12|1|0|0|f|f|f|t|f|s|s|0|0|1184|
+    1387|pg_get_constraintdef|11|10|12|1|0|0|f|f|f|t|f|s|s|1|0|25|26
+    1394|abs|11|10|12|1|0|0|f|f|f|t|f|i|s|1|0|700|700
+    1395|abs|11|10|12|1|0|0|f|f|f|t|f|i|s|1|0|701|701
+    1396|abs|11|10|12|1|0|0|f|f|f|t|f|i|s|1|0|20|20
+    1397|abs|11|10|12|1|0|0|f|f|f|t|f|i|s|1|0|23|23
+    1398|abs|11|10|12|1|0|0|f|f|f|t|f|i|s|1|0|21|21
+    1705|abs|11|10|12|1|0|0|f|f|f|t|f|i|s|1|0|1700|1700
+    2100|avg|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|1700|20
+    2101|avg|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|1700|23
+    2102|avg|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|1700|21
+    2103|avg|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|1700|1700
+    2104|avg|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|701|700
+    2105|avg|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|701|701
+    2107|sum|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|1700|20
+    2108|sum|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|20|23
+    2109|sum|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|20|21
+    2110|sum|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|700|700
+    2111|sum|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|701|701
+    2114|sum|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|1700|1700
+    2115|max|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|20|20
+    2116|max|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|23|23
+    2117|max|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|21|21
+    2118|max|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|26|26
+    2119|max|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|700|700
+    2120|max|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|701|701
+    2122|max|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|1082|1082
+    2126|max|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|1114|1114
+    2127|max|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|1184|1184
+    2129|max|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|25|25
+    2130|max|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|1700|1700
+    2131|min|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|20|20
+    2132|min|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|23|23
+    2133|min|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|21|21
+    2134|min|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|26|26
+    2135|min|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|700|700
+    2136|min|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|701|701
+    2138|min|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|1082|1082
+    2142|min|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|1114|1114
+    2143|min|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|1184|1184
+    2145|min|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|25|25
+    2146|min|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|1700|1700
+    2147|count|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|20|2276
+    2154|stddev|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|1700|20
+    2155|stddev|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|1700|23
+    2156|stddev|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|1700|21
+    2157|stddev|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|701|700
+    2158|stddev|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|701|701
+    2159|stddev|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|1700|1700
+    2508|pg_get_constraintdef|11|10|12|1|0|0|f|f|f|t|f|s|s|2|0|25|26 16
+    2803|count|11|10|12|1|0|0|a|f|f|f|f|i|s|0|0|20|
+    3538|string_agg|11|10|12|1|0|0|a|f|f|f|f|i|s|2|0|25|25 25
+    3545|string_agg|11|10|12|1|0|0|a|f|f|f|f|i|s|2|0|17|17 17
+    3810|pg_is_in_recovery|11|10|12|1|0|0|f|f|f|t|f|v|s|0|0|16|
+    6395|max|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|17|17
+    6396|min|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|17|17
+}
 
 test pg-object-opclass-is-read-only {
     CREATE ROLE reader_of_object_opclass_is_read_only_role;
@@ -800,6 +1281,96 @@ expect {
     _int4|1007|23
     _text|1009|25
 }
+
+# The pg_type rows of the built-in types of tursopg and of their arrays have
+# the values of PostgreSQL 18.
+test pg-type-rows-of-built-in-types {
+    SELECT oid, typname, typtype, typcategory, typispreferred, typlen, typbyval, typalign, typstorage,
+        typarray, typdelim, typelem
+    FROM pg_type
+    WHERE typnamespace = 11 AND ltrim(typname, '_') IN (
+        'bool', 'bytea', 'int8', 'int2', 'int4', 'text', 'oid', 'json', 'cidr', 'float4',
+        'float8', 'macaddr8', 'macaddr', 'inet', 'varchar', 'numeric', 'uuid', 'jsonb'
+    )
+    ORDER BY oid;
+}
+expect {
+    16|bool|b|B|t|1|t|c|p|1000|,|0
+    17|bytea|b|U|f|-1|f|i|x|1001|,|0
+    20|int8|b|N|f|8|t|d|p|1016|,|0
+    21|int2|b|N|f|2|t|s|p|1005|,|0
+    23|int4|b|N|f|4|t|i|p|1007|,|0
+    25|text|b|S|t|-1|f|i|x|1009|,|0
+    26|oid|b|N|t|4|t|i|p|1028|,|0
+    114|json|b|U|f|-1|f|i|x|199|,|0
+    199|_json|b|A|f|-1|f|i|x|0|,|114
+    650|cidr|b|I|f|-1|f|i|m|651|,|0
+    651|_cidr|b|A|f|-1|f|i|x|0|,|650
+    700|float4|b|N|f|4|t|i|p|1021|,|0
+    701|float8|b|N|t|8|t|d|p|1022|,|0
+    774|macaddr8|b|U|f|8|f|i|p|775|,|0
+    775|_macaddr8|b|A|f|-1|f|i|x|0|,|774
+    829|macaddr|b|U|f|6|f|i|p|1040|,|0
+    869|inet|b|I|t|-1|f|i|m|1041|,|0
+    1000|_bool|b|A|f|-1|f|i|x|0|,|16
+    1001|_bytea|b|A|f|-1|f|i|x|0|,|17
+    1005|_int2|b|A|f|-1|f|i|x|0|,|21
+    1007|_int4|b|A|f|-1|f|i|x|0|,|23
+    1009|_text|b|A|f|-1|f|i|x|0|,|25
+    1015|_varchar|b|A|f|-1|f|i|x|0|,|1043
+    1016|_int8|b|A|f|-1|f|d|x|0|,|20
+    1021|_float4|b|A|f|-1|f|i|x|0|,|700
+    1022|_float8|b|A|f|-1|f|d|x|0|,|701
+    1028|_oid|b|A|f|-1|f|i|x|0|,|26
+    1040|_macaddr|b|A|f|-1|f|i|x|0|,|829
+    1041|_inet|b|A|f|-1|f|i|x|0|,|869
+    1043|varchar|b|S|f|-1|f|i|x|1015|,|0
+    1231|_numeric|b|A|f|-1|f|i|x|0|,|1700
+    1700|numeric|b|N|f|-1|f|i|m|1231|,|0
+    2950|uuid|b|U|f|16|f|c|p|2951|,|0
+    2951|_uuid|b|A|f|-1|f|i|x|0|,|2950
+    3802|jsonb|b|U|f|-1|f|i|x|3807|,|0
+    3807|_jsonb|b|A|f|-1|f|i|x|0|,|3802
+}
+
+# tursopg has date, timestamp and timestamptz but not their arrays, so the
+# three types have no array row and their typarray is 0.
+@compat-gap "type:arrays of date, timestamp and timestamptz"
+test pg-type-rows-of-date-and-timestamp-types {
+    SELECT oid, typname, typtype, typcategory, typispreferred, typlen, typbyval, typalign, typstorage,
+        typarray, typdelim, typelem
+    FROM pg_type
+    WHERE typnamespace = 11 AND ltrim(typname, '_') IN ('date', 'timestamp', 'timestamptz')
+    ORDER BY oid;
+}
+expect {
+    1082|date|b|D|f|4|t|i|p|1182|,|0
+    1114|timestamp|b|D|f|8|t|d|p|1115|,|0
+    1115|_timestamp|b|A|f|-1|f|d|x|0|,|1114
+    1182|_date|b|A|f|-1|f|i|x|0|,|1082
+    1184|timestamptz|b|D|t|8|t|d|p|1185|,|0
+    1185|_timestamptz|b|A|f|-1|f|d|x|0|,|1184
+}
+expect @tursopg {
+    1082|date|b|D|f|4|t|i|p|0|,|0
+    1114|timestamp|b|D|f|8|t|d|p|0|,|0
+    1184|timestamptz|b|D|t|8|t|d|p|0|,|0
+}
+
+# A type that tursopg does not support has no row, so pg_type says which
+# types tursopg has.
+@compat-gap "type:pg_type rows of types tursopg does not support"
+test pg-type-has-no-row-for-a-type-tursopg-does-not-support {
+    SELECT count(*) FROM pg_type
+    WHERE typname IN ('_time', 'timetz', 'point', 'box', 'xml', 'money', 'tsvector', 'jsonpath');
+}
+expect {
+    8
+}
+expect @tursopg {
+    0
+}
+
 
 test pg-indexes-lists-index-definitions {
     CREATE TABLE items (id INT, name TEXT, price INT);
@@ -1243,12 +1814,6 @@ expect {
     1
 }
 
-expect @tursopg {
-    items|items_pkey|1|1|i|PRIMARY KEY (id)|CREATE UNIQUE INDEX __turso_internal_pk_index_items ON public.items USING btree (id)
-    1
-    1
-}
-
 test pg-primary-key-with-other-unique-constraint {
     CREATE TABLE keys (a TEXT UNIQUE, b TEXT, c TEXT, PRIMARY KEY (b, c));
     SELECT c.contype, i.indkey, CASE WHEN i.indisprimary THEN 1 ELSE 0 END,
@@ -1273,11 +1838,6 @@ test pg-primary-key-named-and-quoted {
 expect {
     custom key|2|PRIMARY KEY ("key column")|CREATE UNIQUE INDEX "custom key" ON public."quoted table" USING btree ("key column")
     custom key|CREATE UNIQUE INDEX "custom key" ON public."quoted table" USING btree ("key column")
-}
-
-expect @tursopg {
-    custom key|2|PRIMARY KEY ("key column")|CREATE UNIQUE INDEX "__turso_internal_pk_index_quoted table" ON public."quoted table" USING btree ("key column")
-    __turso_internal_pk_index_quoted table|CREATE UNIQUE INDEX "__turso_internal_pk_index_quoted table" ON public."quoted table" USING btree ("key column")
 }
 
 test pg-primary-key-after-identical-unique {
@@ -1314,11 +1874,6 @@ expect {
     t_pkey3|t_pkey3|CREATE UNIQUE INDEX t_pkey3 ON public.t USING btree (id)
     1
     t_pkey3|t_pkey3
-}
-expect @tursopg {
-    t_pkey|__turso_internal_pk_index_t|CREATE UNIQUE INDEX __turso_internal_pk_index_t ON public.t USING btree (id)
-    1
-    t_pkey|__turso_internal_pk_index_t
 }
 
 test pg-attribute-not-null-dump {
@@ -1379,6 +1934,517 @@ test pg-description-public-schema-default {
 }
 expect {
     2200|2615|0|standard public schema
+}
+
+test pg-description-has-the-builtin-comments-of-postgresql {
+    SELECT description FROM pg_description
+    WHERE objoid = 23 AND classoid = 1247 AND objsubid = 0;
+    SELECT description FROM pg_description
+    WHERE objoid = 11 AND classoid = 2615 AND objsubid = 0;
+    SELECT obj_description(11, 'pg_namespace');
+}
+expect {
+    -2 billion to 2 billion integer, 4-byte storage
+    system catalog schema
+    system catalog schema
+}
+
+test pg-description-has-builtin-and-user-comments-together {
+    CREATE TABLE described (a int, b int);
+    COMMENT ON TABLE described IS 'a table of mine';
+    COMMENT ON COLUMN described.b IS 'a column of mine';
+    SELECT d.objsubid, d.description FROM pg_description d
+    WHERE (d.objoid = 11 AND d.classoid = 2615)
+       OR (d.objoid = (SELECT oid FROM pg_class WHERE relname = 'described')
+           AND d.classoid = 1259)
+    ORDER BY d.objoid, d.objsubid;
+}
+expect {
+    0|system catalog schema
+    0|a table of mine
+    2|a column of mine
+}
+
+test pg-description-finds-a-user-comment-by-its-key {
+    CREATE TABLE keyed (a int, b int);
+    COMMENT ON COLUMN keyed.a IS 'first column';
+    COMMENT ON COLUMN keyed.b IS 'second column';
+    SELECT description FROM pg_description
+    WHERE objoid = (SELECT oid FROM pg_class WHERE relname = 'keyed')
+      AND classoid = 1259 AND objsubid = 2;
+}
+expect {
+    second column
+}
+
+test pg-description-joins-tables-to-their-comments {
+    CREATE TABLE joined_a (x int);
+    CREATE TABLE joined_b (x int);
+    CREATE TABLE joined_c (x int);
+    COMMENT ON TABLE joined_a IS 'first';
+    COMMENT ON TABLE joined_c IS 'third';
+    SELECT c.relname, d.description
+    FROM pg_class c
+    JOIN pg_description d ON d.objoid = c.oid AND d.classoid = 1259 AND d.objsubid = 0
+    WHERE c.relname IN ('joined_a', 'joined_b', 'joined_c')
+    ORDER BY c.relname;
+}
+expect {
+    joined_a|first
+    joined_c|third
+}
+
+@skip-if postgres "PostgreSQL replaces the built-in comment of the schema public"
+test comment-on-the-public-schema-is-refused {
+    COMMENT ON SCHEMA public IS 'mine';
+}
+@sqlstate 0A000
+expect error {COMMENT ON a built-in object is not supported}
+
+@skip-if postgres "PostgreSQL removes the built-in comment of the schema public"
+test comment-on-the-public-schema-is-null-is-refused {
+    COMMENT ON SCHEMA public IS NULL;
+}
+@sqlstate 0A000
+expect error {COMMENT ON a built-in object is not supported}
+
+test obj-description-reads-the-comment-of-the-public-schema {
+    SELECT obj_description(oid, 'pg_namespace'), obj_description(oid, 'pg_class')
+    FROM pg_namespace WHERE nspname = 'public';
+}
+expect {
+    standard public schema|
+}
+
+test obj-description-of-a-subquery-with-an-aggregate {
+    SELECT obj_description((SELECT max(oid) FROM pg_namespace WHERE nspname = 'public'), 'pg_namespace');
+}
+expect {
+    standard public schema
+}
+
+@skip-if postgres "PostgreSQL looks up the comment of an aggregate"
+test obj-description-of-an-aggregate-is-not-supported {
+    SELECT obj_description(max(oid), 'pg_namespace') FROM pg_namespace WHERE nspname = 'public';
+}
+@sqlstate 0A000
+expect error {
+    obj_description of an aggregate or window function is not supported
+}
+
+@skip-if postgres "PostgreSQL looks up the comment of a window function"
+test col-description-of-a-window-function-is-not-supported {
+    SELECT col_description(oid, row_number() OVER ()) FROM pg_namespace WHERE nspname = 'public';
+}
+@sqlstate 0A000
+expect error {
+    col_description of an aggregate or window function is not supported
+}
+
+@skip-if postgres "PostgreSQL accepts obj_description in a column default"
+test obj-description-in-a-column-default-is-not-supported {
+    CREATE TABLE description_default (x int, y text DEFAULT obj_description(1, 'pg_class'));
+}
+@sqlstate 0A000
+expect error {
+    obj_description in a table definition is not supported
+}
+
+@skip-if postgres "PostgreSQL accepts col_description in a CHECK constraint"
+test col-description-in-a-check-constraint-is-not-supported {
+    CREATE TABLE description_check (x int, CHECK (col_description(x, 1) IS NULL));
+}
+@sqlstate 0A000
+expect error {
+    col_description in a table definition is not supported
+}
+
+@skip-if postgres "PostgreSQL accepts obj_description in the default of an added column"
+test obj-description-in-the-default-of-an-added-column-is-not-supported {
+    CREATE TABLE description_added (x int);
+    ALTER TABLE description_added ADD COLUMN y text DEFAULT obj_description(1, 'pg_class');
+}
+@sqlstate 0A000
+expect error {
+    obj_description in a table definition is not supported
+}
+
+@skip-if postgres "PostgreSQL refuses it as not immutable"
+test obj-description-in-an-index-is-not-supported {
+    CREATE TABLE description_indexed (x int);
+    CREATE INDEX description_index ON description_indexed ((obj_description(x, 'pg_class')));
+}
+@sqlstate 0A000
+expect error {
+    obj_description in an index is not supported
+}
+
+test obj-description-in-create-table-as {
+    CREATE TABLE description_copy AS
+        SELECT obj_description(oid, 'pg_namespace') AS d FROM pg_namespace WHERE nspname = 'public';
+    SELECT d FROM description_copy;
+}
+expect {
+    standard public schema
+}
+
+test comment-on-table-is-stored-and-replaced {
+    CREATE TABLE commented_table (a int);
+    COMMENT ON TABLE commented_table IS 'first';
+    SELECT obj_description(c.oid, 'pg_class'), obj_description(c.oid)
+    FROM pg_class c WHERE c.relname = 'commented_table';
+    COMMENT ON TABLE commented_table IS 'it''s the second';
+    SELECT obj_description(oid, 'pg_class') FROM pg_class WHERE relname = 'commented_table';
+    SELECT count(*) FROM pg_description d JOIN pg_class c ON c.oid = d.objoid
+    WHERE c.relname = 'commented_table' AND d.classoid = 1259;
+}
+expect {
+    first|first
+    it's the second
+    1
+}
+
+test comment-on-table-is-removed-by-null-and-by-empty-text {
+    CREATE TABLE uncommented_table (a int);
+    CREATE TABLE emptied_table (a int);
+    COMMENT ON TABLE uncommented_table IS 'x';
+    COMMENT ON TABLE emptied_table IS 'x';
+    COMMENT ON TABLE uncommented_table IS NULL;
+    COMMENT ON TABLE emptied_table IS '';
+    SELECT relname, coalesce(obj_description(oid, 'pg_class'), 'no comment') FROM pg_class
+    WHERE relname IN ('uncommented_table', 'emptied_table') ORDER BY relname;
+    SELECT count(*) FROM pg_description d JOIN pg_class c ON c.oid = d.objoid
+    WHERE c.relname IN ('uncommented_table', 'emptied_table');
+}
+expect {
+    emptied_table|no comment
+    uncommented_table|no comment
+    0
+}
+
+test comment-on-column-is-read-by-col-description {
+    CREATE TABLE commented_columns (a int, b int, c int);
+    COMMENT ON COLUMN commented_columns.a IS 'the a';
+    COMMENT ON COLUMN public.commented_columns.c IS 'the c';
+    SELECT a.attname, col_description(a.attrelid, a.attnum)
+    FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+    WHERE c.relname = 'commented_columns' AND a.attnum > 0 ORDER BY a.attnum;
+    SELECT obj_description(oid, 'pg_class') FROM pg_class WHERE relname = 'commented_columns';
+}
+expect {
+    a|the a
+    b|
+    c|the c
+    
+}
+
+test comment-on-index-is-stored {
+    CREATE TABLE commented_indexed (a int);
+    CREATE INDEX commented_index ON commented_indexed (a);
+    COMMENT ON INDEX commented_index IS 'an index';
+    SELECT relname, obj_description(oid, 'pg_class') FROM pg_class
+    WHERE relname IN ('commented_indexed', 'commented_index') ORDER BY relname;
+}
+expect {
+    commented_index|an index
+    commented_indexed|
+}
+
+test comment-on-sequence-is-stored {
+    CREATE SEQUENCE commented_sequence;
+    COMMENT ON SEQUENCE commented_sequence IS 'a sequence';
+    SELECT obj_description(oid, 'pg_class') FROM pg_class WHERE relname = 'commented_sequence';
+}
+expect {
+    a sequence
+}
+
+test comment-on-schema-is-stored {
+    CREATE SCHEMA commented_schema;
+    COMMENT ON SCHEMA commented_schema IS 'a schema';
+    SELECT obj_description(oid, 'pg_namespace') FROM pg_namespace
+    WHERE nspname = 'commented_schema';
+}
+expect {
+    a schema
+}
+
+test comment-on-quoted-names-with-capital-letters {
+    CREATE SCHEMA "CommentUp";
+    CREATE TABLE "CommentUp"."MixT" ("ColA" int, b int);
+    COMMENT ON SCHEMA "CommentUp" IS 'mixed schema';
+    COMMENT ON TABLE "CommentUp"."MixT" IS 'mixed table';
+    COMMENT ON COLUMN "CommentUp"."MixT"."ColA" IS 'mixed column';
+    SELECT objsubid, description FROM pg_description
+    WHERE description LIKE 'mixed %' ORDER BY description;
+}
+expect {
+    1|mixed column
+    0|mixed schema
+    0|mixed table
+}
+
+test comment-on-view-is-stored-and-dropped-with-the-view {
+    CREATE TABLE commented_view_base (a int);
+    CREATE VIEW commented_view AS SELECT a FROM commented_view_base;
+    COMMENT ON VIEW commented_view IS 'a commented view';
+    SELECT objsubid, description FROM pg_description WHERE description = 'a commented view';
+    DROP VIEW commented_view;
+    SELECT count(*) FROM pg_description WHERE description = 'a commented view';
+}
+expect {
+    0|a commented view
+    0
+}
+
+test comment-is-rolled-back-with-its-transaction {
+    CREATE TABLE comment_rolled_back (a int);
+    COMMENT ON TABLE comment_rolled_back IS 'kept';
+    BEGIN;
+    COMMENT ON TABLE comment_rolled_back IS 'undone';
+    COMMENT ON COLUMN comment_rolled_back.a IS 'undone';
+    ROLLBACK;
+    SELECT obj_description(oid, 'pg_class'), col_description(oid, 1) FROM pg_class
+    WHERE relname = 'comment_rolled_back';
+}
+expect {
+    kept|
+}
+
+test dropping-a-relation-deletes-its-comments {
+    CREATE TABLE comment_dropped (a int, b int);
+    CREATE INDEX comment_dropped_index ON comment_dropped (b);
+    CREATE TABLE comment_kept (a int);
+    CREATE SEQUENCE comment_dropped_sequence;
+    COMMENT ON TABLE comment_dropped IS 'table';
+    COMMENT ON COLUMN comment_dropped.a IS 'column';
+    COMMENT ON INDEX comment_dropped_index IS 'index';
+    COMMENT ON SEQUENCE comment_dropped_sequence IS 'sequence';
+    COMMENT ON TABLE comment_kept IS 'kept';
+    DROP TABLE comment_dropped;
+    DROP SEQUENCE comment_dropped_sequence;
+    SELECT description FROM pg_description
+    WHERE description IN ('table', 'column', 'index', 'sequence', 'kept');
+}
+expect {
+    kept
+}
+
+test dropping-a-schema-deletes-its-comment {
+    CREATE SCHEMA comment_dropped_schema;
+    COMMENT ON SCHEMA comment_dropped_schema IS 'dropped schema';
+    DROP SCHEMA comment_dropped_schema;
+    SELECT count(*) FROM pg_description WHERE description = 'dropped schema';
+}
+expect {
+    0
+}
+
+@skip-if postgres "PostgreSQL keeps the number of a column when a column before it is dropped"
+test dropping-a-column-deletes-its-comment-and-keeps-the-others {
+    CREATE TABLE comment_column_dropped (a int, b int, c int);
+    COMMENT ON TABLE comment_column_dropped IS 'the table';
+    COMMENT ON COLUMN comment_column_dropped.a IS 'the a';
+    COMMENT ON COLUMN comment_column_dropped.b IS 'the b';
+    COMMENT ON COLUMN comment_column_dropped.c IS 'the c';
+    ALTER TABLE comment_column_dropped DROP COLUMN b;
+    SELECT a.attname, col_description(a.attrelid, a.attnum)
+    FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+    WHERE c.relname = 'comment_column_dropped' ORDER BY a.attnum;
+    SELECT obj_description(oid, 'pg_class') FROM pg_class
+    WHERE relname = 'comment_column_dropped';
+    SELECT count(*) FROM pg_description WHERE description = 'the b';
+}
+expect {
+    a|the a
+    c|the c
+    the table
+    0
+}
+
+test dropping-a-column-is-rolled-back-with-its-comments {
+    CREATE TABLE comment_drop_undone (a int, b int);
+    COMMENT ON COLUMN comment_drop_undone.a IS 'undone a';
+    COMMENT ON COLUMN comment_drop_undone.b IS 'undone b';
+    BEGIN;
+    ALTER TABLE comment_drop_undone DROP COLUMN a;
+    ROLLBACK;
+    SELECT a.attname, col_description(a.attrelid, a.attnum)
+    FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+    WHERE c.relname = 'comment_drop_undone' AND a.attnum > 0 ORDER BY a.attnum;
+}
+expect {
+    a|undone a
+    b|undone b
+}
+
+test dropping-a-column-of-a-quoted-table-keeps-the-other-comments {
+    CREATE TABLE "MixDrop" ("ColA" int, "ColB" int);
+    COMMENT ON COLUMN "MixDrop"."ColA" IS 'mixdrop a';
+    COMMENT ON COLUMN "MixDrop"."ColB" IS 'mixdrop b';
+    ALTER TABLE "MixDrop" DROP COLUMN "ColA";
+    SELECT a.attname, col_description(a.attrelid, a.attnum)
+    FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+    WHERE c.relname = 'MixDrop' AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum;
+    SELECT count(*) FROM pg_description WHERE description = 'mixdrop a';
+}
+expect {
+    ColB|mixdrop b
+    0
+}
+
+test comment-on-missing-relation-fails {
+    COMMENT ON TABLE comment_no_such_table IS 'x';
+}
+@sqlstate 42P01
+expect error {
+    relation "comment_no_such_table" does not exist
+}
+
+test comment-on-missing-column-fails {
+    CREATE TABLE comment_no_such_column (a int);
+    COMMENT ON COLUMN comment_no_such_column.b IS 'x';
+}
+@sqlstate 42703
+expect error {
+    column "b" of relation "comment_no_such_column" does not exist
+}
+
+test comment-on-missing-schema-fails {
+    COMMENT ON SCHEMA comment_no_such_schema IS 'x';
+}
+@sqlstate 3F000
+expect error {
+    schema "comment_no_such_schema" does not exist
+}
+
+test comment-on-relation-of-another-kind-fails {
+    CREATE TABLE comment_not_an_index (a int);
+    COMMENT ON INDEX comment_not_an_index IS 'x';
+}
+@sqlstate 42809
+expect error {
+    "comment_not_an_index" is not an index
+}
+
+@skip-if postgres "PostgreSQL stores comments on types"
+test comment-on-type-is-not-supported {
+    CREATE TYPE comment_mood AS ENUM ('sad', 'happy');
+    COMMENT ON TYPE comment_mood IS 'x';
+}
+@sqlstate 0A000
+expect error {
+    COMMENT ON TYPE is not supported
+}
+
+@skip-if postgres "PostgreSQL stores comments on constraints"
+test comment-on-constraint-is-not-supported {
+    CREATE TABLE comment_constrained (a int CONSTRAINT comment_check CHECK (a > 0));
+    COMMENT ON CONSTRAINT comment_check ON comment_constrained IS 'x';
+}
+@sqlstate 0A000
+expect error {
+    COMMENT ON CONSTRAINT is not supported
+}
+
+@skip-if postgres "PostgreSQL stores comments on the columns of views"
+test comment-on-view-column-is-not-supported {
+    CREATE TABLE comment_view_base (a int);
+    CREATE VIEW comment_view AS SELECT a FROM comment_view_base;
+    COMMENT ON COLUMN comment_view.a IS 'x';
+}
+@sqlstate 0A000
+expect error {
+    COMMENT ON COLUMN of a view is not supported
+}
+
+@skip-if postgres "a PostgreSQL superuser may comment on a catalog relation"
+test comment-on-catalog-table-is-not-supported {
+    COMMENT ON TABLE pg_class IS 'x';
+}
+@sqlstate 0A000
+expect error {
+    COMMENT ON a system catalog relation is not supported
+}
+
+@skip-if postgres "a PostgreSQL superuser may comment on a catalog relation"
+test comment-on-catalog-view-is-not-supported {
+    COMMENT ON VIEW information_schema.tables IS 'x';
+}
+@sqlstate 0A000
+expect error {
+    COMMENT ON a system catalog relation is not supported
+}
+
+@skip-if postgres "a PostgreSQL superuser may comment on a catalog relation"
+test comment-on-catalog-column-is-not-supported {
+    COMMENT ON COLUMN pg_catalog.pg_class.relname IS 'x';
+}
+@sqlstate 0A000
+expect error {
+    COMMENT ON a system catalog relation is not supported
+}
+
+@compat-gap "syntax:COMMENT ON INDEX of a constraint"
+test comment-on-primary-key-index-is-not-supported {
+    CREATE TABLE comment_keyed (id int PRIMARY KEY, a int UNIQUE);
+    COMMENT ON INDEX comment_keyed_pkey IS 'x';
+}
+expect {}
+@sqlstate 0A000
+expect @tursopg error {
+    COMMENT ON the index of a constraint is not supported
+}
+
+@compat-gap "syntax:COMMENT ON INDEX of a constraint"
+test comment-on-unique-constraint-index-is-not-supported {
+    CREATE TABLE comment_unique (a int UNIQUE, b int, CONSTRAINT comment_named_unique UNIQUE (b));
+    COMMENT ON INDEX comment_named_unique IS 'x';
+}
+expect {}
+@sqlstate 0A000
+expect @tursopg error {
+    COMMENT ON the index of a constraint is not supported
+}
+
+@compat-gap "syntax:COMMENT ON INDEX of a constraint"
+test comment-on-renamed-tables-constraint-index-is-not-supported {
+    CREATE TABLE original (id int PRIMARY KEY);
+    ALTER TABLE original RENAME TO renamed;
+    COMMENT ON INDEX original_pkey IS 'x';
+}
+expect {}
+@sqlstate 0A000
+expect @tursopg error {
+    COMMENT ON the index of a constraint is not supported
+}
+
+@compat-gap "syntax:COMMENT ON INDEX of a constraint"
+test comment-on-numbered-constraint-index-is-not-supported {
+    CREATE TABLE numbered_pkey (id int);
+    CREATE TABLE numbered (id int PRIMARY KEY);
+    COMMENT ON INDEX numbered_pkey1 IS 'x';
+}
+expect {}
+@sqlstate 0A000
+expect @tursopg error {
+    COMMENT ON the index of a constraint is not supported
+}
+
+test comment-on-missing-relation-of-pg-catalog-fails {
+    COMMENT ON TABLE pg_catalog.comment_no_such_relation IS 'x';
+}
+@sqlstate 42P01
+expect error {
+    relation "pg_catalog.comment_no_such_relation" does not exist
+}
+
+@skip-if postgres "a PostgreSQL superuser may write pg_description"
+test pg-description-rejects-writes {
+    INSERT INTO pg_description VALUES (1, 1, 0, 'x');
+}
+@sqlstate 42501
+expect error {
 }
 
 test pg-attribute-default-storage {
@@ -1445,6 +2511,90 @@ expect {
     FOREIGN KEY ("Child Key") REFERENCES public."Parent"("Mixed Key") ON UPDATE CASCADE ON DELETE SET NULL
 }
 
+test pg-get-constraintdef-check-constraints {
+    CREATE TABLE checked (
+        id int, owner text, code varchar(10), price numeric(10, 2), done boolean,
+        CONSTRAINT a_positive CHECK (id > 0),
+        CONSTRAINT b_like CHECK (owner LIKE 'a%'),
+        CONSTRAINT c_text CHECK (code <> 'x'),
+        CONSTRAINT d_in CHECK (id IN (1, 2)),
+        CONSTRAINT e_numeric CHECK (price > 0),
+        CONSTRAINT f_and CHECK (id > 0 AND id < 10),
+        CONSTRAINT g_flag CHECK (done)
+    );
+    SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'c' AND conrelid <> 0 ORDER BY conname;
+}
+expect {
+    CHECK ((id > 0))
+    CHECK ((owner ~~ 'a%'::text))
+    CHECK (((code)::text <> 'x'::text))
+    CHECK ((id = ANY (ARRAY[1, 2])))
+    CHECK ((price > (0)::numeric))
+    CHECK (((id > 0) AND (id < 10)))
+    CHECK (done)
+}
+
+test pg-get-constraintdef-check-constraint-with-lowest-number {
+    CREATE TABLE checked (
+        id int, big bigint,
+        CONSTRAINT a_integer CHECK (id > -2147483648),
+        CONSTRAINT b_bigint CHECK (big > -9223372036854775808)
+    );
+    SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'c' AND conrelid <> 0 ORDER BY conname;
+}
+expect {
+    CHECK ((id > '-2147483648'::integer))
+    CHECK ((big > '-9223372036854775808'::bigint))
+}
+
+# tursopg compiles COLLATE "default" to nothing, as it leaves the collation
+# as it is, so the condition is shown without it.
+@compat-gap "function:pg_get_constraintdef"
+test pg-get-constraintdef-check-constraint-with-collate {
+    CREATE TABLE checked (
+        owner text, code varchar(10),
+        CONSTRAINT a_literal CHECK (owner < 'a' COLLATE "C"),
+        CONSTRAINT b_column CHECK (owner COLLATE "C" > 'b'),
+        CONSTRAINT c_varchar CHECK (code COLLATE "C" <> 'x'),
+        CONSTRAINT d_default CHECK (owner COLLATE "default" <> 'd')
+    );
+    SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'c' AND conrelid <> 0 ORDER BY conname;
+}
+expect {
+    CHECK ((owner < ('a'::text COLLATE "C")))
+    CHECK (((owner COLLATE "C") > 'b'::text))
+    CHECK ((((code)::text COLLATE "C") <> 'x'::text))
+    CHECK (((owner COLLATE "default") <> 'd'::text))
+}
+expect @tursopg {
+    CHECK ((owner < ('a'::text COLLATE "C")))
+    CHECK (((owner COLLATE "C") > 'b'::text))
+    CHECK ((((code)::text COLLATE "C") <> 'x'::text))
+    CHECK ((owner <> 'd'::text))
+}
+
+test pg-attrdef-default-with-collate {
+    CREATE TABLE defaulted (owner text DEFAULT ('x' COLLATE "C"));
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef;
+}
+expect {
+    ('x'::text COLLATE "C")
+}
+
+# tursopg does not print the casts of the || operator and shows the condition
+# as the engine stores it.
+@compat-gap "function:pg_get_constraintdef"
+test pg-get-constraintdef-check-constraint-with-concatenation {
+    CREATE TABLE checked (owner text CHECK (owner || 'x' <> 'ax'));
+    SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'c' AND conrelid <> 0;
+}
+expect {
+    CHECK (((owner || 'x'::text) <> 'ax'::text))
+}
+expect @tursopg {
+    CHECK ((owner || 'x') != 'ax')
+}
+
 test pg-mixed-case-names-in-separate-schemas {
     CREATE SCHEMA other;
     CREATE TABLE public."Mixed Table" ("Mixed Id" INTEGER CONSTRAINT "Inline PK" PRIMARY KEY);
@@ -1491,6 +2641,52 @@ test pg-dump-descending-index-keys {
 }
 expect {
     CREATE INDEX idx ON public.indexed USING btree (first DESC, second, third DESC)
+}
+
+test pg-indexdef-shows-null-order-only-when-not-default {
+    CREATE TABLE t (id int PRIMARY KEY, a int);
+    CREATE INDEX i_default ON t (a);
+    CREATE INDEX i_nulls_first ON t (a NULLS FIRST);
+    CREATE INDEX i_nulls_last ON t (a NULLS LAST);
+    CREATE INDEX i_asc ON t (a ASC);
+    CREATE INDEX i_asc_nulls_first ON t (a ASC NULLS FIRST);
+    CREATE INDEX i_asc_nulls_last ON t (a ASC NULLS LAST);
+    CREATE INDEX i_desc ON t (a DESC);
+    CREATE INDEX i_desc_nulls_first ON t (a DESC NULLS FIRST);
+    CREATE INDEX i_desc_nulls_last ON t (a DESC NULLS LAST);
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_default';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_nulls_first';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_nulls_last';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_asc';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_asc_nulls_first';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_asc_nulls_last';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_desc';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_desc_nulls_first';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_desc_nulls_last';
+}
+expect {
+    CREATE INDEX i_default ON public.t USING btree (a)
+    CREATE INDEX i_nulls_first ON public.t USING btree (a NULLS FIRST)
+    CREATE INDEX i_nulls_last ON public.t USING btree (a)
+    CREATE INDEX i_asc ON public.t USING btree (a)
+    CREATE INDEX i_asc_nulls_first ON public.t USING btree (a NULLS FIRST)
+    CREATE INDEX i_asc_nulls_last ON public.t USING btree (a)
+    CREATE INDEX i_desc ON public.t USING btree (a DESC)
+    CREATE INDEX i_desc_nulls_first ON public.t USING btree (a DESC)
+    CREATE INDEX i_desc_nulls_last ON public.t USING btree (a DESC NULLS LAST)
+}
+
+# tursopg builds the index of a PRIMARY KEY or UNIQUE constraint with NULLs
+# first, where PostgreSQL puts them last. Its definition does not show that
+# yet: it shows no NULL order, as PostgreSQL does.
+test pg-indexdef-of-a-constraint-index-shows-no-null-order {
+    CREATE TABLE t (a int PRIMARY KEY, b int UNIQUE, c int NOT NULL UNIQUE);
+    SELECT substr(indexdef, strpos(indexdef, ' ON ') + 4) FROM pg_indexes WHERE tablename = 't' ORDER BY 1;
+}
+expect {
+    public.t USING btree (a)
+    public.t USING btree (b)
+    public.t USING btree (c)
 }
 
 # A relation's oid is stable: it comes from a stored catalog row, not from
@@ -1629,4 +2825,313 @@ test constraint-oids-are-not-relation-oids {
 }
 expect {
     0
+}
+
+test pg-attribute-identity-columns {
+    CREATE TABLE zz_identity_attrs (
+        a int GENERATED ALWAYS AS IDENTITY,
+        b bigint GENERATED BY DEFAULT AS IDENTITY,
+        c serial,
+        d int
+    );
+    SELECT a.attname, a.attnotnull, a.atthasdef, a.attidentity
+    FROM pg_attribute a
+    JOIN pg_class c ON c.oid = a.attrelid
+    WHERE c.relname = 'zz_identity_attrs' AND a.attnum > 0
+    ORDER BY a.attnum;
+}
+expect {
+    a|t|f|a
+    b|t|f|d
+    c|t|t|
+    d|f|f|
+}
+
+test pg-attrdef-skips-identity-columns {
+    CREATE TABLE zz_identity_defaults (
+        a int GENERATED ALWAYS AS IDENTITY,
+        b bigint GENERATED BY DEFAULT AS IDENTITY,
+        c serial
+    );
+    SELECT d.adnum FROM pg_attrdef d
+    JOIN pg_class c ON c.oid = d.adrelid
+    WHERE c.relname = 'zz_identity_defaults'
+    ORDER BY d.adnum;
+}
+expect {
+    3
+}
+
+test pg-depend-identity-sequence-belongs-to-its-column {
+    CREATE TABLE zz_identity_depend (
+        a int GENERATED ALWAYS AS IDENTITY,
+        b text,
+        c bigint GENERATED BY DEFAULT AS IDENTITY
+    );
+    SELECT s.relname, d.refobjsubid, d.deptype
+    FROM pg_depend d
+    JOIN pg_class s ON s.oid = d.objid
+    JOIN pg_class t ON t.oid = d.refobjid
+    WHERE d.deptype = 'i' AND s.relkind = 'S' AND t.relname = 'zz_identity_depend'
+    ORDER BY d.refobjsubid;
+}
+expect {
+    zz_identity_depend_a_seq|1|i
+    zz_identity_depend_c_seq|3|i
+}
+
+test pg-depend-identity-sequence-survives-add-column {
+    CREATE TABLE zz_identity_depend_alter (a int GENERATED ALWAYS AS IDENTITY, b text);
+    ALTER TABLE zz_identity_depend_alter ADD COLUMN f int;
+    SELECT s.relname, d.refobjsubid, d.deptype
+    FROM pg_depend d
+    JOIN pg_class s ON s.oid = d.objid
+    JOIN pg_class t ON t.oid = d.refobjid
+    WHERE d.deptype = 'i' AND s.relkind = 'S' AND t.relname = 'zz_identity_depend_alter'
+    ORDER BY d.refobjsubid;
+}
+expect {
+    zz_identity_depend_alter_a_seq|1|i
+}
+
+test pg-depend-serial-and-owned-sequences-depend-automatically {
+    CREATE TABLE zz_serial_depend (a serial, b text, c bigserial);
+    CREATE SEQUENCE zz_serial_depend_owned_seq;
+    ALTER SEQUENCE zz_serial_depend_owned_seq OWNED BY zz_serial_depend.b;
+    SELECT s.relname, d.refobjsubid, d.deptype
+    FROM pg_depend d
+    JOIN pg_class s ON s.oid = d.objid
+    JOIN pg_class t ON t.oid = d.refobjid
+    WHERE d.deptype IN ('a', 'i') AND s.relkind = 'S' AND t.relname = 'zz_serial_depend'
+    ORDER BY d.refobjsubid;
+}
+expect {
+    zz_serial_depend_a_seq|1|a
+    zz_serial_depend_owned_seq|2|a
+    zz_serial_depend_c_seq|3|a
+}
+
+test pg-description-rejects-ddl {
+    DROP TABLE pg_description;
+}
+@sqlstate 42501
+expect error {
+    permission denied: "pg_description" is a system catalog
+}
+
+test system-catalog-rejects-policies {
+    CREATE POLICY p ON pg_description USING (true);
+}
+@sqlstate 42501
+expect error {
+    permission denied: "pg_description" is a system catalog
+}
+
+test pg-depend-has-the-relations-that-a-view-reads {
+    CREATE TABLE dep_base (a int);
+    CREATE TABLE dep_other (a int);
+    CREATE TABLE dep_unread (a int);
+    CREATE VIEW dep_inner AS SELECT a FROM dep_base;
+    CREATE VIEW dep_outer AS
+        SELECT a FROM dep_inner WHERE EXISTS (SELECT 1 FROM dep_other);
+    SELECT DISTINCT t.relname, d.deptype
+    FROM pg_depend d JOIN pg_class t ON t.oid = d.refobjid
+    WHERE d.classid = 2618 AND d.refclassid = 1259
+      AND t.relname IN ('dep_base', 'dep_other', 'dep_unread')
+    ORDER BY 1;
+}
+expect {
+    dep_base|n
+    dep_other|n
+}
+
+test pg-table-is-visible-missing-oid {
+    SELECT pg_table_is_visible(0), pg_table_is_visible(NULL);
+}
+expect {
+    |
+}
+
+test pg-table-is-visible-search-path {
+    CREATE SCHEMA visible_first;
+    CREATE SCHEMA visible_second;
+    CREATE TABLE visible_first.same_name (x int);
+    CREATE VIEW visible_second.same_name AS SELECT 1 AS x;
+    CREATE VIEW visible_second.other_name AS SELECT 2 AS x;
+    SET search_path = missing_schema, visible_first, visible_second;
+    SELECT n.nspname, c.relname, pg_table_is_visible(c.oid)
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname IN ('visible_first', 'visible_second')
+    ORDER BY 1, 2;
+    SET search_path = visible_second;
+    SELECT n.nspname, c.relname, pg_table_is_visible(c.oid)
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname IN ('visible_first', 'visible_second')
+    ORDER BY 1, 2;
+}
+expect {
+    visible_first|same_name|t
+    visible_second|other_name|t
+    visible_second|same_name|f
+    visible_first|same_name|f
+    visible_second|other_name|t
+    visible_second|same_name|t
+}
+
+test pg-table-is-visible-catalog-search-path {
+    CREATE VIEW public.pg_class AS SELECT 1 AS x;
+    SELECT n.nspname, pg_table_is_visible(c.oid)
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relname = 'pg_class' ORDER BY 1;
+    SET search_path = public, pg_catalog;
+    SELECT n.nspname, pg_table_is_visible(c.oid)
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relname = 'pg_class' ORDER BY 1;
+    SET search_path = '';
+    SELECT n.nspname, pg_table_is_visible(c.oid)
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relname = 'pg_class' ORDER BY 1;
+}
+expect {
+    pg_catalog|t
+    public|f
+    pg_catalog|f
+    public|t
+    pg_catalog|t
+    public|f
+}
+
+test pg-class-ctas-reads-existing-relations {
+    CREATE TABLE catalog_source (x int);
+    CREATE TABLE catalog_copy AS
+        SELECT relname::text AS relname, relnatts FROM pg_class WHERE relname = 'catalog_source';
+    SELECT * FROM catalog_copy;
+    CREATE TABLE catalog_self AS
+        SELECT oid FROM pg_class WHERE relname = 'catalog_self';
+    SELECT count(*) FROM catalog_self;
+    SELECT relname, relnatts FROM pg_class
+        WHERE relname IN ('catalog_copy', 'catalog_self') ORDER BY relname;
+}
+expect {
+    catalog_source|1
+    0
+    catalog_copy|2
+    catalog_self|1
+}
+
+test pg-class-initial-relation-statistics {
+    CREATE TABLE stats_source (x int);
+    CREATE INDEX stats_ix ON stats_source(x);
+    CREATE VIEW stats_view AS SELECT * FROM stats_source;
+    CREATE SEQUENCE stats_seq;
+    SELECT relname, relpages, reltuples::int FROM pg_class
+        WHERE relname IN ('stats_source', 'stats_ix', 'stats_view', 'stats_seq')
+        ORDER BY relname;
+    INSERT INTO stats_source VALUES (1), (2);
+    SELECT relpages, reltuples::int FROM pg_class WHERE relname = 'stats_view';
+}
+expect {
+    stats_ix|1|0
+    stats_seq|1|1
+    stats_source|0|-1
+    stats_view|0|-1
+    0|-1
+}
+
+test pg-class-builtin-view-statistics {
+    SELECT relname, relpages, reltuples::int FROM pg_class
+        WHERE relnamespace = 11 AND relname IN
+            ('pg_indexes', 'pg_policies', 'pg_roles', 'pg_sequences', 'pg_settings', 'pg_tables')
+        ORDER BY relname;
+}
+expect {
+    pg_indexes|0|-1
+    pg_policies|0|-1
+    pg_roles|0|-1
+    pg_sequences|0|-1
+    pg_settings|0|-1
+    pg_tables|0|-1
+}
+
+# PostgreSQL indexes its physical catalogs. These catalog indexes are not
+# implemented by tursopg's virtual catalogs and must not be advertised.
+@compat-gap "syntax:catalog"
+test pg-class-builtin-catalog-index-presence {
+    SELECT relname, CASE WHEN relhasindex THEN 1 ELSE 0 END FROM pg_class
+        WHERE relnamespace = 11 AND relname IN ('pg_class', 'pg_type') ORDER BY relname;
+}
+expect {
+    pg_class|1
+    pg_type|1
+}
+expect @tursopg {
+    pg_class|0
+    pg_type|0
+}
+
+# Constraint indexes have SQL names even when their engine storage is a rowid
+# or an automatic index. Unnamed indexes must avoid those names in their schema.
+test pg-unnamed-index-avoids-constraint-names {
+    CREATE TABLE x (y int CONSTRAINT x_y_idx PRIMARY KEY);
+    CREATE INDEX ON x (y);
+    CREATE INDEX ON x (y);
+    CREATE SCHEMA other;
+    CREATE TABLE other.x (y text CONSTRAINT x_y_idx UNIQUE);
+    CREATE INDEX ON other.x (y);
+    SELECT n.nspname, c.relname FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind = 'i' AND n.nspname IN ('public', 'other')
+    ORDER BY n.nspname, c.relname;
+}
+expect {
+    other|x_y_idx
+    other|x_y_idx1
+    public|x_y_idx
+    public|x_y_idx1
+    public|x_y_idx2
+}
+
+test pg-attribute-array-columns-have-array-type-and-dimensions {
+    CREATE TABLE arrays (a text[], b int[][], c jsonb[], d int);
+    SELECT a.attname, a.atttypid, a.attndims, format_type(a.atttypid, a.atttypmod)
+    FROM pg_attribute a
+    WHERE a.attrelid = 'arrays'::regclass AND a.attnum > 0
+    ORDER BY a.attnum;
+}
+expect {
+    a|1009|1|text[]
+    b|1007|2|integer[]
+    c|3807|1|jsonb[]
+    d|23|0|integer
+}
+
+test pg-attribute-typmod-of-varchar-and-numeric-columns {
+    CREATE TABLE typmods (n numeric(10,2), p numeric(7), v varchar(5), a varchar(3)[], t text, d numeric(5,-2));
+    SELECT a.attname, a.atttypmod, format_type(a.atttypid, a.atttypmod)
+    FROM pg_attribute a
+    WHERE a.attrelid = 'typmods'::regclass AND a.attnum > 0
+    ORDER BY a.attnum;
+}
+expect {
+    n|655366|numeric(10,2)
+    p|458756|numeric(7,0)
+    v|9|character varying(5)
+    a|7|character varying(3)[]
+    t|-1|text
+    d|329730|numeric(5,-2)
+}
+
+test pg-type-reports-a-not-null-domain-as-typnotnull {
+    CREATE DOMAIN dn AS int;
+    CREATE DOMAIN dnn AS int NOT NULL;
+    SELECT typname, typnotnull FROM pg_type WHERE typname IN ('dn', 'dnn') ORDER BY typname;
+}
+expect {
+    dn|f
+    dnn|t
 }

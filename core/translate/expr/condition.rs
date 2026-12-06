@@ -132,7 +132,7 @@ pub(super) fn translate_in_list(
                         rhs: rhs_reg,
                         target_pc: label_ok,
                         flags: cmp_flags,
-                        collation,
+                        collation: collation.clone(),
                     });
                 } else {
                     program.emit_insn(Insn::NotNull {
@@ -146,7 +146,7 @@ pub(super) fn translate_in_list(
                     rhs: rhs_reg,
                     target_pc: condition_metadata.jump_target_when_false,
                     flags: cmp_flags.jump_if_null(),
-                    collation,
+                    collation: collation.clone(),
                 });
             } else {
                 program.emit_insn(Insn::IsNull {
@@ -265,6 +265,89 @@ pub(super) fn translate_in_list(
     Ok(())
 }
 
+/// Sets `dest_reg` to 1 when the schema condition `expr` is true, and to 0
+/// when it is false or NULL. As in SQLite, the condition is coded as jumps, so
+/// an AND or OR does not run an operand that cannot change its result.
+pub(crate) fn emit_schema_condition_flag(
+    program: &mut ProgramBuilder,
+    referenced_tables: &TableReferences,
+    expr: &ast::Expr,
+    dest_reg: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    let is_true = program.allocate_label();
+    let is_false = program.allocate_label();
+    program.emit_int(0, dest_reg);
+    translate_schema_condition_expr(
+        program,
+        referenced_tables,
+        expr,
+        ConditionMetadata {
+            jump_if_condition_is_true: false,
+            jump_target_when_true: is_true,
+            jump_target_when_false: is_false,
+            jump_target_when_null: is_false,
+        },
+        resolver,
+    )?;
+    program.preassign_label_to_next_insn(is_true);
+    program.emit_int(1, dest_reg);
+    program.preassign_label_to_next_insn(is_false);
+    Ok(())
+}
+
+/// Translates the CHECK constraint `expr` as jumps: to `passed_label` when
+/// it is true or NULL, and to the next instruction when it is false. As in
+/// SQLite's sqlite3ExprIfTrue() with SQLITE_JUMPIFNULL, an AND, OR or NOT is
+/// coded as jumps, so an operand that cannot change the result does not run.
+pub(crate) fn translate_check_constraint_jumps(
+    program: &mut ProgramBuilder,
+    referenced_tables: &TableReferences,
+    expr: &ast::Expr,
+    passed_label: BranchOffset,
+    resolver: &Resolver,
+) -> Result<()> {
+    let failed = program.allocate_label();
+    translate_schema_condition_expr(
+        program,
+        referenced_tables,
+        expr,
+        ConditionMetadata {
+            jump_if_condition_is_true: true,
+            jump_target_when_true: passed_label,
+            jump_target_when_false: failed,
+            jump_target_when_null: passed_label,
+        },
+        resolver,
+    )?;
+    program.preassign_label_to_next_insn(failed);
+    Ok(())
+}
+
+/// Translates a CHECK constraint or the WHERE clause of a partial index as a
+/// condition, as [translate_condition_expr()] does, but keeps all of its code
+/// in place. No constant part moves to the init section, because there it runs
+/// even when the AND or OR around it skips it. A date() call that reads the
+/// clock fails when it runs in a schema expression.
+fn translate_schema_condition_expr(
+    program: &mut ProgramBuilder,
+    referenced_tables: &TableReferences,
+    expr: &ast::Expr,
+    condition_metadata: ConditionMetadata,
+    resolver: &Resolver,
+) -> Result<()> {
+    let next_span_idx = program.constants_in_place_start();
+    translate_condition_expr(
+        program,
+        referenced_tables,
+        expr,
+        condition_metadata,
+        resolver,
+    )?;
+    program.constant_spans_invalidate_after(next_span_idx);
+    Ok(())
+}
+
 #[instrument(skip(program, referenced_tables, expr, resolver), level = Level::DEBUG)]
 pub fn translate_condition_expr(
     program: &mut ProgramBuilder,
@@ -273,6 +356,7 @@ pub fn translate_condition_expr(
     condition_metadata: ConditionMetadata,
     resolver: &Resolver,
 ) -> Result<()> {
+    let expr = simplified_and_or(expr);
     if resolver.resolve_cached_expr_reg(expr).is_some() {
         let reg = program.alloc_register();
         translate_expr(program, Some(referenced_tables), expr, reg, resolver)?;
@@ -298,7 +382,12 @@ pub fn translate_condition_expr(
             // In a binary AND, never jump to the parent 'jump_target_when_true' label on the first condition, because
             // the second condition MUST also be true. Instead we instruct the child expression to jump to a local
             // true label.
+            // A NULL left side goes to the NULL target only when that is the
+            // false target. Otherwise the right side decides between false
+            // and NULL, as with SQLite's jumpIfNull^SQLITE_JUMPIFNULL.
             let jump_target_when_true = program.allocate_label();
+            let null_is_false = condition_metadata.jump_target_when_null
+                == condition_metadata.jump_target_when_false;
             translate_condition_expr(
                 program,
                 referenced_tables,
@@ -306,6 +395,11 @@ pub fn translate_condition_expr(
                 ConditionMetadata {
                     jump_if_condition_is_true: false,
                     jump_target_when_true,
+                    jump_target_when_null: if null_is_false {
+                        condition_metadata.jump_target_when_false
+                    } else {
+                        jump_target_when_true
+                    },
                     ..condition_metadata
                 },
                 resolver,
@@ -326,7 +420,11 @@ pub fn translate_condition_expr(
             // jump to a local false label so the right side of OR gets evaluated.
             // This is critical for cases like `x IN (NULL, 3) OR b` where the left side
             // evaluates to NULL — we must still evaluate the right side.
+            // When the NULL target is the true target, a NULL left side goes
+            // there at once, because the OR is then true or NULL.
             let jump_target_when_false = program.allocate_label();
+            let null_is_true = condition_metadata.jump_target_when_null
+                == condition_metadata.jump_target_when_true;
             translate_condition_expr(
                 program,
                 referenced_tables,
@@ -334,7 +432,11 @@ pub fn translate_condition_expr(
                 ConditionMetadata {
                     jump_if_condition_is_true: true,
                     jump_target_when_false,
-                    jump_target_when_null: jump_target_when_false,
+                    jump_target_when_null: if null_is_true {
+                        condition_metadata.jump_target_when_true
+                    } else {
+                        jump_target_when_false
+                    },
                     ..condition_metadata
                 },
                 resolver,
@@ -355,6 +457,22 @@ pub fn translate_condition_expr(
             condition_metadata,
             resolver,
         ),
+        // As in SQLite's sqlite3ExprIfTrue() and sqlite3ExprIfFalse(), NOT is
+        // coded as jumps on its operand with the true and false targets
+        // swapped. Then an AND or OR under NOT does not run an operand that
+        // cannot change the result. NOT NULL is NULL, so the NULL target stays.
+        ast::Expr::Unary(ast::UnaryOperator::Not, inner) => translate_condition_expr(
+            program,
+            referenced_tables,
+            inner,
+            ConditionMetadata {
+                jump_if_condition_is_true: !condition_metadata.jump_if_condition_is_true,
+                jump_target_when_true: condition_metadata.jump_target_when_false,
+                jump_target_when_false: condition_metadata.jump_target_when_true,
+                jump_target_when_null: condition_metadata.jump_target_when_null,
+            },
+            resolver,
+        ),
         _ => translate_leaf_condition_expr(
             program,
             referenced_tables,
@@ -365,7 +483,66 @@ pub fn translate_condition_expr(
     }
 }
 
-/// Translates a condition that is not an AND, an OR, or a parenthesized
+/// `expr` without the operands of AND and OR that a known TRUE or FALSE
+/// operand makes useless, as SQLite's sqlite3ExprSimplifiedAndOr(). For
+/// example, `x OR 1` is `1`, and `x AND 1` is `x`.
+fn simplified_and_or(expr: &ast::Expr) -> &ast::Expr {
+    let (lhs, op, rhs) = match expr {
+        ast::Expr::Binary(lhs, op @ (ast::Operator::And | ast::Operator::Or), rhs) => {
+            (lhs, op, rhs)
+        }
+        _ => return expr,
+    };
+    let lhs = simplified_and_or(lhs);
+    let rhs = simplified_and_or(rhs);
+    let is_and = *op == ast::Operator::And;
+    if known_truth_value(lhs) == Some(true) || known_truth_value(rhs) == Some(false) {
+        if is_and {
+            rhs
+        } else {
+            lhs
+        }
+    } else if known_truth_value(rhs) == Some(true) || known_truth_value(lhs) == Some(false) {
+        if is_and {
+            lhs
+        } else {
+            rhs
+        }
+    } else {
+        expr
+    }
+}
+
+/// The truth value that SQLite gives an expression while it parses it: an
+/// integer literal that fits in 32 bits, or TRUE or FALSE. These are the
+/// expressions that SQLite marks EP_IsTrue or EP_IsFalse. Other constants
+/// are not known, so an operand next to them still runs, as in SQLite.
+fn known_truth_value(expr: &ast::Expr) -> Option<bool> {
+    match expr {
+        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => known_truth_value(&exprs[0]),
+        ast::Expr::Literal(ast::Literal::True) => Some(true),
+        ast::Expr::Literal(ast::Literal::False) => Some(false),
+        ast::Expr::Literal(ast::Literal::Numeric(text)) => {
+            let value = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+                Some(hex) if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    u32::from_str_radix(hex.trim_start_matches('0'), 16)
+                        .ok()
+                        .or_else(|| hex.bytes().all(|b| b == b'0').then_some(0))
+                        .filter(|v| v & 0x8000_0000 == 0)? as i64
+                }
+                Some(_) => return None,
+                None if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) => {
+                    text.parse::<i32>().ok()? as i64
+                }
+                None => return None,
+            };
+            Some(value != 0)
+        }
+        _ => None,
+    }
+}
+
+/// Translates a condition that is not an AND, an OR, a NOT, or a parenthesized
 /// condition. It is never inlined, so that the recursion over AND and OR in
 /// [translate_condition_expr()] does not pay for its stack frame at every level.
 #[inline(never)]
@@ -443,7 +620,7 @@ fn translate_leaf_condition_expr(
             )?;
             emit_cond_jump(program, condition_metadata, between_result_reg);
         }
-        ast::Expr::Variable(_) => {
+        ast::Expr::Parameter(_) => {
             let reg = program.alloc_register();
             translate_expr(program, Some(referenced_tables), expr, reg, resolver)?;
             emit_cond_jump(program, condition_metadata, reg);
@@ -522,6 +699,7 @@ fn translate_leaf_condition_expr(
         ast::Expr::Literal(_)
         | ast::Expr::Cast { .. }
         | ast::Expr::FunctionCall { .. }
+        | ast::Expr::AggregateOfEnclosingQuery { .. }
         | ast::Expr::MergedColumn(_)
         | ast::Expr::Column { .. }
         | ast::Expr::RowId { .. }
@@ -589,13 +767,13 @@ fn translate_leaf_condition_expr(
                 program.emit_insn(Insn::IfNot {
                     reg: cur_reg,
                     target_pc: condition_metadata.jump_target_when_true,
-                    jump_if_null: false,
+                    jump_if_null: condition_metadata.null_jumps(),
                 });
             } else {
                 program.emit_insn(Insn::If {
                     reg: cur_reg,
                     target_pc: condition_metadata.jump_target_when_false,
-                    jump_if_null: true,
+                    jump_if_null: condition_metadata.null_jumps(),
                 });
             }
         }
@@ -635,12 +813,9 @@ fn translate_leaf_condition_expr(
                 });
             }
         }
+        // NOT is coded as jumps by translate_condition_expr(). The other unary
+        // operators give a value, so the jump tests that value.
         ast::Expr::Unary(_, _) => {
-            // This is an inefficient implementation for op::NOT, because translate_expr() will emit an Insn::Not,
-            // and then we immediately emit an Insn::If/Insn::IfNot for the conditional jump. In reality we would not
-            // like to emit the negation instruction Insn::Not at all, since we could just emit the "opposite" jump instruction
-            // directly. However, using translate_expr() directly simplifies our conditional jump code for unary expressions,
-            // and we'd rather be correct than maximally efficient, for now.
             let expr_reg = program.alloc_register();
             translate_expr(program, Some(referenced_tables), expr, expr_reg, resolver)?;
             emit_cond_jump(program, condition_metadata, expr_reg);

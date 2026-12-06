@@ -152,6 +152,8 @@ fn emit_values_in_subquery(
         program.reg_result_cols_start = Some(reg);
         reg
     };
+    // Each value takes at least one instruction, and each row ends with a Yield.
+    program.reserve_insns(plan.values.len() * (row_len + 1));
     for value in &plan.values {
         for (i, v) in value.iter().enumerate() {
             translate_expr_no_constant_opt(
@@ -311,7 +313,7 @@ fn emit_values_to_index(
             start_reg: to_u32(record_start),
             count: to_u32(record_count),
             dest_reg: to_u32(record_reg),
-            index_name: Some(index.name.clone()),
+            index_name: Some(index.name.as_str().to_string()),
             affinity_str: affinity_str.as_ref().map(|s| (**s).clone()),
         });
         program.emit_insn(Insn::IdxInsert {
@@ -343,7 +345,7 @@ fn emit_values_to_table(
         start_reg: to_u32(start_reg),
         count: to_u32(row_len),
         dest_reg: to_u32(record_reg),
-        index_name: Some(table.name.clone()),
+        index_name: Some(table.name.to_ascii_lowercase()),
         affinity_str: None,
     });
     program.emit_insn(Insn::NewRowid {
@@ -356,6 +358,6 @@ fn emit_values_to_table(
         key_reg: rowid_reg,
         record_reg,
         flag: InsertFlags::new().is_ephemeral_table_insert(),
-        table_name: table.name.clone(),
+        table_name: table.name.to_ascii_lowercase(),
     });
 }

@@ -1,3 +1,4 @@
+use super::descriptions::integrity_check;
 use crate::common::TempDatabase;
 use turso_core::{Numeric, StepResult, Value};
 use turso_pg::PgConnection;
@@ -429,7 +430,7 @@ fn test_pg_setting_change_stays_when_its_statement_is_reset_after_a_row(db: Temp
 }
 
 #[turso_macros::test(mvcc)]
-fn test_pg_is_in_recovery_returns_temporary_true_text(db: TempDatabase) {
+fn test_pg_is_in_recovery_returns_temporary_true(db: TempDatabase) {
     let conn = db.connect_postgres();
     assert_eq!(
         query_text(
@@ -442,7 +443,7 @@ fn test_pg_is_in_recovery_returns_temporary_true_text(db: TempDatabase) {
         "SELECT pg_catalog.pg_is_in_recovery()",
         "SELECT pg_is_in_recovery() AS recovery",
     ] {
-        assert_eq!(query_text(&conn, sql), ["t"]);
+        assert_eq!(query_integer(&conn, sql), [1]);
     }
     assert!(conn.prepare("SELECT pg_is_in_recovery(1)").is_err());
 
@@ -452,7 +453,7 @@ fn test_pg_is_in_recovery_returns_temporary_true_text(db: TempDatabase) {
             .unwrap()
             .run_collect_rows()
             .unwrap(),
-        vec![vec![Value::build_text("t")]]
+        vec![vec![Value::from_i64(1)]]
     );
 }
 
@@ -569,7 +570,10 @@ fn test_pg_derived_result_column_names(db: TempDatabase) {
         ("SELECT CASE WHEN true THEN 1 ELSE 1::int END", "case"),
         ("SELECT CASE WHEN true THEN 1 END::text", "text"),
         ("SELECT CASE WHEN true THEN 1 ELSE 1::int END::text", "text"),
-        ("SELECT CASE WHEN true THEN 1 ELSE now() END::text", "now"),
+        (
+            "SELECT CASE WHEN true THEN now() ELSE now() END::text",
+            "now",
+        ),
         (
             "SELECT CASE WHEN true THEN 1 ELSE CASE WHEN true THEN 1 ELSE abs(1) END END",
             "abs",
@@ -616,7 +620,6 @@ fn test_pg_native_function_signatures_and_catalogs(db: TempDatabase) {
             Value::build_text("x + 7"),
         ),
         ("SELECT pg_get_expr('x + 7', NULL, 1)", Value::Null),
-        ("SELECT length(now(1, 2, 3))", Value::from_i64(23)),
     ] {
         assert_eq!(
             conn.prepare(sql).unwrap().run_collect_rows().unwrap(),
@@ -626,6 +629,11 @@ fn test_pg_native_function_signatures_and_catalogs(db: TempDatabase) {
     }
     for sql in [
         "SELECT version(1)",
+        "SELECT now(1)",
+        "SELECT now(1, 2)",
+        "SELECT clock_timestamp(1)",
+        "SELECT transaction_timestamp(1)",
+        "SELECT statement_timestamp('x')",
         "SELECT quote_ident()",
         "SELECT format_type()",
         "SELECT format_type(23, -1, 0)",
@@ -647,7 +655,7 @@ fn test_pg_native_function_signatures_and_catalogs(db: TempDatabase) {
         [
             ("format_type", 1, 2048),
             ("format_type", 2, 2048),
-            ("now", -1, 0),
+            ("now", 0, 0),
             ("pg_get_constraintdef", 1, 0),
             ("pg_get_constraintdef", 2, 0),
             ("quote_ident", 1, 2048),
@@ -662,7 +670,7 @@ fn test_pg_native_function_signatures_and_catalogs(db: TempDatabase) {
     );
     let rows = conn
         .prepare(
-            "SELECT proname, pronargs, provolatile FROM pg_proc WHERE proname IN \
+            "SELECT proname, pronargs, provolatile::text FROM pg_proc WHERE proname IN \
          ('format_type', 'pg_get_constraintdef', 'quote_ident', 'now') ORDER BY proname, pronargs",
         )
         .unwrap()
@@ -671,11 +679,10 @@ fn test_pg_native_function_signatures_and_catalogs(db: TempDatabase) {
     assert_eq!(
         rows,
         [
-            ("format_type", 1, "i"),
-            ("format_type", 2, "i"),
-            ("now", -1, "v"),
-            ("pg_get_constraintdef", 1, "v"),
-            ("pg_get_constraintdef", 2, "v"),
+            ("format_type", 2, "s"),
+            ("now", 0, "s"),
+            ("pg_get_constraintdef", 1, "s"),
+            ("pg_get_constraintdef", 2, "s"),
             ("quote_ident", 1, "i"),
         ]
         .into_iter()
@@ -700,29 +707,48 @@ fn test_pg_native_timestamps_are_registered_before_connection_wrapping(db: TempD
         assert!(conn.get_syms_functions().iter().any(
             |(registered, is_agg, argc, deterministic)| registered == name
                 && !is_agg
-                && *argc == -1
+                && *argc == 0
                 && !deterministic
         ));
         let rows = conn
-            .prepare(format!("SELECT {name}()"))
+            .prepare(format!("SELECT {name}()::text"))
             .unwrap()
             .run_collect_rows()
             .unwrap();
         let Value::Text(timestamp) = &rows[0][0] else {
             panic!("expected timestamp text for {name}")
         };
-        assert_eq!(timestamp.as_str().len(), 23);
-        for (index, separator) in [
-            (4, b'-'),
-            (7, b'-'),
-            (10, b' '),
-            (13, b':'),
-            (16, b':'),
-            (19, b'.'),
-        ] {
-            assert_eq!(timestamp.as_str().as_bytes()[index], separator, "{name}");
-        }
+        assert!(
+            is_timestamp_text(timestamp.as_str()),
+            "{name} returned {}",
+            timestamp.as_str()
+        );
     }
+}
+
+/// Whether `text` is `YYYY-MM-DD HH:MM:SS`, optionally followed by `.` and one
+/// to six digits and the offset `+00`, the form PostgreSQL prints a timestamptz in.
+fn is_timestamp_text(text: &str) -> bool {
+    let bytes = text.strip_suffix("+00").unwrap_or(text).as_bytes();
+    if bytes.len() < 19 {
+        return false;
+    }
+    let (seconds, fraction) = bytes.split_at(19);
+    let seconds_match = seconds
+        .iter()
+        .zip(b"0000-00-00 00:00:00")
+        .all(|(byte, pattern)| match pattern {
+            b'0' => byte.is_ascii_digit(),
+            _ => byte == pattern,
+        });
+    let fraction_match = match fraction {
+        [] => true,
+        [b'.', digits @ ..] => {
+            (1..=6).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit)
+        }
+        _ => false,
+    };
+    seconds_match && fraction_match
 }
 
 #[turso_macros::test(mvcc)]
@@ -760,13 +786,11 @@ fn test_pg_quote_literal(db: TempDatabase) {
 }
 
 #[turso_macros::test(mvcc)]
-fn test_pg_description_stubs_return_null(db: TempDatabase) {
+fn description_lookups_return_null_for_an_object_without_a_comment(db: TempDatabase) {
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE t (id integer PRIMARY KEY)")
         .unwrap();
 
-    // Comments are not stored, so description lookups report none rather
-    // than erroring.
     for sql in [
         "SELECT obj_description(16384, 'pg_class')",
         "SELECT obj_description(16384)",
@@ -865,4 +889,258 @@ fn test_pg_application_name_isolation_and_rollback(db: TempDatabase) {
     assert!(conn
         .execute("SELECT current_setting('unknown_builtin')")
         .is_err());
+}
+
+/// Older versions stored `f(*)` on a function that is not an aggregate as a
+/// call with no arguments. The core connection translates without the check
+/// that rejects it, as those versions did, and the tables and views it
+/// creates stay usable after the schema loads again.
+#[turso_macros::test]
+fn test_pg_stored_star_argument_of_scalar_function_still_loads(db: TempDatabase) {
+    let raw = db.connect_limbo();
+    raw.execute(
+        "CREATE TABLE public.star_stored (a float CHECK (random(*) >= 0), b float DEFAULT pi(*), \
+         c timestamptz DEFAULT now(*))",
+    )
+    .unwrap();
+    raw.execute(
+        "CREATE VIEW public.star_stored_view AS SELECT now(*) IS NOT NULL AS x, pi(*) > 3 AS y",
+    )
+    .unwrap();
+    drop(raw);
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    conn.execute("INSERT INTO star_stored (a) VALUES (1)")
+        .unwrap();
+    assert_eq!(
+        query_integer(
+            &conn,
+            "SELECT count(*) FROM star_stored WHERE b > 3 AND c IS NOT NULL"
+        ),
+        [1]
+    );
+    assert_eq!(
+        query_integer(&conn, "SELECT count(*) FROM star_stored_view WHERE x AND y"),
+        [1]
+    );
+    assert!(conn.execute("SELECT pi(*)").is_err());
+}
+
+/// A Data API sends the values of a filter as parameters. `->>` compares them
+/// as text, reads a text parameter as the name of a field, and reads an
+/// integer parameter as the index of an array element.
+#[turso_macros::test(mvcc)]
+fn test_pg_jsonb_arrows_with_parameters(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE items (id int PRIMARY KEY, data jsonb)")
+        .unwrap();
+    conn.execute(
+        r#"INSERT INTO items VALUES (1, '{"qty":10,"$.a":"x"}'), (2, '{"qty":2,"dims":{"w":20}}'), (3, '[5,6]')"#,
+    )
+    .unwrap();
+    let param = |index| std::num::NonZero::new(index).unwrap();
+
+    let mut stmt = conn
+        .prepare("SELECT id FROM items WHERE data ->> $1 = $2")
+        .unwrap();
+    for (key, value, expected_id) in [("qty", "2", 2), ("qty", "10", 1), ("$.a", "x", 1)] {
+        stmt.bind_at(param(1), Value::build_text(key)).unwrap();
+        stmt.bind_at(param(2), Value::build_text(value)).unwrap();
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            vec![vec![Value::from_i64(expected_id)]],
+            "data ->> '{key}' = '{value}'"
+        );
+        stmt.reset().unwrap();
+    }
+
+    let mut stmt = conn
+        .prepare("SELECT id FROM items WHERE data -> $1 ->> $2 = $3")
+        .unwrap();
+    stmt.bind_at(param(1), Value::build_text("dims")).unwrap();
+    stmt.bind_at(param(2), Value::build_text("w")).unwrap();
+    stmt.bind_at(param(3), Value::build_text("20")).unwrap();
+    assert_eq!(
+        stmt.run_collect_rows().unwrap(),
+        vec![vec![Value::from_i64(2)]]
+    );
+
+    let mut stmt = conn
+        .prepare("SELECT data ->> $1 FROM items WHERE id = 3")
+        .unwrap();
+    stmt.bind_at(param(1), Value::from_i64(-1)).unwrap();
+    assert_eq!(
+        stmt.run_collect_rows().unwrap(),
+        vec![vec![Value::build_text("6")]]
+    );
+}
+
+#[turso_macros::test(mvcc)]
+fn test_pg_jsonb_delete_with_parameters(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE items (id int PRIMARY KEY, data jsonb)")
+        .unwrap();
+    conn.execute(r#"INSERT INTO items VALUES (1, '{"a":1,"b":2}'), (2, '["x","y"]')"#)
+        .unwrap();
+    let param = |index| std::num::NonZero::new(index).unwrap();
+
+    // A parameter on the right of - is text, as in PostgreSQL, also when its
+    // value is a number. A cast chooses another row.
+    for (sql, value, expected) in [
+        (
+            "SELECT data - $1 FROM items WHERE id = 1",
+            Value::build_text("a"),
+            r#"{"b": 2}"#,
+        ),
+        (
+            "SELECT data - $1 FROM items WHERE id = 2",
+            Value::from_i64(1),
+            r#"["x", "y"]"#,
+        ),
+        (
+            "SELECT data - $1::int FROM items WHERE id = 2",
+            Value::from_i64(-1),
+            r#"["x"]"#,
+        ),
+        (
+            "SELECT data - $1::text[] FROM items WHERE id = 1",
+            Value::build_text("{a,b}"),
+            "{}",
+        ),
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap();
+        stmt.bind_at(param(1), value.clone()).unwrap();
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            vec![vec![Value::build_text(expected)]],
+            "{sql} with $1 = {value}"
+        );
+    }
+}
+
+/// The PostgreSQL dialect chooses the function of `-` each time a statement
+/// is translated, also for the index expressions of the schema that a reopen
+/// reads. An index on the result of `-` stays valid through writes and the
+/// reopen.
+#[turso_macros::test]
+fn test_pg_jsonb_delete_in_index_expression(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE items (id int PRIMARY KEY, data jsonb)")
+        .unwrap();
+    conn.execute("CREATE INDEX items_rest ON items ((data - 'a'))")
+        .unwrap();
+    conn.execute(r#"INSERT INTO items VALUES (1, '{"a":1,"b":2}'), (2, '{"a":3,"c":4}')"#)
+        .unwrap();
+    conn.execute(r#"UPDATE items SET data = '{"a":3,"c":4,"d":5}' WHERE id = 2"#)
+        .unwrap();
+    conn.execute("DELETE FROM items WHERE id = 1").unwrap();
+    assert_eq!(integrity_check(&conn), ["ok"]);
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(
+        query_integer(
+            &conn,
+            r#"SELECT id FROM items WHERE data - 'a' = '{"c":4,"d":5}'"#
+        ),
+        vec![2]
+    );
+    assert_eq!(
+        query_text(&conn, "SELECT data - 'c' FROM items"),
+        vec![r#"{"a": 3, "d": 5}"#.to_string()]
+    );
+    assert_eq!(integrity_check(&conn), ["ok"]);
+}
+
+#[turso_macros::test(mvcc)]
+fn test_pg_containment_with_parameters(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE items (id int PRIMARY KEY, data jsonb, tags text[])")
+        .unwrap();
+    conn.execute(
+        r#"INSERT INTO items VALUES (1, '{"qty":10,"tags":["fruit"]}', '{fruit,red}'), (2, '{"qty":2}', '{bakery}')"#,
+    )
+    .unwrap();
+    let param = |index| std::num::NonZero::new(index).unwrap();
+
+    for (sql, value, expected_id) in [
+        ("SELECT id FROM items WHERE data @> $1", r#"{"qty":2}"#, 2),
+        (
+            "SELECT id FROM items WHERE data @> $1",
+            r#"{"tags":["fruit"]}"#,
+            1,
+        ),
+        (
+            "SELECT id FROM items WHERE data <@ $1",
+            r#"{"qty":2,"other":1}"#,
+            2,
+        ),
+        ("SELECT id FROM items WHERE tags @> $1", "{red}", 1),
+        ("SELECT id FROM items WHERE tags <@ $1", "{bakery,bread}", 2),
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap();
+        stmt.bind_at(param(1), Value::build_text(value)).unwrap();
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            vec![vec![Value::from_i64(expected_id)]],
+            "{sql} with $1 = {value}"
+        );
+    }
+}
+
+#[turso_macros::test(mvcc)]
+fn test_pg_key_and_path_operators_with_parameters(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE items (id int PRIMARY KEY, data jsonb)")
+        .unwrap();
+    conn.execute(
+        r#"INSERT INTO items VALUES (1, '{"dims":{"w":20},"tags":["red"]}'), (2, '{"qty":2,"1":"x"}')"#,
+    )
+    .unwrap();
+    let param = |index| std::num::NonZero::new(index).unwrap();
+
+    for (sql, value, expected_id) in [
+        (
+            "SELECT id FROM items WHERE data ? $1",
+            Value::build_text("qty"),
+            2,
+        ),
+        // The server binds a parameter without a type, such as 1, as a
+        // number. It is the text of a key, as PostgreSQL reads such a
+        // parameter of ? as text.
+        (
+            "SELECT id FROM items WHERE data ? $1",
+            Value::from_i64(1),
+            2,
+        ),
+        (
+            "SELECT id FROM items WHERE data ?| $1",
+            Value::build_text("{zzz,tags}"),
+            1,
+        ),
+        (
+            "SELECT id FROM items WHERE data ?& $1",
+            Value::build_text("{qty,1}"),
+            2,
+        ),
+        (
+            "SELECT id FROM items WHERE data #>> $1 = '20'",
+            Value::build_text("{dims,w}"),
+            1,
+        ),
+        (
+            "SELECT id FROM items WHERE data #> $1 IS NOT NULL",
+            Value::build_text("{tags,0}"),
+            1,
+        ),
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap();
+        stmt.bind_at(param(1), value.clone()).unwrap();
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            vec![vec![Value::from_i64(expected_id)]],
+            "{sql} with $1 = {value}"
+        );
+    }
 }

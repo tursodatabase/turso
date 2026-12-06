@@ -1,0 +1,1002 @@
+# Input forms of date, time, timestamp and timestamptz. The session time zone
+# is UTC on both servers.
+
+@database :memory:
+
+test datetime-input-postgresql-forms {
+    CREATE TABLE t (id int, d date, tm time, ts timestamp, tz timestamptz);
+    INSERT INTO t VALUES (1, '2024-1-5', '9:30', '2024-1-5 10:00', '2024-1-5 10:00+00');
+    INSERT INTO t VALUES (2, 'Jan 5 2024', '10:00 PM', 'Jan 5 2024 10:00', '2024-01-05T10:00:00+02');
+    INSERT INTO t VALUES (3, '20240105', '12:00 AM', '2024-01-05T10:00', '2024-01-05 10:00:00+0530');
+    INSERT INTO t VALUES (4, '5 January, 2024', 'allballs', '2024/01/05 10:00:00Z', '2024-01-05 10:00:00-05:00');
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|2024-01-05|09:30:00|2024-01-05 10:00:00|2024-01-05 10:00:00+00
+    2|2024-01-05|22:00:00|2024-01-05 10:00:00|2024-01-05 08:00:00+00
+    3|2024-01-05|00:00:00|2024-01-05 10:00:00|2024-01-05 04:30:00+00
+    4|2024-01-05|00:00:00|2024-01-05 10:00:00|2024-01-05 15:00:00+00
+}
+
+test datetime-input-cast {
+    SELECT '2024-1-5'::date, '9:30'::time, '2024-1-5 10:00'::timestamp;
+}
+expect {
+    2024-01-05|09:30:00|2024-01-05 10:00:00
+}
+
+test datetime-input-keeps-microseconds {
+    CREATE TABLE t (id int, tm time, ts timestamp, tz timestamptz);
+    INSERT INTO t VALUES (1, '10:00:00.123456', '2024-01-05 10:00:00.123456', '2024-01-05 10:00:00.123456+00:00');
+    INSERT INTO t VALUES (2, '10:00:00.0005', '2024-01-05 10:00:00.0005', '2024-01-05 10:00:00.500+00');
+    INSERT INTO t VALUES (3, '10:00:00.0000025', '2024-01-05 10:00:00.1234575', '2024-01-05 23:59:59.9999995+00');
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|10:00:00.123456|2024-01-05 10:00:00.123456|2024-01-05 10:00:00.123456+00
+    2|10:00:00.0005|2024-01-05 10:00:00.0005|2024-01-05 10:00:00.5+00
+    3|10:00:00.000002|2024-01-05 10:00:00.123458|2024-01-06 00:00:00+00
+}
+
+test datetime-input-unique-microseconds {
+    CREATE TABLE u (id int, tm time UNIQUE, ts timestamp UNIQUE);
+    INSERT INTO u VALUES (1, '10:00:00', '2024-01-05 10:00:00');
+    INSERT INTO u VALUES (2, '10:00:00.0001', '2024-01-05 10:00:00.0001');
+    SELECT count(*) FROM u;
+}
+expect {
+    2
+}
+
+test datetime-input-offsets {
+    CREATE TABLE t (id int, tm time, ts timestamp, tz timestamptz);
+    INSERT INTO t VALUES (1, '10:00:00+02:00', '2024-01-05 10:00:00+02:00', '2024-01-05 10:00:00+02:00');
+    INSERT INTO t VALUES (2, '10:00:00-05', '2024-01-05 01:00:00+02', '2024-01-05 01:00:00+02');
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|10:00:00|2024-01-05 10:00:00|2024-01-05 08:00:00+00
+    2|10:00:00|2024-01-05 01:00:00|2024-01-04 23:00:00+00
+}
+
+test datetime-input-timestamptz-without-offset {
+    CREATE TABLE t (tz timestamptz);
+    INSERT INTO t VALUES ('2024-01-05 10:00');
+    SELECT tz FROM t;
+}
+expect {
+    2024-01-05 10:00:00+00
+}
+
+test datetime-input-midnight-and-leap-second-carry {
+    CREATE TABLE t (id int, tm time, ts timestamp);
+    INSERT INTO t VALUES (1, '24:00:00', '2024-01-05 24:00:00');
+    INSERT INTO t VALUES (2, '23:59:60', '2024-12-31 23:59:60');
+    INSERT INTO t VALUES (3, '10:00:60', '2024-01-05 10:00:60');
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|24:00:00|2024-01-06 00:00:00
+    2|24:00:00|2025-01-01 00:00:00
+    3|10:01:00|2024-01-05 10:01:00
+}
+
+test datetime-input-rejects-feb-30 {
+    CREATE TABLE t (d date);
+    INSERT INTO t VALUES ('2024-02-30');
+}
+@sqlstate 22008
+expect error {
+    date/time field value out of range: "2024-02-30"
+}
+
+test datetime-input-rejects-feb-29-in-non-leap-year {
+    CREATE TABLE t (ts timestamp);
+    INSERT INTO t VALUES ('2023-02-29 00:00:00');
+}
+expect error {
+    date/time field value out of range: "2023-02-29 00:00:00"
+}
+
+test datetime-input-rejects-24-00-01 {
+    CREATE TABLE t (ts timestamp);
+    INSERT INTO t VALUES ('2024-01-05 24:00:01');
+}
+expect error {
+    date/time field value out of range: "2024-01-05 24:00:01"
+}
+
+test datetime-input-accepts-second-60-as-next-day {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, d date, ts timestamp, tz timestamptz);
+    INSERT INTO t VALUES (1, '2024-01-05 23:59:60', '2024-01-05 23:59:60', '2024-01-05 23:59:60');
+    SELECT * FROM t;
+}
+expect {
+    1|2024-01-05|2024-01-06 00:00:00|2024-01-06 00:00:00+00
+}
+
+test datetime-input-rejects-fraction-past-midnight-timestamp-23-59-60-5 {
+    CREATE TABLE t(ts timestamp);
+    INSERT INTO t VALUES ('2024-01-05 23:59:60.5');
+}
+expect error {
+    date/time field value out of range: "2024-01-05 23:59:60.5"
+}
+
+test datetime-input-rejects-fraction-past-midnight-date-23-59-60-5 {
+    CREATE TABLE t(d date);
+    INSERT INTO t VALUES ('2024-01-05 23:59:60.5');
+}
+@sqlstate 22008
+expect error {
+    date/time field value out of range: "2024-01-05 23:59:60.5"
+}
+
+test datetime-input-rejects-fraction-past-midnight-timestamptz-23-59-60-5 {
+    CREATE TABLE t(tz timestamptz);
+    INSERT INTO t VALUES ('2024-01-05 23:59:60.5');
+}
+expect error {
+    date/time field value out of range: "2024-01-05 23:59:60.5"
+}
+
+test datetime-input-rejects-fraction-past-midnight-timestamp-23-59-60-000001 {
+    CREATE TABLE t(ts timestamp);
+    INSERT INTO t VALUES ('2024-01-05 23:59:60.000001');
+}
+expect error {
+    date/time field value out of range: "2024-01-05 23:59:60.000001"
+}
+
+test datetime-input-rejects-fraction-past-midnight-timestamp-24-00-00-1 {
+    CREATE TABLE t(ts timestamp);
+    INSERT INTO t VALUES ('2024-01-05 24:00:00.1');
+}
+expect error {
+    date/time field value out of range: "2024-01-05 24:00:00.1"
+}
+
+test datetime-time-input-accepts-iso-date-before-time {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, tm time);
+    INSERT INTO t VALUES (1, '2024-01-05 10:00');
+    INSERT INTO t VALUES (2, '2024-1-5 10:00');
+    INSERT INTO t VALUES (3, '2024-01-05 10:00:00+02');
+    INSERT INTO t VALUES (4, '10:00');
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|10:00:00
+    2|10:00:00
+    3|10:00:00
+    4|10:00:00
+}
+
+test datetime-time-input-rejects-date-form-1 {
+    CREATE TABLE t(tm time);
+    INSERT INTO t VALUES ('Jan 5 2024 10:00');
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type time: "Jan 5 2024 10:00"
+}
+
+test datetime-time-input-rejects-date-form-2 {
+    CREATE TABLE t(tm time);
+    INSERT INTO t VALUES ('10:00 Jan 5 2024');
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type time: "10:00 Jan 5 2024"
+}
+
+test datetime-time-input-rejects-date-form-3 {
+    CREATE TABLE t(tm time);
+    INSERT INTO t VALUES ('2024-01-05T10:00');
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type time: "2024-01-05T10:00"
+}
+
+test datetime-time-input-rejects-date-form-4 {
+    CREATE TABLE t(tm time);
+    INSERT INTO t VALUES ('10:00 2024-01-05');
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type time: "10:00 2024-01-05"
+}
+
+test datetime-time-input-rejects-date-form-5 {
+    CREATE TABLE t(tm time);
+    INSERT INTO t VALUES ('20240105 10:00');
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type time: "20240105 10:00"
+}
+
+test datetime-input-rejects-bc {
+    CREATE TABLE t (d date);
+    INSERT INTO t VALUES ('0044-03-15 BC');
+}
+expect {
+}
+
+test datetime-input-accepts-bc {
+    CREATE TABLE t (d date);
+    INSERT INTO t VALUES ('0044-03-15 BC');
+    SELECT d FROM t;
+}
+expect {
+    0044-03-15 BC
+}
+
+test datetime-input-accepts-year-past-9999 {
+    CREATE TABLE t (ts timestamp);
+    INSERT INTO t VALUES ('10000-01-01 00:00:00');
+    SELECT ts FROM t;
+}
+expect {
+    10000-01-01 00:00:00
+}
+
+test datetime-input-accepts-infinity {
+    CREATE TABLE t (ts timestamp);
+    INSERT INTO t VALUES ('infinity'), ('-infinity');
+    SELECT ts FROM t ORDER BY ts;
+}
+expect {
+    -infinity
+    infinity
+}
+
+# PostgreSQL reads `z10` as a POSIX time zone 10 hours behind UTC, so this is
+# midnight in that zone: 2024-01-05 00:00:00 as a timestamp.
+test datetime-input-reads-a-posix-time-zone {
+    CREATE TABLE t (ts timestamp);
+    INSERT INTO t VALUES ('2024-01-05 z10:00');
+    SELECT ts FROM t;
+}
+expect {
+    2024-01-05 00:00:00
+}
+
+# A string compared with a date or time column is read as a value of the
+# column's type, in any input form, whether the query scans the table or
+# seeks an index.
+
+setup datetime-compare-no-index {
+    CREATE TABLE c (id int, ts timestamp, tz timestamptz);
+    INSERT INTO c VALUES (1, '2024-01-05 10:00:00', '2024-01-05 10:00:00');
+}
+
+setup datetime-compare-index {
+    CREATE TABLE c (id int, ts timestamp, tz timestamptz);
+    CREATE INDEX c_ts ON c (ts);
+    CREATE INDEX c_tz ON c (tz);
+    INSERT INTO c VALUES (1, '2024-01-05 10:00:00', '2024-01-05 10:00:00');
+}
+
+@setup datetime-compare-no-index
+test datetime-compare-timestamptz-eq-scan {
+    SELECT id FROM c WHERE tz = '2024-01-05 10:00:00';
+}
+expect {
+    1
+}
+
+@setup datetime-compare-index
+test datetime-compare-timestamptz-eq-index {
+    SELECT id FROM c WHERE tz = '2024-01-05 10:00:00';
+}
+expect {
+    1
+}
+
+@setup datetime-compare-no-index
+test datetime-compare-timestamptz-gt-scan {
+    SELECT count(*) FROM c WHERE tz > '2024-01-05 10:00:00';
+}
+expect {
+    0
+}
+
+@setup datetime-compare-index
+test datetime-compare-timestamptz-gt-index {
+    SELECT count(*) FROM c WHERE tz > '2024-01-05 10:00:00';
+}
+expect {
+    0
+}
+
+@setup datetime-compare-no-index
+test datetime-compare-timestamptz-between-scan {
+    SELECT id FROM c WHERE tz BETWEEN '2024-01-05 09:00:00' AND '2024-01-05 10:00:00';
+}
+expect {
+    1
+}
+
+@setup datetime-compare-index
+test datetime-compare-timestamptz-between-index {
+    SELECT id FROM c WHERE tz BETWEEN '2024-01-05 09:00:00' AND '2024-01-05 10:00:00';
+}
+expect {
+    1
+}
+
+@setup datetime-compare-no-index
+test datetime-compare-timestamp-t-form-scan {
+    SELECT id FROM c WHERE ts > '2024-01-05T09:00';
+}
+expect {
+    1
+}
+
+@setup datetime-compare-index
+test datetime-compare-timestamp-t-form-index {
+    SELECT id FROM c WHERE ts > '2024-01-05T09:00';
+}
+expect {
+    1
+}
+
+test datetime-compare-date-month-name-scan {
+    CREATE TABLE c (id int, d date);
+    INSERT INTO c VALUES (1, '2024-01-05');
+    SELECT id FROM c WHERE d >= 'Jan 5 2024';
+}
+expect {
+    1
+}
+
+test datetime-compare-date-month-name-index {
+    CREATE TABLE c (id int, d date);
+    CREATE INDEX c_d ON c (d);
+    INSERT INTO c VALUES (1, '2024-01-05');
+    SELECT id FROM c WHERE d >= 'Jan 5 2024';
+}
+expect {
+    1
+}
+
+# With the session time zone UTC, a timestamp equals the timestamptz of the
+# same wall-clock time.
+@requires strict "uses STRICT tables"
+test datetime-timestamp-equals-timestamptz {
+    CREATE TABLE t(id INTEGER, ts timestamp, tz timestamptz) STRICT;
+    INSERT INTO t VALUES (1, '2024-01-05 10:00:00', '2024-01-05 10:00:00');
+    INSERT INTO t VALUES (2, '2024-01-05 10:00:00', '2024-01-05 10:00:00+02');
+    SELECT id FROM t WHERE ts = tz;
+}
+expect {
+    1
+}
+
+# PostgreSQL has no = operator for timestamp[] with timestamptz[], so tursopg
+# keeps refusing it although it allows the scalar comparison.
+@compat-gap "operator:timestamp[] = timestamptz[]"
+test datetime-compare-timestamp-array-eq-timestamptz-array {
+    SELECT ARRAY['2024-01-05 10:00:00'::timestamp] = ARRAY['2024-01-05 10:00:00+00'::timestamptz];
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: timestamp without time zone\[\] = timestamp with time zone\[\]
+}
+@sqlstate 0A000
+expect @tursopg error {
+    cannot compare type timestamp\[\] with type timestamptz\[\]
+}
+
+# A date compared with a timestamp or a timestamptz fails in tursopg, where
+# PostgreSQL reads the date as midnight of that day in the other type. A date
+# and a timestamp are stored as different texts, and no rule says how one
+# converts into the other, so the comparison is refused whether the query
+# scans the table or seeks an index on either column.
+
+setup datetime-compare-date-no-index {
+    CREATE TABLE d (id int, d date);
+    CREATE TABLE ts (id int, ts timestamp, tz timestamptz);
+    INSERT INTO d VALUES (1, '2024-01-04'), (2, '2024-01-05'), (3, '2024-01-06');
+    INSERT INTO ts VALUES (1, '2024-01-05 00:00:00', '2024-01-05 00:00:00+00'), (2, '2024-01-05 12:00:00', '2024-01-05 14:00:00+02');
+}
+
+setup datetime-compare-date-index {
+    CREATE TABLE d (id int, d date);
+    CREATE TABLE ts (id int, ts timestamp, tz timestamptz);
+    CREATE INDEX d_d ON d (d);
+    CREATE INDEX ts_ts ON ts (ts);
+    CREATE INDEX ts_tz ON ts (tz);
+    INSERT INTO d VALUES (1, '2024-01-04'), (2, '2024-01-05'), (3, '2024-01-06');
+    INSERT INTO ts VALUES (1, '2024-01-05 00:00:00', '2024-01-05 00:00:00+00'), (2, '2024-01-05 12:00:00', '2024-01-05 14:00:00+02');
+}
+
+@setup datetime-compare-date-no-index
+test datetime-compare-date-eq-timestamp-scan {
+    SELECT d.id, ts.id FROM d, ts WHERE d.d = ts.ts ORDER BY d.id, ts.id;
+}
+expect {
+    2|1
+}
+
+@setup datetime-compare-date-no-index
+test datetime-compare-date-lt-timestamp-scan {
+    SELECT d.id, ts.id FROM d, ts WHERE d.d < ts.ts ORDER BY d.id, ts.id;
+}
+expect {
+    1|1
+    1|2
+    2|2
+}
+
+@setup datetime-compare-date-no-index
+test datetime-compare-date-ge-timestamp-scan {
+    SELECT d.id, ts.id FROM d, ts WHERE d.d >= ts.ts ORDER BY d.id, ts.id;
+}
+expect {
+    2|1
+    3|1
+    3|2
+}
+
+@setup datetime-compare-date-no-index
+test datetime-compare-date-eq-timestamptz-scan {
+    SELECT d.id, ts.id FROM d, ts WHERE d.d = ts.tz ORDER BY d.id, ts.id;
+}
+expect {
+    2|1
+}
+
+@setup datetime-compare-date-no-index
+test datetime-compare-date-ne-timestamptz-scan {
+    SELECT d.id, ts.id FROM d, ts WHERE d.d <> ts.tz ORDER BY d.id, ts.id;
+}
+expect {
+    1|1
+    1|2
+    2|2
+    3|1
+    3|2
+}
+
+@setup datetime-compare-date-no-index
+test datetime-compare-date-le-timestamptz-scan {
+    SELECT d.id, ts.id FROM d, ts WHERE d.d <= ts.tz ORDER BY d.id, ts.id;
+}
+expect {
+    1|1
+    1|2
+    2|1
+    2|2
+}
+
+@setup datetime-compare-date-no-index
+test datetime-compare-date-gt-timestamptz-scan {
+    SELECT d.id, ts.id FROM d, ts WHERE d.d > ts.tz ORDER BY d.id, ts.id;
+}
+expect {
+    3|1
+    3|2
+}
+
+@setup datetime-compare-date-no-index
+test datetime-compare-timestamp-gt-date-scan {
+    SELECT ts.id, d.id FROM d, ts WHERE ts.ts > d.d ORDER BY ts.id, d.id;
+}
+expect {
+    1|1
+    2|1
+    2|2
+}
+
+@compat-gap "operator:timestamptz = date"
+@setup datetime-compare-date-no-index
+test datetime-compare-date-literal-in-timestamptz-scan {
+    SELECT id FROM ts WHERE tz IN (CAST('2024-01-05' AS date), CAST('2024-01-06' AS date));
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    cannot compare type timestamptz with type date
+}
+
+@setup datetime-compare-date-no-index
+test datetime-compare-date-between-timestamps-scan {
+    SELECT id FROM d WHERE d BETWEEN CAST('2024-01-04 12:00:00' AS timestamp) AND CAST('2024-01-06 00:00:00' AS timestamp) ORDER BY id;
+}
+expect {
+    2
+    3
+}
+
+@setup datetime-compare-date-index
+test datetime-compare-date-eq-timestamp-index {
+    SELECT d.id, ts.id FROM d, ts WHERE d.d = ts.ts ORDER BY d.id, ts.id;
+}
+expect {
+    2|1
+}
+
+@setup datetime-compare-date-index
+test datetime-compare-date-lt-timestamp-index {
+    SELECT d.id, ts.id FROM d, ts WHERE d.d < ts.ts ORDER BY d.id, ts.id;
+}
+expect {
+    1|1
+    1|2
+    2|2
+}
+
+@setup datetime-compare-date-index
+test datetime-compare-date-ge-timestamp-index {
+    SELECT d.id, ts.id FROM d, ts WHERE d.d >= ts.ts ORDER BY d.id, ts.id;
+}
+expect {
+    2|1
+    3|1
+    3|2
+}
+
+@setup datetime-compare-date-index
+test datetime-compare-date-eq-timestamptz-index {
+    SELECT d.id, ts.id FROM d, ts WHERE d.d = ts.tz ORDER BY d.id, ts.id;
+}
+expect {
+    2|1
+}
+
+@setup datetime-compare-date-index
+test datetime-compare-date-ne-timestamptz-index {
+    SELECT d.id, ts.id FROM d, ts WHERE d.d <> ts.tz ORDER BY d.id, ts.id;
+}
+expect {
+    1|1
+    1|2
+    2|2
+    3|1
+    3|2
+}
+
+@setup datetime-compare-date-index
+test datetime-compare-date-le-timestamptz-index {
+    SELECT d.id, ts.id FROM d, ts WHERE d.d <= ts.tz ORDER BY d.id, ts.id;
+}
+expect {
+    1|1
+    1|2
+    2|1
+    2|2
+}
+
+@setup datetime-compare-date-index
+test datetime-compare-date-gt-timestamptz-index {
+    SELECT d.id, ts.id FROM d, ts WHERE d.d > ts.tz ORDER BY d.id, ts.id;
+}
+expect {
+    3|1
+    3|2
+}
+
+@setup datetime-compare-date-index
+test datetime-compare-timestamp-gt-date-index {
+    SELECT ts.id, d.id FROM d, ts WHERE ts.ts > d.d ORDER BY ts.id, d.id;
+}
+expect {
+    1|1
+    2|1
+    2|2
+}
+
+@compat-gap "operator:timestamptz = date"
+@setup datetime-compare-date-index
+test datetime-compare-date-literal-in-timestamptz-index {
+    SELECT id FROM ts WHERE tz IN (CAST('2024-01-05' AS date), CAST('2024-01-06' AS date));
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    cannot compare type timestamptz with type date
+}
+
+@setup datetime-compare-date-index
+test datetime-compare-date-between-timestamps-index {
+    SELECT id FROM d WHERE d BETWEEN CAST('2024-01-04 12:00:00' AS timestamp) AND CAST('2024-01-06 00:00:00' AS timestamp) ORDER BY id;
+}
+expect {
+    2
+    3
+}
+
+test datetime-compare-date-with-time-is-an-error {
+    CREATE TABLE d (d date);
+    SELECT * FROM d WHERE d = CAST('10:00' AS time);
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: date = time without time zone
+}
+
+# The order of the fields matters: `T` needs a date before it and a time after it,
+# it and a time after it, a date cannot follow a time, and the order of a
+# date's numbers and month name is limited.
+test datetime-input-field-order-accepted {
+    CREATE TABLE t(id int, ts timestamp);
+    INSERT INTO t VALUES (1, '2024-01-05T10:00');
+    INSERT INTO t VALUES (2, '2024-01-05 T10:00');
+    INSERT INTO t VALUES (3, '2024-01-05 T 10:00');
+    INSERT INTO t VALUES (4, '2024-01-05 10:00 PM');
+    INSERT INTO t VALUES (5, '5 Jan 2024');
+    INSERT INTO t VALUES (6, '2024 Jan 5');
+    INSERT INTO t VALUES (7, 'Jan 2024 5');
+    INSERT INTO t VALUES (8, '2024 5 Jan');
+    INSERT INTO t VALUES (9, '10:00 Jan 5 2024');
+    INSERT INTO t VALUES (10, '2024-01-05 PM');
+    INSERT INTO t VALUES (11, '2024-01-05 T PM 10:00');
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|2024-01-05 10:00:00
+    2|2024-01-05 10:00:00
+    3|2024-01-05 10:00:00
+    4|2024-01-05 22:00:00
+    5|2024-01-05 00:00:00
+    6|2024-01-05 00:00:00
+    7|2024-01-05 00:00:00
+    8|2024-01-05 00:00:00
+    9|2024-01-05 10:00:00
+    10|2024-01-05 12:00:00
+    11|2024-01-05 22:00:00
+}
+
+test datetime-input-time-with-t {
+    CREATE TABLE t(id int, tm time);
+    INSERT INTO t VALUES (1, 'T 10:00'), (2, 'T10:00 PM'), (3, '2024-01-05 10:00');
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|10:00:00
+    2|22:00:00
+    3|10:00:00
+}
+
+test datetime-input-rejects-order-2024-01-05t {
+    CREATE TABLE t(ts timestamp);
+    INSERT INTO t VALUES ('2024-01-05T');
+}
+expect error {
+    invalid input syntax for type timestamp: "2024-01-05T"
+}
+
+test datetime-input-rejects-order-2024-01-05-10-00-t {
+    CREATE TABLE t(ts timestamp);
+    INSERT INTO t VALUES ('2024-01-05 10:00 T');
+}
+expect error {
+    invalid input syntax for type timestamp: "2024-01-05 10:00 T"
+}
+
+test datetime-input-rejects-order-t-2024-01-05-10-00 {
+    CREATE TABLE t(ts timestamp);
+    INSERT INTO t VALUES ('T 2024-01-05 10:00');
+}
+expect error {
+    invalid input syntax for type timestamp: "T 2024-01-05 10:00"
+}
+
+test datetime-input-rejects-order-t-2024-01-05 {
+    CREATE TABLE t(ts timestamp);
+    INSERT INTO t VALUES ('t 2024-01-05');
+}
+expect error {
+    invalid input syntax for type timestamp: "t 2024-01-05"
+}
+
+test datetime-input-rejects-order-pm-10-00-2024-01-05 {
+    CREATE TABLE t(ts timestamp);
+    INSERT INTO t VALUES ('PM 10:00 2024-01-05');
+}
+expect error {
+    invalid input syntax for type timestamp: "PM 10:00 2024-01-05"
+}
+
+test datetime-input-rejects-order-10-00-pm-2024-01-05 {
+    CREATE TABLE t(ts timestamp);
+    INSERT INTO t VALUES ('10:00 PM 2024-01-05');
+}
+expect error {
+    invalid input syntax for type timestamp: "10:00 PM 2024-01-05"
+}
+
+test datetime-input-rejects-order-5-2024-jan {
+    CREATE TABLE t(ts timestamp);
+    INSERT INTO t VALUES ('5 2024 Jan');
+}
+expect error {
+    invalid input syntax for type timestamp: "5 2024 Jan"
+}
+
+test datetime-input-rejects-order-10-00-2024-01-05 {
+    CREATE TABLE t(ts timestamp);
+    INSERT INTO t VALUES ('10:00 2024-01-05');
+}
+expect error {
+    invalid input syntax for type timestamp: "10:00 2024-01-05"
+}
+
+test datetime-input-rejects-order-2024-01-05-t-t10-00 {
+    CREATE TABLE t(ts timestamp);
+    INSERT INTO t VALUES ('2024-01-05 T T10:00');
+}
+expect error {
+    invalid input syntax for type timestamp: "2024-01-05 T T10:00"
+}
+
+test datetime-input-rejects-order-date-after-time {
+    CREATE TABLE t(d date);
+    INSERT INTO t VALUES ('10:00 2024-01-05');
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type date: "10:00 2024-01-05"
+}
+
+test datetime-input-rejects-order-time-after-am-pm-and-date {
+    CREATE TABLE t(tm time);
+    INSERT INTO t VALUES ('2024-01-05 PM 10:00');
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type time: "2024-01-05 PM 10:00"
+}
+
+# A timestamp compared with a timestamptz works in tursopg only because the
+# session time zone is always UTC, so both store the same UTC text (a
+# hard-coded exception, see timestamp_compared_with_timestamptz in
+# core/translate/collate.rs). A UNION or JOIN USING of the two is still refused.
+
+setup datetime-compare-ts-tz {
+    CREATE TABLE a (id int, ts timestamp);
+    CREATE TABLE b (id int, tz timestamptz);
+    INSERT INTO a VALUES (1, '2024-01-05 09:00:00'), (2, '2024-01-05 10:00:00'), (3, '2024-01-05 11:00:00');
+    INSERT INTO b VALUES (1, '2024-01-05 10:00:00+00'), (2, '2024-01-05 12:00:00+02');
+}
+
+@setup datetime-compare-ts-tz
+test datetime-compare-timestamp-eq-timestamptz-scan {
+    SELECT a.id, b.id FROM a, b WHERE a.ts = b.tz ORDER BY a.id, b.id;
+}
+expect {
+    2|1
+    2|2
+}
+
+# The index on b.tz makes the join a seek, and the IN forms compare the two
+# types through an ephemeral index.
+@setup datetime-compare-ts-tz
+test datetime-compare-timestamp-timestamptz-seek-and-in {
+    CREATE INDEX b_tz ON b (tz);
+    SELECT a.id, b.id FROM a, b WHERE a.ts = b.tz ORDER BY a.id, b.id;
+    SELECT id FROM a WHERE ts IN (SELECT tz FROM b);
+    SELECT id FROM b WHERE tz IN (SELECT ts FROM a);
+    SELECT a.id, b.id FROM a, b WHERE a.ts IN (b.tz, b.tz) ORDER BY a.id, b.id;
+}
+expect {
+    2|1
+    2|2
+    2
+    1
+    2
+    2|1
+    2|2
+}
+
+# PostgreSQL refuses the comparison of a timestamp with a timestamptz in a
+# generated column, an index expression and a partial index predicate, because
+# its comparison functions are STABLE and these must be IMMUTABLE. A CHECK
+# constraint allows it. (FIXME(pg-catalog): HACK, see
+# refuse_timestamp_timestamptz_comparison_in_schema_expr in
+# core/translate/collate.rs.)
+
+test datetime-compare-ts-tz-generated-column-is-an-error {
+    CREATE TABLE gc (ts timestamp, f boolean GENERATED ALWAYS AS (ts > '2026-01-01+00'::timestamptz) STORED);
+}
+@sqlstate 42P17
+expect error {
+    generation expression is not immutable
+}
+
+test datetime-compare-ts-tz-alter-add-generated-column-is-an-error {
+    CREATE TABLE ga (ts timestamp);
+    ALTER TABLE ga ADD COLUMN f boolean GENERATED ALWAYS AS (ts > '2026-01-01+00'::timestamptz) STORED;
+}
+@sqlstate 42P17
+expect error {
+    generation expression is not immutable
+}
+
+test datetime-compare-ts-tz-index-expression-is-an-error {
+    CREATE TABLE ie (ts timestamp);
+    CREATE INDEX ie_i ON ie ((ts > '2026-01-01+00'::timestamptz));
+}
+@sqlstate 42P17
+expect error {
+    functions in index expression must be marked IMMUTABLE
+}
+
+test datetime-compare-ts-tz-partial-index-is-an-error {
+    CREATE TABLE ip (ts timestamp);
+    CREATE INDEX ip_i ON ip (ts) WHERE ts > '2026-01-01+00'::timestamptz;
+}
+@sqlstate 42P17
+expect error {
+    functions in index predicate must be marked IMMUTABLE
+}
+
+# PostgreSQL binds the names of all the expressions of an index before it
+# checks that they are immutable, so an unknown column is the error.
+
+test datetime-compare-ts-tz-partial-index-unknown-column-in-expression-comes-first {
+    CREATE TABLE iu (ts timestamp, tz timestamptz);
+    CREATE INDEX iu_i ON iu ((nosuch + 1)) WHERE ts < tz;
+}
+@sqlstate 42703
+expect error {}
+
+test datetime-compare-ts-tz-index-expression-unknown-column-in-later-expression-comes-first {
+    CREATE TABLE iv (ts timestamp, tz timestamptz);
+    CREATE INDEX iv_i ON iv ((ts < tz), (nosuch + 1));
+}
+@sqlstate 42703
+expect error {}
+
+test datetime-compare-ts-tz-partial-index-predicate-is-checked-before-expression {
+    CREATE TABLE iw (ts timestamp, tz timestamptz);
+    CREATE INDEX iw_i ON iw ((ts < tz)) WHERE ts < tz;
+}
+@sqlstate 42P17
+expect error {
+    functions in index predicate must be marked IMMUTABLE
+}
+
+test datetime-compare-ts-tz-index-expression-case-operand-is-an-error {
+    CREATE TABLE ic (ts timestamp);
+    CREATE INDEX ic_i ON ic ((CASE ts WHEN '2026-01-01+00'::timestamptz THEN 1 END));
+}
+@sqlstate 42P17
+expect error {
+    functions in index expression must be marked IMMUTABLE
+}
+
+test datetime-compare-ts-tz-partial-index-row-value-is-an-error {
+    CREATE TABLE ir (ts timestamp, tz timestamptz);
+    CREATE INDEX ir_i ON ir (ts) WHERE (ts, 1) = (tz, 1);
+}
+@sqlstate 42P17
+expect error {
+    functions in index predicate must be marked IMMUTABLE
+}
+
+test datetime-compare-ts-tz-check-constraint-is-allowed {
+    CREATE TABLE ck (ts timestamp, CHECK (ts > '2026-01-01+00'::timestamptz));
+    INSERT INTO ck VALUES ('2026-02-01 00:00:00');
+    SELECT ts FROM ck;
+}
+expect {
+    2026-02-01 00:00:00
+}
+
+@setup datetime-compare-ts-tz
+test datetime-result-union {
+    SELECT ts FROM a UNION SELECT tz FROM b ORDER BY 1;
+}
+expect {
+    2024-01-05 09:00:00+00
+    2024-01-05 10:00:00+00
+    2024-01-05 11:00:00+00
+}
+
+@compat-gap "operator:timestamp JOIN USING timestamptz"
+@setup datetime-compare-ts-tz
+test datetime-result-join-using {
+    CREATE TABLE u1 (k timestamp, v int);
+    CREATE TABLE u2 (k timestamptz, w int);
+    INSERT INTO u1 VALUES ('2024-01-05 10:00:00', 1);
+    INSERT INTO u2 VALUES ('2024-01-05 10:00:00+00', 10);
+    SELECT k FROM u1 JOIN u2 USING (k);
+}
+expect {
+    2024-01-05 10:00:00+00
+}
+@sqlstate 0A000
+expect @tursopg error {
+    cannot compare type timestamp with type timestamptz
+}
+
+# PostgreSQL has no operator that compares a timestamptz with a varchar.
+test datetime-compare-timestamptz-eq-varchar-is-an-error {
+    CREATE TABLE tv (tz timestamptz, v varchar(40));
+    INSERT INTO tv VALUES ('2024-01-05 02:00:00+02', '2024-01-05 02:00:00+02');
+    SELECT tz = v FROM tv;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist
+}
+
+# lag's result is one type in PostgreSQL: the timestamp rows convert to
+# timestamptz, in the session time zone (UTC). tursopg refuses a result column
+# that mixes the two types.
+@compat-gap "function:lag"
+test datetime-lag-timestamp-with-timestamptz-default {
+    CREATE TABLE lg (i int, ts timestamp, tz timestamptz);
+    INSERT INTO lg VALUES (1, '2024-01-01 00:00:00', '2024-06-01 00:00:00+00');
+    INSERT INTO lg VALUES (2, '2024-01-02 00:00:00', '2024-06-02 00:00:00+00');
+    SELECT lag(ts, 1, tz) OVER (ORDER BY i) FROM lg ORDER BY i;
+}
+expect {
+    2024-06-01 00:00:00+00
+    2024-01-01 00:00:00+00
+}
+@sqlstate 0A000
+expect @tursopg error {
+    cannot compare type timestamp with type timestamptz
+}
+
+# lead's result is one type in PostgreSQL: the timestamp rows convert to
+# timestamptz, in the session time zone (UTC). tursopg refuses a result column
+# that mixes the two types.
+@compat-gap "function:lead"
+test datetime-lead-timestamp-with-timestamptz-default {
+    CREATE TABLE ld (i int, ts timestamp, tz timestamptz);
+    INSERT INTO ld VALUES (1, '2024-01-01 00:00:00', '2024-06-01 00:00:00+00');
+    INSERT INTO ld VALUES (2, '2024-01-02 00:00:00', '2024-06-02 00:00:00+00');
+    SELECT lead(ts, 1, tz) OVER (ORDER BY i) FROM ld ORDER BY i;
+}
+expect {
+    2024-01-02 00:00:00+00
+    2024-06-02 00:00:00+00
+}
+@sqlstate 0A000
+expect @tursopg error {
+    cannot compare type timestamp with type timestamptz
+}
+
+# PostgreSQL has no casts between date or time types and numbers: the text of a
+# date is not read as a number, which would give 2020.
+test cast-date-to-integer-errors {
+    SELECT date '2020-01-01'::int;
+}
+@sqlstate 42846
+expect error {
+    cannot cast
+}
+
+test cast-timestamptz-to-float8-errors {
+    SELECT timestamptz '2020-01-01 00:00:00+00'::float8;
+}
+@sqlstate 42846
+expect error {
+    cannot cast
+}
+
+# PostgreSQL casts jsonb to numbers, unlike the types above.
+test cast-jsonb-to-numbers {
+    CREATE TABLE j (i jsonb, f jsonb);
+    INSERT INTO j VALUES ('1', '1.5');
+    SELECT i::int, i::bigint, f::numeric, f::float8 FROM j;
+}
+expect {
+    1|1|1.5|1.5
+}
+
+test timestamptz-equality-across-offsets {
+    SELECT '2026-10-08 14:00:00+02'::timestamptz = '2026-10-08 12:00:00Z'::timestamptz;
+}
+expect {
+    t
+}

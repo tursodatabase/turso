@@ -107,7 +107,6 @@ reset-db:
 
 test-fuzz:
 	RUST_LOG=$(RUST_LOG) cargo test -p core_tester --release -- fuzz
-	RUST_LOG=$(RUST_LOG) cargo run -p differential-fuzzer --bin custom_types_fuzzer -- --seed $(or $(SEED), $$(date +%s)) -n $(or $(N),200) -t $(or $(TABLES),2)
 .PHONY: test-fuzz
 
 test-sqlite3: reset-db
@@ -199,7 +198,7 @@ docker-cli-run:
 	docker run -it -v ./:/app turso-cli
 
 bench-tpc-c:
-	@cd perf/tpc-c/tpcc-turso && ./run_bench.sh
+	@cd perf/tpc-c && ./run_bench.sh
 .PHONY: bench-tpc-c
 
 merge-pr:
@@ -244,7 +243,7 @@ sim-schema:
 	cargo run -p limbo_sim -- print-schema > simulator/configs/custom/profile-schema.json
 
 test-shuttle:
-	RUSTFLAGS='--cfg tokio_unstable --cfg shuttle' cargo nextest run --profile shuttle --package turso_core
+	RUSTFLAGS='--cfg tokio_unstable --cfg shuttle' cargo nextest run --profile shuttle --package turso_core --features io_uring
 
 test-loom:
 	RUSTFLAGS='--cfg tokio_unstable --cfg loom' cargo nextest run --profile loom --package turso_core

@@ -1,7 +1,7 @@
 use super::{LogRecord, TxID};
 use crate::io::Completion;
 use crate::storage::wal::TursoRwLock;
-#[cfg(test)]
+#[cfg(any(test, feature = "test_helper"))]
 use crate::sync::atomic::AtomicUsize;
 use crate::sync::atomic::{AtomicBool, Ordering};
 use crate::sync::Arc;
@@ -50,6 +50,9 @@ struct GroupState {
     /// Waiters that dropped after `log_tx`. The leader finishes or rolls them
     /// back. They must not roll back themselves.
     abandoned: HashSet<TxID>,
+    /// Tickets the leader already took, whose owner then dropped. A retry
+    /// hole for one of these is never taken, and it parks every later commit.
+    dropped_claimed: HashSet<u64>,
     /// Waiters asleep until the leader makes their ticket durable, asks
     /// them to retry, or releases the commit lock.
     parked: BTreeMap<u64, Completion>,
@@ -69,9 +72,9 @@ pub(crate) struct CommitCoordinator {
     pub pager_commit_lock: Arc<TursoRwLock>,
     group_commit_enabled: AtomicBool,
     group: Mutex<GroupState>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test_helper"))]
     last_group_size: AtomicUsize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test_helper"))]
     park_calls: AtomicUsize,
 }
 
@@ -89,11 +92,12 @@ impl CommitCoordinator {
                 retry: HashSet::default(),
                 issued: None,
                 abandoned: HashSet::default(),
+                dropped_claimed: HashSet::default(),
                 parked: BTreeMap::new(),
             }),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test_helper"))]
             last_group_size: AtomicUsize::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test_helper"))]
             park_calls: AtomicUsize::new(0),
         }
     }
@@ -103,7 +107,7 @@ impl CommitCoordinator {
     /// progress, so the lock check and the registration happen under one
     /// lock and a release cannot slip in between them.
     pub(crate) fn park(&self, ticket: u64) -> Completion {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test_helper"))]
         self.park_calls.fetch_add(1, Ordering::Relaxed);
         let mut group = self.group.lock();
         let can_progress = group.durable_through >= ticket
@@ -172,7 +176,7 @@ impl CommitCoordinator {
         match group.pending.pop_front() {
             Some(writing) => {
                 let rest = std::mem::take(&mut group.pending);
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test_helper"))]
                 {
                     self.last_group_size
                         .store(rest.len() + 1, Ordering::Release);
@@ -197,6 +201,10 @@ impl CommitCoordinator {
             let ticket = dense_prefix_cap(ticket, group.written_through, &group.retry);
             group.durable_through = group.durable_through.max(ticket);
             let durable_through = group.durable_through;
+            // request_retry runs before a later commit is marked durable.
+            group
+                .dropped_claimed
+                .retain(|&dropped| dropped > durable_through);
             take_parked_through(&mut group, durable_through)
         };
         wake(woken);
@@ -208,6 +216,7 @@ impl CommitCoordinator {
 
     pub(crate) fn note_written(&self, ticket: u64) {
         let mut group = self.group.lock();
+        group.dropped_claimed.remove(&ticket);
         if group.retry.iter().any(|&hole| hole <= ticket) {
             return;
         }
@@ -241,6 +250,9 @@ impl CommitCoordinator {
             group.pending.remove(index);
             true
         } else {
+            // The leader already popped this ticket. The owner is gone, so
+            // a later request_retry must not leave a hole.
+            group.dropped_claimed.insert(ticket);
             false
         }
     }
@@ -248,14 +260,18 @@ impl CommitCoordinator {
     pub(crate) fn request_retry(&self, ticket: u64) {
         let woken = {
             let mut group = self.group.lock();
-            group.retry.insert(ticket);
-            if group.written_through >= ticket {
-                group.written_through = ticket.saturating_sub(1);
+            if group.dropped_claimed.remove(&ticket) {
+                None
+            } else {
+                group.retry.insert(ticket);
+                if group.written_through >= ticket {
+                    group.written_through = ticket.saturating_sub(1);
+                }
+                if group.durable_through >= ticket {
+                    group.durable_through = ticket.saturating_sub(1);
+                }
+                group.parked.remove(&ticket)
             }
-            if group.durable_through >= ticket {
-                group.durable_through = ticket.saturating_sub(1);
-            }
-            group.parked.remove(&ticket)
         };
         wake(woken);
     }
@@ -290,17 +306,17 @@ impl CommitCoordinator {
         self.group.lock().abandoned.remove(&tx_id)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test_helper"))]
     pub(crate) fn last_group_size(&self) -> usize {
         self.last_group_size.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test_helper"))]
     pub(crate) fn parked_tickets(&self) -> Vec<u64> {
         self.group.lock().parked.keys().copied().collect()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test_helper"))]
     pub(crate) fn park_calls(&self) -> usize {
         self.park_calls.load(Ordering::Relaxed)
     }

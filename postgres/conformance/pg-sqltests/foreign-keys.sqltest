@@ -1,0 +1,400 @@
+# Foreign keys through the PostgreSQL frontend.
+
+@database :memory:
+
+test fk-references-missing-table {
+    CREATE TABLE child (pid int REFERENCES nosuch(id));
+}
+@sqlstate 42P01
+expect error {relation "nosuch" does not exist}
+
+test fk-references-column-without-unique-constraint {
+    CREATE TABLE parent (id int PRIMARY KEY, code int);
+    CREATE TABLE child (code int REFERENCES parent(code));
+}
+@sqlstate 42830
+expect error {there is no unique constraint matching given keys for referenced table "parent"}
+
+test fk-references-missing-column {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES parent(nosuch));
+}
+@sqlstate 42703
+expect error {column "nosuch" referenced in foreign key constraint does not exist}
+
+test fk-references-a-column-twice {
+    CREATE TABLE parent (a int UNIQUE, b int);
+    CREATE TABLE child (x int, y int, FOREIGN KEY (x, y) REFERENCES parent(a, a));
+}
+@sqlstate 42830
+expect error {foreign key referenced-columns list must not contain duplicates}
+
+test fk-references-more-columns-than-it-has {
+    CREATE SCHEMA s;
+    CREATE TABLE s.parent (a int, b int, UNIQUE (a, b));
+    CREATE TABLE s.child (x int, FOREIGN KEY (x) REFERENCES s.parent(a, b));
+}
+@sqlstate 42830
+expect error {number of referencing and referenced columns for foreign key disagree}
+
+test fk-references-missing-table-with-more-columns-than-it-has {
+    CREATE TABLE child (x int, FOREIGN KEY (x) REFERENCES nosuch(a, b));
+}
+@sqlstate 42P01
+expect error {relation "nosuch" does not exist}
+
+test fk-column-references-a-column-twice {
+    CREATE TABLE parent (id int PRIMARY KEY, z int);
+    CREATE TABLE child (x int REFERENCES parent(id, id));
+}
+@sqlstate 42830
+expect error {foreign key referenced-columns list must not contain duplicates}
+
+test fk-column-references-two-columns-without-unique-constraint {
+    CREATE TABLE parent (id int PRIMARY KEY, z int);
+    CREATE TABLE child (x int REFERENCES parent(id, z));
+}
+@sqlstate 42830
+expect error {there is no unique constraint matching given keys for referenced table "parent"}
+
+test fk-references-table-without-primary-key {
+    CREATE TABLE parent (id int);
+    CREATE TABLE child (pid int REFERENCES parent);
+}
+@sqlstate 42704
+expect error {there is no primary key for referenced table "parent"}
+
+test fk-references-subset-of-unique-columns {
+    CREATE TABLE parent (a int, b int, UNIQUE (a, b));
+    CREATE TABLE child (a int REFERENCES parent(a));
+}
+@sqlstate 42830
+expect error {there is no unique constraint matching given keys for referenced table "parent"}
+
+# tursopg finds the parent rows only through an index with the columns in the
+# order the foreign key names them, so it refuses this foreign key.
+@skip-if postgres "PostgreSQL accepts the columns of a unique constraint in any order"
+test fk-references-unique-columns-in-other-order {
+    CREATE TABLE parent (a int, b int, UNIQUE (a, b));
+    CREATE TABLE child (a int, b int, FOREIGN KEY (b, a) REFERENCES parent(b, a));
+}
+@sqlstate 0A000
+expect error {}
+
+test fk-references-itself-in-same-create-table {
+    CREATE TABLE t (id int PRIMARY KEY, parent int REFERENCES t(id));
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    SELECT count(*) FROM t;
+}
+expect {
+    2
+}
+
+test fk-references-view {
+    CREATE VIEW v AS SELECT 1 AS id;
+    CREATE TABLE child (pid int REFERENCES v(id));
+}
+@sqlstate 42809
+expect error {referenced relation "v" is not a table}
+
+test fk-references-sequence {
+    CREATE SEQUENCE s;
+    CREATE TABLE child (pid int REFERENCES s);
+}
+@sqlstate 42809
+expect error {referenced relation "s" is not a table}
+
+test fk-references-sequence-found-through-search-path {
+    CREATE SCHEMA other;
+    CREATE SEQUENCE other.s;
+    SET search_path = public, other;
+    CREATE TABLE child (pid int REFERENCES s);
+}
+@sqlstate 42809
+expect error {referenced relation "s" is not a table}
+
+test fk-references-index {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE INDEX parent_id ON parent (id);
+    CREATE TABLE child (pid int REFERENCES parent_id);
+}
+@sqlstate 42809
+expect error {cannot open relation "parent_id"}
+
+test fk-references-system-catalog {
+    CREATE TABLE child (relid oid REFERENCES pg_class(oid));
+}
+@sqlstate 42501
+expect error {permission denied: "pg_class" is a system catalog}
+
+test fk-references-system-catalog-named-with-its-schema {
+    CREATE TABLE child (relid oid REFERENCES pg_catalog.pg_class(oid));
+}
+@sqlstate 42501
+expect error {permission denied: "pg_class" is a system catalog}
+
+# GIVEN a system catalog stored with a table overlay WHEN a foreign key references its primary key THEN CREATE TABLE fails with 42501
+test fk-references-overlaid-system-catalog-pg-enum {
+    CREATE TABLE child (enumid oid REFERENCES pg_enum(oid));
+}
+@sqlstate 42501
+expect error {permission denied: "pg_enum" is a system catalog}
+
+test fk-references-overlaid-system-catalog-pg-description {
+    CREATE TABLE child (
+        objoid oid,
+        classoid oid,
+        objsubid int,
+        FOREIGN KEY (objoid, classoid, objsubid)
+            REFERENCES pg_catalog.pg_description(objoid, classoid, objsubid)
+    );
+}
+@sqlstate 42501
+expect error {permission denied: "pg_description" is a system catalog}
+
+test fk-references-user-table-named-pg-enum {
+    CREATE TABLE pg_enum (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES public.pg_enum(id));
+    SELECT count(*) FROM child;
+}
+expect {
+    0
+}
+
+test fk-references-overlaid-system-catalog-before-user-table-of-same-name {
+    CREATE TABLE pg_enum (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES pg_enum(id));
+}
+@sqlstate 42501
+expect error {permission denied: "pg_enum" is a system catalog}
+
+test fk-references-system-catalog-view {
+    CREATE TABLE child (role name REFERENCES pg_roles(rolname));
+}
+@sqlstate 42809
+expect error {referenced relation "pg_roles" is not a table}
+
+test fk-references-user-table-named-like-a-system-catalog {
+    CREATE TABLE pg_class (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES public.pg_class(id));
+    SELECT count(*) FROM child;
+}
+expect {
+    0
+}
+
+test fk-references-quoted-table-named-like-a-system-catalog-in-uppercase {
+    CREATE TABLE "PG_CLASS" (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES "PG_CLASS"(id));
+    SELECT count(*) FROM child;
+}
+expect {
+    0
+}
+
+test fk-references-uppercase-name-in-pg-catalog {
+    CREATE TABLE child (relid oid REFERENCES pg_catalog."PG_CLASS"(oid));
+}
+@sqlstate 42P01
+expect error {relation "pg_catalog.PG_CLASS" does not exist}
+
+test fk-references-system-catalog-before-user-table-of-same-name {
+    CREATE TABLE pg_class (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES pg_class(id));
+}
+@sqlstate 42501
+expect error {permission denied: "pg_class" is a system catalog}
+
+test fk-references-user-table-before-pg-catalog-in-search-path {
+    CREATE SCHEMA s;
+    CREATE TABLE s.pg_class (id int PRIMARY KEY);
+    SET search_path = s, pg_catalog;
+    CREATE TABLE child (pid int REFERENCES pg_class(id));
+    SELECT count(*) FROM child;
+}
+expect {
+    0
+}
+
+test fk-references-information-schema-view-found-through-search-path {
+    SET search_path = information_schema, public;
+    CREATE TABLE public.child (name text REFERENCES tables(table_name));
+}
+@sqlstate 42809
+expect error {referenced relation "tables" is not a table}
+
+test fk-references-engine-table-with-pg-catalog-first-in-search-path {
+    CREATE SCHEMA s;
+    SET search_path = pg_catalog, s;
+    CREATE TABLE s.child (pid int REFERENCES __turso_internal_classes(oid));
+}
+@sqlstate 42P01
+expect error {relation "__turso_internal_classes" does not exist}
+
+test fk-references-table-function {
+    CREATE TABLE child (pid int REFERENCES unnest(id));
+}
+@sqlstate 42P01
+expect error {relation "unnest" does not exist}
+
+test fk-references-user-table-named-like-a-table-function {
+    CREATE TABLE unnest (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES unnest(id));
+    SELECT count(*) FROM child;
+}
+expect {
+    0
+}
+
+test fk-references-a-name-in-pg-catalog-that-is-no-relation {
+    CREATE TABLE child (pid int REFERENCES pg_catalog.__turso_internal_classes(oid));
+}
+@sqlstate 42P01
+expect error {relation "pg_catalog.__turso_internal_classes" does not exist}
+
+test fk-references-a-quoted-schema-named-like-pg-catalog {
+    CREATE TABLE child (relid oid REFERENCES "PG_CATALOG".pg_class(oid));
+}
+@sqlstate 3F000
+expect error {schema "PG_CATALOG" does not exist}
+
+test fk-references-a-table-in-schema-main {
+    CREATE TABLE child (pid int REFERENCES main.__turso_internal_classes(oid));
+}
+@sqlstate 3F000
+expect error {schema "main" does not exist}
+
+test fk-references-an-information-schema-view {
+    CREATE TABLE child (name text REFERENCES information_schema.tables(table_name));
+}
+@sqlstate 42809
+expect error {referenced relation "tables" is not a table}
+
+test fk-references-a-missing-relation-in-information-schema {
+    CREATE TABLE child (pid int REFERENCES information_schema.nosuch(id));
+}
+@sqlstate 42P01
+expect error {relation "information_schema.nosuch" does not exist}
+
+test fk-references-primary-key-with-another-column-count {
+    CREATE TABLE parent (a int, b int, PRIMARY KEY (a, b));
+    CREATE TABLE child (a int REFERENCES parent);
+}
+@sqlstate 42830
+expect error {number of referencing and referenced columns for foreign key disagree}
+
+test fk-references-columns-of-unique-index {
+    CREATE TABLE parent (id int, code int);
+    CREATE UNIQUE INDEX parent_code ON parent (code);
+    CREATE TABLE child (code int REFERENCES parent(code));
+    INSERT INTO parent VALUES (1, 10);
+    INSERT INTO child VALUES (10);
+    SELECT count(*) FROM child;
+}
+expect {
+    1
+}
+
+test fk-references-columns-of-partial-unique-index {
+    CREATE TABLE parent (id int, code int);
+    CREATE UNIQUE INDEX parent_code ON parent (code) WHERE id > 0;
+    CREATE TABLE child (code int REFERENCES parent(code));
+}
+@sqlstate 42830
+expect error {there is no unique constraint matching given keys for referenced table "parent"}
+
+test fk-references-column-without-unique-constraint-in-other-schema {
+    CREATE SCHEMA auth;
+    CREATE TABLE auth.users (id int PRIMARY KEY, code int);
+    CREATE TABLE profiles (code int REFERENCES auth.users(code));
+}
+@sqlstate 42830
+expect error {there is no unique constraint matching given keys for referenced table "users"}
+
+test fk-references-table-that-is-only-in-another-schema {
+    CREATE SCHEMA auth;
+    CREATE TABLE users (id int PRIMARY KEY);
+    CREATE TABLE profiles (id int REFERENCES auth.users(id));
+}
+@sqlstate 42P01
+expect error {}
+
+test fk-references-missing-table-with-empty-search-path {
+    SET search_path = '';
+    CREATE TABLE public.child (pid int REFERENCES nosuch(id));
+}
+@sqlstate 42P01
+expect error {relation "nosuch" does not exist}
+
+test fk-reports-first-invalid-target-first {
+    CREATE TABLE child (
+        a int REFERENCES nosuch.t(id),
+        b int REFERENCES information_schema.tables(table_name)
+    );
+}
+@sqlstate 3F000
+expect error {schema "nosuch" does not exist}
+
+# GIVEN a new table whose UNIQUE column comes after the column that references it WHEN it is created THEN the foreign key finds the key
+test fk-references-unique-column-declared-later-in-same-create-table {
+    CREATE TABLE t (b int REFERENCES t (a), a int UNIQUE);
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+# GIVEN a new table whose PRIMARY KEY is a table constraint after the referencing column WHEN it references itself without columns THEN the foreign key uses that key
+test fk-references-own-primary-key-declared-later {
+    CREATE TABLE t (parent int REFERENCES t, id int, PRIMARY KEY (id));
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+# GIVEN a new table with no unique key on a column WHEN it references that column of itself THEN CREATE TABLE fails
+test fk-references-own-column-without-unique-constraint {
+    CREATE TABLE t (a int, b int REFERENCES t (a));
+}
+@sqlstate 42830
+expect error {there is no unique constraint matching given keys for referenced table "t"}
+
+# GIVEN a unique index on an expression of a column WHEN a foreign key references the column THEN the index is no key for it
+test fk-references-column-of-unique-expression-index {
+    CREATE TABLE p (a int);
+    CREATE UNIQUE INDEX p_a_plus_zero ON p ((a + 0));
+    CREATE TABLE c (x int REFERENCES p (a));
+}
+@sqlstate 42830
+expect error {there is no unique constraint matching given keys for referenced table "p"}
+
+# GIVEN a unique index that was dropped WHEN a foreign key references its column THEN the index is no key for it
+test fk-references-column-of-dropped-unique-index {
+    CREATE TABLE p (a int);
+    CREATE UNIQUE INDEX p_a ON p (a);
+    DROP INDEX p_a;
+    CREATE TABLE c (x int REFERENCES p (a));
+}
+@sqlstate 42830
+expect error {there is no unique constraint matching given keys for referenced table "p"}
+
+# GIVEN a table of the same name with a unique key in another schema WHEN a foreign key references the table without the key THEN the other schema's key does not count
+test fk-references-table-whose-namesake-in-other-schema-has-the-key {
+    CREATE SCHEMA s;
+    CREATE TABLE s.p (a int UNIQUE);
+    CREATE TABLE p (a int);
+    CREATE TABLE c (x int REFERENCES p (a));
+}
+@sqlstate 42830
+expect error {there is no unique constraint matching given keys for referenced table "p"}
+
+# GIVEN a table that exists WHEN CREATE TABLE IF NOT EXISTS names it with an invalid foreign key THEN the statement is skipped without an error
+test fk-with-invalid-target-in-create-table-if-not-exists-of-existing-table {
+    CREATE TABLE c (x int);
+    CREATE TABLE IF NOT EXISTS c (x int REFERENCES nosuch (id));
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}

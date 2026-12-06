@@ -1,4 +1,5 @@
-use crate::functions::printf::exec_printf_values;
+use crate::function::ScalarFunc;
+use crate::functions::printf::push_general_format;
 use crate::io::clock::Clock;
 use crate::numeric::{format_float, Numeric};
 use crate::types::AsValueRef;
@@ -6,7 +7,7 @@ use crate::types::{TextRef, TextSubtype, Value};
 use crate::vdbe::affinity::is_space;
 use crate::vdbe::value::{first_nul, sqlite_text_prefix};
 use crate::LimboError::InvalidModifier;
-use crate::{Result, ValueRef};
+use crate::{turso_debug_assert, Result, ValueRef};
 // chrono isn't used more due to incompatibility with sqlite
 use chrono::{Local, Offset, TimeZone};
 use std::borrow::Cow;
@@ -34,6 +35,9 @@ struct DateTime {
     use_subsec: bool,
     is_utc: bool,
     is_local: bool,
+    /// Set when the value read the clock or the local time zone. SQLite calls
+    /// sqlite3NotPureFunc at these points.
+    not_pure: bool,
 }
 
 impl Default for DateTime {
@@ -56,6 +60,7 @@ impl Default for DateTime {
             use_subsec: false,
             is_utc: false,
             is_local: false,
+            not_pure: false,
         }
     }
 }
@@ -187,21 +192,22 @@ impl DateTime {
 }
 
 fn get_digits(z: &str, digits: usize, min_val: i32, max_val: i32) -> Option<(i32, &str)> {
-    if z.len() < digits {
-        return None;
+    turso_debug_assert!(
+        (1..=9).contains(&digits),
+        "an i32 holds every number of 1 to 9 digits"
+    );
+    let digit_bytes = z.as_bytes().get(..digits)?;
+    let mut val = 0i32;
+    for &byte in digit_bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        val = val * 10 + i32::from(byte - b'0');
     }
-    if !z.is_char_boundary(digits) {
-        return None;
-    }
-    let bytes = z.as_bytes();
-    if !bytes.iter().take(digits).all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let slice = &z[..digits];
-    let val = slice.parse::<i32>().ok()?;
     if val < min_val || val > max_val {
         return None;
     }
+    // The bytes before `digits` are ASCII, so `digits` is a char boundary.
     Some((val, &z[digits..]))
 }
 
@@ -212,6 +218,7 @@ fn set_to_current(p: &mut DateTime, clock: &dyn Clock) {
     p.valid_jd = true;
     p.is_utc = true;
     p.is_local = false;
+    p.not_pure = true;
     p.clear_ymd_hms_tz();
 }
 
@@ -525,15 +532,9 @@ fn parse_modifier(p: &mut DateTime, z: &str, idx: usize) -> Result<()> {
             }
         }
         'l' if z.eq_ignore_ascii_case("localtime") => {
+            p.not_pure = true;
             if !p.is_local {
-                p.compute_jd();
-                let timestamp = (p.i_jd - 210866760000000) / 1000;
-                let offset_sec = match Local.timestamp_opt(timestamp, 0) {
-                    chrono::LocalResult::Single(dt) => dt.offset().fix().local_minus_utc(),
-                    _ => 0,
-                };
-                p.i_jd += (offset_sec as i64) * 1000;
-                p.clear_ymd_hms_tz();
+                to_localtime(p);
                 p.is_local = true;
                 p.is_utc = false;
             }
@@ -570,23 +571,44 @@ fn parse_modifier(p: &mut DateTime, z: &str, idx: usize) -> Result<()> {
         'u' if z.eq_ignore_ascii_case("utc") => {
             if !p.is_utc {
                 p.compute_jd();
-                let timestamp = (p.i_jd - 210866760000000) / 1000;
-                let offset_sec = match Local.timestamp_opt(timestamp, 0) {
-                    chrono::LocalResult::Single(dt) => dt.offset().fix().local_minus_utc(),
-                    _ => 0,
+                // The zone offset depends on the UTC instant, which is not known
+                // yet. As SQLite does, start with the local time as the guess,
+                // convert the guess back to local time, and correct the guess by
+                // the error. Stop after four passes: a local time in the gap of
+                // a forward step has no UTC instant that converts back to it.
+                let orig_jd = p.i_jd;
+                let mut guess = orig_jd;
+                let mut err = 0;
+                for _ in 0..4 {
+                    guess -= err;
+                    let mut local = DateTime {
+                        i_jd: guess,
+                        valid_jd: true,
+                        ..DateTime::default()
+                    };
+                    to_localtime(&mut local);
+                    local.compute_jd();
+                    err = local.i_jd - orig_jd;
+                    if err == 0 {
+                        break;
+                    }
+                }
+                // SQLite resets every other field too, 'subsec' included.
+                *p = DateTime {
+                    i_jd: guess,
+                    valid_jd: true,
+                    is_utc: true,
+                    ..DateTime::default()
                 };
-                p.i_jd -= (offset_sec as i64) * 1000;
-                p.clear_ymd_hms_tz();
-                p.is_utc = true;
-                p.is_local = false;
             }
+            p.not_pure = true;
             Ok(())
         }
         'w' if z
             .get(..8)
             .is_some_and(|s| s.eq_ignore_ascii_case("weekday ")) =>
         {
-            if let Ok(val) = z[8..].trim().parse::<f64>() {
+            if let Some(val) = parse_modifier_number(z[8..].trim()) {
                 if (0.0..7.0).contains(&val) && (val as i64 as f64) == val {
                     let n = val as i64;
                     p.compute_ymd_hms();
@@ -644,6 +666,47 @@ fn parse_modifier(p: &mut DateTime, z: &str, idx: usize) -> Result<()> {
         '+' | '-' | '0'..='9' => parse_arithmetic_modifier(p, z),
         _ => Err(InvalidModifier(format!("Unknown modifier: {z}"))),
     }
+}
+
+/// Converts `p` from UTC to local time, as SQLite's toLocaltime() does: it
+/// sets the date and time fields to the local time and clears the julian day.
+fn to_localtime(p: &mut DateTime) {
+    p.compute_jd();
+    // As SQLite does, read the offset of an instant before 1970-01-01 or after
+    // 2038-01-18 at the same date and time in one of the years 2000 to 2003,
+    // chosen so that the leap years match, and then move the year back.
+    let mut x = *p;
+    let mut year_diff = 0;
+    if !(210866760000000..=213014145600000).contains(&p.i_jd) {
+        x.compute_ymd_hms();
+        year_diff = 2000 + x.y % 4 - x.y;
+        x.y += year_diff;
+        x.valid_jd = false;
+        x.compute_jd();
+    }
+    let timestamp = x.i_jd / 1000 - 210866760000;
+    let offset_sec = match Local.timestamp_opt(timestamp, 0) {
+        chrono::LocalResult::Single(dt) => dt.offset().fix().local_minus_utc(),
+        _ => 0,
+    };
+    let mut local = DateTime {
+        i_jd: x.i_jd + offset_sec as i64 * 1000,
+        valid_jd: true,
+        ..DateTime::default()
+    };
+    local.compute_ymd_hms();
+    p.y = local.y - year_diff;
+    p.m = local.m;
+    p.d = local.d;
+    p.h = local.h;
+    p.min = local.min;
+    p.s = local.s;
+    p.valid_ymd = true;
+    p.valid_hms = true;
+    p.valid_jd = false;
+    p.raw_s = false;
+    p.tz = 0;
+    p.is_error = false;
 }
 
 fn parse_arithmetic_modifier(p: &mut DateTime, z: &str) -> Result<()> {
@@ -721,14 +784,11 @@ fn parse_arithmetic_modifier(p: &mut DateTime, z: &str) -> Result<()> {
         }
     }
 
-    // Case 2: HH:MM:SS Arithmetic
-    if z.contains(':') {
-        let time_str = if z.starts_with('+') || z.starts_with('-') {
-            &z[1..]
-        } else {
-            z
-        };
-        if let Some(ms) = parse_time_of_day_ms(time_str) {
+    // Case 2: HH:MM:SS Arithmetic. parse_hh_mm_ss reads two digits and then
+    // a ':', so text without a ':' at index 2 is not a time. This test reads
+    // one byte, where a search for ':' reads all of the modifier.
+    if clean_z.as_bytes().get(2) == Some(&b':') {
+        if let Some(ms) = parse_time_of_day_ms(clean_z) {
             p.compute_jd();
             p.i_jd = p.i_jd.wrapping_add((sign as i64).wrapping_mul(ms));
             p.clear_ymd_hms_tz();
@@ -739,7 +799,7 @@ fn parse_arithmetic_modifier(p: &mut DateTime, z: &str) -> Result<()> {
     // Case 3: NNN Units
     let is_sqlite_space = |c: char| u8::try_from(c).is_ok_and(is_space);
     if let Some((val_str, rest)) = z.split_once(is_sqlite_space) {
-        if let Ok(val) = val_str.parse::<f64>() {
+        if let Some(val) = parse_modifier_number(val_str) {
             let unit = rest.trim_start_matches(is_sqlite_space);
             let limit_check = |v: f64, limit: f64| v.abs() < limit;
             if unit.eq_ignore_ascii_case("day") || unit.eq_ignore_ascii_case("days") {
@@ -842,9 +902,35 @@ fn parse_arithmetic_modifier(p: &mut DateTime, z: &str) -> Result<()> {
     Err(InvalidModifier(format!("Invalid arithmetic modifier: {z}")))
 }
 
+/// Parses the number of a modifier, as `str::parse::<f64>` does.
+///
+/// Most modifiers have a whole number, for example `+7 days` or `weekday 0`.
+/// A whole number with at most 15 digits converts to `f64` with no rounding,
+/// so this function converts it without the general parser of `f64`, which
+/// costs more than the rest of the modifier.
+fn parse_modifier_number(s: &str) -> Option<f64> {
+    let (negative, digits) = match s.as_bytes() {
+        [b'-', digits @ ..] => (true, digits),
+        [b'+', digits @ ..] => (false, digits),
+        digits => (false, digits),
+    };
+    if (1..=15).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit) {
+        let value = digits
+            .iter()
+            .fold(0u64, |value, &digit| value * 10 + u64::from(digit - b'0'))
+            as f64;
+        return Some(if negative { -value } else { value });
+    }
+    s.parse::<f64>().ok()
+}
+
 fn parse_ymd_offset(z: &str) -> Option<(i32, i32, i32, &str)> {
+    // The year has 4 or 5 digits, so the first '-' of an offset is at index
+    // 4 or 5. Only the first 6 bytes can hold it: a search of all the text
+    // gives the same result, and reads all of the modifier.
     let year_digits = z
         .bytes()
+        .take(6)
         .position(|b| b == b'-')
         .filter(|&n| n == 4 || n == 5)?;
     let (y, rest) = get_digits(z, year_digits, 0, 99999)?;
@@ -864,23 +950,64 @@ fn parse_time_of_day_ms(z: &str) -> Option<i64> {
     Some((tx.i_jd - 43_200_000) % JD_TO_MS)
 }
 
+/// Runs the date and time function `func`. Also returns whether the call read
+/// the clock or the local time zone, which SQLite's sqlite3NotPureFunc refuses
+/// in a CHECK constraint, an index or a generated column.
+pub fn exec_date_time_function<I, E, V>(
+    func: &ScalarFunc,
+    clock: &dyn Clock,
+    values: I,
+) -> (Value, bool)
+where
+    V: AsValueRef,
+    E: ExactSizeIterator<Item = V>,
+    I: IntoIterator<IntoIter = E, Item = V>,
+{
+    let (mut p, mut d2) = (DateTime::default(), DateTime::default());
+    let value = match func {
+        ScalarFunc::Date => datetime_general(&mut p, clock, values, "date"),
+        ScalarFunc::Time => datetime_general(&mut p, clock, values, "time"),
+        ScalarFunc::DateTime => datetime_general(&mut p, clock, values, "datetime"),
+        ScalarFunc::JulianDay => datetime_general(&mut p, clock, values, "julianday"),
+        ScalarFunc::UnixEpoch => datetime_general(&mut p, clock, values, "unixepoch"),
+        ScalarFunc::StrfTime => strftime(&mut p, clock, values),
+        ScalarFunc::TimeDiff => timediff(&mut p, &mut d2, clock, values),
+        _ => unreachable!("{func} is not a date and time function"),
+    };
+    (value, p.not_pure || d2.not_pure)
+}
+
+#[cfg(any(test, feature = "fuzz", feature = "bench"))]
 pub fn exec_datetime_general<I, E, V>(clock: &dyn Clock, values: I, func_type: &str) -> Value
 where
     V: AsValueRef,
     E: ExactSizeIterator<Item = V>,
     I: IntoIterator<IntoIter = E, Item = V>,
 {
+    datetime_general(&mut DateTime::default(), clock, values, func_type)
+}
+
+fn datetime_general<I, E, V>(
+    p: &mut DateTime,
+    clock: &dyn Clock,
+    values: I,
+    func_type: &str,
+) -> Value
+where
+    V: AsValueRef,
+    E: ExactSizeIterator<Item = V>,
+    I: IntoIterator<IntoIter = E, Item = V>,
+{
     let mut values = values.into_iter();
-    let mut p = DateTime::default();
     let mut has_modifier = false;
 
     if values.len() == 0 {
-        set_to_current(&mut p, clock);
+        set_to_current(p, clock);
     } else {
         let first = values.next().unwrap();
         match arg_as_text(first.as_value_ref()) {
             ValueRef::Text(s) => {
-                if parse_date_or_time(s.as_str(), &mut p, clock).is_err() {
+                if parse_date_or_time(s.as_str(), p, clock).is_err() {
                     return Value::Null;
                 }
             }
@@ -907,7 +1034,7 @@ where
     for (i, val) in values.enumerate() {
         has_modifier = true;
         if let ValueRef::Text(s) = arg_as_text(val.as_value_ref()) {
-            if parse_modifier(&mut p, s.as_str(), i).is_err() {
+            if parse_modifier(p, s.as_str(), i).is_err() {
                 return Value::Null;
             }
         } else {
@@ -940,52 +1067,50 @@ where
                 return Value::Null;
             }
 
-            let mut res = String::new();
+            let mut res = String::with_capacity(32);
             if func_type == "date" {
-                if p.y < 0 {
-                    write!(res, "-{:04}-{:02}-{:02}", p.y.abs(), p.m, p.d).unwrap();
-                } else {
-                    write!(res, "{:04}-{:02}-{:02}", p.y, p.m, p.d).unwrap();
-                }
+                push_date(&mut res, p);
             } else if func_type == "time" {
-                write!(res, "{:02}:{:02}", p.h, p.min).unwrap();
-                if p.use_subsec {
-                    write!(res, ":{:06.3}", p.s).unwrap();
-                } else {
-                    write!(res, ":{:02}", p.s as i32).unwrap();
-                }
+                push_time(&mut res, p);
             } else {
-                if p.y < 0 {
-                    write!(
-                        res,
-                        "-{:04}-{:02}-{:02} {:02}:{:02}",
-                        p.y.abs(),
-                        p.m,
-                        p.d,
-                        p.h,
-                        p.min
-                    )
-                    .unwrap();
-                } else {
-                    write!(
-                        res,
-                        "{:04}-{:02}-{:02} {:02}:{:02}",
-                        p.y, p.m, p.d, p.h, p.min
-                    )
-                    .unwrap();
-                }
-
-                if p.use_subsec {
-                    write!(res, ":{:06.3}", p.s).unwrap();
-                } else {
-                    write!(res, ":{:02}", p.s as i32).unwrap();
-                }
+                push_date(&mut res, p);
+                res.push(' ');
+                push_time(&mut res, p);
             }
             Value::from_text(res)
         }
     }
 }
 
+/// Append `[-]YYYY-MM-DD`.
+fn push_date(res: &mut String, p: &DateTime) {
+    if p.y < 0 {
+        res.push('-');
+        push_zero_padded(res, i64::from(p.y.abs()), 4);
+    } else {
+        push_zero_padded(res, i64::from(p.y), 4);
+    }
+    res.push('-');
+    push_zero_padded(res, i64::from(p.m), 2);
+    res.push('-');
+    push_zero_padded(res, i64::from(p.d), 2);
+}
+
+/// Append `HH:MM:SS`, or `HH:MM:SS.SSS` with the `subsec` modifier.
+fn push_time(res: &mut String, p: &DateTime) {
+    push_zero_padded(res, i64::from(p.h), 2);
+    res.push(':');
+    push_zero_padded(res, i64::from(p.min), 2);
+    if p.use_subsec {
+        res.push(':');
+        push_seconds(res, p.s);
+    } else {
+        res.push(':');
+        push_zero_padded(res, i64::from(p.s as i32), 2);
+    }
+}
+
+#[cfg(any(test, feature = "fuzz", feature = "bench"))]
 pub fn exec_date<I, E, V>(clock: &dyn Clock, values: I) -> Value
 where
     V: AsValueRef,
@@ -995,24 +1120,7 @@ where
     exec_datetime_general(clock, values, "date")
 }
 
-pub fn exec_time<I, E, V>(clock: &dyn Clock, values: I) -> Value
-where
-    V: AsValueRef,
-    E: ExactSizeIterator<Item = V>,
-    I: IntoIterator<IntoIter = E, Item = V>,
-{
-    exec_datetime_general(clock, values, "time")
-}
-
-pub fn exec_datetime_full<I, E, V>(clock: &dyn Clock, values: I) -> Value
-where
-    V: AsValueRef,
-    E: ExactSizeIterator<Item = V>,
-    I: IntoIterator<IntoIter = E, Item = V>,
-{
-    exec_datetime_general(clock, values, "datetime")
-}
-
+#[cfg(any(test, feature = "fuzz", feature = "bench"))]
 pub fn exec_julianday<I, E, V>(clock: &dyn Clock, values: I) -> Value
 where
     V: AsValueRef,
@@ -1022,77 +1130,59 @@ where
     exec_datetime_general(clock, values, "julianday")
 }
 
+// The engine calls exec_date_time_function. These wrappers are for the
+// tests, the benches and the fuzzer.
+#[cfg(any(test, feature = "fuzz", feature = "bench"))]
+pub fn exec_time<I, E, V>(clock: &dyn Clock, values: I) -> Value
+where
+    V: AsValueRef,
+    E: ExactSizeIterator<Item = V>,
+    I: IntoIterator<IntoIter = E, Item = V>,
+{
+    exec_date_time_function(&ScalarFunc::Time, clock, values).0
+}
+
+#[cfg(any(test, feature = "fuzz", feature = "bench"))]
+pub fn exec_datetime_full<I, E, V>(clock: &dyn Clock, values: I) -> Value
+where
+    V: AsValueRef,
+    E: ExactSizeIterator<Item = V>,
+    I: IntoIterator<IntoIter = E, Item = V>,
+{
+    exec_date_time_function(&ScalarFunc::DateTime, clock, values).0
+}
+
+#[cfg(any(test, feature = "fuzz", feature = "bench"))]
 pub fn exec_unixepoch<I, E, V>(clock: &dyn Clock, values: I) -> Value
 where
     V: AsValueRef,
     E: ExactSizeIterator<Item = V>,
     I: IntoIterator<IntoIter = E, Item = V>,
 {
-    exec_datetime_general(clock, values, "unixepoch")
+    exec_date_time_function(&ScalarFunc::UnixEpoch, clock, values).0
 }
 
-pub fn exec_date_plus(clock: &dyn Clock, lhs: &Value, rhs: &Value) -> Result<Value> {
-    match (lhs, rhs) {
-        (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
-        (date @ Value::Text(_), Value::Numeric(Numeric::Integer(days)))
-        | (Value::Numeric(Numeric::Integer(days)), date @ Value::Text(_)) => {
-            add_days(clock, date, *days)
-        }
-        _ => Err(crate::LimboError::Constraint(
-            "a date can only be added to an integer number of days".to_string(),
-        )),
-    }
-}
-
-/// `date - days`: the date that many days earlier.
-pub fn exec_date_minus(clock: &dyn Clock, lhs: &Value, rhs: &Value) -> Result<Value> {
-    match (lhs, rhs) {
-        (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
-        (Value::Text(_), Value::Numeric(Numeric::Integer(days))) => {
-            add_days(clock, lhs, days.saturating_neg())
-        }
-        _ => Err(crate::LimboError::Constraint(
-            "only an integer number of days can be subtracted from a date".to_string(),
-        )),
-    }
-}
-
-/// `date - date`: the number of days from the second date to the first.
-pub fn exec_date_diff(clock: &dyn Clock, lhs: &Value, rhs: &Value) -> Result<Value> {
-    match (lhs, rhs) {
-        (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
-        (Value::Text(_), Value::Text(_)) => {
-            let days = julian_day(clock, lhs)? - julian_day(clock, rhs)?;
-            Ok(Value::from_i64(days.round() as i64))
-        }
-        _ => Err(crate::LimboError::Constraint(
-            "a date can only be subtracted from a date".to_string(),
-        )),
-    }
-}
-
-fn add_days(clock: &dyn Clock, date: &Value, days: i64) -> Result<Value> {
-    match exec_date(
-        clock,
-        [Value::from_f64(julian_day(clock, date)? + days as f64)],
-    ) {
-        Value::Null => Err(crate::LimboError::Constraint(
-            "date out of range".to_string(),
-        )),
-        shifted => Ok(shifted),
-    }
-}
-
-fn julian_day(clock: &dyn Clock, date: &Value) -> Result<f64> {
-    match exec_julianday(clock, [date]) {
-        Value::Numeric(Numeric::Float(jd)) => Ok(f64::from(jd)),
-        _ => Err(crate::LimboError::Constraint(format!(
-            "invalid date value: {date}"
-        ))),
-    }
-}
-
+#[cfg(any(test, feature = "fuzz", feature = "bench"))]
 pub fn exec_timediff<I, E, V>(clock: &dyn Clock, values: I) -> Value
+where
+    V: AsValueRef,
+    E: ExactSizeIterator<Item = V>,
+    I: IntoIterator<IntoIter = E, Item = V>,
+{
+    exec_date_time_function(&ScalarFunc::TimeDiff, clock, values).0
+}
+
+#[cfg(any(test, feature = "fuzz", feature = "bench"))]
+pub fn exec_strftime<I, E, V>(clock: &dyn Clock, values: I) -> Value
+where
+    V: AsValueRef,
+    E: ExactSizeIterator<Item = V>,
+    I: IntoIterator<IntoIter = E, Item = V>,
+{
+    exec_date_time_function(&ScalarFunc::StrfTime, clock, values).0
+}
+
+fn timediff<I, E, V>(d1: &mut DateTime, d2: &mut DateTime, clock: &dyn Clock, values: I) -> Value
 where
     V: AsValueRef,
     E: ExactSizeIterator<Item = V>,
@@ -1103,14 +1193,11 @@ where
         return Value::Null;
     }
 
-    let mut d1 = DateTime::default();
-    let mut d2 = DateTime::default();
-
     // Parse first argument (d1)
     let val1 = values.next().unwrap();
     match arg_as_text(val1.as_value_ref()) {
         ValueRef::Text(s) => {
-            if parse_date_or_time(s.as_str(), &mut d1, clock).is_err() {
+            if parse_date_or_time(s.as_str(), d1, clock).is_err() {
                 return Value::Null;
             }
         }
@@ -1137,7 +1224,7 @@ where
     let val2 = values.next().unwrap();
     match arg_as_text(val2.as_value_ref()) {
         ValueRef::Text(s) => {
-            if parse_date_or_time(s.as_str(), &mut d2, clock).is_err() {
+            if parse_date_or_time(s.as_str(), d2, clock).is_err() {
                 return Value::Null;
             }
         }
@@ -1259,19 +1346,31 @@ where
     let rem_ms = rem_ms % 3600000;
     let mins = rem_ms / 60000;
     let rem_ms = rem_ms % 60000;
-    let secs = rem_ms as f64 / 1000.0;
+    turso_debug_assert!(
+        (0..60000).contains(&rem_ms),
+        "both branches subtract the smaller julian day from the larger one"
+    );
 
-    let mut res = String::new();
-    write!(
-        res,
-        "{sign}{y:04}-{m:02}-{days:02} {hours:02}:{mins:02}:{secs:06.3}"
-    )
-    .unwrap();
+    // `{sign}{y:04}-{m:02}-{days:02} {hours:02}:{mins:02}:{secs:06.3}`, with
+    // `secs = rem_ms as f64 / 1000.0`.
+    let mut res = String::with_capacity(24);
+    res.push(sign);
+    push_zero_padded(&mut res, i64::from(y), 4);
+    res.push('-');
+    push_zero_padded(&mut res, i64::from(m), 2);
+    res.push('-');
+    push_zero_padded(&mut res, days, 2);
+    res.push(' ');
+    push_zero_padded(&mut res, hours, 2);
+    res.push(':');
+    push_zero_padded(&mut res, mins, 2);
+    res.push(':');
+    push_seconds_with_millis(&mut res, rem_ms);
 
     Value::from_text(res)
 }
 
-pub fn exec_strftime<I, E, V>(clock: &dyn Clock, values: I) -> Value
+fn strftime<I, E, V>(p: &mut DateTime, clock: &dyn Clock, values: I) -> Value
 where
     V: AsValueRef,
     E: ExactSizeIterator<Item = V>,
@@ -1291,30 +1390,16 @@ where
     };
 
     let has_modifier = values.len() > 1;
-    let mut p = DateTime::default();
     if values.len() == 0 {
-        set_to_current(&mut p, clock);
+        set_to_current(p, clock);
     } else {
         let init_val = values.next().unwrap();
         match arg_as_text(init_val.as_value_ref()) {
+            // parse_date_or_time also reads "now" and a number, after the
+            // date and time forms, as exec_datetime_general uses it.
             ValueRef::Text(s) => {
-                let s_str = s.as_str();
-                if s_str.eq_ignore_ascii_case("now") {
-                    set_to_current(&mut p, clock);
-                } else if let Ok(val) = s_str.parse::<f64>() {
-                    p.s = val;
-                    p.raw_s = true;
-                    if p.s >= 0.0 && p.s < 5373484.5 {
-                        p.i_jd = (p.s * JD_TO_MS as f64 + 0.5) as i64;
-                        p.valid_jd = true;
-                    }
-                } else {
-                    let mut temp_p = DateTime::default();
-                    if parse_date_or_time(s_str, &mut temp_p, clock).is_ok() {
-                        p = temp_p;
-                    } else {
-                        return Value::Null;
-                    }
+                if parse_date_or_time(s.as_str(), p, clock).is_err() {
+                    return Value::Null;
                 }
             }
             ValueRef::Numeric(Numeric::Integer(i)) => {
@@ -1338,7 +1423,7 @@ where
 
         for (i, val) in values.enumerate() {
             if let ValueRef::Text(s) = arg_as_text(val.as_value_ref()) {
-                if parse_modifier(&mut p, s.as_str(), i).is_err() {
+                if parse_modifier(p, s.as_str(), i).is_err() {
                     return Value::Null;
                 }
             } else {
@@ -1357,7 +1442,9 @@ where
     }
     p.compute_ymd_hms();
 
-    let mut res = String::new();
+    // Most directives write a few more characters than their two, and `%J`
+    // writes up to 17, so this capacity usually holds the whole result.
+    let mut res = String::with_capacity(fmt_str.len() + 16);
     let mut chars = fmt_str.chars().peekable();
 
     let days_after_jan1 = |curr: &DateTime| -> i64 {
@@ -1392,54 +1479,62 @@ where
         }
 
         match chars.next() {
-            Some('d') => write!(res, "{:02}", p.d).unwrap(),
+            Some('d') => push_zero_padded(&mut res, i64::from(p.d), 2),
             Some('e') => write!(res, "{:2}", p.d).unwrap(),
-            Some('F') => write!(res, "{:04}-{:02}-{:02}", p.y, p.m, p.d).unwrap(),
+            Some('F') => {
+                push_zero_padded(&mut res, i64::from(p.y), 4);
+                res.push('-');
+                push_zero_padded(&mut res, i64::from(p.m), 2);
+                res.push('-');
+                push_zero_padded(&mut res, i64::from(p.d), 2);
+            }
             Some('f') => {
                 let mut s = p.s;
                 if s > 59.999 {
                     s = 59.999;
                 }
-                write!(res, "{s:06.3}").unwrap()
+                push_seconds(&mut res, s);
             }
             Some('g') => {
-                let mut y_iso = p;
-                y_iso.i_jd += (3 - days_after_mon(&p)) * 86400000;
+                let mut y_iso = *p;
+                y_iso.i_jd += (3 - days_after_mon(p)) * 86400000;
                 y_iso.valid_ymd = false;
                 y_iso.compute_ymd();
-                write!(res, "{:02}", y_iso.y % 100).unwrap();
+                push_zero_padded(&mut res, i64::from(y_iso.y % 100), 2);
             }
             Some('G') => {
-                let mut y_iso = p;
-                y_iso.i_jd += (3 - days_after_mon(&p)) * 86400000;
+                let mut y_iso = *p;
+                y_iso.i_jd += (3 - days_after_mon(p)) * 86400000;
                 y_iso.valid_ymd = false;
                 y_iso.compute_ymd();
-                write!(res, "{:04}", y_iso.y).unwrap();
+                push_zero_padded(&mut res, i64::from(y_iso.y), 4);
             }
-            Some('H') => write!(res, "{:02}", p.h).unwrap(),
+            Some('H') => push_zero_padded(&mut res, i64::from(p.h), 2),
             Some('I') => {
                 let h = if p.h % 12 == 0 { 12 } else { p.h % 12 };
-                write!(res, "{h:02}").unwrap();
+                push_zero_padded(&mut res, i64::from(h), 2);
             }
             Some('j') => {
-                write!(res, "{:03}", days_after_jan1(&p) + 1).unwrap();
+                push_zero_padded(&mut res, days_after_jan1(p) + 1, 3);
             }
             Some('J') => {
-                let val = Value::from_f64(p.i_jd as f64 / 86400000.0);
-                let julian_day = exec_printf_values(&Value::build_text("%.16g"), &[&val])
-                    .expect("%.16g of a float cannot fail");
-                write!(res, "{julian_day}").unwrap();
+                let julian_day = Value::from_f64(p.i_jd as f64 / 86400000.0);
+                push_general_format(&mut res, &julian_day, 16);
             }
             Some('k') => write!(res, "{:2}", p.h).unwrap(),
             Some('l') => {
                 let h = if p.h % 12 == 0 { 12 } else { p.h % 12 };
                 write!(res, "{h:2}").unwrap();
             }
-            Some('m') => write!(res, "{:02}", p.m).unwrap(),
-            Some('M') => write!(res, "{:02}", p.min).unwrap(),
-            Some('p') => write!(res, "{}", if p.h >= 12 { "PM" } else { "AM" }).unwrap(),
-            Some('P') => write!(res, "{}", if p.h >= 12 { "pm" } else { "am" }).unwrap(),
-            Some('R') => write!(res, "{:02}:{:02}", p.h, p.min).unwrap(),
+            Some('m') => push_zero_padded(&mut res, i64::from(p.m), 2),
+            Some('M') => push_zero_padded(&mut res, i64::from(p.min), 2),
+            Some('p') => res.push_str(if p.h >= 12 { "PM" } else { "AM" }),
+            Some('P') => res.push_str(if p.h >= 12 { "pm" } else { "am" }),
+            Some('R') => {
+                push_zero_padded(&mut res, i64::from(p.h), 2);
+                res.push(':');
+                push_zero_padded(&mut res, i64::from(p.min), 2);
+            }
             Some('s') => {
                 let s = (p.i_jd - 210866760000000) as f64 / 1000.0;
                 if p.use_subsec {
@@ -1448,41 +1543,89 @@ where
                     write!(res, "{}", s.floor()).unwrap();
                 }
             }
-            Some('S') => write!(res, "{:02}", p.s as i32).unwrap(),
-            Some('T') => write!(res, "{:02}:{:02}:{:02}", p.h, p.min, p.s as i32).unwrap(),
+            Some('S') => push_zero_padded(&mut res, i64::from(p.s as i32), 2),
+            Some('T') => {
+                push_zero_padded(&mut res, i64::from(p.h), 2);
+                res.push(':');
+                push_zero_padded(&mut res, i64::from(p.min), 2);
+                res.push(':');
+                push_zero_padded(&mut res, i64::from(p.s as i32), 2);
+            }
             Some('u') => {
-                let mut w = days_after_sun(&p);
+                let mut w = days_after_sun(p);
                 if w == 0 {
                     w = 7;
                 }
-                write!(res, "{w}").unwrap();
+                push_zero_padded(&mut res, w, 1);
             }
             Some('U') => {
-                let w = (days_after_jan1(&p) - days_after_sun(&p) + 7) / 7;
-                write!(res, "{w:02}").unwrap();
+                let w = (days_after_jan1(p) - days_after_sun(p) + 7) / 7;
+                push_zero_padded(&mut res, w, 2);
             }
             Some('V') => {
-                let mut temp = p;
-                temp.i_jd += (3 - days_after_mon(&p)) * 86400000;
+                let mut temp = *p;
+                temp.i_jd += (3 - days_after_mon(p)) * 86400000;
                 temp.valid_ymd = false;
                 temp.compute_ymd();
                 let w = days_after_jan1(&temp) / 7 + 1;
-                write!(res, "{w:02}").unwrap();
+                push_zero_padded(&mut res, w, 2);
             }
-            Some('w') => {
-                write!(res, "{}", days_after_sun(&p)).unwrap();
-            }
+            Some('w') => push_zero_padded(&mut res, days_after_sun(p), 1),
             Some('W') => {
-                let w = (days_after_jan1(&p) - days_after_mon(&p) + 7) / 7;
-                write!(res, "{w:02}").unwrap();
+                let w = (days_after_jan1(p) - days_after_mon(p) + 7) / 7;
+                push_zero_padded(&mut res, w, 2);
             }
-            Some('Y') => write!(res, "{:04}", p.y).unwrap(),
+            Some('Y') => push_zero_padded(&mut res, i64::from(p.y), 4),
             Some('%') => res.push('%'),
             _ => return Value::Null,
         }
     }
 
     Value::from_text(res)
+}
+
+/// Append `s` as `write!(res, "{s:06.3}")` does.
+fn push_seconds(res: &mut String, s: f64) {
+    // The text of -0.0 has a minus sign.
+    if s.is_sign_positive() && s < 60.0 {
+        push_seconds_with_millis(res, round_to_millis(s));
+    } else {
+        write!(res, "{s:06.3}").unwrap();
+    }
+}
+
+/// `s * 1000`, for `s` in [0, 60), rounded to the nearest integer with ties
+/// to even. Float formatting rounds the exact value of `s` the same way.
+fn round_to_millis(s: f64) -> i64 {
+    use num_traits::Float;
+
+    // s = mantissa * 2^exponent, where mantissa < 2^53.
+    let (mantissa, exponent, _) = s.integer_decode();
+    turso_debug_assert!(exponent < 0, "s is less than 60");
+    let shift = u32::from(exponent.unsigned_abs());
+    if shift >= 64 {
+        // s * 1000 < 2^63 * 2^-64, which is less than one half.
+        return 0;
+    }
+    let scaled = u128::from(mantissa) * 1000;
+    let whole = scaled >> shift;
+    let rest = scaled & ((1 << shift) - 1);
+    let half = 1 << (shift - 1);
+    let rounded = if rest > half || (rest == half && whole % 2 == 1) {
+        whole + 1
+    } else {
+        whole
+    };
+    rounded as i64
+}
+
+/// Append `millis`, a count of at most 60000, as seconds with three decimals.
+/// The text is the same as `write!(res, "{:06.3}", millis as f64 / 1000.0)`,
+/// because the float is so near the decimal value that it rounds to it.
+fn push_seconds_with_millis(res: &mut String, millis: i64) {
+    push_zero_padded(res, millis / 1000, 2);
+    res.push('.');
+    push_zero_padded(res, millis % 1000, 3);
 }
 
 /// SQLite reads date/time arguments with sqlite3_value_text(), which hands back a
@@ -1506,10 +1649,173 @@ fn arg_as_text(value: ValueRef<'_>) -> ValueRef<'_> {
     }
 }
 
+/// Append `value` as `write!(res, "{value:0width$}")` does: zero padded to
+/// `width` characters, with the sign counted in the width.
+fn push_zero_padded(res: &mut String, value: i64, width: usize) {
+    // Most date and time fields are two, three or four digits with no sign.
+    match (width, u16::try_from(value)) {
+        (2, Ok(value @ 0..=99)) => push_two_digits(res, value),
+        (3, Ok(value @ 0..=999)) => {
+            res.push(char::from(b'0' + (value / 100) as u8));
+            push_two_digits(res, value % 100);
+        }
+        (4, Ok(value @ 0..=9999)) => {
+            push_two_digits(res, value / 100);
+            push_two_digits(res, value % 100);
+        }
+        _ => push_zero_padded_any_width(res, value, width),
+    }
+}
+
+/// Append `value`, which is less than 100, as two digits.
+#[inline(always)]
+fn push_two_digits(res: &mut String, value: u16) {
+    // One `push_str` copies both digits, where a `push` for each digit
+    // checks the capacity two times.
+    let start = usize::from(value) * 2;
+    res.push_str(&crate::numeric::DIGIT_PAIRS[start..start + 2]);
+}
+
+/// Append `value` as `push_zero_padded` does, for the widths and values that
+/// `push_zero_padded` does not format itself.
+///
+/// Not inlined: `push_zero_padded` is inlined at each date and time field, and
+/// a copy of this function at each field makes the code larger for values
+/// that are rare.
+#[inline(never)]
+fn push_zero_padded_any_width(res: &mut String, value: i64, width: usize) {
+    let mut buf = [0u8; 20];
+    let digits = crate::numeric::write_decimal_digits(&mut buf, value.unsigned_abs());
+    let negative = value < 0;
+    if negative {
+        res.push('-');
+    }
+    for _ in digits.len() + usize::from(negative)..width {
+        res.push('0');
+    }
+    for &digit in digits {
+        res.push(char::from(digit));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::io::clock::DefaultClock;
+
+    #[test]
+    fn push_seconds_with_millis_matches_float_fmt() {
+        for millis in 0..60000i64 {
+            let mut res = String::new();
+            push_seconds_with_millis(&mut res, millis);
+            assert_eq!(res, format!("{:06.3}", millis as f64 / 1000.0));
+        }
+    }
+
+    #[test]
+    fn push_seconds_matches_float_fmt() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let random = std::iter::repeat_with(move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64 * 61.0
+        })
+        .take(200_000);
+        let millis = (0..=60000).map(|millis| millis as f64 / 1000.0);
+        // The exact value of a multiple of 1/16 times 1000 is a tie when it ends in .5.
+        let ties = (0..=976).map(|sixteenths| sixteenths as f64 / 16.0);
+        let other = [
+            0.0005,
+            0.0015,
+            59.9994,
+            59.9995,
+            59.99950000000001,
+            59.9996,
+            60.0,
+            60.5,
+            123.4567,
+            1e-300,
+            -0.0,
+            -1.5,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        for s in random.chain(millis).chain(ties).chain(other) {
+            let mut res = String::new();
+            push_seconds(&mut res, s);
+            assert_eq!(res, format!("{s:06.3}"), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn parse_modifier_number_matches_parse_f64() {
+        let mut inputs: Vec<String> = [
+            "",
+            "+",
+            "-",
+            "0",
+            "+0",
+            "-0",
+            "007",
+            "-007",
+            "+-7",
+            "--7",
+            " 7",
+            "7 ",
+            "1.5",
+            "-1.5",
+            ".5",
+            "5.",
+            "1e3",
+            "1E3",
+            "inf",
+            "-inf",
+            "infinity",
+            "nan",
+            "NaN",
+            "0x10",
+            "123456789012345",
+            "-999999999999999",
+            "1234567890123456",
+            "9007199254740993",
+            "18446744073709551616",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        for n in -1000i64..=1000 {
+            inputs.push(n.to_string());
+            inputs.push(format!("+{n}"));
+        }
+        for digits in 1..=20 {
+            inputs.push("9".repeat(digits));
+            inputs.push(format!("-{}", "9".repeat(digits)));
+        }
+        for input in inputs {
+            assert_eq!(
+                parse_modifier_number(&input).map(f64::to_bits),
+                input.parse::<f64>().ok().map(f64::to_bits),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn push_zero_padded_matches_fmt() {
+        for value in (-12_345i64..12_345).chain([
+            i64::MIN,
+            i64::MAX,
+            i64::from(i32::MIN),
+            i64::from(i32::MAX),
+        ]) {
+            for width in 0..7 {
+                let mut res = String::new();
+                push_zero_padded(&mut res, value, width);
+                assert_eq!(res, format!("{value:0width$}"));
+            }
+        }
+    }
 
     #[test]
     fn test_valid_get_date_from_time_value() {
@@ -2093,6 +2399,7 @@ mod tests {
         assert!(parse_modifier(&mut p, "SUBSECOND", 1).is_ok());
 
         // These must be at index 0 to parse validly
+        p.raw_s = true;
         assert!(parse_modifier(&mut p, "unixepoch", 0).is_ok());
         p.raw_s = true;
         assert!(parse_modifier(&mut p, "UNIXEPOCH", 0).is_ok());

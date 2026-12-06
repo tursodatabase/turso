@@ -38,7 +38,7 @@ set test_files {
   affinity3            pass
   aggerror             fail
   aggnested            fail
-  aggorderby           fail
+  aggorderby           pass
   alias                fail
   alter                fail
   alter2               fail
@@ -175,7 +175,7 @@ set test_files {
   corruptN             fail
   cost                 fail
   count                fail
-  countofview          fail
+  countofview          pass
   coveridxscan         fail
   createtab            fail
   cse                  pass
@@ -185,7 +185,7 @@ set test_files {
   cursorhint2          fail
   dataversion1         fail
   date                 fail
-  date2                fail
+  date2                pass
   date3                pass
   date4                pass
   date5                pass
@@ -203,7 +203,7 @@ set test_files {
   descidx3             pass
   diskfull             fail
   distinct             fail
-  distinct2            fail
+  distinct2            pass
   distinctagg          fail
   e_blobbytes          pass
   e_blobclose          fail
@@ -250,7 +250,7 @@ set test_files {
   fallocate            fail
   filectrl             pass
   filefmt              fail
-  filter1              fail
+  filter1              pass
   filter2              pass
   fkey1                fail
   fkey2                fail
@@ -329,7 +329,7 @@ set test_files {
   istrue               fail
   join                 fail
   join2                fail
-  join3                fail
+  join3                pass
   join4                pass
   join5                fail
   join6                pass
@@ -389,7 +389,7 @@ set test_files {
   minmax               fail
   minmax2              fail
   minmax3              fail
-  minmax4              fail
+  minmax4              pass
   misc1                fail
   misc2                fail
   misc3                pass
@@ -423,7 +423,7 @@ set test_files {
   offset1              pass
   openv2               fail
   orderby1             fail
-  orderby2             fail
+  orderby2             pass
   orderby3             pass
   orderby4             pass
   orderby5             fail
@@ -469,7 +469,7 @@ set test_files {
   regexp2              fail
   reindex              fail
   resetdb              fail
-  resolver01           fail
+  resolver01           pass
   returning1           fail
   rollback             fail
   rollback2          fail
@@ -507,7 +507,7 @@ set test_files {
   seekscan1            pass
   select1              pass
   select2              pass
-  select3              fail
+  select3              pass
   select4              fail
   select5              pass
   select6              fail
@@ -546,7 +546,7 @@ set test_files {
   sqldiff1             fail
   sqllimits1           fail
   sqllog               fail
-  starschema1          fail
+  starschema1          pass
   stat                 fail
   stmt                 fail
   stmtrand             fail
@@ -556,7 +556,7 @@ set test_files {
   subjournal           fail
   subquery             fail
   subquery2            pass
-  subselect            fail
+  subselect            pass
   substr               pass
   subtype1             fail
   swarmvtab            fail
@@ -593,7 +593,7 @@ set test_files {
   tkt-4a03edc4c8       pass
   tkt-4c86b126f2       pass
   tkt-4dd95f6943       pass
-  tkt-4ef7e3cfca       fail
+  tkt-4ef7e3cfca       pass
   tkt-54844eea3f       pass
   tkt-5d863f876e       fail
   tkt-5e10420e8d       fail
@@ -604,7 +604,7 @@ set test_files {
   tkt-7a31705a7e6      pass
   tkt-7bbfb7d442       pass
   tkt-80ba201079       fail
-  tkt-80e031a00f       fail
+  tkt-80e031a00f       pass
   tkt-8454a207b9       fail
   tkt-868145d012       pass
   tkt-8c63ff0ec        pass
@@ -613,10 +613,10 @@ set test_files {
   tkt-9a8b09f8e6       pass
   tkt-9d68c883         fail
   tkt-9f2eb3abac       pass
-  tkt-a7b7803e         fail
+  tkt-a7b7803e         pass
   tkt-a7debbe0         pass
   tkt-a8a0d2996a       pass
-  tkt-b1d3a2e531       fail
+  tkt-b1d3a2e531       pass
   tkt-b351d95f9        pass
   tkt-b72787b1         pass
   tkt-b75a9ca6b0       fail
@@ -641,10 +641,10 @@ set test_files {
   tkt1443              pass
   tkt1444              pass
   tkt1449              pass
-  tkt1473              fail
+  tkt1473              pass
   tkt1501              pass
   tkt1512              fail
-  tkt1514              fail
+  tkt1514              pass
   tkt1536              pass
   tkt1537              pass
   tkt1567              fail
@@ -662,7 +662,7 @@ set test_files {
   tkt2409              fail
   tkt2450              pass
   tkt2565              fail
-  tkt2640              fail
+  tkt2640              pass
   tkt2643              pass
   tkt2686              pass
   tkt2767              pass
@@ -681,14 +681,14 @@ set test_files {
   tkt3292              pass
   tkt3298              fail
   tkt3334              pass
-  tkt3346              fail
+  tkt3346              pass
   tkt3357              pass
   tkt3419              pass
   tkt3424              pass
   tkt3442              fail
-  tkt3461              fail
+  tkt3461              pass
   tkt3493              pass
-  tkt3508              fail
+  tkt3508              pass
   tkt3522              pass
   tkt3527              pass
   tkt3541              pass
@@ -849,7 +849,7 @@ set test_files {
   window1              fail
   window2              pass
   window3              pass
-  window4              fail
+  window4              pass
   window5              fail
   window6              fail
   window7              pass

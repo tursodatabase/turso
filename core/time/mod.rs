@@ -122,9 +122,6 @@ macro_rules! value_tri {
 
 #[derive(Error, Debug)]
 pub enum TimeError {
-    /// Timezone offset is invalid
-    #[error("invalid timezone offset")]
-    InvalidOffset,
     #[error("invalid datetime format")]
     InvalidFormat,
     /// Blob is not size of `TIME_BLOB_SIZE`
@@ -267,145 +264,57 @@ fn time_get(args: &[Value]) -> Value {
 
 #[scalar(name = "time_get_year")]
 fn time_get_year(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    let blob = ok_tri!(args[0].to_blob(), "parameter should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    t.time_get(TimeField::Year)
+    with_time(args, |t| t.time_get(TimeField::Year))
 }
 
 #[scalar(name = "time_get_month")]
 fn time_get_month(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    let blob = ok_tri!(args[0].to_blob(), "parameter should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    t.time_get(TimeField::Month)
+    with_time(args, |t| t.time_get(TimeField::Month))
 }
 
 #[scalar(name = "time_get_day")]
 fn time_get_day(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    let blob = ok_tri!(args[0].to_blob(), "parameter should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    t.time_get(TimeField::Day)
+    with_time(args, |t| t.time_get(TimeField::Day))
 }
 
 #[scalar(name = "time_get_hour")]
 fn time_get_hour(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    let blob = ok_tri!(args[0].to_blob(), "parameter should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    t.time_get(TimeField::Hour)
+    with_time(args, |t| t.time_get(TimeField::Hour))
 }
 
 #[scalar(name = "time_get_minute")]
 fn time_get_minute(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    let blob = ok_tri!(args[0].to_blob(), "parameter should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    t.time_get(TimeField::Minute)
+    with_time(args, |t| t.time_get(TimeField::Minute))
 }
 
 #[scalar(name = "time_get_second")]
 fn time_get_second(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    let blob = ok_tri!(args[0].to_blob(), "parameter should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    Value::from_integer(t.get_second())
+    with_time(args, |t| Value::from_integer(t.get_second()))
 }
 
 #[scalar(name = "time_get_nano")]
 fn time_get_nano(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    let blob = ok_tri!(args[0].to_blob(), "parameter should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    Value::from_integer(t.get_nanosecond())
+    with_time(args, |t| Value::from_integer(t.get_nanosecond()))
 }
 
 #[scalar(name = "time_get_weekday")]
 fn time_get_weekday(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    let blob = ok_tri!(args[0].to_blob(), "parameter should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    t.time_get(TimeField::WeekDay)
+    with_time(args, |t| t.time_get(TimeField::WeekDay))
 }
 
 #[scalar(name = "time_get_yearday")]
 fn time_get_yearday(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    let blob = ok_tri!(args[0].to_blob(), "parameter should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    t.time_get(TimeField::YearDay)
+    with_time(args, |t| t.time_get(TimeField::YearDay))
 }
 
 #[scalar(name = "time_get_isoyear")]
 fn time_get_isoyear(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    let blob = ok_tri!(args[0].to_blob(), "parameter should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    t.time_get(TimeField::IsoYear)
+    with_time(args, |t| t.time_get(TimeField::IsoYear))
 }
 
 #[scalar(name = "time_get_isoweek")]
 fn time_get_isoweek(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    let blob = ok_tri!(args[0].to_blob(), "parameter should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    t.time_get(TimeField::IsoWeek)
+    with_time(args, |t| t.time_get(TimeField::IsoWeek))
 }
 
 fn time_unix_internal(args: &[Value]) -> Value {
@@ -452,193 +361,66 @@ fn to_timestamp(args: &[Value]) -> Value {
 
 #[scalar(name = "time_milli")]
 fn time_milli(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    value_tri!(
-        &args[0].value_type(),
-        ValueType::Integer,
-        "parameter should be an integer"
-    );
-
-    let millis = ok_tri!(args[0].to_integer());
-
-    let dt = ok_tri!(DateTime::from_timestamp_millis(millis));
-
-    let t = Time::from_datetime(dt);
-
-    t.into_blob()
+    time_from_integer(args, DateTime::from_timestamp_millis)
 }
 
 #[scalar(name = "time_micro")]
 fn time_micro(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    value_tri!(
-        &args[0].value_type(),
-        ValueType::Integer,
-        "parameter should be an integer"
-    );
-
-    let micros = ok_tri!(args[0].to_integer());
-
-    let dt = ok_tri!(DateTime::from_timestamp_micros(micros));
-
-    let t = Time::from_datetime(dt);
-
-    t.into_blob()
+    time_from_integer(args, DateTime::from_timestamp_micros)
 }
 
 #[scalar(name = "time_nano")]
 fn time_nano(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    value_tri!(
-        &args[0].value_type(),
-        ValueType::Integer,
-        "parameter should be an integer"
-    );
-
-    let nanos = ok_tri!(args[0].to_integer());
-
-    let dt = DateTime::from_timestamp_nanos(nanos);
-
-    let t = Time::from_datetime(dt);
-
-    t.into_blob()
+    time_from_integer(args, |nanos| Some(DateTime::from_timestamp_nanos(nanos)))
 }
 
 #[scalar(name = "time_to_unix")]
 fn time_to_unix(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    let blob = ok_tri!(args[0].to_blob(), "parameter should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    Value::from_integer(t.to_unix())
+    with_time(args, |t| Value::from_integer(t.to_unix()))
 }
 
 #[scalar(name = "time_to_milli")]
 fn time_to_milli(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    let blob = ok_tri!(args[0].to_blob(), "parameter should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    Value::from_integer(t.to_unix_milli())
+    with_time(args, |t| Value::from_integer(t.to_unix_milli()))
 }
 
 #[scalar(name = "time_to_micro")]
 fn time_to_micro(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    let blob = ok_tri!(args[0].to_blob(), "parameter should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    Value::from_integer(t.to_unix_micro())
+    with_time(args, |t| Value::from_integer(t.to_unix_micro()))
 }
 
 #[scalar(name = "time_to_nano")]
 fn time_to_nano(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    let blob = ok_tri!(args[0].to_blob(), "parameter should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    Value::from_integer(ok_tri!(t.to_unix_nano()))
+    with_time(args, |t| Value::from_integer(ok_tri!(t.to_unix_nano())))
 }
 
 // Comparisons
 
 #[scalar(name = "time_after")]
 fn time_after(args: &[Value]) -> Value {
-    if args.len() != 2 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    let blob = ok_tri!(args[0].to_blob(), "1st parameter: should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    let blob = ok_tri!(args[1].to_blob(), "2nd parameter: should be a time blob");
-
-    let u = tri!(Time::try_from(blob));
-
-    Value::from_integer((t > u).into())
+    with_two_times(args, |t, u| Value::from_integer((t > u).into()))
 }
 
 #[scalar(name = "time_before")]
 fn time_before(args: &[Value]) -> Value {
-    if args.len() != 2 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    let blob = ok_tri!(args[0].to_blob(), "1st parameter: should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    let blob = ok_tri!(args[1].to_blob(), "2nd parameter: should be a time blob");
-
-    let u = tri!(Time::try_from(blob));
-
-    Value::from_integer((t < u).into())
+    with_two_times(args, |t, u| Value::from_integer((t < u).into()))
 }
 
 #[scalar(name = "time_compare")]
 fn time_compare(args: &[Value]) -> Value {
-    if args.len() != 2 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    let blob = ok_tri!(args[0].to_blob(), "1st parameter: should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    let blob = ok_tri!(args[1].to_blob(), "2nd parameter: should be a time blob");
-
-    let u = tri!(Time::try_from(blob));
-
-    let cmp = match ok_tri!(t.partial_cmp(&u)) {
-        Ordering::Less => -1,
-        Ordering::Greater => 1,
-        Ordering::Equal => 0,
-    };
-
-    Value::from_integer(cmp)
+    with_two_times(args, |t, u| {
+        let cmp = match ok_tri!(t.partial_cmp(&u)) {
+            Ordering::Less => -1,
+            Ordering::Greater => 1,
+            Ordering::Equal => 0,
+        };
+        Value::from_integer(cmp)
+    })
 }
 
 #[scalar(name = "time_equal")]
 fn time_equal(args: &[Value]) -> Value {
-    if args.len() != 2 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    let blob = ok_tri!(args[0].to_blob(), "1st parameter: should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    let blob = ok_tri!(args[1].to_blob(), "2nd parameter: should be a time blob");
-
-    let u = tri!(Time::try_from(blob));
-
-    Value::from_integer(t.eq(&u).into())
+    with_two_times(args, |t, u| Value::from_integer(t.eq(&u).into()))
 }
 
 // Duration Constants
@@ -646,61 +428,37 @@ fn time_equal(args: &[Value]) -> Value {
 /// 1 nanosecond
 #[scalar(name = "dur_ns")]
 fn dur_ns(args: &[Value]) -> Value {
-    if !args.is_empty() {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    Value::from_integer(chrono::Duration::nanoseconds(1).num_nanoseconds().unwrap())
+    duration_in_nanoseconds(args, chrono::Duration::nanoseconds(1))
 }
 
 /// 1 microsecond
 #[scalar(name = "dur_us")]
 fn dur_us(args: &[Value]) -> Value {
-    if !args.is_empty() {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    Value::from_integer(chrono::Duration::microseconds(1).num_nanoseconds().unwrap())
+    duration_in_nanoseconds(args, chrono::Duration::microseconds(1))
 }
 
 /// 1 millisecond
 #[scalar(name = "dur_ms")]
 fn dur_ms(args: &[Value]) -> Value {
-    if !args.is_empty() {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    Value::from_integer(chrono::Duration::milliseconds(1).num_nanoseconds().unwrap())
+    duration_in_nanoseconds(args, chrono::Duration::milliseconds(1))
 }
 
 /// 1 second
 #[scalar(name = "dur_s")]
 fn dur_s(args: &[Value]) -> Value {
-    if !args.is_empty() {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    Value::from_integer(chrono::Duration::seconds(1).num_nanoseconds().unwrap())
+    duration_in_nanoseconds(args, chrono::Duration::seconds(1))
 }
 
 /// 1 minute
 #[scalar(name = "dur_m")]
 fn dur_m(args: &[Value]) -> Value {
-    if !args.is_empty() {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    Value::from_integer(chrono::Duration::minutes(1).num_nanoseconds().unwrap())
+    duration_in_nanoseconds(args, chrono::Duration::minutes(1))
 }
 
 /// 1 hour
 #[scalar(name = "dur_h")]
 fn dur_h(args: &[Value]) -> Value {
-    if !args.is_empty() {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    Value::from_integer(chrono::Duration::hours(1).num_nanoseconds().unwrap())
+    duration_in_nanoseconds(args, chrono::Duration::hours(1))
 }
 
 // Time Arithmetic
@@ -801,45 +559,17 @@ fn time_sub_internal(t: Time, u: Time) -> Value {
 
 #[scalar(name = "time_sub", alias = "age")]
 fn time_sub(args: &[Value]) -> Value {
-    if args.len() != 2 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    let blob = ok_tri!(args[0].to_blob(), "1st parameter: should be a time blob");
-    let t = tri!(Time::try_from(blob));
-
-    let blob = ok_tri!(args[1].to_blob(), "2nd parameter: should be a time blob");
-    let u = tri!(Time::try_from(blob));
-
-    time_sub_internal(t, u)
+    with_two_times(args, time_sub_internal)
 }
 
 #[scalar(name = "time_since")]
 fn time_since(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    let now = Time::new();
-
-    let blob = ok_tri!(args[0].to_blob(), "parameter should be a time blob");
-    let t = tri!(Time::try_from(blob));
-
-    time_sub_internal(now, t)
+    with_time(args, |t| time_sub_internal(Time::new(), t))
 }
 
 #[scalar(name = "time_until")]
 fn time_until(args: &[Value]) -> Value {
-    if args.len() != 1 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-
-    let now = Time::new();
-
-    let blob = ok_tri!(args[0].to_blob(), "parameter should be a time blob");
-    let t = tri!(Time::try_from(blob));
-
-    time_sub_internal(t, now)
+    with_time(args, |t| time_sub_internal(t, Time::new()))
 }
 
 // Rounding
@@ -901,110 +631,22 @@ fn time_round(args: &[Value]) -> Value {
 
 #[scalar(name = "time_fmt_iso")]
 fn time_fmt_iso(args: &[Value]) -> Value {
-    if args.len() != 1 && args.len() != 2 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-    let blob = ok_tri!(args[0].to_blob(), "1st parameter: should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    let offset_sec = {
-        if args.len() == 2 {
-            value_tri!(
-                args[1].value_type(),
-                ValueType::Integer,
-                "2nd parameter: should be an integer"
-            );
-            ok_tri!(args[1].to_integer()) as i32
-        } else {
-            0
-        }
-    };
-
-    let fmt_str = tri!(t.fmt_iso(offset_sec));
-
-    Value::from_text(fmt_str)
+    format_time(args, Time::fmt_iso)
 }
 
 #[scalar(name = "time_fmt_datetime")]
 fn time_fmt_datetime(args: &[Value]) -> Value {
-    if args.len() != 1 && args.len() != 2 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-    let blob = ok_tri!(args[0].to_blob(), "1st parameter: should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    let offset_sec = {
-        if args.len() == 2 {
-            value_tri!(
-                args[1].value_type(),
-                ValueType::Integer,
-                "2nd parameter: should be an integer"
-            );
-            ok_tri!(args[1].to_integer()) as i32
-        } else {
-            0
-        }
-    };
-
-    let fmt_str = tri!(t.fmt_datetime(offset_sec));
-
-    Value::from_text(fmt_str)
+    format_time(args, |t, offset_sec| t.fmt(offset_sec, "%F %T"))
 }
 
 #[scalar(name = "time_fmt_date")]
 fn time_fmt_date(args: &[Value]) -> Value {
-    if args.len() != 1 && args.len() != 2 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-    let blob = ok_tri!(args[0].to_blob(), "1st parameter: should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    let offset_sec = {
-        if args.len() == 2 {
-            value_tri!(
-                args[1].value_type(),
-                ValueType::Integer,
-                "2nd parameter: should be an integer"
-            );
-            ok_tri!(args[1].to_integer()) as i32
-        } else {
-            0
-        }
-    };
-
-    let fmt_str = tri!(t.fmt_date(offset_sec));
-
-    Value::from_text(fmt_str)
+    format_time(args, |t, offset_sec| t.fmt(offset_sec, "%F"))
 }
 
 #[scalar(name = "time_fmt_time")]
 fn time_fmt_time(args: &[Value]) -> Value {
-    if args.len() != 1 && args.len() != 2 {
-        return Value::error(ResultCode::InvalidArgs);
-    }
-    let blob = ok_tri!(args[0].to_blob(), "1st parameter: should be a time blob");
-
-    let t = tri!(Time::try_from(blob));
-
-    let offset_sec = {
-        if args.len() == 2 {
-            value_tri!(
-                args[1].value_type(),
-                ValueType::Integer,
-                "2nd parameter: should be an integer"
-            );
-            ok_tri!(args[1].to_integer()) as i32
-        } else {
-            0
-        }
-    };
-
-    let fmt_str = tri!(t.fmt_time(offset_sec));
-
-    Value::from_text(fmt_str)
+    format_time(args, |t, offset_sec| t.fmt(offset_sec, "%T"))
 }
 
 #[scalar(name = "time_parse")]
@@ -1045,6 +687,94 @@ fn time_parse(args: &[Value]) -> Value {
         .unwrap();
 
     Time::from_datetime(dt.and_utc()).into_blob()
+}
+
+/// Runs `f` on the time of a function that takes one time argument.
+fn with_time(args: &[Value], f: impl FnOnce(Time) -> Value) -> Value {
+    if args.len() != 1 {
+        return Value::error(ResultCode::InvalidArgs);
+    }
+
+    let blob = ok_tri!(args[0].to_blob(), "parameter should be a time blob");
+
+    let t = tri!(Time::try_from(blob));
+
+    f(t)
+}
+
+/// Runs `f` on the times of a function that takes two time arguments.
+fn with_two_times(args: &[Value], f: impl FnOnce(Time, Time) -> Value) -> Value {
+    if args.len() != 2 {
+        return Value::error(ResultCode::InvalidArgs);
+    }
+
+    let blob = ok_tri!(args[0].to_blob(), "1st parameter: should be a time blob");
+
+    let t = tri!(Time::try_from(blob));
+
+    let blob = ok_tri!(args[1].to_blob(), "2nd parameter: should be a time blob");
+
+    let u = tri!(Time::try_from(blob));
+
+    f(t, u)
+}
+
+/// The time that is the integer argument after the Unix epoch, in the units
+/// that `to_datetime` reads.
+fn time_from_integer(args: &[Value], to_datetime: fn(i64) -> Option<DateTime<Utc>>) -> Value {
+    if args.len() != 1 {
+        return Value::error(ResultCode::InvalidArgs);
+    }
+
+    value_tri!(
+        args[0].value_type(),
+        ValueType::Integer,
+        "parameter should be an integer"
+    );
+
+    let units = ok_tri!(args[0].to_integer());
+
+    let dt = ok_tri!(to_datetime(units));
+
+    Time::from_datetime(dt).into_blob()
+}
+
+/// The number of nanoseconds in `duration`, for a function that takes no
+/// arguments.
+fn duration_in_nanoseconds(args: &[Value], duration: chrono::Duration) -> Value {
+    if !args.is_empty() {
+        return Value::error(ResultCode::InvalidArgs);
+    }
+    Value::from_integer(duration.num_nanoseconds().unwrap())
+}
+
+/// The text that `format` gives for the time argument and the optional
+/// timezone offset argument, in seconds east of UTC.
+fn format_time(args: &[Value], format: impl FnOnce(&Time, i32) -> Result<String>) -> Value {
+    if args.len() != 1 && args.len() != 2 {
+        return Value::error(ResultCode::InvalidArgs);
+    }
+
+    let blob = ok_tri!(args[0].to_blob(), "1st parameter: should be a time blob");
+
+    let t = tri!(Time::try_from(blob));
+
+    let offset_sec = {
+        if args.len() == 2 {
+            value_tri!(
+                args[1].value_type(),
+                ValueType::Integer,
+                "2nd parameter: should be an integer"
+            );
+            ok_tri!(args[1].to_integer()) as i32
+        } else {
+            0
+        }
+    };
+
+    let fmt_str = tri!(format(&t, offset_sec));
+
+    Value::from_text(fmt_str)
 }
 
 #[cfg(test)]

@@ -13,8 +13,8 @@ Some Turso features are still experimental and must be explicitly enabled before
 | Feature | Flag | Description |
 |---------|------|-------------|
 | Views | `views` | [CREATE VIEW](/docs/sql-reference/statements/create-view) and [CREATE MATERIALIZED VIEW](/docs/sql-reference/statements/create-materialized-view) |
-| Custom Types | `custom_types` | [CREATE TYPE](/docs/sql-reference/statements/create-type), [DROP TYPE](/docs/sql-reference/statements/drop-type), [CREATE DOMAIN](/docs/sql-reference/statements/create-domain), and [DROP DOMAIN](/docs/sql-reference/statements/drop-domain) for STRICT tables. A database that uses custom types or array columns can only be opened with this flag. |
-| Encryption | `encryption` | At-rest encryption via [PRAGMA cipher / hexkey](/docs/sql-reference/pragmas#encryption) |
+| Encryption | `encryption` | At-rest encryption using [open-time cipher/key options](/docs/sql-reference/pragmas#encryption) |
+| Sync Encryption | `sync_encryption` | Local encryption of synced replicas; also enables `encryption`. See [encrypted sync configuration](https://github.com/tursodatabase/turso/blob/main/sync/ENCRYPTION.md). |
 | Index Methods | `index_method` | [CREATE INDEX ... USING](/docs/sql-reference/statements/create-index#using-clause) for FTS and custom index types |
 | Autovacuum | `autovacuum` | Automatic database file compaction |
 | Vacuum | `vacuum` | In-place [VACUUM](/docs/sql-reference/statements/vacuum) compaction |
@@ -36,7 +36,7 @@ Generated columns are no longer experimental. Virtual [`GENERATED ALWAYS AS`](/d
 Pass `--experimental-<feature>` flags when starting `tursodb`:
 
 ```bash
-tursodb --experimental-views --experimental-custom-types database.db
+tursodb --experimental-views database.db
 ```
 
 Multiple flags can be combined:
@@ -44,12 +44,13 @@ Multiple flags can be combined:
 ```bash
 tursodb \
   --experimental-views \
-  --experimental-custom-types \
   --experimental-encryption \
   --experimental-index-method \
   --experimental-vacuum \
   database.db
 ```
+
+The encryption flag enables the feature; it does not configure encryption. Supply both cipher and key in the database URI or binding open options. A database's encryption identity and encrypted page layout cannot change after open. Encryption PRAGMA assignments are rejected. Key-bearing CLI URIs can expose credentials through process arguments and shell history.
 
 ## Rust SDK
 
@@ -61,7 +62,6 @@ use turso::Builder;
 let db = Builder::new_local("database.db")
     .experimental_encryption(true)
     .experimental_materialized_views(true)
-    .experimental_custom_types(true)
     .experimental_index_method(true)
     .experimental_vacuum(true)
     .experimental_autovacuum(true)
@@ -79,7 +79,7 @@ import turso
 
 conn = turso.connect(
     "database.db",
-    experimental_features="views,custom_types,vacuum",
+    experimental_features="views,vacuum",
 )
 ```
 
@@ -91,7 +91,7 @@ Pass an array of feature strings to the `experimental` option:
 import { Database } from "@tursodatabase/libsql";
 
 const db = new Database("file:database.db", {
-    experimental: ["views", "custom_types", "encryption", "vacuum"],
+    experimental: ["views", "encryption", "vacuum"],
 });
 ```
 
@@ -102,7 +102,7 @@ Set the `ExperimentalFeatures` field as a comma-separated string:
 ```go
 db, err := turso.NewDatabase(turso.TursoDatabaseConfig{
     Path: "database.db",
-    ExperimentalFeatures: "views,custom_types,vacuum",
+    ExperimentalFeatures: "views,vacuum",
 })
 ```
 
@@ -117,25 +117,27 @@ db, err := sql.Open("turso", "database.db?experimental=views,vacuum")
 The Java binding currently supports encryption through a dedicated method:
 
 ```java
-TursoDB db = TursoDB.openWithEncryption(
+TursoDB db = TursoDB.createWithEncryption(
+    "jdbc:turso:database.db",
     "database.db",
-    OpenFlags.CREATE,
-    "aegis256",
+    TursoEncryptionCipher.AEGIS_256,
     "your-hex-key-here"
 );
 ```
+
+Give both the cipher and the key. If you give only one of them, or a key that is not valid for the cipher, the method throws an `SQLException` and does not create the database file.
 
 ## .NET SDK
 
-The .NET binding currently supports encryption through the C FFI:
+The .NET binding supports encryption through the `Encryption Cipher` and `Encryption Key` connection string options:
 
 ```csharp
-var db = Database.OpenWithEncryption(
-    "database.db",
-    "aegis256",
-    "your-hex-key-here"
-);
+using var connection = new TursoConnection(
+    "Data Source=database.db;Encryption Cipher=aegis256;Encryption Key=your-hex-key-here");
+connection.Open();
 ```
+
+Give both options. If you give only one of them, `Open()` throws an `InvalidOperationException` and does not create the database file. A value that is empty or has only whitespace counts as not given. A key that is not valid for the cipher also makes `Open()` fail without creating the file.
 
 ## See Also
 

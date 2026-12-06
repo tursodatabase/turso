@@ -1,8 +1,8 @@
+use crate::ast::{self, Expr, ResolveType, SubqueryType, TableInternalId, UnaryOperator};
 use crate::error::{SQLITE_CONSTRAINT_TRIGGER, SQLITE_ERROR};
 use crate::translate::optimizer::constraints::ConstraintOperator;
 use crate::turso_assert;
 use tracing::{instrument, Level};
-use turso_parser::ast::{self, Expr, ResolveType, SubqueryType, TableInternalId, UnaryOperator};
 
 use super::collate::{
     check_collate_operand, check_expr_collation, comparison_collation, first_collation,
@@ -16,7 +16,7 @@ use super::plan::TableReferences;
 use crate::function::FtsFunc;
 #[cfg(feature = "json")]
 use crate::function::JsonFunc;
-use crate::function::{Func, FuncCtx, MathFuncArity, ScalarFunc, VectorFunc};
+use crate::function::{Func, FuncCtx, MathFuncArity, ScalarFunc};
 use crate::schema::{
     BTreeTable, ColDef, Column, ColumnLayout, GeneratedType, ParenthesizedJoinColumn,
     ParenthesizedJoinColumnVisibility, Table, Type, TypeDef,
@@ -42,7 +42,11 @@ mod affinity;
 mod arrays;
 mod binary;
 mod binding;
-pub(crate) use binding::validate_function_tail;
+pub(crate) use binding::{
+    bind_self_reference, bind_stored_self_reference, bound_to_table, QueryBindContext,
+    SelfReference,
+};
+pub(crate) use binding::{pure_call_place, validate_function_tail};
 mod columns;
 mod condition;
 mod custom_type_operators;
@@ -92,25 +96,25 @@ pub(crate) use affinity::{
     comparison_affinity, do_comparison_affinity, expr_data_type, get_expr_affinity,
     StorageClassMask,
 };
-pub(crate) use arrays::{
-    emit_array_decode, emit_array_leaf_loop, emit_custom_type_decode_columns,
-    emit_custom_type_encode_columns, ArrayInput,
-};
+pub(crate) use arrays::{emit_array_leaf_loop, emit_custom_type_encode_columns, ArrayInput};
 pub(crate) use binary::{row_value_component_expr, row_value_len};
-pub(crate) use binding::check_custom_types;
-pub use binding::{bind_and_rewrite_expr, BindingBehavior};
-pub(super) use binding::{find_unqualified_column, lookup_unqualified_column};
-pub(crate) use columns::emit_encoded_default;
-pub use columns::{emit_stored_column, emit_table_column, emit_table_column_for_dml};
+pub use binding::{bind_and_rewrite_expr, bind_names_and_subqueries, BindScope};
+pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
+pub(crate) use columns::{emit_encoded_default, DefaultTarget};
+pub use columns::{emit_stored_column, emit_table_column};
 pub use condition::translate_condition_expr;
+pub(crate) use condition::{emit_schema_condition_flag, translate_check_constraint_jumps};
 pub(crate) use custom_type_operators::{
-    check_custom_operator, custom_operator_call, emit_operator_call_on_registers,
+    check_custom_operator, check_in_subquery_operator, choose_aggregate_function,
+    common_type_input, custom_operator_call, emit_operator_call_on_registers,
+    read_literal_operands,
 };
 pub(crate) use custom_types::read_untyped_operand_as;
 pub(crate) use custom_types::{
-    emit_constraint_values_decode, emit_decode, emit_dml_expr_index_value,
-    emit_encode_for_comparison, emit_store_value, emit_trigger_decode_registers, emit_type_expr,
-    emit_untyped_operand_store, emit_user_facing_column_value,
+    emit_coerce_rowid, emit_constraint_values_output, emit_conversion_with_params,
+    emit_dml_expr_index_value, emit_dml_partial_index_where, emit_encode_for_comparison,
+    emit_output_for_assignment, emit_output_for_other_type, emit_store_value,
+    emit_untyped_operand_store,
 };
 pub(crate) use custom_types::{runs_custom_type_function, takes_input_of_type};
 pub use emission::{
@@ -125,9 +129,10 @@ pub(crate) use translator::is_sqlite_cast_to;
 pub use translator::{
     resolve_expr, translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
 };
+pub(crate) use utils::column_reference_name;
 pub use utils::{
-    as_binary_components, maybe_apply_affinity, sanitize_string, truth_test_rhs, unwrap_parens,
-    unwrap_parens_owned,
+    as_binary_components, maybe_apply_affinity, sanitize_string, skip_parens_and_collate,
+    truth_test_rhs, unwrap_parens, unwrap_parens_owned,
 };
 pub use vectors::expr_vector_size;
 pub(crate) use walk::expression_can_fail_on_input;
@@ -135,5 +140,5 @@ pub use walk::{
     expr_contains_function_that_changes_within_statement,
     expr_contains_nondeterministic_scalar_function, expr_references_any_subquery,
     expr_references_outer_query, expr_references_subquery_id, walk_expr, walk_expr_mut,
-    WalkControl,
+    walk_expr_mut_post, WalkControl,
 };
