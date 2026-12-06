@@ -33,6 +33,14 @@ class JDBC4StatementTest {
   }
 
   @Test
+  void execute_empty_select_should_return_true() throws SQLException {
+    assertTrue(stmt.execute("SELECT 1 WHERE 0"));
+    try (ResultSet rs = stmt.getResultSet()) {
+      assertFalse(rs.next());
+    }
+  }
+
+  @Test
   void execute_ddl_should_return_false() throws Exception {
     assertFalse(stmt.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT);"));
   }

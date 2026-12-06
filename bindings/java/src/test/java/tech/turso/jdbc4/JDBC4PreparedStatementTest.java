@@ -26,6 +26,16 @@ class JDBC4PreparedStatementTest {
   }
 
   @Test
+  void executeReturnsTrueForEmptyResultSet() throws SQLException {
+    try (PreparedStatement stmt = connection.prepareStatement("SELECT 1 WHERE 0")) {
+      assertTrue(stmt.execute());
+      try (ResultSet rs = stmt.getResultSet()) {
+        assertFalse(rs.next());
+      }
+    }
+  }
+
+  @Test
   void testSetBoolean() throws SQLException {
     connection.prepareStatement("CREATE TABLE test (col INTEGER)").execute();
     PreparedStatement stmt =

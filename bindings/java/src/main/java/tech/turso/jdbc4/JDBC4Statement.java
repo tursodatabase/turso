@@ -207,7 +207,7 @@ public class JDBC4Statement implements Statement {
             updateGeneratedKeys();
             updateCount = statement.totalChanges() - previousChanges;
 
-            return result;
+            return result || statement.getResultSet().getColumnNames().length > 0;
           } finally {
             connectionLock.unlock();
           }
