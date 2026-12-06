@@ -1594,36 +1594,33 @@ mod immutable_record {
         }
     }
 
-    /// [`write_varint`] with the one-byte case inline.
+    /// [`write_varint`] with the 1- and 2-byte cases inline.
     #[inline(always)]
     fn write_short_varint(out: &mut [u8], value: u64) -> usize {
+        write_varint_1_or_2(out, value).unwrap_or_else(|| write_varint(out, value))
+    }
+
+    #[inline(always)]
+    fn write_varint_1_or_2(out: &mut [u8], value: u64) -> Option<usize> {
         if value <= 0x7f {
             out[0] = value as u8;
-            return 1;
+            Some(1)
+        } else if value <= 0x3fff {
+            out[0] = (((value >> 7) & 0x7f) | 0x80) as u8;
+            out[1] = (value & 0x7f) as u8;
+            Some(2)
+        } else {
+            None
         }
-        write_varint(out, value)
     }
 
     /// Appends the bytes of `value` for `serial_type` to `out`.
     #[inline(always)]
     fn append_value(out: &mut ValueBlob, value: ValueRef<'_>, serial_type: SerialType) {
         match value {
-            ValueRef::Null => {}
-            ValueRef::Numeric(Numeric::Integer(i)) => match serial_type.kind() {
-                SerialTypeKind::ConstInt0 | SerialTypeKind::ConstInt1 => {}
-                SerialTypeKind::I8 => out.push(i as u8),
-                SerialTypeKind::I16 => out.extend_from_slice(&(i as i16).to_be_bytes()),
-                // Without the most significant byte.
-                SerialTypeKind::I24 => out.extend_from_slice(&(i as i32).to_be_bytes()[1..]),
-                SerialTypeKind::I32 => out.extend_from_slice(&(i as i32).to_be_bytes()),
-                // Without the two most significant bytes.
-                SerialTypeKind::I48 => out.extend_from_slice(&i.to_be_bytes()[2..]),
-                SerialTypeKind::I64 => out.extend_from_slice(&i.to_be_bytes()),
-                other => panic!("Serial type is not an integer: {other:?}"),
-            },
-            ValueRef::Numeric(Numeric::Float(f)) => out.extend_from_slice(&f.to_record_bytes()),
             ValueRef::Text(t) => out.extend_from_slice(t.value.as_bytes()),
             ValueRef::Blob(b) => out.extend_from_slice(b),
+            _ => with_scalar_body(value, serial_type, |body| out.extend_from_slice(body)),
         }
     }
 
@@ -2065,42 +2062,9 @@ mod immutable_record {
             buf: RecordBuf,
         ) -> Result<Self> {
             let RecordBuf(mut buf) = buf;
-            let mut size_header = 0;
-            let mut size_values = 0;
-
-            // Sizing pass: the cloneable iterator is walked again below to
-            // write the serial types and the values.
-            for value in values.clone() {
-                let serial_type = SerialType::from(value.as_value_ref());
-                size_header += varint_len(serial_type.into());
-                size_values += serial_type.size();
-            }
-
-            let header_size = Record::calc_header_size(size_header);
-            let total_size = header_size + size_values;
-            if total_size > Value::MAX_BLOB_LENGTH as usize {
-                return Err(LimboError::TooBig);
-            }
-            buf.try_reserve_exact(total_size)?;
-            // Only the header is zeroed before the writing pass. The values
-            // are appended after it, so the bytes of a large text or blob are
-            // written once.
-            buf.resize(header_size, 0);
-
-            // Writing pass: each serial type goes into the header and each
-            // value after it, the varints straight into their place.
-            let mut header_pos = write_short_varint(&mut buf[..header_size], header_size as u64);
-            for value in values {
-                let value = value.as_value_ref();
-                let serial_type = SerialType::from(value);
-                header_pos +=
-                    write_short_varint(&mut buf[header_pos..header_size], serial_type.into());
-                append_value(&mut buf, value, serial_type);
-            }
-            crate::turso_assert!(
-                header_pos == header_size && buf.len() == total_size,
-                "record sizing pass and writing pass disagree"
-            );
+            let size = record_size(values.clone())?;
+            buf.try_reserve_exact(size.total)?;
+            append_record(values, size, &mut buf)?;
             Ok(Self {
                 payload: Value::Blob(buf),
             })
@@ -2210,9 +2174,229 @@ mod immutable_record {
             }
         }
     }
+
+    /// The size of the record of some values, from [record_size].
+    #[derive(Debug, Clone, Copy)]
+    pub struct RecordSize {
+        header: usize,
+        total: usize,
+    }
+
+    impl RecordSize {
+        /// The size of an empty SQLite record (header byte `1` only).
+        pub const EMPTY: Self = Self {
+            header: 1,
+            total: 1,
+        };
+
+        /// The number of bytes of the record.
+        #[inline]
+        pub const fn total(&self) -> usize {
+            self.total
+        }
+    }
+
+    /// Maximum byte length of a 1-column scalar record (`[2, serial_type, up to 8 body bytes]`).
+    pub const MAX_SCALAR_RECORD_LEN: usize = 10;
+
+    /// Max TEXT/BLOB byte lengths whose serial type (`12 + 2*n` / `13 + 2*n`) fits
+    /// in a 1-byte (`<= 0x7f`) or 2-byte (`<= 0x3fff`) varint.
+    const SINGLE_VARINT_1B_MAX_BYTES: usize = 57;
+    const SINGLE_VARINT_2B_MAX_BYTES: usize = 8185;
+
+    /// Encoded byte length of a 1-column SQLite record for any scalar or
+    /// TEXT/BLOB up to 8,185 bytes, or `None` when callers should use [record_size].
+    #[inline(always)]
+    pub fn single_value_record_len(value: ValueRef<'_>) -> Option<usize> {
+        let n = match value {
+            ValueRef::Text(t) => t.value.len(),
+            ValueRef::Blob(b) => b.len(),
+            _ => return scalar_record_len(value),
+        };
+        if n <= SINGLE_VARINT_1B_MAX_BYTES {
+            Some(2 + n)
+        } else if n <= SINGLE_VARINT_2B_MAX_BYTES {
+            Some(3 + n)
+        } else {
+            None
+        }
+    }
+
+    /// Writes the header (or full record, if scalar) of a 1-column record accepted
+    /// by [single_value_record_len] into `dst` (at least [MAX_SCALAR_RECORD_LEN]
+    /// bytes), returning `(bytes_written, trailing_bytes)`.
+    #[inline(always)]
+    pub fn write_single_value_record<'a>(value: ValueRef<'a>, dst: &mut [u8]) -> (usize, &'a [u8]) {
+        let (st, bytes) = match value {
+            ValueRef::Text(t) => {
+                let bytes = t.value.as_bytes();
+                (u64::from(SerialType::text(bytes.len() as u64)), bytes)
+            }
+            ValueRef::Blob(b) => (u64::from(SerialType::blob(b.len() as u64)), b),
+            _ => return (write_scalar_record(value, dst), &[]),
+        };
+        let varint_len = write_varint_1_or_2(&mut dst[1..], st)
+            .expect("serial type fits in 1 or 2 varint bytes");
+        let header_len = 1 + varint_len;
+        dst[0] = header_len as u8;
+        (header_len, bytes)
+    }
+
+    /// Encoded byte length (2..=10) of a 1-column scalar record, or `None` for TEXT/BLOB.
+    #[inline(always)]
+    pub fn scalar_record_len(value: ValueRef<'_>) -> Option<usize> {
+        if matches!(value, ValueRef::Text(_) | ValueRef::Blob(_)) {
+            return None;
+        }
+        Some(2 + SerialType::from(value).size())
+    }
+
+    /// Writes a 1-column scalar record into `dst` (at least [MAX_SCALAR_RECORD_LEN]
+    /// bytes) and returns the byte count written.
+    #[inline(always)]
+    pub fn write_scalar_record(value: ValueRef<'_>, dst: &mut [u8]) -> usize {
+        let serial_type = SerialType::from(value);
+        dst[0] = 2;
+        dst[1] = u64::from(serial_type) as u8;
+        with_scalar_body(value, serial_type, |body| {
+            dst[2..2 + body.len()].copy_from_slice(body);
+            2 + body.len()
+        })
+    }
+
+    /// Whether `record` matches the exact SQLite encoding of a 1-column scalar
+    /// value, or `None` for TEXT/BLOB values.
+    #[inline(always)]
+    pub fn scalar_record_bytes_equal(record: &[u8], value: ValueRef<'_>) -> Option<bool> {
+        if matches!(value, ValueRef::Text(_) | ValueRef::Blob(_)) {
+            return None;
+        }
+        let serial_type = SerialType::from(value);
+        if record.len() < 2 || record[0] != 2 || record[1] != u64::from(serial_type) as u8 {
+            return Some(false);
+        }
+        Some(with_scalar_body(value, serial_type, |body| {
+            &record[2..] == body
+        }))
+    }
+
+    /// Passes the exact SQLite record body bytes of a scalar value to `f`.
+    /// Each arm passes a fixed-size slice so LLVM lowers writes and comparisons
+    /// without `memcpy` or `memcmp`.
+    #[inline(always)]
+    fn with_scalar_body<R>(
+        value: ValueRef<'_>,
+        serial_type: SerialType,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> R {
+        match (value, serial_type.kind()) {
+            (ValueRef::Null, _)
+            | (
+                ValueRef::Numeric(Numeric::Integer(_)),
+                SerialTypeKind::ConstInt0 | SerialTypeKind::ConstInt1,
+            ) => f(&[]),
+            (ValueRef::Numeric(Numeric::Integer(i)), SerialTypeKind::I8) => f(&[i as u8]),
+            (ValueRef::Numeric(Numeric::Integer(i)), SerialTypeKind::I16) => {
+                f(&(i as i16).to_be_bytes())
+            }
+            (ValueRef::Numeric(Numeric::Integer(i)), SerialTypeKind::I24) => {
+                f(&(i as i32).to_be_bytes()[1..])
+            }
+            (ValueRef::Numeric(Numeric::Integer(i)), SerialTypeKind::I32) => {
+                f(&(i as i32).to_be_bytes())
+            }
+            (ValueRef::Numeric(Numeric::Integer(i)), SerialTypeKind::I48) => {
+                f(&i.to_be_bytes()[2..])
+            }
+            (ValueRef::Numeric(Numeric::Integer(i)), SerialTypeKind::I64) => f(&i.to_be_bytes()),
+            (ValueRef::Numeric(Numeric::Float(v)), SerialTypeKind::F64) => f(&v.to_record_bytes()),
+            _ => unreachable!("with_scalar_body only accepts scalar values"),
+        }
+    }
+
+    /// Returns the size of the record of `values`, or `TooBig` if the record is
+    /// larger than a blob can be.
+    #[inline]
+    pub fn record_size<'a>(
+        values: impl IntoIterator<Item = impl AsValueRef + 'a>,
+    ) -> Result<RecordSize> {
+        let mut size_header = 0;
+        let mut size_values = 0;
+        for value in values {
+            let serial_type = SerialType::from(value.as_value_ref());
+            size_header += varint_len(serial_type.into());
+            size_values += serial_type.size();
+        }
+        let header = Record::calc_header_size(size_header);
+        let total = header + size_values;
+        if total > Value::MAX_BLOB_LENGTH as usize {
+            return Err(LimboError::TooBig);
+        }
+        Ok(RecordSize { header, total })
+    }
+
+    /// Appends the record of `values` to `out`. `size` is what [record_size]
+    /// returned for the same values.
+    #[inline]
+    pub fn append_record<'a>(
+        values: impl IntoIterator<Item = impl AsValueRef + 'a>,
+        size: RecordSize,
+        out: &mut ValueBlob,
+    ) -> Result<()> {
+        if out.capacity() - out.len() < size.total {
+            out.try_reserve(size.total)?;
+        }
+        if size.total == 1 {
+            out.push(1);
+            return Ok(());
+        }
+        if size.header == 2 {
+            // A 2-byte header holds one 1-byte serial type (all scalars and text/blobs <= 57 bytes).
+            let mut iter = values.into_iter();
+            let item = iter
+                .next()
+                .expect("2-byte record header must have one value");
+            let value = item.as_value_ref();
+            crate::turso_assert!(
+                iter.next().is_none(),
+                "2-byte record header must have exactly one value"
+            );
+            let serial_type = SerialType::from(value);
+            let st_byte = u64::from(serial_type) as u8;
+            out.extend_from_slice(&[2, st_byte]);
+            append_value(out, value, serial_type);
+            return Ok(());
+        }
+        let start = out.len();
+        let header_end = start + size.header;
+        // Only the header is zeroed before the writing pass. The values are
+        // appended after it, so the bytes of a large text or blob are written
+        // once.
+        out.resize(header_end, 0);
+
+        // Each serial type goes into the header and each value after it, the
+        // varints straight into their place.
+        let mut header_pos =
+            start + write_short_varint(&mut out[start..header_end], size.header as u64);
+        for value in values {
+            let value = value.as_value_ref();
+            let serial_type = SerialType::from(value);
+            header_pos += write_short_varint(&mut out[header_pos..header_end], serial_type.into());
+            append_value(out, value, serial_type);
+        }
+        crate::turso_assert!(
+            header_pos == header_end && out.len() == start + size.total,
+            "record sizing pass and writing pass disagree"
+        );
+        Ok(())
+    }
 }
 
-pub use immutable_record::{ImmutableRecord, ImmutableRecordRef, InlineValues, RecordBuf};
+pub use immutable_record::{
+    append_record, record_size, scalar_record_bytes_equal, scalar_record_len,
+    single_value_record_len, write_scalar_record, write_single_value_record, ImmutableRecord,
+    ImmutableRecordRef, InlineValues, RecordBuf, RecordSize, MAX_SCALAR_RECORD_LEN,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Record {
@@ -3587,14 +3771,13 @@ impl SerialType {
             7 => SerialTypeKind::F64,
             8 => SerialTypeKind::ConstInt0,
             9 => SerialTypeKind::ConstInt1,
-            n if n >= 12 => match n % 2 {
-                0 => SerialTypeKind::Blob,
-                1 => SerialTypeKind::Text,
-                _ => {
-                    mark_unlikely();
-                    unreachable!();
+            n if n >= 12 => {
+                if n.is_multiple_of(2) {
+                    SerialTypeKind::Blob
+                } else {
+                    SerialTypeKind::Text
                 }
-            },
+            }
             _ => {
                 mark_unlikely();
                 unreachable!();
@@ -3602,6 +3785,7 @@ impl SerialType {
         }
     }
 
+    #[inline(always)]
     pub const fn size(&self) -> usize {
         match self.kind() {
             SerialTypeKind::Null => 0,
@@ -3648,6 +3832,7 @@ pub fn get_serial_type_size(serial: u64) -> Result<usize> {
 }
 
 impl<T: AsValueRef> From<T> for SerialType {
+    #[inline(always)]
     fn from(value: T) -> Self {
         let value = value.as_value_ref();
         match value {
@@ -5717,5 +5902,256 @@ mod tests {
         for value in values {
             assert_eq!(value.try_clone().unwrap(), value);
         }
+    }
+
+    #[test]
+    fn test_encode_scalar_record_matches_append_record_at_all_boundaries() {
+        // Given SQLite values spanning every integer width edge, float/NaN edge, NULL, and text/blob widths
+        let scalar_cases = [
+            Value::Null,
+            Value::from_i64(0),
+            Value::from_i64(1),
+            Value::from_i64(-1),
+            Value::from_i64(I8_LOW),
+            Value::from_i64(I8_HIGH),
+            Value::from_i64(I8_LOW - 1),
+            Value::from_i64(I8_HIGH + 1),
+            Value::from_i64(I16_LOW),
+            Value::from_i64(I16_HIGH),
+            Value::from_i64(I16_LOW - 1),
+            Value::from_i64(I16_HIGH + 1),
+            Value::from_i64(I24_LOW),
+            Value::from_i64(I24_HIGH),
+            Value::from_i64(I24_LOW - 1),
+            Value::from_i64(I24_HIGH + 1),
+            Value::from_i64(I32_LOW),
+            Value::from_i64(I32_HIGH),
+            Value::from_i64(I32_LOW - 1),
+            Value::from_i64(I32_HIGH + 1),
+            Value::from_i64(I48_LOW),
+            Value::from_i64(I48_HIGH),
+            Value::from_i64(I48_LOW - 1),
+            Value::from_i64(I48_HIGH + 1),
+            Value::from_i64(i64::MIN),
+            Value::from_i64(i64::MAX),
+            Value::from_f64(0.0),
+            Value::from_f64(-0.0),
+            Value::from_f64(12345.6789),
+            Value::from_f64(f64::INFINITY),
+            Value::from_f64(f64::NEG_INFINITY),
+            Value::from_f64(f64::from_bits(0x7ff8_0000_0000_0000)),
+            Value::from_f64(f64::from_bits(0xfff8_0000_0000_0001)),
+        ];
+
+        // When encoding each scalar with write_scalar_record and with record_size + append_record
+        for value in &scalar_cases {
+            let expected_len = scalar_record_len(value.as_ref()).expect("scalar must have len");
+            let mut fast_buf = [0u8; MAX_SCALAR_RECORD_LEN];
+            let fast_len = write_scalar_record(value.as_ref(), &mut fast_buf);
+            let mut out: ValueBlob = vec![];
+            let size = record_size([value]).unwrap();
+            append_record([value], size, &mut out).unwrap();
+            let reference = ImmutableRecord::from_values(std::slice::from_ref(value), 1).unwrap();
+
+            // Then scalar_record_len, write_scalar_record, scalar_record_bytes_equal, and append_record agree bit-for-bit
+            assert_eq!(expected_len, out.len(), "value={value:?}");
+            assert_eq!(fast_len, expected_len, "value={value:?}");
+            assert_eq!(&fast_buf[..fast_len], out.as_slice(), "value={value:?}");
+            assert_eq!(
+                scalar_record_bytes_equal(out.as_slice(), value.as_ref()),
+                Some(true),
+                "value={value:?}"
+            );
+            assert_eq!(out.as_slice(), reference.get_payload(), "value={value:?}");
+        }
+
+        // When encoding empty records and 1-column text/blob records across 1-byte (57/58) and 2-byte (8185/8186) varint edges
+        let mut empty_out: ValueBlob = vec![];
+        append_record(&[] as &[ValueRef], RecordSize::EMPTY, &mut empty_out).unwrap();
+        assert_eq!(empty_out.as_slice(), &[1]);
+        for len in [0usize, 1, 56, 57, 58, 100, 128, 8185, 8186] {
+            let text = Value::build_text("a".repeat(len));
+            let blob = Value::from_slice(&vec![0x5Au8; len]).unwrap();
+            for value in [text, blob] {
+                assert!(scalar_record_len(value.as_ref()).is_none());
+                assert!(scalar_record_bytes_equal(&[], value.as_ref()).is_none());
+                let mut out: ValueBlob = vec![];
+                let size = record_size([&value]).unwrap();
+                append_record([&value], size, &mut out).unwrap();
+                let reference =
+                    ImmutableRecord::from_values(std::slice::from_ref(&value), 1).unwrap();
+
+                // Then append_record and write_single_value_record match ImmutableRecord::from_values across varint boundaries
+                assert_eq!(out.as_slice(), reference.get_payload(), "len={len}");
+                if len <= 8185 {
+                    let fast_len = single_value_record_len(value.as_ref()).unwrap();
+                    let mut head = [0u8; MAX_SCALAR_RECORD_LEN];
+                    let (head_len, tail) = write_single_value_record(value.as_ref(), &mut head);
+                    let mut single_out: ValueBlob = vec![];
+                    single_out.extend_from_slice(&head[..head_len]);
+                    single_out.extend_from_slice(tail);
+                    assert_eq!(fast_len, out.len(), "len={len}");
+                    assert_eq!(single_out.as_slice(), out.as_slice(), "len={len}");
+                } else {
+                    assert!(single_value_record_len(value.as_ref()).is_none());
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct ArbRecordValue(Value);
+
+    impl quickcheck::Arbitrary for ArbRecordValue {
+        fn arbitrary(g: &mut quickcheck::Gen) -> Self {
+            let tag = u8::arbitrary(g) % 10;
+            let val = match tag {
+                0 => Value::Null,
+                1 => {
+                    const EDGES: [i64; 18] = [
+                        0,
+                        1,
+                        -1,
+                        I8_LOW,
+                        I8_HIGH,
+                        I8_LOW - 1,
+                        I8_HIGH + 1,
+                        I16_LOW,
+                        I16_HIGH,
+                        I24_LOW,
+                        I24_HIGH,
+                        I32_LOW,
+                        I32_HIGH,
+                        I48_LOW,
+                        I48_HIGH,
+                        i64::MIN,
+                        i64::MAX,
+                        1i64 << 53,
+                    ];
+                    Value::from_i64(*g.choose(&EDGES).unwrap())
+                }
+                2 | 3 => Value::from_i64(i64::arbitrary(g)),
+                4 => {
+                    const FLOATS: [u64; 10] = [
+                        0.0f64.to_bits(),
+                        (-0.0f64).to_bits(),
+                        1.0f64.to_bits(),
+                        (-1.0f64).to_bits(),
+                        f64::MIN_POSITIVE.to_bits(),
+                        f64::from_bits(1).to_bits(),
+                        f64::INFINITY.to_bits(),
+                        f64::NEG_INFINITY.to_bits(),
+                        0x7ff8_0000_0000_0000,
+                        0xfff8_0000_0000_0001,
+                    ];
+                    Value::from_f64(f64::from_bits(*g.choose(&FLOATS).unwrap()))
+                }
+                5 => Value::from_f64(f64::from_bits(u64::arbitrary(g))),
+                6 | 7 => {
+                    let len = match u8::arbitrary(g) % 5 {
+                        0 => usize::arbitrary(g) % 64,
+                        1 => 55 + (usize::arbitrary(g) % 10),
+                        2 => 95 + (usize::arbitrary(g) % 40),
+                        3 => 8180 + (usize::arbitrary(g) % 14),
+                        _ => 0,
+                    };
+                    let mut s = String::with_capacity(len);
+                    for _ in 0..len {
+                        let b = u8::arbitrary(g);
+                        s.push(match b % 5 {
+                            0 => '\0',
+                            1 => ' ',
+                            2 => (b'a' + (b % 26)) as char,
+                            3 => (b'A' + (b % 26)) as char,
+                            _ => 'é',
+                        });
+                    }
+                    Value::build_text(s)
+                }
+                _ => {
+                    let len = match u8::arbitrary(g) % 5 {
+                        0 => usize::arbitrary(g) % 64,
+                        1 => 55 + (usize::arbitrary(g) % 10),
+                        2 => 95 + (usize::arbitrary(g) % 40),
+                        3 => 8180 + (usize::arbitrary(g) % 14),
+                        _ => 0,
+                    };
+                    let mut bytes = std::vec::Vec::with_capacity(len);
+                    for _ in 0..len {
+                        bytes.push(u8::arbitrary(g));
+                    }
+                    Value::from_slice(&bytes).unwrap()
+                }
+            };
+            Self(val)
+        }
+    }
+
+    #[quickcheck_macros::quickcheck]
+    fn prop_fast_single_record_helpers_match_reference(val: ArbRecordValue) -> bool {
+        // Given any arbitrary SQLite value across integer, float, text, blob, and varint boundaries
+        let value = val.0;
+        let reference = ImmutableRecord::from_values(std::slice::from_ref(&value), 1).unwrap();
+        let ref_bytes = reference.get_payload();
+
+        // When encoding through record_size + append_record and all applicable fast helpers
+        let size = record_size([&value]).unwrap();
+        let mut out: ValueBlob = vec![];
+        append_record([&value], size, &mut out).unwrap();
+        if out.as_slice() != ref_bytes {
+            return false;
+        }
+        if let Some(len) = scalar_record_len(value.as_ref()) {
+            let mut fast = [0u8; MAX_SCALAR_RECORD_LEN];
+            let fast_len = write_scalar_record(value.as_ref(), &mut fast);
+            if len != ref_bytes.len() || fast_len != len || &fast[..len] != ref_bytes {
+                return false;
+            }
+            if scalar_record_bytes_equal(ref_bytes, value.as_ref()) != Some(true) {
+                return false;
+            }
+        }
+        if let Some(len) = single_value_record_len(value.as_ref()) {
+            let mut head = [0u8; MAX_SCALAR_RECORD_LEN];
+            let (head_len, tail) = write_single_value_record(value.as_ref(), &mut head);
+            let mut single: ValueBlob = vec![];
+            single.extend_from_slice(&head[..head_len]);
+            single.extend_from_slice(tail);
+            if len != ref_bytes.len() || single.as_slice() != ref_bytes {
+                return false;
+            }
+        }
+
+        // Then ValueIterator decodes back an equal value
+        let mut iter = ValueIterator::new(out.as_slice()).unwrap();
+        let decoded = iter.next().unwrap().unwrap().to_owned().unwrap();
+        iter.next().is_none() && decoded == value
+    }
+
+    #[quickcheck_macros::quickcheck]
+    fn prop_multi_column_append_record_matches_reference(
+        vals: std::vec::Vec<ArbRecordValue>,
+    ) -> bool {
+        // Given an arbitrary 0..=6 column tuple mixing scalars and multi-byte varint text/blobs
+        let slice: std::vec::Vec<Value> = vals.into_iter().take(6).map(|v| v.0).collect();
+        let reference = ImmutableRecord::from_values(&slice, slice.len()).unwrap();
+
+        // When sizing and appending with record_size + append_record (including 2-byte inline varints)
+        let size = record_size(&slice).unwrap();
+        let mut out: ValueBlob = vec![];
+        append_record(&slice, size, &mut out).unwrap();
+
+        // Then the encoded bytes match ImmutableRecord bit-for-bit and round-trip via ValueIterator
+        if out.as_slice() != reference.get_payload() {
+            return false;
+        }
+        let mut iter = ValueIterator::new(out.as_slice()).unwrap();
+        for expected in &slice {
+            let decoded = iter.next().unwrap().unwrap().to_owned().unwrap();
+            if &decoded != expected {
+                return false;
+            }
+        }
+        iter.next().is_none()
     }
 }

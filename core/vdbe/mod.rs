@@ -747,13 +747,10 @@ impl ProgramExecutionState {
 }
 
 /// Re-entrant state for [Insn::HashBuild].
-/// Allows HashBuild to resume cleanly after async I/O without re-reading the row.
+/// Allows HashBuild to resume cleanly after async I/O without reading the
+/// rowid again. The key and payload values stay in their registers.
 #[derive(Debug)]
 pub struct OpHashBuildState {
-    pub key_values: crate::alloc::Vec<Value>,
-    pub key_idx: usize,
-    pub payload_values: crate::alloc::Vec<Value>,
-    pub payload_idx: usize,
     pub rowid: Option<i64>,
     pub cursor_id: CursorID,
     pub hash_table_id: usize,
@@ -765,8 +762,6 @@ pub struct OpHashBuildState {
 /// Allows HashProbe to resume cleanly after async probe-row buffering I/O.
 #[derive(Debug)]
 pub struct OpHashProbeState {
-    /// Cached probe key values to avoid re-reading from registers
-    pub probe_keys: crate::alloc::Vec<Value>,
     /// Hash table register being probed
     pub hash_table_id: usize,
     /// Partition index being loaded (if any)
@@ -1223,8 +1218,6 @@ pub struct ProgramState {
     /// This is used when statement in auto-commit mode reseted after previous uncomplete execution - in which case we may need to rollback transaction started on previous attempt
     pub(crate) auto_txn_cleanup: TxnCleanup,
     pub explain_state: RwLock<ExplainState>,
-    /// Scratch buffer for [Insn::HashDistinct] to avoid per-row allocations.
-    distinct_key_values: Vec<Value>,
     hash_tables: FxHashMap<usize, HashTable>,
     /// TempFile handles for ephemeral cursors, keyed by cursor_id.
     /// Dropping removes the temp file from disk.
@@ -1389,7 +1382,6 @@ impl ProgramState {
             seek_state: OpSeekState::Start,
             metrics: StatementMetrics::new(),
             cursor_work: new_cursor_work_handle(),
-            distinct_key_values: Vec::new(),
             op_vacuum_state: VacuumOpState::None,
             view_delta_state: ViewDeltaApplyState::NotStarted,
             populate_matviews_state: None,
@@ -1633,7 +1625,6 @@ impl ProgramState {
         self.tx_read_only_at_start = false;
         self.write_baseline = WriteBaseline::None;
         self.has_stmt_transaction = false;
-        self.distinct_key_values.clear();
         self.attached_savepoint_pagers.clear();
         *self.n_change.get_mut() = 0;
         *self.n_total_change.get_mut() = 0;
