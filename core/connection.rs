@@ -4832,22 +4832,13 @@ impl Connection {
     }
 
     /// Checks that the main database can become encrypted through this
-    /// connection. `running` is true when the PRAGMA runs. Only then are the
-    /// active statements checked: the running PRAGMA is one of them, and a
-    /// PRAGMA that is prepared again when it starts to run is one as well.
+    /// connection. The last check, [Pager::check_can_encrypt_new_database],
+    /// also checks that the encryption feature is on and that the database is
+    /// not encrypted. `running` is true when the PRAGMA runs. Only then are
+    /// the active statements checked: the running PRAGMA is one of them, and
+    /// a PRAGMA that is prepared again when it starts to run is one as well.
     fn check_new_database_encryption(&self, running: bool) -> Result<()> {
         self.check_encryption_pragmas_enabled()?;
-        let pager = self.pager.load();
-        if !pager.is_encryption_enabled() {
-            return Err(LimboError::InvalidArgument(
-                "encryption is an opt in feature".into(),
-            ));
-        }
-        if pager.encryption_cipher() != CipherMode::None {
-            return Err(encryption_pragma_refused(
-                "the database is already encrypted",
-            ));
-        }
         if self.mvcc_enabled() {
             return Err(encryption_pragma_refused("MVCC is enabled"));
         }
@@ -4869,7 +4860,7 @@ impl Connection {
         if running && self.n_active_root_statements.load(Ordering::SeqCst) > 1 {
             return Err(encryption_pragma_refused("another statement is running"));
         }
-        pager.check_can_encrypt_new_database()
+        self.pager.load().check_can_encrypt_new_database()
     }
 
     /// Refuses `PRAGMA cipher = ...` and `PRAGMA hexkey = ...` on a
