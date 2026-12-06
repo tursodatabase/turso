@@ -2053,16 +2053,32 @@ fn bind_subquery(
         }
     } else {
         // Like SQLite, a compound takes the affinity of its last SELECT.
-        let columns: Vec<_> = plan
-            .select_result_columns()
-            .iter()
-            .enumerate()
-            .map(
-                |(i, result_col)| crate::translate::emitter::RowValueSubqueryColumn {
-                    affinity: get_expr_affinity(
+        let affinities = match &plan {
+            crate::translate::plan::Plan::Select(select_plan)
+            | crate::translate::plan::Plan::CompoundSelect {
+                right_most: select_plan,
+                ..
+            } => select_plan.subquery_column_affinities(
+                &ExprContext::new(Some(&select_plan.table_references), resolver),
+                resolver,
+            ),
+            _ => plan
+                .select_result_columns()
+                .iter()
+                .map(|result_col| {
+                    get_expr_affinity(
                         &result_col.expr,
                         &ExprContext::new(Some(plan.select_table_references()), resolver),
-                    ),
+                    )
+                })
+                .collect(),
+        };
+        let columns: Vec<_> = affinities
+            .into_iter()
+            .enumerate()
+            .map(
+                |(i, affinity)| crate::translate::emitter::RowValueSubqueryColumn {
+                    affinity,
                     expr_type: super::expr_type::query_column_type(&plan, i, resolver),
                 },
             )
