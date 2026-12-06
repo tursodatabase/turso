@@ -5995,4 +5995,140 @@ mod tests {
             }
         }
     }
+
+    #[derive(Clone, Debug)]
+    struct ArbRecordValue(Value);
+
+    impl quickcheck::Arbitrary for ArbRecordValue {
+        fn arbitrary(g: &mut quickcheck::Gen) -> Self {
+            let tag = u8::arbitrary(g) % 10;
+            let val = match tag {
+                0 => Value::Null,
+                1 => {
+                    const EDGES: [i64; 18] = [
+                        0,
+                        1,
+                        -1,
+                        I8_LOW,
+                        I8_HIGH,
+                        I8_LOW - 1,
+                        I8_HIGH + 1,
+                        I16_LOW,
+                        I16_HIGH,
+                        I24_LOW,
+                        I24_HIGH,
+                        I32_LOW,
+                        I32_HIGH,
+                        I48_LOW,
+                        I48_HIGH,
+                        i64::MIN,
+                        i64::MAX,
+                        1i64 << 53,
+                    ];
+                    Value::from_i64(*g.choose(&EDGES).unwrap())
+                }
+                2 | 3 => Value::from_i64(i64::arbitrary(g)),
+                4 => {
+                    const FLOATS: [u64; 10] = [
+                        0.0f64.to_bits(),
+                        (-0.0f64).to_bits(),
+                        1.0f64.to_bits(),
+                        (-1.0f64).to_bits(),
+                        f64::MIN_POSITIVE.to_bits(),
+                        f64::from_bits(1).to_bits(),
+                        f64::INFINITY.to_bits(),
+                        f64::NEG_INFINITY.to_bits(),
+                        0x7ff8_0000_0000_0000,
+                        0xfff8_0000_0000_0001,
+                    ];
+                    Value::from_f64(f64::from_bits(*g.choose(&FLOATS).unwrap()))
+                }
+                5 => Value::from_f64(f64::from_bits(u64::arbitrary(g))),
+                6 | 7 => {
+                    let len = match u8::arbitrary(g) % 5 {
+                        0 => usize::arbitrary(g) % 64,
+                        1 => 55 + (usize::arbitrary(g) % 10),
+                        2 => 95 + (usize::arbitrary(g) % 40),
+                        3 => 8180 + (usize::arbitrary(g) % 14),
+                        _ => 0,
+                    };
+                    let mut s = String::with_capacity(len);
+                    for _ in 0..len {
+                        let b = u8::arbitrary(g);
+                        s.push(match b % 5 {
+                            0 => '\0',
+                            1 => ' ',
+                            2 => (b'a' + (b % 26)) as char,
+                            3 => (b'A' + (b % 26)) as char,
+                            _ => 'é',
+                        });
+                    }
+                    Value::build_text(s)
+                }
+                _ => {
+                    let len = match u8::arbitrary(g) % 5 {
+                        0 => usize::arbitrary(g) % 64,
+                        1 => 55 + (usize::arbitrary(g) % 10),
+                        2 => 95 + (usize::arbitrary(g) % 40),
+                        3 => 8180 + (usize::arbitrary(g) % 14),
+                        _ => 0,
+                    };
+                    let mut bytes = std::vec::Vec::with_capacity(len);
+                    for _ in 0..len {
+                        bytes.push(u8::arbitrary(g));
+                    }
+                    Value::from_slice(&bytes).unwrap()
+                }
+            };
+            Self(val)
+        }
+    }
+
+    #[quickcheck_macros::quickcheck]
+    fn prop_single_column_append_record_matches_reference(val: ArbRecordValue) -> bool {
+        // Given any arbitrary SQLite value across integer, float, text, blob, and varint boundaries
+        let value = val.0;
+        let reference = ImmutableRecord::from_values(std::slice::from_ref(&value), 1).unwrap();
+        let ref_bytes = reference.get_payload();
+
+        // When encoding through record_size + append_record
+        let size = record_size([&value]).unwrap();
+        let mut out: ValueBlob = vec![];
+        append_record([&value], size, &mut out).unwrap();
+        if size.total != ref_bytes.len() || out.as_slice() != ref_bytes {
+            return false;
+        }
+
+        // Then ValueIterator decodes back an equal value
+        let mut iter = ValueIterator::new(out.as_slice()).unwrap();
+        let decoded = iter.next().unwrap().unwrap().to_owned().unwrap();
+        iter.next().is_none() && decoded == value
+    }
+
+    #[quickcheck_macros::quickcheck]
+    fn prop_multi_column_append_record_matches_reference(
+        vals: std::vec::Vec<ArbRecordValue>,
+    ) -> bool {
+        // Given an arbitrary 0..=6 column tuple mixing scalars and multi-byte varint text/blobs
+        let slice: std::vec::Vec<Value> = vals.into_iter().take(6).map(|v| v.0).collect();
+        let reference = ImmutableRecord::from_values(&slice, slice.len()).unwrap();
+
+        // When sizing and appending with record_size + append_record (including 2-byte inline varints)
+        let size = record_size(&slice).unwrap();
+        let mut out: ValueBlob = vec![];
+        append_record(&slice, size, &mut out).unwrap();
+
+        // Then the encoded bytes match ImmutableRecord bit-for-bit and round-trip via ValueIterator
+        if out.as_slice() != reference.get_payload() {
+            return false;
+        }
+        let mut iter = ValueIterator::new(out.as_slice()).unwrap();
+        for expected in &slice {
+            let decoded = iter.next().unwrap().unwrap().to_owned().unwrap();
+            if &decoded != expected {
+                return false;
+            }
+        }
+        iter.next().is_none()
+    }
 }
