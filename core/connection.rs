@@ -7,7 +7,7 @@ use crate::mvcc::yield_points::{FailureInjector, YieldInjector};
 use crate::namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
 use crate::security::roles::RoleId;
 use crate::state_machine::StateMachine;
-use crate::statement::StatementOrigin;
+use crate::statement::{SqlText, StatementOrigin};
 use crate::storage::{checksum::CHECKSUM_REQUIRED_RESERVED_BYTES, pager::SavepointResult};
 use crate::sync::{
     atomic::{
@@ -1106,8 +1106,10 @@ impl Connection {
         self._prepare(sql)
     }
 
+    /// Prepares `sql`, which is in SQLite syntax whatever the dialect of the
+    /// database is.
     pub fn prepare_sqlite(self: &Arc<Connection>, sql: impl AsRef<str>) -> Result<Statement> {
-        self.prepare_with_origin(sql, StatementOrigin::Root)
+        self.prepare_with_text(sql, StatementOrigin::Root, SqlText::Engine)
     }
 
     #[doc(hidden)]
@@ -1125,6 +1127,20 @@ impl Connection {
         self: &Arc<Connection>,
         sql: impl AsRef<str>,
         origin: StatementOrigin,
+    ) -> Result<Statement> {
+        let text = if origin.is_engine() {
+            SqlText::Engine
+        } else {
+            SqlText::Dialect
+        };
+        self.prepare_with_text(sql, origin, text)
+    }
+
+    pub(crate) fn prepare_with_text(
+        self: &Arc<Connection>,
+        sql: impl AsRef<str>,
+        origin: StatementOrigin,
+        text: SqlText,
     ) -> Result<Statement> {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
@@ -1145,13 +1161,7 @@ impl Connection {
 
             let (cmd, byte_offset_end) = {
                 crate::stack::trace_stack!("parse");
-                // An engine schema statement is the engine's own SQLite text,
-                // whatever the database's dialect parses.
-                if matches!(origin, StatementOrigin::EngineSchemaWrite) {
-                    self.dialect().parse_internal(sql)?
-                } else {
-                    self.parse_sql(sql)?
-                }
+                self.parse_sql_as(sql, text)?
             };
             let cmd = match cmd {
                 Some(cmd) => cmd,
@@ -1175,6 +1185,10 @@ impl Connection {
                 origin,
                 needs_nested_guard,
             )
+            .map(|mut statement| {
+                statement.read_sql_as(text);
+                statement
+            })
         })();
         if result.is_err() && needs_nested_guard {
             self.end_nested();
@@ -1575,6 +1589,13 @@ impl Connection {
         let (program, pager, mode) = self.compile_cmd(cmd, input, StatementOrigin::Root)?;
         let stmt = Statement::new(program, self.clone(), pager, mode, 0)?;
         Ok(Some((stmt, byte_offset_end)))
+    }
+
+    pub(crate) fn parse_sql_as(&self, sql: &str, text: SqlText) -> Result<(Option<Cmd>, usize)> {
+        match text {
+            SqlText::Dialect => self.parse_sql(sql),
+            SqlText::Engine => self.dialect().parse_internal(sql),
+        }
     }
 
     pub(crate) fn parse_sql(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -2869,7 +2890,7 @@ impl Connection {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
         let pragma = format!("PRAGMA {pragma_name}");
-        let mut stmt = self.prepare(pragma)?;
+        let mut stmt = self.prepare_sqlite(pragma)?;
         stmt.run_collect_rows()
     }
 
@@ -2886,7 +2907,7 @@ impl Connection {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
         let pragma = format!("PRAGMA {pragma_name} = {pragma_value}");
-        let mut stmt = self.prepare(pragma)?;
+        let mut stmt = self.prepare_sqlite(pragma)?;
         stmt.run_collect_rows()
     }
 
@@ -3065,7 +3086,7 @@ impl Connection {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
         let pragma = format!("PRAGMA {pragma_name}({pragma_value})");
-        self.prepare(pragma)?.run_collect_rows()
+        self.prepare_sqlite(pragma)?.run_collect_rows()
     }
 
     #[inline]
