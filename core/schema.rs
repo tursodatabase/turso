@@ -134,7 +134,7 @@ use crate::ast::{
     SortOrder, TypeOperator,
 };
 use crate::ast::{Cmd, CreateTableBody, Stmt};
-use crate::dialect::{identity_table_sql_marker, ForeignKeyColumnCountCheck};
+use crate::dialect::{identity_table_sql_marker, ForeignKeyColumnCountCheck, ForeignKeyOrder};
 use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::sync::Arc;
 use crate::sync::Mutex;
@@ -1265,6 +1265,13 @@ pub struct Schema {
     /// namespaces table, which is read after the schema rows.
     namespace_names_loaded: bool,
 
+    /// The largest [BTreeTable::schema_order] that a table of this schema got.
+    last_table_schema_order: u64,
+
+    /// The order of the keys that [Schema::resolved_fks_referencing] returns,
+    /// as the dialect of the database says.
+    foreign_key_order: ForeignKeyOrder,
+
     /// The views met before the names of the namespaces were
     /// loaded, built once they are. A view body names tables by their
     /// namespace, so a view cannot be built until the names are known.
@@ -1389,6 +1396,8 @@ impl SchemaBuilder {
                 supports_namespaces: false,
                 default_namespaces: &[],
                 namespace_names_loaded: true,
+                last_table_schema_order: 0,
+                foreign_key_order: ForeignKeyOrder::NewestFirst,
                 pending_views: None,
                 dialect_schema: None,
                 enum_ranks: Arc::default(),
@@ -1412,6 +1421,12 @@ impl SchemaBuilder {
     /// The names of the namespaces that every database has.
     pub(crate) fn default_namespaces(mut self, names: &'static [&'static str]) -> Self {
         self.schema.default_namespaces = names;
+        self
+    }
+
+    /// The order in which the foreign keys that reference a row apply to it.
+    pub(crate) fn foreign_key_order(mut self, order: ForeignKeyOrder) -> Self {
+        self.schema.foreign_key_order = order;
         self
     }
 
@@ -3963,6 +3978,7 @@ impl Schema {
                 unique_sets: vec![],
                 has_virtual_columns: false,
                 logical_to_physical_map,
+                schema_order: 0,
                 column_dependencies: Default::default(),
             })));
 
@@ -4615,6 +4631,11 @@ impl Schema {
                     table.resolve_types_and_domains(self)?;
                     let has_autoinc = table.has_autoincrement;
                     let tbl_name = name.to_string();
+                    // The rows of `sqlite_schema` come in the order in which
+                    // the tables were created, when the schema is loaded and
+                    // when a statement creates a table.
+                    self.last_table_schema_order += 1;
+                    table.schema_order = self.last_table_schema_order;
                     self.add_btree_table(namespace, Arc::new(table))?;
 
                     // Create the hidden sequence object owned by this
@@ -4832,6 +4853,13 @@ impl Schema {
     /// Compute all resolved FKs *referencing* `table_name` (arg: `table_name` is the parent).
     /// Each item contains the child table, normalized columns/positions, and the parent lookup
     /// strategy (rowid vs. UNIQUE index or PK).
+    ///
+    /// The keys come in the order in which they apply to a row of the parent
+    /// table, which the dialect chooses (see
+    /// [crate::dialect::Dialect::foreign_key_order]). For SQLite, the keys of
+    /// the table that was created last come first, and within a table the key
+    /// that was declared last comes first. For PostgreSQL, the order is the
+    /// reverse.
     pub fn resolved_fks_referencing(
         &self,
         namespace: NamespaceId,
@@ -4864,6 +4892,20 @@ impl Schema {
                 }
             }
         }
+        // The names order the tables that have no schema order.
+        out.sort_by(|a: &ResolvedFkRef, b: &ResolvedFkRef| {
+            let (first, second) = match self.foreign_key_order {
+                ForeignKeyOrder::NewestFirst => (b, a),
+                ForeignKeyOrder::OldestFirst => (a, b),
+            };
+            first
+                .child_table
+                .schema_order
+                .cmp(&second.child_table.schema_order)
+                .then_with(|| a.child_namespace.cmp(&b.child_namespace))
+                .then_with(|| a.child_table.name.as_str().cmp(b.child_table.name.as_str()))
+                .then_with(|| first.fk.decl_order.cmp(&second.fk.decl_order))
+        });
         Ok(out)
     }
 
@@ -5383,6 +5425,7 @@ impl TryClone for BTreeTable {
             primary_key_constraint_name: self.primary_key_constraint_name.clone(),
             has_virtual_columns: self.has_virtual_columns,
             logical_to_physical_map: self.logical_to_physical_map.try_clone()?,
+            schema_order: self.schema_order,
             column_dependencies: Default::default(),
         })
     }
@@ -5478,6 +5521,8 @@ impl TryClone for Schema {
             supports_namespaces: self.supports_namespaces,
             default_namespaces: self.default_namespaces,
             namespace_names_loaded: self.namespace_names_loaded,
+            last_table_schema_order: self.last_table_schema_order,
+            foreign_key_order: self.foreign_key_order,
             pending_views: self.pending_views.clone(),
             dialect_schema: self.dialect_schema.clone(),
             dropped_root_pages: self.dropped_root_pages.try_clone()?,
@@ -6068,6 +6113,12 @@ pub struct BTreeTable {
     pub primary_key_constraint_name: Option<String>,
     pub has_virtual_columns: bool,
     pub logical_to_physical_map: Vec<usize>,
+    /// The place of the table among the tables of its database, in the order
+    /// of their rows in `sqlite_schema`, which is the order in which the
+    /// tables were created. It orders the foreign keys that reference a
+    /// table (see [Schema::resolved_fks_referencing]). 0 for a table that has
+    /// no row in `sqlite_schema`.
+    pub schema_order: u64,
     column_dependencies: ResetOnClone<OnceLock<GeneratedColGraph>>,
 }
 
@@ -6153,6 +6204,7 @@ impl BTreeTable {
             primary_key_constraint_name,
             has_virtual_columns,
             logical_to_physical_map,
+            schema_order: 0,
             column_dependencies: Default::default(),
         }
     }
@@ -8025,6 +8077,7 @@ pub fn create_table(
         primary_key_constraint_name,
         has_virtual_columns: false,
         logical_to_physical_map: vec![],
+        schema_order: 0,
         column_dependencies: Default::default(),
     };
     table.prepare_generated_columns()?;
@@ -9032,6 +9085,7 @@ pub fn sqlite_schema_table() -> Result<BTreeTable> {
         unique_sets: try_vec![]?,
         has_virtual_columns: false,
         logical_to_physical_map,
+        schema_order: 0,
         column_dependencies: Default::default(),
     })
 }
@@ -9898,6 +9952,7 @@ mod tests {
             primary_key_constraint_name: None,
             has_virtual_columns: false,
             logical_to_physical_map,
+            schema_order: 0,
             column_dependencies: Default::default(),
         };
 
