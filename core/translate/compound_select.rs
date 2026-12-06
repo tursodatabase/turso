@@ -3,7 +3,9 @@ use crate::ast::{CompoundOperator, Expr, Literal, SortOrder};
 use crate::schema::ident::Ident;
 use crate::schema::{Index, IndexColumn, PseudoCursorType};
 use crate::sync::Arc;
-use crate::translate::collate::{compound_column_collation, CollationSeq};
+use crate::translate::collate::{
+    check_compound_column_types, compound_column_collation, CollationSeq,
+};
 use crate::translate::emitter::{
     select::{emit_materialized_build_inputs, emit_query},
     LimitCtx, Resolver, TranslateCtx,
@@ -212,7 +214,19 @@ fn prepare_compound_select<'a>(
 
     let real_query_destination = right_most.query_destination.clone();
     let num_result_cols = right_most.result_columns.len();
-    let collations = compound_collations(left, right_most, resolver)?;
+    // Only ORDER BY and the operators that remove rows compare the rows of the
+    // SELECTs. A compound of UNION ALL alone needs no collation, so like SQLite
+    // it can read a column whose collation the connection has not registered.
+    let compares_rows = has_order_by
+        || left
+            .iter()
+            .any(|(_, operator)| !matches!(operator, CompoundOperator::UnionAll));
+    let collations = if compares_rows {
+        compound_collations(left, right_most, resolver)?
+    } else {
+        check_compound_types(left, right_most, resolver)?;
+        Vec::new()
+    };
 
     // When ORDER BY is present, redirect compound output to a collection index,
     // then sort and emit to the real destination afterwards.
@@ -1079,6 +1093,22 @@ fn compound_collations(
     (0..right_most.result_columns.len())
         .map(|column| compound_column_collation(&arms, column, resolver))
         .collect()
+}
+
+/// Checks that the values of each result column of a compound SELECT compare,
+/// for a compound SELECT that needs no collation (see [compound_collations]).
+fn check_compound_types(
+    left: &[(SelectPlan, CompoundOperator)],
+    right_most: &SelectPlan,
+    resolver: &Resolver,
+) -> crate::Result<()> {
+    let arms: Vec<&SelectPlan> = left
+        .iter()
+        .map(|(select, _)| select)
+        .chain([right_most])
+        .collect();
+    (0..right_most.result_columns.len())
+        .try_for_each(|column| check_compound_column_types(&arms, column, resolver))
 }
 
 /// Emits bytecode for sorting compound select results and outputting them.
