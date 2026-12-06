@@ -775,12 +775,7 @@ pub fn translate_insert(
     if let Some(type_check_table) = &maybe_type_check_table {
         if !program.flags.writes_stored_values() {
             // Encode values for columns with custom types.
-            emit_custom_type_encode(
-                program,
-                resolver,
-                &insertion,
-                &ctx.table.name.to_ascii_lowercase(),
-            )?;
+            emit_custom_type_encode(program, resolver, &insertion, ctx.table)?;
         }
 
         // Post-encode TypeCheck: validate that encode produced the correct storage type (BASE).
@@ -927,7 +922,7 @@ pub fn translate_insert(
     // Create and insert the record
     emit_make_record(
         program,
-        insertion.col_mappings.iter().map(|m| m.column),
+        ctx.table.columns_in_record_order()?,
         insertion.base_reg,
         insertion.record_register(),
     );
@@ -4716,14 +4711,9 @@ fn emit_custom_type_encode(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     insertion: &Insertion,
-    table_name: &str,
+    table: &BTreeTable,
 ) -> Result<()> {
-    let columns: Vec<_> = insertion
-        .col_mappings
-        .iter()
-        .map(|m| m.column.clone())
-        .collect();
-    let layout = ColumnLayout::from_columns(&columns)?;
+    let columns = table.columns();
     let stored_columns = ColumnMask::try_from_iter(
         columns
             .iter()
@@ -4734,11 +4724,11 @@ fn emit_custom_type_encode(
     crate::translate::expr::emit_custom_type_encode_columns(
         program,
         resolver,
-        &columns,
+        columns,
         insertion.first_col_register(),
         Some(&stored_columns),
-        table_name,
-        &layout,
+        &table.name.to_ascii_lowercase(),
+        &table.column_layout()?,
     )?;
     if let InsertionKey::RowidAlias(key) = &insertion.key {
         crate::translate::expr::emit_coerce_rowid(program, key.column, key.register, resolver)?;

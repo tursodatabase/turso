@@ -2511,11 +2511,18 @@ fn emit_rewrite_table_rows(
         source_column_by_schema_idx.len(),
         rewritten_table.columns().len()
     );
+    // The loop below reads and replaces rows by rowid. Replacing a row of a
+    // WITHOUT ROWID table needs the same support as UPDATE of such a table.
+    if !original_btree.has_rowid {
+        return Err(LimboError::ParseError(
+            "ALTER TABLE that rewrites the rows of WITHOUT ROWID tables is not supported".into(),
+        ));
+    }
 
     let non_virtual_column_count = layout.num_non_virtual_cols();
     let root_page = rewritten_table.root_page;
     let table_name = rewritten_table.name.to_ascii_lowercase();
-    let affinity_str = non_virtual_affinity_str(rewritten_table);
+    let affinity_str = non_virtual_affinity_str(rewritten_table)?;
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(original_btree.clone()));
 
     program.emit_insn(Insn::OpenWrite {
@@ -2684,13 +2691,12 @@ fn emit_strict_column_conversion(
     Ok(())
 }
 
-fn non_virtual_affinity_str(table: &BTreeTable) -> String {
-    table
-        .columns()
+fn non_virtual_affinity_str(table: &BTreeTable) -> Result<String> {
+    Ok(table
+        .columns_in_record_order()?
         .iter()
-        .filter(|col| !col.is_virtual_generated())
         .map(|col| col.affinity().aff_mask())
-        .collect()
+        .collect())
 }
 
 #[allow(clippy::too_many_arguments)]

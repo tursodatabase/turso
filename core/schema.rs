@@ -6849,6 +6849,20 @@ impl BTreeTable {
         self.columns.get(logical)
     }
 
+    /// Returns the stored columns in the order of the record: the columns
+    /// that are not virtual generated columns, with the PRIMARY KEY columns
+    /// first in a WITHOUT ROWID table.
+    pub fn columns_in_record_order(&self) -> Result<Vec<&Column>, TryReserveError> {
+        let mut columns: Vec<_> = self
+            .columns
+            .iter()
+            .zip(&self.logical_to_physical_map)
+            .filter(|(column, _)| !column.is_virtual_generated())
+            .try_collect()?;
+        columns.sort_unstable_by_key(|&(_, &physical)| physical);
+        columns.into_iter().map(|(column, _)| column).try_collect()
+    }
+
     pub fn build_logical_to_physical_map(
         columns: &[Column],
         primary_key_columns: &[(String, SortOrder)],

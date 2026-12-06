@@ -1,0 +1,146 @@
+@database :memory:
+
+# The record of a WITHOUT ROWID table stores the PRIMARY KEY columns first.
+# INSERT must give each value the type of its own column, not the type of the
+# column at the same position in the CREATE TABLE.
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test insert-without-rowid-strict-column-types {
+    CREATE TABLE s(a INT, b TEXT, d REAL, PRIMARY KEY(b)) WITHOUT ROWID, STRICT;
+    INSERT INTO s VALUES(1, 'a', 3);
+    SELECT typeof(a), typeof(b), typeof(d) FROM s;
+    PRAGMA integrity_check;
+}
+expect {
+    integer|text|real
+    ok
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test insert-without-rowid-column-affinity {
+    CREATE TABLE s(a INT, b TEXT, d REAL, PRIMARY KEY(b)) WITHOUT ROWID;
+    INSERT INTO s VALUES('1', '5', 3);
+    SELECT typeof(a), typeof(b), typeof(d) FROM s;
+}
+expect {
+    integer|text|real
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test insert-without-rowid-composite-key-column-affinity {
+    CREATE TABLE s(a INT, b TEXT, c NUMERIC, d REAL, PRIMARY KEY(d, b)) WITHOUT ROWID;
+    INSERT INTO s VALUES('1', '5', '7', '3'), ('2', '6', 'x', '4');
+    INSERT INTO s SELECT '3', '7', '8.0', '5';
+    SELECT a, typeof(a), b, typeof(b), c, typeof(c), quote(d), typeof(d) FROM s ORDER BY a;
+}
+expect {
+    1|integer|5|text|7|integer|3.0|real
+    2|integer|6|text|x|text|4.0|real
+    3|integer|7|text|8|integer|5.0|real
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test insert-without-rowid-column-affinity-with-virtual-column {
+    CREATE TABLE s(a INT, g AS (a + 1), b TEXT, d REAL, PRIMARY KEY(b)) WITHOUT ROWID;
+    INSERT INTO s(a, b, d) VALUES('1', '5', '3');
+    SELECT typeof(a), g, typeof(b), typeof(d) FROM s;
+}
+expect {
+    integer|2|text|real
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test insert-without-rowid-before-trigger-new-affinity {
+    CREATE TABLE s(a INT, b TEXT, d REAL, PRIMARY KEY(b)) WITHOUT ROWID;
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr BEFORE INSERT ON s BEGIN
+        INSERT INTO log VALUES(typeof(NEW.a) || ',' || typeof(NEW.b) || ',' || typeof(NEW.d));
+    END;
+    INSERT INTO s VALUES('1', '5', '3');
+    SELECT x FROM log;
+}
+expect {
+    integer,text,real
+}
+
+# ENCODE of a custom type and the type check after it must also use the
+# register of their own column.
+
+@skip-if sqlite "SQLite doesn't support custom types"
+@requires custom_types "uses custom types"
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test insert-without-rowid-custom-type-encode {
+    CREATE TYPE hund BASE integer ENCODE value * 100 DECODE value;
+    CREATE TABLE t(a hund, b TEXT, c INT, PRIMARY KEY(b)) WITHOUT ROWID, STRICT;
+    INSERT INTO t VALUES(5, 'x', '7');
+    INSERT INTO t(c, b, a) VALUES('8', 'y', 6);
+    INSERT INTO t SELECT 7, 'z', '9';
+    SELECT quote(a), quote(b), quote(c) FROM t ORDER BY b;
+    PRAGMA integrity_check;
+}
+expect {
+    500|'x'|7
+    600|'y'|8
+    700|'z'|9
+    ok
+}
+
+@skip-if sqlite "SQLite doesn't support custom types"
+@requires custom_types "uses custom types"
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test insert-without-rowid-custom-type-check {
+    CREATE TYPE dec2 BASE integer ENCODE value DECODE value / 100;
+    CREATE TABLE u(a dec2, b TEXT, c INT, g dec2 AS (c), PRIMARY KEY(b)) WITHOUT ROWID, STRICT;
+    INSERT INTO u(a, b, c) VALUES(500, 'x', '700');
+    SELECT quote(a), quote(b), quote(c), quote(g) FROM u;
+    PRAGMA integrity_check;
+}
+expect {
+    5|'x'|700|7
+    ok
+}
+
+# ALTER TABLE reads and replaces each row by rowid when it rewrites the rows.
+# A WITHOUT ROWID table has no rowid, so the statement is rejected and
+# leaves the rows unchanged.
+
+@skip-if sqlite "SQLite rewrites the rows of a WITHOUT ROWID table for DROP COLUMN"
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test alter-drop-column-without-rowid-error {
+    CREATE TABLE t(a, b, d PRIMARY KEY) WITHOUT ROWID;
+    INSERT INTO t VALUES(1, 2, 3);
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    ALTER TABLE that rewrites the rows of WITHOUT ROWID tables is not supported
+}
+
+@skip-if sqlite "ALTER COLUMN is a Turso extension"
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test alter-column-type-without-rowid-error {
+    CREATE TABLE s(a INT, b TEXT, PRIMARY KEY(b)) WITHOUT ROWID, STRICT;
+    INSERT INTO s VALUES(1, '2');
+    ALTER TABLE s ALTER COLUMN a TO a TEXT;
+}
+expect error {
+    ALTER TABLE that rewrites the rows of WITHOUT ROWID tables is not supported
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@cross-check-integrity
+test alter-drop-virtual-column-without-rowid {
+    CREATE TABLE t(a, b PRIMARY KEY, c AS (a + 1)) WITHOUT ROWID;
+    INSERT INTO t VALUES(1, 2);
+    ALTER TABLE t DROP COLUMN c;
+    SELECT * FROM t;
+}
+expect {
+    1|2
+}
