@@ -2,9 +2,10 @@
 
 use crate::ast;
 use crate::dialect::{
-    Catalog, CatalogCmd, CmdContext, CreateIndex, CreateMaterializedView, CreateSchema,
-    CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable,
-    DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropType, DropView, TableText,
+    AutomaticIndex, Catalog, CatalogCmd, CmdContext, CreateIndex, CreateMaterializedView,
+    CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView,
+    CreateVirtualTable, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropType,
+    DropView, TableText,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{BTreeTable, Index, TURSO_NAMESPACES_TABLE_NAME, TURSO_TYPES_TABLE_NAME};
@@ -18,8 +19,8 @@ use crate::translate::emitter::{
 use crate::translate::index::canonical_create_index_sql;
 use crate::translate::insert::format_unique_violation_desc;
 use crate::translate::schema::sqlite_schema_alter_rows::{
-    emit_add_column_rows, emit_alter_column_rows, emit_drop_column_rows, emit_rename_column_rows,
-    emit_rename_table_rows,
+    emit_add_column_rows, emit_add_constraint_rows, emit_alter_column_rows, emit_drop_column_rows,
+    emit_rename_column_rows, emit_rename_table_rows,
 };
 use crate::translate::schema::{collect_autoindexes, emit_schema_cookie, SQLITE_TABLEID};
 use crate::translate::sequence::{sequence_backing_table_name, sequence_backing_table_sql};
@@ -63,6 +64,9 @@ impl Catalog for SqliteCatalog {
             CatalogCmd::AlterColumn(column) => emit_alter_column_rows(program, ctx, column),
             CatalogCmd::AddColumn(column) => emit_add_column_rows(program, ctx, column),
             CatalogCmd::DropColumn(column) => emit_drop_column_rows(program, ctx, column),
+            CatalogCmd::AddConstraint(constraint) => {
+                emit_add_constraint_rows(program, ctx, constraint)
+            }
             CatalogCmd::CreateTrigger(trigger) => emit_create_trigger_row(program, ctx, trigger),
             CatalogCmd::DropTrigger(trigger) => {
                 emit_delete_trigger_row(program, ctx, trigger);
@@ -117,10 +121,31 @@ fn emit_create_table_rows(
         table.root_reg,
         Some(sql),
     )?;
-    let normalized_stored_name = resolver.mangle_name(namespace, table.name);
-    for index in table.automatic_indexes {
+    emit_automatic_index_rows(
+        program,
+        resolver,
+        sqlite_schema_cursor_id,
+        &stored_name,
+        &resolver.mangle_name(namespace, table.name),
+        table.automatic_indexes,
+    )
+}
+
+/// Writes the sqlite_schema row of each automatic index in `indexes`. Each row
+/// names the table `stored_name`, with the letter case of its CREATE statement.
+/// The index names in `indexes` contain `normalized_stored_name`, and the rows
+/// have `stored_name` in its place.
+pub(super) fn emit_automatic_index_rows(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    sqlite_schema_cursor_id: usize,
+    stored_name: &str,
+    normalized_stored_name: &str,
+    indexes: &[AutomaticIndex],
+) -> Result<()> {
+    for index in indexes {
         let index_name =
-            renamed_automatic_index_name(&index.name, &normalized_stored_name, &stored_name)
+            renamed_automatic_index_name(&index.name, normalized_stored_name, stored_name)
                 .expect("an automatic index name starts with the name of its table");
         emit_schema_entry(
             program,
@@ -129,12 +154,11 @@ fn emit_create_table_rows(
             None,
             SchemaEntryType::Index,
             &index_name,
-            &stored_name,
+            stored_name,
             index.root_reg,
             None,
         )?;
     }
-
     Ok(())
 }
 

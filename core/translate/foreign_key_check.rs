@@ -5,7 +5,10 @@ use crate::translate::emitter::{emit_columns_and_dependencies, Resolver};
 use crate::translate::fkeys::{
     copy_context_columns_with_affinity, open_read_index, open_read_table,
 };
-use crate::vdbe::{builder::ProgramBuilder, insn::Insn};
+use crate::vdbe::{
+    builder::{DmlColumnContext, ProgramBuilder},
+    insn::Insn,
+};
 use crate::{LimboError, Result};
 
 struct ChildToCheck {
@@ -26,7 +29,26 @@ pub fn translate_foreign_key_check(
     })?;
 
     for child in &children {
-        emit_check_of_child(program, resolver, database_id, child)?;
+        let result_base = program.alloc_registers(4);
+        emit_check_of_child(
+            program,
+            resolver,
+            database_id,
+            &child.table,
+            &child.items,
+            |program, item, _, rowid_reg| {
+                program.emit_string8(child.table.name.as_str().to_string(), result_base);
+                program.emit_insn(Insn::Copy {
+                    src_reg: rowid_reg,
+                    dst_reg: result_base + 1,
+                    extra_amount: 0,
+                });
+                program.emit_string8(item.parent_table.clone(), result_base + 2);
+                program.emit_int(item.fkid as i64, result_base + 3);
+                program.emit_result_row(result_base, 4);
+                Ok(())
+            },
+        )?;
     }
     Ok(())
 }
@@ -96,15 +118,26 @@ enum OpenParent {
     },
 }
 
-fn emit_check_of_child(
+/// Emits a loop over the rows of `table`. For each row and each foreign key of
+/// `items` that the row breaks, the loop runs the bytecode of `on_violation`. A
+/// row breaks a foreign key when its key has no NULL and no parent row has that
+/// key. `on_violation` gets the foreign key, the registers of the columns of
+/// the row and the register of its rowid.
+pub(crate) fn emit_check_of_child(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
-    child: &ChildToCheck,
+    table: &Arc<BTreeTable>,
+    items: &[FkCheckItem],
+    mut on_violation: impl FnMut(
+        &mut ProgramBuilder,
+        &FkCheckItem,
+        &DmlColumnContext,
+        usize,
+    ) -> Result<()>,
 ) -> Result<()> {
-    let child_cursor_id = open_read_table(program, &child.table, database_id);
-    let parents: Vec<OpenParent> = child
-        .items
+    let child_cursor_id = open_read_table(program, table, database_id);
+    let parents: Vec<OpenParent> = items
         .iter()
         .map(|item| match &item.parent {
             FkCheckParent::Missing => OpenParent::Missing,
@@ -119,7 +152,6 @@ fn emit_check_of_child(
         })
         .try_collect()?;
 
-    let result_base = program.alloc_registers(4);
     let rowid_reg = program.alloc_register();
     let loop_end = program.allocate_label();
     let loop_start = program.allocate_label();
@@ -133,20 +165,17 @@ fn emit_check_of_child(
         cursor_id: child_cursor_id,
         dest: rowid_reg,
     });
-    let key_columns = child
-        .items
-        .iter()
-        .flat_map(|item| item.child_pos.iter().copied());
+    let key_columns = items.iter().flat_map(|item| item.child_pos.iter().copied());
     let columns = emit_columns_and_dependencies(
         program,
-        &child.table,
+        table,
         child_cursor_id,
         rowid_reg,
         key_columns,
         resolver,
     )?;
 
-    for (item, parent) in child.items.iter().zip(&parents) {
+    for (item, parent) in items.iter().zip(&parents) {
         let next_fk = program.allocate_label();
         for &pos in item.child_pos.iter() {
             program.emit_insn(Insn::IsNull {
@@ -199,15 +228,7 @@ fn emit_check_of_child(
             }
         }
 
-        program.emit_string8(child.table.name.as_str().to_string(), result_base);
-        program.emit_insn(Insn::Copy {
-            src_reg: rowid_reg,
-            dst_reg: result_base + 1,
-            extra_amount: 0,
-        });
-        program.emit_string8(item.parent_table.clone(), result_base + 2);
-        program.emit_int(item.fkid as i64, result_base + 3);
-        program.emit_result_row(result_base, 4);
+        on_violation(program, item, &columns, rowid_reg)?;
         program.preassign_label_to_next_insn(next_fk);
     }
 

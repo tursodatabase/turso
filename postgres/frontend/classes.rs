@@ -1015,6 +1015,32 @@ impl Catalog for PostgresCatalog {
                     column.definition.col_name.as_str(),
                 )?;
             }
+            // PostgreSQL names the index of a UNIQUE constraint after the
+            // constraint. A foreign key and a CHECK have no class row.
+            CatalogCmd::AddConstraint(constraint) => {
+                let name = constraint
+                    .constraint_name
+                    .expect("the PostgreSQL translator names each constraint that it adds");
+                if let Some(index) = constraint.automatic_index {
+                    if let Some(rows) = ClassRowWriter::open(program, ctx)? {
+                        let table_oid = rows.oid_of(constraint.namespace, constraint.name);
+                        rows.new_relation(
+                            program,
+                            NewRelation {
+                                namespace: constraint.namespace,
+                                name,
+                                engine_name: Some(&index.name),
+                                kind: RelationKind::Index,
+                                table: Some(constraint.name),
+                                indexed_table: IndexedTable::Oid(table_oid),
+                            },
+                        )?;
+                    }
+                }
+                // As in PostgreSQL, this check comes after the check of the
+                // index name.
+                refuse_constraint_name_of_table(ctx, constraint.namespace, constraint.table, name)?;
+            }
             // Column metadata is derived from the schema by the virtual catalog.
             CatalogCmd::AddColumn(column) => {
                 if ctx.database_id == MAIN_DB_ID {
@@ -1112,6 +1138,42 @@ impl Catalog for PostgresCatalog {
     fn load_steps(&self) -> Vec<Box<dyn LoadStep>> {
         crate::schema_state::load_steps()
     }
+}
+
+/// Fails as PostgreSQL does when table `table` of `namespace` has a constraint
+/// named `name`. ALTER TABLE ADD CONSTRAINT checks the name here. As in
+/// PostgreSQL, the engine checks the columns and the expression of the
+/// constraint before this check. This check also runs when the connection
+/// prepares the statement again from its text, without the checks of the
+/// session.
+fn refuse_constraint_name_of_table(
+    ctx: &CmdContext<'_>,
+    namespace: NamespaceId,
+    table: &BTreeTable,
+    name: &str,
+) -> turso_core::Result<()> {
+    // pg_constraint lists the constraints of the main database only.
+    if ctx.database_id != MAIN_DB_ID {
+        return Ok(());
+    }
+    let (_, of_table) = crate::catalog::pg_constraint_name_use(
+        ctx.connection,
+        &std::cell::OnceCell::new(),
+        namespace,
+        table.name.as_str(),
+        name,
+    );
+    if of_table {
+        return Err(sqlstate_error(
+            SQLSTATE_DUPLICATE_OBJECT,
+            format!(
+                "constraint \"{name}\" for relation \"{}\" already exists",
+                table.name.as_str()
+            ),
+            None,
+        ));
+    }
+    Ok(())
 }
 
 /// Refuses a column change that would change an existing view's width.

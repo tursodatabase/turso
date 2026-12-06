@@ -7145,7 +7145,12 @@ impl BTreeTable {
 /// Appends `parent(cols) [actions]`: the part after `REFERENCES` that a
 /// column constraint and a table constraint of a foreign key share.
 fn push_foreign_key_clause(sql: &mut String, fk: &ForeignKey) {
-    sql.push_str(&quote_ident(fk.parent_table.as_str()));
+    // The foreign key keeps the name of the parent without its namespace,
+    // and a load of the SQL finds the namespace in the name again.
+    sql.push_str(&quote_ident(&mangle_name(
+        fk.parent_namespace,
+        fk.parent_table.as_str(),
+    )));
     if !fk.parent_columns.is_empty() {
         sql.push('(');
         for (i, col) in fk.parent_columns.iter().enumerate() {
@@ -7610,124 +7615,16 @@ pub fn create_table(
                         conflict_clause: *conflict_clause,
                         constraint_name: c.name.as_ref().map(|n| n.as_str().to_owned()),
                     })?;
-                } else if let ast::TableConstraint::Unique {
-                    columns,
-                    conflict_clause,
-                } = &c.constraint
-                {
-                    let mut unique_columns = Vec::try_with_capacity_ext(columns.len())?;
-                    for column in columns {
-                        let (expr, collation) = constraint_column_collation(column.expr.as_ref())?;
-                        let col_name = match expr {
-                            Expr::Id(id) => id.as_str().to_string(),
-                            Expr::Literal(Literal::True) => "true".to_owned(),
-                            Expr::Literal(Literal::False) => "false".to_owned(),
-                            Expr::Literal(Literal::String(value)) => {
-                                value.trim_matches('\'').to_owned()
-                            }
-                            expr => {
-                                bail_parse_error!("unsupported unique key expression: {}", expr)
-                            }
-                        };
-                        unique_columns.try_push(UniqueSetColumn {
-                            name: col_name,
-                            sort_order: column.order.unwrap_or(SortOrder::Asc),
-                            collation,
-                            nulls_order: column.nulls,
-                        })?;
-                    }
-                    let unique_set = UniqueSet {
-                        columns: unique_columns,
-                        is_primary_key: false,
-                        placement: ConstraintPlacement::Table,
-                        conflict_clause: *conflict_clause,
-                        constraint_name: c.name.as_ref().map(|n| n.as_str().to_owned()),
-                    };
-                    unique_sets_constraints.try_push(unique_set)?;
-                } else if let ast::TableConstraint::ForeignKey {
-                    columns,
-                    clause,
-                    defer_clause,
-                } = &c.constraint
-                {
-                    // As in SQLite, the names keep the spelling of the FOREIGN
-                    // KEY clause, which the stored SQL and errors show.
-                    let child_columns: Box<[String]> = columns
-                        .iter()
-                        .map(|ic| ic.col_name.as_str().to_owned())
-                        .try_collect()?;
-                    // derive parent columns: explicit or default to parent PK
-                    let mangled_parent_table = normalize_ident(clause.tbl_name.as_str());
-                    let (parent_namespace, _) =
-                        demangle_name(supports_namespaces, &mangled_parent_table);
-                    // The foreign key keeps the name of the parent table as
-                    // the REFERENCES clause wrote it, as in SQLite.
-                    let parent_table = Ident::new(
-                        demangle_name(supports_namespaces, clause.tbl_name.as_str())
-                            .1
-                            .to_string(),
-                    );
-                    let parent_columns: Box<[String]> = clause
-                        .columns
-                        .iter()
-                        .map(|ic| normalize_ident(ic.col_name.as_str()))
-                        .try_collect()?;
-
-                    // Only check arity if parent columns were explicitly listed
-                    if fk_column_count_check == ForeignKeyColumnCountCheck::WhenParsed
-                        && !parent_columns.is_empty()
-                        && child_columns.len() != parent_columns.len()
-                    {
-                        crate::bail_parse_error!(
-                            "foreign key on \"{}\" has {} child column(s) but {} parent column(s)",
-                            tbl_name,
-                            child_columns.len(),
-                            parent_columns.len()
-                        );
-                    }
-                    // deferrable semantics
-                    let deferred = match defer_clause {
-                        Some(d) => {
-                            d.deferrable
-                                && matches!(
-                                    d.init_deferred,
-                                    Some(InitDeferredPred::InitiallyDeferred)
-                                )
-                        }
-                        None => false, // NOT DEFERRABLE INITIALLY IMMEDIATE by default
-                    };
-                    let fk = ForeignKey {
-                        constraint_name: c.name.as_ref().map(|n| n.as_str().to_owned()),
-                        parent_table,
-                        parent_namespace,
-                        parent_columns,
-                        child_columns,
-                        on_delete: clause
-                            .args
-                            .iter()
-                            .find_map(|a| {
-                                if let ast::RefArg::OnDelete(x) = a {
-                                    Some(*x)
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(RefAct::NoAction),
-                        on_update: clause
-                            .args
-                            .iter()
-                            .find_map(|a| {
-                                if let ast::RefArg::OnUpdate(x) = a {
-                                    Some(*x)
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(RefAct::NoAction),
-                        deferred,
-                        decl_order: table_fk_order,
-                        placement: ConstraintPlacement::Table,
-                    };
+                } else if let ast::TableConstraint::Unique { .. } = &c.constraint {
+                    unique_sets_constraints.try_push(UniqueSet::from_table_constraint(c)?)?;
+                } else if let ast::TableConstraint::ForeignKey { .. } = &c.constraint {
+                    let fk = ForeignKey::from_table_constraint(
+                        tbl_name,
+                        c,
+                        table_fk_order,
+                        supports_namespaces,
+                        fk_column_count_check,
+                    )?;
                     foreign_keys.try_push(Arc::new(fk))?;
                     table_fk_order += 1;
                 } else if let ast::TableConstraint::Check { expr, source } = &c.constraint {
@@ -8085,15 +7982,7 @@ pub fn create_table(
             while i < unique_sets.len() {
                 let mut j = i + 1;
                 while j < unique_sets.len() {
-                    let lengths_equal =
-                        unique_sets[i].columns.len() == unique_sets[j].columns.len();
-                    if lengths_equal
-                        && unique_sets[i]
-                            .columns
-                            .iter()
-                            .zip(unique_sets[j].columns.iter())
-                            .all(|(a, b)| a.name.eq_ignore_ascii_case(&b.name))
-                    {
+                    if unique_sets[i].has_same_columns(&unique_sets[j]) {
                         // SQLite rejects duplicate constraints on the same columns when both
                         // specify ON CONFLICT with different resolve types.
                         if let (Some(a), Some(b)) = (
@@ -8205,6 +8094,57 @@ fn fk_mismatch_err(child: &str, parent: &str) -> crate::LimboError {
     ))
 }
 
+impl UniqueSet {
+    /// Builds the set of a table constraint such as `UNIQUE (a, b)`.
+    pub fn from_table_constraint(constraint: &ast::NamedTableConstraint) -> Result<Self> {
+        let ast::TableConstraint::Unique {
+            columns,
+            conflict_clause,
+        } = &constraint.constraint
+        else {
+            unreachable!("from_table_constraint called with a constraint that is not UNIQUE");
+        };
+        let mut unique_columns = Vec::try_with_capacity_ext(columns.len())?;
+        for column in columns {
+            let (expr, collation) = constraint_column_collation(column.expr.as_ref())?;
+            let col_name = match expr {
+                Expr::Id(id) => id.as_str().to_string(),
+                Expr::Literal(Literal::True) => "true".to_owned(),
+                Expr::Literal(Literal::False) => "false".to_owned(),
+                Expr::Literal(Literal::String(value)) => value.trim_matches('\'').to_owned(),
+                expr => {
+                    bail_parse_error!("unsupported unique key expression: {}", expr)
+                }
+            };
+            unique_columns.try_push(UniqueSetColumn {
+                name: col_name,
+                sort_order: column.order.unwrap_or(SortOrder::Asc),
+                collation,
+                nulls_order: column.nulls,
+            })?;
+        }
+        Ok(UniqueSet {
+            columns: unique_columns,
+            is_primary_key: false,
+            placement: ConstraintPlacement::Table,
+            conflict_clause: *conflict_clause,
+            constraint_name: constraint.name.as_ref().map(|n| n.as_str().to_owned()),
+        })
+    }
+
+    /// Whether `other` has the same columns as this set, in the same order.
+    /// This function does not compare the sort orders. A table keeps only the
+    /// first of two such sets.
+    pub fn has_same_columns(&self, other: &UniqueSet) -> bool {
+        self.columns.len() == other.columns.len()
+            && self
+                .columns
+                .iter()
+                .zip(&other.columns)
+                .all(|(a, b)| a.name.eq_ignore_ascii_case(&b.name))
+    }
+}
+
 impl ForeignKey {
     /// Builds the foreign key of a column constraint such as
     /// `c REFERENCES parent(p) ON DELETE CASCADE`. Used by CREATE TABLE,
@@ -8231,6 +8171,75 @@ impl ForeignKey {
                 clause.tbl_name.as_str()
             );
         }
+        Self::from_references(
+            constraint.name.as_ref(),
+            Box::from([child_column.to_string()]),
+            clause,
+            defer_clause.as_ref(),
+            decl_order,
+            ConstraintPlacement::Column,
+            supports_namespaces,
+        )
+    }
+
+    /// Builds the foreign key of `constraint`, a table constraint such as
+    /// `FOREIGN KEY (a) REFERENCES parent(p)`. `tbl_name` is the name of the
+    /// table of the constraint.
+    pub fn from_table_constraint(
+        tbl_name: &str,
+        constraint: &ast::NamedTableConstraint,
+        decl_order: usize,
+        supports_namespaces: bool,
+        column_count_check: ForeignKeyColumnCountCheck,
+    ) -> Result<Self> {
+        let ast::TableConstraint::ForeignKey {
+            columns,
+            clause,
+            defer_clause,
+        } = &constraint.constraint
+        else {
+            unreachable!("from_table_constraint called with a constraint that is not FOREIGN KEY");
+        };
+        // A REFERENCES clause without columns refers to the primary key of the
+        // parent table. This function does not know the columns of that key.
+        if column_count_check == ForeignKeyColumnCountCheck::WhenParsed
+            && !clause.columns.is_empty()
+            && columns.len() != clause.columns.len()
+        {
+            crate::bail_parse_error!(
+                "foreign key on \"{}\" has {} child column(s) but {} parent column(s)",
+                tbl_name,
+                columns.len(),
+                clause.columns.len()
+            );
+        }
+        Self::from_references(
+            constraint.name.as_ref(),
+            // As in SQLite, the names keep the spelling of the FOREIGN
+            // KEY clause, which the stored SQL and errors show.
+            columns
+                .iter()
+                .map(|ic| ic.col_name.as_str().to_owned())
+                .try_collect()?,
+            clause,
+            defer_clause.as_ref(),
+            decl_order,
+            ConstraintPlacement::Table,
+            supports_namespaces,
+        )
+    }
+
+    /// Builds the foreign key from `child_columns` to the parent that
+    /// `clause` names.
+    fn from_references(
+        constraint_name: Option<&ast::Name>,
+        child_columns: Box<[String]>,
+        clause: &ast::ForeignKeyClause,
+        defer_clause: Option<&ast::DeferSubclause>,
+        decl_order: usize,
+        placement: ConstraintPlacement,
+        supports_namespaces: bool,
+    ) -> Result<Self> {
         let mangled_parent_table = normalize_ident(clause.tbl_name.as_str());
         let (parent_namespace, _) = demangle_name(supports_namespaces, &mangled_parent_table);
         let find_action = |on_delete: bool| {
@@ -8245,7 +8254,7 @@ impl ForeignKey {
                 .unwrap_or(RefAct::NoAction)
         };
         Ok(ForeignKey {
-            constraint_name: constraint.name.as_ref().map(|n| n.as_str().to_owned()),
+            constraint_name: constraint_name.map(|n| n.as_str().to_owned()),
             // The foreign key keeps the name of the parent table as the
             // REFERENCES clause wrote it, as in SQLite.
             parent_table: Ident::new(
@@ -8261,12 +8270,12 @@ impl ForeignKey {
                 .try_collect()?,
             on_delete: find_action(true),
             on_update: find_action(false),
-            child_columns: Box::from([child_column.to_string()]),
-            deferred: defer_clause.as_ref().is_some_and(|d| {
+            child_columns,
+            deferred: defer_clause.is_some_and(|d| {
                 d.deferrable && matches!(d.init_deferred, Some(InitDeferredPred::InitiallyDeferred))
             }),
             decl_order,
-            placement: ConstraintPlacement::Column,
+            placement,
         })
     }
 

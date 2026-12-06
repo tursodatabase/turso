@@ -3,7 +3,7 @@
 use crate::alloc::*;
 use crate::ast::ResolveType;
 use crate::schema::Index;
-use crate::util::normalize_ident;
+use crate::util::{normalize_ident, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX};
 use crate::{turso_assert, turso_debug_assert};
 
 /// The indexes of one namespace, by table, and the table of each index by
@@ -19,8 +19,8 @@ use crate::{turso_assert, turso_debug_assert};
 /// change must not change its name, because the name is a key.
 #[derive(Debug, Default)]
 pub struct NamespaceIndexes {
-    /// Table lookup name to the indexes of the table. The newest index is
-    /// first, except that REPLACE indexes are after all other indexes.
+    /// Table lookup name to the indexes of the table, in the order of their
+    /// `IndexGroup`. In each group, the newest index is first.
     by_table: HashMap<String, VecDeque<Arc<Index>>>,
     /// Normalized index name to the key of the index in `by_table`.
     table_by_index_name: HashMap<String, String>,
@@ -73,32 +73,22 @@ impl NamespaceIndexes {
         );
         // SQLite keeps the indexes of a table in a linked list, with the
         // newest index at the head. The order decides which index an ON
-        // CONFLICT DO UPDATE clause meets first. REPLACE indexes go after all
-        // other indexes, so that each resolution that does not change rows
-        // happens before each one that does, and a failure does not leave a
-        // half-done change.
+        // CONFLICT DO UPDATE clause meets first, and which index a unique
+        // violation names. The new index goes first in its group, before
+        // the indexes of the groups after it.
         let indexes = self.by_table.entry(table_name).or_default();
-        if index.on_conflict == Some(ResolveType::Replace) {
-            // REPLACE indexes sort newest-first among themselves.
-            let first_replace = indexes
-                .iter()
-                .position(|idx| idx.on_conflict == Some(ResolveType::Replace));
-            let pos = first_replace.unwrap_or(indexes.len());
-            indexes.insert(pos, index);
-        } else {
-            indexes.push_front(index);
-        }
+        let group = IndexGroup::of(&index);
+        let position = indexes
+            .iter()
+            .position(|other| IndexGroup::of(other) >= group)
+            .unwrap_or(indexes.len());
+        indexes.insert(position, index);
         turso_debug_assert!(
             indexes
                 .iter()
-                .position(|idx| idx.on_conflict == Some(ResolveType::Replace))
-                .is_none_or(|first_replace| {
-                    indexes
-                        .iter()
-                        .skip(first_replace)
-                        .all(|idx| idx.on_conflict == Some(ResolveType::Replace))
-                }),
-            "REPLACE indexes must form a contiguous suffix"
+                .map(|index| IndexGroup::of(index))
+                .is_sorted(),
+            "the indexes of a table are not in the order of their groups"
         );
     }
 
@@ -185,5 +175,42 @@ impl TryClone for NamespaceIndexes {
             by_table,
             table_by_index_name: self.table_by_index_name.try_clone()?,
         })
+    }
+}
+
+/// The groups of the indexes of a table. `NamespaceIndexes` keeps the groups
+/// in the order of this type.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum IndexGroup {
+    /// The indexes that CREATE INDEX made.
+    CreateIndex,
+    /// The indexes that PRIMARY KEY and UNIQUE constraints made, except
+    /// the REPLACE indexes. SQLite makes them when it reads the CREATE TABLE
+    /// row, before the CREATE INDEX rows, so they are after the CREATE INDEX
+    /// indexes. An index that ALTER TABLE ... ADD UNIQUE makes later is also
+    /// after the CREATE INDEX indexes, so that a load of the schema does not
+    /// change the order.
+    Automatic,
+    /// The indexes with ON CONFLICT REPLACE. They are after all other
+    /// indexes, so that each resolution that does not change rows happens
+    /// before each resolution that does. Then a failure does not leave a
+    /// half-done change.
+    Replace,
+}
+
+impl IndexGroup {
+    fn of(index: &Index) -> Self {
+        if index.on_conflict == Some(ResolveType::Replace) {
+            Self::Replace
+        } else if index
+            .name
+            .as_str()
+            .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
+        {
+            // CREATE INDEX refuses a name with this prefix.
+            Self::Automatic
+        } else {
+            Self::CreateIndex
+        }
     }
 }

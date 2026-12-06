@@ -60,15 +60,24 @@ fn connect_to_users_and_profiles(db: &TempDatabase) -> Connection {
 
 /// A connection that checks foreign keys. Remove the call that turns the
 /// checks on when the PostgreSQL frontend checks foreign keys by default.
-fn connect_with_foreign_keys(db: &TempDatabase) -> Connection {
+pub(super) fn connect_with_foreign_keys(db: &TempDatabase) -> Connection {
     let conn = db.connect_postgres();
     conn.inner().set_foreign_keys_enabled(true);
     conn
 }
 
+/// Puts the database in the MVCC journal mode.
+pub(super) fn switch_to_mvcc_journal_mode(db: &TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.inner()
+        .pragma_update("journal_mode", "'mvcc'")
+        .unwrap();
+    assert!(db.db.mvcc_enabled(), "the journal mode is not MVCC");
+}
+
 /// The rows that `sql` returns, as text: the rows are joined by ` ; ` and the
 /// cells of a row by `|`. NULL is `NULL`.
-fn rows(conn: &Connection, sql: &str) -> String {
+pub(super) fn rows(conn: &Connection, sql: &str) -> String {
     let rows = conn.prepare(sql).unwrap().run_collect_rows().unwrap();
     rows.iter()
         .map(|row| {

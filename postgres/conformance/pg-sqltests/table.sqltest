@@ -306,6 +306,18 @@ expect {
     1|2|3
 }
 
+test table-unique-with-a-column-named-twice {
+    CREATE TABLE t (a int, b int, UNIQUE (a, b, a));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in unique constraint}
+
+test table-check-of-a-text-value {
+    CREATE TABLE t (s text, CHECK (s));
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type text}
+
 test table-delete-row-with-numeric-expression-index {
     CREATE TABLE prices (id int PRIMARY KEY, val numeric(10,2));
     CREATE INDEX prices_doubled ON prices ((val * 2));
