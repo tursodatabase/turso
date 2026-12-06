@@ -96,7 +96,7 @@ impl TursoTypesCursor {
             for name in names {
                 let td = &schema.type_registry()[&name];
                 let display_name = if td.params().is_empty() {
-                    td.name.clone()
+                    td.display_name().to_string()
                 } else {
                     let params: Vec<String> = td
                         .params()
@@ -106,7 +106,7 @@ impl TursoTypesCursor {
                             None => p.name.clone(),
                         })
                         .collect();
-                    format!("{}({})", td.name, params.join(", "))
+                    format!("{}({})", td.display_name(), params.join(", "))
                 };
                 let sql = (!td.is_builtin).then(|| td.to_sql().to_string());
                 self.entries.push((display_name, sql));

@@ -324,7 +324,7 @@ impl UserType {
             }],
             base: "integer".to_string(),
             encode: Some(Box::new(super::enum_type::enum_encode(
-                &crate::util::dequote(name),
+                &crate::schema::type_key::display_name_of_key(&crate::util::dequote(name)),
                 &values,
             ))),
             coerce: None,

@@ -893,7 +893,7 @@ impl<'a> Operand<'a> {
     /// The operand's type for an error message: `date`, `integer`, ...
     fn type_name(&self) -> String {
         match (&self.value_type, self.expr_type) {
-            (Some(ty), _) => ty.type_def.name.clone(),
+            (Some(ty), _) => ty.type_def.display_name().to_string(),
             // A value whose type is only known when the statement runs, such as
             // the result of json_extract().
             (
@@ -968,7 +968,8 @@ fn call_for(
     let Some(function) = env.resolve_function(func, signature.args.len())? else {
         return Err(LimboError::InternalError(format!(
             "function {func} for operator {} on type {} does not exist",
-            signature.op, ty.type_def.name
+            signature.op,
+            ty.type_def.display_name()
         )));
     };
     let encode = signature
@@ -987,13 +988,15 @@ fn call_for(
     if !function.is_deterministic() {
         return Err(LimboError::InternalError(format!(
             "operator {} on type {} must be deterministic",
-            signature.op, ty.type_def.name
+            signature.op,
+            ty.type_def.display_name()
         )));
     }
     let Some(result) = signature.result else {
         return Err(LimboError::InternalError(format!(
             "function {func} for operator {} on type {} has no result type",
-            signature.op, ty.type_def.name
+            signature.op,
+            ty.type_def.display_name()
         )));
     };
     let result = ast::Type {

@@ -1884,7 +1884,7 @@ fn query_pragma(
                 for type_name in type_names {
                     let type_def = &schema.type_registry()[type_name];
                     let display_name = if type_def.params().is_empty() {
-                        type_def.name.clone()
+                        type_def.display_name().to_string()
                     } else {
                         let params: Vec<String> = type_def
                             .params()
@@ -1894,7 +1894,7 @@ fn query_pragma(
                                 None => p.name.clone(),
                             })
                             .collect();
-                        format!("{}({})", type_def.name, params.join(", "))
+                        format!("{}({})", type_def.display_name(), params.join(", "))
                     };
                     program.emit_string8(display_name, base_reg);
                     program.emit_string8(type_def.base().to_string(), base_reg + 1);

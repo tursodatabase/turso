@@ -322,8 +322,8 @@ fn refuse_two_custom_types<'e>(
             Some(seen) => crate::bail_parse_error!(
                 "cannot tell which type to read a string literal or parameter as: \
                  it is compared with type {} and type {}",
-                seen.name,
-                type_def.name
+                seen.display_name(),
+                type_def.display_name()
             ),
         }
     }
@@ -504,7 +504,7 @@ fn untyped_operands_read_as(
     let resolved = schema
         .resolve_type_unchecked(&type_def.name)?
         .ok_or_else(|| {
-            LimboError::InternalError(format!("type {} does not resolve", type_def.name))
+            LimboError::InternalError(format!("type {} does not resolve", type_def.display_name()))
         })?;
     Ok(converts_untyped_operands(&resolved).then_some(resolved))
 }
@@ -697,7 +697,10 @@ pub(super) fn emit_domain_cast_constraints(
             constraint_info: None,
             target_reg: reg,
             err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: format!("domain {} does not allow null values", resolved.leaf().name),
+            description: format!(
+                "domain {} does not allow null values",
+                resolved.leaf().display_name()
+            ),
             on_error: None,
         });
     }
@@ -707,7 +710,7 @@ pub(super) fn emit_domain_cast_constraints(
             let constraint_name = dc
                 .name
                 .clone()
-                .unwrap_or_else(|| format!("{}_{}", td.name, i));
+                .unwrap_or_else(|| format!("{}_{}", td.display_name(), i));
 
             // `value` reads the CAST's result with the CAST's type, as a
             // column of the domain does, so `value < 100` on a domain over
@@ -752,7 +755,8 @@ pub(super) fn emit_domain_cast_constraints(
                 err_code: SQLITE_CONSTRAINT_CHECK,
                 description: format!(
                     "value for domain {} violates check constraint \"{}\"",
-                    td.name, constraint_name
+                    td.display_name(),
+                    constraint_name
                 ),
                 on_error: None,
                 description_reg: None,
@@ -937,7 +941,7 @@ pub(crate) fn emit_conversion(
             reg,
             params_reg: reg,
             param_count: 0,
-            description: format!("{} {clause}", type_def.name),
+            description: format!("{} {clause}", type_def.display_name()),
         }),
         Conversion::Expr(expr) => {
             emit_expr_with_bindings(program, expr, reg, reg, &[], resolver)?;
@@ -998,7 +1002,7 @@ pub(crate) fn emit_conversion_with_params(
                 reg,
                 params_reg,
                 param_count: bindings.len(),
-                description: format!("{} {clause}", type_def.name),
+                description: format!("{} {clause}", type_def.display_name()),
             });
         }
         Conversion::Expr(expr) => {

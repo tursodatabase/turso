@@ -177,7 +177,7 @@ fn enum_type(ty: &TypeRef) -> Option<&Arc<TypeDef>> {
 fn type_in_message(ty: &TypeRef) -> String {
     match &ty.identity {
         TypeIdentity::Registered(type_def) if !type_def.is_builtin => {
-            turso_pg_parser::quote_identifier(&type_def.name)
+            turso_pg_parser::quote_identifier(type_def.display_name())
         }
         _ => crate::catalog::pg_type_oid(ty.name())
             .map_or_else(|| ty.name().to_string(), |oid| format_type(oid, None)),

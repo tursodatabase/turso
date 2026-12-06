@@ -669,7 +669,7 @@ impl DialectChecks for PostgresDialect {
             turso_pg_parser::sqlstate::SQLSTATE_INVALID_TABLE_DEFINITION,
             format!(
                 "column \"{column}\" has pseudo-type {}{}",
-                type_def.name,
+                type_def.display_name(),
                 "[]".repeat(array_dimensions as usize)
             ),
             None,
@@ -684,7 +684,7 @@ impl DialectChecks for PostgresDialect {
             turso_pg_parser::sqlstate::SQLSTATE_DATATYPE_MISMATCH,
             format!(
                 "\"{}\" is not a valid base type for a domain",
-                type_def.name
+                type_def.display_name()
             ),
             None,
         ))

@@ -409,7 +409,11 @@ fn operand_oid(operand: &OperandType) -> Option<(i64, u32)> {
 /// array type has one name, whatever the number of its dimensions.
 pub(crate) fn operand_type_name(operand: &OperandType) -> String {
     let (name, array_dimensions) = match operand {
-        OperandType::Enum(ty) => return turso_pg_parser::quote_identifier(&ty.name),
+        OperandType::Enum(ty) => {
+            return turso_pg_parser::quote_identifier(
+                &turso_core::schema::type_key::display_name_of_key(&ty.name),
+            )
+        }
         // FIXME(pg-catalog): The engine stores a float4, a float8, a money and a numeric without a type modifier as REAL, so a REAL value can be any of them. Core names this type real in its errors, which is the PostgreSQL name of float4, so this does too. A registered type for each of them gives the PostgreSQL name.
         OperandType::Engine {
             ty: EngineType::Real,
@@ -424,7 +428,10 @@ pub(crate) fn operand_type_name(operand: &OperandType) -> String {
             *array_dimensions,
         ),
         OperandType::Registered(ty) => (
-            pg_type_oid(&ty.name).map_or_else(|| ty.name.clone(), |oid| format_type(oid, None)),
+            pg_type_oid(&ty.name).map_or_else(
+                || turso_core::schema::type_key::display_name_of_key(&ty.name),
+                |oid| format_type(oid, None),
+            ),
             ty.array_dimensions,
         ),
         OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed => {

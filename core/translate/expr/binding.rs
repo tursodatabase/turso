@@ -3046,17 +3046,17 @@ pub(super) fn make_field_access_expr(
             crate::bail_parse_error!(
                 "no such field '{}' in struct type '{}'",
                 field_name,
-                td.name
+                td.display_name()
             );
         }
         if td.is_union() {
             crate::bail_parse_error!(
                 "no such variant '{}' in union type '{}'",
                 field_name,
-                td.name
+                td.display_name()
             );
         }
-        crate::bail_parse_error!("type '{}' is not a struct or union type", td.name);
+        crate::bail_parse_error!("type '{}' is not a struct or union type", td.display_name());
     };
     Ok(Expr::FieldAccess {
         base: Box::new(Expr::Column {

@@ -212,6 +212,7 @@ pub mod builtin;
 pub mod ident;
 mod indexes;
 pub(crate) mod load;
+pub mod type_key;
 pub mod type_registry;
 pub mod view;
 
@@ -490,6 +491,11 @@ pub struct TypeDef {
 }
 
 impl TypeDef {
+    /// The name that a user wrote for the type.
+    pub fn display_name(&self) -> &str {
+        &self.name
+    }
+
     /// Returns true if this is a STRUCT type.
     pub fn is_struct(&self) -> bool {
         matches!(self.kind, TypeDefKind::Struct(_))
@@ -2170,7 +2176,10 @@ impl Schema {
         let resolved = self
             .resolve_type_unchecked(&type_def.name)?
             .ok_or_else(|| {
-                LimboError::InternalError(format!("type {} is not registered", type_def.name))
+                LimboError::InternalError(format!(
+                    "type {} is not registered",
+                    type_def.display_name()
+                ))
             })?;
         Ok(resolved.accepts_collate())
     }
@@ -2192,8 +2201,8 @@ impl Schema {
         if self.type_ordering(type_def).is_some() && !self.type_is_enum(type_def) {
             crate::bail_parse_error!(
                 "arrays of type {} are not supported, because their elements would not compare in the order of {}",
-                type_def.name,
-                type_def.name
+                type_def.display_name(),
+                type_def.display_name()
             );
         }
         Ok(())
@@ -2231,7 +2240,7 @@ impl Schema {
             crate::bail_parse_error!(
                 "column '{}' of type '{}[]' cannot be a key: the elements of an array of an enum type compare as their ids, not in the order of the enum",
                 column.name.as_deref().unwrap_or_default(),
-                column.ty_str
+                type_key::display_name_of_key(&column.ty_str)
             );
         }
         if !self.column_is_lossy(column, is_strict) {
@@ -2243,11 +2252,11 @@ impl Schema {
         // so the hint falls back to the type's name.
         let primitive = match self.resolve_type_unchecked(&column.ty_str) {
             Ok(Some(resolved)) => resolved.primitive,
-            _ => column.ty_str.clone(),
+            _ => type_key::display_name_of_key(&column.ty_str),
         };
         crate::bail_parse_error!(
             "column '{name}' of type '{}{brackets}' cannot be a key: its type cannot be resolved. Index CAST({name} AS {primitive}{brackets}) instead",
-            column.ty_str
+            type_key::display_name_of_key(&column.ty_str)
         );
     }
 
@@ -2403,7 +2412,10 @@ impl Schema {
         let resolved = self
             .resolve_type_unchecked(&type_def.name)?
             .ok_or_else(|| {
-                LimboError::InternalError(format!("domain {} is not registered", type_def.name))
+                LimboError::InternalError(format!(
+                    "domain {} is not registered",
+                    type_def.display_name()
+                ))
             })?;
         Ok(resolved.base_type().cloned())
     }
@@ -2433,7 +2445,7 @@ impl Schema {
                 let name = dc
                     .name
                     .clone()
-                    .unwrap_or_else(|| format!("{}_{}", td.name, i));
+                    .unwrap_or_else(|| format!("{}_{}", td.display_name(), i));
                 checks.try_push(CheckConstraint {
                     name: Some(name),
                     expr: *rewritten,
@@ -2609,7 +2621,7 @@ impl Schema {
                 let Some(stored) = stored_value_type(type_def, self) else {
                     return Err(LimboError::ParseError(format!(
                         "cannot tell what kind of value type {} stores",
-                        type_def.name
+                        type_def.display_name()
                     )));
                 };
                 let mut updated = (**type_def).clone();

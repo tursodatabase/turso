@@ -23,6 +23,7 @@ use crate::function::{Deterministic, Func, ResultType, ReturnType};
 use crate::namespace::is_reserved_object_name;
 use crate::namespace::{NamespaceId, NamespaceRef};
 
+use crate::schema::type_key::display_name_of_key;
 use crate::schema::{
     create_table, translate_ident_to_string_literal, type_registry_key, BTreeCharacteristics,
     BTreeTable, ColDef, Column, ConstraintPlacement, ForeignKey, ForeignKeyTargetProblem,
@@ -1246,12 +1247,12 @@ fn check_ctas_column_types(
             ExprType::Custom { type_def, .. }
                 if type_def.is_domain || type_def.changes_stored_value() =>
             {
-                checks.check_ctas_column_type(name, Some(&type_def.name))?
+                checks.check_ctas_column_type(name, Some(type_def.display_name()))?
             }
             ExprType::Builtin(BuiltinType::Boolean) => {
                 if let Some(type_def) = resolver.schema().type_of_conditions() {
                     if type_def.changes_stored_value() {
-                        checks.check_ctas_column_type(name, Some(&type_def.name))?
+                        checks.check_ctas_column_type(name, Some(type_def.display_name()))?
                     }
                 }
             }
@@ -3025,6 +3026,7 @@ pub fn translate_create_type(
     program: &mut ProgramBuilder,
 ) -> Result<()> {
     let normalized_name = normalize_ident(type_name);
+    let shown = display_name_of_key(&normalized_name);
 
     // Reject names that shadow SQLite base types
     let is_base_type = turso_macros::match_ignore_ascii_case!(match normalized_name.as_bytes() {
@@ -3032,7 +3034,7 @@ pub fn translate_create_type(
         _ => false,
     });
     if is_base_type {
-        bail_parse_error!("cannot create type \"{normalized_name}\": name is a built-in type");
+        bail_parse_error!("cannot create type \"{shown}\": name is a built-in type");
     }
 
     // Check if type already exists
@@ -3044,7 +3046,7 @@ pub fn translate_create_type(
         if if_not_exists {
             return Ok(());
         }
-        bail_parse_error!("type {normalized_name} already exists");
+        bail_parse_error!("type {shown} already exists");
     }
     check_name_not_cast_to("type", &normalized_name, resolver)?;
 
@@ -3282,6 +3284,7 @@ pub fn translate_create_domain(
     program: &mut ProgramBuilder,
 ) -> Result<()> {
     let normalized_name = normalize_ident(domain_name);
+    let shown = display_name_of_key(&normalized_name);
 
     // Reject names that shadow SQLite base types
     let is_base_type = turso_macros::match_ignore_ascii_case!(match normalized_name.as_bytes() {
@@ -3289,7 +3292,7 @@ pub fn translate_create_domain(
         _ => false,
     });
     if is_base_type {
-        bail_parse_error!("cannot create domain \"{normalized_name}\": name is a built-in type");
+        bail_parse_error!("cannot create domain \"{shown}\": name is a built-in type");
     }
 
     // Check if type/domain already exists
@@ -3301,7 +3304,7 @@ pub fn translate_create_domain(
         if if_not_exists {
             return Ok(());
         }
-        bail_parse_error!("type {normalized_name} already exists");
+        bail_parse_error!("type {shown} already exists");
     }
     check_name_not_cast_to("domain", &normalized_name, resolver)?;
 
@@ -3351,7 +3354,7 @@ pub fn translate_create_domain(
         .chain(default.as_deref())
     {
         if expr_casts_to_type(expr, &registry_key)? {
-            bail_parse_error!("cannot create domain {normalized_name}: it casts to itself");
+            bail_parse_error!("cannot create domain {shown}: it casts to itself");
         }
     }
 
@@ -3388,18 +3391,20 @@ pub fn translate_create_domain(
 /// values it gives, such as those stored in an index.
 fn check_name_not_cast_to(kind: &str, normalized_name: &str, resolver: &Resolver) -> Result<()> {
     let registry_key = type_registry_key(normalized_name);
+    let shown = display_name_of_key(normalized_name);
     if let Some(name) =
         find_in_any_database(resolver, |schema| find_type_using(schema, &registry_key))?
     {
+        let name = display_name_of_key(&name);
         bail_parse_error!(
-            "cannot create {kind} {normalized_name}: type {name} already casts to it; \
-             create {normalized_name} before {name}"
+            "cannot create {kind} {shown}: type {name} already casts to it; \
+             create {shown} before {name}"
         );
     }
     if let Some(owner) = find_in_any_database(resolver, |schema| {
         find_cast_to_type(schema, resolver.catalog.dialect.as_ref(), &registry_key)
     })? {
-        bail_parse_error!("cannot create {kind} {normalized_name}: {owner} already casts to it");
+        bail_parse_error!("cannot create {kind} {shown}: {owner} already casts to it");
     }
     Ok(())
 }
@@ -3416,14 +3421,15 @@ pub fn translate_alter_type(
     program: &mut ProgramBuilder,
 ) -> Result<()> {
     let normalized_name = normalize_ident(type_name);
+    let shown = display_name_of_key(&normalized_name);
     let Some(type_def) = resolver.schema().get_type_def_unchecked(&normalized_name) else {
-        bail_parse_error!("no such type: {normalized_name}");
+        bail_parse_error!("no such type: {shown}");
     };
     if type_def.is_builtin {
-        bail_parse_error!("cannot alter built-in type: {normalized_name}");
+        bail_parse_error!("cannot alter built-in type: {shown}");
     }
     let (Some(values), Some(identity)) = (type_def.enum_values(), type_def.enum_identity()) else {
-        bail_parse_error!("type {normalized_name} is not an enum");
+        bail_parse_error!("type {shown} is not an enum");
     };
     if let ast::AlterTypeBody::RenameValue { from, .. } = body {
         let registry_key = type_registry_key(&normalized_name);
@@ -3436,7 +3442,7 @@ pub fn translate_alter_type(
             )
         })? {
             bail_parse_error!(
-                "cannot rename value '{from}' of type {normalized_name}: {owner} depends on it"
+                "cannot rename value '{from}' of type {shown}: {owner} depends on it"
             );
         }
     }
@@ -3504,6 +3510,7 @@ pub fn translate_drop_type(
     program: &mut ProgramBuilder,
 ) -> Result<()> {
     let normalized_name = normalize_ident(type_name);
+    let shown = display_name_of_key(&normalized_name);
     let kind = if is_domain_drop { "domain" } else { "type" };
 
     // Check if type exists
@@ -3512,10 +3519,7 @@ pub fn translate_drop_type(
         if if_exists {
             return Ok(());
         }
-        return Err(LimboError::UndefinedObject {
-            kind,
-            name: normalized_name,
-        });
+        return Err(LimboError::UndefinedObject { kind, name: shown });
     }
 
     let type_def = type_def.unwrap();
@@ -3525,7 +3529,7 @@ pub fn translate_drop_type(
     if is_domain_drop && !type_def.is_domain {
         return Err(LimboError::WrongObjectType(Box::new(
             crate::error::WrongObjectType {
-                name: normalized_name,
+                name: shown,
                 kind: "type",
                 expected: "domain",
             },
@@ -3534,7 +3538,7 @@ pub fn translate_drop_type(
 
     // Check if built-in type
     if type_def.is_builtin {
-        bail_parse_error!("cannot drop built-in type: {normalized_name}");
+        bail_parse_error!("cannot drop built-in type: {shown}");
     }
 
     // Check if anything in any database uses this type
@@ -3542,14 +3546,15 @@ pub fn translate_drop_type(
     if let Some(type_use) = find_in_any_database(resolver, |schema| {
         find_type_use(schema, resolver.catalog.dialect.as_ref(), &registry_key)
     })? {
-        bail_parse_error!("cannot drop type {normalized_name}: used by {type_use}");
+        bail_parse_error!("cannot drop type {shown}: used by {type_use}");
     }
 
     // Check if any other type/domain depends on this type
     if let Some(name) =
         find_in_any_database(resolver, |schema| find_type_using(schema, &registry_key))?
     {
-        bail_parse_error!("cannot drop type {normalized_name}: type {name} depends on it");
+        let name = display_name_of_key(&name);
+        bail_parse_error!("cannot drop type {shown}: type {name} depends on it");
     }
 
     let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);

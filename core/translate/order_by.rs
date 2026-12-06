@@ -97,7 +97,7 @@ impl EmitOrderBy {
                     crate::bail_parse_error!(
                         "cannot ORDER BY column '{}' of type '{}': type has no order",
                         col.name.as_deref().unwrap_or("?"),
-                        type_def.name
+                        type_def.display_name()
                     );
                 }
             }
