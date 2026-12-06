@@ -12,6 +12,28 @@ use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
+#[inline]
+fn asinh_f64(x: f64) -> f64 {
+    // Rust's `f64::asinh` overflows to ±Inf for large finite |x| (> ~f64::MAX / 2).
+    // For |x| > 2^28, 1/x^2 < 2^-56 < f64::EPSILON, so asinh(x) = signum(x) * (ln(|x|) + ln(2)).
+    if x.is_finite() && x.abs() > 268_435_456.0 {
+        x.signum() * (x.abs().ln() + std::f64::consts::LN_2)
+    } else {
+        x.asinh()
+    }
+}
+
+#[inline]
+fn acosh_f64(x: f64) -> f64 {
+    // Rust's `f64::acosh` overflows to +Inf for large finite x (> ~f64::MAX / 2).
+    // For x > 2^28, 1/x^2 < 2^-56 < f64::EPSILON, so acosh(x) = ln(x) + ln(2).
+    if x.is_finite() && x > 268_435_456.0 {
+        x.ln() + std::f64::consts::LN_2
+    } else {
+        x.acosh()
+    }
+}
+
 // we use math functions from Rust stdlib in order to be as portable as possible for the production version of the tursodb
 #[cfg(not(test))]
 mod cmath {
@@ -43,7 +65,7 @@ mod cmath {
         x.asin()
     }
     pub fn asinh(x: f64) -> f64 {
-        x.asinh()
+        super::asinh_f64(x)
     }
     pub fn cos(x: f64) -> f64 {
         x.cos()
@@ -55,7 +77,7 @@ mod cmath {
         x.acos()
     }
     pub fn acosh(x: f64) -> f64 {
-        x.acosh()
+        super::acosh_f64(x)
     }
     pub fn tan(x: f64) -> f64 {
         x.tan()
@@ -4512,5 +4534,27 @@ mod tests {
             .exec_math_binary(&Value::from_f64(0.5), &MathFunc::Pow, false)
             .unwrap()
             .is_nan());
+    }
+
+    #[test]
+    fn asinh_and_acosh_large_finite_arguments_stay_finite() {
+        for x in [1e307, 1e308, -1e308, f64::MAX, -f64::MAX] {
+            let got = super::asinh_f64(x);
+            let expected = unsafe { super::cmath::asinh(x) };
+            assert!(got.is_finite(), "asinh_f64({x}) was not finite: {got}");
+            assert_eq!(got, expected, "asinh_f64({x}) mismatch");
+        }
+        for x in [1e307, 1e308, f64::MAX] {
+            let got = super::acosh_f64(x);
+            let expected = unsafe { super::cmath::acosh(x) };
+            assert!(got.is_finite(), "acosh_f64({x}) was not finite: {got}");
+            assert_eq!(got, expected, "acosh_f64({x}) mismatch");
+        }
+        assert_eq!(super::asinh_f64(f64::INFINITY), f64::INFINITY);
+        assert_eq!(super::asinh_f64(f64::NEG_INFINITY), f64::NEG_INFINITY);
+        assert!(super::asinh_f64(f64::NAN).is_nan());
+        assert_eq!(super::acosh_f64(f64::INFINITY), f64::INFINITY);
+        assert!(super::acosh_f64(0.5).is_nan());
+        assert!(super::acosh_f64(f64::NAN).is_nan());
     }
 }
