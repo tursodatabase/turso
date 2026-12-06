@@ -44,7 +44,7 @@ use crate::{
     vdbe::{
         affinity::Affinity,
         builder::{CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder},
-        insn::{to_u32, AddColumnData, Cookie, Insn, RegisterOrLiteral},
+        insn::{to_u32, Cookie, Insn, RegisterOrLiteral},
     },
     vtab::VirtualTable,
     LimboError, Numeric, Result, Value, ValueRef,
@@ -708,6 +708,10 @@ pub fn translate_alter_table(
             let (dropped_index, column) = btree.get_column(column_name).ok_or_else(|| {
                 LimboError::ParseError(format!("no such column: \"{column_name}\""))
             })?;
+            let dropped_column_name = column
+                .name
+                .clone()
+                .expect("column being ALTERed should be named");
 
             // Column cannot be dropped if:
             // The column is a PRIMARY KEY or part of one.
@@ -1017,11 +1021,14 @@ pub fn translate_alter_table(
                 p5: 0,
             });
 
+            emit_schema_reload(program, database_id);
             program.emit_insn(Insn::DropColumn {
-                db: database_id,
-                namespace: namespace.id,
-                table: btree.name.to_ascii_lowercase(),
-                column_index: dropped_index,
+                data: Box::new(crate::vdbe::insn::DropColumnData {
+                    db: database_id,
+                    namespace: namespace.id,
+                    table: btree.name.to_ascii_lowercase(),
+                    column_name: dropped_column_name,
+                }),
             });
         }
         ast::AlterTableBody::AddColumn(col_def) => {
@@ -1293,16 +1300,7 @@ pub fn translate_alter_table(
                 value: schema_version as i32 + 1,
                 p5: 0,
             });
-            program.emit_insn(Insn::AddColumn {
-                data: Box::new(AddColumnData {
-                    db: database_id,
-                    namespace: namespace.id,
-                    table: table_name.to_owned(),
-                    column,
-                    check_constraints: btree.check_constraints.to_vec(),
-                    foreign_keys: btree.foreign_keys.to_vec(),
-                }),
-            });
+            emit_schema_reload(program, database_id);
         }
         ast::AlterTableBody::RenameTo(new_name) => {
             let new_name = new_name.as_str();
@@ -1421,6 +1419,7 @@ pub fn translate_alter_table(
                 p5: 0,
             });
 
+            emit_schema_reload(program, database_id);
             program.emit_insn(Insn::RenameTable {
                 data: Box::new(crate::vdbe::insn::RenameTableData {
                     db: database_id,
@@ -1473,23 +1472,22 @@ pub fn translate_alter_table(
                 )));
             };
 
-            // Built here so a name an index method cannot use fails before anything is written
+            // Each index method builds its renamed attachment here, so a name that it
+            // cannot use fails before anything is written. The schema reload at the
+            // end builds the attachment again from the rewritten row.
             let old_column_name = btree.columns()[column_index]
                 .name
                 .as_deref()
                 .expect("column being ALTERed should be named");
-            let mut renamed_index_methods = Vec::new();
             for index in &table_indexes {
                 let Some(index_method) = &index.index_method else {
                     continue;
                 };
-                if let Some(attachment) = index_method.rename_column(
+                index_method.rename_column(
                     connection.dialect().as_ref(),
                     old_column_name,
                     col_name,
-                )? {
-                    renamed_index_methods.push((index.name.as_str().to_string(), attachment));
-                }
+                )?;
             }
 
             if definition
@@ -1986,22 +1984,36 @@ pub fn translate_alter_table(
                 value: schema_version as i32 + 1,
                 p5: 0,
             });
-            program.emit_insn(Insn::AlterColumn {
-                data: Box::new(crate::vdbe::insn::AlterColumnData {
-                    db: database_id,
-                    namespace: namespace.id,
-                    table: table_name.to_owned(),
-                    column_index,
-                    definition,
-                    rename,
-                    rewritten_triggers: triggers_to_rewrite,
-                    renamed_index_methods,
-                }),
-            });
+            emit_schema_reload(program, database_id);
+            if rename && database_id != crate::MAIN_DB_ID {
+                program.emit_insn(Insn::AlterColumn {
+                    data: Box::new(crate::vdbe::insn::AlterColumnData {
+                        db: database_id,
+                        old_column_name: old_column_name.to_string(),
+                    }),
+                });
+            }
         }
     };
 
     Ok(())
+}
+
+/// Emits the load of every schema row of `database_id`, and of temp, into
+/// new schema objects, as SQLite's renameReloadSchema does.
+fn emit_schema_reload(program: &mut ProgramBuilder, database_id: usize) {
+    program.emit_insn(Insn::ParseSchema {
+        db: database_id,
+        where_clause: None,
+        trigger_target_database_id: None,
+    });
+    if database_id != crate::TEMP_DB_ID {
+        program.emit_insn(Insn::ParseSchema {
+            db: crate::TEMP_DB_ID,
+            where_clause: None,
+            trigger_target_database_id: None,
+        });
+    }
 }
 
 /// The CHECK constraints in `constraints`, the definition of `column`.
@@ -2747,14 +2759,7 @@ fn translate_rename_virtual_table(
         p5: 0,
     });
 
-    program.emit_insn(Insn::RenameTable {
-        data: Box::new(crate::vdbe::insn::RenameTableData {
-            db: database_id,
-            namespace: namespace.id,
-            from: old_name.to_owned(),
-            to: new_name_norm,
-        }),
-    });
+    emit_schema_reload(program, database_id);
 
     program.emit_insn(Insn::Close {
         cursor_id: schema_cur,

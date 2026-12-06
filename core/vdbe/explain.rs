@@ -496,19 +496,6 @@ pub fn insn_to_row(
                     format!("{} {}", cursor_type, get_table_or_index_name(*cursor_id),)
                 },
             ),
-            Insn::VCreate {
-                table_name,
-                module_name,
-                args_reg,
-            } => (
-                "VCreate",
-                *table_name as i64,
-                *module_name as i64,
-                args_reg.unwrap_or(0) as i64,
-                Value::build_text(""),
-                0,
-                format!("table={table_name}, module={module_name}"),
-            ),
             Insn::VFilter {
                 cursor_id,
                 pc_if_empty,
@@ -2594,28 +2581,14 @@ pub fn insn_to_row(
                 0,
                 format!("rename_table({}, {})", data.from, data.to),
             ),
-            Insn::DropColumn {
-                db: _,
-                namespace: _,
-                table,
-                column_index,
-            } => (
+            Insn::DropColumn { data } => (
                 "DropColumn",
                 0,
                 0,
                 0,
                 Value::build_text(""),
                 0,
-                format!("drop_column({table}, {column_index})"),
-            ),
-            Insn::AddColumn { data } => (
-                "AddColumn",
-                0,
-                0,
-                0,
-                Value::build_text(""),
-                0,
-                format!("add_column({}, {:?})", data.table, data.column),
+                format!("drop_column({}, {})", data.table, data.column_name),
             ),
             Insn::AlterColumn { data } => (
                 "AlterColumn",
@@ -2624,10 +2597,7 @@ pub fn insn_to_row(
                 0,
                 Value::build_text(""),
                 0,
-                format!(
-                    "alter_column({}, {}, {:?}, {:?})",
-                    data.table, data.column_index, data.definition, data.rename
-                ),
+                format!("alter_column({}, {})", data.db, data.old_column_name),
             ),
             Insn::MaxPgcnt { db, dest, new_max } => (
                 "MaxPgcnt",

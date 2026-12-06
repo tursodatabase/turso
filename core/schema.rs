@@ -1832,12 +1832,6 @@ impl Schema {
         self.namespace_mut(namespace).tables.insert(name, table);
     }
 
-    /// Takes the table named `name` out of the namespace.
-    pub fn take_table(&mut self, namespace: NamespaceId, name: &str) -> Option<Arc<Table>> {
-        let name = normalize_ident(name);
-        self.namespace_mut(namespace).tables.remove(&name)
-    }
-
     /// The views of the namespace, as the names they are looked up by and the views.
     pub fn views(&self, namespace: NamespaceId) -> impl Iterator<Item = (&str, &Arc<View>)> {
         let objects = self.namespace(namespace);
@@ -1852,11 +1846,6 @@ impl Schema {
                 .expect("each name in view_order is in views");
             (name.as_str(), view)
         })
-    }
-
-    pub fn view_mut(&mut self, namespace: NamespaceId, name: &str) -> Option<&mut Arc<View>> {
-        let name = normalize_ident(name);
-        self.namespace_mut(namespace).views.get_mut(&name)
     }
 
     pub fn is_incompatible_view(&self, namespace: NamespaceId, name: &str) -> bool {
@@ -1951,81 +1940,8 @@ impl Schema {
             .unwrap_or_default()
     }
 
-    /// Takes every index of `table_name` out of the namespace.
-    pub fn take_indices(
-        &mut self,
-        namespace: NamespaceId,
-        table_name: &str,
-    ) -> Option<VecDeque<Arc<Index>>> {
-        let name = normalize_ident(table_name);
-        self.namespace_mut(namespace).indexes.take_table(&name)
-    }
-
-    /// Puts `indexes` in the namespace as the indexes of `table_name`.
-    pub fn insert_indices(
-        &mut self,
-        namespace: NamespaceId,
-        table_name: String,
-        indexes: VecDeque<Arc<Index>>,
-    ) {
-        self.namespace_mut(namespace)
-            .indexes
-            .insert_table(table_name, indexes);
-    }
-
     pub fn triggers(&self, namespace: NamespaceId) -> impl Iterator<Item = &Arc<Trigger>> {
         self.namespace(namespace).triggers.values().flatten()
-    }
-
-    pub fn triggers_mut(
-        &mut self,
-        namespace: NamespaceId,
-    ) -> impl Iterator<Item = &mut Arc<Trigger>> {
-        self.namespace_mut(namespace)
-            .triggers
-            .values_mut()
-            .flatten()
-    }
-
-    pub fn trigger_mut(&mut self, namespace: NamespaceId, name: &str) -> Option<&mut Arc<Trigger>> {
-        self.triggers_mut(namespace)
-            .find(|trigger| trigger.name == name)
-    }
-
-    /// Takes every trigger of `table_name` out of the namespace.
-    pub fn take_triggers(
-        &mut self,
-        namespace: NamespaceId,
-        table_name: &str,
-    ) -> Option<VecDeque<Arc<Trigger>>> {
-        let name = normalize_ident(table_name);
-        self.namespace_mut(namespace).triggers.remove(&name)
-    }
-
-    /// Replaces the triggers of `table_name` with `triggers`.
-    pub fn insert_triggers(
-        &mut self,
-        namespace: NamespaceId,
-        table_name: String,
-        triggers: VecDeque<Arc<Trigger>>,
-    ) {
-        self.namespace_mut(namespace)
-            .triggers
-            .insert(table_name, triggers);
-    }
-
-    /// Adds `triggers` after the triggers `table_name` already has.
-    pub fn append_triggers(
-        &mut self,
-        namespace: NamespaceId,
-        table_name: String,
-        triggers: VecDeque<Arc<Trigger>>,
-    ) {
-        self.namespace_mut(namespace)
-            .triggers
-            .entry(table_name)
-            .or_default()
-            .extend(triggers);
     }
 
     pub fn sequences(&self, namespace: NamespaceId) -> impl Iterator<Item = &Arc<Sequence>> {
@@ -3098,6 +3014,60 @@ impl Schema {
             .cloned()
     }
 
+    /// `fresh` with the state of `self` that no schema row holds: the
+    /// sequences, the namespace names, the types, the statistics, the
+    /// dialect's state and the pages that the transaction freed. ALTER TABLE
+    /// then loads every schema row into it, as SQLite does.
+    pub(crate) fn emptied_for_reload(&self, mut fresh: Schema) -> Schema {
+        // Each field is named here, so that a new field does not compile
+        // until it says whether the reload keeps it or loads it again from
+        // the rows. A field that nobody copies is lost with no error.
+        let Schema {
+            namespaces,
+            #[cfg(feature = "conn_raw_api")]
+                table_names_by_root_page: _, // Built again from the table rows.
+            schema_version,
+            analyze_stats,
+            dropped_root_pages,
+            type_registry,
+            custom_types_enabled: _, // `fresh` has it from its database.
+            supports_namespaces: _,  // `fresh` has it from the dialect.
+            default_namespaces: _,   // `fresh` has it from the dialect.
+            namespace_names_loaded,
+            pending_views: _, // Built again from the view rows.
+            dialect_schema,
+            enum_ranks: _, // `fresh` shares it with every schema of its database.
+        } = self;
+        fresh.schema_version = *schema_version;
+        fresh.analyze_stats.clone_from(analyze_stats);
+        fresh.dropped_root_pages.clone_from(dropped_root_pages);
+        fresh.type_registry.clone_from(type_registry);
+        fresh.dialect_schema.clone_from(dialect_schema);
+        fresh.namespace_names_loaded = *namespace_names_loaded;
+        for (id, objects) in namespaces {
+            let NamespaceSchema {
+                name,
+                tables: _, // Built again from the rows. The table-valued functions are copied below.
+                incremental_views: _,
+                views: _,
+                view_order: _,
+                triggers: _,
+                indexes: _,
+                table_to_materialized_views: _,
+                incompatible_views: _,
+                incompatible_materialized_view_roots: _,
+                broken_views: _,
+                sequences: _, // Copied below.
+            } = objects;
+            if let Some(name) = name {
+                fresh.name_namespace(*id, name);
+            }
+        }
+        fresh.set_sequences_by_namespace(self.sequences_by_namespace());
+        fresh.copy_table_valued_functions(self);
+        fresh
+    }
+
     pub(crate) fn copy_table_valued_functions(&mut self, source: &Schema) {
         let source = source.namespace(NamespaceId::ROOT);
         let objects = self.namespace_mut(NamespaceId::ROOT);
@@ -3144,6 +3114,18 @@ impl Schema {
             .tables
             .insert(name, Table::Virtual(table).into());
         Ok(())
+    }
+
+    /// Drops the table object of the connection `owner` for each virtual
+    /// table, so the next use connects the table again.
+    pub(crate) fn disconnect_virtual_tables(&self, owner: u64) {
+        for namespace in self.namespaces.values() {
+            for table in namespace.tables.values() {
+                if let Table::Virtual(vtab) = table.as_ref() {
+                    vtab.disconnect(owner);
+                }
+            }
+        }
     }
 
     pub fn get_table(&self, namespace: NamespaceId, name: &str) -> Option<Arc<Table>> {
@@ -4124,7 +4106,7 @@ impl Schema {
                 automatic_indices,
                 mvcc_enabled,
             )?;
-            return self.bind_schema_expressions(dialect, syms, None);
+            return self.bind_schema_expressions(dialect, syms);
         }
         self.populate_views(&**dialect, views)?;
         self.populate_indices(
@@ -4134,54 +4116,7 @@ impl Schema {
             automatic_indices,
             mvcc_enabled,
         )?;
-        self.bind_schema_expressions(dialect, syms, None)
-    }
-
-    /// Changes the B-tree table `table_name` and its indexes with `change`,
-    /// then binds again their generated columns, CHECK constraints and index
-    /// expressions. ALTER TABLE changes the columns of a table only through
-    /// this method, so a statement never sees a schema expression of the
-    /// table that is not bound, or that is bound to the old columns. RENAME
-    /// TO does not use it: a bound expression names its table as SELF_TABLE,
-    /// so a new table name does not change it.
-    pub fn alter_table<T>(
-        &mut self,
-        namespace: NamespaceId,
-        table_name: &str,
-        dialect: &Arc<dyn crate::dialect::Dialect>,
-        syms: &SymbolTable,
-        change: impl FnOnce(&mut BTreeTable, &mut [Arc<Index>]) -> Result<T>,
-    ) -> Result<T> {
-        let table_name = self.normalize_table_lookup_name(table_name);
-        let objects = self.namespace_mut(namespace);
-        let table = objects
-            .tables
-            .get_mut(&table_name)
-            .expect("table being altered should be in schema");
-        let Table::BTree(btree) = Arc::make_mut(table) else {
-            panic!("only btree tables can be altered");
-        };
-        let btree = Arc::make_mut(btree);
-        let indexes = objects
-            .indexes
-            .of_table_mut(&table_name)
-            .unwrap_or_default();
-        let result = change(btree, indexes)?;
-        for check in &mut btree.check_constraints {
-            check.bound = None;
-        }
-        for column in &mut btree.columns {
-            if let GeneratedType::Virtual { bound, .. } | GeneratedType::Stored { bound, .. } =
-                &mut column.generated_type
-            {
-                *bound = None;
-            }
-        }
-        for index in indexes {
-            Arc::make_mut(index).bound = None;
-        }
-        self.bind_schema_expressions(dialect, syms, Some((namespace, &table_name)))?;
-        Ok(result)
+        self.bind_schema_expressions(dialect, syms)
     }
 
     /// Binds each generated column, CHECK constraint, index expression and
@@ -4191,13 +4126,10 @@ impl Schema {
     /// in SQLite while init.busy is set, a call of an unknown function is not
     /// an error. Each other error fails the pass with SQLite's "malformed
     /// database schema" message, because SQLite does not load such a schema.
-    /// When `only` names a table, the pass looks only at that table and its
-    /// indexes, so one ALTER TABLE does not walk the whole schema.
     pub fn bind_schema_expressions(
         &mut self,
         dialect: &Arc<dyn crate::dialect::Dialect>,
         syms: &SymbolTable,
-        only: Option<(NamespaceId, &str)>,
     ) -> Result<()> {
         type Checks = Vec<Option<Expr>>;
         // The position of each generated column, and its bound expression.
@@ -4243,12 +4175,8 @@ impl Schema {
                 )?;
                 Ok(expr)
             };
-            let skip = |id: NamespaceId, name: &str| only.is_some_and(|o| o != (id, name));
             for (&id, namespace) in &self.namespaces {
                 for (name, table) in &namespace.tables {
-                    if skip(id, name) {
-                        continue;
-                    }
                     let Some(btree) = table.btree() else {
                         continue;
                     };
@@ -4287,9 +4215,6 @@ impl Schema {
                     }
                 }
                 for (table_name, indexes) in namespace.indexes.by_table() {
-                    if skip(id, table_name) {
-                        continue;
-                    }
                     for (pos, index) in indexes.iter().enumerate() {
                         if index.bound.is_some() || !index.has_expressions() {
                             continue;
@@ -4534,27 +4459,23 @@ impl Schema {
                         }
                     };
 
-                    // a virtual table is found in the sqlite_schema, but it's no
-                    // longer in the in-memory schema. We need to recreate it if
-                    // the module is loaded in the symbol table.
-                    let vtab = if let Some(vtab) = syms.vtabs.get(name) {
-                        vtab.clone()
-                    } else {
-                        // Like SQLite, the module receives the argument text exactly
-                        // as written, the same as when the table was created.
-                        let args = create_vtab
-                            .args
-                            .into_iter()
-                            .map(crate::Value::from_text)
-                            .collect();
-                        crate::VirtualTable::table(
-                            dialect,
-                            Some(name),
-                            create_vtab.module_name.as_str(),
-                            args,
-                            syms,
-                        )?
-                    };
+                    // As SQLite connects each virtual table when it loads the
+                    // schema, the module makes a new table object at each load.
+                    // No cache by name keeps an older object.
+                    // Like SQLite, the module receives the argument text exactly
+                    // as written, the same as when the table was created.
+                    let args = create_vtab
+                        .args
+                        .into_iter()
+                        .map(crate::Value::from_text)
+                        .collect();
+                    let vtab = crate::VirtualTable::table(
+                        dialect,
+                        Some(name),
+                        create_vtab.module_name.as_str(),
+                        args,
+                        syms,
+                    )?;
                     self.add_virtual_table(NamespaceId::ROOT, vtab)?;
                 } else {
                     let mut table = dialect.parse_table_sql(sql, root_page)?;
@@ -5359,6 +5280,7 @@ impl TryClone for VirtualTable {
             vtab_id: self.vtab_id,
             is_droppable: self.is_droppable,
             innocuous: self.innocuous,
+            connector: self.connector.clone(),
         })
     }
 }

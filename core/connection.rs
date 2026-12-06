@@ -629,8 +629,13 @@ pub struct Connection {
     /// Whether pragma ignore_check_constraints=ON for this connection
     pub(super) check_constraints_pragma: AtomicBool,
     pub(super) automatic_index_pragma: AtomicBool,
-    /// Track when each virtual table instance is currently in transaction.
-    pub(crate) vtab_txn_states: RwLock<HashSet<u64>>,
+    /// The virtual table objects in the current transaction, by id. The
+    /// transaction keeps each one until COMMIT or ROLLBACK, even when ALTER
+    /// TABLE loads the schema again. DROP TABLE removes the one it destroys.
+    pub(crate) vtab_txn_states: RwLock<HashMap<u64, Arc<VirtualTable>>>,
+    /// The number that identifies this connection in the list of table
+    /// objects of each virtual table. See [VirtualTable::connected].
+    pub(crate) vtab_owner_id: u64,
     /// One prepared cursor per index-method attachment touched by the active
     /// database transaction. Statement reset transfers cursors here so the
     /// eventual transaction outcome is delivered exactly once per attachment.
@@ -670,6 +675,7 @@ crate::assert::assert_send_sync!(Connection);
 impl Drop for Connection {
     fn drop(&mut self) {
         if !self.is_closed() {
+            self.disconnect_virtual_tables();
             // A handle dropped mid-transaction rolls that transaction back
             // below, so parked index-method cursors must receive the same
             // rollback outcome they would get from an explicit close().
@@ -2246,6 +2252,7 @@ impl Connection {
             ));
         }
         self.closed.store(true, Ordering::SeqCst);
+        self.disconnect_virtual_tables();
         let pager = self.pager.load();
 
         match self.get_tx_state() {
@@ -2291,6 +2298,19 @@ impl Connection {
                 .checkpoint_shutdown(self.wal_auto_actions(), self.get_sync_mode())?;
         };
         Ok(())
+    }
+
+    /// Drops the virtual table objects of this connection, as sqlite3_close
+    /// does with disconnectAllVtab. They are in the tables of the schema of
+    /// the connection and of the shared schema.
+    fn disconnect_virtual_tables(&self) {
+        self.schema
+            .read()
+            .disconnect_virtual_tables(self.vtab_owner_id);
+        self.db
+            .schema
+            .lock()
+            .disconnect_virtual_tables(self.vtab_owner_id);
     }
 
     /// Disable every automatic WAL maintenance action for this connection
@@ -4822,6 +4842,41 @@ impl Connection {
         )
     }
 
+    /// Puts back the in-memory schemas (main, temp, attached) that
+    /// `with_savepoint_schema_snapshot` gave, after a rollback of the pages
+    /// undid the schema changes that came after the snapshot. `temp` is
+    /// `None` when the temp database did not exist at the snapshot.
+    pub(crate) fn restore_schema_snapshot(
+        &self,
+        main: Arc<Schema>,
+        temp: Option<Arc<Schema>>,
+        staged: HashMap<usize, Arc<Schema>>,
+    ) {
+        *self.schema.write() = main;
+        // SQLite loads the schema again here, which connects each virtual
+        // table again.
+        self.schema
+            .read()
+            .disconnect_virtual_tables(self.vtab_owner_id);
+        if let Some(temp_db) = self.temp.database.read().as_ref() {
+            *temp_db.db.schema.lock() = temp.unwrap_or_else(|| self.empty_temp_schema());
+        }
+        *self.database_schemas().write() = staged;
+        self.bump_prepare_context_generation();
+    }
+
+    /// Forgets the cached schema cookie of `main_pager` and of the temp and
+    /// attached pagers, after a rollback of their pages. The next read of
+    /// each header caches the cookie again.
+    pub(crate) fn forget_cached_schema_cookies(&self, main_pager: &Pager) {
+        self.with_all_attached_pagers_with_index(|pagers| {
+            for (_db_id, attached_pager) in pagers {
+                attached_pager.set_schema_cookie(None);
+            }
+        });
+        main_pager.set_schema_cookie(None);
+    }
+
     pub(crate) fn release_named_savepoint_frame(&self, name: &str) -> SavepointResult {
         let mut savepoints = self.named_savepoints.write();
         let Some(target_idx) = savepoints
@@ -5183,7 +5238,6 @@ pub struct SymbolTable {
     pub functions: HashMap<String, Arc<function::ExternalFunc>>,
     /// Custom collations by normalized name.
     pub collations: HashMap<String, Arc<function::ExternalCollation>>,
-    pub vtabs: HashMap<String, Arc<VirtualTable>>,
     pub vtab_modules: HashMap<String, Arc<crate::ext::VTabImpl>>,
     pub index_methods: HashMap<String, Arc<dyn IndexMethod>>,
     /// The overlay of each stored table of the root namespace of the main
@@ -5228,7 +5282,6 @@ impl SymbolTable {
         Self {
             functions: HashMap::default(),
             collations: HashMap::default(),
-            vtabs: HashMap::default(),
             vtab_modules: HashMap::default(),
             index_methods: HashMap::default(),
             table_overlays: HashMap::default(),
@@ -5262,9 +5315,6 @@ impl SymbolTable {
         }
         for (name, collation) in &other.collations {
             self.collations.insert(name.clone(), collation.clone());
-        }
-        for (name, vtab) in &other.vtabs {
-            self.vtabs.insert(name.clone(), vtab.clone());
         }
         for (name, module) in &other.vtab_modules {
             self.vtab_modules.insert(name.clone(), module.clone());

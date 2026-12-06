@@ -12,9 +12,9 @@ pub fn to_u32(v: usize) -> u32 {
 use super::{execute, BranchOffset, CursorID, FuncCtx, InsnFunction, PageIdx};
 use crate::ast::{ResolveType, SortOrder};
 use crate::function::AccumulatorFunc;
-use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::namespace::NamespaceId;
 use crate::{
-    schema::{BTreeTable, CheckConstraint, Column, ForeignKey, Index},
+    schema::{BTreeTable, Index},
     storage::{pager::CreateBTreeFlags, wal::CheckpointMode},
     sync::{Arc, OnceLock, Weak},
     translate::{collate::CollationSeq, emitter::TransactionMode, plan::BitSet},
@@ -307,28 +307,20 @@ pub struct SequenceComputeNextData {
     pub out_value_reg: usize,
 }
 
-/// Data for AddColumn instruction (boxed to keep Insn small).
+/// Data for DropColumn instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
-pub struct AddColumnData {
+pub struct DropColumnData {
     pub db: usize,
     pub namespace: NamespaceId,
     pub table: String,
-    pub column: Column,
-    pub check_constraints: Vec<CheckConstraint>,
-    pub foreign_keys: Vec<Arc<ForeignKey>>,
+    pub column_name: String,
 }
 
 /// Data for AlterColumn instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
 pub struct AlterColumnData {
     pub db: usize,
-    pub namespace: NamespaceId,
-    pub table: String,
-    pub column_index: usize,
-    pub definition: crate::ast::ColumnDefinition,
-    pub rename: bool,
-    pub rewritten_triggers: Vec<(NamespaceRef, String, String)>,
-    pub renamed_index_methods: Vec<(String, Arc<dyn crate::index_method::IndexMethodAttachment>)>,
+    pub old_column_name: String,
 }
 
 /// Data for IntegrityCk instruction (boxed to keep Insn small).
@@ -902,13 +894,6 @@ pub enum Insn {
     /// Open a cursor for a virtual table.
     VOpen {
         cursor_id: CursorID,
-    },
-
-    /// Create a new virtual table.
-    VCreate {
-        module_name: usize, // P1: Name of the module that contains the virtual table implementation
-        table_name: usize,  // P2: Name of the virtual table
-        args_reg: Option<usize>,
     },
 
     /// Initialize the position of the virtual table cursor.
@@ -2219,13 +2204,7 @@ pub enum Insn {
         data: Box<RenameTableData>,
     },
     DropColumn {
-        db: usize,
-        namespace: NamespaceId,
-        table: String,
-        column_index: usize,
-    },
-    AddColumn {
-        data: Box<AddColumnData>,
+        data: Box<DropColumnData>,
     },
     AlterColumn {
         data: Box<AlterColumnData>,
@@ -2525,7 +2504,6 @@ impl InsnVariants {
             InsnVariants::IfNot => execute::op_if_not,
             InsnVariants::OpenRead => execute::op_open_read,
             InsnVariants::VOpen => execute::op_vopen,
-            InsnVariants::VCreate => execute::op_vcreate,
             InsnVariants::VFilter => execute::op_vfilter,
             InsnVariants::VColumn => execute::op_vcolumn,
             InsnVariants::VUpdate => execute::op_vupdate,
@@ -2681,7 +2659,6 @@ impl InsnVariants {
             InsnVariants::IntegrityCk => execute::op_integrity_check,
             InsnVariants::RenameTable => execute::op_rename_table,
             InsnVariants::DropColumn => execute::op_drop_column,
-            InsnVariants::AddColumn => execute::op_add_column,
             InsnVariants::AlterColumn => execute::op_alter_column,
             InsnVariants::MaxPgcnt => execute::op_max_pgcnt,
             InsnVariants::JournalMode => execute::op_journal_mode,
@@ -2773,7 +2750,6 @@ impl Insn {
     pub fn is_readonly(&self) -> bool {
         match self {
             Self::Checkpoint { .. }
-            | Self::VCreate { .. }
             | Self::VUpdate { .. }
             | Self::VDestroy { .. }
             | Self::VRename { .. }
@@ -2809,7 +2785,6 @@ impl Insn {
             | Self::SetCookie { .. }
             | Self::RenameTable { .. }
             | Self::DropColumn { .. }
-            | Self::AddColumn { .. }
             | Self::AlterColumn { .. }
             | Self::JournalMode { .. }
             | Self::Vacuum { .. } => false,

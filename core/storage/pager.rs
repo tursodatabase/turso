@@ -6370,6 +6370,12 @@ impl Pager {
         self.set_schema_cookie(None);
         if schema_did_change {
             *connection.schema.write() = connection.db.clone_schema();
+            // SQLite loads the schema again after such a rollback, which
+            // connects each virtual table again.
+            connection
+                .schema
+                .read()
+                .disconnect_virtual_tables(connection.vtab_owner_id);
             // Programs prepared against the rolled-back schema may use btrees
             // that no longer exist, and later DDL can bring the schema version
             // back to the number they were prepared with.
