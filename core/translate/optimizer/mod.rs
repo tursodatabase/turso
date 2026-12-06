@@ -10,24 +10,28 @@ use super::{
     },
 };
 use crate::alloc::{TursoIteratorExt, TursoVecExt};
-use crate::ast::RefAct;
 use crate::ast::{self, Expr, SortOrder, SubqueryType, TableInternalId, TriggerEvent};
+use crate::ast::{RefAct, ResolveType};
+use crate::dialect::ClauseKind;
+use crate::schema::ident::Ident;
 use crate::schema::GeneratedType;
 use crate::translate::plan::{BitSet, ColumnMask, MultiIndexBranchAccess};
 use crate::translate::planner::{table_mask_from_expr, TableMask};
+use crate::translate::select::{clause_visibility, sort_term_is_name};
+use crate::translate::stmt_journal::{any_effective_replace, update_checks_fks};
 use crate::{
     function::{AggFunc, Deterministic, Func},
     index_method::{IndexMethodAttachment, IndexMethodCostContext, IndexMethodCostEstimate},
     numeric::Numeric,
     schema::{
-        BTreeCharacteristics, BTreeTable, ColDef, Column, Index, IndexColumn, Schema, Table, Type,
-        ROWID_SENTINEL,
+        BTreeCharacteristics, BTreeTable, BoundIndexExpressions, Column, Index, IndexColumn,
+        Schema, Table, ROWID_SENTINEL,
     },
     translate::{
         expr::{
-            expr_references_any_subquery, expr_references_outer_query, expr_references_subquery_id,
-            expr_type::TypeEnv, expression_can_fail_on_input, runs_custom_type_function, walk_expr,
-            WalkControl,
+            bind_and_rewrite_expr, expr_references_any_subquery, expr_references_outer_query,
+            expr_references_subquery_id, expr_type::TypeEnv, expression_can_fail_on_input,
+            runs_custom_type_function, walk_expr, BindScope, WalkControl,
         },
         insert::ROWID_COLUMN,
         optimizer::{
@@ -44,13 +48,13 @@ use crate::{
         plan::{
             DmlSafetyReason, EphemeralRowidMode, HashJoinOp, IndexMethodQuery,
             NonFromClauseSubquery, QueryDestination, ResultSetColumn, Scan, SeekKeyComponent,
-            SubqueryEvalPhase, SubqueryOrigin, SubqueryState, UpdateSetClause, WriteSetPlan,
+            SubqueryOrigin, SubqueryState, WriteSetPlan,
         },
         trigger_exec::has_triggers_including_temp,
     },
     types::SeekOp,
     util::{
-        count_fts_column_args, exprs_are_equivalent, simple_bind_expr, try_capture_parameters,
+        count_fts_column_args, exprs_are_equivalent, normalize_ident, try_capture_parameters,
         try_capture_parameters_column_agnostic,
     },
     vdbe::{
@@ -61,8 +65,8 @@ use crate::{
 };
 use crate::{turso_assert, turso_assert_eq, turso_debug_assert, turso_soft_unreachable};
 use constraints::{
-    add_implied_column_equalities, can_use_partial_index, constraints_from_where_clause,
-    partial_index, partial_index_predicate_terms, table_constraints_from_where_clause, Constraint,
+    add_implied_column_equalities, constraints_from_where_clause, partial_index,
+    partial_index_predicate_terms, table_constraints_from_where_clause, Constraint,
 };
 use cost::{estimate_scan_cost, estimate_sort_cpu_cost, Cost};
 use join::{
@@ -109,7 +113,7 @@ impl AvailableIndexes {
                 let indexes: VecDeque<_> =
                     resolver.with_schema(jt.namespace.database_id, |schema| {
                         schema
-                            .indices_including_backing(jt.namespace.id, jt.table.get_name())
+                            .indices_including_backing(jt.namespace.id, &jt.table.legacy_name())
                             .cloned()
                             .collect()
                     });
@@ -169,7 +173,7 @@ impl AvailableIndexes {
     ) {
         let table_ref = joined_tables
             .iter()
-            .find(|table_ref| table_ref.table.get_name() == table_name)
+            .find(|table_ref| table_ref.table.name().eq_ignore_ascii_case(table_name))
             .expect("test table should exist");
         self.indexes_by_table_id
             .insert(table_ref.internal_id, indexes);
@@ -184,7 +188,7 @@ impl AvailableIndexes {
     ) {
         let table_ref = joined_tables
             .iter()
-            .find(|table_ref| table_ref.table.get_name() == table_name)
+            .find(|table_ref| table_ref.table.name().eq_ignore_ascii_case(table_name))
             .expect("test table should exist");
         self.indexes_by_table_id
             .entry(table_ref.internal_id)
@@ -273,6 +277,7 @@ pub(crate) fn plan_index_method_predicate<'a>(
                     &None,
                     pattern_idx,
                     true,
+                    resolver,
                 ) else {
                     continue;
                 };
@@ -305,6 +310,7 @@ fn try_match_index_method_pattern(
     offset: &Option<Box<Expr>>,
     pattern_idx: usize,
     soft_bind_errors: bool,
+    resolver: &Resolver,
 ) -> Option<IndexMethodPatternMatch> {
     let mut pattern = pattern.clone();
     if pattern.with.is_some() || !pattern.body.compounds.is_empty() {
@@ -337,39 +343,51 @@ fn try_match_index_method_pattern(
         panic!("unexpected from clause");
     };
 
-    // Bind expressions to this table
+    if name.name.as_str() != table.table.legacy_name() {
+        return None;
+    }
+
+    // Bind the pattern to this table, as the query is bound. An alias of a
+    // result column names its bound expression in ORDER BY and WHERE.
+    // A bind error means "the pattern does not match": the index method
+    // wrote the pattern for its own index, so a name that does not bind
+    // against this table cannot be part of the query, and the query
+    // then uses a plan with no index method.
+    let mut tables = TableReferences::new(vec![table.clone()], vec![]);
+    let mut result_columns = Vec::new();
     for column in columns.iter_mut() {
-        if let ast::ResultColumn::Expr(e, _) = column {
-            if soft_bind_errors {
-                if simple_bind_expr(table, &[], e).is_err() {
-                    return None;
-                }
-            } else {
-                simple_bind_expr(table, &[], e).ok()?;
+        if let ast::ResultColumn::Expr(e, alias) = column {
+            bind_and_rewrite_expr(e, Some(&mut tables), &BindScope::default(), resolver).ok()?;
+            if let Some(ast::As::As(alias)) = alias {
+                result_columns.push(ResultSetColumn {
+                    expr: (**e).clone(),
+                    alias: Some(normalize_ident(alias.as_str())),
+                    implicit_column_name: None,
+                    written_name: None,
+                    contains_aggregates: false,
+                    values_condition_type: None,
+                });
             }
         }
     }
     for column in pattern.order_by.iter_mut() {
-        if soft_bind_errors {
-            if simple_bind_expr(table, columns, &mut column.expr).is_err() {
-                return None;
-            }
-        } else {
-            simple_bind_expr(table, columns, &mut column.expr).ok()?;
-        }
+        // The same rules as bind_sort_term.
+        let is_name = sort_term_is_name(&column.expr, resolver);
+        let names = clause_visibility(resolver, ClauseKind::OrderBy, is_name, &result_columns);
+        let scope = BindScope {
+            aliases: names.aliases,
+            aliases_before_columns: is_name,
+            ..BindScope::default()
+        };
+        bind_and_rewrite_expr(&mut column.expr, Some(&mut tables), &scope, resolver).ok()?;
     }
     if let Some(pattern_where) = pattern_where_clause {
-        if soft_bind_errors {
-            if simple_bind_expr(table, columns, pattern_where).is_err() {
-                return None;
-            }
-        } else {
-            simple_bind_expr(table, columns, pattern_where).ok()?;
-        }
-    }
-
-    if name.name.as_str() != table.table.get_name() {
-        return None;
+        let names = clause_visibility(resolver, ClauseKind::Where, false, &result_columns);
+        let scope = BindScope {
+            aliases: names.aliases,
+            ..BindScope::default()
+        };
+        bind_and_rewrite_expr(pattern_where, Some(&mut tables), &scope, resolver).ok()?;
     }
 
     let pattern_has_order_by = !pattern.order_by.is_empty();
@@ -530,6 +548,7 @@ fn collect_index_method_candidates(
     offset: &Option<Box<Expr>>,
     base_table_rows: &[RowCountEstimate],
     params: &cost_params::CostModelParams,
+    resolver: &Resolver,
 ) -> Result<Vec<IndexMethodCandidate>> {
     let mut candidates = Vec::new();
 
@@ -564,6 +583,7 @@ fn collect_index_method_candidates(
                     offset,
                     pattern_idx,
                     true, // continue on binding failures
+                    resolver,
                 ) else {
                     continue;
                 };
@@ -671,6 +691,7 @@ fn subquery_resources(plan: &Plan) -> SubqueryResources {
                     result_reg_start,
                     num_regs,
                     row_count_reg,
+                    ..
                 } => {
                     resources
                         .register_ranges
@@ -775,7 +796,12 @@ fn transform_match_to_fts_match(
     // Helper to extract table ID from a column expression
     fn get_table_id_from_expr(expr: &Expr) -> Option<TableInternalId> {
         match expr {
-            Expr::Column { table, .. } => Some(*table),
+            Expr::Column {
+                table,
+                database: _database,
+                column: _column,
+                is_rowid_alias: _is_rowid_alias,
+            } => Some(*table),
             Expr::Parenthesized(exprs) if !exprs.is_empty() => get_table_id_from_expr(&exprs[0]),
             _ => None,
         }
@@ -792,7 +818,7 @@ fn transform_match_to_fts_match(
             .and_then(|t| {
                 if let Table::BTree(btree) = &t.table {
                     Some(resolver.with_schema(t.namespace.database_id, |schema| {
-                        schema.has_fts_index(t.namespace.id, &btree.name)
+                        schema.has_fts_index(t.namespace.id, btree.name.as_str())
                     }))
                 } else {
                     None
@@ -803,15 +829,22 @@ fn transform_match_to_fts_match(
 
     let mut match_without_fts = false;
     for term in where_clause.iter_mut() {
-        let _ = walk_expr_mut(&mut term.expr, &mut |e: &mut Expr| -> Result<WalkControl> {
+        walk_expr_mut(&mut term.expr, &mut |e: &mut Expr| -> Result<WalkControl> {
             match e {
                 Expr::Like {
                     lhs,
                     not,
                     op: LikeOperator::Match,
                     rhs,
-                    escape: _,
+                    escape,
                 } => {
+                    // fts_match() has no ESCAPE argument. SQLite also rejects MATCH with ESCAPE.
+                    if escape.is_some() {
+                        return Err(LimboError::ParseError(
+                            "wrong number of arguments to function MATCH()".to_string(),
+                        ));
+                    }
+
                     // Check if the specific table referenced by this MATCH has an FTS index
                     let has_fts = get_table_id_from_expr(lhs).is_some_and(table_has_fts_index);
 
@@ -840,6 +873,7 @@ fn transform_match_to_fts_match(
                             filter_clause: None,
                             over_clause: None,
                         },
+                        schema_expr: Default::default(),
                     };
                     if *not {
                         // For NOT MATCH, just wrap the whole thing in a unary NOT
@@ -851,7 +885,7 @@ fn transform_match_to_fts_match(
                 }
                 _ => Ok(WalkControl::Continue),
             }
-        });
+        })?;
     }
 
     if match_without_fts {
@@ -971,7 +1005,7 @@ fn wrapper_reads_only_aggregate(result_expr: &Expr, aggregate: &Expr) -> Result<
             && matches!(
                 expr,
                 Expr::Literal(..)
-                    | Expr::Variable(..)
+                    | Expr::Parameter(..)
                     | Expr::FunctionCall { .. }
                     | Expr::Binary(..)
                     | Expr::Unary(..)
@@ -1198,12 +1232,15 @@ fn distinct_is_redundant(plan: &SelectPlan, resolver: &Resolver) -> Result<bool>
     let mut selected = Vec::new();
     for expr in exprs {
         match expr {
-            ast::Expr::RowId { table: t, .. } if *t == table.internal_id => return Ok(true),
+            ast::Expr::RowId {
+                table: t,
+                database: _database,
+            } if *t == table.internal_id => return Ok(true),
             ast::Expr::Column {
                 table: t,
                 column,
                 is_rowid_alias,
-                ..
+                database: _database,
             } if *t == table.internal_id => {
                 if *is_rowid_alias {
                     return Ok(true);
@@ -1215,7 +1252,7 @@ fn distinct_is_redundant(plan: &SelectPlan, resolver: &Resolver) -> Result<bool>
     }
     Ok(resolver.with_schema(table.namespace.database_id, |schema| {
         schema
-            .indices_including_backing(table.namespace.id, table.table.get_name())
+            .indices_including_backing(table.namespace.id, &table.table.legacy_name())
             .any(|index| {
                 index.unique
                     && index.where_clause.is_none()
@@ -1525,7 +1562,6 @@ fn mark_distinct_ordered(
         &exprs,
         &plan.table_references,
         resolver,
-        resolver.schema(),
     )?;
     distinctness.set_ordered(ordered);
     Ok(())
@@ -1612,39 +1648,26 @@ fn optimize_update_plan(
     resolver: &Resolver,
     connection: &crate::Connection,
 ) -> Result<()> {
-    let schema = resolver.schema();
-    let is_update_from = !plan.from_tables.joined_tables().is_empty();
-    if is_update_from {
+    // Prepare built the write-set SELECT of UPDATE ... FROM. It is optimized
+    // as any SELECT, also when its WHERE is false.
+    if let Some(write_set_plan) = plan.write_set_plan.as_mut() {
         plan.safety.require(DmlSafetyReason::UpdateFrom);
+        optimize_select_plan(&mut write_set_plan.select, resolver)?;
+        plan.contains_constant_false_condition =
+            write_set_plan.select.contains_constant_false_condition;
+        return Ok(());
     }
+    let schema = resolver.schema();
     let mut target_tables =
         TableReferences::for_update_target(plan.target_table.clone(), &plan.from_tables);
     #[cfg(all(feature = "fts", not(target_family = "wasm")))]
     transform_match_to_fts_match(&mut plan.where_clause, resolver, &target_tables)?;
     let available_indexes = AvailableIndexes::for_table_references(resolver, &target_tables);
     rewrite_or_terms(&mut plan.where_clause, &available_indexes)?;
-    if let ConstantConditionEliminationResult::ImpossibleCondition = eliminate_constant_conditions(
-        &mut plan.where_clause,
-        plan.from_tables.has_right_or_full_join(),
-    )? {
+    if let ConstantConditionEliminationResult::ImpossibleCondition =
+        eliminate_constant_conditions(&mut plan.where_clause, false)?
+    {
         plan.contains_constant_false_condition = true;
-        if is_update_from {
-            let update_from_set_result_columns = update_from_set_result_columns(&plan.set_clauses);
-            build_update_write_set_plan(program, plan, update_from_set_result_columns)?;
-        }
-        return Ok(());
-    }
-    if is_update_from {
-        let update_from_set_result_columns = update_from_set_result_columns(&plan.set_clauses);
-        build_update_write_set_plan(program, plan, update_from_set_result_columns)?;
-        optimize_select_plan(
-            &mut plan
-                .write_set_plan
-                .as_mut()
-                .expect("UPDATE ... FROM must build its write-set SELECT before optimization")
-                .select,
-            resolver,
-        )?;
         return Ok(());
     }
 
@@ -1680,7 +1703,7 @@ fn optimize_update_plan(
 
     let join_order = optimize_result.unwrap_or_else(|| default_join_order(&target_tables));
 
-    build_update_write_set_plan(program, plan, Vec::new())?;
+    build_update_write_set_plan(program, plan)?;
     plan.write_set_plan
         .as_mut()
         .expect("stable-write-set UPDATE must build a write-set SELECT")
@@ -1742,6 +1765,15 @@ fn update_write_set_reason(
             break 'requires Some(DmlSafetyReason::Trigger);
         }
 
+        // SQLite treats RETURNING as a trigger (update.c), so unless the WHERE
+        // clause finds at most one row, it collects the rowids first and then
+        // updates the rows in rowid order instead of in the order of the scan.
+        if plan.returning.as_ref().is_some_and(|r| !r.is_empty())
+            && !table_ref.op.affects_max_1_row()
+        {
+            break 'requires Some(DmlSafetyReason::Returning);
+        }
+
         // FK cascading actions on the target's parent key may fire writes on
         // other tables (CASCADE / SET NULL / SET DEFAULT). Those writes can in
         // turn fire triggers that mutate the target table while the UPDATE
@@ -1750,7 +1782,7 @@ fn update_write_set_reason(
         // target during the scan. Materialize target rowids first to keep
         // the write set stable. (See issue #6460.)
         let referencing_fks = resolver.with_schema(table_ref.namespace.database_id, |s| {
-            s.resolved_fks_referencing(table_ref.namespace.id, &btree_table.name)
+            s.resolved_fks_referencing(table_ref.namespace.id, btree_table.name.as_str())
         })?;
         for fk in &referencing_fks {
             if matches!(fk.fk.on_update, RefAct::NoAction | RefAct::Restrict) {
@@ -1759,6 +1791,17 @@ fn update_write_set_reason(
             if fk.parent_key_may_change(&updated_cols, btree_table)? {
                 break 'requires Some(DmlSafetyReason::FkCascade);
             }
+        }
+
+        // When foreign key constraints are on and the UPDATE changes a child key or a
+        // parent key, also of a NO ACTION or RESTRICT constraint, SQLite collects the
+        // rowids first and then updates the rows in rowid order instead of in the order
+        // of the scan (sqlite3FkRequired in fkey.c, hasFK in update.c). Matching that
+        // order decides which row an OR IGNORE conflict keeps.
+        if !table_ref.op.affects_max_1_row()
+            && update_checks_fks(connection, resolver, plan, btree_table, &updated_cols)?
+        {
+            break 'requires Some(DmlSafetyReason::ForeignKeyChange);
         }
 
         // Any subquery in the WHERE clause is evaluated row-by-row during the
@@ -1777,12 +1820,6 @@ fn update_write_set_reason(
             break 'requires Some(DmlSafetyReason::SubqueryInWhere);
         }
 
-        // REPLACE mode requires ephemeral table because REPLACE deletes conflicting rows,
-        // which can corrupt the iteration order when iterating via an index.
-        if matches!(plan.or_conflict, Some(crate::ast::ResolveType::Replace)) {
-            break 'requires Some(DmlSafetyReason::ReplaceMode);
-        }
-
         let rowid_alias_used = plan.set_clauses.iter().any(|set_clause| {
             set_clause.column_index != ROWID_SENTINEL
                 && btree_table.columns()[set_clause.column_index].is_rowid_alias()
@@ -1791,7 +1828,25 @@ fn update_write_set_reason(
             .set_clauses
             .iter()
             .any(|set_clause| set_clause.column_index == ROWID_SENTINEL);
-        if rowid_alias_used || direct_rowid_update {
+        let updates_rowid = rowid_alias_used || direct_rowid_update;
+
+        // REPLACE deletes the conflicting rows from the table and from all of its
+        // indexes, also from the index that the scan iterates. The REPLACE can come
+        // from the statement (UPDATE OR REPLACE) or from the ON CONFLICT clause of
+        // a constraint that the UPDATE checks. SQLite also turns off its one-pass
+        // UPDATE for both cases (bReplace in update.c).
+        if any_effective_replace(
+            plan.or_conflict.is_some(),
+            plan.or_conflict.unwrap_or(ResolveType::Abort),
+            btree_table
+                .rowid_alias_conflict_clause
+                .filter(|_| updates_rowid),
+            plan.indexes_to_update.iter().map(|idx| idx.on_conflict),
+        ) {
+            break 'requires Some(DmlSafetyReason::ReplaceMode);
+        }
+
+        if updates_rowid {
             break 'requires Some(DmlSafetyReason::KeyMutation);
         }
 
@@ -1802,7 +1857,7 @@ fn update_write_set_reason(
         if plan
             .indexes_to_update
             .iter()
-            .any(|updated| updated.name == index.name)
+            .any(|updated| updated.name.eq_ignore_ascii_case(index.name.as_str()))
         {
             break 'requires Some(DmlSafetyReason::KeyMutation);
         }
@@ -1812,7 +1867,7 @@ fn update_write_set_reason(
     Ok(reason)
 }
 
-fn collect_subquery_ids_from_exprs<'a>(
+pub(crate) fn collect_subquery_ids_from_exprs<'a>(
     exprs: impl IntoIterator<Item = &'a ast::Expr>,
 ) -> Result<BitSet<crate::ast::TableInternalId>> {
     use crate::translate::expr::walk_expr;
@@ -1831,66 +1886,50 @@ fn collect_subquery_ids_from_exprs<'a>(
     Ok(ids)
 }
 
-/// Collect SubqueryResult IDs referenced in SET clause and RETURNING expressions.
-/// These subqueries must stay in the main update plan (evaluated during the update phase),
-/// not be moved to the ephemeral plan (which only collects rowids).
-fn collect_update_phase_subquery_ids(
-    plan: &UpdatePlan,
-) -> Result<BitSet<crate::ast::TableInternalId>> {
-    let mut ids = collect_subquery_ids_from_exprs(
-        plan.set_clauses
-            .iter()
-            .map(|set_clause| set_clause.expr.as_ref()),
-    )?;
-    ids.union_with(&collect_subquery_ids_from_exprs(
-        plan.returning
-            .iter()
-            .flat_map(|returning| returning.iter().map(|column| &column.expr)),
-    )?)?;
-    Ok(ids)
-}
-
-fn update_from_scratch_col_name(idx: usize) -> String {
-    format!("__update_from_{idx}")
-}
-
-fn update_from_scratch_columns(set_clause_count: usize) -> Result<crate::alloc::Vec<Column>> {
-    Ok((0..set_clause_count)
-        .map(|idx| {
-            // Keep scratch-table columns at BLOB affinity so materializing SET payloads
-            // does not coerce values before the real target-column affinity is applied.
-            Column::new(
-                Some(update_from_scratch_col_name(idx)),
-                "BLOB".to_string(),
-                None,
-                None,
-                Type::Blob,
-                None,
-                ColDef::default(),
-            )
-        })
-        .try_collect()?)
-}
-
-/// Build the SELECT that gathers the stable write set for an UPDATE before the
-/// mutating write loop runs.
-///
-/// Plain UPDATE materializes only target rowids. `UPDATE ... FROM` materializes
-/// both the chosen SET payloads and the target rowid, using the FROM-side graph
-/// plus the target table as the read-side SELECT source.
-fn build_update_write_set_plan(
-    program: &mut ProgramBuilder,
-    plan: &mut UpdatePlan,
-    update_from_set_result_columns: Vec<ResultSetColumn>,
-) -> Result<()> {
+/// Build the SELECT that gathers the target rowids of a plain UPDATE before
+/// the mutating write loop runs, when the UPDATE needs a stable write set.
+fn build_update_write_set_plan(program: &mut ProgramBuilder, plan: &mut UpdatePlan) -> Result<()> {
+    // Only the WHERE subqueries move into the write-set SELECT. The SET and
+    // RETURNING subqueries run in the write loop.
+    let (write_set_subqueries, update_subqueries) = plan
+        .non_from_clause_subqueries
+        .drain(..)
+        .partition(|sq| sq.origin == SubqueryOrigin::DmlWhere);
+    plan.non_from_clause_subqueries = update_subqueries;
     let scratch_table_id = program.table_reference_counter.next();
-    let is_update_from = !plan.from_tables.joined_tables().is_empty();
-    let columns = if is_update_from {
-        update_from_scratch_columns(plan.set_clauses.len())?
-    } else {
-        std::iter::once((*ROWID_COLUMN).clone()).try_collect()?
-    };
-    let ephemeral_table = Arc::new(BTreeTable::new(
+    plan.write_set_plan = Some(write_set_plan(
+        program,
+        scratch_table_id,
+        std::iter::once((*ROWID_COLUMN).clone()).try_collect()?,
+        TableReferences::for_update_target(plan.target_table.clone(), &plan.from_tables),
+        vec![],
+        plan.target_table.internal_id,
+        std::mem::take(&mut plan.where_clause),
+        vec![],
+        write_set_subqueries,
+        false,
+    ));
+    Ok(())
+}
+
+/// Builds the write-set SELECT of an UPDATE. It reads `table_references` and
+/// writes a row with `result_columns` to a new scratch table with
+/// `columns` for each row that `where_clause` keeps, with the rowid of
+/// `target` as the key. `skip_null_key` skips a row whose key is NULL.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_set_plan(
+    program: &mut ProgramBuilder,
+    scratch_table_id: TableInternalId,
+    columns: crate::alloc::Vec<Column>,
+    table_references: TableReferences,
+    mut result_columns: Vec<ResultSetColumn>,
+    target: TableInternalId,
+    where_clause: Vec<WhereTerm>,
+    aggregates: Vec<super::plan::Aggregate>,
+    non_from_clause_subqueries: Vec<NonFromClauseSubquery>,
+    skip_null_key: bool,
+) -> WriteSetPlan {
+    let scratch_table = Arc::new(BTreeTable::new(
         0, // root_page, not relevant for ephemeral table definition
         "ephemeral_scratch".to_string(),
         crate::alloc::vec![],
@@ -1901,55 +1940,35 @@ fn build_update_write_set_plan(
         crate::alloc::vec![],
         None,
     ));
-
-    let temp_cursor_id = program.alloc_cursor_id_keyed(
+    let cursor_id = program.alloc_cursor_id_keyed(
         CursorKey::table(scratch_table_id),
-        CursorType::BTreeTable(ephemeral_table.clone()),
+        CursorType::BTreeTable(scratch_table.clone()),
     );
-
-    let write_set_tables = if is_update_from {
-        let mut from_tables = plan.from_tables.clone();
-        let mut target_table = plan.target_table.clone();
-        target_table.join_info = Some(JoinInfo {
-            join_type: JoinType::Inner,
-            using: vec![],
-            no_reorder: false,
-            lateral: false,
-        });
-        from_tables.add_joined_table(target_table);
-        from_tables
-    } else {
-        TableReferences::for_update_target(plan.target_table.clone(), &plan.from_tables)
-    };
-    let rowid_internal_id = plan.target_table.internal_id;
-
-    let mut result_columns = update_from_set_result_columns;
     result_columns.push(ResultSetColumn {
         expr: Expr::RowId {
             database: None,
-            table: rowid_internal_id,
+            table: target,
         },
         alias: None,
         implicit_column_name: None,
+        written_name: None,
         contains_aggregates: false,
         values_condition_type: None,
     });
-
-    let join_order = default_join_order(&write_set_tables);
-    let write_set_select = SelectPlan {
-        table_references: write_set_tables,
+    let select = SelectPlan {
+        join_order: default_join_order(&table_references),
+        table_references,
         result_columns,
-        where_clause: std::mem::take(&mut plan.where_clause),
-        group_by: None,     // N/A
-        order_by: vec![],   // N/A
-        aggregates: vec![], // N/A
-        limit: None,        // N/A
+        where_clause,
+        group_by: None,
+        order_by: vec![],
+        aggregates,
+        limit: None,
         query_destination: QueryDestination::EphemeralTable {
-            cursor_id: temp_cursor_id,
-            table: ephemeral_table,
-            rowid_mode: EphemeralRowidMode::FromResultColumns,
+            cursor_id,
+            table: scratch_table,
+            rowid_mode: EphemeralRowidMode::FromResultColumns { skip_null_key },
         },
-        join_order,
         offset: None,
         contains_constant_false_condition: false,
         distinctness: super::plan::Distinctness::NonDistinct,
@@ -1958,57 +1977,14 @@ fn build_update_write_set_plan(
         input_cardinality_hint: None,
         estimated_output_rows: None,
         estimated_cost: None,
-        // For regular UPDATEs, only WHERE-clause subqueries move into the ephemeral plan.
-        // For UPDATE ... FROM, SET expressions become part of the ephemeral SELECT payload,
-        // so their subqueries move too.
-        // RETURNING subqueries always remain in the main update plan.
-        non_from_clause_subqueries: {
-            let ids_to_keep_in_main_plan = if is_update_from {
-                collect_subquery_ids_from_exprs(
-                    plan.returning
-                        .iter()
-                        .flat_map(|returning| returning.iter().map(|column| &column.expr)),
-                )?
-            } else {
-                collect_update_phase_subquery_ids(plan)?
-            };
-            let mut ephemeral_subs = Vec::new();
-            let mut remaining = Vec::new();
-            for mut sq in plan.non_from_clause_subqueries.drain(..) {
-                if ids_to_keep_in_main_plan.get(sq.internal_id) {
-                    remaining.push(sq);
-                } else {
-                    if is_update_from && sq.origin == SubqueryOrigin::DmlSet {
-                        sq.eval_phase = SubqueryEvalPhase::BeforeLoop;
-                    }
-                    ephemeral_subs.push(sq);
-                }
-            }
-            plan.non_from_clause_subqueries = remaining;
-            ephemeral_subs
-        },
+        non_from_clause_subqueries,
         simple_aggregate: None,
+        codegen_error: None,
     };
-
-    plan.write_set_plan = Some(WriteSetPlan {
-        select: write_set_select,
+    WriteSetPlan {
+        select,
         scratch_table_id,
-    });
-
-    if is_update_from {
-        // For UPDATE ... FROM, the SET expression payloads are materialized, so they are direct
-        // column references to the scratch table.
-        for (idx, set_clause) in plan.set_clauses.iter_mut().enumerate() {
-            set_clause.update_from_result = Some(Box::new(Expr::Column {
-                database: None,
-                table: scratch_table_id,
-                column: idx,
-                is_rowid_alias: false,
-            }));
-        }
     }
-
-    Ok(())
 }
 
 fn default_join_order(table_references: &TableReferences) -> Vec<JoinOrderMember> {
@@ -2023,20 +1999,6 @@ fn default_join_order(table_references: &TableReferences) -> Vec<JoinOrderMember
                 .join_info
                 .as_ref()
                 .is_some_and(|join_info| join_info.is_outer()),
-        })
-        .collect()
-}
-
-fn update_from_set_result_columns(set_clauses: &[UpdateSetClause]) -> Vec<ResultSetColumn> {
-    set_clauses
-        .iter()
-        .enumerate()
-        .map(|(idx, set_clause)| ResultSetColumn {
-            expr: set_clause.expr.as_ref().clone(),
-            alias: Some(update_from_scratch_col_name(idx)),
-            implicit_column_name: None,
-            contains_aggregates: false,
-            values_condition_type: None,
         })
         .collect()
 }
@@ -2189,6 +2151,7 @@ fn optimize_table_access_with_custom_modules(
     limit: &mut Option<Box<Expr>>,
     offset: &mut Option<Box<Expr>>,
     rows_pass_through: bool,
+    resolver: &Resolver,
 ) -> Result<bool> {
     let tables = table_references.joined_tables();
     if tables.is_empty() {
@@ -2224,6 +2187,7 @@ fn optimize_table_access_with_custom_modules(
                 offset,
                 pattern_idx,
                 false, // panic on binding failures
+                resolver,
             ) else {
                 continue;
             };
@@ -2324,33 +2288,35 @@ fn register_index_expression_usages_for_plan(
     order_by: &[(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)],
     group_by: Option<&GroupBy>,
     where_clause: &mut [WhereTerm],
+    available_indexes: &AvailableIndexes,
 ) -> Result<()> {
     table_references.reset_expression_index_usages();
 
-    let mut register = |expr: &ast::Expr| {
+    let mut register = |expr: &ast::Expr, where_term: Option<&WhereTerm>| {
         walk_expr(expr, &mut |part| {
-            table_references.register_expression_index_usage(part);
+            let whole_term = where_term.filter(|_| std::ptr::eq(part, expr));
+            table_references.register_expression_index_usage(part, whole_term, available_indexes);
             Ok(WalkControl::Continue)
         })
     };
 
     for rc in result_columns {
-        register(&rc.expr)?;
+        register(&rc.expr, None)?;
     }
     for (expr, _, _) in order_by {
-        register(expr)?;
+        register(expr, None)?;
     }
-    for where_term in where_clause {
-        register(&where_term.expr)?;
+    for where_term in where_clause.iter() {
+        register(&where_term.expr, Some(where_term))?;
     }
 
     if let Some(group_by) = group_by {
         for expr in &group_by.exprs {
-            register(expr)?;
+            register(expr, None)?;
         }
         if let Some(having) = &group_by.having {
             for expr in having {
-                register(expr)?;
+                register(expr, None)?;
             }
         }
     }
@@ -2367,7 +2333,7 @@ fn base_row_estimate(
         Table::BTree(btree) => {
             if let Some(stats) = schema
                 .analyze_stats
-                .table_stats(table.namespace.id, &btree.name)
+                .table_stats(table.namespace.id, btree.name.as_str())
             {
                 if let Some(rows) = stats.row_count.or_else(|| {
                     stats
@@ -2451,13 +2417,13 @@ fn group_count_from_analyze(plan: &SelectPlan, group_by: &GroupBy, schema: &Sche
     let btree = table.btree()?;
     let table_stats = schema
         .analyze_stats
-        .table_stats(table.namespace.id, &btree.name)?;
+        .table_stats(table.namespace.id, btree.name.as_str())?;
 
     table_stats
         .index_stats
         .iter()
         .filter_map(|(index_name, index_stats)| {
-            let index = schema.get_index(table.namespace.id, &btree.name, index_name)?;
+            let index = schema.get_index(table.namespace.id, btree.name.as_str(), index_name)?;
             if index.where_clause.is_some() || index.columns.len() < columns.len() {
                 return None;
             }
@@ -2483,6 +2449,11 @@ fn group_count_from_analyze(plan: &SelectPlan, group_by: &GroupBy, schema: &Sche
         })
 }
 
+/// SQLite caps the estimated rows of every GROUP BY at 100. Without an ANALYZE group count,
+/// assume 100 rows per GROUP BY column instead, so a GROUP BY on several columns is not
+/// estimated as tiny.
+const GROUP_BY_ROWS_WITHOUT_STATS: f64 = 100.0;
+
 /// Estimate the rows returned by a SELECT after grouping or an aggregate.
 fn estimate_select_output_rows(plan: &SelectPlan, input_rows: f64, schema: &Schema) -> f64 {
     let calls = plan.input_cardinality_hint.unwrap_or(1.0);
@@ -2498,6 +2469,10 @@ fn estimate_select_output_rows(plan: &SelectPlan, input_rows: f64, schema: &Sche
     }
     if let Some(groups) = group_count_from_analyze(plan, group_by, schema) {
         return input_rows.min(calls * groups.max(1.0));
+    }
+    if !group_by.synthesized {
+        let groups = GROUP_BY_ROWS_WITHOUT_STATS.powi(group_by.exprs.len() as i32);
+        return input_rows.min(calls * groups);
     }
 
     let mut table_ids: SmallVec<[TableInternalId; 2]> = SmallVec::new();
@@ -2601,13 +2576,16 @@ fn where_term_rejects_null_row(
         ast::Expr::InList {
             lhs,
             rhs: in_list_values,
-            ..
+            not: _not,
         } => !in_list_values.is_empty() && rejects(lhs),
 
         // `x NOT BETWEEN y AND z` can be TRUE for NULL x only when y or z is
         // NULL too, so it is enough that x rejects, or both bounds do.
         ast::Expr::Between {
-            lhs, start, end, ..
+            lhs,
+            start,
+            end,
+            not: _not,
         } => rejects(lhs) || (rejects(start) && rejects(end)),
 
         // NULL-propagating wrappers.
@@ -2661,7 +2639,12 @@ fn enforce_indexed_by_hints(
                 // SQLite treats that forced index as unusable, even if its predicate matches WHERE.
                 let forced_partial_index_unusable = forced_index.where_clause.is_some()
                     && (table_references.is_left_of_right_or_full_join(table_ref.internal_id)
-                        || !can_use_partial_index(forced_index.as_ref(), table_ref, where_clause));
+                        || partial_index_predicate_terms(
+                            forced_index.as_ref(),
+                            table_ref,
+                            where_clause,
+                        )
+                        .is_none());
                 if forced_partial_index_unusable
                     && matches!(simple_aggregate, Some(SimpleAggregate::Count))
                 {
@@ -2886,6 +2869,7 @@ fn find_table_access_plan(
             order_by.as_slice(),
             group_by.as_ref(),
             where_clause,
+            available_indexes,
         )?;
     }
 
@@ -2909,6 +2893,7 @@ fn find_table_access_plan(
             limit,
             offset,
             rows_pass_through,
+            resolver,
         )?;
         if optimized {
             return Ok(None);
@@ -2936,6 +2921,7 @@ fn find_table_access_plan(
             offset,
             &base_table_rows,
             params,
+            resolver,
         )?
     } else {
         Vec::new()
@@ -3026,7 +3012,7 @@ fn find_table_access_plan(
             table_references.joined_tables(),
             &constraints_per_table,
             order_target,
-            schema,
+            resolver,
         )
     });
     let subquery_calls = count_subquery_calls_for_plan(
@@ -3150,8 +3136,8 @@ fn plan_unmatched_right_rows(
             params,
             resolver,
         )?;
-        // The main plan already checked the INDEXED BY index. The unmatched-row
-        // read follows the same hint, as in SQLite.
+        // The main plan already checked that the INDEXED BY index exists. The
+        // unmatched-row read follows the same hint, as in SQLite.
         if let Some(indexed) = &table.indexed {
             let forced_index = match indexed {
                 ast::Indexed::IndexedBy(name) => Some(
@@ -3161,6 +3147,21 @@ fn plan_unmatched_right_rows(
                 ),
                 ast::Indexed::NotIndexed => None,
             };
+            // The main plan can prove a partial index predicate with an ON
+            // term. This read has no ON terms, so it must prove the predicate
+            // again.
+            let forced_partial_index_unusable =
+                partial_index(forced_index.as_ref()).is_some_and(|index| {
+                    partial_index_predicate_terms(
+                        index,
+                        unmatched_table,
+                        &where_clause_for_unmatched_rows,
+                    )
+                    .is_none()
+                });
+            if forced_partial_index_unusable {
+                crate::bail_parse_error!("no query solution");
+            }
             keep_index_hint_candidates(
                 &mut constraints_for_unmatched_rows.candidates,
                 forced_index,
@@ -3859,6 +3860,30 @@ fn apply_table_access_plan(
         }
     }
 
+    // A hash build whose input is not materialized reads every row of the build
+    // table's b-tree with its own cursor, so the access method chosen for the
+    // build table never runs. Replace it with a table scan. Otherwise the cursor
+    // of that access method is opened but never positioned, and an expression
+    // that an index of the access method stores is read from it as NULL.
+    let scanned_build_tables: Vec<usize> = table_references
+        .joined_tables()
+        .iter()
+        .filter_map(|table| match &table.op {
+            Operation::HashJoin(hash_join_op) if !hash_join_op.materialize_build_input => {
+                Some(hash_join_op.build_table_idx)
+            }
+            _ => None,
+        })
+        .collect();
+    for build_table_idx in scanned_build_tables {
+        let build_table = &mut table_references.joined_tables_mut()[build_table_idx];
+        turso_assert!(
+            !matches!(build_table.op, Operation::HashJoin(_)),
+            "a hash join probe table cannot be a build table whose input is not materialized"
+        );
+        build_table.op = Operation::default_scan_for(&build_table.table);
+    }
+
     Ok(best_join_order)
 }
 
@@ -3958,13 +3983,19 @@ fn btree_search_operation(
 
 fn in_seek_source(in_expr: &Expr, affinity: Affinity) -> Result<InSeekSource> {
     match in_expr {
-        Expr::InList { rhs, .. } => Ok(InSeekSource::LiteralList {
+        Expr::InList {
+            rhs,
+            lhs: _lhs,
+            not: _not,
+        } => Ok(InSeekSource::LiteralList {
             values: rhs.iter().map(|e| *e.clone()).collect(),
             affinity,
         }),
         Expr::SubqueryResult {
             query_type: SubqueryType::In { cursor_id, .. },
-            ..
+            subquery_id: _subquery_id,
+            lhs: _lhs,
+            not_in: _not_in,
         } => Ok(InSeekSource::Subquery {
             cursor_id: *cursor_id,
         }),
@@ -4293,8 +4324,9 @@ impl Optimizable for ast::Expr {
             Expr::Unary(_, expr) => {
                 !runs_custom_type_function(self, types) && expr.is_nonnull(properties, types)
             }
-            Expr::Variable(..) => false,
+            Expr::Parameter(..) => false,
             Expr::Register { .. } => false, // Register values can be null
+            Expr::AggregateOfEnclosingQuery { .. } => false,
             Expr::Default => false,
             Expr::Array { .. } | Expr::Subscript { .. } => {
                 unreachable!("Array and Subscript are desugared into function calls by the parser")
@@ -4393,8 +4425,8 @@ impl Optimizable for ast::Expr {
             Expr::Raise(_, expr) => expr.as_ref().is_none_or(|expr| expr.is_constant(resolver)),
             Expr::Subquery(_) => false,
             Expr::Unary(_, expr) => expr.is_constant(resolver),
-            Expr::Variable(_) => true,
-            Expr::Register { .. } => false,
+            Expr::Parameter(_) => true,
+            Expr::Register { .. } | Expr::AggregateOfEnclosingQuery { .. } => false,
             Expr::Default => true,
             Expr::Array { .. } | Expr::Subscript { .. } => {
                 unreachable!("Array and Subscript are desugared into function calls by the parser")
@@ -4562,7 +4594,7 @@ fn ephemeral_index_build(
             let (pos, column) = btree.get_column(pk_name).ok_or_else(|| {
                 LimboError::InternalError(format!(
                     "PRIMARY KEY column {pk_name} not found in table {}",
-                    btree.name
+                    btree.name.to_ascii_lowercase()
                 ))
             })?;
             if ephemeral_columns.iter().all(|c| c.pos_in_table != pos) {
@@ -4570,26 +4602,33 @@ fn ephemeral_index_build(
             }
         }
     }
+    let prefilter = autoindex_prefilter(
+        table_reference,
+        table_references,
+        constraints,
+        constraint_refs,
+        where_clause,
+        resolver,
+    );
+    // An automatic index has no key expression and no partial index WHERE
+    // clause. The prefilter is in Index::prefilter.
+    let bound = BoundIndexExpressions {
+        keys: ephemeral_columns.iter().map(|_| None).try_collect()?,
+        where_clause: None,
+    };
     let ephemeral_index = Index {
-        name: format!(
+        name: Ident::new(format!(
             "ephemeral_{}_{}",
-            table_reference.table.get_name(),
+            table_reference.table.legacy_name(),
             table_reference.internal_id
-        ),
+        )),
         columns: ephemeral_columns,
         unique: false,
         ephemeral: true,
-        table_name: table_reference.table.get_name().to_string(),
+        table_name: table_reference.table.legacy_name(),
         root_page: 0,
-        where_clause: autoindex_prefilter(
-            table_reference,
-            table_references,
-            constraints,
-            constraint_refs,
-            where_clause,
-            resolver,
-        )
-        .map(Box::new),
+        where_clause: None,
+        prefilter: prefilter.map(Box::new),
         has_rowid: table_reference
             .table
             .btree()
@@ -4597,6 +4636,7 @@ fn ephemeral_index_build(
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        bound: Some(bound),
     };
 
     Ok(ephemeral_index)
@@ -5167,6 +5207,7 @@ mod tests {
             order_by: vec![],
             within_group: vec![],
             filter_over: no_tail(),
+            schema_expr: Default::default(),
         }
     }
 

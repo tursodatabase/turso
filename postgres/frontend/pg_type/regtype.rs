@@ -51,7 +51,7 @@ pub(crate) fn regtype_text(conn: &Connection, oid: i64) -> String {
     if oid == 0 {
         return "-".to_string();
     }
-    if let Some(name) = type_format_name(oid, -1) {
+    if let Some(name) = type_format_name(oid, None) {
         return name;
     }
     custom_type_name(conn, oid).unwrap_or_else(|| oid.to_string())

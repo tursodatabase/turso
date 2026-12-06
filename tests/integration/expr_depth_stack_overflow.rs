@@ -593,3 +593,56 @@ fn on_worker_thread(f: impl FnOnce() + Send + 'static) {
         .join()
         .expect("worker thread panicked");
 }
+
+/// A server prepares each statement on a small thread stack, so the stack that
+/// one level of nested FROM subqueries uses must stay small. Each level is
+/// `SELECT * FROM (<inner>) UNION ALL SELECT 1`. At the nesting limit, a debug
+/// build needs about 4.3 MiB of stack (4,456,359 bytes measured on macOS arm64),
+/// so 6 MiB leaves room.
+#[test]
+fn nested_from_subqueries_prepare_on_a_small_stack() {
+    let mut sql = "SELECT 1".to_string();
+    for _ in 0..MAX_QUERY_DEPTH {
+        sql = format!("SELECT * FROM ({sql}) UNION ALL SELECT 1");
+    }
+
+    let rows = rows_on_a_small_stack(sql);
+    assert_eq!(rows.len(), MAX_QUERY_DEPTH + 1);
+}
+
+/// Like [nested_from_subqueries_prepare_on_a_small_stack], for a subquery
+/// that follows a JOIN, which the planner and the parser handle on another
+/// path. Each level is `SELECT * FROM (SELECT 1) JOIN (<inner>)`. At the
+/// nesting limit, a debug build needs about 4.1 MiB of stack (4,267,767 bytes
+/// measured on macOS arm64).
+#[test]
+fn nested_joined_subqueries_prepare_on_a_small_stack() {
+    let mut sql = "SELECT 1".to_string();
+    for _ in 0..MAX_QUERY_DEPTH {
+        sql = format!("SELECT * FROM (SELECT 1) JOIN ({sql})");
+    }
+
+    let rows = rows_on_a_small_stack(sql);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].len(), MAX_QUERY_DEPTH + 1);
+}
+
+/// Runs `sql` on a new in-memory database, on a thread with a 6 MiB stack,
+/// and returns its rows.
+fn rows_on_a_small_stack(sql: String) -> Vec<Vec<rusqlite::types::Value>> {
+    const SMALL_STACK: usize = 6 << 20;
+
+    std::thread::Builder::new()
+        .stack_size(SMALL_STACK)
+        .spawn(move || {
+            let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+            let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+            let conn = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            crate::common::limbo_exec_rows(&conn, &sql)
+        })
+        .expect("failed to spawn worker thread")
+        .join()
+        .expect("worker thread panicked while preparing nested FROM subqueries")
+}

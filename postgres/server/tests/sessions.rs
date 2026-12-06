@@ -1,4 +1,4 @@
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use tempfile::TempDir;
@@ -108,8 +108,8 @@ fn refusal_hint_reaches_the_client() {
         ),
         (
             // Refused by the frontend, after translation.
-            "SELECT date_trunc('month', DATE '2020-02-03')",
-            "Cast the value to timestamptz: date_trunc(unit, d::timestamptz).",
+            "SELECT date_trunc('month', TIMESTAMPTZ '2020-02-03 00:00:00+00', 'UTC')",
+            "Leave out the time zone argument; the session time zone is UTC.",
         ),
     ] {
         let fields = error_fields(&mut client, sql);
@@ -160,6 +160,80 @@ fn computed_bytea_is_described_as_bytea() {
     );
 }
 
+/// A "char" value is described as "char", whether it is a column, a cast or a
+/// column of a catalog, and is sent as its character.
+#[test]
+fn char_values_are_described_as_char() {
+    const CHAR_OID: u32 = 18;
+    let server = TestServer::start();
+    let mut client = server.connect();
+    query(&mut client, "CREATE TABLE t1 (c \"char\")");
+    query(&mut client, "INSERT INTO t1 VALUES ('r')");
+    assert_eq!(
+        column_type_oids(&mut client, "SELECT c, 'a'::\"char\" FROM t1"),
+        vec![CHAR_OID, CHAR_OID]
+    );
+    assert_eq!(
+        column_type_oids(
+            &mut client,
+            "SELECT relkind FROM pg_class WHERE relname = 't1'"
+        ),
+        vec![CHAR_OID]
+    );
+    assert_eq!(
+        column_type_oids(&mut client, "SELECT c FROM (SELECT c FROM t1) s"),
+        vec![CHAR_OID]
+    );
+}
+
+#[test]
+fn slow_statement_does_not_stall_other_clients() {
+    // With one worker thread, a statement that holds the worker stops all
+    // other connections until it ends.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let server = TestServer::start_on(runtime);
+    let mut slow = server.connect();
+    let mut fast = server.connect();
+    let slow_done = Arc::new(AtomicBool::new(false));
+    let slow_thread = std::thread::spawn({
+        let slow_done = slow_done.clone();
+        move || {
+            let count = query(
+                &mut slow,
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000) \
+                 SELECT count(*) FROM c",
+            );
+            slow_done.store(true, Ordering::SeqCst);
+            count
+        }
+    });
+    // Give the slow statement time to start on the server.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(query(&mut fast, "SELECT 1"), vec!["1"]);
+    assert!(
+        !slow_done.load(Ordering::SeqCst),
+        "SELECT 1 waited for the slow statement to end"
+    );
+    assert_eq!(slow_thread.join().unwrap(), vec!["1000000"]);
+}
+
+#[test]
+fn current_thread_runtime_serves_queries() {
+    // An embedder can run the server on a current-thread runtime, where
+    // tokio::task::block_in_place panics.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let server = TestServer::start_on(runtime);
+    let mut client = server.connect();
+    assert_eq!(query(&mut client, "SELECT 1"), vec!["1"]);
+}
+
 struct TestServer {
     port: u16,
     _dir: TempDir,
@@ -167,6 +241,10 @@ struct TestServer {
 
 impl TestServer {
     fn start() -> Self {
+        Self::start_on(tokio::runtime::Runtime::new().unwrap())
+    }
+
+    fn start_on(runtime: tokio::runtime::Runtime) -> Self {
         let dir = TempDir::new().unwrap();
         let db_file = dir.path().join("test.db").to_string_lossy().to_string();
         let (_io, db) = turso_pg::open_database(
@@ -183,7 +261,6 @@ impl TestServer {
             ConnectOpts::new(SessionRole::Superuser),
             Arc::new(AtomicUsize::new(0)),
         );
-        let runtime = tokio::runtime::Runtime::new().unwrap();
         let listener = runtime
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
             .unwrap();

@@ -23,6 +23,6 @@ info:
 QUERY PLAN
 |--MATERIALIZE spenders
 |  `--SCAN orders USING INDEX idx_orders_customer
-|--SCAN customers AS c
-|--SEARCH s1 USING INDEX ephemeral_subquery_t3 (customer_id=?)
+|--SCAN spenders AS s1
+|--SEARCH c USING INTEGER PRIMARY KEY (rowid=?)
 `--SEARCH s2 USING INDEX ephemeral_subquery_t5 (customer_id=?)

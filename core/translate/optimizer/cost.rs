@@ -28,10 +28,21 @@ pub fn where_expr_steps(expr: &ast::Expr) -> usize {
 
 pub fn where_node_steps(expr: &ast::Expr) -> usize {
     match expr {
-        ast::Expr::Between { .. } => 2,
-        ast::Expr::InList { rhs, .. } => rhs.len().max(1),
+        ast::Expr::Between {
+            lhs: _lhs,
+            not: _not,
+            start: _start,
+            end: _end,
+        } => 2,
+        ast::Expr::InList {
+            rhs,
+            lhs: _lhs,
+            not: _not,
+        } => rhs.len().max(1),
         ast::Expr::Case {
-            when_then_pairs, ..
+            when_then_pairs,
+            base: _base,
+            else_expr: _else_expr,
         } => when_then_pairs.len().max(1),
         ast::Expr::Register { .. }
         | ast::Expr::Collate(..)
@@ -43,7 +54,7 @@ pub fn where_node_steps(expr: &ast::Expr) -> usize {
         | ast::Expr::Name(_)
         | ast::Expr::Parenthesized(_)
         | ast::Expr::Qualified(..)
-        | ast::Expr::Variable(_)
+        | ast::Expr::Parameter(_)
         | ast::Expr::Default => 0,
         _ => 1,
     }
@@ -503,12 +514,10 @@ fn estimate_rows_from_analyze_stats(
         return None;
     }
 
-    let table_name = ctx.rhs_table.table.get_name();
-
     let table_stats = ctx
         .stats
-        .table_stats(ctx.rhs_table.namespace.id, table_name)?;
-    let idx_stats = table_stats.index_stats.get(&index.name)?;
+        .table_stats(ctx.rhs_table.namespace.id, ctx.rhs_table.table.name())?;
+    let idx_stats = table_stats.index_stat(index.name.as_str())?;
 
     if eq_prefix_len <= idx_stats.avg_rows_per_distinct_prefix.len() {
         Some(idx_stats.avg_rows_per_distinct_prefix[eq_prefix_len - 1] as f64)

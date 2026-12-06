@@ -1,6 +1,7 @@
 mod catalog;
 mod classes;
 mod copy;
+mod cross_schema_foreign_keys;
 mod descriptions;
 mod dialect;
 mod domain;

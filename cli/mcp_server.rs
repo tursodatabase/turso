@@ -75,6 +75,7 @@ impl StmtClass {
             Stmt::Update(_) => Some(Self::Update),
             Stmt::Delete { .. } => Some(Self::Delete),
             Stmt::AlterTable(_)
+            | Stmt::AlterType { .. }
             | Stmt::CreateIndex { .. }
             | Stmt::CreateTable { .. }
             | Stmt::CreateTrigger { .. }

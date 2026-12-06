@@ -245,12 +245,24 @@ fn column_literal_equality(expr: &Expr) -> Option<(&Expr, &Expr)> {
     let lhs_expr = unwrap_parens(lhs).ok()?;
     let rhs_expr = unwrap_parens(rhs).ok()?;
     match (lhs_expr, rhs_expr) {
-        (column @ Expr::Column { .. }, value) if literal_expr_can_be_copied(value) => {
-            Some((column, rhs))
-        }
-        (value, column @ Expr::Column { .. }) if literal_expr_can_be_copied(value) => {
-            Some((column, lhs))
-        }
+        (
+            column @ Expr::Column {
+                database: _database,
+                table: _table,
+                column: _column,
+                is_rowid_alias: _is_rowid_alias,
+            },
+            value,
+        ) if literal_expr_can_be_copied(value) => Some((column, rhs)),
+        (
+            value,
+            column @ Expr::Column {
+                database: _database,
+                table: _table,
+                column: _column,
+                is_rowid_alias: _is_rowid_alias,
+            },
+        ) if literal_expr_can_be_copied(value) => Some((column, lhs)),
         _ => None,
     }
 }

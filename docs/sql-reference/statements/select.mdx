@@ -59,6 +59,8 @@ SELECT e.name, e.salary * 12 annual_pay
 FROM employees AS e;
 ```
 
+A column alias can be used in `ON`, `WHERE`, `GROUP BY`, `HAVING` and `ORDER BY`, and in subqueries inside them. It cannot be used in the select list or in `LIMIT`. When a name is both a column alias and a column of a table in `FROM`, the table column is used, with one exception: an `ORDER BY` term that is only a name, such as `ORDER BY b` or `ORDER BY b COLLATE nocase`, uses the alias. So `SELECT -b AS b FROM t ORDER BY b + 0` sorts by the column `t.b`.
+
 ## FROM Clause
 
 The FROM clause specifies the source tables for the query. It accepts table names, aliased tables, subqueries, and join expressions.
@@ -235,6 +237,16 @@ JOIN customers c ON o.customer_id = c.id
 JOIN order_items oi ON o.id = oi.order_id
 JOIN products p ON oi.product_id = p.id
 WHERE o.order_date > '2024-01-01';
+```
+
+### Joins After a Comma
+
+With SQLite syntax a comma is one more join operator, so the `ON`, `USING` or `NATURAL` condition of a join can name every table before it. In the PostgreSQL frontend `JOIN` binds tighter than a comma, as in PostgreSQL: `FROM a, b JOIN c ON ...` joins `a` with `b JOIN c`, and the condition can only name `b` and `c`.
+
+```sql
+SELECT * FROM a, b JOIN c ON a.x = c.z;
+-- SQLite syntax: accepted
+-- PostgreSQL frontend: error, a is not visible in the ON condition
 ```
 
 ### LATERAL Joins
@@ -455,6 +467,13 @@ FROM (
 WHERE avg_salary > 70000;
 ```
 
+A column of a subquery in FROM or of a CTE gets the name of its `AS` alias. Without an
+alias, a column reference gets its name as written: `SELECT t.X` names it `X`, and
+`SELECT rowid` names it `rowid` also when the table has an `INTEGER PRIMARY KEY` column.
+In a trigger, `NEW.x` and `OLD.x` name it `x`. Other expressions get their text as the
+name. A view and CREATE TABLE AS name a column reference by the column it reads instead,
+so there `rowid` gets the name of the `INTEGER PRIMARY KEY` column.
+
 ## Common Table Expressions (CTE)
 
 A WITH clause defines one or more temporary named result sets that exist for the duration of the query.
@@ -488,7 +507,7 @@ GROUP BY ac.name;
 ```
 
 <Info>
-CTEs in Turso are SELECT-only. RECURSIVE CTEs and the MATERIALIZED/NOT MATERIALIZED hints are not supported.
+CTEs in Turso are SELECT-only. Recursive CTEs (`WITH RECURSIVE`) are in beta. The MATERIALIZED/NOT MATERIALIZED hints are not supported.
 </Info>
 
 ## Window Functions

@@ -217,6 +217,7 @@ fn check_parameter_type(
             schema,
             name,
             full_name: type_name_text(type_name)?,
+            is_array: !type_name.array_bounds.is_empty(),
             used_as: FunctionTypeUse::Parameter,
         }),
         class => Ok(class),
@@ -267,6 +268,7 @@ fn check_result_type(
             schema,
             name,
             full_name: type_name_text(type_name)?,
+            is_array: !type_name.array_bounds.is_empty(),
             used_as: if type_name.setof {
                 FunctionTypeUse::SetofResult
             } else {

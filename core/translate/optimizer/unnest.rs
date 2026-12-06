@@ -517,11 +517,10 @@ fn try_rewrite_single_value_aggregate(
     let outer_tables = inner_plan.table_references.outer_query_refs();
     if outer_tables.iter().any(|outer_table| {
         outer_table.is_used()
-            && (outer_table.scope_depth != 0
-                || plan
-                    .table_references
-                    .find_joined_table_by_internal_id(outer_table.internal_id)
-                    .is_none())
+            && plan
+                .table_references
+                .find_joined_table_by_internal_id(outer_table.internal_id)
+                .is_none()
     }) {
         return Ok(None);
     }
@@ -600,6 +599,7 @@ fn try_rewrite_single_value_aggregate(
             expr: column.clone(),
             alias: Some(format!("correlation_key_{index}")),
             implicit_column_name: None,
+            written_name: None,
             contains_aggregates: false,
             values_condition_type: None,
         });
@@ -612,6 +612,7 @@ fn try_rewrite_single_value_aggregate(
         sort_elided: false,
         having: None,
         columns_read_by_group_subqueries: Vec::new(),
+        synthesized: true,
     });
 
     let mut grouped_table = JoinedTable::new_subquery(
@@ -810,6 +811,7 @@ fn rewrite_aggregate_as_join_then_group(
         sort_elided: false,
         having: Some(vec![having]),
         columns_read_by_group_subqueries: Vec::new(),
+        synthesized: true,
     });
     plan.non_from_clause_subqueries.remove(subquery_index);
     Ok(Some(AggregateRewrite::Joined))
@@ -1094,10 +1096,16 @@ fn read_column_pair(
     match (left.as_ref(), right.as_ref()) {
         (
             inner @ Expr::Column {
-                table: inner_table, ..
+                table: inner_table,
+                database: _inner_database,
+                column: _inner_column,
+                is_rowid_alias: _inner_is_rowid_alias,
             },
             outer @ Expr::Column {
-                table: outer_table, ..
+                table: outer_table,
+                database: _outer_database,
+                column: _outer_column,
+                is_rowid_alias: _outer_is_rowid_alias,
             },
         ) if inner_table_ids.contains(inner_table) && outer_table_ids.contains(outer_table) => {
             Some(ColumnPair {
@@ -1108,10 +1116,16 @@ fn read_column_pair(
         }
         (
             outer @ Expr::Column {
-                table: outer_table, ..
+                table: outer_table,
+                database: _outer_database,
+                column: _outer_column,
+                is_rowid_alias: _outer_is_rowid_alias,
             },
             inner @ Expr::Column {
-                table: inner_table, ..
+                table: inner_table,
+                database: _inner_database,
+                column: _inner_column,
+                is_rowid_alias: _inner_is_rowid_alias,
             },
         ) if outer_table_ids.contains(outer_table) && inner_table_ids.contains(inner_table) => {
             Some(ColumnPair {
@@ -1187,6 +1201,7 @@ fn coalesce_with_zero(value: Expr, zero: &str) -> Expr {
             filter_clause: None,
             over_clause: None,
         },
+        schema_expr: Default::default(),
     }
 }
 

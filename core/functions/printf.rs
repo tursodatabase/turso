@@ -3,7 +3,7 @@ use std::iter::{repeat_n, Peekable};
 use std::str;
 use std::str::Chars;
 
-use crate::numeric::{format_float, str_to_i64, Numeric};
+use crate::numeric::{decode_float, format_float, str_to_i64, DecimalDigits, Numeric};
 use crate::types::Value;
 use crate::vdbe::value::sqlite_text_prefix;
 use crate::vdbe::Register;
@@ -307,25 +307,14 @@ fn ensure_decimal_strip_zeros(s: &str) -> String {
 /// Build exponential mantissa from decoded digits: first digit, optional '.',
 /// then `precision` more digits (sqlite3.c:32581-32602 in etEXP path).
 /// Returns (mantissa_string, flag_dp).
+// Inlined: a call here made printf('%e') slower.
+#[inline(always)]
 fn build_exp_mantissa(digits: &[u8], precision: usize, flags: &FormatFlags) -> (String, bool) {
     // The first digit, the point, the digits after the point, and the
     // exponent that the callers append: "e", a sign and at most 4 digits.
     let mut mantissa = String::with_capacity(precision + 8);
-    mantissa.push((b'0' + digits.first().copied().unwrap_or(0)) as char);
-
     let flag_dp = precision > 0 || flags.alternate || flags.alt_form_2;
-    if flag_dp {
-        mantissa.push('.');
-    }
-    let mut j = 1_usize;
-    for _ in 0..precision {
-        if j < digits.len() {
-            mantissa.push((b'0' + digits[j]) as char);
-            j += 1;
-        } else {
-            mantissa.push('0');
-        }
-    }
+    push_fixed_digits(&mut mantissa, digits, 1, precision, flag_dp);
     (mantissa, flag_dp)
 }
 
@@ -353,304 +342,79 @@ fn pad_with_precision(digits: String, precision: Option<usize>) -> String {
     }
 }
 
-/// Dekker-style double-double multiplication, ported from SQLite's `dekkerMul2`
-/// (sqlite3.c:36334). Multiplies the double-double number x = (x[0], x[1])
-/// by the double-double constant (y, yy).
-fn dekker_mul2(x: &mut [f64; 2], y: f64, yy: f64) {
-    let hx = f64::from_bits(x[0].to_bits() & 0xffff_ffff_fc00_0000);
-    let tx = x[0] - hx;
-    let hy = f64::from_bits(y.to_bits() & 0xffff_ffff_fc00_0000);
-    let ty = y - hy;
-    let p = hx * hy;
-    let q = hx * ty + tx * hy;
-    let c = p + q;
-    let cc = p - c + q + tx * ty;
-    let cc = x[0] * yy + x[1] * y + cc;
-    x[0] = c + cc;
-    x[1] = c - x[0] + cc;
-}
-
-/// Decode a positive finite float into significant decimal digits and a
-/// decimal point position, then round to `i_round` significant digits
-/// (capped at `max_round`).
-///
-/// This is a faithful port of SQLite's `sqlite3FpDecode` (sqlite3.c:36884).
-/// It uses Dekker-style double-double arithmetic to scale the value into a
-/// u64-representable range, producing the same digit sequences as SQLite.
+/// Decode the float `r >= 0` as SQLite's `sqlite3FpDecode` does, with
+/// [decode_float] for a finite non-zero `r`. Returns the significant digits as
+/// ASCII bytes and the number of digits before the decimal point.
 ///
 /// * `i_round` – for `%f` pass `-(precision as i32)`, for `%e` pass
 ///   `precision + 1`, for `%g` pass `precision`.
 /// * `max_round` – typically 16 (or 26 with `!` flag).
-///
-/// Returns `(digits, iDP)` where `digits` is a non-empty vector of digit
-/// values 0–9 (trailing zeros stripped) and `iDP` is the number of digits
-/// before the decimal point.
-fn fp_decode(r: f64, i_round: i32, max_round: usize) -> (Vec<u8>, i32) {
-    debug_assert!(r > 0.0);
+fn fp_decode(r: f64, i_round: i32, max_round: usize) -> (DecimalDigits, i32) {
+    debug_assert!(r >= 0.0);
+
+    if r == 0.0 {
+        return (DecimalDigits::new(0), 1);
+    }
 
     // SQLite (sqlite3.c:32502-32505): infinity with zero-pad is represented
     // as digit '9' at decimal position 1000 (i.e. 9 * 10^999).
     if r.is_infinite() {
-        return (vec![9], 1000);
+        return (DecimalDigits::new(9), 1000);
     }
-
-    let mut rr = [r, 0.0_f64];
-    let mut exp: i32 = 0;
-
-    // Scale r into [9.223_372_036_854_774_784e17, 9.223_372_036_854_774_784e18]
-    // using Dekker multiplication with error-compensation constants.
-    // Constants are copied verbatim from sqlite3.c:36930-36955.
-    #[allow(clippy::excessive_precision)]
-    if rr[0] > 9.223_372_036_854_774_784e+18 {
-        while rr[0] > 9.223_372_036_854_774_784e+118 {
-            exp += 100;
-            dekker_mul2(&mut rr, 1.0e-100, -1.999_189_980_260_288_361_96e-117);
-        }
-        while rr[0] > 9.223_372_036_854_774_784e+28 {
-            exp += 10;
-            dekker_mul2(&mut rr, 1.0e-10, -3.643_219_731_549_774_157_9e-27);
-        }
-        while rr[0] > 9.223_372_036_854_774_784e+18 {
-            exp += 1;
-            dekker_mul2(&mut rr, 1.0e-01, -5.551_115_123_125_782_702_1e-18);
-        }
-    } else {
-        while rr[0] < 9.223_372_036_854_774_784e-83 {
-            exp -= 100;
-            dekker_mul2(&mut rr, 1.0e+100, -1.590_289_110_975_991_804_6e+83);
-        }
-        while rr[0] < 9.223_372_036_854_774_784e+07 {
-            exp -= 10;
-            dekker_mul2(&mut rr, 1.0e+10, 0.0);
-        }
-        while rr[0] < 9.223_372_036_854_774_78e+17 {
-            exp -= 1;
-            dekker_mul2(&mut rr, 1.0e+01, 0.0);
-        }
-    }
-
-    // Convert double-double to u64
-    let v: u64 = if rr[1] < 0.0 {
-        (rr[0] as u64).wrapping_sub((-rr[1]) as u64)
-    } else {
-        (rr[0] as u64).wrapping_add(rr[1] as u64)
-    };
-
-    // The decimal digits of `v` as the values 0 to 9, with no digits for 0.
-    let mut text = [0u8; 20];
-    let digits: &[u8] = if v == 0 {
-        &[]
-    } else {
-        crate::numeric::write_decimal_digits(&mut text, v)
-    };
-    // One more byte for a carry digit that the rounding below can insert.
-    let mut buf = Vec::with_capacity(digits.len() + 1);
-    buf.extend(digits.iter().map(|digit| digit - b'0'));
-
-    let n = buf.len();
-    let mut dp = n as i32 + exp;
-
-    // ── Rounding (sqlite3.c:36968-36997) ──────────────────────────
-    let mut i_round = i_round;
-    if i_round <= 0 {
-        i_round = dp - i_round;
-        if i_round == 0 && !buf.is_empty() && buf[0] >= 5 {
-            buf.insert(0, 0);
-            dp += 1;
-            i_round = 1;
-        }
-    }
-
-    let n = buf.len();
-    if i_round > 0 && ((i_round as usize) < n || n > max_round) {
-        let i_round = if (i_round as usize) > max_round {
-            max_round
-        } else {
-            i_round as usize
-        };
-
-        let mut carried_past = false;
-        if i_round < n && buf[i_round] >= 5 {
-            let mut j = i_round;
-            loop {
-                if j == 0 {
-                    buf.insert(0, 1);
-                    dp += 1;
-                    carried_past = true;
-                    break;
-                }
-                j -= 1;
-                buf[j] += 1;
-                if buf[j] <= 9 {
-                    break;
-                }
-                buf[j] = 0;
-            }
-        }
-
-        let keep = if carried_past { i_round + 1 } else { i_round };
-        buf.truncate(keep);
-    }
-
-    // Trim trailing zeros (sqlite3.c:37001-37003)
-    while buf.len() > 1 && *buf.last().unwrap() == 0 {
-        buf.pop();
-    }
-
-    (buf, dp)
+    decode_float(r, i_round, max_round)
 }
 
 /// Build a fixed-point decimal string from a positive float, extracting
 /// significant digits via `fp_decode` (a faithful port of SQLite's
 /// `sqlite3FpDecode`) then placing them according to the `etFLOAT` layout.
 fn format_fixed_from_digits(abs_f: f64, precision: usize, max_sig: usize) -> String {
-    if abs_f == 0.0 {
-        return if precision == 0 {
-            "0".to_string()
-        } else {
-            format!("0.{}", "0".repeat(precision))
-        };
-    }
-
-    let i_round = -(precision as i32);
-    let (digits, dp) = fp_decode(abs_f, i_round, max_sig);
-
-    // ── Integer part (sqlite3.c:32581-32588) ───────────────────────
-    // The integer digits, the point and the digits after the point.
+    let (digits, dp) = fp_decode(abs_f, -(precision as i32), max_sig);
     let mut result = String::with_capacity(dp.max(1) as usize + 1 + precision);
-    let mut j: usize = 0;
-    if dp <= 0 {
-        result.push('0');
-    } else {
-        for _ in 0..dp {
-            if j < digits.len() {
-                result.push((b'0' + digits[j]) as char);
-                j += 1;
-            } else {
-                result.push('0');
-            }
-        }
-    }
-
-    if precision == 0 {
-        return result;
-    }
-
-    // ── Fractional part (sqlite3.c:32591-32602) ────────────────────
-    result.push('.');
-
-    // Leading zeros for numbers < 1 (e2 < 0 in SQLite, dp <= 0 here)
-    let mut e2 = dp - 1;
-    let mut frac_remaining = precision;
-    e2 += 1; // mirrors the for(e2++;...) in SQLite
-    while e2 < 0 && frac_remaining > 0 {
-        result.push('0');
-        frac_remaining -= 1;
-        e2 += 1;
-    }
-
-    // Significant digits
-    while frac_remaining > 0 {
-        if j < digits.len() {
-            result.push((b'0' + digits[j]) as char);
-            j += 1;
-        } else {
-            result.push('0');
-        }
-        frac_remaining -= 1;
-    }
-
+    push_fixed_digits(&mut result, &digits, dp, precision, precision > 0);
     result
 }
 
-/// Limit a formatted numeric string to `max_sig` significant digits, rounding
-/// at the boundary. This matches SQLite's behavior of not showing IEEE 754
-/// mantissa noise beyond the float's representable precision.
-#[cfg(test)]
-fn limit_significant_digits(s: &str, max_sig: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    let mut result: Vec<char> = chars.clone();
-
-    // Find positions of all digits and track significant digit count
-    let mut digit_positions: Vec<usize> = Vec::new();
-    let mut sig_count = 0;
-    let mut first_nonzero = false;
-    for (i, &c) in chars.iter().enumerate() {
-        if !c.is_ascii_digit() {
-            continue;
-        }
-        if c != '0' || first_nonzero {
-            first_nonzero = true;
-            sig_count += 1;
-        }
-        digit_positions.push(i);
-    }
-
-    if sig_count <= max_sig {
-        return s.to_string();
-    }
-
-    // Find the index in digit_positions where the (max_sig+1)th significant digit is
-    let mut sig_seen = 0;
-    let mut round_pos = None; // position of the (max_sig+1)th sig digit
-    let mut last_sig_pos = None; // position of the max_sig-th sig digit
-    let mut first_nonzero2 = false;
-    for &pos in &digit_positions {
-        let c = chars[pos];
-        if c != '0' || first_nonzero2 {
-            first_nonzero2 = true;
-            sig_seen += 1;
-        }
-        if sig_seen == max_sig {
-            last_sig_pos = Some(pos);
-        }
-        if sig_seen == max_sig + 1 {
-            round_pos = Some(pos);
-            break;
-        }
-    }
-
-    let (Some(round_pos), Some(_last_sig_pos)) = (round_pos, last_sig_pos) else {
-        return s.to_string();
-    };
-
-    // Check if we need to round up (digit at round_pos >= 5)
-    let round_digit = chars[round_pos].to_digit(10).unwrap();
-
-    // Zero out all digits from round_pos onward
-    for &pos in &digit_positions {
-        if pos >= round_pos {
-            result[pos] = '0';
-        }
-    }
-
-    // If round digit >= 5, propagate carry backwards
-    if round_digit >= 5 {
-        // Walk backwards through digit positions before round_pos
-        let mut carry = true;
-        for &pos in digit_positions.iter().rev() {
-            if pos >= round_pos {
-                continue;
-            }
-            if !carry {
-                break;
-            }
-            let d = result[pos].to_digit(10).unwrap() + 1;
-            if d >= 10 {
-                result[pos] = '0';
+/// Append the number whose significant digits are `digits` (ASCII), with `dp`
+/// digits before the decimal point, in the etFLOAT layout of SQLite
+/// (sqlite3.c:32581-32602): the integer digits, or "0" when `dp <= 0`, then a
+/// point when `point` is true, then `frac_digits` digits after the point.
+// Inlined: a call here made printf('%f') and printf('%g') slower.
+#[inline(always)]
+fn push_fixed_digits(out: &mut String, digits: &[u8], dp: i32, frac_digits: usize, point: bool) {
+    // The index of the next digit; a zero goes out for each digit past the end.
+    let mut j: usize = 0;
+    if dp <= 0 {
+        out.push('0');
+    } else {
+        for _ in 0..dp {
+            if j < digits.len() {
+                out.push(digits[j] as char);
+                j += 1;
             } else {
-                result[pos] = char::from_digit(d, 10).unwrap();
-                carry = false;
+                out.push('0');
             }
         }
-        // If carry propagated past all digits, insert a '1' before the first digit
-        if carry {
-            let first_digit_pos = digit_positions[0];
-            result.insert(first_digit_pos, '1');
-        }
     }
-
-    result.into_iter().collect()
+    if point {
+        out.push('.');
+    }
+    // Zeros between the point and the first significant digit of a number < 1.
+    let mut e2 = dp;
+    let mut frac_remaining = frac_digits;
+    while e2 < 0 && frac_remaining > 0 {
+        out.push('0');
+        frac_remaining -= 1;
+        e2 += 1;
+    }
+    while frac_remaining > 0 {
+        if j < digits.len() {
+            out.push(digits[j] as char);
+            j += 1;
+        } else {
+            out.push('0');
+        }
+        frac_remaining -= 1;
+    }
 }
 
 /// Handle NaN and non-zero_pad Infinity for float specifiers.
@@ -818,9 +582,7 @@ fn format_float_decimal(output: &mut String, value: &Value, spec: &FormatSpec) {
     let max_sig = if spec.flags.alt_form_2 { 26 } else { 16 };
 
     // Build the base decimal string using digit extraction (matches SQLite's
-    // sqlite3FpDecode + etFLOAT formatting).  This replaces the previous
-    // approach of Rust's format! + limit_significant_digits, which could
-    // round the leading digit differently for very large numbers.
+    // sqlite3FpDecode + etFLOAT formatting).
     let formatted = if spec.flags.alt_form_2 && precision == 0 {
         // %!.0f: force decimal point with one zero, e.g. "3.0"
         let mut s = format_fixed_from_digits(abs_f, 0, max_sig);
@@ -885,25 +647,6 @@ fn format_exponential_inner(output: &mut String, f: f64, spec: &FormatSpec, uppe
     let e_char = if uppercase { 'E' } else { 'e' };
     let max_sig = if spec.flags.alt_form_2 { 26 } else { 16 };
 
-    // Handle zero specially (fp_decode requires positive finite input)
-    if abs_f == 0.0 {
-        let flag_dp = precision > 0 || spec.flags.alternate || spec.flags.alt_form_2;
-        let mut mantissa = "0".to_string();
-        if flag_dp {
-            mantissa.push('.');
-            for _ in 0..precision {
-                mantissa.push('0');
-            }
-        }
-        if spec.flags.alt_form_2 {
-            mantissa = ensure_decimal_strip_zeros(&mantissa);
-        }
-        let content = format!("{mantissa}{e_char}+00");
-        let prefix = sign_prefix(negative, &spec.flags);
-        apply_width(output, prefix, &content, spec.width, &spec.flags, false);
-        return;
-    }
-
     // Use fp_decode with iRound = precision+1 (total significant digits for %e)
     let i_round = (precision + 1) as i32;
     let (digits, dp) = fp_decode(abs_f, i_round, max_sig);
@@ -941,25 +684,6 @@ fn format_general_inner(output: &mut String, f: f64, spec: &FormatSpec, uppercas
     let e_char = if uppercase { 'E' } else { 'e' };
     let max_sig = if spec.flags.alt_form_2 { 26 } else { 16 };
 
-    // Handle zero specially
-    if abs_f == 0.0 {
-        let flag_rtz = !spec.flags.alternate;
-        let flag_dp = precision > 1 || spec.flags.alternate || spec.flags.alt_form_2;
-        let mut s = "0".to_string();
-        if flag_dp {
-            s.push('.');
-            for _ in 1..precision {
-                s.push('0');
-            }
-        }
-        if flag_rtz && flag_dp {
-            strip_trailing_zeros(&mut s, spec.flags.alt_form_2);
-        }
-        let prefix = sign_prefix(negative, &spec.flags);
-        apply_width(output, prefix, &s, spec.width, &spec.flags, false);
-        return;
-    }
-
     // Call fp_decode with iRound = precision (significant digits for %g)
     let (digits, dp) = fp_decode(abs_f, precision as i32, max_sig);
     let exp = dp - 1;
@@ -989,50 +713,9 @@ fn format_general_inner(output: &mut String, f: f64, spec: &FormatSpec, uppercas
             0
         };
 
-        // Build fixed-point string from decoded digits: the integer digits,
-        // the point and the digits after the point.
-        let mut s = String::with_capacity(dp.max(1) as usize + 1 + frac_precision);
-        let mut j: usize = 0;
-
-        // Integer part
-        if dp <= 0 {
-            s.push('0');
-        } else {
-            for _ in 0..dp {
-                if j < digits.len() {
-                    s.push((b'0' + digits[j]) as char);
-                    j += 1;
-                } else {
-                    s.push('0');
-                }
-            }
-        }
-
         let flag_dp = frac_precision > 0 || spec.flags.alternate || spec.flags.alt_form_2;
-        if flag_dp {
-            s.push('.');
-        }
-
-        // Leading zeros for numbers < 1
-        let mut e2 = dp - 1;
-        let mut frac_remaining = frac_precision;
-        e2 += 1;
-        while e2 < 0 && frac_remaining > 0 {
-            s.push('0');
-            frac_remaining -= 1;
-            e2 += 1;
-        }
-
-        // Significant digits in fractional part
-        while frac_remaining > 0 {
-            if j < digits.len() {
-                s.push((b'0' + digits[j]) as char);
-                j += 1;
-            } else {
-                s.push('0');
-            }
-            frac_remaining -= 1;
-        }
+        let mut s = String::with_capacity(dp.max(1) as usize + 1 + frac_precision);
+        push_fixed_digits(&mut s, &digits, dp, frac_precision, flag_dp);
 
         if flag_rtz && flag_dp {
             strip_trailing_zeros(&mut s, spec.flags.alt_form_2);
@@ -2007,22 +1690,14 @@ mod tests {
 
     #[test]
     fn test_nan_handling() {
-        // Value::from_f64(NaN) returns Value::Null (NonNan rejects NaN),
-        // so NaN is treated as NULL which coerces to 0.0 for float formats.
-        // The NaN-specific formatting code (NaN/null output) is defense-in-depth
-        // that can't be triggered through the Value system.
-        assert_eq!(
-            exec_printf(&[text("%f"), float(f64::NAN)]).unwrap(),
-            *text("0.000000").get_value()
-        );
-        assert_eq!(
-            exec_printf(&[text("%e"), float(f64::NAN)]).unwrap(),
-            *text("0.000000e+00").get_value()
-        );
-        assert_eq!(
-            exec_printf(&[text("%g"), float(f64::NAN)]).unwrap(),
-            *text("0").get_value()
-        );
+        // The formatter handles a raw numeric NaN. SQLite normalizes SQL inputs
+        // before this function runs; float-special-values.sqltest checks that.
+        for format in ["%f", "%e", "%g"] {
+            assert_eq!(
+                exec_printf(&[text(format), float(f64::NAN)]).unwrap(),
+                *text("NaN").get_value()
+            );
+        }
     }
 
     #[test]
@@ -2040,16 +1715,6 @@ mod tests {
             exec_printf(&[text("%s"), blob_hello]).unwrap(),
             *text("Hello").get_value()
         );
-    }
-
-    #[test]
-    fn test_limit_significant_digits_rounding() {
-        // Verify the rounding behavior of limit_significant_digits
-        assert_eq!(limit_significant_digits("123456789", 5), "123460000");
-        assert_eq!(limit_significant_digits("1.23456789", 5), "1.23460000");
-        assert_eq!(limit_significant_digits("0.001234", 3), "0.001230");
-        assert_eq!(limit_significant_digits("9.9999", 3), "10.0000");
-        assert_eq!(limit_significant_digits("0.099999", 4), "0.100000");
     }
 
     #[test]

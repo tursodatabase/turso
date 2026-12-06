@@ -10,14 +10,15 @@ use crate::{
     translate::{
         emitter::Resolver,
         expr::{
-            bind_and_rewrite_expr, translate_condition_expr, translate_expr_no_constant_opt,
-            BindingBehavior, ConditionMetadata, NoConstantOptReason,
+            bound_to_table, translate_check_constraint_jumps, translate_condition_expr,
+            translate_expr_no_constant_opt, ConditionMetadata, NoConstantOptReason,
         },
         plan::{ColumnUsedMask, IterationDirection, JoinedTable, Operation, Scan, TableReferences},
     },
     vdbe::{
         builder::{CursorKey, CursorType, ProgramBuilder},
         insn::{CmpInsFlags, Insn, IntegrityCkData},
+        BranchOffset, CursorID,
     },
     HashSet,
 };
@@ -160,22 +161,6 @@ fn emit_row_missing_from_index_error(
     emit_integrity_result_row(program, registers);
 }
 
-fn bind_expr_for_table(
-    expr: &ast::Expr,
-    table_references: &mut TableReferences,
-    resolver: &Resolver,
-) -> crate::Result<ast::Expr> {
-    let mut out = expr.clone();
-    bind_and_rewrite_expr(
-        &mut out,
-        Some(table_references),
-        None,
-        resolver,
-        BindingBehavior::ResultColumnsNotAllowed,
-    )?;
-    Ok(out)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn translate_integrity_check_for_schema(
     schema: &Schema,
@@ -271,7 +256,12 @@ fn translate_integrity_check_for_schema(
             db: database_id,
         });
 
-        let mut table_references = TableReferences::new(
+        let table_namespace = NamespaceRef {
+            database_id,
+            id: namespace,
+        };
+        let bind = |expr: &ast::Expr| bound_to_table(expr, table_ref_id);
+        let table_references = TableReferences::new(
             vec![JoinedTable {
                 op: Operation::Scan(Scan::BTreeTable {
                     iter_dir: IterationDirection::Forwards,
@@ -279,17 +269,14 @@ fn translate_integrity_check_for_schema(
                 }),
                 unmatched_right_rows_plan: None,
                 table: Table::BTree(btree_table.clone()),
-                identifier: btree_table.name.clone(),
+                identifier: btree_table.name.to_ascii_lowercase(),
                 has_alias: false,
                 internal_id: table_ref_id,
                 join_info: None,
                 col_used_mask: ColumnUsedMask::default(),
                 column_use_counts: Vec::new(),
                 expression_index_usages: Vec::new(),
-                namespace: NamespaceRef {
-                    database_id,
-                    id: namespace,
-                },
+                namespace: table_namespace,
                 indexed: None,
                 plan_estimate: None,
                 row_filter: None,
@@ -313,20 +300,13 @@ fn translate_integrity_check_for_schema(
             let expected_count_reg = program.alloc_register();
             program.emit_int(0, expected_count_reg);
 
-            let mut where_expr = None;
-            if let Some(pred) = index.where_clause.as_deref() {
-                where_expr = Some(bind_expr_for_table(pred, &mut table_references, resolver)?);
-            }
+            let where_expr = index.bound_where_clause().map(bind);
 
             let mut columns = Vec::with_capacity(index.columns.len());
             let mut unique_nullable = Vec::with_capacity(index.columns.len());
-            for col in &index.columns {
-                if let Some(expr) = col.expression() {
-                    columns.push(BoundIndexColumn::Expr(Box::new(bind_expr_for_table(
-                        expr,
-                        &mut table_references,
-                        resolver,
-                    )?)));
+            for (pos, col) in index.columns.iter().enumerate() {
+                if let Some(expr) = index.bound_key_expr(pos) {
+                    columns.push(BoundIndexColumn::Expr(Box::new(bind(expr))));
                     unique_nullable.push(true);
                 } else {
                     columns.push(BoundIndexColumn::Column(col.pos_in_table));
@@ -346,11 +326,7 @@ fn translate_integrity_check_for_schema(
 
         let mut bound_checks = Vec::with_capacity(btree_table.check_constraints.len());
         for check in &btree_table.check_constraints {
-            bound_checks.push(bind_expr_for_table(
-                &check.expr,
-                &mut table_references,
-                resolver,
-            )?);
+            bound_checks.push(bind(check.bound_expr()));
         }
 
         let row_number_reg = program.alloc_register();
@@ -393,7 +369,29 @@ fn translate_integrity_check_for_schema(
             )?;
 
             let col_name = col.name.as_deref().unwrap_or("");
+            // As in SQLite, a NULL in a NOT NULL column is reported once and
+            // skips the type check: a stored NaN reads as NULL but has the
+            // REAL serial type, so the type check would report it again.
+            let column_checked = program.allocate_label();
+            if col.notnull() {
+                emit_notnull_check(
+                    program,
+                    &registers,
+                    btree_table,
+                    col_name,
+                    col_reg,
+                    btree_table.is_strict.then_some(column_checked),
+                );
+            }
             if btree_table.is_strict {
+                // A stored column is checked by its serial type, as SQLite
+                // does: a NaN REAL reads into the register as NULL.
+                let stored_column = (!col.is_virtual_generated()).then(|| {
+                    (
+                        table_cursor_id,
+                        btree_table.logical_to_physical_column(*idx),
+                    )
+                });
                 emit_strict_type_check(
                     program,
                     &registers,
@@ -401,35 +399,28 @@ fn translate_integrity_check_for_schema(
                     type_check_col,
                     col_name,
                     col_reg,
+                    stored_column,
                 )?;
             }
-            if col.notnull() {
-                emit_notnull_check(program, &registers, btree_table, col_name, col_reg);
-            }
+            program.preassign_label_to_next_insn(column_checked);
         }
 
         for check_expr in &bound_checks {
             let check_ok = program.allocate_label();
-            // Evaluate the CHECK expression into a register, then branch.
-            // A CHECK constraint passes when the result is TRUE *or* NULL
-            // (only explicit FALSE/0 is a violation), so we use
-            // jump_if_null: true to treat NULL as passing.
-            let check_reg = program.alloc_register();
-            translate_expr_no_constant_opt(
+            // A CHECK constraint passes when it is TRUE or NULL. Only FALSE
+            // is a violation.
+            translate_check_constraint_jumps(
                 program,
-                Some(&table_references),
+                &table_references,
                 check_expr,
-                check_reg,
+                check_ok,
                 resolver,
-                NoConstantOptReason::RegisterReuse,
             )?;
-            program.emit_insn(Insn::If {
-                reg: check_reg,
-                target_pc: check_ok,
-                jump_if_null: true,
-            });
             program.emit_string8(
-                format!("CHECK constraint failed in {}", btree_table.name),
+                format!(
+                    "CHECK constraint failed in {}",
+                    btree_table.name.to_ascii_lowercase()
+                ),
                 registers.message,
             );
             emit_integrity_result_row(program, &registers);
@@ -530,7 +521,7 @@ fn translate_integrity_check_for_schema(
                     program,
                     &registers,
                     row_number_reg,
-                    &bound_index.index.name,
+                    bound_index.index.name.as_str(),
                 );
                 program.preassign_label_to_next_insn(found_label);
 
@@ -572,7 +563,10 @@ fn translate_integrity_check_for_schema(
                         target_pc: unique_ok,
                     });
                     program.emit_string8(
-                        format!("non-unique entry in index {}", bound_index.index.name),
+                        format!(
+                            "non-unique entry in index {}",
+                            bound_index.index.name.as_str()
+                        ),
                         registers.message,
                     );
                     emit_integrity_result_row(program, &registers);
@@ -608,7 +602,10 @@ fn translate_integrity_check_for_schema(
                     collation: CollationSeq::for_internal_values(),
                 });
                 program.emit_string8(
-                    format!("wrong # of entries in index {}", bound_index.index.name),
+                    format!(
+                        "wrong # of entries in index {}",
+                        bound_index.index.name.as_str()
+                    ),
                     registers.message,
                 );
                 emit_integrity_result_row(program, &registers);
@@ -668,7 +665,9 @@ fn resolved_root_pages(schema: &Schema, mv_store: Option<&crate::MvStore>) -> Ve
                 continue;
             }
             root_pages.push(table_root);
-            for index in schema.indices_including_backing(namespace, btree_table.name.as_str()) {
+            for index in
+                schema.indices_including_backing(namespace, &btree_table.name.to_ascii_lowercase())
+            {
                 let index_root = resolve_root(index.root_page);
                 if index_root > 0 {
                     root_pages.push(index_root);
@@ -729,6 +728,7 @@ fn emit_strict_type_check(
     type_check_col: &Column,
     col_name: &str,
     col_reg: usize,
+    stored_column: Option<(CursorID, usize)>,
 ) -> Result<()> {
     let value_type = match type_check_col.strict_type(&btree_table.name)? {
         StrictType::Stores(storage_class) => storage_class.value_type(),
@@ -738,6 +738,7 @@ fn emit_strict_type_check(
     let type_ok = program.allocate_label();
     program.emit_insn(Insn::IsType {
         reg: col_reg,
+        column: stored_column,
         target_pc: type_ok,
         value_type,
     });
@@ -745,7 +746,7 @@ fn emit_strict_type_check(
         format!(
             "non-{} value in {}.{}",
             type_check_col.ty_str.to_ascii_uppercase(),
-            btree_table.name,
+            btree_table.name.to_ascii_lowercase(),
             col_name
         ),
         registers.message,
@@ -755,12 +756,15 @@ fn emit_strict_type_check(
     Ok(())
 }
 
+/// Reports a NULL in `col_reg`. After the report, jumps to `after_type_check`
+/// when it is given, so the column's type check does not run.
 fn emit_notnull_check(
     program: &mut ProgramBuilder,
     registers: &Registers,
     btree_table: &Arc<BTreeTable>,
     col_name: &str,
     col_reg: usize,
+    after_type_check: Option<BranchOffset>,
 ) {
     let not_null_ok = program.allocate_label();
     program.emit_insn(Insn::NotNull {
@@ -768,10 +772,19 @@ fn emit_notnull_check(
         target_pc: not_null_ok,
     });
     program.emit_string8(
-        format!("NULL value in {}.{}", btree_table.name, col_name),
+        format!(
+            "NULL value in {}.{}",
+            btree_table.name.to_ascii_lowercase(),
+            col_name
+        ),
         registers.message,
     );
     emit_integrity_result_row(program, registers);
+    if let Some(after_type_check) = after_type_check {
+        program.emit_insn(Insn::Goto {
+            target_pc: after_type_check,
+        });
+    }
     program.preassign_label_to_next_insn(not_null_ok);
 }
 

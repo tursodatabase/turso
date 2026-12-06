@@ -1,0 +1,24 @@
+# Bans a default method of the Dialect trait whose body only returns Ok(()),
+# after comments or `let _ = ...;` statements, if any. Such a method accepts
+# or refuses a statement, and its default accepts the statement for each
+# dialect that does not implement the method, without a decision.
+# A check written as a bool default, such as `-> bool { true }`, is not
+# flagged: most bool defaults of Dialect are behavior switches, not checks.
+id: no-accepting-dialect-default
+language: rust
+severity: error
+message: "Move this method to the DialectChecks trait, which has no default implementations."
+files:
+  - core/dialect/**
+rule:
+  kind: function_item
+  has:
+    field: body
+    regex: '^\{\s*((//[^\n]*|/\*[\s\S]*?\*/|let\s+_\s*=[^;]*;)\s*)*Ok\(\(\)\)\s*\}$'
+  inside:
+    kind: declaration_list
+    inside:
+      kind: trait_item
+      has:
+        field: name
+        regex: ^Dialect$

@@ -184,7 +184,7 @@ fn emit_table_list_rows_for_schema(
             };
             emit_table_row(
                 program,
-                table.get_name(),
+                table.name(),
                 "table",
                 table.columns().len(),
                 wr,
@@ -209,7 +209,7 @@ fn emit_table_list_rows_for_schema(
         };
         emit_table_row(
             program,
-            &bt.name,
+            bt.name.as_str(),
             "table",
             bt.columns().len(),
             !bt.has_rowid,
@@ -621,11 +621,7 @@ fn update_pragma(
         PragmaName::IntegrityCheck => unreachable!("integrity_check cannot be set"),
         PragmaName::QuickCheck => unreachable!("quick_check cannot be set"),
         PragmaName::CaptureDataChangesConn | PragmaName::UnstableCaptureDataChangesConn => {
-            if !connection.dialect().supports_capture_data_changes() {
-                crate::bail_parse_error!(
-                    "capture_data_changes is not supported with this frontend"
-                );
-            }
+            connection.dialect().checks().check_capture_data_changes()?;
             let value = parse_string(&value)?;
             let opts = CaptureDataChangesInfo::parse(&value, Some(CDC_VERSION_CURRENT))?;
             // InitCdcVersion handles everything at execution time:
@@ -1270,14 +1266,14 @@ fn query_pragma(
                                 .is_some_and(|bt| bt.is_primary_key_index(index))
                             {
                                 "pk"
-                            } else if index.name.starts_with("sqlite_autoindex_") {
+                            } else if index.name.as_str().starts_with("sqlite_autoindex_") {
                                 "u"
                             } else {
                                 "c"
                             };
 
                             program.emit_int(seq as i64, base_reg);
-                            program.emit_string8(index.name.clone(), base_reg + 1);
+                            program.emit_string8(index.name.as_str().to_string(), base_reg + 1);
                             program.emit_int(index.unique as i64, base_reg + 2);
                             program.emit_string8(origin.to_string(), base_reg + 3);
                             program.emit_int(index.where_clause.is_some() as i64, base_reg + 4);
@@ -1358,17 +1354,28 @@ fn query_pragma(
                                 || fk.parent_columns.len() == fk.child_columns.len()
                         );
                         for (idx, child_column) in fk.child_columns.iter().enumerate() {
-                            let parent_column = fk
-                                .parent_columns
-                                .get(idx)
-                                .map(String::as_str)
-                                .unwrap_or_default();
-
                             program.emit_int(id as i64, base_reg);
                             program.emit_int(idx as i64, base_reg + 1);
-                            program.emit_string8(fk.parent_table.clone(), base_reg + 2);
-                            program.emit_string8(child_column.clone(), base_reg + 3);
-                            program.emit_string8(parent_column.to_string(), base_reg + 4);
+                            // SQLite shows the name as the REFERENCES clause wrote it.
+                            program
+                                .emit_string8(fk.parent_table.as_str().to_string(), base_reg + 2);
+                            // SQLite shows the child column as its definition
+                            // spells it. A database from an older Turso can
+                            // name a column that does not exist; it shows the
+                            // name as the foreign key wrote it.
+                            let from = table
+                                .get_column(child_column)
+                                .and_then(|(_, column)| column.name.as_deref())
+                                .unwrap_or(child_column);
+                            program.emit_string8(from.to_owned(), base_reg + 3);
+                            // A foreign key that names no parent column refers to the
+                            // primary key of the parent. SQLite reports NULL in "to" for it.
+                            match fk.parent_columns.get(idx) {
+                                Some(parent_column) => {
+                                    program.emit_string8(parent_column.clone(), base_reg + 4)
+                                }
+                                None => program.emit_null(base_reg + 4, None),
+                            }
                             program.emit_string8(
                                 foreign_key_action_name(fk.on_update).to_string(),
                                 base_reg + 5,
@@ -1854,13 +1861,13 @@ fn query_pragma(
         }
         PragmaName::ListTypes => {
             let base_reg = register;
-            program.alloc_registers(6); // 7 total (1 already allocated)
+            program.alloc_registers(5); // 6 total (1 already allocated)
 
-            // Built-in types: NULL parent, encode, coerce, decode, default, operators
+            // Built-in types: NULL parent, encode, coerce, default, operators
             for builtin in &["INTEGER", "REAL", "TEXT", "BLOB", "ANY"] {
                 program.emit_string8(builtin.to_string(), base_reg);
-                program.emit_null(base_reg + 1, Some(base_reg + 6));
-                program.emit_result_row(base_reg, 7);
+                program.emit_null(base_reg + 1, Some(base_reg + 5));
+                program.emit_result_row(base_reg, 6);
             }
 
             // Custom types from the type registry are only shown when strict mode is enabled
@@ -1894,7 +1901,6 @@ fn query_pragma(
                     let clauses = [
                         type_def.encode().map(ToString::to_string),
                         type_def.coerce().map(ToString::to_string),
-                        type_def.decode().map(ToString::to_string),
                         type_def.default_expr().map(ToString::to_string),
                     ];
                     for (i, clause) in clauses.into_iter().enumerate() {
@@ -1904,7 +1910,7 @@ fn query_pragma(
                         }
                     }
                     if type_def.operators().is_empty() {
-                        program.emit_null(base_reg + 6, None);
+                        program.emit_null(base_reg + 5, None);
                     } else {
                         let ops: Vec<String> = type_def
                             .operators()
@@ -1914,9 +1920,9 @@ fn query_pragma(
                                 None => format!("'{}'", op.op),
                             })
                             .collect();
-                        program.emit_string8(ops.join(", "), base_reg + 6);
+                        program.emit_string8(ops.join(", "), base_reg + 5);
                     }
-                    program.emit_result_row(base_reg, 7);
+                    program.emit_result_row(base_reg, 6);
                 }
             }
 
@@ -1948,10 +1954,7 @@ fn find_index_by_name(
     namespace: NamespaceId,
     index_name: &str,
 ) -> Result<Option<Arc<Index>>> {
-    if let Some(index) = schema
-        .indexes(namespace)
-        .find(|idx| idx.name.eq_ignore_ascii_case(index_name))
-    {
+    if let Some(index) = schema.get_index_by_name(namespace, index_name) {
         return Ok(Some(index.clone()));
     }
     let Some(table) = index_name
@@ -1972,7 +1975,10 @@ fn without_rowid_primary_key_index(table: &BTreeTable) -> Result<Option<Index>> 
     let index = Index::automatic_from_primary_key(
         table,
         (
-            format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_1", table.name),
+            format!(
+                "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_1",
+                table.name.to_ascii_lowercase()
+            ),
             table.root_page,
         ),
         table.primary_key_columns.len(),

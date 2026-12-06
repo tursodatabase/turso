@@ -1,5 +1,5 @@
 use crate::functions::{invalid_json, pg_scalar_function, unsupported_unicode_escape, Uuid};
-use crate::pg_type::canonical_uuid;
+use crate::pg_type::uuid_bytes;
 use turso_core::native_ext::FunctionArity;
 use turso_core::{Connection, OpenOptions, Result};
 
@@ -11,7 +11,7 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
             false,
             |context, _| {
                 claim(context.connection, "request.jwt.claim.sub", "sub")?
-                    .map(|sub| canonical_uuid(&sub).map(Uuid))
+                    .map(|sub| uuid_bytes(&sub).map(Uuid))
                     .transpose()
             },
         ))

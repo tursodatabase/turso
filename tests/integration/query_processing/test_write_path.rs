@@ -2447,7 +2447,7 @@ fn delete_without_where_clears_table_and_index_btrees() {
     let instructions = &statement.get_program().insns;
     let clears = instructions
         .iter()
-        .filter_map(|(instruction, _)| match instruction {
+        .filter_map(|instruction| match instruction {
             Insn::ClearBtree { count, .. } => Some(*count),
             _ => None,
         })
@@ -2465,7 +2465,7 @@ fn delete_without_where_clears_table_and_index_btrees() {
     assert!(
         instructions
             .iter()
-            .all(|(instruction, _)| !matches!(instruction, Insn::Delete { .. })),
+            .all(|instruction| !matches!(instruction, Insn::Delete { .. })),
         "a whole-table delete must not emit the row-at-a-time Delete opcode"
     );
 
@@ -2531,7 +2531,7 @@ fn delete_keeps_row_loop_when_rows_need_individual_processing() {
                 .get_program()
                 .insns
                 .iter()
-                .all(|(instruction, _)| !matches!(instruction, Insn::ClearBtree { .. })),
+                .all(|instruction| !matches!(instruction, Insn::ClearBtree { .. })),
             "{sql} must process rows individually"
         );
     }
@@ -2548,7 +2548,7 @@ fn delete_keeps_row_loop_when_rows_need_individual_processing() {
             .get_program()
             .insns
             .iter()
-            .all(|(instruction, _)| !matches!(instruction, Insn::ClearBtree { .. })),
+            .all(|instruction| !matches!(instruction, Insn::ClearBtree { .. })),
         "DELETE triggers require the row loop"
     );
 
@@ -2563,7 +2563,7 @@ fn delete_keeps_row_loop_when_rows_need_individual_processing() {
             .get_program()
             .insns
             .iter()
-            .all(|(instruction, _)| !matches!(instruction, Insn::ClearBtree { .. })),
+            .all(|instruction| !matches!(instruction, Insn::ClearBtree { .. })),
         "foreign-key actions require the row loop"
     );
 }

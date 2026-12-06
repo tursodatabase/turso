@@ -109,10 +109,7 @@ impl Connection {
         let guard = self.schema_reparse_guard();
         self.pager.load().set_schema_cookie(Some(cookie));
         // create fresh schema as some objects can be deleted
-        let mut fresh = self
-            .db
-            .dialect()
-            .new_schema(self.experimental_custom_types_enabled())?;
+        let mut fresh = self.db.new_schema()?;
         fresh.schema_version = cookie;
 
         fresh.copy_table_valued_functions(&self.schema.read());

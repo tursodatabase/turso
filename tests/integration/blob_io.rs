@@ -7,7 +7,7 @@ use std::sync::Arc;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
-use turso_core::Dialect;
+use turso_core::{Dialect, DialectChecks};
 use turso_sqlite::SqliteDialect;
 
 use turso_core::ast::Privilege;
@@ -871,6 +871,14 @@ fn blob_boundary_read_write_sweep() {
 struct SecretTableDialect;
 
 impl Dialect for SecretTableDialect {
+    fn type_of(
+        &self,
+        expr: &turso_core::ast::Expr,
+        typer: &turso_core::dialect::ExprTyper,
+    ) -> turso_core::dialect::ExprType {
+        turso_sqlite::sqlite_type_of(expr, typer)
+    }
+
     fn name(&self) -> &'static str {
         "secret-table-test"
     }
@@ -902,6 +910,10 @@ impl Dialect for SecretTableDialect {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
     }
 
     fn role_has_privilege(

@@ -1,0 +1,389 @@
+@database :memory:
+
+# A query with an aggregate and no GROUP BY returns one row, so SQLite drops
+# its ORDER BY and generates no code for the subqueries in it. An error that
+# only planning such a subquery finds is not reported.
+
+@cross-check-integrity
+test in-column-count-in-dropped-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    SELECT sum(a) FROM t ORDER BY (SELECT 1 WHERE 1 IN (SELECT 1, 2));
+}
+expect {
+    3
+}
+
+@cross-check-integrity
+test in-column-count-in-dropped-order-by-with-from {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    SELECT sum(a) FROM t ORDER BY (SELECT 1 FROM u WHERE 1 IN (SELECT 1, 2));
+}
+expect {
+    3
+}
+
+# The first ORDER BY term is the rowid, so SQLite drops each later term that
+# reads t, and generates no code for it. These terms read t only in a FROM
+# subquery or in a subquery of their subquery.
+
+@cross-check-integrity
+test row-value-in-dropped-order-by-term-that-reads-in-from-subquery {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2);
+    SELECT rowid FROM t ORDER BY rowid, (SELECT n, 1 FROM (SELECT t.a AS n));
+}
+expect {
+    1
+    2
+}
+
+@cross-check-integrity
+test row-value-in-dropped-order-by-term-that-reads-in-nested-subquery {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2);
+    SELECT rowid FROM t ORDER BY rowid, (SELECT (SELECT t.a), 1);
+}
+expect {
+    1
+    2
+}
+
+# The ORDER BY is not dropped, so the error is reported.
+test in-column-count-in-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    SELECT a FROM t ORDER BY (SELECT 1 WHERE 1 IN (SELECT 1, 2));
+}
+expect error {
+    sub-select returns 2 columns - expected 1
+}
+
+# In ORDER BY, k names the result column, whose subquery reads sum(a) of the
+# outer query. The copy of the subquery in (SELECT k) is one query deeper,
+# where no query computes sum(a). SQLite reports this only when it generates
+# code for the copy, and it drops this ORDER BY.
+
+@cross-check-integrity
+test alias-with-outer-aggregate-in-dropped-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t ORDER BY (SELECT k);
+}
+expect {
+    3
+}
+
+@cross-check-integrity
+test alias-with-outer-aggregate-in-dropped-order-by-two-deep {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t ORDER BY (SELECT (SELECT k));
+}
+expect {
+    3
+}
+
+@cross-check-integrity
+test alias-with-outer-aggregate-in-dropped-order-by-with-limit {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t ORDER BY (SELECT k) LIMIT 1;
+}
+expect {
+    3
+}
+
+@cross-check-integrity
+test alias-with-outer-aggregate-in-dropped-order-by-two-aggregates {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT sum(b), (SELECT sum(a) FROM u) AS k FROM t ORDER BY (SELECT k);
+}
+expect {
+    30|3
+}
+
+@cross-check-integrity
+test alias-with-outer-aggregate-in-dropped-order-by-compound {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t ORDER BY (SELECT 1 UNION SELECT k);
+}
+expect {
+    3
+}
+
+@cross-check-integrity
+test alias-with-outer-aggregate-in-dropped-order-by-values {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t ORDER BY (VALUES ((SELECT k)));
+}
+expect {
+    3
+}
+
+# These clauses are evaluated, so the copy is planned and the error is
+# reported.
+
+test alias-with-outer-aggregate-in-grouped-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t GROUP BY b ORDER BY (SELECT k);
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+test alias-with-outer-aggregate-in-having {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t HAVING (SELECT k) > 0;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+test alias-with-outer-aggregate-in-order-by-with-window {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t ORDER BY (SELECT k), row_number() OVER ();
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+test alias-with-outer-aggregate-in-grouped-order-by-compound {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t GROUP BY b ORDER BY (SELECT 1 UNION SELECT k);
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+# The copy of k reads table t and an aggregate that the outer query computes.
+# SQLite counts these reads for the aggregate call around the copy, so the
+# outer query computes that call. The call then holds an aggregate of its own
+# query. SQLite reports this when it resolves names, before it drops the
+# ORDER BY.
+
+test alias-with-outer-aggregate-in-aggregate-argument {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t ORDER BY (SELECT max((SELECT k)) FROM u);
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+test alias-with-outer-aggregate-in-aggregate-argument-without-from {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t ORDER BY (SELECT max((SELECT k)));
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+test alias-with-outer-aggregate-in-aggregate-argument-with-limit {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t ORDER BY (SELECT max((SELECT k)) FROM u) LIMIT 1;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+test alias-with-outer-aggregate-in-count-argument-with-second-term {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t ORDER BY (SELECT count((SELECT k)) FROM u), 1;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+test alias-with-outer-aggregate-in-aggregate-argument-two-deep {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t ORDER BY (SELECT (SELECT count((SELECT k)) FROM u));
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+test alias-with-outer-aggregate-in-aggregate-argument-with-outer-column {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t ORDER BY (SELECT max((SELECT k) + t.b) FROM u);
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+test alias-with-outer-aggregate-in-aggregate-argument-in-subquery-from {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t ORDER BY (SELECT max((SELECT k FROM u)) FROM u);
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+# Here the aggregate call also reads a column of u, so the query that reads u
+# computes it. The ORDER BY is dropped, so no error is reported.
+
+@cross-check-integrity
+test alias-with-outer-aggregate-in-aggregate-argument-with-inner-column {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t ORDER BY (SELECT max((SELECT k + x)) FROM u);
+}
+expect {
+    3
+}
+
+@cross-check-integrity
+test alias-with-outer-aggregate-beside-inner-column-in-aggregate-argument {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t ORDER BY (SELECT max(x + (SELECT k)) FROM u);
+}
+expect {
+    3
+}
+
+@cross-check-integrity
+test alias-with-outer-aggregate-in-where-of-aggregate-query {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t ORDER BY (SELECT max(x) FROM u WHERE (SELECT k));
+}
+expect {
+    3
+}
+
+# The same holds for a subquery in a FROM subquery or a CTE of a dropped
+# ORDER BY: SQLite generates no code for it.
+
+@cross-check-integrity
+test alias-with-outer-aggregate-in-from-subquery-of-dropped-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t ORDER BY (SELECT y FROM (SELECT k AS y));
+}
+expect {
+    3
+}
+
+@cross-check-integrity
+test alias-with-outer-aggregate-in-cte-of-dropped-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t ORDER BY (WITH c AS (SELECT k AS y) SELECT y FROM c);
+}
+expect {
+    3
+}
+
+@cross-check-integrity
+test in-column-count-in-from-subquery-of-dropped-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    SELECT sum(a) FROM t ORDER BY (SELECT 1 FROM (SELECT 1 WHERE 1 IN (SELECT 1, 2)));
+}
+expect {
+    3
+}
+
+@cross-check-integrity
+test in-column-count-in-cte-of-dropped-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    SELECT sum(a) FROM t ORDER BY (WITH c AS (SELECT 1 WHERE 1 IN (SELECT 1, 2)) SELECT * FROM c);
+}
+expect {
+    3
+}
+
+# EXISTS needs no result column, so SQLite generates no code for the result
+# columns of its subquery.
+@cross-check-integrity
+test in-column-count-in-from-subquery-of-exists-result-column {
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT EXISTS (SELECT (SELECT 1 FROM (SELECT 1 WHERE 1 IN (SELECT 1, 2))) FROM u);
+}
+expect {
+    1
+}
+
+# The FROM subquery is in a clause that is not dropped, so the error is
+# reported.
+test in-column-count-in-from-subquery-of-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    SELECT a FROM t ORDER BY (SELECT 1 FROM (SELECT 1 WHERE 1 IN (SELECT 1, 2)));
+}
+expect error {
+    sub-select returns 2 columns - expected 1
+}
+
+test alias-with-outer-aggregate-in-from-subquery-of-grouped-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t GROUP BY b ORDER BY (SELECT y FROM (SELECT k AS y));
+}
+expect error {
+    misuse of aggregate: sum()
+}

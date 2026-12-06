@@ -151,6 +151,19 @@ expect {
     catalog_posint|d|23|2200
 }
 
+# A domain is a type, so DROP TYPE drops it.
+test catalog-drop-type-drops-a-domain {
+    CREATE DOMAIN catalog_dropped AS int CHECK (VALUE > 0);
+    DROP TYPE catalog_dropped;
+    SELECT count(*) FROM pg_type WHERE typname = 'catalog_dropped';
+    CREATE DOMAIN catalog_dropped AS int;
+    SELECT count(*) FROM pg_type WHERE typname = 'catalog_dropped';
+}
+expect {
+    0
+    1
+}
+
 test catalog-pg-attribute-enum-and-domain-columns {
     CREATE TYPE catalog_color AS ENUM ('red', 'blue');
     CREATE DOMAIN catalog_age AS integer;
@@ -781,7 +794,7 @@ expect {
     799
 }
 expect @tursopg {
-    233
+    402
 }
 
 # pg_proc of tursopg does not have the functions of PostgreSQL under their
@@ -806,6 +819,18 @@ test pg-object-operator-is-read-only {
 expect error {permission denied for table pg_operator}
 @sqlstate 42501
 expect @tursopg error {cannot delete from pg_catalog table "pg_operator"}
+
+# pg_proc has the row of PostgreSQL for cardinality.
+test pg-proc-lists-cardinality {
+    SELECT oid, proname, pronamespace, proowner, prolang, procost::int, prorows::int, provariadic,
+           prokind, prosecdef, proleakproof, proisstrict, proretset, provolatile, proparallel,
+           pronargs, pronargdefaults, prorettype, proargtypes::text
+    FROM pg_proc
+    WHERE proname = 'cardinality';
+}
+expect {
+    3179|cardinality|11|10|12|1|0|0|f|f|f|t|f|i|s|1|0|23|2277
+}
 
 # pg_proc has the rows of PostgreSQL for the functions of the frontend: the
 # aggregates count, sum, avg, min, max, stddev and string_agg over the number,
@@ -1265,7 +1290,7 @@ test pg-type-rows-of-built-in-types {
     FROM pg_type
     WHERE typnamespace = 11 AND ltrim(typname, '_') IN (
         'bool', 'bytea', 'int8', 'int2', 'int4', 'text', 'oid', 'json', 'cidr', 'float4',
-        'float8', 'macaddr', 'inet', 'varchar', 'numeric', 'uuid', 'jsonb'
+        'float8', 'macaddr8', 'macaddr', 'inet', 'varchar', 'numeric', 'uuid', 'jsonb'
     )
     ORDER BY oid;
 }
@@ -1283,6 +1308,8 @@ expect {
     651|_cidr|b|A|f|-1|f|i|x|0|,|650
     700|float4|b|N|f|4|t|i|p|1021|,|0
     701|float8|b|N|t|8|t|d|p|1022|,|0
+    774|macaddr8|b|U|f|8|f|i|p|775|,|0
+    775|_macaddr8|b|A|f|-1|f|i|x|0|,|774
     829|macaddr|b|U|f|6|f|i|p|1040|,|0
     869|inet|b|I|t|-1|f|i|m|1041|,|0
     1000|_bool|b|A|f|-1|f|i|x|0|,|16
@@ -1335,10 +1362,10 @@ expect @tursopg {
 @compat-gap "type:pg_type rows of types tursopg does not support"
 test pg-type-has-no-row-for-a-type-tursopg-does-not-support {
     SELECT count(*) FROM pg_type
-    WHERE typname IN ('time', '_time', 'interval', 'timetz', 'point', 'box', 'xml', 'money', 'tsvector', 'jsonpath');
+    WHERE typname IN ('_time', 'timetz', 'point', 'box', 'xml', 'money', 'tsvector', 'jsonpath');
 }
 expect {
-    10
+    8
 }
 expect @tursopg {
     0
@@ -2616,6 +2643,52 @@ expect {
     CREATE INDEX idx ON public.indexed USING btree (first DESC, second, third DESC)
 }
 
+test pg-indexdef-shows-null-order-only-when-not-default {
+    CREATE TABLE t (id int PRIMARY KEY, a int);
+    CREATE INDEX i_default ON t (a);
+    CREATE INDEX i_nulls_first ON t (a NULLS FIRST);
+    CREATE INDEX i_nulls_last ON t (a NULLS LAST);
+    CREATE INDEX i_asc ON t (a ASC);
+    CREATE INDEX i_asc_nulls_first ON t (a ASC NULLS FIRST);
+    CREATE INDEX i_asc_nulls_last ON t (a ASC NULLS LAST);
+    CREATE INDEX i_desc ON t (a DESC);
+    CREATE INDEX i_desc_nulls_first ON t (a DESC NULLS FIRST);
+    CREATE INDEX i_desc_nulls_last ON t (a DESC NULLS LAST);
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_default';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_nulls_first';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_nulls_last';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_asc';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_asc_nulls_first';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_asc_nulls_last';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_desc';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_desc_nulls_first';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_desc_nulls_last';
+}
+expect {
+    CREATE INDEX i_default ON public.t USING btree (a)
+    CREATE INDEX i_nulls_first ON public.t USING btree (a NULLS FIRST)
+    CREATE INDEX i_nulls_last ON public.t USING btree (a)
+    CREATE INDEX i_asc ON public.t USING btree (a)
+    CREATE INDEX i_asc_nulls_first ON public.t USING btree (a NULLS FIRST)
+    CREATE INDEX i_asc_nulls_last ON public.t USING btree (a)
+    CREATE INDEX i_desc ON public.t USING btree (a DESC)
+    CREATE INDEX i_desc_nulls_first ON public.t USING btree (a DESC)
+    CREATE INDEX i_desc_nulls_last ON public.t USING btree (a DESC NULLS LAST)
+}
+
+# tursopg builds the index of a PRIMARY KEY or UNIQUE constraint with NULLs
+# first, where PostgreSQL puts them last. Its definition does not show that
+# yet: it shows no NULL order, as PostgreSQL does.
+test pg-indexdef-of-a-constraint-index-shows-no-null-order {
+    CREATE TABLE t (a int PRIMARY KEY, b int UNIQUE, c int NOT NULL UNIQUE);
+    SELECT substr(indexdef, strpos(indexdef, ' ON ') + 4) FROM pg_indexes WHERE tablename = 't' ORDER BY 1;
+}
+expect {
+    public.t USING btree (a)
+    public.t USING btree (b)
+    public.t USING btree (c)
+}
+
 # A relation's oid is stable: it comes from a stored catalog row, not from
 # the relation's position among sorted names. Raw oid values differ between
 # engines, so the tests compare through joins.
@@ -2936,7 +3009,7 @@ expect {
 test pg-class-ctas-reads-existing-relations {
     CREATE TABLE catalog_source (x int);
     CREATE TABLE catalog_copy AS
-        SELECT relname, relnatts FROM pg_class WHERE relname = 'catalog_source';
+        SELECT relname::text AS relname, relnatts FROM pg_class WHERE relname = 'catalog_source';
     SELECT * FROM catalog_copy;
     CREATE TABLE catalog_self AS
         SELECT oid FROM pg_class WHERE relname = 'catalog_self';

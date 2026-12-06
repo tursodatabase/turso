@@ -44,6 +44,16 @@ pub struct TableStat {
 }
 
 impl TableStat {
+    /// The statistics of the index named `index_name`. The case of ASCII
+    /// letters in the name does not count, and the lookup does not copy the
+    /// name.
+    pub fn index_stat(&self, index_name: &str) -> Option<&IndexStat> {
+        self.index_stats
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(index_name))
+            .map(|(_, stat)| stat)
+    }
+
     /// Get or create the per-index statistics bucket for the given index name.
     pub fn index_stats_mut(&mut self, index_name: &str) -> &mut IndexStat {
         let index_name = normalize_ident(index_name);

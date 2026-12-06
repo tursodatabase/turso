@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod cmdtag;
 pub mod copy;
 mod create_function;
@@ -6,6 +8,8 @@ pub mod functions;
 mod identifier_list;
 mod names;
 mod policy_condition;
+pub mod prepared;
+pub use names::schema_qualifier;
 use pg_query::NodeEnum;
 pub use pg_query::ParseResult;
 use thiserror::Error;
@@ -13,11 +17,6 @@ use thiserror::Error;
 pub mod sqlstate;
 pub mod translator;
 mod type_name;
-
-/// The frontend function that the translator calls for `timestamp + interval`
-/// and `timestamp - interval` with an interval literal. Its arguments are the
-/// timestamp and the interval's months, days and microseconds.
-pub const TIMESTAMP_PLUS_INTERVAL_FUNCTION: &str = "pg_timestamp_plus_interval";
 
 pub use pg_query_error::PgQueryError;
 
@@ -70,6 +69,9 @@ pub enum ParseError {
         name: String,
         /// The type as PostgreSQL writes it in errors, such as `public.t[]`.
         full_name: String,
+        /// Whether the name was written with `[]`, so that the question is
+        /// whether the array type exists.
+        is_array: bool,
         used_as: FunctionTypeUse,
     },
 }

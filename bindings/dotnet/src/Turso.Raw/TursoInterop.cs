@@ -21,6 +21,7 @@ internal enum TursoStatusCode : uint
     NotADatabase = 132,
     Corrupt = 133,
     IoError = 134,
+    Mismatch = 135,
 }
 
 internal enum TursoNativeValueType : uint

@@ -71,7 +71,7 @@ fn column_comments(conn: &Connection, relation: &str) -> Vec<String> {
 
 /// The result of `PRAGMA integrity_check`, which compares each index with
 /// its table. It runs as a statement of its own, with its own transaction.
-fn integrity_check(conn: &Connection) -> Vec<String> {
+pub(super) fn integrity_check(conn: &Connection) -> Vec<String> {
     conn.inner()
         .prepare_sqlite("PRAGMA integrity_check")
         .unwrap()
@@ -233,7 +233,7 @@ fn drop_schema_deletes_its_comment(db: TempDatabase) {
 
 /// DROP COLUMN deletes the comment of the column and gives the comments of
 /// the later columns their new numbers, in the table and in the index.
-#[turso_macros::test]
+#[turso_macros::test(mvcc)]
 fn drop_column_keeps_the_index_of_comments_correct(db: TempDatabase) {
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE items (a int, b int, c int, d int)")

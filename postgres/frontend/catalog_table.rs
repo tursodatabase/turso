@@ -38,16 +38,18 @@ use turso_core::{
 use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
-use turso_pg_catalog::{BuiltinRows, CatalogTable, PgDescription};
+use turso_pg_catalog::{BuiltinRows, CatalogTable, PgDescription, PgEnum, RowSink};
 use turso_sqlite::SqliteDialect;
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 1]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 2]> = LazyLock::new(|| {
     [
         // COMMENT ON and the statements that drop an object with a comment
         // write it.
         Catalog::of::<PgDescription>(),
+        // CREATE TYPE ... AS ENUM and DROP TYPE write it.
+        Catalog::of::<PgEnum>(),
     ]
 });
 
@@ -58,6 +60,18 @@ pub(crate) fn register_catalog_tables(mut options: OpenOptions) -> OpenOptions {
         options = options.table_overlay(catalog.name(), CatalogVTab(catalog));
     }
     options
+}
+
+/// The type that the overlay of the catalog `name` of [`CATALOG_TABLES`]
+/// declares for its column `column`, in place of the SQLite type of the
+/// stored table. None when the overlay keeps the SQLite type, and for a name
+/// that is not one of the catalogs.
+pub(crate) fn declared_column_type(name: &str, column: &str) -> Option<&'static str> {
+    let catalog = CATALOG_TABLES
+        .iter()
+        .find(|catalog| catalog.name() == name)?;
+    let position = catalog.columns().iter().position(|c| *c == column)?;
+    catalog.declared_types[position]
 }
 
 /// Whether `name` is the name of a catalog of [`CATALOG_TABLES`].
@@ -99,6 +113,9 @@ pub(crate) struct Catalog {
     /// The catalog as core reads its `CREATE TABLE`: its name, its columns
     /// and its rowid.
     table: BTreeTable,
+    /// For each column, the type that the overlay declares in place of the
+    /// SQLite type of `table`, or None to keep the SQLite type.
+    declared_types: Vec<Option<&'static str>>,
     /// The oid of the catalog in `pg_class`, the `tableoid` of its rows.
     table_oid: i64,
     rows: &'static dyn BuiltinRows,
@@ -110,9 +127,6 @@ pub(crate) struct Catalog {
     /// `n` key columns are equal to the parameters. Position 0 reads all
     /// rows.
     select_sql: Vec<String>,
-    /// The name of the unique index of the catalog on its key. None when
-    /// the key is the rowid.
-    key_index: Option<String>,
 }
 
 impl Catalog {
@@ -123,14 +137,17 @@ impl Catalog {
                 panic!("the CREATE TABLE of {} is malformed: {error}", C::NAME)
             });
         let columns = column_names(&table);
+        assert_eq!(
+            C::COLUMN_TYPES.len(),
+            columns.len(),
+            "{} has a type for each column",
+            C::NAME
+        );
+        let declared_types = C::COLUMN_TYPES.iter().map(|ty| declared_type(ty)).collect();
         let key = C::ROWS.key_columns();
         let create_sql = std::iter::once(table.to_sql_as(C::NAME))
             .chain(C::INDEX_SQL.iter().map(|sql| index_sql(sql, C::NAME)))
             .collect();
-        let key_index = table.get_rowid_alias_column().is_none().then(|| {
-            let key_columns: Vec<&str> = key.iter().map(|&column| columns[column]).collect();
-            unique_index_on(C::NAME, C::INDEX_SQL, &key_columns)
-        });
         let select_list = columns.join(", ");
         let select_sql = (0..=key.len())
             .map(|prefix| {
@@ -149,18 +166,24 @@ impl Catalog {
             .collect();
         Self {
             table,
+            declared_types,
             table_oid: i64::from(C::OID),
             rows: C::ROWS,
             create_sql,
             select_sql,
-            key_index,
         }
     }
 
     /// The name of the catalog, such as `pg_description`, which is also the
     /// name of its stored table.
     pub(crate) fn name(&self) -> &str {
-        &self.table.name
+        self.table.name.as_str()
+    }
+
+    /// The number of indexes of the stored table.
+    pub(crate) fn index_count(&self) -> usize {
+        // The first statement creates the table, and each other one an index.
+        self.create_sql.len() - 1
     }
 
     /// The names of the columns, in order.
@@ -176,17 +199,6 @@ impl Catalog {
     /// Whether the key is the `oid` column, which is the rowid.
     fn key_is_rowid(&self) -> bool {
         self.table.get_rowid_alias_column().is_some()
-    }
-
-    /// The name of the unique index on the key. Fails when the key of the catalog is its rowid, which has no
-    /// index: a bug of the caller.
-    pub(crate) fn key_index(&self) -> &str {
-        self.key_index.as_deref().unwrap_or_else(|| {
-            panic!(
-                "the key of {} is its rowid, which has no index",
-                self.name()
-            )
-        })
     }
 
     /// The positions of the key columns.
@@ -255,6 +267,20 @@ impl Catalog {
     }
 }
 
+/// The type that the overlay of a catalog declares for a column whose type
+/// is `bki_type` in `postgres.bki`, in place of the SQLite type of the stored
+/// table. None keeps the SQLite type.
+///
+/// A type is here when the overlay gives the values of its columns in the
+/// form of that type. A `name` is text, as the built-in rows and the stored
+/// table hold it, so its values need no change.
+fn declared_type(bki_type: &str) -> Option<&'static str> {
+    match bki_type {
+        "name" => Some("name"),
+        _ => None,
+    }
+}
+
 /// The statement `sql`, a `CREATE TABLE` or `CREATE INDEX` statement that
 /// the generator writes for a catalog.
 ///
@@ -268,33 +294,6 @@ fn parse_catalog_sql(sql: &str) -> ast::Stmt {
         Ok(Some(ast::Cmd::Stmt(stmt))) => stmt,
         other => panic!("the generated statement {sql:?} does not parse: {other:?}"),
     }
-}
-
-/// The name of the unique index of `index_sql`, the `CREATE INDEX`
-/// statements of the catalog `name`, whose columns are `columns`.
-fn unique_index_on(name: &str, index_sql: &[&str], columns: &[&str]) -> String {
-    index_sql
-        .iter()
-        .find_map(|sql| {
-            let ast::Stmt::CreateIndex {
-                unique: true,
-                idx_name,
-                columns: index_columns,
-                ..
-            } = parse_catalog_sql(sql)
-            else {
-                return None;
-            };
-            let index_columns: Vec<String> = index_columns
-                .iter()
-                .map(|column| match column.expr.as_ref() {
-                    ast::Expr::Id(column) => column.as_str().to_string(),
-                    other => panic!("an index of {name} is on the expression {other}"),
-                })
-                .collect();
-            (index_columns == columns).then(|| idx_name.name.as_str().to_string())
-        })
-        .unwrap_or_else(|| panic!("{name} has no unique index on ({})", columns.join(", ")))
 }
 
 /// `sql`, a `CREATE INDEX` statement that the generator writes for the
@@ -339,14 +338,28 @@ impl std::fmt::Debug for CatalogVTab {
 impl VirtualTableModule for CatalogVTab {
     type Table = Self;
 
-    /// The `CREATE TABLE` statement of the catalog, with the column
-    /// `tableoid` after its columns.
+    /// The `CREATE TABLE` statement of the catalog, with the declared type
+    /// of each column and the column `tableoid` after its columns. A
+    /// catalog with a declared type is STRICT, so that its columns have
+    /// these types.
     fn schema(&self, _args: &[Value]) -> Result<String> {
-        let create_sql = self.0.table.to_sql();
-        Ok(format!(
-            "{}, tableoid INTEGER HIDDEN)",
-            &create_sql[..create_sql.len() - 1]
-        ))
+        let mut table = self.0.table.clone();
+        let mut columns = table.columns_mut();
+        for (column, declared) in columns.iter_mut().zip(&self.0.declared_types) {
+            if let Some(ty) = declared {
+                column.ty_str = ty.to_string();
+                column.written_ty_str = None;
+            }
+        }
+        drop(columns);
+        let mut create_sql = table.to_sql();
+        create_sql.truncate(create_sql.len() - 1);
+        let strict = if self.0.declared_types.iter().all(Option::is_none) {
+            ""
+        } else {
+            " STRICT"
+        };
+        Ok(format!("{create_sql}, tableoid INTEGER HIDDEN){strict}"))
     }
 
     fn create(&self, _args: &[Value]) -> Result<Self::Table> {
@@ -435,6 +448,31 @@ enum Current {
     Stored(i64),
     /// After the last row.
     Done,
+}
+
+/// The values of a built-in row, as the values of core.
+struct ValueRow<'a>(&'a mut Vec<Value>);
+
+impl RowSink for ValueRow<'_> {
+    fn null(&mut self) {
+        self.0.push(Value::Null);
+    }
+
+    fn integer(&mut self, value: i64) {
+        self.0.push(Value::from_i64(value));
+    }
+
+    fn real(&mut self, value: f64) {
+        self.0.push(Value::from_f64(value));
+    }
+
+    fn text(&mut self, value: &'static str) {
+        self.0.push(Value::from_text(value));
+    }
+
+    fn text_owned(&mut self, value: String) {
+        self.0.push(Value::from_text(value));
+    }
 }
 
 /// A cursor over the rows of a catalog: first the matching built-in rows,
@@ -566,7 +604,7 @@ impl CatalogCursor {
     fn advance(&mut self) -> IOResultOr<bool> {
         if let Some(index) = self.builtin.next() {
             self.row.clear();
-            self.catalog.rows.row(index, &mut self.row);
+            self.catalog.rows.row(index, &mut ValueRow(&mut self.row));
             self.current = Current::Builtin(index);
             return Ok(IOResult::Done(true));
         }
@@ -671,7 +709,6 @@ mod tests {
             "SELECT objoid, classoid, objsubid, description, rowid \
              FROM pg_description WHERE objoid = ?1 AND classoid = ?2"
         );
-        assert_eq!(description.key_index(), "pg_description_o_c_o_index");
         // A catalog whose key is its oid. pg_collation is not on the list,
         // but its stored table would have this SQL.
         let collation = Catalog::of::<PgCollation>();
@@ -685,6 +722,30 @@ mod tests {
                 collation.columns().join(", ")
             )
         );
+    }
+
+    /// The overlay declares the `name` columns of a catalog as `name`, and
+    /// keeps the SQLite type of its other columns.
+    #[test]
+    fn the_overlay_declares_the_types_of_the_columns() {
+        let schema = |catalog| CatalogVTab(catalog).schema(&[]).unwrap();
+        assert_eq!(
+            schema(catalog::<PgEnum>()),
+            "CREATE TABLE pg_enum (oid INTEGER PRIMARY KEY, enumtypid INTEGER NOT NULL, \
+             enumsortorder REAL NOT NULL, enumlabel name NOT NULL, \
+             tableoid INTEGER HIDDEN) STRICT"
+        );
+        // pg_description has no column of a declared type, so it is not
+        // STRICT.
+        assert_eq!(
+            schema(catalog::<PgDescription>()),
+            "CREATE TABLE pg_description (objoid INTEGER NOT NULL, \
+             classoid INTEGER NOT NULL, objsubid INTEGER NOT NULL, \
+             description TEXT NOT NULL, tableoid INTEGER HIDDEN)"
+        );
+        assert_eq!(declared_column_type("pg_enum", "enumlabel"), Some("name"));
+        assert_eq!(declared_column_type("pg_enum", "enumtypid"), None);
+        assert_eq!(declared_column_type("pg_type", "typname"), None);
     }
 
     #[test]

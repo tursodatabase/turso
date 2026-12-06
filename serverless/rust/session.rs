@@ -142,7 +142,7 @@ impl Session {
             last_insert_rowid: AtomicI64::new(0),
         });
         let session = Self {
-            client: reqwest::Client::new(),
+            client: http_client(),
             auth_token,
             remote_encryption_key,
             base_url: normalize_url(url),
@@ -459,6 +459,49 @@ impl Session {
     }
 }
 
+/// Builds the HTTP client. On native targets, it gives reqwest a rustls
+/// config with an explicit crypto provider, so the driver never needs or
+/// installs a process-level provider.
+fn http_client() -> reqwest::Client {
+    #[cfg(not(target_arch = "wasm32"))]
+    let builder = reqwest::Client::builder().tls_backend_preconfigured(tls_config());
+    #[cfg(target_arch = "wasm32")]
+    let builder = reqwest::Client::builder();
+    // reqwest::Client::new() also panics when the build fails.
+    builder.build().expect("failed to build the HTTP client")
+}
+
+/// Returns the TLS config that reqwest builds by default (platform
+/// certificate verifier, TLS 1.2 and 1.3, h2 and http/1.1 ALPN), but with
+/// the crypto provider that `tls_crypto_provider` selects.
+#[cfg(not(target_arch = "wasm32"))]
+fn tls_config() -> rustls::ClientConfig {
+    let provider = tls_crypto_provider();
+    let verifier = rustls_platform_verifier::Verifier::new(provider.clone())
+        .expect("failed to create the platform certificate verifier");
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(rustls::ALL_VERSIONS)
+        .expect("the crypto provider must support TLS 1.2 and 1.3")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config
+}
+
+/// Returns the process-level crypto provider if the application installed
+/// one, else the provider that the `tls-*` features select.
+#[cfg(not(target_arch = "wasm32"))]
+fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    if let Some(provider) = rustls::crypto::CryptoProvider::get_default() {
+        return provider.clone();
+    }
+    #[cfg(feature = "tls-aws-lc")]
+    return Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    #[cfg(all(feature = "tls-ring", not(feature = "tls-aws-lc")))]
+    return Arc::new(rustls::crypto::ring::default_provider());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,5 +525,79 @@ mod tests {
             "https://db.turso.io"
         );
         assert_eq!(normalize_url("turso://db.turso.io/"), "https://db.turso.io");
+    }
+
+    // Without an explicit provider, reqwest with no built-in provider panics,
+    // and installing one would change process-wide state for the
+    // application. The handshake must reach certificate verification, and
+    // the platform verifier must reject a certificate from an unknown CA.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn http_client_uses_tls_provider_without_installing_it() {
+        use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+
+        let cert = CertificateDer::from_pem_slice(include_bytes!(
+            "../../bindings/rust/tests/fixtures/tls/localhost.pem"
+        ))
+        .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(include_bytes!(
+            "../../bindings/rust/tests/fixtures/tls/localhost.key"
+        ))
+        .unwrap();
+        let server_tls = rustls::ServerConfig::builder_with_provider(tls_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_tls));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ = acceptor.accept(stream).await;
+        });
+
+        let (session, _) = Session::new(&format!("https://localhost:{port}"), None, None);
+        let err = session
+            .client
+            .get(format!("https://localhost:{port}/"))
+            .send()
+            .await
+            .unwrap_err();
+        let mut chain = Vec::new();
+        let mut source: Option<&dyn std::error::Error> = Some(&err);
+        while let Some(e) = source {
+            chain.push(e.to_string());
+            source = e.source();
+        }
+        assert!(
+            chain.iter().any(|e| e.contains("invalid peer certificate")),
+            "expected a certificate verification error, got {chain:?}"
+        );
+        assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+        server.abort();
+    }
+
+    // A server that follows client order, as rustls does, picks the first
+    // group that both sides support. Classical X25519 first would let a
+    // passive attacker record traffic and decrypt it later.
+    #[cfg(all(feature = "tls-aws-lc", not(target_arch = "wasm32")))]
+    #[test]
+    fn tls_config_offers_post_quantum_key_exchange_first() {
+        let mut client =
+            rustls::ClientConnection::new(Arc::new(tls_config()), "localhost".try_into().unwrap())
+                .unwrap();
+        let mut hello = Vec::new();
+        client.write_tls(&mut hello).unwrap();
+        let mut acceptor = rustls::server::Acceptor::default();
+        acceptor.read_tls(&mut hello.as_slice()).unwrap();
+        let accepted = acceptor
+            .accept()
+            .map_err(|(err, _)| err)
+            .unwrap()
+            .expect("the client must send a whole ClientHello");
+        let groups = accepted.client_hello().named_groups().unwrap();
+        assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768));
     }
 }

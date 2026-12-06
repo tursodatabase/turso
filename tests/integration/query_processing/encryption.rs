@@ -504,6 +504,42 @@ fn cached_open_authenticates_bootstrap_page_before_returning_database() {
     assert!(Arc::ptr_eq(&db, &correct));
 }
 
+/// An open with credentials of a database that this process has open as plaintext is refused
+/// because the database is plaintext, also when the open database did not opt in to encryption.
+#[test]
+fn cached_plaintext_open_with_key_reports_plaintext_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plain.db");
+    let io = Arc::new(PlatformIO::new().unwrap());
+    let plain = Database::open(
+        io.clone(),
+        path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect)),
+    )
+    .unwrap();
+    let Err(err) = Database::open(
+        io,
+        path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(DatabaseOpts::new().with_encryption(true))
+            .encryption(EncryptionOpts {
+                cipher: "aegis256".into(),
+                hexkey: "01".repeat(32),
+            }),
+    ) else {
+        panic!("a key for a plaintext database must be refused");
+    };
+    assert!(
+        matches!(
+            err,
+            LimboError::InvalidArgument(ref message)
+                if message == "database is already open without encryption"
+        ),
+        "{err}"
+    );
+    drop(plain);
+}
+
 fn encrypted_fixture(source: &TempDatabase, size: u32) -> TempDatabase {
     TempDatabaseBuilder::new()
         .with_opts(source.db_opts)

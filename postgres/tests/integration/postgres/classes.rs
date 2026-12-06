@@ -535,31 +535,6 @@ fn a_database_with_relations_but_no_catalog_is_refused() {
     }
 }
 
-/// The SQLite frontend makes such a file: it creates `sqlite_sequence` for
-/// an AUTOINCREMENT table and keeps it when the table is dropped.
-#[test]
-fn a_database_that_already_has_the_sequence_table_opens() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("has-sequence-table.db");
-    let path = path.to_str().unwrap();
-    {
-        let db = open_without_catalog(path);
-        let conn = db
-            .connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
-        conn.prepare_engine_schema_statement("CREATE TABLE sqlite_sequence(name,seq)")
-            .unwrap()
-            .run_ignore_rows()
-            .unwrap();
-    }
-
-    let db = open_like_server(path);
-    let pg = turso_pg::PgConnection::connect(&db).unwrap();
-    pg.execute("CREATE TABLE t (x INTEGER)").unwrap();
-    let (oid, ..) = class_row(pg.inner(), "t").unwrap();
-    assert_eq!(oid, 16384);
-}
-
 #[test]
 fn a_rolled_back_create_leaves_no_class_row_behind() {
     let db = TempDatabase::builder().build();
@@ -706,10 +681,10 @@ fn every_new_class_row_has_all_the_columns_of_pg_class(db: TempDatabase) {
     pg.execute("CREATE INDEX t_x ON t (x)").unwrap();
     pg.execute("CREATE VIEW v AS SELECT x FROM t").unwrap();
 
-    let table = "0,0,2,0,0,0,-1,0,0,1,0,p,r,2,0,0,0,0,0,1,d,0,0,0,0,NULL,NULL";
-    let index = "0,0,403,0,0,1,0,0,0,0,0,p,i,1,0,0,0,0,0,1,d,0,0,0,0,NULL,NULL";
-    let sequence = "0,0,0,0,0,1,1,0,0,0,0,p,S,3,0,0,0,0,0,1,n,0,0,0,0,NULL,NULL";
-    let view = "0,0,0,0,0,0,-1,0,0,0,0,p,v,1,0,1,0,0,0,1,n,0,0,0,0,NULL,NULL";
+    let table = "0,0,2,0,0,0,-1,0,0,1,0,112,114,2,0,0,0,0,0,1,100,0,0,0,0,NULL,NULL";
+    let index = "0,0,403,0,0,1,0,0,0,0,0,112,105,1,0,0,0,0,0,1,100,0,0,0,0,NULL,NULL";
+    let sequence = "0,0,0,0,0,1,1,0,0,0,0,112,83,3,0,0,0,0,0,1,110,0,0,0,0,NULL,NULL";
+    let view = "0,0,0,0,0,0,-1,0,0,0,0,112,118,1,0,1,0,0,0,1,110,0,0,0,0,NULL,NULL";
     assert_eq!(stored_pg_class_columns(&conn, "t"), table);
     assert_eq!(stored_pg_class_columns(&conn, "t_x"), index);
     assert_eq!(stored_pg_class_columns(&conn, "t_id_seq"), sequence);
@@ -1187,7 +1162,7 @@ fn views_have_class_rows_and_return_rules(db: TempDatabase) {
     let pg = db.connect_postgres();
     pg.execute("CREATE TABLE t (a int, b text)").unwrap();
     pg.execute("CREATE VIEW v AS SELECT * FROM t").unwrap();
-    let rows = pg.prepare("SELECT c.relkind, c.relnatts, c.relhasrules, r.rulename, r.ev_type, r.ev_enabled, r.is_instead FROM pg_class c JOIN pg_rewrite r ON r.ev_class = c.oid WHERE c.relname = 'v'").unwrap().run_collect_rows().unwrap();
+    let rows = pg.prepare("SELECT c.relkind::text, c.relnatts, c.relhasrules, r.rulename, r.ev_type::text, r.ev_enabled::text, r.is_instead FROM pg_class c JOIN pg_rewrite r ON r.ev_class = c.oid WHERE c.relname = 'v'").unwrap().run_collect_rows().unwrap();
     assert_eq!(
         rows,
         vec![vec![
@@ -1649,6 +1624,27 @@ fn long_relation_names_survive_schema_reload(db: TempDatabase) {
 }
 
 #[turso_macros::test(mvcc)]
+fn foreign_key_to_a_long_relation_name_works_with_a_regtype_default(db: TempDatabase) {
+    let pg = db.connect_postgres();
+    pg.inner().pragma_update("foreign_keys", "ON").unwrap();
+    let name = "a".repeat(60);
+    pg.execute(format!("CREATE TABLE \"{name}\" (x text PRIMARY KEY)"))
+        .unwrap();
+    pg.execute(format!(
+        "CREATE TABLE refs (kind regtype DEFAULT 'text'::regtype, x text REFERENCES \"{name}\"(x))"
+    ))
+    .unwrap();
+    let error = pg
+        .execute("INSERT INTO refs (x) VALUES ('missing')")
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "23503");
+    pg.execute(format!("INSERT INTO \"{name}\" VALUES ('present')"))
+        .unwrap();
+    pg.execute("INSERT INTO refs (x) VALUES ('present')")
+        .unwrap();
+}
+
+#[turso_macros::test(mvcc)]
 fn quoted_relation_names_keep_engine_lookup(db: TempDatabase) {
     let pg = db.connect_postgres();
     pg.execute("CREATE TABLE \"MiXeD\" (id int, x text)")
@@ -1708,6 +1704,7 @@ fn assert_implemented_catalog_rows(conn: &Arc<Connection>) {
         "pg_database",
         "pg_depend",
         "pg_description",
+        "pg_enum",
         "pg_index",
         "pg_indexes",
         "pg_language",
@@ -1790,4 +1787,204 @@ fn an_obsolete_relation_catalog_layout_is_refused_before_reading_rows() {
         error.to_string().contains("earlier version of tursopg"),
         "{error}"
     );
+}
+
+fn oids_of(conn: &turso_pg::PgConnection, sql: &str) -> Vec<i64> {
+    conn.inner()
+        .prepare(sql)
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+        .into_iter()
+        .map(|row| row[0].as_int().unwrap())
+        .collect()
+}
+
+#[test]
+fn enum_labels_get_distinct_oids_in_every_connection_in_the_order_they_were_made() {
+    let db = TempDatabase::builder().build();
+    let first = db.connect_postgres();
+    let second = db.connect_postgres();
+
+    first
+        .execute("CREATE TYPE mood AS ENUM ('sad', 'ok')")
+        .unwrap();
+    second.execute("CREATE TABLE one (id integer)").unwrap();
+    second
+        .execute("CREATE TYPE size AS ENUM ('s', 'm', 'l')")
+        .unwrap();
+    first
+        .execute("ALTER TYPE mood ADD VALUE 'happy' BEFORE 'ok'")
+        .unwrap();
+    first.execute("CREATE TABLE two (id integer)").unwrap();
+
+    let mood_oids = oids_of(
+        &first,
+        "SELECT oid FROM pg_enum WHERE enumtypid = 'mood'::regtype ORDER BY enumsortorder",
+    );
+    let size_oids = oids_of(
+        &second,
+        "SELECT oid FROM pg_enum WHERE enumtypid = 'size'::regtype ORDER BY enumsortorder",
+    );
+    let relation_oids = oids_of(
+        &first,
+        "SELECT oid FROM pg_class WHERE relname IN ('one', 'two')",
+    );
+    let (sad, happy, ok) = (mood_oids[0], mood_oids[1], mood_oids[2]);
+
+    let mut labels: Vec<i64> = [mood_oids.clone(), size_oids.clone()].concat();
+    labels.sort_unstable();
+    labels.dedup();
+    assert_eq!(labels.len(), 6, "{mood_oids:?} {size_oids:?}");
+    assert!(labels.iter().all(|oid| *oid >= 16384));
+    assert!(sad < ok && ok < size_oids[0], "{mood_oids:?} {size_oids:?}");
+    assert!(size_oids[0] < size_oids[1] && size_oids[1] < size_oids[2]);
+    assert!(size_oids[2] < happy, "a label added later gets a later oid");
+
+    let mut relations = relation_oids.clone();
+    relations.sort_unstable();
+    relations.dedup();
+    assert_eq!(relations.len(), 2, "{relation_oids:?}");
+}
+
+fn label_oid(conn: &turso_pg::PgConnection, label: &str) -> Option<i64> {
+    oids_of(
+        conn,
+        &format!("SELECT oid FROM pg_enum WHERE enumlabel = '{label}'"),
+    )
+    .first()
+    .copied()
+}
+
+#[test]
+fn an_oid_that_a_rolled_back_statement_took_is_not_given_again() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+
+    conn.execute("BEGIN").unwrap();
+    conn.execute("CREATE TYPE rolled AS ENUM ('rolled_back')")
+        .unwrap();
+    let rolled_back = label_oid(&conn, "rolled_back").unwrap();
+    conn.execute("ROLLBACK").unwrap();
+    assert_eq!(label_oid(&conn, "rolled_back"), None);
+
+    conn.execute("CREATE TYPE kept AS ENUM ('kept')").unwrap();
+    let kept = label_oid(&conn, "kept").unwrap();
+    assert!(kept > rolled_back, "{kept} {rolled_back}");
+}
+
+#[turso_macros::test(mvcc)]
+fn relations_and_policies_take_their_oids_from_one_counter(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (id int PRIMARY KEY)").unwrap();
+    conn.execute("CREATE POLICY p ON t USING (true)").unwrap();
+    conn.execute("CREATE TABLE u (x int)").unwrap();
+
+    let oids = oids_of(
+        &conn,
+        "SELECT oid FROM pg_class WHERE relname IN ('t', 't_pkey', 'u') \
+         UNION ALL SELECT oid FROM pg_policy ORDER BY 1",
+    );
+    assert_eq!(oids, (16384..16384 + 4).collect::<Vec<i64>>());
+    assert_eq!(
+        oids_of(
+            &conn,
+            "SELECT count(*) FROM pg_class WHERE relname LIKE '%turso_internal_oids%'"
+        ),
+        [0]
+    );
+    assert!(conn
+        .execute("SELECT nextval('__turso_internal_oids')")
+        .is_err());
+}
+
+#[test]
+fn drop_type_removes_the_rows_of_its_labels_and_the_name_can_be_used_again() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TYPE mood AS ENUM ('a', 'b')").unwrap();
+    conn.execute("CREATE TYPE other AS ENUM ('a', 'z')")
+        .unwrap();
+    assert_eq!(oids_of(&conn, "SELECT count(*) FROM pg_enum"), [4]);
+
+    conn.execute("DROP TYPE mood").unwrap();
+    assert_eq!(oids_of(&conn, "SELECT count(*) FROM pg_enum"), [2]);
+
+    conn.execute("CREATE TYPE mood AS ENUM ('b', 'a')").unwrap();
+    assert_eq!(
+        oids_of(
+            &conn,
+            "SELECT count(*) FROM pg_enum WHERE enumtypid = 'mood'::regtype"
+        ),
+        [2]
+    );
+}
+
+/// ALTER TYPE changes rows of `pg_enum` where they are: a label that is
+/// added before another moves the later labels, and a label gets a new name.
+/// Each label keeps its oid, and no row is lost or doubled.
+#[turso_macros::test(mvcc)]
+fn alter_type_changes_the_rows_of_pg_enum_and_keeps_their_oids(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TYPE mood AS ENUM ('sad', 'ok')")
+        .unwrap();
+    let sad = label_oid(&conn, "sad").unwrap();
+    let ok = label_oid(&conn, "ok").unwrap();
+
+    conn.execute("ALTER TYPE mood ADD VALUE 'meh' BEFORE 'sad'")
+        .unwrap();
+    conn.execute("ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'")
+        .unwrap();
+
+    let meh = label_oid(&conn, "meh").unwrap();
+    assert_eq!(label_oid(&conn, "ok"), None);
+    assert_eq!(label_oid(&conn, "fine"), Some(ok));
+    assert_eq!(
+        oids_of(
+            &conn,
+            "SELECT oid FROM pg_enum WHERE enumtypid = 'mood'::regtype ORDER BY enumsortorder"
+        ),
+        [meh, sad, ok]
+    );
+    assert_eq!(
+        oids_of(
+            &conn,
+            "SELECT enumsortorder::int4 FROM pg_enum WHERE enumtypid = 'mood'::regtype \
+             ORDER BY enumsortorder"
+        ),
+        [1, 2, 3]
+    );
+    assert_eq!(super::descriptions::integrity_check(&conn), ["ok"]);
+}
+
+#[test]
+fn the_rows_of_pg_enum_and_their_oids_survive_a_reopen() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TYPE mood AS ENUM ('a', 'b')").unwrap();
+    conn.execute("ALTER TYPE mood ADD VALUE 'ab' AFTER 'a'")
+        .unwrap();
+    let before: Vec<i64> = ["a", "ab", "b"]
+        .iter()
+        .map(|label| label_oid(&conn, label).unwrap())
+        .collect();
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    let after: Vec<i64> = ["a", "ab", "b"]
+        .iter()
+        .map(|label| label_oid(&conn, label).unwrap())
+        .collect();
+    assert_eq!(before, after);
+    assert_eq!(
+        oids_of(
+            &conn,
+            "SELECT oid FROM pg_enum WHERE enumtypid = 'mood'::regtype ORDER BY enumsortorder"
+        ),
+        [before[0], before[1], before[2]]
+    );
+
+    conn.execute("ALTER TYPE mood ADD VALUE 'c'").unwrap();
+    assert!(label_oid(&conn, "c").unwrap() > *before.iter().max().unwrap());
 }

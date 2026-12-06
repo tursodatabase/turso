@@ -8,8 +8,6 @@
 
 use std::ops::Range;
 
-use turso_core::Value;
-
 use crate::Oid;
 
 /// A system catalog of PostgreSQL: its SQL and its built-in rows. The
@@ -29,8 +27,23 @@ pub trait CatalogTable: 'static {
     const CREATE_SQL: &'static str;
     /// The `CREATE INDEX` statements of the catalog, in SQLite syntax.
     const INDEX_SQL: &'static [&'static str];
+    /// The type of each column in PostgreSQL, as `postgres.bki` names it
+    /// (`name`, `oidvector`, `_oid` for `oid[]`), in the order of the
+    /// columns of `CREATE_SQL`. `CREATE_SQL` declares SQLite types, so this
+    /// is where the PostgreSQL type of a column is.
+    const COLUMN_TYPES: &'static [&'static str];
     /// The built-in rows of the catalog.
     const ROWS: &'static dyn BuiltinRows;
+}
+
+/// Where a built-in row writes its values, one call for each column in
+/// column order. The user of the crate chooses how a value is stored.
+pub trait RowSink {
+    fn null(&mut self);
+    fn integer(&mut self, value: i64);
+    fn real(&mut self, value: f64);
+    fn text(&mut self, value: &'static str);
+    fn text_owned(&mut self, value: String);
 }
 
 /// A catalog with its SQL and its built-in rows.
@@ -64,10 +77,10 @@ pub trait BuiltinRows: Send + Sync {
         self.len() == 0
     }
 
-    /// Writes the values of the row at `index`, in column order, to the end
-    /// of `out`. The caller gives an empty `out`. When the table has an
-    /// `INTEGER PRIMARY KEY` column, the value of that column is an integer.
-    fn row(&self, index: usize, out: &mut Vec<Value>);
+    /// Writes the values of the row at `index`, in column order, to `out`.
+    /// When the table has an `INTEGER PRIMARY KEY` column, the value of that
+    /// column is an integer.
+    fn row(&self, index: usize, out: &mut dyn RowSink);
 
     /// The position of the `INTEGER PRIMARY KEY` column in a row, or None
     /// when the table has no such column.

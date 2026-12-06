@@ -92,20 +92,13 @@ pub fn emit_query<'a>(
     plan: &'a mut SelectPlan,
     t_ctx: &mut TranslateCtx<'a>,
 ) -> Result<usize> {
+    if let Some(error) = plan.codegen_error.take() {
+        return Err(error);
+    }
     let after_main_loop_label = program.allocate_label();
     t_ctx.label_main_loop_end = Some(after_main_loop_label);
 
-    // Evaluate uncorrelated subqueries as early as possible, because even LIMIT can reference a subquery.
-    // This must happen before VALUES emission since VALUES expressions may contain scalar subqueries.
-    emit_non_from_clause_subqueries_for_eval_at(
-        program,
-        &t_ctx.resolver,
-        &mut plan.non_from_clause_subqueries,
-        &plan.join_order,
-        Some(&plan.table_references),
-        EvalAt::BeforeLoop,
-        |_| true,
-    )?;
+    emit_before_loop_subqueries(program, plan, t_ctx)?;
 
     // Handle VALUES clause - emit values after subqueries are prepared
     if !plan.values.is_empty() {
@@ -116,6 +109,28 @@ pub fn emit_query<'a>(
     emit_from_clause_subqueries(program, t_ctx, &mut plan.table_references, &plan.join_order)?;
 
     emit_query_loops(program, plan, t_ctx, after_main_loop_label)
+}
+
+/// Emits the subqueries that are evaluated before the loops of a query. This
+/// function is not inlined, so that its values are not in the frame of
+/// [emit_query] while the FROM clause subqueries are emitted.
+#[inline(never)]
+fn emit_before_loop_subqueries<'a>(
+    program: &mut ProgramBuilder,
+    plan: &'a mut SelectPlan,
+    t_ctx: &TranslateCtx<'a>,
+) -> Result<()> {
+    // Evaluate uncorrelated subqueries as early as possible, because even LIMIT can reference a subquery.
+    // This must happen before VALUES emission since VALUES expressions may contain scalar subqueries.
+    emit_non_from_clause_subqueries_for_eval_at(
+        program,
+        &t_ctx.resolver,
+        &mut plan.non_from_clause_subqueries,
+        &plan.join_order,
+        Some(&plan.table_references),
+        EvalAt::BeforeLoop,
+        |_| true,
+    )
 }
 
 /// Emits a query that has a VALUES clause.
@@ -624,8 +639,13 @@ pub(crate) fn emit_materialized_build_inputs(
         );
     }
 
-    for build_table_idx in build_inputs.keys() {
-        plan.table_references.joined_tables_mut()[*build_table_idx].clear_expression_index_usages();
+    // The main plan reads the build table and the other tables of a materialized
+    // join prefix from the ephemeral table, not through their access methods, so an
+    // index cursor of those access methods is not positioned on the current row.
+    for (build_table_idx, input) in build_inputs.iter() {
+        for table_idx in std::iter::once(*build_table_idx).chain(input.prefix_tables.iter()) {
+            plan.table_references.joined_tables_mut()[table_idx].clear_expression_index_usages();
+        }
     }
 
     // Drop any join-prefix tables already captured by key+payload materializations.
@@ -1099,6 +1119,7 @@ fn build_materialized_build_input_plan(
             },
             alias: None,
             implicit_column_name: None,
+            written_name: None,
             contains_aggregates: false,
             values_condition_type: None,
         }],
@@ -1113,6 +1134,7 @@ fn build_materialized_build_input_plan(
                     expr: expr.clone(),
                     alias: None,
                     implicit_column_name: None,
+                    written_name: None,
                     contains_aggregates: false,
                     values_condition_type: None,
                 });
@@ -1138,6 +1160,7 @@ fn build_materialized_build_input_plan(
                     expr,
                     alias: None,
                     implicit_column_name: None,
+                    written_name: None,
                     contains_aggregates: false,
                     values_condition_type: None,
                 });
@@ -1172,7 +1195,9 @@ fn build_materialized_build_input_plan(
             cursor_id,
             table,
             rowid_mode: match mode {
-                MaterializedBuildInputMode::RowidOnly => EphemeralRowidMode::FromResultColumns,
+                MaterializedBuildInputMode::RowidOnly => EphemeralRowidMode::FromResultColumns {
+                    skip_null_key: false,
+                },
                 MaterializedBuildInputMode::KeyPayload { .. } => EphemeralRowidMode::Auto,
             },
         },
@@ -1184,6 +1209,7 @@ fn build_materialized_build_input_plan(
         estimated_output_rows: None,
         estimated_cost: None,
         simple_aggregate: None,
+        codegen_error: None,
     };
 
     prune_join_order_for_materialized_inputs(&mut materialize_plan, materialized_build_inputs)?;

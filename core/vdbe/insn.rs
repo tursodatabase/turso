@@ -67,14 +67,14 @@ impl Subprogram {
 
 /// Flags provided to comparison instructions (e.g. Eq, Ne) which determine behavior related to NULL values.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct CmpInsFlags(usize);
+pub struct CmpInsFlags(u8);
 
 impl CmpInsFlags {
-    const NULL_EQ: usize = 0x80;
-    const JUMP_IF_NULL: usize = 0x10;
-    const AFFINITY_MASK: usize = 0x47;
+    const NULL_EQ: u8 = 0x80;
+    const JUMP_IF_NULL: u8 = 0x10;
+    const AFFINITY_MASK: u8 = 0x47;
 
-    fn has(&self, flag: usize) -> bool {
+    fn has(&self, flag: u8) -> bool {
         (self.0 & flag) != 0
     }
 
@@ -97,13 +97,13 @@ impl CmpInsFlags {
     }
 
     pub fn with_affinity(mut self, affinity: Affinity) -> Self {
-        let aff_code = affinity.as_char_code() as usize;
+        let aff_code = affinity.as_char_code();
         self.0 = (self.0 & !Self::AFFINITY_MASK) | aff_code;
         self
     }
 
     pub fn get_affinity(&self) -> Affinity {
-        let aff_code = (self.0 & Self::AFFINITY_MASK) as u8;
+        let aff_code = self.0 & Self::AFFINITY_MASK;
         Affinity::from_char_code(aff_code)
     }
 }
@@ -162,7 +162,7 @@ impl InsertFlags {
     pub const UPDATE_ROWID_CHANGE: u8 = 0x01; // Flag indicating this is part of an UPDATE statement where the row's rowid is changed
     pub const REQUIRE_SEEK: u8 = 0x02; // Flag indicating that a seek is required to insert the row
     pub const EPHEMERAL_TABLE_INSERT: u8 = 0x04; // Flag indicating that this is an insert into an ephemeral table
-    pub const SKIP_LAST_ROWID: u8 = 0x08; // Flag indicating that last_insert_rowid() must not be updated
+    pub const SET_LAST_ROWID: u8 = 0x08; // Flag indicating that this insert sets last_insert_rowid(). As in SQLite, only INSERT sets it
     pub const SKIP_STATEMENT_CHANGE_COUNT: u8 = 0x10; // Flag indicating that changes() must not count this insert
     pub const SKIP_ALL_CHANGE_COUNTS: u8 = 0x20; // Flag indicating that neither changes() nor total_changes() must count this insert
 
@@ -189,8 +189,8 @@ impl InsertFlags {
         self
     }
 
-    pub fn skip_last_rowid(mut self) -> Self {
-        self.0 |= InsertFlags::SKIP_LAST_ROWID;
+    pub fn set_last_rowid(mut self) -> Self {
+        self.0 |= InsertFlags::SET_LAST_ROWID;
         self
     }
 
@@ -203,6 +203,14 @@ impl InsertFlags {
         self.0 |= InsertFlags::SKIP_ALL_CHANGE_COUNTS;
         self
     }
+}
+
+/// The text of a CREATE TYPE statement: known when the statement is compiled,
+/// or built by the program into a register.
+#[derive(Clone, Debug)]
+pub enum TypeText {
+    Literal(String),
+    Register(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -276,6 +284,27 @@ impl From<BitSet> for NullMatchingMask {
     fn from(mask: BitSet) -> Self {
         Self((!mask.is_empty()).then(|| Box::new(mask)))
     }
+}
+
+/// Data for RenameTable instruction (boxed to keep Insn small).
+#[derive(Debug, Clone)]
+pub struct RenameTableData {
+    pub db: usize,
+    pub namespace: NamespaceId,
+    pub from: String,
+    pub to: String,
+}
+
+/// Data for SequenceComputeNext instruction (boxed to keep Insn small).
+#[derive(Debug, Clone)]
+pub struct SequenceComputeNextData {
+    pub db: usize,
+    pub namespace: NamespaceId,
+    pub seq_name: String,
+    pub in_value_reg: usize,
+    pub in_is_called_reg: usize,
+    pub was_empty_reg: usize,
+    pub out_value_reg: usize,
 }
 
 /// Data for AddColumn instruction (boxed to keep Insn small).
@@ -506,8 +535,8 @@ impl ConstraintInfo {
         Self {
             kind,
             constraint_name: index.constraint_name.clone(),
-            index_name: Some(index.name.clone()),
-            table_name: table.name.clone(),
+            index_name: Some(index.name.as_str().to_string()),
+            table_name: table.name.to_ascii_lowercase(),
             column_names: index.columns.iter().map(|col| col.name.clone()).collect(),
             violation_regs: regs,
             row_col_names: vec![],
@@ -993,9 +1022,14 @@ pub enum Insn {
         target_pc: BranchOffset,
     },
 
-    /// Jump if the register is NULL or has type `value_type`.
+    /// Jump if the value is NULL or has type `value_type`. The value is the
+    /// one in `reg`, except when `column` names a cursor and a record column
+    /// that the cursor's current row stores: then the serial type in the
+    /// record header gives the type, as in SQLite's OP_IsType. A NaN REAL
+    /// reads into a register as NULL, so only the header shows it is a REAL.
     IsType {
         reg: usize,
+        column: Option<(CursorID, usize)>,
         target_pc: BranchOffset,
         value_type: crate::types::ValueType,
     },
@@ -1019,7 +1053,7 @@ pub enum Insn {
 
     /// Replaces the value in `reg` with what `function` gives for it and for
     /// the `param_count` values that start at `params_reg`. NULL is left as it
-    /// is. `function` is the ENCODE, COERCE or DECODE of a type that is written
+    /// is. `function` is the ENCODE or COERCE of a type that is written
     /// in Rust, and `description` names the type and the conversion.
     TypeConversion {
         function: crate::types::ConversionFn,
@@ -1042,6 +1076,14 @@ pub enum Insn {
     /// Input: reg = record-format BLOB. Output: reg = PG array text like '{1,2,3}'.
     ArrayDecode {
         reg: usize,
+        /// Writes each element, when the type of the elements has an OUTPUT.
+        element_output: Option<crate::types::TextOutput>,
+    },
+
+    /// Replace a non-NULL value with its text written by the OUTPUT of its type.
+    ValueOutput {
+        reg: usize,
+        output: crate::types::TextOutput,
     },
 
     /// Access element at index from a record-format array BLOB.
@@ -1050,6 +1092,8 @@ pub enum Insn {
         array_reg: usize,
         index_reg: usize,
         dest: usize,
+        /// The subscripts of the type of the operand, when it is a text of a type that has them.
+        subscript: Option<crate::types::Subscript>,
     },
 
     /// Get the number of elements in a record-format array BLOB.
@@ -1171,15 +1215,6 @@ pub enum Insn {
         dest: usize,
     },
 
-    /// Extract a subslice of elements from a record-format array BLOB.
-    /// Creates a new array blob from elements[start..end].
-    ArraySlice {
-        array_reg: usize,
-        start_reg: usize,
-        end_reg: usize,
-        dest: usize,
-    },
-
     // Make a record and write it to destination register.
     MakeRecord {
         start_reg: u32, // P1
@@ -1198,7 +1233,7 @@ pub enum Insn {
         on_error: Option<ResolveType>,
         /// If set, read the error description from this register instead of
         /// the static `description` field (used by RAISE with expression messages).
-        description_reg: Option<usize>,
+        description_reg: Option<u32>,
     },
 
     /// Halt the program if P3 is null.
@@ -1252,10 +1287,11 @@ pub enum Insn {
     /// subprogram, so subprograms can be reentrant and recursive. The Param opcode
     /// is used by subprograms to access content in registers of the calling bytecode program."
     Program {
-        /// Parent register indices for each parameter the subprogram reads.
-        /// At runtime, values are copied from these parent registers into
-        /// the child statement's parameters via bind_at.
-        param_registers: Vec<usize>,
+        /// For each parameter of the subprogram, the parent register that
+        /// holds its value. The parent lends its registers to the subprogram
+        /// for each step, and the [Insn::Param] opcodes of the subprogram
+        /// read its parameters there.
+        param_registers: Arc<[usize]>,
         program: Subprogram,
         /// Jump target when RAISE(IGNORE) fires in the subprogram.
         /// Points to the "skip this row" address in the parent program.
@@ -1457,6 +1493,7 @@ pub enum Insn {
     AggFinal {
         register: usize,
         func: AccumulatorFunc,
+        collation: Option<CollationSeq>,
     },
 
     /// Similar to AggFinal, but instead of writing the result back into the
@@ -1466,26 +1503,7 @@ pub enum Insn {
         acc_reg: usize,
         dest_reg: usize,
         func: AccumulatorFunc,
-    },
-
-    /// Materialize an aggregate accumulator register from its persisted state
-    /// payload, read from `agg_payload_width(func)` registers starting at
-    /// `payload_start_reg`. The counterpart of AggContextStore; used by
-    /// materialized view maintenance to resume a group's aggregate state from
-    /// the view's state table.
-    AggContextLoad {
-        acc_reg: usize,
-        payload_start_reg: usize,
-        func: AccumulatorFunc,
-    },
-
-    /// Persist an aggregate accumulator's state payload into
-    /// `agg_payload_width(func)` registers starting at `payload_start_reg`,
-    /// for storage in a materialized view's state table.
-    AggContextStore {
-        acc_reg: usize,
-        payload_start_reg: usize,
-        func: AccumulatorFunc,
+        collation: Option<CollationSeq>,
     },
 
     /// Add `arg_reg`'s row, `weight_reg` times, to a materialized view's
@@ -1573,8 +1591,8 @@ pub enum Insn {
     /// Function
     Function {
         constant_mask: i32, // P1
-        start_reg: usize,   // P2, start of argument registers
-        dest: usize,        // P3
+        start_reg: u32,     // P2, start of argument registers
+        dest: u32,          // P3
         func: FuncCtx,      // P4
     },
 
@@ -1919,13 +1937,7 @@ pub enum Insn {
     /// the backing table is empty, the next value is `start_value`. Returns
     /// `LimboError::SequenceExhausted` on overflow when `cycle` is false.
     SequenceComputeNext {
-        db: usize,
-        namespace: NamespaceId,
-        seq_name: String,
-        in_value_reg: usize,
-        in_is_called_reg: usize,
-        was_empty_reg: usize,
-        out_value_reg: usize,
+        data: Box<SequenceComputeNextData>,
     },
     /// Record this connection's currval for the sequence `seq_name` of
     /// database `db` after a successful nextval/setval. Pure synchronous
@@ -1965,7 +1977,7 @@ pub enum Insn {
         /// The database within which this type needs to be added
         db: usize,
         /// The full CREATE TYPE SQL string
-        sql: String,
+        sql: TypeText,
     },
     /// Make the change `apply` to the dialect's state in the in-memory
     /// schema of database `db`, after the statement wrote the same change to
@@ -2039,6 +2051,15 @@ pub enum Insn {
 
     /// Get parameter variable.
     Variable {
+        index: NonZero<usize>,
+        dest: usize,
+    },
+    /// Copy into register `dest` the value of parameter `index` of a
+    /// subprogram: the register of its caller at position `index` of the
+    /// `param_registers` of the calling [Insn::Program]. A trigger reads its
+    /// NEW and OLD columns with this opcode, and a foreign key action reads
+    /// the keys of the parent row.
+    Param {
         index: NonZero<usize>,
         dest: usize,
     },
@@ -2195,10 +2216,7 @@ pub enum Insn {
         data: Box<IntegrityCkData>,
     },
     RenameTable {
-        db: usize,
-        namespace: NamespaceId,
-        from: String,
-        to: String,
+        data: Box<RenameTableData>,
     },
     DropColumn {
         db: usize,
@@ -2525,6 +2543,7 @@ impl InsnVariants {
             InsnVariants::TypeConversion => execute::op_type_conversion,
             InsnVariants::ArrayEncode => execute::op_array_encode,
             InsnVariants::ArrayDecode => execute::op_array_decode,
+            InsnVariants::ValueOutput => execute::op_value_output,
             InsnVariants::ArrayElement => execute::op_array_element,
             InsnVariants::ArrayLength => execute::op_array_length,
             InsnVariants::ArrayLowerBound => execute::op_array_lower_bound,
@@ -2539,7 +2558,6 @@ impl InsnVariants {
             InsnVariants::BlobLen => execute::op_blob_len,
             InsnVariants::ArrayConcat => execute::op_array_concat,
             InsnVariants::ArraySetElement => execute::op_array_set_element,
-            InsnVariants::ArraySlice => execute::op_array_slice,
             InsnVariants::MakeRecord => execute::op_make_record,
             InsnVariants::ResultRow => execute::op_result_row,
             InsnVariants::Next => execute::op_next,
@@ -2580,8 +2598,6 @@ impl InsnVariants {
             InsnVariants::AggStep => execute::op_agg_step,
             InsnVariants::AggInverse => execute::op_agg_inverse,
             InsnVariants::AggFinal | InsnVariants::AggValue => execute::op_agg_final,
-            InsnVariants::AggContextLoad => execute::op_agg_context_load,
-            InsnVariants::AggContextStore => execute::op_agg_context_store,
             InsnVariants::IvmSumStep => execute::op_ivm_sum_step,
             InsnVariants::IvmSumFinalize => execute::op_ivm_sum_finalize,
             InsnVariants::SorterOpen => execute::op_sorter_open,
@@ -2613,9 +2629,9 @@ impl InsnVariants {
             InsnVariants::OpenWrite => execute::op_open_write,
             InsnVariants::Copy => execute::op_copy,
             InsnVariants::CreateBtree => execute::op_create_btree,
-            InsnVariants::IndexMethodCreate => execute::op_index_method_create,
-            InsnVariants::IndexMethodDestroy => execute::op_index_method_destroy,
-            InsnVariants::IndexMethodOptimize => execute::op_index_method_optimize,
+            InsnVariants::IndexMethodCreate => execute::op_index_method_run,
+            InsnVariants::IndexMethodDestroy => execute::op_index_method_run,
+            InsnVariants::IndexMethodOptimize => execute::op_index_method_run,
             InsnVariants::IndexMethodQuery => execute::op_index_method_query,
             InsnVariants::ClearBtree => execute::op_clear_btree,
             InsnVariants::Destroy => execute::op_destroy,
@@ -2644,6 +2660,7 @@ impl InsnVariants {
             InsnVariants::ShiftLeft => execute::op_shift_left,
             InsnVariants::AddImm => execute::op_add_imm,
             InsnVariants::Variable => execute::op_variable,
+            InsnVariants::Param => execute::op_param,
             InsnVariants::ZeroOrNull => execute::op_zero_or_null,
             InsnVariants::Not => execute::op_not,
             InsnVariants::IsTrue => execute::op_is_true,
@@ -2713,17 +2730,22 @@ impl Insn {
             | Insn::Lt { collation, .. }
             | Insn::Le { collation, .. }
             | Insn::Gt { collation, .. }
-            | Insn::Ge { collation, .. } => vec![*collation],
-            Insn::Compare { key_info, .. } => key_info.iter().map(|key| key.collation).collect(),
+            | Insn::Ge { collation, .. } => vec![collation.clone()],
+            Insn::Compare { key_info, .. } => {
+                key_info.iter().map(|key| key.collation.clone()).collect()
+            }
             Insn::SorterOpen { data } => data
                 .order_collations_nulls
                 .iter()
-                .map(|(_, collation, _)| *collation)
+                .map(|(_, collation, _)| collation.clone())
                 .collect(),
-            Insn::AggStep { data } => vec![data.collation],
+            Insn::AggStep { data } => vec![data.collation.clone()],
+            Insn::AggFinal { collation, .. } | Insn::AggValue { collation, .. } => {
+                collation.iter().cloned().collect()
+            }
             Insn::HashBuild { data } => data.collations.clone(),
             Insn::HashDistinct { data } => data.collations.clone(),
-            Insn::Function { func, .. } => vec![func.collation],
+            Insn::Function { func, .. } => vec![func.collation.clone()],
             _ => Vec::new(),
         }
     }
@@ -2851,9 +2873,20 @@ mod tests {
         // variant past the current largest one silently degrades every query;
         // grow this bound only deliberately.
         assert!(
-            std::mem::size_of::<super::Insn>() <= 96,
+            std::mem::size_of::<super::Insn>() <= 64,
             "Insn grew to {} bytes",
             std::mem::size_of::<super::Insn>()
+        );
+    }
+
+    #[test]
+    fn test_register_size_does_not_grow() {
+        // Every statement allocates a contiguous slice of Registers; keeping
+        // rare variants boxed keeps the register file dense in L1 cache.
+        assert!(
+            std::mem::size_of::<crate::vdbe::Register>() <= 40,
+            "Register grew to {} bytes",
+            std::mem::size_of::<crate::vdbe::Register>()
         );
     }
 }

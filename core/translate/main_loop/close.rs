@@ -367,7 +367,7 @@ fn emit_unmatched_right_rows(
     for index in unmatched_indexes {
         if unmatched_index_cursors
             .iter()
-            .any(|(other_index, _)| other_index.name == index.name)
+            .any(|(other_index, _)| other_index.name.eq_ignore_ascii_case(index.name.as_str()))
         {
             continue;
         }
@@ -381,7 +381,7 @@ fn emit_unmatched_right_rows(
     let index_cursor_id = unmatched_rows_operation.index().map(|index| {
         unmatched_index_cursors
             .iter()
-            .find(|(candidate, _)| candidate.name == index.name)
+            .find(|(candidate, _)| candidate.name.eq_ignore_ascii_case(index.name.as_str()))
             .map(|(_, cursor_id)| *cursor_id)
             .expect("the unmatched-right index must have a cursor")
     });
@@ -812,6 +812,7 @@ fn assign_new_subquery_output(
                 SubqueryType::RowValue {
                     result_reg_start,
                     num_regs: *num_regs,
+                    column: 0,
                     row_count_reg,
                 },
                 QueryDestination::RowValueSubqueryResult {
@@ -882,6 +883,10 @@ fn replace_subquery_output(
             } = expr
             {
                 if *expr_subquery_id == subquery_id {
+                    turso_assert!(
+                        !matches!(query_type, SubqueryType::RowValue { column: 1.., .. }),
+                        "a SELECT holds no row value split into its columns"
+                    );
                     *query_type = new_query_type.clone();
                     found = true;
                 }
@@ -1085,7 +1090,7 @@ pub(super) fn emit_autoindex(
     });
     program.preassign_label_to_next_insn(label_ephemeral_build_loop_start);
     let label_ephemeral_build_loop_next = program.allocate_label();
-    if let Some(filter) = &index.where_clause {
+    if let Some(filter) = &index.prefilter {
         let filter_passed = program.allocate_label();
         // The table's planned operation reads from the new index. While that
         // index is being built, expressions must read the source cursor.
@@ -1147,7 +1152,7 @@ pub(super) fn emit_autoindex(
         start_reg: to_u32(ephemeral_cols_start_reg),
         count: to_u32(num_regs_to_reserve),
         dest_reg: to_u32(record_reg),
-        index_name: Some(index.name.clone()),
+        index_name: Some(index.name.as_str().to_string()),
         affinity_str: affinity_str.map(|s| (**s).clone()),
     });
     // Skip bloom filter for non-binary collations since it uses binary hashing.

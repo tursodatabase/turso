@@ -197,6 +197,13 @@ impl From<&LimboError> for ErrorReport {
             report.detail = Some(refusal.dependents.join("\n"));
             report.hint = Some(DROP_CASCADE_HINT.into());
         }
+        if let LimboError::InvalidEnumLabel(invalid) = error {
+            report.message = format!(
+                "invalid input value for enum {}: \"{}\"",
+                turso_pg_parser::quote_identifier(&invalid.type_name),
+                invalid.label
+            );
+        }
         if let LimboError::PermissionDenied(denial) = error {
             report.message = permission_denied_message(denial);
             report.detail = permission_denied_detail(denial);
@@ -331,11 +338,16 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::Constraint(_) => SQLSTATE_INTEGRITY_CONSTRAINT_VIOLATION,
         LimboError::LexerError(_) => SQLSTATE_SYNTAX_ERROR,
         LimboError::ParseError(msg) => parse_error_sqlstate(msg),
+        LimboError::UndefinedColumn(_) => SQLSTATE_UNDEFINED_COLUMN,
         LimboError::SqlError(msg) => sql_error_sqlstate(msg),
         LimboError::PlanningError(_) => SQLSTATE_SYNTAX_OR_ACCESS_VIOLATION,
         LimboError::DivisionByZero => SQLSTATE_DIVISION_BY_ZERO,
-        LimboError::InvalidTextRepresentation(_) => SQLSTATE_INVALID_TEXT_REPRESENTATION,
-        LimboError::IntegerOverflow => SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+        LimboError::InvalidTextRepresentation(_) | LimboError::InvalidEnumLabel(_) => {
+            SQLSTATE_INVALID_TEXT_REPRESENTATION
+        }
+        LimboError::IntegerOverflow | LimboError::NumberOutOfRange(_) => {
+            SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE
+        }
         LimboError::TooBig => SQLSTATE_STRING_DATA_RIGHT_TRUNCATION,
         LimboError::ArrayBoundTooLarge { .. } => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
         LimboError::InvalidDate(_)
@@ -348,9 +360,9 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
             SQLSTATE_INVALID_TEXT_REPRESENTATION
         }
         LimboError::NullValue => SQLSTATE_NULL_VALUE_NOT_ALLOWED,
-        LimboError::InvalidColumnType | LimboError::InvalidBlobSize(_) => {
-            SQLSTATE_DATATYPE_MISMATCH
-        }
+        LimboError::InvalidColumnType
+        | LimboError::InvalidBlobSize(_)
+        | LimboError::DatatypeMismatch => SQLSTATE_DATATYPE_MISMATCH,
         LimboError::SequenceExhausted { .. } => SQLSTATE_SEQUENCE_LIMIT_EXCEEDED,
         LimboError::TxError(msg) => tx_error_sqlstate(msg),
         LimboError::NoActiveTransaction { .. } => SQLSTATE_NO_ACTIVE_SQL_TRANSACTION,
@@ -375,6 +387,10 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::Dialect(error) => error.code,
         LimboError::PermissionDenied(_) => SQLSTATE_INSUFFICIENT_PRIVILEGE,
         LimboError::DependentObjects(_) => SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
+        LimboError::UndefinedObject { .. } => SQLSTATE_UNDEFINED_OBJECT,
+        LimboError::WrongObjectType(_) | LimboError::InvalidFunctionType { .. } => {
+            SQLSTATE_WRONG_OBJECT_TYPE
+        }
         _ => SQLSTATE_INTERNAL_ERROR,
     }
 }
@@ -388,8 +404,22 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
 /// example a table named "no such table". A role is not a relation, so a
 /// duplicate role has its own SQLSTATE.
 fn parse_error_sqlstate(msg: &str) -> &'static str {
-    if (msg.starts_with("cannot drop column") && msg.contains(": referenced in VIEW "))
+    if msg.starts_with("enum label \"") && msg.ends_with("\" already exists") {
+        SQLSTATE_DUPLICATE_OBJECT
+    } else if msg.starts_with('"') && msg.ends_with("\" is not an existing enum label") {
+        SQLSTATE_INVALID_PARAMETER_VALUE
+    } else if msg.starts_with("type ") && msg.ends_with(" is not an enum") {
+        SQLSTATE_WRONG_OBJECT_TYPE
+    } else if msg.starts_with("no such type: ") {
+        SQLSTATE_UNDEFINED_OBJECT
+    } else if msg.starts_with("cannot rename value ")
+        || msg.starts_with("cannot index an expression of enum type ")
+        || msg.contains(" cannot be a key: the elements of an array of an enum type")
+    {
+        SQLSTATE_FEATURE_NOT_SUPPORTED
+    } else if (msg.starts_with("cannot drop column") && msg.contains(": referenced in VIEW "))
         || msg.starts_with("cannot drop type")
+        || msg.starts_with("cannot drop built-in type: ")
         || (msg.starts_with("cannot change column \"") && msg.contains("\" because policy \""))
         || (msg.starts_with("error in table ")
             && msg.contains(" after drop column: no such column"))
@@ -418,9 +448,13 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         || msg.starts_with("no such view")
         || msg.contains("table not found")
         || msg.starts_with("no such object")
+        || (msg.starts_with("table ") && msg.contains(" is not in FROM clause"))
     {
         SQLSTATE_UNDEFINED_TABLE
-    } else if msg.contains("no such column") || msg.contains("column not found") {
+    } else if msg.contains("no such column")
+        || msg.contains("column not found")
+        || msg.starts_with("cannot join using column ")
+    {
         SQLSTATE_UNDEFINED_COLUMN
     } else if msg.contains("no such function") || msg.contains("no such window") {
         SQLSTATE_UNDEFINED_FUNCTION
@@ -546,11 +580,7 @@ fn sql_error_sqlstate(msg: &str) -> &'static str {
 /// The SQLSTATE of a RAISE. The translator and the types of the engine check
 /// values with RAISE, and PostgreSQL gives these checks their own SQLSTATE.
 fn raise_sqlstate(msg: &str) -> &'static str {
-    if msg.starts_with("invalid input value for enum ") {
-        SQLSTATE_INVALID_TEXT_REPRESENTATION
-    } else if msg == "value too long for varchar" {
-        SQLSTATE_STRING_DATA_RIGHT_TRUNCATION
-    } else if msg.starts_with("cannot call ") || msg.ends_with(" must be an array of objects") {
+    if msg.starts_with("cannot call ") || msg.ends_with(" must be an array of objects") {
         SQLSTATE_INVALID_PARAMETER_VALUE
     } else {
         SQLSTATE_RAISE_EXCEPTION
@@ -693,6 +723,14 @@ mod tests {
                 SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
             ),
             (
+                LimboError::NumberOutOfRange("x".to_string()),
+                SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+            ),
+            (
+                LimboError::UndefinedColumn("c".to_string()),
+                SQLSTATE_UNDEFINED_COLUMN,
+            ),
+            (
                 LimboError::ForeignKeyConstraint("fk".to_string()),
                 SQLSTATE_FK_VIOLATION,
             ),
@@ -714,7 +752,15 @@ mod tests {
         for (msg, code) in [
             ("no such table: t", SQLSTATE_UNDEFINED_TABLE),
             ("no such view: v", SQLSTATE_UNDEFINED_TABLE),
+            (
+                "table t is not in FROM clause — cross-database column references require the table to be explicitly joined",
+                SQLSTATE_UNDEFINED_TABLE,
+            ),
             ("no such column: c", SQLSTATE_UNDEFINED_COLUMN),
+            (
+                "cannot join using column c - column not present in both tables",
+                SQLSTATE_UNDEFINED_COLUMN,
+            ),
             ("no such function: f", SQLSTATE_UNDEFINED_FUNCTION),
             ("no such type: t", SQLSTATE_UNDEFINED_OBJECT),
             ("no such domain: d", SQLSTATE_UNDEFINED_OBJECT),

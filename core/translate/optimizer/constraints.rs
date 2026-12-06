@@ -4,14 +4,17 @@ use crate::ast::{self, SortOrder, TableInternalId};
 use crate::translate::expr::comparison_affinity;
 use crate::translate::expr_context::{ExprContext, ExprProperties, TableMetadata};
 use crate::{
+    function::{Func, ScalarFunc},
+    numeric::Numeric,
     schema::{Column, Index, IndexColumn, Schema, Table},
     translate::{
         collate::{comparison_collation, in_list_collation, CollationSeq},
         expr::{
-            as_binary_components, get_expr_affinity, truth_test_rhs, unwrap_parens, walk_expr_mut,
-            WalkControl,
+            as_binary_components, bound_to_table,
+            expr_contains_function_that_changes_within_statement, get_expr_affinity,
+            truth_test_rhs, unwrap_parens, walk_expr_mut, WalkControl,
         },
-        expression_index::normalize_expr_for_index_matching,
+        expression_index::index_expression_position,
         plan::{
             is_non_null_literal, JoinInfo, JoinOrderMember, JoinOrigin, JoinedTable,
             NonFromClauseSubquery, Plan, QueryDestination, SubqueryState, TableReferences,
@@ -19,11 +22,12 @@ use crate::{
         },
         planner::{
             break_predicate_at_and_boundaries, rewrite_between_exprs, table_mask_from_expr,
-            TableMask, ROWID_STRS,
+            TableMask,
         },
         Resolver,
     },
-    util::exprs_are_equivalent,
+    types::Value,
+    util::{exprs_are_equivalent, parse_numeric_literal},
     vdbe::affinity::Affinity,
     Result,
 };
@@ -115,6 +119,11 @@ pub struct Constraint {
     /// of `x = y`. None for terms that are not collating comparisons (LIKE,
     /// MATCH and other virtual-table operators).
     pub collation: Option<CollationSeq>,
+    /// Whether the constraining expression calls a function, such as `random()`,
+    /// that can return a different value each time it runs within one statement.
+    /// A term the loop evaluates for each row then compares the column with a
+    /// different value in each row.
+    pub constraining_expr_changes_within_statement: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -240,6 +249,7 @@ impl Constraint {
             unreachable!("constraint table_col_pos {pos} out of bounds for {columns:?}")
         });
         self.collation
+            .clone()
             .is_none_or(|collation| collation == col.collation())
             && self.satisfies_index_affinity(col.comparison_affinity())
     }
@@ -249,6 +259,7 @@ impl Constraint {
     /// compares with (SQLite's `azColl` check in `whereScanNext`).
     pub fn index_column_can_serve(&self, index_column: &IndexColumn) -> bool {
         self.collation
+            .clone()
             .is_none_or(|collation| collation == index_column.collation)
     }
 }
@@ -400,10 +411,9 @@ fn estimate_selectivity(
     is_rowid: bool,
 ) -> f64 {
     // Get ANALYZE stats for this table if available
-    let table_stats = schema.analyze_stats.table_stats(
-        table_reference.namespace.id,
-        table_reference.table.get_name(),
-    );
+    let table_stats = schema
+        .analyze_stats
+        .table_stats(table_reference.namespace.id, table_reference.table.name());
     let row_count = table_stats.and_then(|s| s.row_count).unwrap_or(0);
 
     match op {
@@ -436,7 +446,7 @@ fn estimate_selectivity(
                     return selectivity_when_unique;
                 }
                 if let Some(stats) = table_stats {
-                    if let Some(idx_stat) = stats.index_stats.get(&index.name) {
+                    if let Some(idx_stat) = stats.index_stat(index.name.as_str()) {
                         if let (Some(total), Some(&avg_rows)) = (
                             idx_stat.total_rows,
                             idx_stat.avg_rows_per_distinct_prefix.first(),
@@ -510,10 +520,9 @@ fn selectivity_index_for_column<'a>(
     available_indexes: &'a AvailableIndexes,
     column_pos: usize,
 ) -> Option<&'a Index> {
-    let table_stats = schema.analyze_stats.table_stats(
-        table_reference.namespace.id,
-        table_reference.table.get_name(),
-    );
+    let table_stats = schema
+        .analyze_stats
+        .table_stats(table_reference.namespace.id, table_reference.table.name());
     available_indexes
         .btree_indexes_for_column(table_reference.internal_id, column_pos)
         .find(|index| {
@@ -524,8 +533,7 @@ fn selectivity_index_for_column<'a>(
                 return true;
             };
             table_stats
-                .index_stats
-                .get(&index.name)
+                .index_stat(index.name.as_str())
                 .is_some_and(|idx_stat| {
                     matches!(
                         (
@@ -905,219 +913,101 @@ pub fn table_constraints_from_where_clause(
             // on the opposite side of the constrained column.
             let null_matching =
                 |constraining_expr: &ast::Expr| is_op && !is_non_null_literal(constraining_expr);
-            // If either the LHS or RHS of the constraint is a column from the table, add the constraint.
-            match lhs {
-                ast::Expr::Column { table, column, .. } => {
-                    if *table == table_reference.internal_id {
-                        let table_column = &table_reference.table.columns()[*column];
-                        cs.constraints.push(Constraint {
-                            where_clause_pos: (i, BinaryExprSide::Rhs),
-                            operator,
-                            table_col_pos: Some(*column),
-                            expr: None,
-                            constraining_expr: None,
-                            lhs_mask: table_mask_from_expr(rhs, table_references, subqueries)?,
-                            selectivity: estimate_constraint_selectivity(
-                                schema,
-                                table_reference,
-                                Some(table_column),
-                                operator,
-                                null_matching(rhs),
-                                index_for_column(*column),
-                                params,
-                                false,
-                            ),
-                            usable: true,
-                            outer_join_compatible,
-                            is_rowid: false,
-                            comparison_affinity: cmp_aff,
-                            null_matching: null_matching(rhs),
-                            collation: cmp_collation,
-                        });
+            let changes_within_statement = |constraining_expr: &ast::Expr| {
+                expr_contains_function_that_changes_within_statement(constraining_expr, resolver)
+            };
+            // A side of the term that is a column of the table, its rowid, or
+            // an expression of only this table is constrained by the other
+            // side. When the constrained side is the RHS, the operator is
+            // reversed: `5 > t.b` constrains `t.b < 5`.
+            for (constrained, constraining, side, constraint_operator) in [
+                (lhs, rhs, BinaryExprSide::Rhs, operator),
+                (rhs, lhs, BinaryExprSide::Lhs, opposite_cmp_op(operator)),
+            ] {
+                let (table_col_pos, expr, is_rowid, table_column, index) = match constrained {
+                    ast::Expr::Column {
+                        table,
+                        column,
+                        database: _database,
+                        is_rowid_alias: _is_rowid_alias,
+                    } => {
+                        if *table != table_reference.internal_id {
+                            continue;
+                        }
+                        (
+                            Some(*column),
+                            None,
+                            false,
+                            Some(&table_reference.table.columns()[*column]),
+                            index_for_column(*column),
+                        )
                     }
-                }
-                ast::Expr::RowId { table, .. } => {
-                    if *table == table_reference.internal_id {
-                        let (col, col_pos) = if let Some(alias) = rowid_alias_column {
-                            (Some(&table_reference.table.columns()[alias]), Some(alias))
-                        } else {
-                            (None, None)
-                        };
-                        cs.constraints.push(Constraint {
-                            where_clause_pos: (i, BinaryExprSide::Rhs),
-                            operator,
-                            table_col_pos: col_pos,
-                            expr: None,
-                            constraining_expr: None,
-                            lhs_mask: table_mask_from_expr(rhs, table_references, subqueries)?,
-                            selectivity: estimate_constraint_selectivity(
-                                schema,
-                                table_reference,
-                                col,
-                                operator,
-                                null_matching(rhs),
-                                None,
-                                params,
-                                true,
-                            ),
-                            usable: true,
-                            outer_join_compatible,
-                            is_rowid: true,
-                            comparison_affinity: cmp_aff,
-                            null_matching: null_matching(rhs),
-                            collation: cmp_collation,
-                        });
+                    ast::Expr::RowId {
+                        table,
+                        database: _database,
+                    } => {
+                        if *table != table_reference.internal_id {
+                            continue;
+                        }
+                        let table_column =
+                            rowid_alias_column.map(|alias| &table_reference.table.columns()[alias]);
+                        (rowid_alias_column, None, true, table_column, None)
                     }
-                }
-                _ if expression_matches_table(
-                    lhs,
-                    table_reference,
-                    table_references,
-                    subqueries,
-                ) =>
-                {
-                    let selectivity = estimate_constraint_selectivity(
-                        schema,
+                    _ if expression_matches_table(
+                        constrained,
                         table_reference,
-                        None,
-                        operator,
-                        null_matching(rhs),
-                        None,
-                        params,
-                        false,
-                    );
+                        table_references,
+                        subqueries,
+                    ) =>
+                    {
+                        (None, Some(constrained.clone()), false, None, None)
+                    }
+                    _ => continue,
+                };
+                let lhs_mask = table_mask_from_expr(constraining, table_references, subqueries)?;
+                let selectivity = estimate_constraint_selectivity(
+                    schema,
+                    table_reference,
+                    table_column,
+                    operator,
+                    null_matching(constraining),
+                    index,
+                    params,
+                    is_rowid,
+                );
+                if expr.is_some() {
+                    let matching_side = match side {
+                        BinaryExprSide::Rhs => "lhs",
+                        BinaryExprSide::Lhs => "rhs",
+                    };
                     tracing::debug!(
-                        table = table_reference.table.get_name(),
+                        table = table_reference.table.name(),
                         where_clause_pos = i,
                         operator = ?operator,
-                        lhs_mask = ?table_mask_from_expr(rhs, table_references, subqueries)?,
+                        lhs_mask = ?lhs_mask,
                         selectivity,
-                        "expr constraint (lhs matches table)"
+                        "expr constraint ({matching_side} matches table)"
                     );
-                    cs.constraints.push(Constraint {
-                        where_clause_pos: (i, BinaryExprSide::Rhs),
-                        operator,
-                        table_col_pos: None,
-                        expr: Some(lhs.clone()),
-                        constraining_expr: None,
-                        lhs_mask: table_mask_from_expr(rhs, table_references, subqueries)?,
-                        selectivity,
-                        usable: true,
-                        outer_join_compatible,
-                        is_rowid: false,
-                        comparison_affinity: cmp_aff,
-                        null_matching: null_matching(rhs),
-                        collation: cmp_collation,
-                    });
                 }
-                _ => {}
-            };
-            match rhs {
-                ast::Expr::Column { table, column, .. } => {
-                    if *table == table_reference.internal_id {
-                        let table_column = &table_reference.table.columns()[*column];
-                        cs.constraints.push(Constraint {
-                            where_clause_pos: (i, BinaryExprSide::Lhs),
-                            operator: opposite_cmp_op(operator),
-                            table_col_pos: Some(*column),
-                            expr: None,
-                            constraining_expr: None,
-                            lhs_mask: table_mask_from_expr(lhs, table_references, subqueries)?,
-                            selectivity: estimate_constraint_selectivity(
-                                schema,
-                                table_reference,
-                                Some(table_column),
-                                operator,
-                                null_matching(lhs),
-                                index_for_column(*column),
-                                params,
-                                false,
-                            ),
-                            usable: true,
-                            outer_join_compatible,
-                            is_rowid: false,
-                            comparison_affinity: cmp_aff,
-                            null_matching: null_matching(lhs),
-                            collation: cmp_collation,
-                        });
-                    }
-                }
-                ast::Expr::RowId { table, .. } => {
-                    if *table == table_reference.internal_id {
-                        let (col, col_pos) = if let Some(alias) = rowid_alias_column {
-                            (Some(&table_reference.table.columns()[alias]), Some(alias))
-                        } else {
-                            (None, None)
-                        };
-                        cs.constraints.push(Constraint {
-                            where_clause_pos: (i, BinaryExprSide::Lhs),
-                            operator: opposite_cmp_op(operator),
-                            table_col_pos: col_pos,
-                            expr: None,
-                            constraining_expr: None,
-                            lhs_mask: table_mask_from_expr(lhs, table_references, subqueries)?,
-                            selectivity: estimate_constraint_selectivity(
-                                schema,
-                                table_reference,
-                                col,
-                                operator,
-                                null_matching(lhs),
-                                None,
-                                params,
-                                true,
-                            ),
-                            usable: true,
-                            outer_join_compatible,
-                            is_rowid: true,
-                            comparison_affinity: cmp_aff,
-                            null_matching: null_matching(lhs),
-                            collation: cmp_collation,
-                        });
-                    }
-                }
-                _ if expression_matches_table(
-                    rhs,
-                    table_reference,
-                    table_references,
-                    subqueries,
-                ) =>
-                {
-                    let selectivity = estimate_constraint_selectivity(
-                        schema,
-                        table_reference,
-                        None,
-                        operator,
-                        null_matching(lhs),
-                        None,
-                        params,
-                        false,
-                    );
-                    tracing::debug!(
-                        table = table_reference.table.get_name(),
-                        where_clause_pos = i,
-                        operator = ?operator,
-                        lhs_mask = ?table_mask_from_expr(lhs, table_references, subqueries)?,
-                        selectivity,
-                        "expr constraint (rhs matches table)"
-                    );
-                    cs.constraints.push(Constraint {
-                        where_clause_pos: (i, BinaryExprSide::Lhs),
-                        operator: opposite_cmp_op(operator),
-                        table_col_pos: None,
-                        expr: Some(rhs.clone()),
-                        constraining_expr: None,
-                        lhs_mask: table_mask_from_expr(lhs, table_references, subqueries)?,
-                        selectivity,
-                        usable: true,
-                        outer_join_compatible,
-                        is_rowid: false,
-                        comparison_affinity: cmp_aff,
-                        null_matching: null_matching(lhs),
-                        collation: cmp_collation,
-                    });
-                }
-                _ => {}
-            };
+                cs.constraints.push(Constraint {
+                    where_clause_pos: (i, side),
+                    operator: constraint_operator,
+                    table_col_pos,
+                    expr,
+                    constraining_expr: None,
+                    lhs_mask,
+                    selectivity,
+                    usable: true,
+                    outer_join_compatible,
+                    is_rowid,
+                    comparison_affinity: cmp_aff,
+                    null_matching: null_matching(constraining),
+                    collation: cmp_collation.clone(),
+                    constraining_expr_changes_within_statement: changes_within_statement(
+                        constraining,
+                    )?,
+                });
+            }
         }
 
         // IN expressions are handled separately from binary expressions above because:
@@ -1129,17 +1019,19 @@ pub fn table_constraints_from_where_clause(
         if let ast::Expr::InList { lhs, not, rhs } = &term.expr {
             let estimated_values = rhs.len() as f64;
             let mut rhs_mask = TableMask::default();
+            let mut rhs_changes_within_statement = false;
             for rhs_expr in rhs.iter() {
                 rhs_mask.union_with(&table_mask_from_expr(
                     rhs_expr,
                     table_references,
                     subqueries,
                 )?)?;
+                rhs_changes_within_statement |=
+                    expr_contains_function_that_changes_within_statement(rhs_expr, resolver)?;
             }
-            let table_stats = schema.analyze_stats.table_stats(
-                table_reference.namespace.id,
-                table_reference.table.get_name(),
-            );
+            let table_stats = schema
+                .analyze_stats
+                .table_stats(table_reference.namespace.id, table_reference.table.name());
             let row_count = table_stats
                 .and_then(|s| s.row_count)
                 .unwrap_or(params.rows_per_table_fallback as u64)
@@ -1159,51 +1051,28 @@ pub fn table_constraints_from_where_clause(
                 )
             })?);
 
-            match lhs.as_ref() {
-                ast::Expr::Column { table, column, .. }
-                    if *table == table_reference.internal_id =>
-                {
-                    let is_rowid = rowid_alias_column == Some(*column);
-                    cs.constraints.push(Constraint {
-                        where_clause_pos: (i, BinaryExprSide::Rhs),
-                        operator: ConstraintOperator::In {
-                            not: *not,
-                            estimated_values,
-                        },
-                        table_col_pos: Some(*column),
-                        expr: None,
-                        constraining_expr: None,
-                        lhs_mask: rhs_mask,
-                        selectivity,
-                        usable: false, // IN uses a separate seek path, not the range-seek model
-                        outer_join_compatible: can_use_before_null_extension(false),
-                        is_rowid,
-                        comparison_affinity: cmp_aff,
-                        null_matching: false,
-                        collation: cmp_collation,
-                    });
-                }
-                ast::Expr::RowId { table, .. } if *table == table_reference.internal_id => {
-                    cs.constraints.push(Constraint {
-                        where_clause_pos: (i, BinaryExprSide::Rhs),
-                        operator: ConstraintOperator::In {
-                            not: *not,
-                            estimated_values,
-                        },
-                        table_col_pos: rowid_alias_column,
-                        expr: None,
-                        constraining_expr: None,
-                        lhs_mask: rhs_mask,
-                        selectivity,
-                        usable: false,
-                        outer_join_compatible: can_use_before_null_extension(false),
-                        is_rowid: true,
-                        comparison_affinity: cmp_aff,
-                        null_matching: false,
-                        collation: cmp_collation,
-                    });
-                }
-                _ => {}
+            if let Some((table_col_pos, is_rowid)) =
+                in_operand_column(lhs, table_reference.internal_id, rowid_alias_column)
+            {
+                cs.constraints.push(Constraint {
+                    where_clause_pos: (i, BinaryExprSide::Rhs),
+                    operator: ConstraintOperator::In {
+                        not: *not,
+                        estimated_values,
+                    },
+                    table_col_pos,
+                    expr: None,
+                    constraining_expr: None,
+                    lhs_mask: rhs_mask,
+                    selectivity,
+                    usable: false, // IN uses a separate seek path, not the range-seek model
+                    outer_join_compatible: can_use_before_null_extension(false),
+                    is_rowid,
+                    comparison_affinity: cmp_aff,
+                    null_matching: false,
+                    collation: cmp_collation,
+                    constraining_expr_changes_within_statement: rhs_changes_within_statement,
+                });
             }
         }
 
@@ -1222,10 +1091,9 @@ pub fn table_constraints_from_where_clause(
                 .expect("subquery not found");
             // Only use as constraint if NOT correlated
             if !subquery.correlated {
-                let table_stats = schema.analyze_stats.table_stats(
-                    table_reference.namespace.id,
-                    table_reference.table.get_name(),
-                );
+                let table_stats = schema
+                    .analyze_stats
+                    .table_stats(table_reference.namespace.id, table_reference.table.name());
                 let row_count = table_stats
                     .and_then(|s| s.row_count)
                     .unwrap_or(params.rows_per_table_fallback as u64)
@@ -1262,51 +1130,28 @@ pub fn table_constraints_from_where_clause(
                     .flatten();
                 let cmp_collation = Some(in_subquery_collation(subquery)?);
 
-                match lhs_expr.as_ref() {
-                    ast::Expr::Column { table, column, .. }
-                        if *table == table_reference.internal_id =>
-                    {
-                        let is_rowid = rowid_alias_column == Some(*column);
-                        cs.constraints.push(Constraint {
-                            where_clause_pos: (i, BinaryExprSide::Rhs),
-                            operator: ConstraintOperator::In {
-                                not: *not_in,
-                                estimated_values,
-                            },
-                            table_col_pos: Some(*column),
-                            expr: None,
-                            constraining_expr: None,
-                            lhs_mask: TableMask::default(), // non-correlated = no dependencies
-                            selectivity,
-                            usable: false, // IN uses a separate seek path (consider_in_list_seek)
-                            outer_join_compatible: can_use_before_null_extension(false),
-                            is_rowid,
-                            comparison_affinity: cmp_aff,
-                            null_matching: false,
-                            collation: cmp_collation,
-                        });
-                    }
-                    ast::Expr::RowId { table, .. } if *table == table_reference.internal_id => {
-                        cs.constraints.push(Constraint {
-                            where_clause_pos: (i, BinaryExprSide::Rhs),
-                            operator: ConstraintOperator::In {
-                                not: *not_in,
-                                estimated_values,
-                            },
-                            table_col_pos: rowid_alias_column,
-                            expr: None,
-                            constraining_expr: None,
-                            lhs_mask: TableMask::default(),
-                            selectivity,
-                            usable: false,
-                            outer_join_compatible: can_use_before_null_extension(false),
-                            is_rowid: true,
-                            comparison_affinity: cmp_aff,
-                            null_matching: false,
-                            collation: cmp_collation,
-                        });
-                    }
-                    _ => {}
+                if let Some((table_col_pos, is_rowid)) =
+                    in_operand_column(lhs_expr, table_reference.internal_id, rowid_alias_column)
+                {
+                    cs.constraints.push(Constraint {
+                        where_clause_pos: (i, BinaryExprSide::Rhs),
+                        operator: ConstraintOperator::In {
+                            not: *not_in,
+                            estimated_values,
+                        },
+                        table_col_pos,
+                        expr: None,
+                        constraining_expr: None,
+                        lhs_mask: TableMask::default(), // non-correlated = no dependencies
+                        selectivity,
+                        usable: false, // IN uses a separate seek path (consider_in_list_seek)
+                        outer_join_compatible: can_use_before_null_extension(false),
+                        is_rowid,
+                        comparison_affinity: cmp_aff,
+                        null_matching: false,
+                        collation: cmp_collation,
+                        constraining_expr_changes_within_statement: false,
+                    });
                 }
             }
         }
@@ -1355,11 +1200,10 @@ pub fn table_constraints_from_where_clause(
         {
             if let Some(position_in_index) = match constraint.table_col_pos {
                 Some(pos) => index.column_table_pos_to_index_pos(pos),
-                None => constraint.expr.as_ref().and_then(|e| {
-                    let normalized =
-                        normalize_expr_for_index_matching(e, table_reference, table_references);
-                    index.expression_to_index_pos(&normalized)
-                }),
+                None => constraint
+                    .expr
+                    .as_ref()
+                    .and_then(|e| index_expression_position(index, e, table_reference)),
             } {
                 // An index seek compares keys with the index column's
                 // collation, so the index serves the term only when that
@@ -1385,7 +1229,12 @@ pub fn table_constraints_from_where_clause(
                     if candidate.index.as_ref().is_some_and(|i| {
                         Arc::ptr_eq(index, i)
                             && (index.where_clause.is_none()
-                                || can_use_partial_index(index, table_reference, where_clause))
+                                || partial_index_predicate_terms(
+                                    index,
+                                    table_reference,
+                                    where_clause,
+                                )
+                                .is_some())
                     }) {
                         Some(candidate)
                     } else {
@@ -1411,7 +1260,7 @@ pub fn table_constraints_from_where_clause(
         if let Some(idx) = &c.index {
             if idx.where_clause.is_some()
                 && c.refs.is_empty()
-                && !can_use_partial_index(idx, table_reference, where_clause)
+                && partial_index_predicate_terms(idx, table_reference, where_clause).is_none()
             {
                 // A partial index with no column constraints can still drive a
                 // scan, but only if every conjunct of its WHERE clause is implied
@@ -1426,16 +1275,39 @@ pub fn table_constraints_from_where_clause(
     Ok(cs)
 }
 
+/// The position of the column and whether it is the rowid, for the left
+/// operand of `x IN (...)` when the operand is a column or the rowid of the
+/// table `table_id`.
+fn in_operand_column(
+    operand: &ast::Expr,
+    table_id: TableInternalId,
+    rowid_alias_column: Option<usize>,
+) -> Option<(Option<usize>, bool)> {
+    match operand {
+        ast::Expr::Column {
+            table,
+            column,
+            database: _database,
+            is_rowid_alias: _is_rowid_alias,
+        } if *table == table_id => Some((Some(*column), rowid_alias_column == Some(*column))),
+        ast::Expr::RowId {
+            table,
+            database: _database,
+        } if *table == table_id => Some((rowid_alias_column, true)),
+        _ => None,
+    }
+}
+
 /// The collation in `slot`, deciding it with `decide` if it is not decided yet.
 fn decide_once(
     slot: &mut Option<CollationSeq>,
     decide: impl FnOnce() -> Result<CollationSeq>,
 ) -> Result<CollationSeq> {
-    if let Some(collation) = *slot {
+    if let Some(collation) = slot.clone() {
         return Ok(collation);
     }
     let collation = decide()?;
-    *slot = Some(collation);
+    *slot = Some(collation.clone());
     Ok(collation)
 }
 
@@ -1448,7 +1320,9 @@ fn in_subquery_collation(subquery: &NonFromClauseSubquery) -> Result<CollationSe
         ));
     };
     match plan.select_query_destination() {
-        Some(QueryDestination::EphemeralIndex { index, .. }) => Ok(index.columns[0].collation),
+        Some(QueryDestination::EphemeralIndex { index, .. }) => {
+            Ok(index.columns[0].collation.clone())
+        }
         _ => Err(crate::LimboError::InternalError(
             "an IN subquery must write to an ephemeral index".into(),
         )),
@@ -1586,9 +1460,24 @@ pub fn usable_constraints_for_lhs_mask(
     lhs_mask: &TableMask,
     table_idx: usize,
 ) -> SmallVec<[RangeConstraintRef; 2]> {
-    turso_debug_assert!(refs.is_sorted_by_key(|x| x.index_col_pos));
+    let mut usable = SmallVec::new();
+    fill_usable_constraints_for_lhs_mask(constraints, refs, lhs_mask, table_idx, &mut usable);
+    usable
+}
 
-    let mut usable: SmallVec<[RangeConstraintRef; 2]> = SmallVec::new();
+/// Like [usable_constraints_for_lhs_mask], but it writes the refs into `usable`,
+/// which must be empty. A caller that tries many candidates can use one buffer
+/// for all of them, and the refs are not copied when the function returns.
+pub fn fill_usable_constraints_for_lhs_mask(
+    constraints: &[Constraint],
+    refs: &[ConstraintRef],
+    lhs_mask: &TableMask,
+    table_idx: usize,
+    usable: &mut SmallVec<[RangeConstraintRef; 2]>,
+) {
+    turso_debug_assert!(refs.is_sorted_by_key(|x| x.index_col_pos));
+    turso_debug_assert!(usable.is_empty());
+
     let mut current_required_column_pos = 0;
     for cref in refs.iter() {
         let constraint = &constraints[cref.constraint_vec_pos];
@@ -1697,7 +1586,6 @@ pub fn usable_constraints_for_lhs_mask(
         usable.push(constraint_group);
         current_required_column_pos += 1;
     }
-    usable
 }
 
 pub fn usable_constraints_for_join_order<'a>(
@@ -1755,10 +1643,171 @@ fn query_term_implies_predicate(query: &ast::Expr, predicate: &ast::Expr) -> boo
     if exprs_are_equivalent(query, predicate) {
         return true;
     }
-    match unwrap_parens(predicate).unwrap_or(predicate) {
+    let implied = match unwrap_parens(predicate).unwrap_or(predicate) {
         ast::Expr::Binary(left, ast::Operator::Or, right) => {
             query_term_implies_predicate(query, left) || query_term_implies_predicate(query, right)
         }
+        predicate => null_test(predicate).is_some_and(|(operand, is_null)| {
+            // SQLite parses `x ISNULL` like `x IS NULL`, and `x NOTNULL` like
+            // `x IS NOT NULL`, so each spelling proves the other.
+            let same_test = null_test(query).is_some_and(|(query_operand, query_is_null)| {
+                query_is_null == is_null && exprs_are_equivalent(query_operand, operand)
+            });
+            same_test || (!is_null && expr_implies_not_null(query, operand, false))
+        }),
+    };
+    // `iif(x, y)` is TRUE only when `x` is TRUE, so it implies what `x` implies.
+    implied
+        || iif_condition(query)
+            .is_some_and(|condition| query_term_implies_predicate(condition, predicate))
+}
+
+/// Returns `(x, true)` for `x IS NULL` and `x ISNULL`, and `(x, false)` for
+/// `x IS NOT NULL`, `x NOTNULL` and `x NOT NULL`.
+fn null_test(expr: &ast::Expr) -> Option<(&ast::Expr, bool)> {
+    let is_null_literal = |expr: &ast::Expr| matches!(expr, ast::Expr::Literal(ast::Literal::Null));
+    match unwrap_parens(expr).unwrap_or(expr) {
+        ast::Expr::IsNull(operand) => Some((operand.as_ref(), true)),
+        ast::Expr::NotNull(operand) => Some((operand.as_ref(), false)),
+        ast::Expr::Binary(operand, ast::Operator::Is, rhs) if is_null_literal(rhs) => {
+            Some((operand.as_ref(), true))
+        }
+        ast::Expr::Binary(operand, ast::Operator::IsNot, rhs) if is_null_literal(rhs) => {
+            Some((operand.as_ref(), false))
+        }
+        _ => None,
+    }
+}
+
+/// Returns `x` if `expr` is one of these, where `z` is NULL, FALSE or 0:
+///
+///   iif(x, y)    CASE WHEN x THEN y END
+///   iif(x, y, z) CASE WHEN x THEN y ELSE z END
+///
+/// Port of SQLite's `sqlite3ExprIsIIF` (expr.c).
+fn iif_condition(expr: &ast::Expr) -> Option<&ast::Expr> {
+    let (condition, otherwise) = match unwrap_parens(expr).unwrap_or(expr) {
+        ast::Expr::FunctionCall {
+            name,
+            args,
+            distinctness: _distinctness,
+            order_by: _order_by,
+            within_group: _within_group,
+            filter_over: _filter_over,
+            schema_expr: _schema_expr,
+        } if matches!(
+            Func::resolve_function(name.as_str(), args.len()),
+            Ok(Some(Func::Scalar(ScalarFunc::Iif)))
+        ) =>
+        {
+            match args.as_slice() {
+                [condition, _] => (condition, None),
+                [condition, _, otherwise] => (condition, Some(otherwise)),
+                _ => return None,
+            }
+        }
+        ast::Expr::Case {
+            base: None,
+            when_then_pairs,
+            else_expr,
+        } => match when_then_pairs.as_slice() {
+            [(condition, _)] => (condition, else_expr.as_ref()),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    otherwise
+        .is_none_or(|otherwise| expr_is_never_true(otherwise))
+        .then_some(condition.as_ref())
+}
+
+/// Returns true if `expr` is NULL, FALSE or an integer literal 0.
+///
+/// Port of SQLite's `sqlite3ExprIsNotTrue` (expr.c).
+fn expr_is_never_true(expr: &ast::Expr) -> bool {
+    match unwrap_parens(expr).unwrap_or(expr) {
+        ast::Expr::Literal(ast::Literal::Null | ast::Literal::False) => true,
+        expr => expr_is_integer_zero(expr),
+    }
+}
+
+fn expr_is_integer_zero(expr: &ast::Expr) -> bool {
+    use ast::UnaryOperator::{Negative, Positive};
+    match unwrap_parens(expr).unwrap_or(expr) {
+        ast::Expr::Unary(Positive | Negative, inner) => expr_is_integer_zero(inner),
+        ast::Expr::Literal(ast::Literal::Numeric(text)) => matches!(
+            parse_numeric_literal(text),
+            Ok(Value::Numeric(Numeric::Integer(0)))
+        ),
+        _ => false,
+    }
+}
+
+/// Returns true if `expr` can be TRUE only when `operand` is not NULL. With
+/// `when_not_null`, the claim is stronger: `expr` can be non-NULL only when
+/// `operand` is not NULL. An expression such as `NOT x` is TRUE when `x` is
+/// FALSE, so it asks for the stronger claim about `x`.
+///
+/// Port of SQLite's `exprImpliesNotNull` (expr.c). Returns false when unsure.
+fn expr_implies_not_null(expr: &ast::Expr, operand: &ast::Expr, when_not_null: bool) -> bool {
+    use ast::{Operator::*, UnaryOperator};
+    if exprs_are_equivalent(expr, operand) {
+        return !matches!(operand, ast::Expr::Literal(ast::Literal::Null));
+    }
+    let implies =
+        |expr: &ast::Expr, when_not_null: bool| expr_implies_not_null(expr, operand, when_not_null);
+    match expr {
+        // `x IN (...)` and `x NOT IN (...)` are NULL for a NULL x, unless the
+        // list is empty.
+        ast::Expr::InList {
+            lhs,
+            rhs,
+            not: _not,
+        } => !rhs.is_empty() && implies(lhs, true),
+
+        // A subquery can return no rows. `x IN (...)` is then FALSE for a
+        // NULL x, and `x NOT IN (...)` is TRUE.
+        ast::Expr::SubqueryResult {
+            lhs: Some(lhs),
+            not_in: false,
+            query_type: ast::SubqueryType::In { .. },
+            subquery_id: _subquery_id,
+        } => !when_not_null && implies(lhs, true),
+
+        // `x BETWEEN y AND z` can be FALSE when one of its inputs is NULL.
+        ast::Expr::Between {
+            lhs,
+            not: false,
+            start,
+            end,
+        } => !when_not_null && (implies(start, true) || implies(end, true) || implies(lhs, true)),
+
+        // These are NULL when an input is NULL.
+        ast::Expr::Binary(
+            lhs,
+            Equals | NotEquals | Less | LessEquals | Greater | GreaterEquals | Add | Subtract
+            | BitwiseOr | LeftShift | RightShift | Concat,
+            rhs,
+        ) => implies(rhs, true) || implies(lhs, true),
+
+        // These are also NULL when an input is NULL, and they are TRUE only
+        // when both inputs are TRUE.
+        ast::Expr::Binary(lhs, Multiply | Modulus | BitwiseAnd | Divide, rhs) => {
+            implies(rhs, when_not_null) || implies(lhs, when_not_null)
+        }
+
+        // `x IS TRUE` and `x IS FALSE` are FALSE for a NULL x.
+        ast::Expr::Binary(lhs, Is, rhs) if truth_test_rhs(rhs).is_some() => {
+            !when_not_null && implies(lhs, true)
+        }
+
+        ast::Expr::Unary(UnaryOperator::Not | UnaryOperator::BitwiseNot, inner) => {
+            implies(inner, true)
+        }
+        ast::Expr::Unary(UnaryOperator::Positive | UnaryOperator::Negative, inner)
+        | ast::Expr::Collate(inner, _) => implies(inner, when_not_null),
+        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => implies(&exprs[0], when_not_null),
+
         _ => false,
     }
 }
@@ -1787,46 +1836,63 @@ pub(super) fn partial_index_predicate_terms(
     query_where_clause: &[WhereTerm],
 ) -> Option<SmallVec<[usize; 4]>> {
     let index_where = index
-        .where_clause
-        .as_ref()
+        .bound_where_clause()
         .expect("partial_index_predicate_terms requires a partial index");
-    let can_use_query_term = |term: &WhereTerm| -> bool {
-        let Some(join_info) = &table_reference.join_info else {
-            return !term.origin.is_outer_join();
-        };
-        if join_info.is_full_outer() {
-            return false;
-        }
-        if join_info.is_outer() {
-            return term.origin.join_origin()
-                == Some(JoinOrigin::Outer(table_reference.internal_id));
-        }
-        true
+    let usable_terms = || {
+        query_where_clause
+            .iter()
+            .enumerate()
+            .filter(|(_, term)| table_reference.where_term_can_prove_partial_index(term))
     };
     // Bind the index WHERE expression's column references to this query's
     // table reference so it can be compared symmetrically against bound query
     // WHERE terms. Each conjunct of the index WHERE must be implied by some
     // query WHERE term for the partial index to be safe to use.
-    let mut bound = (**index_where).clone();
-    bind_partial_index_columns(&mut bound, table_reference);
+    let mut bound = bound_to_table(index_where, table_reference.internal_id);
     rewrite_between_exprs(&mut bound, None).ok()?;
     let mut index_conjuncts: Vec<ast::Expr> = Vec::new();
     break_predicate_at_and_boundaries(bound, &mut index_conjuncts);
     let mut matched_terms = SmallVec::<[usize; 4]>::new();
     for index_conjunct in index_conjuncts.iter() {
-        let (term_idx, term) = query_where_clause.iter().enumerate().find(|(_, term)| {
-            can_use_query_term(term) && query_term_implies_predicate(&term.expr, index_conjunct)
-        })?;
-        // A query term that proves one branch of an OR makes the partial index
-        // usable, but does not make that term true for every row in the index.
-        // Keep it as a residual filter unless the whole conjunct matched.
-        if exprs_are_equivalent(index_conjunct, &term.expr) && !matched_terms.contains(&term_idx) {
-            matched_terms.push(term_idx);
+        // As in SQLite's whereUsablePartialIndex(), a term must not prove the
+        // conjunct when the conjunct's columns belong to no table: then the
+        // proof does not depend on the rows of this table.
+        let unbound_conjunct = without_table_columns(index_conjunct);
+        let proves_from_table =
+            |term: &WhereTerm| !query_term_implies_predicate(&term.expr, &unbound_conjunct);
+        // A term that is the conjunct is true for every row in the index, so
+        // it is consumed. Look for one first: a covering index read relies on
+        // it (see `JoinedTable::apply_expression_index_coverage`).
+        if let Some((term_idx, _)) = usable_terms().find(|(_, term)| {
+            exprs_are_equivalent(index_conjunct, &term.expr) && proves_from_table(term)
+        }) {
+            if !matched_terms.contains(&term_idx) {
+                matched_terms.push(term_idx);
+            }
+            continue;
         }
+        // A term that only implies the conjunct, such as one that proves one
+        // branch of an OR, makes the index usable but stays a filter.
+        usable_terms().find(|(_, term)| {
+            query_term_implies_predicate(&term.expr, index_conjunct) && proves_from_table(term)
+        })?;
     }
     Some(matched_terms)
-    // TODO: recognize implication beyond syntactic equivalence (e.g. `x = 5` implies
-    // `x IS NOT NULL`, `x > 10` implies `x > 5`).
+    // TODO: recognize more implications (e.g. `x > 10` implies `x > 5`).
+}
+
+/// Returns `expr` with its columns bound to a table that no query has, so that
+/// no column of a query term matches them.
+fn without_table_columns(expr: &ast::Expr) -> ast::Expr {
+    let no_table = TableInternalId::from(usize::MAX);
+    let mut expr = expr.clone();
+    let _ = walk_expr_mut(&mut expr, &mut |e: &mut ast::Expr| -> Result<WalkControl> {
+        if let ast::Expr::Column { table, .. } | ast::Expr::RowId { table, .. } = e {
+            *table = no_table;
+        }
+        Ok(WalkControl::Continue)
+    });
+    expr
 }
 
 pub(crate) fn partial_index(index: Option<&Arc<Index>>) -> Option<&Index> {
@@ -1835,91 +1901,22 @@ pub(crate) fn partial_index(index: Option<&Arc<Index>>) -> Option<&Index> {
     Some(index.as_ref())
 }
 
-pub(super) fn can_use_partial_index(
-    index: &Index,
-    table_reference: &JoinedTable,
-    query_where_clause: &[WhereTerm],
-) -> bool {
-    assert!(
-        index.where_clause.is_some(),
-        "can_use_partial_index requires a partial index"
-    );
-    partial_index_predicate_terms(index, table_reference, query_where_clause).is_some()
-}
-
-/// Rewrite identifier nodes in a partial-index WHERE expression to bound
-/// `Expr::Column` / `Expr::RowId` against `table_reference`. Partial-index
-/// WHERE clauses are validated to only reference columns of the indexed
-/// table (`Index::validate_where_expr`), so this minimal binder is enough
-/// to make the expression directly comparable to a bound query expression
-/// via `exprs_are_equivalent` — without threading a full `Resolver`.
-fn bind_partial_index_columns(expr: &mut ast::Expr, table_reference: &JoinedTable) {
-    let column_pos = |name: &str| -> Option<usize> {
-        table_reference.columns().iter().position(|c| {
-            c.name
-                .as_ref()
-                .is_some_and(|cn| cn.eq_ignore_ascii_case(name))
-        })
-    };
-    let is_rowid_keyword = |name: &str| ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(name));
-    let qualifier_matches = |ns: &str| -> bool {
-        ns.eq_ignore_ascii_case(&table_reference.identifier)
-            || ns.eq_ignore_ascii_case(table_reference.table.get_name())
-    };
-    let make_column = |col_idx: usize| -> ast::Expr {
-        let col = &table_reference.columns()[col_idx];
-        ast::Expr::Column {
-            database: None,
-            table: table_reference.internal_id,
-            column: col_idx,
-            is_rowid_alias: col.is_rowid_alias(),
-        }
-    };
-    let make_rowid = || -> ast::Expr {
-        ast::Expr::RowId {
-            database: None,
-            table: table_reference.internal_id,
-        }
-    };
-
-    let _ = walk_expr_mut(expr, &mut |e: &mut ast::Expr| -> Result<WalkControl> {
-        match e {
-            ast::Expr::Id(name) => {
-                if let Some(idx) = column_pos(name.as_str()) {
-                    *e = make_column(idx);
-                } else if is_rowid_keyword(name.as_str()) {
-                    *e = make_rowid();
-                }
-            }
-            ast::Expr::Qualified(ns, col) | ast::Expr::DoublyQualified(_, ns, col) => {
-                if qualifier_matches(ns.as_str()) {
-                    if let Some(idx) = column_pos(col.as_str()) {
-                        *e = make_column(idx);
-                    } else if is_rowid_keyword(col.as_str()) {
-                        *e = make_rowid();
-                    }
-                }
-            }
-            _ => {}
-        }
-        Ok(WalkControl::Continue)
-    });
-}
-
 /// Estimate the selectivity of a partial index's WHERE clause, i.e. what
 /// fraction of the table's rows pass the predicate (and therefore appear in
 /// the partial index). The expression is bound to the table's column space
 /// first so that leaf comparisons can dispatch through the standard
 /// `estimate_selectivity` path — picking up ANALYZE stats when available.
 pub fn estimate_partial_index_where_selectivity(
-    where_expr: &ast::Expr,
+    index: &Index,
     table_reference: &JoinedTable,
     schema: &Schema,
     available_indexes: &AvailableIndexes,
     params: &CostModelParams,
 ) -> f64 {
-    let mut bound = where_expr.clone();
-    bind_partial_index_columns(&mut bound, table_reference);
+    let where_expr = index
+        .bound_where_clause()
+        .expect("estimate_partial_index_where_selectivity requires a partial index");
+    let bound = bound_to_table(where_expr, table_reference.internal_id);
     estimate_bound_expr_selectivity(&bound, table_reference, schema, available_indexes, params)
 }
 
@@ -1937,12 +1934,20 @@ fn estimate_bound_expr_selectivity(
     // ANALYZE-aware selectivity. Returns (Column, column_pos, is_rowid).
     let resolve_side = |side: &ast::Expr| -> Option<(Option<&Column>, Option<usize>, bool)> {
         match side {
-            Expr::Column { table, column, .. } if *table == table_reference.internal_id => Some((
+            Expr::Column {
+                table,
+                column,
+                database: _database,
+                is_rowid_alias: _is_rowid_alias,
+            } if *table == table_reference.internal_id => Some((
                 Some(&table_reference.table.columns()[*column]),
                 Some(*column),
                 false,
             )),
-            Expr::RowId { table, .. } if *table == table_reference.internal_id => {
+            Expr::RowId {
+                table,
+                database: _database,
+            } if *table == table_reference.internal_id => {
                 let rowid_alias = table_reference
                     .columns()
                     .iter()
@@ -2026,7 +2031,12 @@ fn estimate_bound_expr_selectivity(
         Expr::Binary(lhs, op, rhs) => leaf_selectivity(lhs, rhs, (*op).into()),
         Expr::IsNull(_) => params.sel_is_null,
         Expr::NotNull(_) => params.sel_is_not_null,
-        Expr::Between { not, .. } => {
+        Expr::Between {
+            not,
+            lhs: _lhs,
+            start: _start,
+            end: _end,
+        } => {
             if *not {
                 1.0 - params.sel_range
             } else {
@@ -2053,7 +2063,13 @@ fn estimate_bound_expr_selectivity(
                 is_rowid,
             )
         }
-        Expr::Like { not, .. } => {
+        Expr::Like {
+            not,
+            lhs: _lhs,
+            op: _op,
+            rhs: _rhs,
+            escape: _escape,
+        } => {
             if *not {
                 params.sel_not_like
             } else {
@@ -2215,19 +2231,27 @@ fn analyze_binary_term_index_info<'a>(
 
     // Check if this is an indexable constraint on our table
     let (table_col_pos, constraining_expr, side, is_rowid) = match lhs {
-        ast::Expr::Column { table, column, .. } if *table == table_id => {
-            (Some(*column), rhs, BinaryExprSide::Rhs, false)
-        }
-        ast::Expr::RowId { table, .. } if *table == table_id => {
-            (rowid_alias_column, rhs, BinaryExprSide::Rhs, true)
-        }
+        ast::Expr::Column {
+            table,
+            column,
+            database: _database,
+            is_rowid_alias: _is_rowid_alias,
+        } if *table == table_id => (Some(*column), rhs, BinaryExprSide::Rhs, false),
+        ast::Expr::RowId {
+            table,
+            database: _database,
+        } if *table == table_id => (rowid_alias_column, rhs, BinaryExprSide::Rhs, true),
         _ => match rhs {
-            ast::Expr::Column { table, column, .. } if *table == table_id => {
-                (Some(*column), lhs, BinaryExprSide::Lhs, false)
-            }
-            ast::Expr::RowId { table, .. } if *table == table_id => {
-                (rowid_alias_column, lhs, BinaryExprSide::Lhs, true)
-            }
+            ast::Expr::Column {
+                table,
+                column,
+                database: _database,
+                is_rowid_alias: _is_rowid_alias,
+            } if *table == table_id => (Some(*column), lhs, BinaryExprSide::Lhs, false),
+            ast::Expr::RowId {
+                table,
+                database: _database,
+            } if *table == table_id => (rowid_alias_column, lhs, BinaryExprSide::Lhs, true),
             _ => return None, // Doesn't reference our table
         },
     };
@@ -2362,7 +2386,7 @@ pub(crate) fn analyze_binary_term_for_index(
     let (best_index, constraint_refs) = find_best_index_for_constraint(
         table_col_pos,
         operator,
-        comparison_collation,
+        comparison_collation.clone(),
         indexes,
         rowid_alias_column,
         is_rowid,
@@ -2393,6 +2417,8 @@ pub(crate) fn analyze_binary_term_for_index(
 
     let lhs_mask = table_mask_from_expr(constraining_expr, table_references, subqueries)
         .unwrap_or_else(|_| TableMask::default());
+    let changes_within_statement =
+        expr_contains_function_that_changes_within_statement(constraining_expr, resolver).ok()?;
 
     // Cannot use index seek if the constraining expression references the same table
     // being scanned, since the expression value varies per row and cannot be evaluated
@@ -2427,6 +2453,7 @@ pub(crate) fn analyze_binary_term_for_index(
         comparison_affinity: Some(affinity),
         null_matching,
         collation: Some(comparison_collation),
+        constraining_expr_changes_within_statement: changes_within_statement,
     };
 
     Some(AnalyzedTerm {
@@ -2466,28 +2493,8 @@ fn find_best_index_for_constraint(
 ) -> (Option<Arc<Index>>, Vec<RangeConstraintRef>) {
     // Handle implicit rowid (no alias column, table_col_pos is None)
     if is_rowid && table_col_pos.is_none() {
-        let constraint_ref = RangeConstraintRef {
-            table_col_pos: None,
-            index_col_pos: 0,
-            sort_order: SortOrder::Asc,
-            nulls_order: ast::NullsOrder::First,
-            eq: if operator.as_ast_operator() == Some(ast::Operator::Equals) {
-                Some(EqConstraintRef {
-                    constraint_pos: 0,
-                    null_matching: false,
-                })
-            } else {
-                None
-            },
-            lower_bound: match operator.as_ast_operator() {
-                Some(ast::Operator::Greater | ast::Operator::GreaterEquals) => Some(0),
-                _ => None,
-            },
-            upper_bound: match operator.as_ast_operator() {
-                Some(ast::Operator::Less | ast::Operator::LessEquals) => Some(0),
-                _ => None,
-            },
-        };
+        let constraint_ref =
+            single_constraint_ref(None, SortOrder::Asc, ast::NullsOrder::First, operator);
         return (None, vec![constraint_ref]);
     }
 
@@ -2497,28 +2504,12 @@ fn find_best_index_for_constraint(
 
     // Check rowid index first if this is a rowid constraint
     if rowid_alias_column == Some(col_pos) {
-        let constraint_ref = RangeConstraintRef {
-            table_col_pos: Some(col_pos),
-            index_col_pos: 0,
-            sort_order: SortOrder::Asc,
-            nulls_order: ast::NullsOrder::First,
-            eq: if operator.as_ast_operator() == Some(ast::Operator::Equals) {
-                Some(EqConstraintRef {
-                    constraint_pos: 0,
-                    null_matching: false,
-                })
-            } else {
-                None
-            },
-            lower_bound: match operator.as_ast_operator() {
-                Some(ast::Operator::Greater | ast::Operator::GreaterEquals) => Some(0),
-                _ => None,
-            },
-            upper_bound: match operator.as_ast_operator() {
-                Some(ast::Operator::Less | ast::Operator::LessEquals) => Some(0),
-                _ => None,
-            },
-        };
+        let constraint_ref = single_constraint_ref(
+            Some(col_pos),
+            SortOrder::Asc,
+            ast::NullsOrder::First,
+            operator,
+        );
         return (None, vec![constraint_ref]);
     }
 
@@ -2535,7 +2526,12 @@ fn find_best_index_for_constraint(
     if let Some(indexes) = indexes {
         for index in indexes.iter().filter(|idx| idx.index_method.is_none()) {
             if index.where_clause.is_some()
-                && !can_use_partial_index(index.as_ref(), table_reference, query_where_clause)
+                && partial_index_predicate_terms(
+                    index.as_ref(),
+                    table_reference,
+                    query_where_clause,
+                )
+                .is_none()
             {
                 continue;
             }
@@ -2543,28 +2539,12 @@ fn find_best_index_for_constraint(
                 // For multi-index OR, we prefer indexes where the constraint column
                 // is the first column (leftmost prefix)
                 if idx_col_pos == 0 && index.columns[0].collation == comparison_collation {
-                    let constraint_ref = RangeConstraintRef {
-                        table_col_pos: Some(col_pos),
-                        index_col_pos: 0,
-                        sort_order: index.columns[0].order,
-                        nulls_order: index.columns[0].effective_nulls_order(),
-                        eq: if operator.as_ast_operator() == Some(ast::Operator::Equals) {
-                            Some(EqConstraintRef {
-                                constraint_pos: 0,
-                                null_matching: false,
-                            })
-                        } else {
-                            None
-                        },
-                        lower_bound: match operator.as_ast_operator() {
-                            Some(ast::Operator::Greater | ast::Operator::GreaterEquals) => Some(0),
-                            _ => None,
-                        },
-                        upper_bound: match operator.as_ast_operator() {
-                            Some(ast::Operator::Less | ast::Operator::LessEquals) => Some(0),
-                            _ => None,
-                        },
-                    };
+                    let constraint_ref = single_constraint_ref(
+                        Some(col_pos),
+                        index.columns[0].order,
+                        index.columns[0].effective_nulls_order(),
+                        operator,
+                    );
                     return (Some(index.clone()), vec![constraint_ref]);
                 }
             }
@@ -2572,4 +2552,58 @@ fn find_best_index_for_constraint(
     }
 
     (None, vec![])
+}
+
+/// The reference to the single constraint of a one-term branch: the first
+/// column of the index (or the rowid), used as an equality, a lower bound or
+/// an upper bound as `operator` says.
+fn single_constraint_ref(
+    table_col_pos: Option<usize>,
+    sort_order: SortOrder,
+    nulls_order: ast::NullsOrder,
+    operator: ConstraintOperator,
+) -> RangeConstraintRef {
+    let operator = operator.as_ast_operator();
+    RangeConstraintRef {
+        table_col_pos,
+        index_col_pos: 0,
+        sort_order,
+        nulls_order,
+        eq: (operator == Some(ast::Operator::Equals)).then_some(EqConstraintRef {
+            constraint_pos: 0,
+            null_matching: false,
+        }),
+        lower_bound: match operator {
+            Some(ast::Operator::Greater | ast::Operator::GreaterEquals) => Some(0),
+            _ => None,
+        },
+        upper_bound: match operator {
+            Some(ast::Operator::Less | ast::Operator::LessEquals) => Some(0),
+            _ => None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn not_in_empty_list_does_not_imply_not_null() {
+        let column = ast::Expr::Column {
+            database: None,
+            table: TableInternalId::from(1),
+            column: 0,
+            is_rowid_alias: false,
+        };
+        let not_in = |rhs| ast::Expr::InList {
+            lhs: Box::new(column.clone()),
+            not: true,
+            rhs,
+        };
+        let value = Box::new(ast::Expr::Literal(ast::Literal::Numeric("1".into())));
+
+        assert!(expr_implies_not_null(&not_in(vec![value]), &column, false));
+        assert!(!expr_implies_not_null(&not_in(vec![]), &column, false));
+    }
 }

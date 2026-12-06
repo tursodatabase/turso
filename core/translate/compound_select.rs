@@ -1,5 +1,6 @@
 use crate::alloc::{TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
 use crate::ast::{CompoundOperator, Expr, Literal, SortOrder};
+use crate::schema::ident::Ident;
 use crate::schema::{Index, IndexColumn, PseudoCursorType};
 use crate::sync::Arc;
 use crate::translate::collate::{compound_column_collation, CollationSeq};
@@ -401,12 +402,75 @@ fn emit_compound_select(
     mut offset_reg: Option<usize>,
     reg_result_cols_start: Option<usize>,
 ) -> crate::Result<()> {
+    let arms = prepare_compound_arms(
+        program,
+        left,
+        right_most,
+        collations,
+        &mut limit_ctx,
+        &mut offset_reg,
+    )?;
+
+    let first_term_end = program.allocate_label();
+    if let Some(limit_ctx) = &limit_ctx {
+        program.emit_insn(Insn::IfNot {
+            reg: limit_ctx.reg_limit,
+            target_pc: first_term_end,
+            jump_if_null: false,
+        });
+    }
+    let first_term = match left.first_mut() {
+        Some((first_term, _)) => first_term,
+        None => &mut *right_most,
+    };
+    emit_compound_term(
+        program,
+        first_term,
+        EqpCompoundOp::LeftMost,
+        limit,
+        offset,
+        resolver,
+        limit_ctx,
+        offset_reg,
+        reg_result_cols_start,
+    )?;
+    program.preassign_label_to_next_insn(first_term_end);
+
+    emit_compound_right_terms(
+        program,
+        left,
+        right_most,
+        arms,
+        limit,
+        offset,
+        resolver,
+        reg_result_cols_start,
+    )?;
+
+    Ok(())
+}
+
+/// Sets the destinations of the operators of a compound SELECT, from the last
+/// to the first, and makes the arm of each operator.
+///
+/// [emit_compound_select] is on the stack one time for each level of nested
+/// compound SELECTs. This function is not inlined, so that its values are not
+/// in that frame while the first term is emitted.
+#[inline(never)]
+fn prepare_compound_arms(
+    program: &mut ProgramBuilder,
+    left: &mut [(SelectPlan, CompoundOperator)],
+    right_most: &mut SelectPlan,
+    collations: &[CollationSeq],
+    limit_ctx: &mut Option<LimitCtx>,
+    offset_reg: &mut Option<usize>,
+) -> crate::Result<crate::alloc::Vec<CompoundArm>> {
     let mut arms = crate::alloc::Vec::try_with_capacity_ext(left.len())?;
     for term_idx in (1..=left.len()).rev() {
         let end_label = program.allocate_label();
-        if let Some(limit_ctx) = &limit_ctx {
+        if let Some(limit) = limit_ctx {
             program.emit_insn(Insn::IfNot {
-                reg: limit_ctx.reg_limit,
+                reg: limit.reg_limit,
                 target_pc: end_label,
                 jump_if_null: false,
             });
@@ -526,43 +590,36 @@ fn emit_compound_select(
         arms.try_push(CompoundArm {
             op,
             end_label,
-            limit_ctx,
-            offset_reg,
+            limit_ctx: *limit_ctx,
+            offset_reg: *offset_reg,
             rows,
         })?;
         // Only UNION ALL passes its LIMIT and OFFSET to the terms on its left. The other
         // operators apply them when they read their rows from their index.
         if op != EqpCompoundOp::UnionAll {
-            limit_ctx = None;
-            offset_reg = None;
+            *limit_ctx = None;
+            *offset_reg = None;
         }
     }
 
-    let first_term_end = program.allocate_label();
-    if let Some(limit_ctx) = &limit_ctx {
-        program.emit_insn(Insn::IfNot {
-            reg: limit_ctx.reg_limit,
-            target_pc: first_term_end,
-            jump_if_null: false,
-        });
-    }
-    let first_term = match left.first_mut() {
-        Some((first_term, _)) => first_term,
-        None => &mut *right_most,
-    };
-    emit_compound_term(
-        program,
-        first_term,
-        EqpCompoundOp::LeftMost,
-        limit,
-        offset,
-        resolver,
-        limit_ctx,
-        offset_reg,
-        reg_result_cols_start,
-    )?;
-    program.preassign_label_to_next_insn(first_term_end);
+    Ok(arms)
+}
 
+/// Emits the right term of each operator of a compound SELECT, from the first
+/// to the last. This function is not inlined, so that its values are not in
+/// the frame of [emit_compound_select] while the first term is emitted.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn emit_compound_right_terms(
+    program: &mut ProgramBuilder,
+    left: &mut [(SelectPlan, CompoundOperator)],
+    right_most: &mut SelectPlan,
+    arms: crate::alloc::Vec<CompoundArm>,
+    limit: &Option<Box<Expr>>,
+    offset: &Option<Box<Expr>>,
+    resolver: &Resolver,
+    reg_result_cols_start: Option<usize>,
+) -> crate::Result<()> {
     for (term_idx, arm) in (1..).zip(arms.into_iter().rev()) {
         let right = match left.get_mut(term_idx) {
             Some((right, _)) => right,
@@ -668,6 +725,42 @@ fn emit_compound_term(
     offset_reg: Option<usize>,
     reg_result_cols_start: Option<usize>,
 ) -> crate::Result<()> {
+    let mut term_ctx = prepare_compound_term(
+        program,
+        term,
+        op,
+        limit,
+        offset,
+        resolver,
+        limit_ctx,
+        offset_reg,
+        reg_result_cols_start,
+    )?;
+    emit_query(program, term, &mut term_ctx)?;
+    program.pop_current_parent_explain();
+    Ok(())
+}
+
+/// Makes the context to emit one term of a compound SELECT, and emits what
+/// comes before its query.
+///
+/// [emit_compound_term] is on the stack one time for each level of nested
+/// compound SELECTs. This function is not inlined, so that the forked
+/// [Resolver] and the other values that it makes are not in that frame while
+/// the term is emitted.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn prepare_compound_term<'a>(
+    program: &mut ProgramBuilder,
+    term: &mut SelectPlan,
+    op: EqpCompoundOp,
+    limit: &Option<Box<Expr>>,
+    offset: &Option<Box<Expr>>,
+    resolver: &Resolver<'a>,
+    limit_ctx: Option<LimitCtx>,
+    offset_reg: Option<usize>,
+    reg_result_cols_start: Option<usize>,
+) -> crate::Result<Box<TranslateCtx<'a>>> {
     let mut term_ctx = TranslateCtx::new_boxed(
         program,
         resolver.fork_with_expr_cache(),
@@ -693,9 +786,7 @@ fn emit_compound_term(
     );
     term_ctx.materialized_build_inputs =
         emit_materialized_build_inputs(program, &term_ctx.resolver, term)?;
-    emit_query(program, term, &mut term_ctx)?;
-    program.pop_current_parent_explain();
-    Ok(())
+    Ok(term_ctx)
 }
 
 /// Returns the destination's index when the compound can remove duplicates in it
@@ -719,8 +810,8 @@ fn destination_index_for_dedupe(
             && index
                 .columns
                 .iter()
-                .map(|c| c.collation)
-                .eq(collations.iter().copied()) =>
+                .map(|c| &c.collation)
+                .eq(collations.iter()) =>
         {
             Some((*cursor_id, index.clone()))
         }
@@ -741,21 +832,23 @@ fn create_dedupe_index(
             .name(&right_select.table_references)
             .map(|n| n.to_string())
             .unwrap_or_default();
-        dedupe_columns.try_push(IndexColumn::new(name, i, collations[i]))?;
+        dedupe_columns.try_push(IndexColumn::new(name, i, collations[i].clone()))?;
     }
 
     let dedupe_index = Arc::new(Index {
         columns: dedupe_columns,
-        name: "compound_dedupe".to_string(),
+        name: Ident::new("compound_dedupe".to_string()),
         root_page: 0,
         ephemeral: true,
         table_name: String::new(),
         unique: false,
         has_rowid: false,
         where_clause: None,
+        prefilter: None,
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        bound: None,
     });
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(dedupe_index.clone()));
     program.emit_insn(Insn::OpenEphemeral {
@@ -944,21 +1037,23 @@ fn create_collection_index(
             .name(&right_select.table_references)
             .map(|n| n.to_string())
             .unwrap_or_default();
-        columns.try_push(IndexColumn::new(name, i, collations[i]))?;
+        columns.try_push(IndexColumn::new(name, i, collations[i].clone()))?;
     }
 
     let index = Arc::new(Index {
         columns,
-        name: "compound_collection".to_string(),
+        name: Ident::new("compound_collection".to_string()),
         root_page: 0,
         ephemeral: true,
         table_name: String::new(),
         unique: false,
         has_rowid: true, // Allow duplicates for UNION ALL
         where_clause: None,
+        prefilter: None,
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        bound: None,
     });
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(index.clone()));
     program.emit_insn(Insn::OpenEphemeral {
@@ -1016,8 +1111,9 @@ fn emit_compound_order_by(
     )> = order_by
         .iter()
         .map(|(col_idx, order, nulls, explicit_collation)| {
-            let collation =
-                explicit_collation.unwrap_or(collection_index.columns[*col_idx].collation);
+            let collation = explicit_collation
+                .clone()
+                .unwrap_or_else(|| collection_index.columns[*col_idx].collation.clone());
             (*order, collation, *nulls)
         })
         // Sequence tie-breaker: preserves insertion order for rows with equal ORDER BY keys

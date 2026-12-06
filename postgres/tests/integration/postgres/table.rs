@@ -736,7 +736,7 @@ fn identity_kind_is_kept_after_reopen() {
     let conn = db.connect_postgres();
     let mut rows = conn
         .query(
-            "SELECT a.attname, a.attidentity FROM pg_attribute a \
+            "SELECT a.attname, a.attidentity::text FROM pg_attribute a \
              JOIN pg_class c ON c.oid = a.attrelid \
              WHERE c.relname = 'kinds' AND a.attnum > 0 ORDER BY a.attnum",
         )

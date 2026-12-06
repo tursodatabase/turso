@@ -288,16 +288,12 @@ expect @tursopg error {
     operator does not exist: bytea @> bytea
 }
 
-@compat-gap "operator:bytea && bytea"
 test bytea-has-no-overlap-operator {
     SELECT '\x01'::bytea && '\x01'::bytea;
 }
 @sqlstate 42883
 expect error {
     operator does not exist: bytea && bytea
-}
-expect @tursopg {
-    f
 }
 
 test bytea-column-has-no-contains-operator {
@@ -309,7 +305,6 @@ expect error {
     operator does not exist: bytea @> unknown
 }
 
-@compat-gap "operator:bytea ~~ bytea"
 test bytea-like-in-a-partial-index {
     CREATE TABLE b (id int PRIMARY KEY, v bytea);
     INSERT INTO b VALUES (1, 'abc'), (2, 'xbc'), (3, '\x6100ff');
@@ -322,8 +317,6 @@ expect {
     3
     4
 }
-@sqlstate 42804
-expect @tursopg error {}
 
 test bytea-concatenation-with-null-is-null {
     SELECT '\xab'::bytea || NULL::bytea IS NULL;
@@ -370,15 +363,12 @@ expect {
     \x00000005|\xfffffffb|\x7fffffff|\x80000000
 }
 
-@compat-gap "cast:int8 -> bytea"
 test bytea-casts-an-integer-literal-as-the-type-of-its-value {
     SELECT 4294967296::bytea, 2147483648::bytea, (-2147483649)::bytea;
 }
 expect {
     \x0000000100000000|\x0000000080000000|\xffffffff7fffffff
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @compat-gap "cast:int8 -> bytea"
 test bytea-casts-a-bigint-function-result {
@@ -413,7 +403,6 @@ expect {
     2|f
 }
 
-@compat-gap "operator:bytea = bytea"
 test bytea-generated-column-reads-a-literal-as-bytea {
     CREATE TABLE g (id int PRIMARY KEY, b bytea, k boolean GENERATED ALWAYS AS (b = '\x6162') STORED);
     INSERT INTO g (id, b) VALUES (1, '\x6162'), (2, '\x00');
@@ -423,10 +412,7 @@ expect {
     1|t
     2|f
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "operator:bytea = bytea"
 test bytea-check-reads-a-literal-as-bytea {
     CREATE TABLE c (b bytea CHECK (b = '\x6162'));
     INSERT INTO c VALUES ('\x6162');
@@ -435,8 +421,6 @@ test bytea-check-reads-a-literal-as-bytea {
 expect {
     \x6162
 }
-@sqlstate 42601
-expect @tursopg error {}
 
 @compat-gap "operator:bytea || bytea"
 test bytea-default-reads-a-literal-as-bytea {

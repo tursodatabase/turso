@@ -1,0 +1,53 @@
+# Known tursopg gaps against PostgreSQL: the order of jsonb
+#
+# PostgreSQL sorts and indexes jsonb with its own order. tursopg stores the
+# text that jsonb_out writes and has no order of its own for it, so it
+# refuses ORDER BY and CREATE INDEX on a jsonb column instead of sorting by
+# the text, which would give another order.
+#
+# Each test with a `@compat-gap "<kind>:<object>"` label records a known
+# difference: its default `expect` block is PostgreSQL 18's answer and its
+# `expect @tursopg` block is tursopg's current answer. When tursopg gives the
+# PostgreSQL answer, the tursopg run fails with "gap fixed": then delete only
+# `@compat-gap` and the `expect @tursopg` block, and keep the test.
+
+@database :memory:
+
+@compat-gap "type:jsonb"
+test jsonb-column-can-be-sorted {
+    CREATE TABLE docs (id integer PRIMARY KEY, body jsonb);
+    INSERT INTO docs VALUES (1, '{"a":1}');
+    SELECT body FROM docs ORDER BY body;
+}
+expect {
+    {"a": 1}
+}
+@sqlstate 42601
+expect @tursopg error {}
+
+@compat-gap "type:jsonb"
+test jsonb-column-can-be-indexed {
+    CREATE TABLE docs (id integer PRIMARY KEY, body jsonb);
+    INSERT INTO docs VALUES (1, '{"a":1}');
+    CREATE INDEX docs_body ON docs (body);
+    SELECT count(*) FROM docs;
+}
+expect {
+    1
+}
+@sqlstate 42601
+expect @tursopg error {}
+
+@compat-gap "type:jsonb"
+test column-of-a-domain-over-jsonb-can-be-sorted {
+    CREATE DOMAIN jsonb_doc AS jsonb;
+    CREATE TABLE docs (id integer PRIMARY KEY, body jsonb_doc);
+    INSERT INTO docs VALUES (1, '[10]'), (2, '[9]');
+    SELECT body FROM docs ORDER BY body;
+}
+expect {
+    [9]
+    [10]
+}
+@sqlstate 42601
+expect @tursopg error {}

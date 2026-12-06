@@ -93,7 +93,7 @@ The PostgreSQL frontend exposes primary keys through its system catalogs, includ
 
 #### AUTOINCREMENT
 
-The `AUTOINCREMENT` keyword can only be used with `INTEGER PRIMARY KEY`. It prevents the reuse of rowid values from previously deleted rows by maintaining a counter in the `sqlite_sequence` system table.
+The `AUTOINCREMENT` keyword can only be used with `INTEGER PRIMARY KEY`. It prevents the reuse of rowid values from previously deleted rows by maintaining a counter in the `sqlite_sequence` system table. The `name` column of `sqlite_sequence` has the table name with the case that `CREATE TABLE` gave it.
 
 ```sql
 CREATE TABLE events (
@@ -109,7 +109,7 @@ Without `AUTOINCREMENT`, Turso may reuse rowid values after rows are deleted. Wi
 </Info>
 
 <Warning>
-**AUTOINCREMENT under MVCC (`journal_mode=experimental_mvcc`)**: `sqlite_sequence` is updated lazily — only when the WAL is checkpointed. Between checkpoints it may lag the actual high-water mark or be empty for a freshly-created AUTOINCREMENT table. Do **not** rely on `sqlite_sequence` to recover the current value in MVCC mode. Instead, query the internal sequence backing table directly:
+**AUTOINCREMENT under MVCC (`journal_mode=mvcc`)**: `sqlite_sequence` is updated lazily — only when the WAL is checkpointed. Between checkpoints it may lag the actual high-water mark or be empty for a freshly-created AUTOINCREMENT table. Do **not** rely on `sqlite_sequence` to recover the current value in MVCC mode. Instead, query the internal sequence backing table directly:
 
 ```sql
 SELECT MAX(value) FROM "__turso_internal_seq___turso_internal_autoincrement_<table_name>";
@@ -322,6 +322,8 @@ Foreign key constraints enforce referential integrity between tables. They ensur
 Foreign key enforcement is off by default. Enable it with `PRAGMA foreign_keys = ON;` before performing operations that should be checked.
 </Info>
 
+The PostgreSQL frontend rejects a `CREATE TABLE` with a foreign key that references a table or column that does not exist, a view, a sequence, an index, a system catalog, the same column twice, columns that have no PRIMARY KEY or UNIQUE constraint, or a different number of columns than the foreign key has, as PostgreSQL does. It reports these errors in the same order as PostgreSQL, so a missing table is reported before a wrong number of columns.
+
 #### Syntax
 
 ```sql
@@ -336,6 +338,8 @@ FOREIGN KEY (column-name [, column-name ...])
     [ON DELETE action] [ON UPDATE action]
     [DEFERRABLE INITIALLY DEFERRED]
 ```
+
+The columns in `FOREIGN KEY (...)` must be columns of the table. Otherwise `CREATE TABLE` fails with `unknown column "name" in foreign key definition`, as in SQLite.
 
 #### Foreign Key Actions
 
@@ -397,20 +401,6 @@ Every column in a STRICT table must have an explicit type declaration.
 CREATE TABLE bad (
     id INTEGER PRIMARY KEY,
     data  -- error: missing type
-) STRICT;
-```
-
-<Info>
-**Turso Extension**: STRICT tables also support custom types defined with [CREATE TYPE](/docs/sql-reference/statements/create-type) and [array types](/docs/sql-reference/data-types#array-types). Custom types extend the type system with user-defined encoding, decoding, validation, and operator overloading. Array columns are declared by appending `[]` to a base type.
-</Info>
-
-```sql
-CREATE TABLE events (
-    id uuid PRIMARY KEY,
-    name varchar(100) NOT NULL,
-    event_date date,
-    is_active boolean DEFAULT 1,
-    tags TEXT[]
 ) STRICT;
 ```
 
@@ -512,5 +502,4 @@ CREATE TABLE IF NOT EXISTS sessions (
 - [DROP TABLE](/docs/sql-reference/statements/drop-table) for removing tables
 - [Data Types](/docs/sql-reference/data-types) for type affinity and STRICT table types
 - [CREATE INDEX](/docs/sql-reference/statements/create-index) for indexing table columns
-- [CREATE TYPE](/docs/sql-reference/statements/create-type) for custom types in STRICT tables
 - [INSERT](/docs/sql-reference/statements/insert) for adding rows to a table

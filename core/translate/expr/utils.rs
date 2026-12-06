@@ -47,7 +47,13 @@ pub fn as_binary_components(
             }
             Ok(Some((lhs.as_ref(), (*operator).into(), rhs.as_ref())))
         }
-        ast::Expr::Like { lhs, not, rhs, .. } => Ok(Some((
+        ast::Expr::Like {
+            lhs,
+            not,
+            rhs,
+            op: _op,
+            escape: _escape,
+        } => Ok(Some((
             lhs.as_ref(),
             ConstraintOperator::Like { not: *not },
             rhs.as_ref(),
@@ -60,12 +66,28 @@ pub fn as_binary_components(
 /// e.g. (((t.x > 5))) -> t.x > 5
 pub fn unwrap_parens(expr: &ast::Expr) -> Result<&ast::Expr> {
     match expr {
-        ast::Expr::Column { .. } => Ok(expr),
+        ast::Expr::Column {
+            database: _database,
+            table: _table,
+            column: _column,
+            is_rowid_alias: _is_rowid_alias,
+        } => Ok(expr),
         ast::Expr::Parenthesized(exprs) => match exprs.len() {
             1 => unwrap_parens(exprs.first().unwrap()),
             _ => Ok(expr), // If the expression is e.g. (x, y), as used in e.g. (x, y) IN (SELECT ...), return as is.
         },
         _ => Ok(expr),
+    }
+}
+
+/// The name, as written, of `expr` if it is a column reference: `X` in
+/// `t.X`, `(X)` or `X COLLATE nocase`.
+pub(crate) fn column_reference_name(expr: &ast::Expr) -> Option<&ast::Name> {
+    match skip_parens_and_collate(expr) {
+        ast::Expr::Id(name)
+        | ast::Expr::Qualified(_, name)
+        | ast::Expr::DoublyQualified(_, _, name) => Some(name),
+        _ => None,
     }
 }
 
@@ -81,12 +103,23 @@ pub fn unwrap_parens(expr: &ast::Expr) -> Result<&ast::Expr> {
 /// evaluator, the condition emitter, and the index-seek guard in the
 /// optimizer — must call this one function, so they cannot drift apart.
 pub fn truth_test_rhs(expr: &ast::Expr) -> Option<bool> {
-    match expr {
+    match skip_parens_and_collate(expr) {
         ast::Expr::Literal(ast::Literal::True) => Some(true),
         ast::Expr::Literal(ast::Literal::False) => Some(false),
-        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => truth_test_rhs(&exprs[0]),
-        ast::Expr::Collate(inner, _) => truth_test_rhs(inner),
         _ => None,
+    }
+}
+
+/// Skip parentheses and COLLATE around an expression. SQLite's parser keeps
+/// no node for parentheses, and SQLite's sqlite3ExprSkipCollate() skips
+/// COLLATE, so `(t.x) COLLATE nocase` names a column like `t.x` does.
+pub fn skip_parens_and_collate(mut expr: &ast::Expr) -> &ast::Expr {
+    loop {
+        match expr {
+            ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => expr = &exprs[0],
+            ast::Expr::Collate(inner, _) => expr = inner,
+            _ => return expr,
+        }
     }
 }
 

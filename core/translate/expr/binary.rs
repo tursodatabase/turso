@@ -328,7 +328,7 @@ pub(super) fn emit_binary_expr_row_valued(
                     rhs,
                     target_pc: next_cmp_label,
                     flags: CmpInsFlags::default().with_affinity(aff),
-                    collation,
+                    collation: collation.clone(),
                 });
                 let true_label = program.allocate_label();
                 match order_op {
@@ -444,6 +444,7 @@ pub(crate) fn row_value_component_expr(expr: &Expr, idx: usize) -> Result<Cow<'_
                 ast::SubqueryType::RowValue {
                     result_reg_start,
                     num_regs,
+                    column,
                     row_count_reg,
                 },
         } if *num_regs > 1 && idx < *num_regs => Ok(Cow::Owned(Expr::SubqueryResult {
@@ -451,8 +452,9 @@ pub(crate) fn row_value_component_expr(expr: &Expr, idx: usize) -> Result<Cow<'_
             lhs: None,
             not_in: *not_in,
             query_type: ast::SubqueryType::RowValue {
-                result_reg_start: result_reg_start + idx,
+                result_reg_start: *result_reg_start,
                 num_regs: 1,
+                column: column + idx,
                 row_count_reg: *row_count_reg,
             },
         })),
@@ -522,9 +524,10 @@ pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
         | Expr::Qualified(..)
         | Expr::Raise(..)
         | Expr::Register { .. }
+        | Expr::AggregateOfEnclosingQuery { .. }
         | Expr::RowId { .. }
         | Expr::Unary(..)
-        | Expr::Variable(_) => 1,
+        | Expr::Parameter(_) => 1,
         Expr::Array { .. } | Expr::Subscript { .. } => {
             unreachable!("Array and Subscript are desugared into function calls by the parser")
         }
@@ -549,105 +552,25 @@ pub(super) fn emit_binary_insn(
         affinity = comparison_affinity(lhs_expr, rhs_expr, &metadata);
     }
     let collation = || comparison_collation(lhs_expr, rhs_expr, &metadata);
-    let cmp_flags = || CmpInsFlags::default().with_affinity(affinity);
 
     match op {
-        ast::Operator::NotEquals => {
+        ast::Operator::NotEquals
+        | ast::Operator::Equals
+        | ast::Operator::Less
+        | ast::Operator::LessEquals
+        | ast::Operator::Greater
+        | ast::Operator::GreaterEquals => {
             let if_true_label = program.allocate_label();
             wrap_eval_jump_expr_zero_or_null(
                 program,
-                Insn::Ne {
+                comparison_insn(
+                    op,
                     lhs,
                     rhs,
-                    target_pc: if_true_label,
-                    flags: cmp_flags(),
-                    collation: collation()?,
-                },
-                target_register,
-                if_true_label,
-                lhs,
-                rhs,
-            );
-        }
-        ast::Operator::Equals => {
-            let if_true_label = program.allocate_label();
-            wrap_eval_jump_expr_zero_or_null(
-                program,
-                Insn::Eq {
-                    lhs,
-                    rhs,
-                    target_pc: if_true_label,
-                    flags: cmp_flags(),
-                    collation: collation()?,
-                },
-                target_register,
-                if_true_label,
-                lhs,
-                rhs,
-            );
-        }
-        ast::Operator::Less => {
-            let if_true_label = program.allocate_label();
-            wrap_eval_jump_expr_zero_or_null(
-                program,
-                Insn::Lt {
-                    lhs,
-                    rhs,
-                    target_pc: if_true_label,
-                    flags: cmp_flags(),
-                    collation: collation()?,
-                },
-                target_register,
-                if_true_label,
-                lhs,
-                rhs,
-            );
-        }
-        ast::Operator::LessEquals => {
-            let if_true_label = program.allocate_label();
-            wrap_eval_jump_expr_zero_or_null(
-                program,
-                Insn::Le {
-                    lhs,
-                    rhs,
-                    target_pc: if_true_label,
-                    flags: cmp_flags(),
-                    collation: collation()?,
-                },
-                target_register,
-                if_true_label,
-                lhs,
-                rhs,
-            );
-        }
-        ast::Operator::Greater => {
-            let if_true_label = program.allocate_label();
-            wrap_eval_jump_expr_zero_or_null(
-                program,
-                Insn::Gt {
-                    lhs,
-                    rhs,
-                    target_pc: if_true_label,
-                    flags: cmp_flags(),
-                    collation: collation()?,
-                },
-                target_register,
-                if_true_label,
-                lhs,
-                rhs,
-            );
-        }
-        ast::Operator::GreaterEquals => {
-            let if_true_label = program.allocate_label();
-            wrap_eval_jump_expr_zero_or_null(
-                program,
-                Insn::Ge {
-                    lhs,
-                    rhs,
-                    target_pc: if_true_label,
-                    flags: cmp_flags(),
-                    collation: collation()?,
-                },
+                    if_true_label,
+                    CmpInsFlags::default().with_affinity(affinity),
+                    collation()?,
+                ),
                 target_register,
                 if_true_label,
                 lhs,
@@ -731,32 +654,18 @@ pub(super) fn emit_binary_insn(
                 dest: target_register,
             });
         }
-        ast::Operator::Is => {
+        ast::Operator::Is | ast::Operator::IsNot => {
             let if_true_label = program.allocate_label();
             wrap_eval_jump_expr(
                 program,
-                Insn::Eq {
+                comparison_insn(
+                    op,
                     lhs,
                     rhs,
-                    target_pc: if_true_label,
-                    flags: CmpInsFlags::default().null_eq().with_affinity(affinity),
-                    collation: collation()?,
-                },
-                target_register,
-                if_true_label,
-            );
-        }
-        ast::Operator::IsNot => {
-            let if_true_label = program.allocate_label();
-            wrap_eval_jump_expr(
-                program,
-                Insn::Ne {
-                    lhs,
-                    rhs,
-                    target_pc: if_true_label,
-                    flags: CmpInsFlags::default().null_eq().with_affinity(affinity),
-                    collation: collation()?,
-                },
+                    if_true_label,
+                    CmpInsFlags::default().with_affinity(affinity),
+                    collation()?,
+                ),
                 target_register,
                 if_true_label,
             );
@@ -772,13 +681,9 @@ pub(super) fn emit_binary_insn(
 
             program.emit_insn(Insn::Function {
                 constant_mask: 0,
-                start_reg: start,
-                dest: target_register,
-                func: FuncCtx {
-                    func: Func::Json(json_func),
-                    arg_count: 2,
-                    collation: CollationSeq::BINARY,
-                },
+                start_reg: crate::vdbe::insn::to_u32(start),
+                dest: crate::vdbe::insn::to_u32(target_register),
+                func: FuncCtx::new(Func::Json(json_func), 2),
             })
         }
         ast::Operator::Concat => {
@@ -803,13 +708,9 @@ pub(super) fn emit_binary_insn(
             let start = contiguous_operands(program, lhs, rhs);
             program.emit_insn(Insn::Function {
                 constant_mask: 0,
-                start_reg: start,
-                dest: target_register,
-                func: FuncCtx {
-                    func,
-                    arg_count: 2,
-                    collation: CollationSeq::BINARY,
-                },
+                start_reg: crate::vdbe::insn::to_u32(start),
+                dest: crate::vdbe::insn::to_u32(target_register),
+                func: FuncCtx::new(func, 2),
             });
         }
         other_unimplemented => todo!("{:?}", other_unimplemented),
@@ -831,12 +732,24 @@ pub(super) fn emit_binary_condition_insn(
     condition_metadata: ConditionMetadata,
     resolver: &Resolver,
 ) -> Result<()> {
-    let metadata = ExprContext::new(referenced_tables, resolver);
-    let mut affinity = Affinity::Blob;
-    if op.is_comparison() {
-        affinity = comparison_affinity(lhs_expr, rhs_expr, &metadata);
+    if !op.is_comparison() {
+        // The other operators give a value, so the jump tests that value.
+        emit_binary_insn(
+            program,
+            op,
+            lhs,
+            rhs,
+            target_register,
+            lhs_expr,
+            rhs_expr,
+            referenced_tables,
+            resolver,
+        )?;
+        emit_cond_jump(program, condition_metadata, target_register);
+        return Ok(());
     }
-    let collation = || comparison_collation(lhs_expr, rhs_expr, &metadata);
+    let metadata = ExprContext::new(referenced_tables, resolver);
+    let affinity = comparison_affinity(lhs_expr, rhs_expr, &metadata);
 
     let opposite_op = match op {
         ast::Operator::NotEquals => ast::Operator::Equals,
@@ -847,7 +760,7 @@ pub(super) fn emit_binary_condition_insn(
         ast::Operator::GreaterEquals => ast::Operator::Less,
         ast::Operator::Is => ast::Operator::IsNot,
         ast::Operator::IsNot => ast::Operator::Is,
-        other => *other,
+        other => unreachable!("{other:?} is not a comparison operator"),
     };
 
     // For conditional jumps we need to use the opposite comparison operator
@@ -858,21 +771,15 @@ pub(super) fn emit_binary_condition_insn(
     // when evaluating "x=1", because we are jumping over the "y=2" condition, and if the condition
     // is false we move on to the "y=2" condition without jumping.
     let op_to_use = if condition_metadata.jump_if_condition_is_true {
-        *op
+        op
     } else {
-        opposite_op
+        &opposite_op
     };
 
-    // Set the "jump if NULL" flag when the NULL target matches the jump target.
-    // When jump_if_condition_is_true: we jump on true, so set jump_if_null when NULL should also jump (e.g. CHECK constraints in integrity_check).
-    // When !jump_if_condition_is_true: we jump on false, so set jump_if_null when NULL should also jump (standard SQL 3-valued logic).
+    // Set the "jump if NULL" flag when the NULL target is the jump target: the
+    // false target in WHERE, and the true target in a CHECK constraint.
     let mut flags = CmpInsFlags::default().with_affinity(affinity);
-    if condition_metadata.jump_if_condition_is_true {
-        if condition_metadata.jump_target_when_null == condition_metadata.jump_target_when_true {
-            flags = flags.jump_if_null()
-        }
-    } else if condition_metadata.jump_target_when_null == condition_metadata.jump_target_when_false
-    {
+    if condition_metadata.null_jumps() {
         flags = flags.jump_if_null()
     };
 
@@ -882,243 +789,87 @@ pub(super) fn emit_binary_condition_insn(
         condition_metadata.jump_target_when_false
     };
 
-    // For conditional jumps that don't have a clear "opposite op" (e.g. x+y), we check whether the result is nonzero/nonnull
-    // (or zero/null) depending on the condition metadata.
-    let eval_result = |program: &mut ProgramBuilder, result_reg: usize| {
-        if condition_metadata.jump_if_condition_is_true {
-            program.emit_insn(Insn::If {
-                reg: result_reg,
-                target_pc,
-                jump_if_null: false,
-            });
-        } else {
-            program.emit_insn(Insn::IfNot {
-                reg: result_reg,
-                target_pc,
-                jump_if_null: true,
-            });
-        }
-    };
-
-    match op_to_use {
-        ast::Operator::NotEquals => {
-            program.emit_insn(Insn::Ne {
-                lhs,
-                rhs,
-                target_pc,
-                flags,
-                collation: collation()?,
-            });
-        }
-        ast::Operator::Equals => {
-            program.emit_insn(Insn::Eq {
-                lhs,
-                rhs,
-                target_pc,
-                flags,
-                collation: collation()?,
-            });
-        }
-        ast::Operator::Less => {
-            program.emit_insn(Insn::Lt {
-                lhs,
-                rhs,
-                target_pc,
-                flags,
-                collation: collation()?,
-            });
-        }
-        ast::Operator::LessEquals => {
-            program.emit_insn(Insn::Le {
-                lhs,
-                rhs,
-                target_pc,
-                flags,
-                collation: collation()?,
-            });
-        }
-        ast::Operator::Greater => {
-            program.emit_insn(Insn::Gt {
-                lhs,
-                rhs,
-                target_pc,
-                flags,
-                collation: collation()?,
-            });
-        }
-        ast::Operator::GreaterEquals => {
-            program.emit_insn(Insn::Ge {
-                lhs,
-                rhs,
-                target_pc,
-                flags,
-                collation: collation()?,
-            });
-        }
-        ast::Operator::Is => {
-            program.emit_insn(Insn::Eq {
-                lhs,
-                rhs,
-                target_pc,
-                flags: flags.null_eq(),
-                collation: collation()?,
-            });
-        }
-        ast::Operator::IsNot => {
-            program.emit_insn(Insn::Ne {
-                lhs,
-                rhs,
-                target_pc,
-                flags: flags.null_eq(),
-                collation: collation()?,
-            });
-        }
-        ast::Operator::Add => {
-            program.emit_insn(Insn::Add {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-            eval_result(program, target_register);
-        }
-        ast::Operator::Subtract => {
-            program.emit_insn(Insn::Subtract {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-            eval_result(program, target_register);
-        }
-        ast::Operator::Multiply => {
-            program.emit_insn(Insn::Multiply {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-            eval_result(program, target_register);
-        }
-        ast::Operator::Divide => {
-            program.emit_insn(Insn::Divide {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-            eval_result(program, target_register);
-        }
-        ast::Operator::Modulus => {
-            program.emit_insn(Insn::Remainder {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-            eval_result(program, target_register);
-        }
-        ast::Operator::And => {
-            program.emit_insn(Insn::And {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-            eval_result(program, target_register);
-        }
-        ast::Operator::Or => {
-            program.emit_insn(Insn::Or {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-            eval_result(program, target_register);
-        }
-        ast::Operator::BitwiseAnd => {
-            program.emit_insn(Insn::BitAnd {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-            eval_result(program, target_register);
-        }
-        ast::Operator::BitwiseOr => {
-            program.emit_insn(Insn::BitOr {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-            eval_result(program, target_register);
-        }
-        ast::Operator::RightShift => {
-            program.emit_insn(Insn::ShiftRight {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-            eval_result(program, target_register);
-        }
-        ast::Operator::LeftShift => {
-            program.emit_insn(Insn::ShiftLeft {
-                lhs,
-                rhs,
-                dest: target_register,
-            });
-            eval_result(program, target_register);
-        }
-        #[cfg(feature = "json")]
-        op @ (ast::Operator::ArrowRight | ast::Operator::ArrowRightShift) => {
-            let json_func = match op {
-                ast::Operator::ArrowRight => JsonFunc::JsonArrowExtract,
-                ast::Operator::ArrowRightShift => JsonFunc::JsonArrowShiftExtract,
-                _ => unreachable!(),
-            };
-            let start = contiguous_operands(program, lhs, rhs);
-
-            program.emit_insn(Insn::Function {
-                constant_mask: 0,
-                start_reg: start,
-                dest: target_register,
-                func: FuncCtx {
-                    func: Func::Json(json_func),
-                    arg_count: 2,
-                    collation: CollationSeq::BINARY,
-                },
-            });
-            eval_result(program, target_register);
-        }
-        ast::Operator::Concat => {
-            if is_array(lhs_expr, referenced_tables, resolver)
-                || is_array(rhs_expr, referenced_tables, resolver)
-            {
-                program.emit_insn(Insn::ArrayConcat {
-                    lhs,
-                    rhs,
-                    dest: target_register,
-                });
-            } else {
-                program.emit_insn(Insn::Concat {
-                    lhs,
-                    rhs,
-                    dest: target_register,
-                });
-            }
-            eval_result(program, target_register);
-        }
-        ast::Operator::ArrayContains | ast::Operator::ArrayOverlap => {
-            let func = containment_func(op, lhs_expr, rhs_expr, referenced_tables, resolver)?;
-            let start = contiguous_operands(program, lhs, rhs);
-            program.emit_insn(Insn::Function {
-                constant_mask: 0,
-                start_reg: start,
-                dest: target_register,
-                func: FuncCtx {
-                    func,
-                    arg_count: 2,
-                    collation: CollationSeq::BINARY,
-                },
-            });
-            eval_result(program, target_register);
-        }
-        other_unimplemented => todo!("{:?}", other_unimplemented),
-    }
-
+    program.emit_insn(comparison_insn(
+        op_to_use,
+        lhs,
+        rhs,
+        target_pc,
+        flags,
+        comparison_collation(lhs_expr, rhs_expr, &metadata)?,
+    ));
     Ok(())
+}
+
+/// The instruction that jumps to `target_pc` when `lhs op rhs` is true. `op`
+/// is a comparison operator: `=`, `!=`, `<`, `<=`, `>`, `>=`, `IS` or
+/// `IS NOT`. `IS` and `IS NOT` compare NULL as equal to NULL.
+fn comparison_insn(
+    op: &ast::Operator,
+    lhs: usize,
+    rhs: usize,
+    target_pc: BranchOffset,
+    flags: CmpInsFlags,
+    collation: CollationSeq,
+) -> Insn {
+    match op {
+        ast::Operator::Equals => Insn::Eq {
+            lhs,
+            rhs,
+            target_pc,
+            flags,
+            collation,
+        },
+        ast::Operator::NotEquals => Insn::Ne {
+            lhs,
+            rhs,
+            target_pc,
+            flags,
+            collation,
+        },
+        ast::Operator::Less => Insn::Lt {
+            lhs,
+            rhs,
+            target_pc,
+            flags,
+            collation,
+        },
+        ast::Operator::LessEquals => Insn::Le {
+            lhs,
+            rhs,
+            target_pc,
+            flags,
+            collation,
+        },
+        ast::Operator::Greater => Insn::Gt {
+            lhs,
+            rhs,
+            target_pc,
+            flags,
+            collation,
+        },
+        ast::Operator::GreaterEquals => Insn::Ge {
+            lhs,
+            rhs,
+            target_pc,
+            flags,
+            collation,
+        },
+        ast::Operator::Is => Insn::Eq {
+            lhs,
+            rhs,
+            target_pc,
+            flags: flags.null_eq(),
+            collation,
+        },
+        ast::Operator::IsNot => Insn::Ne {
+            lhs,
+            rhs,
+            target_pc,
+            flags: flags.null_eq(),
+            collation,
+        },
+        other => unreachable!("{other:?} is not a comparison operator"),
+    }
 }
 
 /// The function that runs `lhs @> rhs` or `lhs && rhs`. When neither operand

@@ -3,7 +3,8 @@
 //!
 //!     cargo run -p turso_pg_catalog_gen
 //!
-//! The two paths can be given as arguments, the input first.
+//! The paths can be given as arguments: `postgres.bki`, the output, and
+//! `system_functions.sql`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -20,6 +21,11 @@ fn main() -> ExitCode {
         .map(PathBuf::from)
         .unwrap_or_else(|| catalog_dir.join("src/generated.rs"));
 
+    let functions_input = args
+        .next()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| catalog_dir.join("upstream/system_functions.sql"));
+
     let bki = match std::fs::read_to_string(&input) {
         Ok(bki) => bki,
         Err(error) => {
@@ -27,7 +33,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let code = match turso_pg_catalog_gen::generate(&bki) {
+    let system_functions = match std::fs::read_to_string(&functions_input) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("error: cannot read {}: {error}", functions_input.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = match turso_pg_catalog_gen::generate(&bki, &system_functions) {
         Ok(code) => code,
         Err(error) => {
             eprintln!("error: {}: {error}", input.display());

@@ -1,0 +1,437 @@
+//! DROP and ALTER statements on the tables and schemas of a foreign key
+//! between two schemas.
+//!
+//! tursopg refuses `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY` and
+//! `ALTER TABLE ... DROP CONSTRAINT`. Gaps E-10 and E-12 in
+//! `conformance/pg-sqltests/gaps/ddl-catalog.sqltest` are the tests of that.
+//! The one test of E-10 here adds a foreign key over a row without a parent,
+//! which the test there does not do.
+
+use super::{connect_to_users_and_profiles, connect_with_foreign_keys, rows};
+use crate::common::TempDatabase;
+
+// E-116: DROP TABLE of a table that a foreign key references
+// tursopg: SQLSTATE 23503 with the message of SQLite.
+// PostgreSQL: SQLSTATE 2BP01 with the message
+// cannot drop table auth.users because other objects depend on it
+// the DETAIL
+// constraint profiles_user_id_fkey on table profiles depends on table auth.users
+// and the HINT
+// Use DROP ... CASCADE to drop the dependent objects too.
+#[turso_macros::test]
+fn gap_e_116_tursopg_returns_wrong_result_drop_of_a_table_that_another_schema_references(
+    db: TempDatabase,
+) {
+    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
+    let conn = connect_to_users_and_profiles(&db);
+
+    // WHEN: `auth.users` is dropped.
+    let error = conn.execute("DROP TABLE auth.users").unwrap_err();
+
+    // THEN: the drop fails and the table stays. The SQLSTATE is the one of
+    // a row that is still referenced.
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(rows(&conn, "SELECT count(*) FROM auth.users"), "2");
+}
+
+// E-117: DROP TABLE of a referenced table that no row references
+// tursopg: drops the table and keeps the foreign key. After that, an insert
+// into `profiles` fails with SQLSTATE 23503 and the message
+// foreign key mismatch - "profiles" referencing "users"
+// PostgreSQL: the DROP fails with SQLSTATE 2BP01 and the message
+// cannot drop table auth.users because other objects depend on it
+// The table stays, and the insert of a profile of user 2 is accepted.
+#[turso_macros::test]
+fn gap_e_117_tursopg_returns_wrong_result_drop_of_a_referenced_table_that_no_row_references(
+    db: TempDatabase,
+) {
+    // GIVEN: users 1 and 2 in `auth`, and a `profiles` table in `public`
+    // that references `auth.users` and has no rows.
+    let conn = connect_to_users_and_profiles(&db);
+    conn.execute("DELETE FROM profiles").unwrap();
+
+    // WHEN: `auth.users` is dropped.
+    conn.execute("DROP TABLE auth.users").unwrap();
+
+    // THEN: the table is gone, and `profiles` accepts no row with a user.
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT count(*) FROM pg_class WHERE relname = 'users'"
+        ),
+        "0"
+    );
+    let error = conn
+        .execute("INSERT INTO profiles VALUES (11, 2)")
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(
+        error.message,
+        r#"foreign key mismatch - "profiles" referencing "users""#
+    );
+}
+
+// E-118: DROP TABLE CASCADE of a table that a foreign key references
+// tursopg: SQLSTATE 0A000, DROP ... CASCADE is not supported when a table
+// that stays references the dropped table.
+// PostgreSQL: drops `auth.users` and the foreign key. `profiles` keeps its
+// rows and then accepts each value of `user_id`.
+#[turso_macros::test]
+fn gap_e_118_tursopg_returns_wrong_result_drop_cascade_of_a_table_that_another_schema_references(
+    db: TempDatabase,
+) {
+    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
+    let conn = connect_to_users_and_profiles(&db);
+
+    // WHEN: `auth.users` is dropped with `CASCADE`.
+    let error = conn.execute("DROP TABLE auth.users CASCADE").unwrap_err();
+
+    // THEN: the statement is refused, and the table and the foreign key stay.
+    assert_eq!(error.sqlstate, "0A000");
+    assert_eq!(rows(&conn, "SELECT count(*) FROM auth.users"), "2");
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT count(*) FROM pg_constraint WHERE contype = 'f'"
+        ),
+        "1"
+    );
+}
+
+// E-119: DROP TABLE of the parent and the child in one statement
+// tursopg: SQLSTATE 23503 with the message of SQLite, and no table is dropped.
+// PostgreSQL: drops the two tables.
+#[turso_macros::test]
+fn gap_e_119_tursopg_returns_wrong_result_drop_of_parent_and_child_in_one_statement(
+    db: TempDatabase,
+) {
+    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
+    let conn = connect_to_users_and_profiles(&db);
+
+    // WHEN: `auth.users` and `profiles` are dropped in one statement, the
+    // parent first.
+    let error = conn.execute("DROP TABLE auth.users, profiles").unwrap_err();
+
+    // THEN: the statement fails and the two tables stay.
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT count(*) FROM pg_class WHERE relname IN ('users', 'profiles')"
+        ),
+        "2"
+    );
+}
+
+#[turso_macros::test]
+fn drop_of_the_parent_table_is_accepted_after_drop_of_the_child_table(db: TempDatabase) {
+    // GIVEN: users 1 and 2 in `auth`. The `profiles` table in `public` that
+    // referenced them was dropped.
+    let conn = connect_to_users_and_profiles(&db);
+    conn.execute("DROP TABLE profiles").unwrap();
+
+    // WHEN: `auth.users` is dropped.
+    conn.execute("DROP TABLE auth.users").unwrap();
+
+    // THEN: the table is gone.
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT count(*) FROM pg_class WHERE relname = 'users'"
+        ),
+        "0"
+    );
+}
+
+// E-120: DROP SCHEMA CASCADE of the schema of a referenced table
+// tursopg: drops `auth.users` and keeps the foreign key. After that, an
+// insert into `profiles` fails with SQLSTATE 23503 and the message
+// foreign key mismatch - "profiles" referencing "users"
+// PostgreSQL: drops the foreign key with the table. `profiles` keeps its
+// rows, accepts the insert, and `pg_constraint` has no foreign key.
+#[turso_macros::test]
+fn gap_e_120_tursopg_returns_wrong_result_drop_schema_cascade_of_the_schema_of_the_parent(
+    db: TempDatabase,
+) {
+    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
+    let conn = connect_to_users_and_profiles(&db);
+
+    // WHEN: the schema `auth` is dropped with `CASCADE`.
+    conn.execute("DROP SCHEMA auth CASCADE").unwrap();
+
+    // THEN: `profiles` keeps its row, but its foreign key stays and refuses
+    // new rows.
+    assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "10|1");
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT count(*) FROM pg_constraint WHERE contype = 'f'"
+        ),
+        "1"
+    );
+    let error = conn
+        .execute("INSERT INTO profiles VALUES (11, 99)")
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(
+        error.message,
+        r#"foreign key mismatch - "profiles" referencing "users""#
+    );
+}
+
+#[turso_macros::test]
+fn drop_schema_cascade_of_the_schema_of_the_child_frees_the_parent(db: TempDatabase) {
+    // GIVEN: an order in `app` that references customer 1 in `public`.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE SCHEMA app;
+         CREATE TABLE customers (id int PRIMARY KEY);
+         CREATE TABLE app.orders (id int PRIMARY KEY, customer_id int REFERENCES public.customers (id));
+         INSERT INTO customers VALUES (1);
+         INSERT INTO app.orders VALUES (100, 1);",
+    )
+    .unwrap();
+
+    // WHEN: the schema `app` is dropped with `CASCADE`.
+    conn.execute("DROP SCHEMA app CASCADE").unwrap();
+
+    // THEN: the foreign key is gone, and customer 1 can be deleted.
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT count(*) FROM pg_constraint WHERE contype = 'f'"
+        ),
+        "0"
+    );
+    conn.execute("DELETE FROM customers WHERE id = 1").unwrap();
+    assert_eq!(rows(&conn, "SELECT count(*) FROM customers"), "0");
+}
+
+#[turso_macros::test]
+fn foreign_key_follows_the_parent_table_when_it_is_renamed(db: TempDatabase) {
+    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
+    // `auth.users` was renamed to `auth.accounts`.
+    let conn = connect_to_users_and_profiles(&db);
+    conn.execute("ALTER TABLE auth.users RENAME TO accounts")
+        .unwrap();
+
+    // WHEN: a profile of user 99, who does not exist, is inserted.
+    let error = conn
+        .execute("INSERT INTO profiles VALUES (11, 99)")
+        .unwrap_err();
+
+    // THEN: the insert fails and names the parent table by its new name.
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(
+        error.detail.as_deref(),
+        Some(r#"Key (user_id)=(99) is not present in table "accounts"."#)
+    );
+}
+
+#[turso_macros::test]
+fn foreign_key_follows_the_parent_column_when_it_is_renamed(db: TempDatabase) {
+    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
+    // The key column `id` of `auth.users` was renamed to `uid`.
+    let conn = connect_to_users_and_profiles(&db);
+    conn.execute("ALTER TABLE auth.users RENAME COLUMN id TO uid")
+        .unwrap();
+
+    // WHEN: user 1, who has a profile, is deleted.
+    let error = conn
+        .execute("DELETE FROM auth.users WHERE uid = 1")
+        .unwrap_err();
+
+    // THEN: the delete fails and the user stays.
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(
+        rows(&conn, "SELECT uid FROM auth.users ORDER BY uid"),
+        "1 ; 2"
+    );
+}
+
+// E-121: name of a foreign key after its table is renamed
+// tursopg: names the foreign key "members_user_id_fkey", after the new name
+// of the table.
+// PostgreSQL: the foreign key keeps its name, "profiles_user_id_fkey".
+#[turso_macros::test]
+fn gap_e_121_tursopg_returns_wrong_result_foreign_key_keeps_its_name_when_the_child_table_is_renamed(
+    db: TempDatabase,
+) {
+    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
+    // `profiles` was renamed to `members`.
+    let conn = connect_to_users_and_profiles(&db);
+    conn.execute("ALTER TABLE profiles RENAME TO members")
+        .unwrap();
+
+    // WHEN: a member of user 99, who does not exist, is inserted.
+    let error = conn
+        .execute("INSERT INTO members VALUES (11, 99)")
+        .unwrap_err();
+
+    // THEN: the insert fails. The error names the foreign key after the new
+    // name of the table.
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(
+        error.constraint_name.as_deref(),
+        Some("members_user_id_fkey")
+    );
+}
+
+#[turso_macros::test]
+fn foreign_key_follows_the_child_column_when_it_is_renamed(db: TempDatabase) {
+    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
+    // The column `user_id` of `profiles` was renamed to `owner_id`.
+    let conn = connect_to_users_and_profiles(&db);
+    conn.execute("ALTER TABLE profiles RENAME COLUMN user_id TO owner_id")
+        .unwrap();
+
+    // WHEN: a profile of user 99, who does not exist, is inserted.
+    let error = conn
+        .execute("INSERT INTO profiles VALUES (11, 99)")
+        .unwrap_err();
+
+    // THEN: the insert fails and names the column by its new name.
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(
+        error.detail.as_deref(),
+        Some(r#"Key (owner_id)=(99) is not present in table "users"."#)
+    );
+}
+
+// E-10: ADD CONSTRAINT FOREIGN KEY
+// The test of E-10 in gaps/ddl-catalog.sqltest adds a foreign key to a table
+// without rows. This test adds it to a table with a row without a parent.
+// tursopg: SQLSTATE 0A000, ALTER TABLE ADD CONSTRAINT is not supported.
+// PostgreSQL: SQLSTATE 23503 with the message
+// insert or update on table "profiles" violates foreign key constraint "profiles_user_id_fkey"
+// and the DETAIL
+// Key (user_id)=(99) is not present in table "users".
+#[turso_macros::test]
+fn gap_e_10_tursopg_returns_wrong_result_add_constraint_foreign_key_over_a_row_without_a_parent(
+    db: TempDatabase,
+) {
+    // GIVEN: users in `auth`, and a `profiles` table in `public` without a
+    // foreign key. Profile 11 has user 99, who does not exist.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE SCHEMA auth;
+         CREATE TABLE auth.users (id int PRIMARY KEY);
+         CREATE TABLE profiles (id int PRIMARY KEY, user_id int);
+         INSERT INTO auth.users VALUES (1);
+         INSERT INTO profiles VALUES (10, 1), (11, 99);",
+    )
+    .unwrap();
+
+    // WHEN: a foreign key from `profiles` to `auth.users` is added.
+    let error = conn
+        .execute(
+            "ALTER TABLE profiles ADD CONSTRAINT profiles_user_id_fkey
+             FOREIGN KEY (user_id) REFERENCES auth.users (id)",
+        )
+        .unwrap_err();
+
+    // THEN: the statement fails and adds no foreign key. The SQLSTATE is the
+    // one of a statement that is not supported.
+    assert_eq!(error.sqlstate, "0A000");
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT count(*) FROM pg_constraint WHERE contype = 'f'"
+        ),
+        "0"
+    );
+}
+
+// E-122: ADD COLUMN with REFERENCES
+// tursopg: SQLSTATE 0A000, a REFERENCES clause in ALTER TABLE ADD COLUMN is
+// not supported.
+// PostgreSQL: adds the column and the foreign key. After that, an update of
+// `user_id` to a user that does not exist fails with SQLSTATE 23503.
+#[turso_macros::test]
+fn gap_e_122_tursopg_returns_wrong_result_alter_table_adds_a_column_that_references_another_schema(
+    db: TempDatabase,
+) {
+    // GIVEN: users in `auth`, and a `profiles` table in `public` without a
+    // `user_id` column.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE SCHEMA auth;
+         CREATE TABLE auth.users (id int PRIMARY KEY);
+         CREATE TABLE profiles (id int PRIMARY KEY);
+         INSERT INTO auth.users VALUES (1);
+         INSERT INTO profiles VALUES (10);",
+    )
+    .unwrap();
+
+    // WHEN: a column that references `auth.users` is added to `profiles`.
+    let error = conn
+        .execute("ALTER TABLE profiles ADD COLUMN user_id int REFERENCES auth.users (id)")
+        .unwrap_err();
+
+    // THEN: the statement is refused and adds no foreign key.
+    assert_eq!(error.sqlstate, "0A000");
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT count(*) FROM pg_constraint WHERE contype = 'f'"
+        ),
+        "0"
+    );
+}
+
+#[turso_macros::test]
+fn drop_of_the_column_of_a_foreign_key_to_another_schema_drops_the_foreign_key(db: TempDatabase) {
+    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
+    let conn = connect_to_users_and_profiles(&db);
+
+    // WHEN: the column `user_id` of `profiles` is dropped.
+    conn.execute("ALTER TABLE profiles DROP COLUMN user_id")
+        .unwrap();
+
+    // THEN: the column is gone, and user 1 can be deleted.
+    assert_eq!(rows(&conn, "SELECT id FROM profiles"), "10");
+    conn.execute("DELETE FROM auth.users WHERE id = 1").unwrap();
+}
+
+// E-124: ALTER TABLE SET SCHEMA
+// tursopg: SQLSTATE 0A000, ALTER TABLE ... SET SCHEMA is not supported.
+// PostgreSQL: moves the table to `identity`, and the foreign key follows it.
+// After that, a delete of user 1 from `identity.users` fails with SQLSTATE
+// 23503.
+#[turso_macros::test]
+fn gap_e_124_tursopg_returns_wrong_result_move_of_the_parent_table_to_another_schema(
+    db: TempDatabase,
+) {
+    // GIVEN: users 1 and 2 in `auth`, profile 10 of user 1 in `public`, and
+    // an empty schema `identity`.
+    let conn = connect_to_users_and_profiles(&db);
+    conn.execute("CREATE SCHEMA identity").unwrap();
+
+    // WHEN: `auth.users` is moved to the schema `identity`.
+    let error = conn
+        .execute("ALTER TABLE auth.users SET SCHEMA identity")
+        .unwrap_err();
+
+    // THEN: the statement is refused and the table stays in `auth`.
+    assert_eq!(error.sqlstate, "0A000");
+    assert_eq!(rows(&conn, "SELECT count(*) FROM auth.users"), "2");
+}
+
+// E-125: ALTER SCHEMA RENAME
+// tursopg: SQLSTATE 0A000, ALTER SCHEMA ... RENAME is not supported.
+// PostgreSQL: renames the schema, and the foreign key follows it. After
+// that, a delete of user 1 from `identity.users` fails with SQLSTATE 23503.
+#[turso_macros::test]
+fn gap_e_125_tursopg_returns_wrong_result_rename_of_the_schema_of_the_parent(db: TempDatabase) {
+    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
+    let conn = connect_to_users_and_profiles(&db);
+
+    // WHEN: the schema `auth` is renamed to `identity`.
+    let error = conn
+        .execute("ALTER SCHEMA auth RENAME TO identity")
+        .unwrap_err();
+
+    // THEN: the statement is refused and the schema keeps its name.
+    assert_eq!(error.sqlstate, "0A000");
+    assert_eq!(rows(&conn, "SELECT count(*) FROM auth.users"), "2");
+}

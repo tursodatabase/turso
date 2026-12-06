@@ -37,6 +37,7 @@ pub mod ast;
 pub mod builder;
 pub mod capabilities;
 pub mod context;
+pub mod edge_values;
 pub mod error;
 pub mod functions;
 pub mod generate;
@@ -56,7 +57,7 @@ pub use capabilities::{
     CanAggregate, CanCte, CanDelete, CanInsert, CanSelect, CanSubquery, CanUpdate, CanWindowFn,
     Capabilities, DmlOnly, Full, NoSubquery, SelectOnly,
 };
-pub use context::Context;
+pub use context::{Context, TransactionState};
 pub use error::{GenError, GenErrorKind};
 pub use functions::{FunctionCategory, FunctionDef, SCALAR_FUNCTIONS};
 pub use policy::{

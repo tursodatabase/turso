@@ -84,6 +84,7 @@ extern crate proc_macro;
 mod atomic_enum;
 mod codspeed;
 mod ext;
+mod funnel;
 mod test;
 
 // Import assertion proc macro implementations
@@ -737,6 +738,77 @@ pub fn allocation_site(attr: TokenStream, input: TokenStream) -> TokenStream {
         #body
     }));
     TokenStream::from(quote!(#function))
+}
+
+/// Marks a funnel: the one function that does a job, which other code must
+/// call instead of doing the job by hand. The attribute does not change the
+/// function. `scripts/lint/gen-funnel-rules.sh` makes the ast-grep rule
+/// `scripts/lint/rules/funnel-<id>.yml` from it. The rule bans the `bans`
+/// patterns in the `scope` files, outside of the functions that have
+/// `#[funnel(id = ...)]` with the same `id` and outside of `funnel_bypass!`.
+/// After you change a mark, run the script again. CI fails if the rule files
+/// are not up to date.
+///
+/// ```ignore
+/// #[turso_macros::funnel(
+///     id = "table-column-read",
+///     bans = ["Insn::Column { $$$ }"],          // ast-grep patterns
+///     scope = ["core/translate/emitter/**/*.rs"], // globs from the repo root
+///     ignores = [],                             // optional globs
+/// )]
+/// fn emit_columns_and_dependencies(...) { ... }
+///
+/// // An other entry point of the same funnel gives only the `id`.
+/// #[turso_macros::funnel(id = "table-column-read")]
+/// fn emit_stored_column(...) { ... }
+/// ```
+#[proc_macro_attribute]
+pub fn funnel(attr: TokenStream, item: TokenStream) -> TokenStream {
+    funnel::passthrough::<funnel::FunnelArgs>(attr.into(), item.into()).into()
+}
+
+/// Adds an anodized spec (`requires`, `maintains`, `captures`, `ensures`) to a
+/// function. It expands to `#[cfg_attr(anodized_panic, ::anodized::spec(..))]`,
+/// so a normal build does not compile the spec and does not run it.
+///
+/// Run the checks with
+/// `RUSTFLAGS="--cfg anodized_panic --cfg anodized_discard_specs"`.
+/// anodized 0.5.1 also adds hidden items next to the function. They do not
+/// compile in a trait `impl`, and `anodized_discard_specs` removes them.
+///
+/// ```ignore
+/// use turso_macros::spec;
+///
+/// #[spec(requires: self.holds_read_lock())]
+/// fn find_frame(&self, page_id: u64) -> Result<Option<u64>> { ... }
+/// ```
+#[proc_macro_attribute]
+pub fn spec(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let attr = proc_macro2::TokenStream::from(attr);
+    let item = proc_macro2::TokenStream::from(item);
+    TokenStream::from(quote! {
+        #[cfg_attr(anodized_panic, ::anodized::spec(#attr))]
+        #item
+    })
+}
+
+/// Lets one expression do what a funnel bans, and says why in `reason`. It
+/// expands to the expression. Use it only when the code cannot call the
+/// funnel. ast-grep does not parse the arguments of a macro call, so no rule
+/// sees the expression. Rust does not allow an attribute macro on an
+/// expression or a statement, so this is a function-like macro.
+///
+/// ```ignore
+/// turso_macros::funnel_bypass!(
+///     id = "table-column-read",
+///     reason = "reads an ephemeral cursor",
+///     program.emit_insn(Insn::Column { .. })
+/// );
+/// ```
+#[proc_macro]
+pub fn funnel_bypass(input: TokenStream) -> TokenStream {
+    let funnel::BypassExpr { expr } = parse_macro_input!(input as funnel::BypassExpr);
+    TokenStream::from(quote!(#expr))
 }
 
 /// Controls the `#[cfg(not(antithesis))]` fallback in "always" comparison macros.

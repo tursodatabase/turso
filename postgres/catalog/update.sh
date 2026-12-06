@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Replaces upstream/postgres.bki with the one of a PostgreSQL release and
+# Replaces upstream/postgres.bki and upstream/system_functions.sql with those of a PostgreSQL release and
 # generates src/generated.rs from it again.
 #
 #   ./update.sh REL_18_4
@@ -28,7 +28,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 # genbki.pl reads every catalog header and data file, and three more
-# headers for the constants it puts in the output.
+# headers for the constants it puts in the output. system_functions.sql
+# has the argument defaults of built-in functions, which genbki.pl does not read.
 git clone --quiet --depth 1 --branch "$tag" --filter=blob:none --sparse \
     -c advice.detachedHead=false \
     https://github.com/postgres/postgres.git "$work/postgres"
@@ -36,6 +37,7 @@ git -C "$work/postgres" sparse-checkout set --no-cone \
     /src/include/catalog/ \
     /src/backend/catalog/genbki.pl \
     /src/backend/catalog/Catalog.pm \
+    /src/backend/catalog/system_functions.sql \
     /src/include/access/transam.h \
     /src/include/mb/pg_wchar.h \
     /src/include/pg_config_manual.h
@@ -52,10 +54,11 @@ mkdir "$work/out"
 )
 
 cp "$work/out/postgres.bki" "$catalog_dir/upstream/postgres.bki"
+cp "$work/postgres/src/backend/catalog/system_functions.sql" "$catalog_dir/upstream/system_functions.sql"
 cat > "$catalog_dir/upstream/VERSION" <<VERSION
 tag: $tag
 commit: $commit
 VERSION
 
 cargo run --quiet --manifest-path "$catalog_dir/generator/Cargo.toml"
-echo "upstream/postgres.bki and src/generated.rs are now those of $tag ($commit)"
+echo "upstream/postgres.bki, upstream/system_functions.sql and src/generated.rs are now those of $tag ($commit)"

@@ -102,7 +102,7 @@ fn names_pg_catalog(text: &str) -> bool {
         .is_some_and(|schema| schema.eq_ignore_ascii_case("pg_catalog"))
 }
 
-fn written_type_name(type_name: &TypeName) -> Option<WrittenTypeName> {
+pub(crate) fn written_type_name(type_name: &TypeName) -> Option<WrittenTypeName> {
     let mut names = type_name
         .names
         .iter()

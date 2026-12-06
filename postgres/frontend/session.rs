@@ -9,7 +9,7 @@ use crate::catalog::{self, PostgresDialect};
 use crate::error::{
     in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
 };
-use crate::pg_type::{regtype_oid_of_text, type_exists, RegClassInput};
+use crate::pg_type::{regtype_oid_of_text, type_exists, type_has_array, RegClassInput};
 use crate::roles::connection_roles;
 use crate::settings::{
     find_parameter, ConfigParameter, ConnectionSettings, Parameter, PgSessionState, SetRole,
@@ -25,21 +25,24 @@ use turso_core::{
     Connection, IOResult, LimboError, Qualifier, Result, Statement, StepResult, Value,
 };
 use turso_core::{DependentObject, NamespaceId};
+use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::foreign_key_tables;
+use turso_pg_parser::prepared::{PgExecuteStmt, PgPrepareStmt};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_ACTIVE_SQL_TRANSACTION, SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
     SQLSTATE_DUPLICATE_SCHEMA, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
     SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_NAME, SQLSTATE_INVALID_PARAMETER_VALUE,
     SQLSTATE_INVALID_SCHEMA_NAME, SQLSTATE_IO_ERROR, SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE,
     SQLSTATE_RESERVED_NAME, SQLSTATE_UNDEFINED_FILE, SQLSTATE_UNDEFINED_OBJECT,
-    SQLSTATE_UNDEFINED_TABLE,
+    SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_parser::translator::{
-    check_enum_labels, execution_takes_snapshot, frontend_stmt, is_drop_matview, is_tx_exit_stmt,
-    set_transaction_access_mode, unnamed_index_name, unqualified_create_table_name_location,
-    FrontendStmt, PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt, PgDropSchemaStmt,
-    PgGrantStmt, PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue, PgShowStmt,
-    PostgreSQLTranslator, SerialSequence, TranslateResult,
+    check_enum_labels, execution_takes_snapshot, frontend_stmt, is_drop_matview,
+    is_information_schema_view, is_tx_exit_stmt, set_transaction_access_mode, unnamed_index_name,
+    unqualified_create_table_name_location, unsupported_alter_enum, FrontendStmt, PgCopyFromStmt,
+    PgCreateSchemaStmt, PgDropRelationsStmt, PgDropSchemaStmt, PgGrantStmt, PgGrantTables,
+    PgGrantee, PgSetStmt, PgSetTo, PgSetValue, PgShowStmt, PostgreSQLTranslator, SerialSequence,
+    TranslateResult,
 };
 use turso_pg_parser::ParseError;
 use turso_pg_parser::RegKind;
@@ -247,7 +250,11 @@ impl PgConnection {
     pub fn execute(&self, sql: impl AsRef<str>) -> crate::Result<()> {
         for stmt in self.query_runner(sql.as_ref().as_bytes()) {
             if let Some(mut stmt) = stmt? {
-                stmt.run_ignore_rows()?;
+                turso_macros::funnel_bypass!(
+                    id = "pg-nonblocking-step",
+                    reason = "a blocking API for callers outside the nonblocking path",
+                    stmt.run_ignore_rows()
+                )?;
             }
         }
         Ok(())
@@ -321,10 +328,10 @@ pub fn split_statements(sql: &str) -> crate::Result<Vec<String>> {
 /// database instead.
 pub(crate) fn refuse_tables_in_no_schema(conn: &Arc<Connection>) -> Result<()> {
     let schema = conn.current_schema();
-    let has_tables_in_no_schema = schema
-        .tables(turso_core::NamespaceId::ROOT)
-        .any(|table| table.btree().is_some() && !catalog::is_system_table_name(table.get_name()))
-        || schema.views(turso_core::NamespaceId::ROOT).next().is_some();
+    let has_tables_in_no_schema =
+        schema.tables(turso_core::NamespaceId::ROOT).any(|table| {
+            table.btree().is_some() && !catalog::is_system_table_name(&table.legacy_name())
+        }) || schema.views(turso_core::NamespaceId::ROOT).next().is_some();
     if has_tables_in_no_schema {
         return Err(sqlstate_error(
             SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -418,13 +425,22 @@ fn prepare_statement_inner(
     let post_run = tx_state_post_run(pg_conn, translated.cmd.stmt(), role);
 
     if translated.prereqs.is_empty() && translated.postreqs.is_empty() {
-        let stmt = pg_conn
+        let labels_checked_first = enum_labels.is_err()
+            && creates_type_with_free_name(&pg_conn.conn, translated.cmd.stmt());
+        let prepared = pg_conn
             .conn
             .prepare_translated_cmd(translated.cmd, &sql)
-            .map_err(schema_error)?;
-        // Preparing CREATE TYPE refuses a taken type name, which PostgreSQL
-        // reports before bad enum labels.
-        enum_labels.map_err(|e| translation_error(&pg_conn.conn, e))?;
+            .map_err(schema_error);
+        let stmt = match (labels_checked_first, enum_labels) {
+            (true, Err(labels_error)) => {
+                return Err(translation_error(&pg_conn.conn, labels_error))
+            }
+            (_, labels) => {
+                let stmt = prepared?;
+                labels.map_err(|e| translation_error(&pg_conn.conn, e))?;
+                stmt
+            }
+        };
         return Ok(crate::Statement::new(stmt)
             .with_result_kind(result_kind)
             .with_tx_tracking(conn, tx, role)
@@ -508,6 +524,14 @@ fn translate_statement<'a>(
         return Err(in_failed_sql_transaction_error());
     }
 
+    if let Some(execute) = turso_pg_parser::prepared::try_extract_execute(&parse_result)
+        .map_err(|e| translation_error(&pg_conn.conn, e))?
+    {
+        return Ok(Translation::Prepared(Box::new(execute_prepared(
+            pg_conn, &execute,
+        )?)));
+    }
+
     // The single definition of what counts as the transaction's first
     // query, for every kind of statement this function returns.
     let marks_query_start = execution_takes_snapshot(&parse_result);
@@ -547,8 +571,10 @@ fn translate_statement<'a>(
         }
         None => (Cow::Borrowed(sql), parse_result),
     };
-    let (sql, parse_result) = name_foreign_key_tables(&pg_conn.conn, sql, parse_result)?;
     let (sql, parse_result) = resolve_reg_constants(&pg_conn.conn, sql, parse_result)?;
+    // Keep this rewrite last: it writes engine names into the statement, and
+    // only its own parse keeps a long engine name whole.
+    let (sql, parse_result) = name_foreign_key_tables(&pg_conn.conn, sql, parse_result)?;
     let existing_generated = turso_pg_parser::alter_table_add_column_table(&parse_result)
         .and_then(|(schema, table)| {
             relation_lookup_namespaces(&pg_conn.conn, schema.as_deref())
@@ -594,6 +620,7 @@ fn translate_statement<'a>(
             schema_has_relation(&conn_for_names, schema, name)
         })
         .with_scalar_function_check(move |name| is_scalar_function(&conn_for_functions, name))
+        .with_type_modifier_check(crate::pg_type::takes_no_type_modifier)
         .with_existing_generated_columns(existing_generated);
     let translated = translator
         .translate_with_prereqs(&parse_result)
@@ -601,6 +628,22 @@ fn translate_statement<'a>(
     let sql = write_out_renamed_serial_columns(&pg_conn.conn, sql, &translated.serial_sequences)?;
     reject_catalog_dml(translated.cmd.stmt())?;
     reject_catalog_ddl(translated.cmd.stmt())?;
+    if let ast::Stmt::AlterType {
+        body: ast::AlterTypeBody::AddValue { position, .. },
+        ..
+    } = translated.cmd.stmt()
+    {
+        if let Some(reason) = unsupported_alter_enum(&sql, position.is_some()) {
+            return Err(sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, reason, None));
+        }
+        if !pg_conn.conn.get_auto_commit() {
+            return Err(sqlstate_error(
+                SQLSTATE_ACTIVE_SQL_TRANSACTION,
+                "ALTER TYPE ... ADD cannot run inside a transaction block",
+                None,
+            ));
+        }
+    }
     match translated.cmd.stmt() {
         ast::Stmt::DropView { view_name, .. } => {
             let expected_kind = if is_drop_matview(&parse_result) {
@@ -622,6 +665,55 @@ fn translate_statement<'a>(
         marks_query_start,
         enum_labels: check_enum_labels(&parse_result),
     })))
+}
+
+/// The query that `PREPARE` kept, with the arguments of `execute` bound as
+/// the extended protocol binds the parameters of a Bind message.
+fn execute_prepared(
+    pg_conn: &Arc<PgConnectionInner>,
+    execute: &PgExecuteStmt,
+) -> Result<crate::Statement> {
+    let prepared = session_state(&pg_conn.conn)?
+        .prepared(&execute.name)
+        .map_err(|e| translation_error(&pg_conn.conn, e))?;
+    if execute.args.len() != prepared.parameter_count {
+        return Err(translation_error(
+            &pg_conn.conn,
+            turso_pg_parser::prepared::wrong_argument_count(&prepared.name),
+        ));
+    }
+    let values = execute
+        .args
+        .iter()
+        .map(|arg| match arg {
+            Some(text) => crate::pg_type::oid_input(text),
+            None => Ok(Value::Null),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let tag = CommandTag::of(
+        &turso_pg_parser::parse(&prepared.query).map_err(crate::error::sql_parse_error)?,
+    );
+    let mut stmt = prepare_statement_inner(pg_conn, &prepared.query)?;
+    for (i, value) in values.into_iter().enumerate() {
+        let index = stmt
+            .parameter_index(&format!("${}", i + 1))
+            .or_else(|| NonZero::new(i + 1));
+        if let Some(index) = index {
+            stmt.bind_at(index, value)
+                .map_err(crate::error::Error::into_core_error)?;
+        }
+    }
+    Ok(stmt.with_executed_tag(tag))
+}
+
+/// Prepares the query of a `PREPARE`, so that an error in it comes when
+/// PREPARE runs, as in PostgreSQL. A write in a read-only transaction fails
+/// when EXECUTE runs it.
+fn check_prepare(pg_conn: &Arc<PgConnectionInner>, stmt: &PgPrepareStmt) -> Result<()> {
+    match prepare_statement_inner(pg_conn, &stmt.query) {
+        Ok(_) | Err(LimboError::ReadOnly) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Connection and session state changes that must follow a statement's
@@ -1234,6 +1326,22 @@ impl DeferredOperation {
                         discard_all(conn)?;
                         return Ok(None);
                     }
+                    FrontendStmt::Prepare(stmt) => {
+                        session_state(conn)?
+                            .prepare(stmt.clone())
+                            .map_err(|e| translation_error(conn, e))?;
+                        return Ok(None);
+                    }
+                    FrontendStmt::Deallocate(stmt) => {
+                        let state = session_state(conn)?;
+                        match &stmt.name {
+                            Some(name) => state
+                                .deallocate(name)
+                                .map_err(|e| translation_error(conn, e))?,
+                            None => state.deallocate_all(),
+                        }
+                        return Ok(None);
+                    }
                     FrontendStmt::CreateSchema(stmt) => {
                         if conn.is_tx_read_only() {
                             return Err(LimboError::ReadOnly);
@@ -1539,26 +1647,49 @@ fn name_foreign_key_tables<'a>(
         return Ok((sql, parse_result));
     }
     let created = created_table(conn, &parse_result);
-    let mut sql = sql.into_owned();
-    for table in tables.iter().rev() {
+    // Resolve in source order so the first invalid target is reported first,
+    // then rewrite from right to left so earlier byte offsets stay valid.
+    let mut mangled = Vec::with_capacity(tables.len());
+    for table in &tables {
+        let name = table.name.as_str();
         let namespace = match table.schema.as_deref() {
-            Some(schema) => conn
-                .qualifier(&schema.to_lowercase())
-                .ok_or_else(|| undefined_schema(schema))?,
-            None => foreign_key_table_namespace(conn, &table.name, created.as_ref()).ok_or_else(
-                || {
-                    sqlstate_error(
-                        SQLSTATE_INVALID_SCHEMA_NAME,
-                        "no schema has been selected to create in",
-                        None,
-                    )
-                },
-            )?,
+            Some("pg_catalog") if catalog::is_catalog_relation_name(name) => {
+                catalog_namespace(conn)
+            }
+            Some("pg_catalog") => {
+                return Err(sqlstate_error(
+                    SQLSTATE_UNDEFINED_TABLE,
+                    format!("relation \"pg_catalog.{name}\" does not exist"),
+                    None,
+                ))
+            }
+            Some("information_schema") if is_information_schema_view(name) => {
+                return Err(information_schema_view_error(name))
+            }
+            Some("information_schema") => {
+                return Err(sqlstate_error(
+                    SQLSTATE_UNDEFINED_TABLE,
+                    format!("relation \"information_schema.{name}\" does not exist"),
+                    None,
+                ))
+            }
+            Some(schema) => {
+                // Refuses main and temp, which name databases of the engine.
+                turso_pg_parser::schema_qualifier(schema).map_err(sql_parse_error)?;
+                conn.qualifier(&schema.to_lowercase())
+                    .ok_or_else(|| undefined_schema(schema))?
+            }
+            None => foreign_key_table_namespace(conn, name, created.as_ref())?,
         };
-        sql = turso_pg_parser::name_at(&sql, table.location, &namespace.mangle_name(&table.name))
-            .map_err(sql_parse_error)?;
+        mangled.push((table.location, namespace.mangle_name(&table.name)));
     }
-    let parse_result = turso_pg_parser::parse(&sql).map_err(sql_parse_error)?;
+    let mut sql = sql.into_owned();
+    for (location, engine_name) in mangled.into_iter().rev() {
+        sql = turso_pg_parser::name_at(&sql, location, &engine_name).map_err(sql_parse_error)?;
+    }
+    // An engine name can be longer than PostgreSQL's identifier limit, where
+    // `parse` cuts a name.
+    let parse_result = turso_pg_parser::parse_stored_table(&sql).map_err(sql_parse_error)?;
     Ok((Cow::Owned(sql), parse_result))
 }
 
@@ -1631,31 +1762,79 @@ fn created_table(
     Some((conn.qualifier(&schema)?, name))
 }
 
-/// The schema that a foreign key target named without a schema is in: the
-/// first schema of the search path that has a table of that name, counting
-/// the table the statement creates, which PostgreSQL makes before its
-/// foreign keys; or else the first schema of the search path.
+/// The schema that a foreign key target named without a schema is in, as
+/// PostgreSQL finds it: the first schema of `current_schemas` that has a
+/// relation of that name, counting the table the statement creates, which
+/// PostgreSQL makes before its foreign keys. pg_catalog comes first unless
+/// search_path lists it. With no such schema, it is the first schema of the
+/// search path, where CREATE TABLE then finds no table. The relation can be
+/// a view or a sequence, which CREATE TABLE then refuses.
 fn foreign_key_table_namespace(
     conn: &Arc<Connection>,
     name: &str,
     created: Option<&(Qualifier, String)>,
-) -> Option<Qualifier> {
+) -> Result<Qualifier> {
     let schema = conn.current_schema();
-    let candidates: Vec<Qualifier> = conn
-        .search_order()
+    let is_in_main = |namespace: &Qualifier| namespace.database_id() == turso_core::MAIN_DB_ID;
+    for schema_name in current_schemas(conn, true) {
+        match schema_name.as_str() {
+            "pg_catalog" if catalog::is_catalog_relation_name(name) => {
+                return Ok(catalog_namespace(conn))
+            }
+            "information_schema" if is_information_schema_view(name) => {
+                return Err(information_schema_view_error(name))
+            }
+            "pg_catalog" | "information_schema" => continue,
+            _ => {}
+        }
+        let Some(namespace) = conn.qualifier(&schema_name).filter(is_in_main) else {
+            continue;
+        };
+        let is_created = created.is_some_and(|(created_namespace, created_name)| {
+            *created_namespace == namespace && created_name == name
+        });
+        if is_created || schema.relation_kind(namespace.target.id, name).is_some() {
+            return Ok(namespace);
+        }
+    }
+    conn.search_order()
         .into_iter()
-        .filter(|namespace| namespace.database_id() == turso_core::MAIN_DB_ID)
-        .collect();
-    candidates
-        .iter()
-        .find(|namespace| {
-            schema.has_table(namespace.target.id, name)
-                || created.is_some_and(|(created_namespace, created_name)| {
-                    created_namespace == *namespace && created_name == name
-                })
+        .find(is_in_main)
+        .ok_or_else(|| {
+            sqlstate_error(
+                SQLSTATE_UNDEFINED_TABLE,
+                format!("relation \"{name}\" does not exist"),
+                None,
+            )
         })
-        .or_else(|| candidates.first())
-        .cloned()
+}
+
+/// The namespace of the relations of pg_catalog. They are stored in the
+/// main database, together with tables of the engine that a foreign key
+/// must not name.
+fn catalog_namespace(conn: &Connection) -> Qualifier {
+    conn.qualifier("main")
+        .expect("the main database always has a namespace")
+}
+
+/// The error for a foreign key to `name`, a view of information_schema.
+fn information_schema_view_error(name: &str) -> LimboError {
+    sqlstate_error(
+        SQLSTATE_WRONG_OBJECT_TYPE,
+        format!("referenced relation \"{name}\" is not a table"),
+        None,
+    )
+}
+
+/// Whether `stmt` is a CREATE TYPE whose type name no type of the connection
+/// has.
+fn creates_type_with_free_name(conn: &Connection, stmt: &ast::Stmt) -> bool {
+    let ast::Stmt::CreateType { type_name, .. } = stmt else {
+        return false;
+    };
+    conn.current_schema()
+        .get_type_def_unchecked(type_name)
+        .is_none()
 }
 
 /// Core reports a name whose namespace does not exist as a missing
@@ -1972,6 +2151,9 @@ fn try_prepare_special(
     else {
         return Ok(None);
     };
+    if let FrontendStmt::Prepare(prepare) = &stmt {
+        check_prepare(pg_conn, prepare)?;
+    }
     let stmt = match stmt {
         FrontendStmt::Set(set_stmt) => crate::Statement::new(handle_pg_set(pg_conn, &set_stmt)?),
         FrontendStmt::SetTransaction => prepare_set_transaction(pg_conn, parse_result)?,
@@ -1990,7 +2172,9 @@ fn try_prepare_special(
         | FrontendStmt::CopyFrom(_)
         | FrontendStmt::RefreshMatview(_)
         | FrontendStmt::CommentOn(_)
-        | FrontendStmt::Grant(_)) => crate::Statement::with_deferred(
+        | FrontendStmt::Grant(_)
+        | FrontendStmt::Prepare(_)
+        | FrontendStmt::Deallocate(_)) => crate::Statement::with_deferred(
             noop_statement(&pg_conn.conn)?,
             DeferredExecution::new(pg_conn, DeferredOperation::Frontend(stmt)),
         ),
@@ -2012,6 +2196,7 @@ fn translation_error(conn: &Arc<Connection>, error: ParseError) -> LimboError {
             ref schema,
             ref name,
             ref full_name,
+            is_array,
             used_as,
         } => {
             if let Some(schema) = schema {
@@ -2019,7 +2204,12 @@ fn translation_error(conn: &Arc<Connection>, error: ParseError) -> LimboError {
                     return missing_schema;
                 }
             }
-            if type_exists(conn, schema.as_deref(), name) {
+            let exists = if is_array {
+                type_has_array(conn, schema.as_deref(), name)
+            } else {
+                type_exists(conn, schema.as_deref(), name)
+            };
+            if exists {
                 sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, error.to_string(), None)
             } else {
                 sqlstate_error(
@@ -2069,6 +2259,8 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
         | FrontendStmt::Show(_)
         | FrontendStmt::ResetAll
         | FrontendStmt::DiscardAll
+        | FrontendStmt::Prepare(_)
+        | FrontendStmt::Deallocate(_)
         | FrontendStmt::CopyTo(_) => return Ok(()),
         // Who may grant or revoke on each table is decided from its stored
         // privileges when the engine's GRANT or REVOKE runs.
@@ -2300,6 +2492,7 @@ fn discard_all(conn: &Connection) -> Result<()> {
     reset_all_settings(conn)?;
     conn.clear_sequence_currvals();
     set_role(conn, None, SettingScope::Session)?;
+    session_state(conn)?.deallocate_all();
     Ok(())
 }
 
@@ -2646,17 +2839,17 @@ fn foreign_key_from_outside(schema: &Schema, dropped: &[Relation]) -> Option<(St
     schema.namespace_ids().find_map(|namespace| {
         schema
             .tables(namespace)
-            .filter(|table| !is_dropped(namespace, table.get_name()))
+            .filter(|table| !is_dropped(namespace, table.name()))
             .find_map(|table| {
                 let foreign_key = table
                     .btree()?
                     .foreign_keys
                     .iter()
-                    .find(|fk| is_dropped(fk.parent_namespace, &fk.parent_table))?
+                    .find(|fk| is_dropped(fk.parent_namespace, fk.parent_table.as_str()))?
                     .clone();
                 Some((
-                    table.get_name().to_string(),
-                    foreign_key.parent_table.clone(),
+                    table.legacy_name(),
+                    foreign_key.parent_table.to_ascii_lowercase(),
                 ))
             })
     })
@@ -2822,14 +3015,14 @@ fn schema_objects(conn: &Arc<Connection>, schema: &str) -> Vec<SchemaObject> {
         .collect();
     let mut tables: Vec<String> = Vec::new();
     for table in current.tables(namespace) {
-        let name = table.get_name();
-        if !is_user_object(name) || !matches!(table.as_ref(), Table::BTree(_)) {
+        let name = table.legacy_name();
+        if !is_user_object(&name) || !matches!(table.as_ref(), Table::BTree(_)) {
             continue;
         }
-        if current.is_materialized_view(namespace, name) {
-            views.push(name.to_string());
+        if current.is_materialized_view(namespace, &name) {
+            views.push(name);
         } else {
-            tables.push(name.to_string());
+            tables.push(name);
         }
     }
     let mut sequences: Vec<String> = current

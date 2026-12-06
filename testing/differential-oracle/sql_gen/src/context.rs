@@ -1,9 +1,12 @@
 //! Generation context with RNG and coverage.
 
+use std::collections::{HashMap, VecDeque};
+
 use anarchist_readable_name_generator_lib::readable_name_custom;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
+use crate::ast::{Literal, Stmt};
 use crate::schema::Table;
 use crate::trace::{Coverage, ExprKind, Origin, OriginPath, StmtKind};
 
@@ -14,6 +17,92 @@ pub struct ScopedTable {
     /// The qualifier used to prefix column references: either an alias (e.g. "t0")
     /// or the table name when no alias is assigned.
     pub qualifier: String,
+}
+
+/// The transaction state that the statements generated so far leave the
+/// connection in. The generator reads it so that every transaction statement
+/// it emits is valid: no COMMIT without a transaction, no BEGIN inside one, and
+/// no RELEASE or ROLLBACK TO of a savepoint that does not exist.
+#[derive(Debug, Clone, Default)]
+pub struct TransactionState {
+    open: bool,
+    /// Whether SAVEPOINT, not BEGIN, opened the transaction. Then releasing
+    /// the outermost savepoint commits the transaction.
+    opened_by_savepoint: bool,
+    /// The names of the open savepoints, outermost first.
+    savepoints: Vec<String>,
+    /// The number used in the next savepoint name, so that names are unique.
+    next_savepoint_number: usize,
+}
+
+impl TransactionState {
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn savepoints(&self) -> &[String] {
+        &self.savepoints
+    }
+
+    /// A savepoint name that no earlier SAVEPOINT used.
+    pub fn new_savepoint_name(&mut self) -> String {
+        let name = format!("sp{}", self.next_savepoint_number);
+        self.next_savepoint_number += 1;
+        name
+    }
+
+    /// Update the state for a generated statement, assuming it succeeds.
+    pub fn apply(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Begin => {
+                self.open = true;
+                self.opened_by_savepoint = false;
+            }
+            Stmt::Commit | Stmt::Rollback(None) => self.close(),
+            Stmt::Rollback(Some(name)) => {
+                // ROLLBACK TO keeps the named savepoint open and removes the
+                // newer ones.
+                if let Some(position) = self.savepoints.iter().rposition(|s| s == name) {
+                    self.savepoints.truncate(position + 1);
+                }
+            }
+            Stmt::Savepoint(name) => {
+                if !self.open {
+                    self.open = true;
+                    self.opened_by_savepoint = true;
+                }
+                self.savepoints.push(name.clone());
+            }
+            Stmt::Release(name) => {
+                if let Some(position) = self.savepoints.iter().rposition(|s| s == name) {
+                    self.savepoints.truncate(position);
+                }
+                if self.savepoints.is_empty() && self.opened_by_savepoint {
+                    self.close();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Set whether the connection has a transaction open. A statement can end
+    /// a transaction without a generated COMMIT or ROLLBACK, for example
+    /// through a conflict resolved with ROLLBACK, so a caller that executes
+    /// the statements calls this before generating each one.
+    pub fn set_open(&mut self, open: bool) {
+        if !open {
+            self.close();
+        } else if !self.open {
+            self.open = true;
+            self.opened_by_savepoint = false;
+        }
+    }
+
+    fn close(&mut self) {
+        self.open = false;
+        self.opened_by_savepoint = false;
+        self.savepoints.clear();
+    }
 }
 
 /// Context for SQL generation.
@@ -32,7 +121,16 @@ pub struct Context {
     /// Counter for generating unique table aliases (t0, t1, t2, ...).
     alias_counter: usize,
     generated_correlated_subquery: bool,
+    transaction: TransactionState,
+    /// The most recent literals that INSERT values and UPDATE SET clauses
+    /// wrote to each column, keyed by table name and column name, newest
+    /// last, at most `STORED_LITERALS_PER_COLUMN` per column. A condition that
+    /// compares a column with one of them can match existing rows.
+    stored_literals: HashMap<(String, String), VecDeque<Literal>>,
 }
+
+/// How many stored literals the context keeps for each column.
+const STORED_LITERALS_PER_COLUMN: usize = 16;
 
 impl Context {
     /// Create a new context with a random seed.
@@ -51,6 +149,8 @@ impl Context {
             table_scope: Vec::new(),
             alias_counter: 0,
             generated_correlated_subquery: false,
+            transaction: TransactionState::default(),
+            stored_literals: HashMap::new(),
         }
     }
 
@@ -88,6 +188,8 @@ impl Context {
             Origin::RightJoin => "right_join",
             Origin::FullJoin => "full_join",
             Origin::CrossJoin => "cross_join",
+            Origin::CommaJoin => "comma_join",
+            Origin::CountStar => "count_star",
             Origin::NaturalJoin => "natural_join",
             Origin::ParenthesizedJoin => "parenthesized_join",
             Origin::CompoundUnion => "compound_union",
@@ -241,6 +343,14 @@ impl Context {
         std::mem::take(&mut self.generated_correlated_subquery)
     }
 
+    pub fn transaction(&self) -> &TransactionState {
+        &self.transaction
+    }
+
+    pub fn transaction_mut(&mut self) -> &mut TransactionState {
+        &mut self.transaction
+    }
+
     /// Get a reference to the coverage data.
     pub fn coverage(&self) -> &Coverage {
         &self.coverage
@@ -256,6 +366,34 @@ impl Context {
     /// Generate a random boolean.
     pub fn gen_bool(&mut self) -> bool {
         self.rng.random()
+    }
+
+    /// Record a literal that an INSERT or UPDATE writes to `column` of
+    /// `table`. Recording does not use the RNG, so it does not change which
+    /// statements a seed generates.
+    pub fn remember_stored_literal(&mut self, table: &str, column: &str, literal: &Literal) {
+        if matches!(literal, Literal::Null) {
+            return;
+        }
+        let stored = self
+            .stored_literals
+            .entry((table.to_string(), column.to_string()))
+            .or_default();
+        if stored.len() == STORED_LITERALS_PER_COLUMN {
+            stored.pop_front();
+        }
+        stored.push_back(literal.clone());
+    }
+
+    /// Pick one of the recent literals written to `column` of `table`, if any.
+    pub fn choose_stored_literal(&mut self, table: &str, column: &str) -> Option<Literal> {
+        let key = (table.to_string(), column.to_string());
+        let count = self.stored_literals.get(&key).map_or(0, VecDeque::len);
+        if count == 0 {
+            return None;
+        }
+        let index = self.gen_range(count);
+        self.stored_literals[&key].get(index).cloned()
     }
 
     /// Generate a random boolean with the given probability of being true.

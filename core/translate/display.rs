@@ -1,16 +1,12 @@
-use crate::ast::{
-    self,
-    fmt::{BlankContext, SqlWriter, ToSqlContext, WriteSql},
-    SortOrder, TableInternalId,
-};
+use crate::ast::{fmt::ToSqlContext, SortOrder, TableInternalId};
 use core::fmt;
 use std::fmt::{Display, Formatter};
 
-use crate::{schema::Table, translate::plan::TableReferences};
+use crate::translate::plan::TableReferences;
 
 use super::plan::{
-    Aggregate, DeletePlan, JoinedTable, MultiIndexScanOp, Operation, Plan, ResultSetColumn, Scan,
-    Search, SeekDef, SelectPlan, SetOperation, UpdatePlan,
+    Aggregate, DeletePlan, MultiIndexScanOp, Operation, Plan, Scan, Search, SeekDef, SelectPlan,
+    SetOperation, UpdatePlan,
 };
 
 fn fmt_order_by_item(
@@ -122,10 +118,11 @@ impl Display for SelectPlan {
 
             match &reference.op {
                 Operation::Scan(scan) => {
-                    let table_name = if reference.table.get_name() == reference.identifier {
-                        reference.identifier.clone()
+                    let table_name = reference.table.legacy_name();
+                    let table_name = if table_name == reference.identifier {
+                        table_name
                     } else {
-                        format!("{} AS {}", reference.table.get_name(), reference.identifier)
+                        format!("{} AS {}", table_name, reference.identifier)
                     };
 
                     match scan {
@@ -135,13 +132,13 @@ impl Display for SelectPlan {
                                     writeln!(
                                         f,
                                         "{indent}SCAN {table_name} USING COVERING INDEX {}",
-                                        index.name
+                                        index.name.as_str()
                                     )?;
                                 } else {
                                     writeln!(
                                         f,
                                         "{indent}SCAN {table_name} USING INDEX {}",
-                                        index.name
+                                        index.name.as_str()
                                     )?;
                                 }
                             } else {
@@ -186,7 +183,7 @@ impl Display for SelectPlan {
                             writeln!(
                                 f,
                                 "{indent}SEARCH {} USING {covering}INDEX {}{constraints}{left_join_suffix}",
-                                reference.identifier, index.name
+                                reference.identifier, index.name.as_str()
                             )?;
                         }
                         Search::InSeek {
@@ -205,7 +202,7 @@ impl Display for SelectPlan {
                             writeln!(
                                 f,
                                 "{indent}SEARCH {} USING {covering}INDEX {}{constraint}{left_join_suffix}",
-                                reference.identifier, index.name
+                                reference.identifier, index.name.as_str()
                             )?;
                         }
                     }
@@ -245,10 +242,11 @@ impl Display for DeletePlan {
 
             match &reference.op {
                 Operation::Scan(scan) => {
-                    let table_name = if reference.table.get_name() == reference.identifier {
-                        reference.identifier.clone()
+                    let table_name = reference.table.legacy_name();
+                    let table_name = if table_name == reference.identifier {
+                        table_name
                     } else {
-                        format!("{} AS {}", reference.table.get_name(), reference.identifier)
+                        format!("{} AS {}", table_name, reference.identifier)
                     };
 
                     match scan {
@@ -258,13 +256,13 @@ impl Display for DeletePlan {
                                     writeln!(
                                         f,
                                         "{indent}DELETE FROM {table_name} USING COVERING INDEX {}",
-                                        index.name
+                                        index.name.as_str()
                                     )?;
                                 } else {
                                     writeln!(
                                         f,
                                         "{indent}DELETE FROM {table_name} USING INDEX {}",
-                                        index.name
+                                        index.name.as_str()
                                     )?;
                                 }
                             } else {
@@ -300,7 +298,9 @@ impl Display for DeletePlan {
                         writeln!(
                             f,
                             "{}SEARCH {} USING INDEX {}",
-                            indent, reference.identifier, index.name
+                            indent,
+                            reference.identifier,
+                            index.name.as_str()
                         )?;
                     }
                     Search::InSeek {
@@ -314,7 +314,9 @@ impl Display for DeletePlan {
                         writeln!(
                             f,
                             "{}SEARCH {} USING INDEX {}{constraint}",
-                            indent, reference.identifier, index.name
+                            indent,
+                            reference.identifier,
+                            index.name.as_str()
                         )?;
                     }
                 },
@@ -360,10 +362,11 @@ impl fmt::Display for UpdatePlan {
 
             match &reference.op {
                 Operation::Scan(scan) => {
-                    let table_name = if reference.table.get_name() == reference.identifier {
-                        reference.identifier.clone()
+                    let table_name = reference.table.legacy_name();
+                    let table_name = if table_name == reference.identifier {
+                        table_name
                     } else {
-                        format!("{} AS {}", reference.table.get_name(), reference.identifier)
+                        format!("{} AS {}", table_name, reference.identifier)
                     };
 
                     match scan {
@@ -374,13 +377,13 @@ impl fmt::Display for UpdatePlan {
                                     writeln!(
                                         f,
                                         "{indent}{action} {table_name} USING COVERING INDEX {}",
-                                        index.name
+                                        index.name.as_str()
                                     )?;
                                 } else {
                                     writeln!(
                                         f,
                                         "{indent}{action} {table_name} USING INDEX {}",
-                                        index.name
+                                        index.name.as_str()
                                     )?;
                                 }
                             } else {
@@ -420,7 +423,9 @@ impl fmt::Display for UpdatePlan {
                         writeln!(
                             f,
                             "{}SEARCH {} USING INDEX {}",
-                            indent, reference.identifier, index.name
+                            indent,
+                            reference.identifier,
+                            index.name.as_str()
                         )?;
                     }
                     Search::InSeek {
@@ -434,7 +439,9 @@ impl fmt::Display for UpdatePlan {
                         writeln!(
                             f,
                             "{}SEARCH {} USING INDEX {}{constraint}",
-                            indent, reference.identifier, index.name
+                            indent,
+                            reference.identifier,
+                            index.name.as_str()
                         )?;
                     }
                 },
@@ -519,331 +526,5 @@ impl ToSqlContext for PlanContext<'_> {
             (Some(table), Some(_)) => Some(&table.identifier),
             (None, None) => unreachable!(),
         }
-    }
-}
-
-impl WriteSql for Plan {
-    fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, context: &C) -> fmt::Result {
-        match self {
-            Self::Select(select) => {
-                select.write_sql(s, &PlanContext(&[&select.table_references]))?;
-            }
-            Self::CompoundSelect {
-                left,
-                right_most,
-                limit,
-                offset,
-                order_by,
-            } => {
-                let all_refs = left
-                    .iter()
-                    .flat_map(|(plan, _)| std::iter::once(&plan.table_references))
-                    .chain(std::iter::once(&right_most.table_references))
-                    .collect::<Vec<_>>();
-                let context = &PlanContext(all_refs.as_slice());
-
-                for (plan, operator) in left {
-                    plan.write_sql(s, context)?;
-                    operator.write_sql(s, context)?;
-                }
-
-                right_most.write_sql(s, context)?;
-
-                if let Some(order_by) = order_by {
-                    s.keyword("ORDER")?;
-                    s.keyword("BY")?;
-
-                    s.comma(
-                        order_by
-                            .iter()
-                            .map(|(col_idx, order, nulls, _)| ast::SortedColumn {
-                                expr: Box::new(ast::Expr::Literal(ast::Literal::Numeric(
-                                    (col_idx + 1).to_string(),
-                                ))),
-                                order: Some(*order),
-                                nulls: *nulls,
-                            }),
-                        context,
-                    )?;
-                }
-
-                if let Some(limit) = &limit {
-                    s.keyword("LIMIT")?;
-                    s.text(&limit.to_string())?;
-                }
-
-                if let Some(offset) = &offset {
-                    s.keyword("OFFSET")?;
-                    s.text(&offset.to_string())?;
-                }
-            }
-            Self::RecursiveCte(plan) => {
-                plan.initial_query.write_sql(s, context)?;
-                if plan.union_all {
-                    ast::CompoundOperator::UnionAll.write_sql(s, context)?;
-                } else {
-                    ast::CompoundOperator::Union.write_sql(s, context)?;
-                }
-                plan.recursive_query.write_sql(s, context)?;
-            }
-            Self::Delete(delete) => delete.write_sql(s, context)?,
-            Self::Update(update) => update.write_sql(s, context)?,
-        }
-
-        Ok(())
-    }
-}
-
-impl Display for JoinedTable {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        self.displayer(&BlankContext).fmt(f)
-    }
-}
-
-impl WriteSql for JoinedTable {
-    fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, _context: &C) -> fmt::Result {
-        match &self.table {
-            Table::BTree(..) | Table::Virtual(..) | Table::RecursiveCteInput(..) => {
-                let name = self.table.get_name();
-                s.text(name)?;
-                if self.identifier != name {
-                    s.keyword("AS")?;
-                    s.text(&self.identifier)?;
-                }
-            }
-            Table::FromClauseSubquery(from_clause_subquery) => {
-                s.punct("(")?;
-                // Plan::write_sql creates its own context internally, so we pass BlankContext here.
-                from_clause_subquery.plan.write_sql(s, &BlankContext)?;
-                s.punct(")")?;
-
-                s.keyword("AS")?;
-                s.text(&self.identifier)?;
-            }
-        };
-
-        Ok(())
-    }
-}
-
-// TODO: currently cannot print the original CTE as it is optimized into a subquery
-impl WriteSql for SelectPlan {
-    fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, context: &C) -> fmt::Result {
-        if !self.values.is_empty() {
-            ast::OneSelect::Values(self.values.clone()).write_sql(s, context)?;
-        } else {
-            s.keyword("SELECT")?;
-            if self.distinctness.is_distinct() {
-                s.keyword("DISTINCT")?;
-            }
-
-            for (i, ResultSetColumn { expr, alias, .. }) in self.result_columns.iter().enumerate() {
-                if i != 0 {
-                    s.punct(",")?;
-                }
-
-                expr.write_sql(s, context)?;
-                if let Some(alias) = alias {
-                    s.keyword("AS")?;
-                    s.text(alias)?;
-                }
-            }
-            s.keyword("FROM")?;
-
-            for (i, order) in self.join_order.iter().enumerate() {
-                if i != 0 {
-                    if order.is_outer {
-                        s.keyword("ORDER")?;
-                    }
-                    s.keyword("JOIN")?;
-                }
-
-                let table_ref = self.joined_tables().get(order.original_idx).unwrap();
-                table_ref.write_sql(s, context)?;
-            }
-
-            if !self.where_clause.is_empty() {
-                s.keyword("WHERE")?;
-
-                for (i, expr) in self
-                    .where_clause
-                    .iter()
-                    .map(|where_clause| where_clause.expr.clone())
-                    .enumerate()
-                {
-                    if i != 0 {
-                        s.keyword("AND")?;
-                    }
-                    expr.write_sql(s, context)?;
-                }
-            }
-
-            if let Some(group_by) = &self.group_by {
-                if !group_by.exprs.is_empty() {
-                    s.keyword("GROUP")?;
-                    s.keyword("BY")?;
-
-                    s.comma(group_by.exprs.iter(), context)?;
-                }
-
-                // TODO: not sure where I need to place the group_by.sort_order
-                if let Some(having) = &group_by.having {
-                    s.keyword("HAVING")?;
-
-                    for (i, expr) in having.iter().enumerate() {
-                        if i != 0 {
-                            s.keyword("AND")?;
-                        }
-                        expr.write_sql(s, context)?;
-                    }
-                }
-            }
-        }
-
-        if let Some(window) = &self.window {
-            if let Some(window_name) = &window.name {
-                s.keyword("WINDOW")?;
-                s.text(window_name)?;
-                s.keyword("AS")?;
-
-                s.punct("(")?;
-
-                if !window.partition_by.is_empty() {
-                    s.keyword("PARTITION")?;
-                    s.keyword("BY")?;
-                    s.comma(window.partition_by.iter(), context)?;
-                }
-
-                if !window.order_by.is_empty() {
-                    s.keyword("ORDER")?;
-                    s.keyword("BY")?;
-                    s.comma(
-                        window
-                            .order_by
-                            .iter()
-                            .map(|(expr, order, nulls)| ast::SortedColumn {
-                                expr: Box::new(expr.clone()),
-                                order: Some(*order),
-                                nulls: *nulls,
-                            }),
-                        context,
-                    )?;
-                }
-
-                s.punct(")")?;
-            }
-        }
-
-        if !self.order_by.is_empty() {
-            s.keyword("ORDER")?;
-            s.keyword("BY")?;
-
-            s.comma(
-                self.order_by
-                    .iter()
-                    .map(|(expr, order, nulls)| ast::SortedColumn {
-                        expr: expr.clone(),
-                        order: Some(*order),
-                        nulls: *nulls,
-                    }),
-                context,
-            )?;
-        }
-
-        if let Some(limit) = &self.limit {
-            s.keyword("LIMIT")?;
-            s.text(&limit.to_string())?;
-        }
-
-        if let Some(offset) = &self.offset {
-            s.keyword("OFFSET")?;
-            s.text(&offset.to_string())?;
-        }
-
-        Ok(())
-    }
-}
-
-impl WriteSql for DeletePlan {
-    fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, _: &C) -> fmt::Result {
-        let table = self
-            .table_references
-            .joined_tables()
-            .first()
-            .expect("Delete Plan should have only one table reference");
-        let context = &[&self.table_references];
-        let context = &PlanContext(context);
-
-        s.keyword("DELETE")?;
-        s.keyword("FROM")?;
-        s.text(table.table.get_name())?;
-
-        if !self.where_clause.is_empty() {
-            s.keyword("WHERE")?;
-
-            for (i, expr) in self
-                .where_clause
-                .iter()
-                .map(|where_clause| where_clause.expr.clone())
-                .enumerate()
-            {
-                if i != 0 {
-                    s.keyword("AND")?;
-                }
-                expr.write_sql(s, context)?;
-            }
-        }
-
-        Ok(())
-    }
-}
-
-impl WriteSql for UpdatePlan {
-    fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, _: &C) -> fmt::Result {
-        let table = &self.target_table;
-        let read_scope_tables = self.build_read_scope_tables();
-        let context = [&read_scope_tables];
-        let context = &PlanContext(&context);
-
-        s.keyword("UPDATE")?;
-        s.text(table.table.get_name())?;
-        s.keyword("SET")?;
-
-        s.comma(
-            self.set_clauses.iter().map(|set_clause| {
-                let col_name = table
-                    .table
-                    .get_column_at(set_clause.column_index)
-                    .as_ref()
-                    .unwrap()
-                    .name
-                    .as_ref()
-                    .unwrap();
-
-                ast::Set {
-                    col_names: vec![ast::Name::exact(col_name.clone())],
-                    expr: set_clause.expr.clone(),
-                }
-            }),
-            context,
-        )?;
-
-        if !self.where_clause.is_empty() {
-            s.keyword("WHERE")?;
-
-            let mut iter = self
-                .where_clause
-                .iter()
-                .map(|where_clause| where_clause.expr.clone());
-            iter.next()
-                .expect("should not be empty")
-                .write_sql(s, context)?;
-            for expr in iter {
-                s.keyword("AND")?;
-                expr.write_sql(s, context)?;
-            }
-        }
-
-        Ok(())
     }
 }

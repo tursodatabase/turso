@@ -3,9 +3,9 @@
 use crate::SqlGen;
 use crate::ast::{
     BinOp, CompoundOperator, CompoundSelectArm, CteDefinition, CteMaterialization, Expr,
-    FromClause, GroupByClause, JoinClause, JoinConstraint, JoinType, Literal, NullsOrder,
-    OrderByItem, OrderDirection, SelectColumn, SelectStmt, WindowFrame, WindowFrameBoundary,
-    WindowFrameExclude, WindowFrameMode, WithClause,
+    FromClause, FromSource, GroupByClause, JoinClause, JoinConstraint, JoinType, Literal,
+    NullsOrder, OrderByItem, OrderDirection, SelectColumn, SelectStmt, WindowFrame,
+    WindowFrameBoundary, WindowFrameExclude, WindowFrameMode, WithClause,
 };
 use crate::capabilities::Capabilities;
 use crate::context::{Context, ScopedTable};
@@ -24,7 +24,9 @@ pub fn generate_select<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<crate::ast::Stmt, GenError> {
-    if generator.schema().tables.is_empty() {
+    if generator.schema().tables.is_empty()
+        || ctx.gen_bool_with_prob(generator.policy().select_config.tableless_probability)
+    {
         let select = generate_tableless_select(generator, ctx)?;
         return Ok(crate::ast::Stmt::Select(select));
     }
@@ -35,26 +37,31 @@ pub fn generate_select<C: Capabilities>(
 
 /// Generate a table-less SELECT statement (e.g. `SELECT 1+2, abs(-5)`).
 ///
-/// Used when no tables exist in the schema. Only generates literal and
-/// function-call expressions (no column refs, no WHERE/ORDER BY).
+/// The columns are expressions without column references. Subqueries inside
+/// them can still read tables. A WHERE clause is added with
+/// `SelectConfig::tableless_where_probability`.
 #[trace_gen(Origin::Select)]
 pub fn generate_tableless_select<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<SelectStmt, GenError> {
+    assert!(ctx.tables_in_scope().is_empty());
     let num_cols = ctx.gen_range_inclusive(1, 3);
     let mut columns = Vec::with_capacity(num_cols);
-    let types = [DataType::Integer, DataType::Real, DataType::Text];
 
     for i in 0..num_cols {
-        let data_type = *ctx.choose(&types).unwrap();
-        let lit = generate_literal(ctx, data_type, generator.policy());
-        let expr = Expr::literal(ctx, lit);
+        let expr = generate_tableless_expr(generator, ctx)?;
         columns.push(SelectColumn {
             expr,
             alias: Some(format!("expr{i}")),
         });
     }
+    let where_clause =
+        if ctx.gen_bool_with_prob(generator.policy().select_config.tableless_where_probability) {
+            Some(generate_tableless_expr(generator, ctx)?)
+        } else {
+            None
+        };
 
     Ok(SelectStmt {
         with_clause: None,
@@ -62,13 +69,31 @@ pub fn generate_tableless_select<C: Capabilities>(
         columns,
         from: None,
         joins: vec![],
-        where_clause: None,
+        where_clause,
         group_by: None,
         compounds: vec![],
         order_by: vec![],
         limit: None,
         offset: None,
     })
+}
+
+/// Generate an expression for a SELECT without FROM. Falls back to a literal
+/// when the expression generator finds nothing it can build without a table,
+/// for example a subquery when the schema has no tables.
+fn generate_tableless_expr<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+) -> Result<Expr, GenError> {
+    match generate_expr(generator, ctx, 0) {
+        Ok(expr) => Ok(expr),
+        Err(_) => {
+            let types = [DataType::Integer, DataType::Real, DataType::Text];
+            let data_type = *ctx.choose(&types).unwrap();
+            let lit = generate_literal(ctx, data_type, generator.policy());
+            Ok(Expr::literal(ctx, lit))
+        }
+    }
 }
 
 /// Controls the SELECT shape required by its caller.
@@ -161,6 +186,10 @@ pub fn generate_in_select<C: Capabilities>(
     generate_select_impl(generator, ctx, SelectMode::In)
 }
 
+/// The alias of a subquery in FROM, and the name of the table that describes
+/// its result columns.
+const DERIVED_TABLE_ALIAS: &str = "derived";
+
 /// Shared implementation for both full and scalar SELECT generation.
 ///
 /// Chooses a table, optionally generates a CTE and alias, then enters
@@ -187,8 +216,23 @@ fn generate_select_impl<C: Capabilities>(
             (None, vec![])
         };
 
-    // --- Choose FROM source: primary table or a CTE table ---
-    let from_table = if !cte_tables.is_empty() && ctx.gen_bool() {
+    // --- Derived table ---
+    // Only a SELECT with no enclosing tables gets one: a subquery in FROM cannot
+    // refer to the columns of an enclosing query.
+    let derived = if mode == SelectMode::Full
+        && ctx.tables_in_scope().is_empty()
+        && ctx.gen_bool_with_prob(select_config.derived_table_probability)
+    {
+        generate_derived_table(generator, ctx)?
+    } else {
+        None
+    };
+
+    // --- Choose FROM source: a derived table, the primary table or a CTE table ---
+    let (derived_select, derived_table) = derived.unzip();
+    let from_table = if let Some(derived_table) = derived_table {
+        derived_table
+    } else if !cte_tables.is_empty() && ctx.gen_bool() {
         // Use a CTE table as the FROM source
         let idx = ctx.gen_range(cte_tables.len());
         cte_tables[idx].clone()
@@ -197,7 +241,9 @@ fn generate_select_impl<C: Capabilities>(
     };
 
     // --- Alias for primary table ---
-    let from_alias = if mode != SelectMode::Full
+    let from_alias = if derived_select.is_some() {
+        None
+    } else if mode != SelectMode::Full
         && !ctx.tables_in_scope().is_empty()
         && select_config.subquery_correlation_probability > 0.0
     {
@@ -235,6 +281,12 @@ fn generate_select_impl<C: Capabilities>(
         generate_select_impl_inner(generator, ctx, mode)
     })?;
 
+    if let Some(derived_select) = derived_select {
+        select.from = Some(FromClause {
+            source: FromSource::Derived(Box::new(derived_select)),
+            alias: Some(DERIVED_TABLE_ALIAS.to_string()),
+        });
+    }
     select.with_clause = with_clause;
     Ok(select)
 }
@@ -386,16 +438,11 @@ fn generate_select_impl_inner<C: Capabilities>(
         };
         ctx.scope(Origin::From, |_ctx| {
             Some(FromClause {
-                table: primary_qualified,
+                source: FromSource::Table(primary_qualified),
                 alias: from_alias,
             })
         })
     };
-
-    // --- Derived table (not yet implemented) ---
-    if ctx.gen_bool_with_prob(select_config.derived_table_probability) {
-        let _ = generate_derived_table(generator, ctx);
-    }
 
     // --- Compound SELECT decision ---
     // Only at top level (not inside subqueries) since Turso doesn't support
@@ -597,6 +644,9 @@ fn generate_aggregate_call<C: Capabilities>(
     ctx: &mut Context,
 ) -> Result<Expr, GenError> {
     let config = &generator.policy().expr_config;
+    if ctx.gen_bool_with_prob(config.count_star_probability) {
+        return generate_count_star(generator, ctx);
+    }
     let ordered = ctx.gen_bool_with_prob(config.aggregate_order_by_probability);
     let mut functions = generator.policy().function_config.clone();
     if ordered {
@@ -684,6 +734,21 @@ fn generate_aggregate_call<C: Capabilities>(
     call.distinct = distinct;
     call.order_by = order_by;
     call.filter = filter;
+    Ok(Expr::FunctionCall(call))
+}
+
+/// Generate `COUNT(*)`, sometimes with a FILTER clause.
+#[trace_gen(Origin::CountStar)]
+fn generate_count_star<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+) -> Result<Expr, GenError> {
+    let Expr::FunctionCall(mut call) = Expr::count_star(ctx) else {
+        unreachable!();
+    };
+    if ctx.gen_bool_with_prob(generator.policy().expr_config.aggregate_filter_probability) {
+        call.filter = Some(Box::new(generate_aggregate_filter(generator, ctx)?));
+    }
     Ok(Expr::FunctionCall(call))
 }
 
@@ -1368,6 +1433,7 @@ pub(crate) fn generate_join_clauses<C: Capabilities>(
                 type_weights.right,
                 type_weights.full,
                 type_weights.cross,
+                type_weights.comma,
             ];
             match ctx.weighted_index(&weights) {
                 Some(0) => JoinType::Inner,
@@ -1375,6 +1441,7 @@ pub(crate) fn generate_join_clauses<C: Capabilities>(
                 Some(2) => JoinType::Right,
                 Some(3) => JoinType::Full,
                 Some(4) => JoinType::Cross,
+                Some(5) => JoinType::Comma,
                 _ => JoinType::Inner,
             }
         })
@@ -1385,7 +1452,9 @@ pub(crate) fn generate_join_clauses<C: Capabilities>(
 
     for join_type in join_types {
         // Pick table (with self-join probability)
-        let is_self_join = ctx.gen_bool_with_prob(join_config.self_join_probability);
+        // A subquery in FROM has no name that a join can repeat.
+        let is_self_join = primary_table.name != DERIVED_TABLE_ALIAS
+            && ctx.gen_bool_with_prob(join_config.self_join_probability);
         let joined_table = if is_self_join {
             primary_table.clone()
         } else {
@@ -1407,7 +1476,7 @@ pub(crate) fn generate_join_clauses<C: Capabilities>(
         // Push joined table into scope so ON condition and subsequent clauses see it
         ctx.push_table(joined_table.clone(), alias.clone());
 
-        let natural = join_type != JoinType::Cross
+        let natural = !matches!(join_type, JoinType::Cross | JoinType::Comma)
             && ctx.gen_bool_with_prob(join_config.natural_join_probability)
             && (!from_has_right_or_full || !natural_join_has_ambiguous_column(ctx, &joins));
         let origin = match join_type {
@@ -1416,13 +1485,14 @@ pub(crate) fn generate_join_clauses<C: Capabilities>(
             JoinType::Right => Origin::RightJoin,
             JoinType::Full => Origin::FullJoin,
             JoinType::Cross => Origin::CrossJoin,
+            JoinType::Comma => Origin::CommaJoin,
         };
         let constraint = ctx.scope(origin, |ctx| -> Result<_, GenError> {
             if natural {
                 ctx.scope(Origin::NaturalJoin, |_| {});
                 return Ok(None);
             }
-            if join_type == JoinType::Cross
+            if matches!(join_type, JoinType::Cross | JoinType::Comma)
                 || !ctx.gen_bool_with_prob(join_config.join_constraint_probability)
             {
                 return Ok(None);
@@ -1740,7 +1810,7 @@ fn generate_compound_arms<C: Capabilities>(
                 distinct: false,
                 columns,
                 from: Some(FromClause {
-                    table: table_name,
+                    source: FromSource::Table(table_name),
                     alias: None,
                 }),
                 where_clause,
@@ -1910,16 +1980,20 @@ fn derive_effective_columns<C: Capabilities>(
     let cols = if select.columns.is_empty() {
         // SELECT * — expand from the FROM table
         if let Some(from) = &select.from {
-            let table_name = &from.table;
+            // A derived table is not in the schema or CTE lists, so it gets the fallback.
+            let table_name = match &from.source {
+                FromSource::Table(name) => name.as_str(),
+                FromSource::Derived(_) => "",
+            };
             // Check schema tables
             if let Some(t) = generator
                 .schema()
                 .tables
                 .iter()
-                .find(|t| &t.name == table_name)
+                .find(|t| t.name == table_name)
             {
                 t.columns.clone()
-            } else if let Some(t) = cte_tables.iter().find(|t| &t.name == table_name) {
+            } else if let Some(t) = cte_tables.iter().find(|t| t.name == table_name) {
                 // Check CTE tables
                 t.columns.clone()
             } else {
@@ -2042,12 +2116,54 @@ fn generate_recursive_cte<C: Capabilities>(
     todo!("recursive CTE generation")
 }
 
+/// Generate a SELECT to use as a subquery in FROM, and a table that describes
+/// its result columns. The table is named `DERIVED_TABLE_ALIAS`. Returns
+/// `None` for `SELECT *` and for result columns with the same name, because
+/// the outer query cannot refer to those columns by name.
 #[trace_gen(Origin::DerivedTable)]
 fn generate_derived_table<C: Capabilities>(
-    _generator: &SqlGen<C>,
-    _ctx: &mut Context,
-) -> Result<(), GenError> {
-    todo!("derived table generation")
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+) -> Result<Option<(SelectStmt, Table)>, GenError> {
+    let mut select = generate_cte_inner_select(generator, ctx)?;
+    if select.columns.is_empty() {
+        return Ok(None);
+    }
+    let schema_names: Vec<String> = generator
+        .schema()
+        .tables
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
+    let column_types = derive_effective_columns(&select, generator, &[], &schema_names);
+    // A bare column keeps its own name so that an ORDER BY on a compound
+    // SELECT, which must name a result column, still finds it.
+    for (i, column) in select.columns.iter_mut().enumerate() {
+        if column.alias.is_none() {
+            column.alias = Some(match &column.expr {
+                Expr::ColumnRef(column_ref) => column_ref.column.clone(),
+                _ => format!("c{i}"),
+            });
+        }
+    }
+    let names: Vec<String> = select
+        .columns
+        .iter()
+        .map(|column| column.alias.clone().unwrap())
+        .collect();
+    let has_duplicate_name = names
+        .iter()
+        .enumerate()
+        .any(|(i, name)| names[..i].iter().any(|n| n.eq_ignore_ascii_case(name)));
+    if has_duplicate_name {
+        return Ok(None);
+    }
+    let columns = names
+        .into_iter()
+        .zip(column_types)
+        .map(|(name, column)| ColumnDef::new(name, column.data_type))
+        .collect();
+    Ok(Some((select, Table::new(DERIVED_TABLE_ALIAS, columns))))
 }
 
 #[trace_gen(Origin::AggregateFilter)]
@@ -2081,9 +2197,66 @@ mod tests {
     }
 
     #[test]
+    fn select_generation_includes_query_shapes() {
+        let schema = SchemaBuilder::new()
+            .table(Table::new(
+                "users",
+                vec![
+                    ColumnDef::new("id", DataType::Integer).primary_key(),
+                    ColumnDef::new("name", DataType::Text),
+                ],
+            ))
+            .table(Table::new(
+                "orders",
+                vec![
+                    ColumnDef::new("id", DataType::Integer).primary_key(),
+                    ColumnDef::new("amount", DataType::Real),
+                ],
+            ))
+            .build();
+        let mut policy = Policy::default();
+        policy.select_config.join_config.join_probability = 0.5;
+        let generator: SqlGen<Full> = SqlGen::new(schema, policy);
+        let mut seen = [false; 4];
+        for seed in 0..2000 {
+            let mut ctx = Context::new_with_seed(seed);
+            let Ok(stmt) = generate_select(&generator, &mut ctx) else {
+                continue;
+            };
+            let sql = stmt.to_string();
+            seen[0] |= sql.contains("COUNT(*)");
+            seen[1] |= !sql.contains(" FROM ");
+            seen[2] |= sql.contains(" FROM (SELECT ") && sql.contains(") AS derived");
+            seen[3] |= sql.contains(", users") || sql.contains(", orders");
+        }
+        assert!(seen.into_iter().all(|seen| seen), "{seen:?}");
+    }
+
+    #[test]
+    fn derived_table_names_every_result_column() {
+        let generator = test_generator();
+        let mut generated = 0;
+        for seed in 0..300 {
+            let mut ctx = Context::new_with_seed(seed);
+            let Some((select, table)) = generate_derived_table(&generator, &mut ctx).unwrap()
+            else {
+                continue;
+            };
+            generated += 1;
+            assert_eq!(table.name, DERIVED_TABLE_ALIAS);
+            assert_eq!(table.columns.len(), select.columns.len());
+            for (column, def) in select.columns.iter().zip(&table.columns) {
+                assert_eq!(column.alias.as_deref(), Some(def.name.as_str()));
+            }
+        }
+        assert!(generated > 0);
+    }
+
+    #[test]
     fn aggregate_generation_includes_ordering() {
         let mut policy = Policy::default();
         policy.expr_config.aggregate_filter_probability = 0.0;
+        policy.expr_config.count_star_probability = 0.0;
         let generator: SqlGen<Full> = SqlGen::new(test_generator().schema().clone(), policy);
         let table = generator.schema().tables[0].clone();
         let mut ordered = 0;
@@ -2536,7 +2709,7 @@ mod tests {
                 .unwrap();
 
         for arm in arms {
-            assert_eq!(arm.from.unwrap().table, "mixed");
+            assert_eq!(arm.from.unwrap().source.to_string(), "mixed");
             assert_eq!(arm.columns[0].expr.to_string(), "integer_value");
             assert_eq!(arm.columns[1].expr.to_string(), "real_value");
         }
@@ -2903,6 +3076,7 @@ mod tests {
                     right: 1,
                     full: 1,
                     cross: 0,
+                    comma: 0,
                 },
                 natural_join_probability: 0.0,
                 join_constraint_probability: 1.0,
@@ -3024,6 +3198,7 @@ mod tests {
                     right: 1,
                     full: 1,
                     cross: 0,
+                    comma: 0,
                 },
                 natural_join_probability: 0.25,
                 join_constraint_probability: 0.75,
@@ -3095,6 +3270,7 @@ mod tests {
                     right: 0,
                     full: 0,
                     cross: 0,
+                    comma: 0,
                 },
                 natural_join_probability: 1.0,
                 self_join_probability: 0.0,
@@ -3147,6 +3323,7 @@ mod tests {
                     right: 1,
                     full: 0,
                     cross: 0,
+                    comma: 0,
                 },
                 natural_join_probability: 0.0,
                 join_constraint_probability: 1.0,
@@ -3670,7 +3847,7 @@ mod tests {
             if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Full) {
                 if select.with_clause.is_some() {
                     if let Some(from) = &select.from {
-                        if from.table.starts_with("cte_") {
+                        if from.source.to_string().starts_with("cte_") {
                             found_cte_from = true;
                             break;
                         }

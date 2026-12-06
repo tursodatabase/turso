@@ -479,8 +479,6 @@ Turso 数据库是一个用 Rust 构建 SQLite 下一代形态的项目，高度
 
 <a href="https://blacksmith.sh"><img src="assets/blacksmith.svg" width="400"></a>
 
-<a href="https://nyrkio.com/"><img src="assets/turso-nyrkio.png" width="400"></a>
-
 ## 贡献者
 
 感谢 Turso 数据库的所有贡献者！

@@ -45,6 +45,32 @@ impl EphemeralDelta {
     pub(super) fn record_width(&self) -> usize {
         self.weight_column + 1
     }
+
+    /// Append the row held in the `record_width()` registers that start at
+    /// `record_start` to this stream, under a new rowid.
+    pub(super) fn emit_append(&self, program: &mut ProgramBuilder, record_start: usize) {
+        let record_reg = program.alloc_register();
+        program.emit_insn(Insn::MakeRecord {
+            start_reg: to_u32(record_start),
+            count: to_u32(self.record_width()),
+            dest_reg: to_u32(record_reg),
+            index_name: None,
+            affinity_str: None,
+        });
+        let rowid_reg = program.alloc_register();
+        program.emit_insn(Insn::NewRowid {
+            cursor: self.cursor_id,
+            rowid_reg,
+            prev_largest_reg: 0,
+        });
+        program.emit_insn(Insn::Insert {
+            cursor: self.cursor_id,
+            key_reg: rowid_reg,
+            record_reg,
+            flag: InsertFlags::new().is_ephemeral_table_insert(),
+            table_name: String::new(),
+        });
+    }
 }
 
 impl DeltaIdentity {
@@ -257,27 +283,7 @@ pub(super) fn emit_operator_rowid_delta(
         dst_reg: record_start + 1 + output.width,
         extra_amount: 0,
     });
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(record_start),
-        count: to_u32(output.record_width()),
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-    let rowid_reg = program.alloc_register();
-    program.emit_insn(Insn::NewRowid {
-        cursor: output.cursor_id,
-        rowid_reg,
-        prev_largest_reg: 0,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: output.cursor_id,
-        key_reg: rowid_reg,
-        record_reg,
-        flag: InsertFlags::new().is_ephemeral_table_insert(),
-        table_name: String::new(),
-    });
+    output.emit_append(program, record_start);
 }
 
 /// Append one row to an ephemeral delta from registers.
@@ -331,27 +337,7 @@ pub(super) fn emit_ephemeral_delta_row(
         dst_reg: record_start + output.weight_column,
         extra_amount: 0,
     });
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(record_start),
-        count: to_u32(output.record_width()),
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-    let rowid_reg = program.alloc_register();
-    program.emit_insn(Insn::NewRowid {
-        cursor: output.cursor_id,
-        rowid_reg,
-        prev_largest_reg: 0,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: output.cursor_id,
-        key_reg: rowid_reg,
-        record_reg,
-        flag: InsertFlags::new().is_ephemeral_table_insert(),
-        table_name: String::new(),
-    });
+    output.emit_append(program, record_start);
 }
 
 /// A table description for operator scratch state: `num_columns` untyped

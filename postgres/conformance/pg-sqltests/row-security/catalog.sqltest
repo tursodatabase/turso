@@ -214,7 +214,7 @@ test pg-policy-oids-are-distinct-and-kept-after-renaming-the-table {
     CREATE POLICY a ON pp_docs_4 USING (owner = current_user);
     CREATE POLICY b ON pp_docs_4 USING (true);
     CREATE TABLE pp_saved_4 AS
-        SELECT oid AS policy_oid, polrelid AS table_oid, polname FROM pg_policy
+        SELECT oid AS policy_oid, polrelid AS table_oid, polname::text AS polname FROM pg_policy
         WHERE polrelid = (SELECT oid FROM pg_class WHERE relname = 'pp_docs_4');
     ALTER TABLE pp_docs_4 RENAME TO pp_renamed_4;
     SELECT count(DISTINCT policy_oid) FROM pp_saved_4 WHERE policy_oid <> table_oid;

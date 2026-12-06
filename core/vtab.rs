@@ -22,6 +22,8 @@ pub(crate) enum VirtualTableType {
 pub struct VirtualTable {
     pub(crate) name: String,
     pub columns: Vec<Column>,
+    /// Whether the columns have the types that their declarations name, as the columns of a STRICT table do.
+    pub(crate) strict: bool,
     pub(crate) kind: VTabKind,
     pub(crate) vtab_type: VirtualTableType,
     // identifier to tie a cursor to a specific instantiated virtual table instance
@@ -75,6 +77,7 @@ impl VirtualTable {
         Ok(VirtualTable {
             name,
             columns: Self::columns_from_definitions(columns)?,
+            strict: false,
             kind,
             vtab_type: VirtualTableType::Internal(table),
             vtab_id: 0,
@@ -120,9 +123,11 @@ impl VirtualTable {
             )));
         };
 
+        let (columns, strict) = Self::resolve_columns(dialect, schema)?;
         let vtab = VirtualTable {
             name: name.to_owned(),
-            columns: Self::resolve_columns(dialect, schema)?,
+            columns,
+            strict,
             kind: VTabKind::TableValuedFunction,
             vtab_type,
             vtab_id: 0,
@@ -161,9 +166,11 @@ impl VirtualTable {
         let module = syms.vtab_modules.get(module_name);
         let (vtab_type, schema) =
             crate::ext::create_virtual_table(module_name, module, args, VTabKind::VirtualTable)?;
+        let (columns, strict) = Self::resolve_columns(dialect, schema)?;
         let vtab = VirtualTable {
             name: tbl_name.unwrap_or(module_name).to_owned(),
-            columns: Self::resolve_columns(dialect, schema)?,
+            columns,
+            strict,
             kind: VTabKind::VirtualTable,
             vtab_type,
             vtab_id: VTAB_ID_COUNTER.fetch_add(1, Ordering::Acquire),
@@ -176,14 +183,20 @@ impl VirtualTable {
     pub(crate) fn resolve_columns(
         dialect: &(impl crate::dialect::Dialect + ?Sized),
         schema: String,
-    ) -> crate::Result<Vec<Column>> {
+    ) -> crate::Result<(Vec<Column>, bool)> {
         if let ast::Cmd::Stmt(ast::Stmt::CreateTable {
-            body: ast::CreateTableBody::ColumnsAndConstraints { columns, .. },
+            body:
+                ast::CreateTableBody::ColumnsAndConstraints {
+                    columns, options, ..
+                },
             ..
         }) = crate::dialect::parse_statement(dialect, &schema)?.ok_or_else(|| {
             LimboError::ParseError("Failed to parse schema from virtual table module".to_string())
         })? {
-            Self::columns_from_definitions(&columns)
+            Ok((
+                Self::columns_from_definitions(&columns)?,
+                options.contains_strict(),
+            ))
         } else {
             Err(LimboError::ParseError(
                 "Failed to parse schema from virtual table module".to_string(),

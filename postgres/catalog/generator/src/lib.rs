@@ -28,6 +28,8 @@
 //!
 //! - `grammar` reads the commands of the file with chumsky parsers.
 //! - `bki` puts the rows of each catalog together.
+//! - `defaults` sets the argument defaults of the rows of `pg_proc` from
+//!   `system_functions.sql`, which `postgres.bki` does not have.
 //! - `column` gives a column its Rust type, and a value its Rust expression
 //!   and its SQL value.
 //! - `sql` writes the `CREATE TABLE` and `CREATE INDEX` statements of a
@@ -105,7 +107,11 @@
 
 mod bki;
 mod column;
+mod defaults;
 mod emit;
+#[allow(dead_code)]
+#[path = "../../src/float_out.rs"]
+mod float_out;
 mod grammar;
 mod sql;
 mod table;
@@ -126,12 +132,13 @@ pub enum SqlValue {
 }
 
 /// The Rust source of a struct, a table and a built-in catalog for each
-/// catalog of the file, from the text of `postgres.bki`. Fails when the
+/// catalog of the file, from the text of `postgres.bki` and the argument
+/// defaults of `system_functions.sql`. Fails when the
 /// file has something this generator does not know: a command, a column
 /// type, a symbol or a quoting form. A new PostgreSQL release then stops
 /// the generation instead of producing wrong rows.
-pub fn generate(bki: &str) -> Result<String, String> {
-    let catalogs = bki::parse(bki)?;
+pub fn generate(bki: &str, system_functions: &str) -> Result<String, String> {
+    let catalogs = catalogs(bki, system_functions)?;
     let mut code = String::from(emit::HEADER);
     let mut tables = Vec::with_capacity(catalogs.len());
     for catalog in &catalogs {
@@ -143,14 +150,23 @@ pub fn generate(bki: &str) -> Result<String, String> {
     Ok(code)
 }
 
+fn catalogs(bki: &str, system_functions: &str) -> Result<Vec<bki::Catalog>, String> {
+    let mut catalogs = bki::parse(bki)?;
+    defaults::apply(&mut catalogs, system_functions)?;
+    Ok(catalogs)
+}
+
 /// The built-in rows of a catalog: the values of each row, in the order of the table.
 pub type BuiltinValues = Vec<Vec<SqlValue>>;
 
 /// The SQL values of the rows of each catalog of the file, under the name
 /// of the catalog, in the order of its table: what its built-in rows
 /// write. A test of `turso_pg_catalog` compares the built-in rows with them.
-pub fn builtin_values(bki: &str) -> Result<Vec<(String, BuiltinValues)>, String> {
-    let catalogs = bki::parse(bki)?;
+pub fn builtin_values(
+    bki: &str,
+    system_functions: &str,
+) -> Result<Vec<(String, BuiltinValues)>, String> {
+    let catalogs = catalogs(bki, system_functions)?;
     let mut values = Vec::with_capacity(catalogs.len());
     for catalog in &catalogs {
         let table = Table::of_catalog(catalog)?;
@@ -163,9 +179,12 @@ pub fn builtin_values(bki: &str) -> Result<Vec<(String, BuiltinValues)>, String>
 mod tests {
     use super::*;
 
+    const BKI: &str = include_str!("../../upstream/postgres.bki");
+    const SYSTEM_FUNCTIONS: &str = include_str!("../../upstream/system_functions.sql");
+
     #[test]
     fn the_file_of_postgresql_has_a_table_for_each_catalog() {
-        let code = generate(include_str!("../../upstream/postgres.bki")).unwrap();
+        let code = generate(BKI, SYSTEM_FUNCTIONS).unwrap();
         // PostgreSQL 18 has 64 catalogs and 3,397 built-in functions.
         assert_eq!(code.matches("\npub static PG_").count(), 64);
         assert!(code.contains("pub static PG_PROC: [PgProc; 3397] = ["));
@@ -174,8 +193,31 @@ mod tests {
     }
 
     #[test]
+    fn the_defaults_of_system_functions_are_set_in_pg_proc() {
+        let catalogs = catalogs(BKI, SYSTEM_FUNCTIONS).unwrap();
+        let proc = catalogs.iter().find(|c| c.name == "pg_proc").unwrap();
+        let column = |name: &str| proc.columns.iter().position(|c| c.name == name).unwrap();
+        let with_defaults = proc
+            .rows
+            .iter()
+            .filter(|row| row[column("pronargdefaults")].text() != "0")
+            .count();
+        assert_eq!(with_defaults, 36);
+        let make_interval = proc
+            .rows
+            .iter()
+            .find(|row| row[column("proname")].text() == "make_interval")
+            .unwrap();
+        assert_eq!(make_interval[column("pronargdefaults")].text(), "7");
+        assert_eq!(
+            make_interval[column("proargdefaults")].text(),
+            "0, 0, 0, 0, 0, 0, 0.0"
+        );
+    }
+
+    #[test]
     fn a_catalog_whose_rows_are_left_out_says_why() {
-        let code = generate(include_str!("../../upstream/postgres.bki")).unwrap();
+        let code = generate(BKI, SYSTEM_FUNCTIONS).unwrap();
         assert!(code.contains(
             "/// `pg_database` without rows: its row has the encoding and the locale of the \
              cluster, which only `initdb` knows.\n\
@@ -187,7 +229,7 @@ mod tests {
 
     #[test]
     fn each_catalog_is_a_builtin_catalog() {
-        let code = generate(include_str!("../../upstream/postgres.bki")).unwrap();
+        let code = generate(BKI, SYSTEM_FUNCTIONS).unwrap();
         assert!(code.contains("pub static BUILTIN_CATALOGS: [BuiltinCatalog; 64] = ["));
         assert_eq!(code.matches("\npub const PG_").count(), 64);
         assert!(code.contains("    PG_PROC_CATALOG,\n"));
@@ -195,7 +237,7 @@ mod tests {
 
     #[test]
     fn the_builtin_values_are_in_the_order_of_the_table() {
-        let values = builtin_values(include_str!("../../upstream/postgres.bki")).unwrap();
+        let values = builtin_values(BKI, SYSTEM_FUNCTIONS).unwrap();
         assert_eq!(values.len(), 64);
         let (_, pg_cast) = values.iter().find(|(name, _)| name == "pg_cast").unwrap();
         // pg_cast is in the order of its oid.

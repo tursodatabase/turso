@@ -1,0 +1,40 @@
+@database :memory:
+
+test cardinality-counts-the-elements-of-every-dimension {
+    SELECT cardinality(ARRAY[1,2,3]),
+           cardinality(ARRAY[ARRAY[1,2], ARRAY[3,4]]),
+           cardinality(ARRAY[ARRAY[ARRAY[1,2], ARRAY[3,4]], ARRAY[ARRAY[5,6], ARRAY[7,8]]]);
+}
+expect {
+    3|4|8
+}
+
+test cardinality-of-an-empty-array-is-zero {
+    SELECT cardinality('{}'::int[]), cardinality(ARRAY['{}'::int[]]);
+}
+expect {
+    0|0
+}
+
+test cardinality-of-null-is-null {
+    SELECT cardinality(NULL::int[]) IS NULL;
+}
+expect {
+    t
+}
+
+test cardinality-ignores-the-lower-bound {
+    SELECT cardinality('[0:2]={1,2,3}'::int[]);
+}
+expect {
+    3
+}
+
+test cardinality-of-an-array-column {
+    CREATE TABLE t (id int, a int[], m int[][]);
+    INSERT INTO t VALUES (1, '{1,2,3}', ARRAY[ARRAY[1,2], ARRAY[3,4]]);
+    SELECT cardinality(a), cardinality(m) FROM t;
+}
+expect {
+    3|4
+}

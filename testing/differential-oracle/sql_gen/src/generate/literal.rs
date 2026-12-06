@@ -2,6 +2,7 @@
 
 use crate::ast::Literal;
 use crate::context::Context;
+use crate::edge_values;
 use crate::policy::{LiteralConfig, Policy, StringCharset};
 use crate::schema::DataType;
 
@@ -21,16 +22,113 @@ pub fn generate_literal_with_config(
         return Literal::Null;
     }
 
+    let data_type = match data_type {
+        DataType::Numeric if ctx.gen_bool_with_prob(0.5) => {
+            return generate_numeric_text(ctx, config);
+        }
+        DataType::Numeric | DataType::Any => choose_stored_type(ctx, data_type),
+        _ => data_type,
+    };
+
+    if let Some(edge) = generate_edge_literal(ctx, &data_type, config) {
+        return edge;
+    }
+
     match data_type {
         DataType::Integer => generate_integer(ctx, config),
         DataType::Real => generate_real(ctx, config),
         DataType::Text => generate_text(ctx, config),
         DataType::Blob => generate_blob(ctx, config),
         DataType::Null => Literal::Null,
+        DataType::Numeric | DataType::Any => unreachable!("replaced by a stored type above"),
         DataType::IntegerArray | DataType::RealArray | DataType::TextArray => {
             generate_array_literal(ctx, data_type, config)
         }
     }
+}
+
+/// Pick the type of a value to store in a column of type `data_type`, which
+/// is `Numeric` or `Any`. A NUMERIC column gets integers, and reals that it
+/// may store as integers; an untyped column gets values of every type.
+fn choose_stored_type(ctx: &mut Context, data_type: DataType) -> DataType {
+    let types: &[DataType] = match data_type {
+        DataType::Numeric => &[DataType::Integer, DataType::Real],
+        _ => &[
+            DataType::Integer,
+            DataType::Real,
+            DataType::Text,
+            DataType::Blob,
+        ],
+    };
+    types[ctx.gen_range(types.len())]
+}
+
+/// Generate a text value for a NUMERIC column. A NUMERIC column converts
+/// text that looks like a number to an INTEGER or a REAL, and keeps other
+/// text as it is, so the values mix both kinds: integers and reals with
+/// spaces around them, exponents, a real with no fraction, an integer too
+/// large for 64 bits, hexadecimal (which stays text), and plain words.
+fn generate_numeric_text(ctx: &mut Context, config: &LiteralConfig) -> Literal {
+    let text = match ctx.gen_range(8) {
+        0 => ctx
+            .gen_i64_range(config.int_min, config.int_max)
+            .to_string(),
+        1 => format!(" {} ", ctx.gen_i64_range(-1000, 1000)),
+        2 => format!("{}.0", ctx.gen_i64_range(-1000, 1000)),
+        3 => format!("{}", ctx.gen_f64_range(config.real_min, config.real_max)),
+        4 => format!("{}e{}", ctx.gen_i64_range(-9, 9), ctx.gen_i64_range(-3, 20)),
+        5 => {
+            const SPECIAL: [&str; 6] = [
+                "9223372036854775807",
+                "9223372036854775808",
+                "-9223372036854775809",
+                "0x10",
+                "-0",
+                "1.",
+            ];
+            SPECIAL[ctx.gen_range(SPECIAL.len())].to_string()
+        }
+        _ => {
+            let len = ctx.gen_range_inclusive(1, 8);
+            generate_string_alphanumeric(ctx, len)
+        }
+    };
+    Literal::Text(text)
+}
+
+/// Pick a boundary value from `crate::edge_values` for `data_type` with
+/// probability `config.edge_probability`. Random blobs stay valid UTF-8 for the
+/// reason given on `generate_blob`, so the edge blobs are the only invalid
+/// UTF-8 that the generator writes.
+fn generate_edge_literal(
+    ctx: &mut Context,
+    data_type: &DataType,
+    config: &LiteralConfig,
+) -> Option<Literal> {
+    if !ctx.gen_bool_with_prob(config.edge_probability) {
+        return None;
+    }
+    let candidates: Vec<Literal> = match data_type {
+        DataType::Integer => edge_values::INTEGERS
+            .iter()
+            .map(|&value| Literal::Integer(value))
+            .collect(),
+        DataType::Real => edge_values::REALS
+            .iter()
+            .map(|&value| Literal::Real(value))
+            .collect(),
+        DataType::Text => edge_values::TEXTS
+            .iter()
+            .map(|value| Literal::Text(value.to_string()))
+            .collect(),
+        DataType::Blob => edge_values::BLOBS
+            .iter()
+            .map(|value| Literal::Blob(value.to_vec()))
+            .collect(),
+        _ => return None,
+    };
+    let idx = ctx.gen_range(candidates.len());
+    Some(candidates[idx].clone())
 }
 
 /// Generate an integer literal.
@@ -154,6 +252,10 @@ pub fn generate_comparable_literal(
         DataType::Text => generate_text(ctx, config),
         DataType::Blob => generate_blob(ctx, config),
         DataType::Null => Literal::Null,
+        DataType::Numeric | DataType::Any => {
+            let data_type = choose_stored_type(ctx, data_type);
+            generate_comparable_literal(ctx, data_type, config)
+        }
         DataType::IntegerArray | DataType::RealArray | DataType::TextArray => {
             generate_array_literal(ctx, data_type, config)
         }

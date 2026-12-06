@@ -2,14 +2,11 @@
 //! bigint, such as `int4pl` for `integer + integer` and `int48mul` for
 //! `integer * bigint`.
 
+use super::operator_function::{evaluate, operator_arity, register_functions, Step};
 use super::IntegerType;
 use crate::error::sqlstate_error;
-use turso_core::dialect::ScalarFuncContext;
-use turso_core::native_ext::{FunctionArity, ScalarCall, ScalarFunction};
-use turso_core::types::IOResultOr;
-use turso_core::{
-    ExternalFunc, IOResult, LimboError, Numeric, OpenOptions, Register, Result, Value,
-};
+use std::sync::Arc;
+use turso_core::{LimboError, Numeric, OpenOptions, Result, Value};
 use turso_pg_parser::sqlstate::SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE;
 
 /// An operator on integers, and the types of its operands and of its result.
@@ -215,58 +212,27 @@ impl Kind {
     }
 }
 
-impl ScalarFunction for IntegerOperator {
-    type Call = Self;
-
-    fn create_call(&self) -> Result<Self::Call> {
-        Ok(*self)
-    }
-}
-
-impl ScalarCall for IntegerOperator {
-    type Output = Option<i64>;
-
-    fn step(
-        &mut self,
-        _context: &ScalarFuncContext<'_>,
-        args: &[Register],
-    ) -> IOResultOr<Option<i64>> {
-        let mut integers = Vec::with_capacity(args.len());
-        for arg in args {
-            match arg.get_value() {
-                Value::Null => return Ok(IOResult::Done(None)),
-                Value::Numeric(Numeric::Integer(integer)) => integers.push(*integer),
-                other => {
-                    return Err(Box::new(LimboError::InternalError(format!(
-                        "{} got {other}, which is not an integer",
-                        self.function_name()
-                    ))));
-                }
-            }
-        }
-        let result = match integers[..] {
-            [right] => self.run(None, right)?,
-            [left, right] => self.run(Some(left), right)?,
-            _ => unreachable!("an operator has one or two operands"),
-        };
-        Ok(IOResult::Done(Some(result)))
-    }
-}
-
 /// FIXME(pg-catalog): The functions are registered in the engine by name only. They are not rows of pg_proc with PostgreSQL's oids, argument types and return types, so `oprcode` of their pg_operator rows is 0 and a direct call such as `int4pl(1, 2)` returns an untyped integer. pg_proc rows under PostgreSQL's oids replace this.
-pub(crate) fn register_integer_operator_functions(mut options: OpenOptions) -> OpenOptions {
-    for operator in IntegerOperator::all() {
-        let arity = if operator.left.is_some() { 2 } else { 1 };
-        let function = ExternalFunc::new_native_scalar(
-            operator.function_name(),
-            FunctionArity::Exact(arity),
-            true,
-            operator,
-        )
-        .expect("an operator function takes one or two arguments");
-        options = options.extension_function(function);
-    }
-    options
+pub(crate) fn register_integer_operator_functions(options: OpenOptions) -> OpenOptions {
+    register_functions(
+        options,
+        IntegerOperator::all().into_iter().map(|operator| {
+            let name = operator.function_name();
+            let step: Step<Option<i64>> = Arc::new(move |args| {
+                evaluate(
+                    &operator.function_name(),
+                    args,
+                    "an integer",
+                    |value| match value {
+                        Value::Numeric(Numeric::Integer(integer)) => Some(*integer),
+                        _ => None,
+                    },
+                    |left, right| operator.run(left, right),
+                )
+            });
+            (name, operator_arity(operator.left.is_some()), step)
+        }),
+    )
 }
 
 #[cfg(test)]

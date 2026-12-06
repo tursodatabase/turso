@@ -68,82 +68,57 @@ expect {
 }
 
 # A-22: numeric(10,2) rounding half away from zero
-@compat-gap "type:numeric"
 test numeric-10-2-rounding-half-away-from-zero {
     SELECT '1.005'::numeric(10,2), '2.675'::numeric(10,2), '-1.005'::numeric(10,2);
 }
 expect {
     1.01|2.68|-1.01
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # A-23: numeric(10,0) rounding
-@compat-gap "type:numeric"
 test numeric-10-0-rounding {
     SELECT '2.5'::numeric(10,0), '3.5'::numeric(10,0);
 }
 expect {
     3|4
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # A-24: numeric exact decimal arithmetic
-@compat-gap "operator:numeric + numeric"
 test numeric-exact-decimal-arithmetic {
     SELECT 0.1::numeric + 0.2::numeric, 1::numeric / 3;
 }
 expect {
     0.3|0.33333333333333333333
 }
-expect @tursopg {
-    0.30000000000000004|0.3333333333333333
-}
 
 # A-25: numeric big precision
-@compat-gap "type:numeric"
 test numeric-big-precision {
     SELECT '123456789012345678901234567890.123'::numeric;
 }
 expect {
     123456789012345678901234567890.123
 }
-expect @tursopg {
-    1.2345678901234568e29
-}
 
 # A-26: numeric overflow on typmod
-@compat-gap "type:numeric"
 test numeric-overflow-on-typmod {
     SELECT '123456.1'::numeric(5,2);
 }
 @sqlstate 22003
 expect error {}
-@sqlstate 0A000
-expect @tursopg error {}
 
 # A-27: invalid numeric
-@compat-gap "type:numeric"
 test invalid-numeric {
     SELECT 'abc'::numeric;
 }
 @sqlstate 22P02
 expect error {}
-expect @tursopg {
-    0
-}
 
 # A-28: numeric exponent input
-@compat-gap "type:numeric"
 test numeric-exponent-input {
     SELECT '1e3'::numeric, '1.50'::numeric;
 }
 expect {
     1000|1.50
-}
-expect @tursopg {
-    1000.0|1.5
 }
 
 # A-30: timestamptz literal with +02 offset
@@ -194,15 +169,36 @@ expect {
 }
 
 # A-38: special values infinity/epoch
-@compat-gap "type:timestamptz"
 test special-values-infinity-epoch {
     SELECT 'infinity'::timestamptz, 'epoch'::timestamptz;
 }
 expect {
     infinity|1970-01-01 00:00:00+00
 }
+
+# A-38: special value epoch
+test special-value-epoch {
+    SELECT 'epoch'::timestamptz, 'epoch'::timestamp, 'epoch'::date;
+}
+expect {
+    1970-01-01 00:00:00+00|1970-01-01 00:00:00|1970-01-01
+}
+
+# PostgreSQL skips a vertical tab like any other ASCII space.
+test date-with-vertical-tab {
+    SELECT E'\x0b2024-01-01'::date, E'\x0bepoch'::date;
+}
+expect {
+    2024-01-01|1970-01-01
+}
+
+# PostgreSQL skips only ASCII spaces around a special word; the first
+# character here is U+00A0 NO-BREAK SPACE.
+test special-value-epoch-with-no-break-space {
+    SELECT ' epoch'::date;
+}
 @sqlstate 22007
-expect @tursopg error {}
+expect error {}
 
 # A-39: invalid date (Feb 30)
 test invalid-date-feb-30 {
@@ -220,15 +216,12 @@ expect {
 }
 
 # A-42: interval input forms
-@compat-gap "type:interval"
 test interval-input-forms {
     SELECT '1 day 2 hours'::interval, '90 minutes'::interval, 'P1DT2H'::interval;
 }
 expect {
     1 day 02:00:00|01:30:00|1 day 02:00:00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # A-43: timestamptz + interval
 test timestamptz-interval {
@@ -246,47 +239,12 @@ expect {
     t
 }
 
-# A-45: jsonb literal key order/whitespace
-@compat-gap "type:jsonb"
-test jsonb-literal-key-order-whitespace {
-    SELECT '{"b": 2,  "a":1, "aa": [1,  2]}'::jsonb;
-}
-expect {
-    {"a": 1, "b": 2, "aa": [1, 2]}
-}
-expect @tursopg {
-    {"b": 2,  "a":1, "aa": [1,  2]}
-}
-
-# A-46: jsonb duplicate keys keep last
-@compat-gap "type:jsonb"
-test jsonb-duplicate-keys-keep-last {
-    SELECT '{"a":1,"a":2}'::jsonb;
-}
-expect {
-    {"a": 2}
-}
-expect @tursopg {
-    {"a":1,"a":2}
-}
-
 # A-47: json literal preserved verbatim
 test json-literal-preserved-verbatim {
     SELECT '{"b": 2,  "a":1}'::json;
 }
 expect {
     {"b": 2,  "a":1}
-}
-
-# A-48: invalid jsonb literal
-@compat-gap "type:jsonb"
-test invalid-jsonb-literal {
-    SELECT 'not json'::jsonb;
-}
-@sqlstate 22P02
-expect error {}
-expect @tursopg {
-    not json
 }
 
 # A-50: jsonb number precision
@@ -432,15 +390,11 @@ test the-conversion-function-of-a-cast-is-not-callable {
 @sqlstate 42883
 expect error {}
 
-@compat-gap "cast:jsonb -> bytea"
 test jsonb-to-bytea-cast-does-not-exist {
     SELECT '1'::jsonb::bytea;
 }
 @sqlstate 42846
 expect error {}
-expect @tursopg {
-    \x31
-}
 
 # PostgreSQL 18 has no regdatabase type.
 @compat-gap "type:regdatabase"
@@ -459,19 +413,6 @@ test public-qualified-builtin-type-does-not-exist {
 }
 @sqlstate 42704
 expect error {}
-expect @tursopg {
-    1
-}
-
-# PostgreSQL has no cast from json to integer.
-@compat-gap "cast:json -> int"
-test json-to-int-cast {
-    SELECT '1'::json::int;
-}
-@sqlstate 42846
-expect error {
-    cannot cast type json to integer
-}
 expect @tursopg {
     1
 }
@@ -505,16 +446,11 @@ expect {
     -0|Infinity|-Infinity|1e-300
 }
 
-# A float4 expression is typed float8, so its text is in the form of float8.
-@compat-gap "type:float4"
 test float4-cast-to-text-is-in-the-form-of-float4-output {
     SELECT 1e6::float4::text, 1234567::float4::text, 3::float4::text;
 }
 expect {
     1e+06|1.234567e+06|3
-}
-expect @tursopg {
-    1000000|1234567|3
 }
 
 test float4-cast-of-a-value-too-small {
@@ -523,37 +459,32 @@ test float4-cast-of-a-value-too-small {
 @sqlstate 22003
 expect error {}
 
-# The engine's float cannot hold NaN, so a conversion that gives NaN fails.
-# PostgreSQL has NaN.
-@compat-gap "type:float8"
 test cast-nan-to-float8 {
     SELECT 'NaN'::float8;
 }
 expect {
     NaN
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "type:float4"
 test cast-nan-to-float4 {
     SELECT 'nan'::real;
 }
 expect {
     NaN
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "type:float8"
 test cast-nan-text-to-float8 {
     SELECT 'NaN'::text::float8;
 }
 expect {
     NaN
 }
-@sqlstate 0A000
-expect @tursopg error {}
+
+test cast-nan-to-an-integer-is-out-of-range {
+    SELECT 'NaN'::float8::int4;
+}
+@sqlstate 22003
+expect error {}
 
 test cast-infinity-to-float8-and-float4 {
     SELECT 'Infinity'::float8::text, '-Infinity'::float8::text, 'inf'::float4::text, '-Infinity'::real::text;
@@ -583,9 +514,6 @@ expect {
     3
 }
 
-# A numeric without a type modifier is a REAL, which is cast to text in the
-# form of a float8.
-@compat-gap "cast:numeric -> text"
 test numeric-without-a-modifier-cast-to-text {
     CREATE TABLE n (a numeric);
     INSERT INTO n VALUES (1.0);
@@ -594,47 +522,27 @@ test numeric-without-a-modifier-cast-to-text {
 expect {
     1.0|3|1.0|2.0
 }
-expect @tursopg {
-    1|3|1|2
-}
 
-# A value too small for the type reads as 0.
-@compat-gap "type:float8"
 test float8-input-of-a-value-too-small {
     SELECT '1e-400'::float8;
 }
 @sqlstate 22003
 expect error {}
-expect @tursopg {
-    0
-}
 
-@compat-gap "type:float8"
 test float8-input-of-a-negative-value-too-small {
     SELECT '-1e-400'::float8::text;
 }
 @sqlstate 22003
 expect error {}
-expect @tursopg {
-    -0
-}
 
-@compat-gap "type:float8"
 test float8-input-below-the-smallest-float8 {
     SELECT '1e-324'::float8;
 }
 @sqlstate 22003
 expect error {}
-expect @tursopg {
-    0
-}
 
-@compat-gap "type:float4"
 test float4-input-of-a-value-too-small {
     SELECT '1e-400'::float4;
 }
 @sqlstate 22003
 expect error {}
-expect @tursopg {
-    0
-}

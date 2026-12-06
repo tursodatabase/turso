@@ -3,6 +3,7 @@ use crate::ast;
 use crate::ast::{Cmd, Stmt};
 use crate::io::{Buffer, Completion, File, TempFile, IO};
 use crate::namespace::NamespaceId;
+use crate::schema::ident::Ident;
 use crate::schema::view::{extract_view_columns, ViewColumnSchema};
 use crate::schema::{BTreeTable, Schema};
 use crate::sync::atomic::{AtomicUsize, Ordering};
@@ -96,7 +97,7 @@ pub fn create_dbsp_state_index(
             .ok_or_else(|| {
                 LimboError::InternalError(format!(
                     "state table {} primary key column {name} not found",
-                    state_table.name
+                    state_table.name.to_ascii_lowercase()
                 ))
             })?;
         columns.try_push(IndexColumn {
@@ -113,17 +114,19 @@ pub fn create_dbsp_state_index(
         })?;
     }
     Ok(Index {
-        name: "dbsp_state_pk".to_string(),
-        table_name: state_table.name.clone(),
+        name: Ident::new("dbsp_state_pk".to_string()),
+        table_name: state_table.name.to_ascii_lowercase(),
         root_page,
         columns,
         unique: true,
         ephemeral: false,
         has_rowid: true,
         where_clause: None,
+        prefilter: None,
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        bound: None,
     })
 }
 

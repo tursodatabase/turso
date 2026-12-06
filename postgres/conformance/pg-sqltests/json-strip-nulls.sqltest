@@ -116,6 +116,14 @@ expect error {
     stack depth limit exceeded
 }
 
+test json-strip-nulls-result-is-json {
+    SELECT to_json(json_strip_nulls('{"a":null,"b":1}'::json)),
+           array_to_json(ARRAY[json_strip_nulls('{"a":null}'::json)]);
+}
+expect {
+    {"b":1}|[{}]
+}
+
 test json-strip-nulls-of-null-is-null {
     SELECT json_strip_nulls(NULL);
 }

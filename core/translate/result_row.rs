@@ -69,17 +69,6 @@ pub fn emit_select_result(
 
     let start_reg = reg_result_cols_start;
 
-    // For EXISTS subqueries, we usually only need to determine whether any row exists, not
-    // the row's column values. The result is simply writing `1` to the result register.
-    //
-    // Important: SELECT DISTINCT deduplication reads the result registers as its key. So for
-    // EXISTS(SELECT DISTINCT ...), we must still evaluate the result expressions; otherwise the
-    // dedup key is uninitialized and EXISTS can incorrectly evaluate to false.
-    let skip_column_eval = matches!(
-        plan.query_destination,
-        QueryDestination::ExistsSubqueryResult { .. }
-    ) && !matches!(plan.distinctness, Distinctness::Distinct { .. });
-
     // For compound selects (UNION, UNION ALL, etc.), multiple subselects may share the same
     // result column registers. If constants are moved to the init section, they can be
     // overwritten by subsequent subselects before being used.
@@ -89,67 +78,66 @@ pub fn emit_select_result(
     // and CTE materialization. This is slightly over-broad (e.g., simple INSERT INTO ...
     // SELECT with no UNION doesn't need this), but we lack context here to distinguish
     // compound vs non-compound cases.
-    // Keep result expressions in the row body when WHERE is constant false.
-    // The no-rows jump must skip expressions that produce no result row.
-    let disable_constant_opt = plan.contains_constant_false_condition
-        || matches!(
-            plan.query_destination,
-            QueryDestination::EphemeralIndex { .. }
-                | QueryDestination::CoroutineYield { .. }
-                | QueryDestination::EphemeralTable { .. }
-                | QueryDestination::RecursiveCteQueue { .. }
-        );
+    let disable_constant_opt = matches!(
+        plan.query_destination,
+        QueryDestination::EphemeralIndex { .. }
+            | QueryDestination::CoroutineYield { .. }
+            | QueryDestination::EphemeralTable { .. }
+            | QueryDestination::RecursiveCteQueue { .. }
+    );
 
-    if !skip_column_eval {
-        for (i, rc) in plan.result_columns.iter().enumerate().filter(|(_, rc)| {
-            // For aggregate queries, we handle columns differently; example: select id, first_name, sum(age) from users limit 1;
-            // 1. Columns with aggregates (e.g., sum(age)) are computed in each iteration of aggregation
-            // 2. Non-aggregate columns (e.g., id, first_name) are only computed once in the first iteration
-            // This filter ensures we only emit expressions for non aggregate columns once,
-            // preserving previously calculated values while updating aggregate results
-            // For all other queries where reg_nonagg_emit_once_flag is none we do nothing.
-            reg_nonagg_emit_once_flag.is_some() && rc.contains_aggregates
-                || reg_nonagg_emit_once_flag.is_none()
-        }) {
-            let reg = start_reg + i;
-            if disable_constant_opt {
-                let reason = if plan.contains_constant_false_condition {
-                    NoConstantOptReason::FilteredResultRow
-                } else {
-                    NoConstantOptReason::RegisterReuse
-                };
-                translate_expr_no_constant_opt(
-                    program,
-                    Some(&plan.table_references),
-                    &rc.expr,
-                    reg,
-                    resolver,
-                    reason,
-                )?;
-            } else {
-                translate_expr(
-                    program,
-                    Some(&plan.table_references),
-                    &rc.expr,
-                    reg,
-                    resolver,
-                )?;
-            }
+    // The binder makes each EXISTS result column NULL unless it holds a window
+    // call. SQLite codes no column for SRT_Exists, so do not code these NULLs.
+    // A DISTINCT key reads every column register, so it keeps them.
+    let skip_null_columns = !has_distinct
+        && matches!(
+            plan.query_destination,
+            QueryDestination::ExistsSubqueryResult { .. }
+        );
+    for (i, rc) in plan.result_columns.iter().enumerate().filter(|(_, rc)| {
+        if skip_null_columns && matches!(rc.expr, ast::Expr::Literal(ast::Literal::Null)) {
+            return false;
+        }
+        // For aggregate queries, we handle columns differently; example: select id, first_name, sum(age) from users limit 1;
+        // 1. Columns with aggregates (e.g., sum(age)) are computed in each iteration of aggregation
+        // 2. Non-aggregate columns (e.g., id, first_name) are only computed once in the first iteration
+        // This filter ensures we only emit expressions for non aggregate columns once,
+        // preserving previously calculated values while updating aggregate results
+        // For all other queries where reg_nonagg_emit_once_flag is none we do nothing.
+        reg_nonagg_emit_once_flag.is_some() && rc.contains_aggregates
+            || reg_nonagg_emit_once_flag.is_none()
+    }) {
+        let reg = start_reg + i;
+        if disable_constant_opt {
+            translate_expr_no_constant_opt(
+                program,
+                Some(&plan.table_references),
+                &rc.expr,
+                reg,
+                resolver,
+                NoConstantOptReason::RegisterReuse,
+            )?;
+        } else {
+            translate_expr(
+                program,
+                Some(&plan.table_references),
+                &rc.expr,
+                reg,
+                resolver,
+            )?;
         }
     }
 
     // Emit ArrayDecode for result columns that produce array blobs.
     // Array values are stored as record-format blobs internally; decode
     // them to JSON text for user-facing display.
-    if !skip_column_eval {
-        emit_array_decode_for_results(
-            program,
-            &plan.result_columns,
-            &plan.table_references,
-            start_reg,
-            resolver,
-        )?;
-    }
+    emit_array_decode_for_results(
+        program,
+        &plan.result_columns,
+        &plan.table_references,
+        start_reg,
+        resolver,
+    )?;
 
     // Handle SELECT DISTINCT deduplication
     if let Distinctness::Distinct { ctx, .. } = &plan.distinctness {
@@ -265,7 +253,7 @@ pub fn emit_columns_to_destination(
                     start_reg: to_u32(record_start),
                     count: to_u32(record_count),
                     dest_reg: to_u32(record_reg),
-                    index_name: Some(dedupe_index.name.clone()),
+                    index_name: Some(dedupe_index.name.as_str().to_string()),
                     affinity_str: affinity_str.as_ref().map(|s| (**s).clone()),
                 });
                 program.emit_insn(Insn::IdxInsert {
@@ -287,7 +275,17 @@ pub fn emit_columns_to_destination(
             program.constant_span_end_all();
             let record_reg = program.alloc_register();
             match rowid_mode {
-                super::plan::EphemeralRowidMode::FromResultColumns => {
+                super::plan::EphemeralRowidMode::FromResultColumns { skip_null_key } => {
+                    let key_reg = start_reg + (num_columns - 1);
+                    let skip_row = skip_null_key.then(|| {
+                        // No target row matches a NULL rowid.
+                        let skip_row = program.allocate_label();
+                        program.emit_insn(Insn::IsNull {
+                            reg: key_reg,
+                            target_pc: skip_row,
+                        });
+                        skip_row
+                    });
                     // For single-column case (RowidOnly materialization), we still need to
                     // create a record containing the rowid so it can be read back later.
                     if num_columns == 1 {
@@ -295,7 +293,7 @@ pub fn emit_columns_to_destination(
                             start_reg: to_u32(start_reg),
                             count: to_u32(1),
                             dest_reg: to_u32(record_reg),
-                            index_name: Some(table.name.clone()),
+                            index_name: Some(table.name.to_ascii_lowercase()),
                             affinity_str: None,
                         });
                     } else if num_columns > 1 {
@@ -303,19 +301,22 @@ pub fn emit_columns_to_destination(
                             start_reg: to_u32(start_reg),
                             count: to_u32(num_columns - 1),
                             dest_reg: to_u32(record_reg),
-                            index_name: Some(table.name.clone()),
+                            index_name: Some(table.name.to_ascii_lowercase()),
                             affinity_str: None,
                         });
                     }
                     program.emit_insn(Insn::Insert {
                         cursor: *table_cursor_id,
-                        key_reg: start_reg + (num_columns - 1),
+                        key_reg,
                         record_reg,
                         flag: InsertFlags::new()
                             .require_seek()
                             .is_ephemeral_table_insert(),
-                        table_name: table.name.clone(),
+                        table_name: table.name.to_ascii_lowercase(),
                     });
+                    if let Some(skip_row) = skip_row {
+                        program.preassign_label_to_next_insn(skip_row);
+                    }
                 }
                 super::plan::EphemeralRowidMode::Auto => {
                     if num_columns > 0 {
@@ -323,7 +324,7 @@ pub fn emit_columns_to_destination(
                             start_reg: to_u32(start_reg),
                             count: to_u32(num_columns),
                             dest_reg: to_u32(record_reg),
-                            index_name: Some(table.name.clone()),
+                            index_name: Some(table.name.to_ascii_lowercase()),
                             affinity_str: None,
                         });
                     }
@@ -338,7 +339,7 @@ pub fn emit_columns_to_destination(
                         key_reg: rowid_reg,
                         record_reg,
                         flag: InsertFlags::new().is_ephemeral_table_insert(),
-                        table_name: table.name.clone(),
+                        table_name: table.name.to_ascii_lowercase(),
                     });
                 }
             }
@@ -360,7 +361,7 @@ pub fn emit_columns_to_destination(
                     start_reg: to_u32(start_reg),
                     count: to_u32(num_columns),
                     dest_reg: to_u32(record_reg),
-                    index_name: Some(index.name.clone()),
+                    index_name: Some(index.name.as_str().to_string()),
                     affinity_str: None,
                 });
                 program.emit_insn(Insn::Found {
@@ -389,7 +390,7 @@ pub fn emit_columns_to_destination(
                                 start_reg: to_u32(start_reg),
                                 count: to_u32(num_columns),
                                 dest_reg: to_u32(record_reg),
-                                index_name: Some(table.name.clone()),
+                                index_name: Some(table.name.to_ascii_lowercase()),
                                 affinity_str: None,
                             });
                             record_reg
@@ -406,7 +407,7 @@ pub fn emit_columns_to_destination(
                         key_reg: rowid_reg,
                         record_reg,
                         flag: InsertFlags::new().is_ephemeral_table_insert(),
-                        table_name: table.name.clone(),
+                        table_name: table.name.to_ascii_lowercase(),
                     });
                 }
                 RecursiveCteQueue::Ordered { index, sort_keys } => {
@@ -457,7 +458,7 @@ pub fn emit_columns_to_destination(
                         start_reg: to_u32(queue_row_start_reg),
                         count: to_u32(sort_key_column_count + 1 + num_columns),
                         dest_reg: to_u32(record_reg),
-                        index_name: Some(index.name.clone()),
+                        index_name: Some(index.name.as_str().to_string()),
                         affinity_str: None,
                     });
                     program.emit_insn(Insn::IdxInsert {
@@ -597,8 +598,12 @@ pub(crate) fn emit_array_decode_for_results(
     }
     let env = TypeEnv::new(Some(table_references), resolver);
     for (i, rc) in result_columns.iter().enumerate() {
-        if type_of(&rc.expr, &env).is_array() {
-            program.emit_insn(Insn::ArrayDecode { reg: start_reg + i });
+        let ty = type_of(&rc.expr, &env);
+        if ty.is_array() {
+            program.emit_insn(Insn::ArrayDecode {
+                reg: start_reg + i,
+                element_output: ty.element_output(resolver.schema()),
+            });
         }
     }
     Ok(())

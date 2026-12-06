@@ -7,7 +7,7 @@ use turso_core::ast;
 use turso_core::schema::{
     OperatorArg, OperatorSignature, RangeOffsets, BINARY_OPERATORS, PREFIX_OPERATORS,
 };
-use turso_core::types::{Conversion, TextInput, Type};
+use turso_core::types::{Conversion, Order, TextInput, Type};
 use turso_core::{Numeric, Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
@@ -266,13 +266,6 @@ impl Type for IntegerType {
         }))
     }
 
-    fn operators(&self) -> Vec<ast::TypeOperator> {
-        vec![ast::TypeOperator {
-            op: "<".to_string(),
-            func_name: None,
-        }]
-    }
-
     fn range_offsets(&self) -> RangeOffsets {
         RangeOffsets::Integer
     }
@@ -302,6 +295,10 @@ impl Type for IntegerType {
             result: None,
         });
         binary.chain(prefix).collect()
+    }
+
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 

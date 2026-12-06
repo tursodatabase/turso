@@ -1,0 +1,43 @@
+# A join to a grouped subquery seeks the outer table by rowid instead of scanning it.
+# A GROUP BY on several columns is not estimated as tiny, so joins to it keep index lookups.
+
+@database :memory:
+
+setup schema {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, d REAL);
+    CREATE TABLE w(id INTEGER PRIMARY KEY, t_id INTEGER);
+    CREATE TABLE s(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER, v REAL);
+}
+
+@setup schema
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test grouped-subquery-scans-before-rowid-seek {
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM t
+    JOIN (SELECT t_id, count(*) n FROM w WHERE id <= 100 GROUP BY t_id) g ON g.t_id = t.id;
+}
+expect {
+    1|0|0|SCAN g
+    3|1|0|SEARCH w USING INTEGER PRIMARY KEY (rowid<=?)
+    6|1|0|USE SORTER FOR GROUP BY
+    49|0|0|SEARCH t USING INTEGER PRIMARY KEY (rowid=?)
+}
+
+@setup schema
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test multi-column-grouped-cte-keeps-index-lookups {
+    EXPLAIN QUERY PLAN
+    WITH g AS (SELECT a, b, c, sum(v) total FROM s GROUP BY a, b, c)
+    SELECT count(*) FROM g g1
+    JOIN g g2 ON g2.a = g1.a AND g2.b = 2 AND g2.c = 3
+    JOIN g g3 ON g3.a = g1.a AND g3.b = 3 AND g3.c = 3
+    WHERE g1.b = 1 AND g1.c = 3;
+}
+expect {
+    1|0|0|MATERIALIZE g
+    6|1|0|SCAN s
+    9|1|0|USE SORTER FOR GROUP BY
+    55|0|0|SCAN g AS g1
+    57|0|0|SEARCH g2 USING INDEX ephemeral_subquery_t4 (a=? AND b=? AND c=?)
+    60|0|0|SEARCH g3 USING INDEX ephemeral_subquery_t6 (a=? AND b=? AND c=?)
+}

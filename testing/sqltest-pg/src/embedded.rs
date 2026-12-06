@@ -192,7 +192,7 @@ fn run_statements(
                         row.get_values()
                             .zip(&text_types)
                             .map(|(value, text_type)| {
-                                value_text(turso_pg::value_text(value, *text_type, &connection))
+                                value_text(turso_pg::value_text(value, text_type, &connection))
                             })
                             .collect(),
                     );

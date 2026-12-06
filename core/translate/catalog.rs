@@ -128,7 +128,7 @@ impl<'a> CatalogContext<'a> {
 
     pub fn require_custom_types(&self, feature: &str) -> Result<()> {
         if !self.enable_custom_types {
-            crate::bail_parse_error!("{} require --experimental-custom-types flag", feature);
+            crate::bail_parse_error!("{} are not supported in SQLite mode", feature);
         }
         Ok(())
     }
@@ -474,9 +474,7 @@ impl<'a> CatalogContext<'a> {
     }
 
     fn namespace_has_index(schema: &Schema, namespace: NamespaceId, index_name: &str) -> bool {
-        schema
-            .indexes(namespace)
-            .any(|index| index.name.eq_ignore_ascii_case(index_name))
+        schema.get_index_by_name(namespace, index_name).is_some()
     }
 
     pub(crate) fn resolve_existing_trigger(

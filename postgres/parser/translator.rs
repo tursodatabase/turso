@@ -3,23 +3,25 @@
 // This module translates pg_query's PostgreSQL AST into Turso's SQL AST
 // representation, handling the semantic differences between PostgreSQL and SQLite.
 
-use crate::datetime_unit::DatetimeUnit;
-use crate::functions::{datetime_result_type, is_system_column, pg_func, Immutability};
+use crate::functions::{
+    datetime_result_type, is_operator_function_of_time, is_system_column, pg_func, Immutability,
+};
 use crate::names::{
     extract_key_columns, is_default_schema, is_pg_catalog, object_name, schema_qualifier,
     unqualified_name,
 };
 use crate::policy_condition::written_condition;
 use crate::sqlstate::{
-    SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST, SQLSTATE_DUPLICATE_COLUMN, SQLSTATE_DUPLICATE_OBJECT,
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_GROUPING_ERROR, SQLSTATE_INVALID_COLUMN_REFERENCE,
-    SQLSTATE_INVALID_ESCAPE_SEQUENCE, SQLSTATE_INVALID_GRANT_OPERATION, SQLSTATE_INVALID_NAME,
-    SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_INVALID_PARAMETER_VALUE,
-    SQLSTATE_INVALID_RECURSION, SQLSTATE_INVALID_SCHEMA_DEFINITION,
-    SQLSTATE_INVALID_USE_OF_ESCAPE_CHARACTER, SQLSTATE_RESERVED_NAME, SQLSTATE_SYNTAX_ERROR,
-    SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT,
-    SQLSTATE_UNDEFINED_PARAMETER, SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION,
-    SQLSTATE_WINDOWING_ERROR, SQLSTATE_WRONG_OBJECT_TYPE,
+    SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST, SQLSTATE_DUPLICATE_COLUMN,
+    SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_GROUPING_ERROR,
+    SQLSTATE_INVALID_COLUMN_REFERENCE, SQLSTATE_INVALID_ESCAPE_SEQUENCE,
+    SQLSTATE_INVALID_GRANT_OPERATION, SQLSTATE_INVALID_NAME, SQLSTATE_INVALID_OBJECT_DEFINITION,
+    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_RECURSION,
+    SQLSTATE_INVALID_SCHEMA_DEFINITION, SQLSTATE_INVALID_USE_OF_ESCAPE_CHARACTER,
+    SQLSTATE_RESERVED_NAME, SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_COLUMN,
+    SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_PARAMETER,
+    SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION, SQLSTATE_WINDOWING_ERROR,
+    SQLSTATE_WRONG_OBJECT_TYPE,
 };
 use crate::ParseError;
 use pg_query::protobuf::JoinType as PgJoinType;
@@ -66,6 +68,10 @@ type RelationNameCheck = Box<dyn Fn(&str, &str) -> bool>;
 /// that is neither an aggregate nor a window function.
 type ScalarFunctionCheck = Box<dyn Fn(&str) -> bool>;
 
+/// Says whether the type with this name takes no modifier: its `typmodin` in
+/// `pg_type` is 0.
+type TypeTakesNoModifierCheck = Box<dyn Fn(&str) -> bool>;
+
 /// Translates a PostgreSQL query into Turso's AST
 #[derive(Default)]
 pub struct PostgreSQLTranslator {
@@ -77,6 +83,8 @@ pub struct PostgreSQLTranslator {
     /// None when nothing is known about the functions, as when a table
     /// stored in the schema is translated again.
     is_scalar_function: Option<ScalarFunctionCheck>,
+    /// None when nothing is known about the types, as in tests.
+    type_takes_no_modifier: Option<TypeTakesNoModifierCheck>,
     /// Table name in scope while a generation expression is being translated.
     generation_expression_table: std::cell::RefCell<Option<String>>,
     /// Generated columns already present in the table, used for ADD COLUMN validation.
@@ -113,6 +121,56 @@ impl PostgreSQLTranslator {
         self
     }
 
+    /// A translator that fails with 42601, as PostgreSQL does, when a type
+    /// that `takes_no_modifier(name)` says has no `typmodin` is written with a
+    /// modifier. For any other type, a modifier is refused as not supported.
+    pub fn with_type_modifier_check(
+        mut self,
+        takes_no_modifier: impl Fn(&str) -> bool + 'static,
+    ) -> Self {
+        self.type_takes_no_modifier = Some(Box::new(takes_no_modifier));
+        self
+    }
+
+    /// The error for a modifier written after the type `pg_type`, which is
+    /// `otherwise` when the type may take a modifier.
+    fn type_modifier_error(&self, pg_type: &str, otherwise: ParseError) -> ParseError {
+        let takes_none = self
+            .type_takes_no_modifier
+            .as_ref()
+            .is_some_and(|takes_no_modifier| takes_no_modifier(pg_type));
+        if takes_none {
+            let element = pg_type.trim_end_matches("[]");
+            let written = if element.len() == pg_type.len() {
+                element.to_string()
+            } else {
+                format!("{element}[]")
+            };
+            return ParseError::sqlstate(
+                crate::sqlstate::SQLSTATE_SYNTAX_ERROR,
+                format!("type modifier is not allowed for type \"{written}\""),
+            );
+        }
+        otherwise
+    }
+
+    fn map_column_type(&self, pg_type: &str, typmods: &[i64]) -> Result<PgTypeMapping, ParseError> {
+        let mapping = map_pg_type(pg_type, typmods).ok_or_else(|| {
+            ParseError::sqlstate(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                format!("unsupported PostgreSQL type: {pg_type}"),
+            )
+        })?;
+        if !typmods.is_empty() && mapping.type_params.is_empty() {
+            return Err(self.type_modifier_error(
+                pg_type,
+                ParseError::not_supported(format!("a type modifier on {pg_type}")),
+            ));
+        }
+        check_array_dimensions(mapping.array_dimensions)?;
+        Ok(mapping)
+    }
+
     /// Translate an `ALTER TABLE ... ADD COLUMN` of a table with these generated columns.
     pub fn with_existing_generated_columns(mut self, columns: Vec<String>) -> Self {
         self.existing_generated_columns = columns;
@@ -128,10 +186,7 @@ impl PostgreSQLTranslator {
             return Err(ParseError::not_supported("a cross-database reference"));
         }
         let is_information_schema_view = range_var.schemaname == "information_schema"
-            && matches!(
-                range_var.relname.as_str(),
-                "schemata" | "tables" | "columns"
-            );
+            && is_information_schema_view(&range_var.relname);
         let mapped_name = if is_information_schema_view {
             format!("pg_information_schema_{}", range_var.relname)
         } else {
@@ -281,6 +336,7 @@ impl PostgreSQLTranslator {
             NodeRef::ViewStmt(view) => self.translate_create_view(view)?,
             NodeRef::CreateTableAsStmt(ctas) => self.translate_create_table_as(ctas)?,
             NodeRef::CreateEnumStmt(enum_stmt) => translate_create_enum(enum_stmt)?,
+            NodeRef::AlterEnumStmt(alter) => translate_alter_enum(alter)?,
             NodeRef::CreateDomainStmt(domain) => self.translate_create_domain(domain)?,
             NodeRef::CreateRoleStmt(role) => translate_create_role(role)?,
             NodeRef::CreatePolicyStmt(policy) => self.translate_create_policy(policy)?,
@@ -366,6 +422,7 @@ impl PostgreSQLTranslator {
                         filter_clause: None,
                         over_clause: None,
                     },
+                    schema_expr: Default::default(),
                 }),
                 offset: None,
             }),
@@ -725,7 +782,7 @@ impl PostgreSQLTranslator {
 
         let is_serial = is_serial_type(&pg_type);
 
-        let mapping = map_column_type(&pg_type, &typmods)?;
+        let mapping = self.map_column_type(&pg_type, &typmods)?;
 
         // Serial does NOT imply PRIMARY KEY in PostgreSQL
         let mut is_primary_key = false;
@@ -1035,6 +1092,7 @@ impl PostgreSQLTranslator {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         }
     }
 
@@ -1558,7 +1616,7 @@ impl PostgreSQLTranslator {
             );
         }
         let typmods = extract_integer_typmods(col_def)?;
-        let mapping = map_column_type(&pg_type, &typmods)?;
+        let mapping = self.map_column_type(&pg_type, &typmods)?;
         let size = match mapping.type_params.as_slice() {
             [p, s] => Some(ast::TypeSize::TypeSize(
                 Box::new(ast::Expr::Literal(ast::Literal::Numeric(p.to_string()))),
@@ -1719,14 +1777,7 @@ impl PostgreSQLTranslator {
                 _ => None,
             };
 
-            let nulls = match pg_query::protobuf::SortByNulls::try_from(elem.nulls_ordering) {
-                Ok(pg_query::protobuf::SortByNulls::SortbyNullsFirst) => {
-                    Some(ast::NullsOrder::First)
-                }
-                Ok(pg_query::protobuf::SortByNulls::SortbyNullsLast) => Some(ast::NullsOrder::Last),
-                _ => None,
-            };
-
+            let nulls = Self::translate_nulls_order(elem.nulls_ordering, order);
             columns.push(ast::SortedColumn { expr, order, nulls });
         }
 
@@ -1839,6 +1890,25 @@ impl PostgreSQLTranslator {
                 }
             }
             Some(Node::String(s)) => ast::QualifiedName::single(exact_name(s.sval.clone())),
+            // PostgreSQL never drops the element type here: DROP TYPE on
+            // `t[]` fails because `t` requires its array type, and DROP DOMAIN
+            // on it fails because an array type is not a domain. Turso has no
+            // array types for user-defined types to report these errors on.
+            Some(Node::TypeName(tn)) if !tn.array_bounds.is_empty() => {
+                return Err(ParseError::not_supported(format!(
+                    "DROP {} on an array type",
+                    drop_object_type_name(remove_type)
+                )));
+            }
+            // PostgreSQL looks the type up first and then refuses the modifier
+            // with 42601, so a missing type still gets 42704, or is skipped
+            // with IF EXISTS. The parser cannot tell if the type exists.
+            Some(Node::TypeName(tn)) if !tn.typmods.is_empty() => {
+                return Err(ParseError::not_supported(format!(
+                    "DROP {} with a type modifier",
+                    drop_object_type_name(remove_type)
+                )));
+            }
             Some(Node::TypeName(tn)) => ast::QualifiedName::single(exact_name(object_name(
                 &tn.names,
                 is_default_schema,
@@ -3121,6 +3191,7 @@ impl PostgreSQLTranslator {
                     filter_clause: None,
                     over_clause: None,
                 },
+                schema_expr: Default::default(),
             };
             let cast = ast::Expr::Cast {
                 expr: Box::new(call),
@@ -3371,9 +3442,11 @@ impl PostgreSQLTranslator {
                 let root = Box::new(ast::Expr::Literal(ast::Literal::String("'$'".into())));
                 let extract = |operator| ast::Expr::Binary(field.clone(), operator, root.clone());
                 let reads_json_text = is_json
-                    || cast_type
-                        .as_ref()
-                        .is_some_and(|t| t.name.eq_ignore_ascii_case("text"));
+                    || cast_type.as_ref().is_some_and(|t| {
+                        ["text", "varchar", "bpchar"]
+                            .iter()
+                            .any(|name| t.name.eq_ignore_ascii_case(name))
+                    });
                 let value = if reads_json_text {
                     let mut when_then_pairs = vec![(
                         Box::new(ast::Expr::Literal(ast::Literal::String("'null'".into()))),
@@ -3766,25 +3839,32 @@ impl PostgreSQLTranslator {
                     .type_name
                     .as_ref()
                     .ok_or_else(|| ParseError::internal_error("TypeCast missing type name"))?;
-                if !pg_type_name.typmods.is_empty() {
+                if !pg_type_name.typmods.is_empty() && !takes_modifier_in_cast(pg_type_name) {
                     let error = ParseError::not_supported("a type modifier in a cast");
-                    let hint = match extract_type_name_from_typename(pg_type_name)
-                        .ok()
-                        .map(|name| name.to_ascii_lowercase())
-                        .as_deref()
-                    {
+                    let written = extract_type_name_from_typename(pg_type_name).ok();
+                    let hint = match written.as_deref().map(str::to_ascii_lowercase).as_deref() {
                         Some("varchar") => Some("Use substr(x, 1, n)."),
                         _ => None,
                     };
-                    return Err(match hint {
+                    let error = match hint {
                         Some(hint) => error.with_hint(hint),
+                        None => error,
+                    };
+                    return Err(match written {
+                        Some(name) => self.type_modifier_error(&name, error),
                         None => error,
                     });
                 }
                 if extract_type_name_from_typename(pg_type_name)?.eq_ignore_ascii_case("int8") {
                     expr = Box::new(int8_cast_operand(arg, *expr));
                 }
-                let type_name = pg_type_name_to_ast_type(pg_type_name)?;
+                let mut type_name = pg_type_name_to_ast_type(pg_type_name)?;
+                let modifiers = type_name_integer_typmods(pg_type_name)?;
+                let params =
+                    map_pg_type(&extract_type_name_from_typename(pg_type_name)?, &modifiers)
+                        .map(|mapping| mapping.type_params)
+                        .unwrap_or_default();
+                type_name.size = type_size_of_modifiers(&params);
                 Ok(ast::Expr::Cast {
                     expr,
                     type_name: Some(type_name),
@@ -3829,7 +3909,7 @@ impl PostgreSQLTranslator {
                     .expect("a ROW constructor has at least two values"))
             }
             Some(pg_query::protobuf::node::Node::ParamRef(param_ref)) => {
-                // $1, $2, etc. — translate to Variable("$N")
+                // $1, $2, etc. — translate to Parameter("$N")
                 let index =
                     std::num::NonZeroU32::new(param_ref.number as u32).ok_or_else(|| {
                         ParseError::sqlstate(
@@ -3838,7 +3918,7 @@ impl PostgreSQLTranslator {
                         )
                     })?;
 
-                Ok(ast::Expr::Variable(ast::Variable::indexed(index)))
+                Ok(ast::Expr::Parameter(ast::Parameter::indexed(index)))
             }
             Some(pg_query::protobuf::node::Node::BooleanTest(bt)) => {
                 use pg_query::protobuf::BoolTestType;
@@ -3892,6 +3972,7 @@ impl PostgreSQLTranslator {
                         filter_clause: None,
                         over_clause: None,
                     },
+                    schema_expr: Default::default(),
                 })
             }
             Some(pg_query::protobuf::node::Node::MinMaxExpr(minmax)) => {
@@ -3916,6 +3997,7 @@ impl PostgreSQLTranslator {
                         filter_clause: None,
                         over_clause: None,
                     },
+                    schema_expr: Default::default(),
                 })
             }
             Some(pg_query::protobuf::node::Node::SqlvalueFunction(svf)) => {
@@ -3942,8 +4024,7 @@ impl PostgreSQLTranslator {
                         },
                     );
                 }
-                // CURRENT_TIME and LOCALTIME are refused if tursopg does not
-                // support the type each returns in PostgreSQL.
+                // CURRENT_TIME returns a timetz, which tursopg refuses.
                 match SqlValueFunctionOp::try_from(svf.op) {
                     // CURRENT_DATE is the date of now(), the time the
                     // transaction started, in the session time zone (UTC).
@@ -3964,10 +4045,14 @@ impl PostgreSQLTranslator {
                     }
                     Ok(
                         SqlValueFunctionOp::SvfopLocaltime | SqlValueFunctionOp::SvfopLocaltimeN,
-                    ) => {
-                        check_type_is_supported("time", 0)?;
-                        Ok(ast::Expr::Literal(ast::Literal::CurrentTime))
-                    }
+                    ) => Ok(ast::Expr::Cast {
+                        expr: Box::new(function_call("now", vec![])),
+                        type_name: Some(ast::Type {
+                            name: "time".to_string(),
+                            size: None,
+                            array_dimensions: 0,
+                        }),
+                    }),
                     // CURRENT_TIMESTAMP is now(), the time the transaction
                     // started, and LOCALTIMESTAMP is that time as a timestamp
                     // in the session's time zone, which is always UTC.
@@ -4005,6 +4090,7 @@ impl PostgreSQLTranslator {
                             filter_clause: None,
                             over_clause: None,
                         },
+                        schema_expr: Default::default(),
                     }),
                     Ok(SqlValueFunctionOp::SvfopCurrentCatalog) => Ok(ast::Expr::FunctionCall {
                         name: exact_name("current_database"),
@@ -4016,6 +4102,7 @@ impl PostgreSQLTranslator {
                             filter_clause: None,
                             over_clause: None,
                         },
+                        schema_expr: Default::default(),
                     }),
                     _ => Err(ParseError::sqlstate(
                         SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -4045,6 +4132,7 @@ impl PostgreSQLTranslator {
                         filter_clause: None,
                         over_clause: None,
                     },
+                    schema_expr: Default::default(),
                 })
             }
             Some(pg_query::protobuf::node::Node::AIndirection(indirection)) => {
@@ -4087,6 +4175,7 @@ impl PostgreSQLTranslator {
                                         filter_clause: None,
                                         over_clause: None,
                                     },
+                                    schema_expr: Default::default(),
                                 };
                             } else {
                                 // Subscript: expr[index] → array_element(expr, index)
@@ -4104,6 +4193,7 @@ impl PostgreSQLTranslator {
                                         filter_clause: None,
                                         over_clause: None,
                                     },
+                                    schema_expr: Default::default(),
                                 };
                             }
                         }
@@ -4169,7 +4259,19 @@ impl PostgreSQLTranslator {
                 pg_query::protobuf::a_const::Val::Fval(f) => {
                     let text =
                         non_decimal_literal_as_decimal(&f.fval).unwrap_or_else(|| f.fval.clone());
-                    Ok(ast::Expr::Literal(ast::Literal::Numeric(text)))
+                    if text.parse::<i64>().is_ok() {
+                        return Ok(ast::Expr::Literal(ast::Literal::Numeric(text)));
+                    }
+                    Ok(ast::Expr::Cast {
+                        expr: Box::new(ast::Expr::Literal(ast::Literal::String(format!(
+                            "'{text}'"
+                        )))),
+                        type_name: Some(ast::Type {
+                            name: "numeric".to_string(),
+                            size: None,
+                            array_dimensions: 0,
+                        }),
+                    })
                 }
                 pg_query::protobuf::a_const::Val::Boolval(b) => Ok(ast::Expr::Cast {
                     expr: Box::new(ast::Expr::Literal(ast::Literal::Numeric(
@@ -4268,6 +4370,7 @@ impl PostgreSQLTranslator {
                         filter_clause: None,
                         over_clause: None,
                     },
+                    schema_expr: Default::default(),
                 })
             }
             AExprKind::AexprSimilar => {
@@ -4370,23 +4473,6 @@ impl PostgreSQLTranslator {
                     format!("Unsupported unary operator: {op_name}"),
                 )),
             };
-        }
-
-        // FIXME(pg-catalog): PostgreSQL picks the operator for `lhs + rhs` from
-        // pg_operator by the types of both operands when it plans the statement.
-        // This matches the syntax of the right operand instead, so it misses
-        // `interval '1 day' + ts` (interval_pl_timestamp) and `ts + '1 day'`, whose
-        // untyped literal PostgreSQL resolves as interval. A pg_operator lookup on an
-        // expression tree that carries PostgreSQL types replaces this.
-        if matches!(op_name, "+" | "-") {
-            let rhs = a_expr.rexpr.as_deref();
-            if let Some(interval) = rhs.map(interval_literal).transpose()?.flatten() {
-                return self.translate_plus_interval(
-                    a_expr.lexpr.as_deref().unwrap(),
-                    op_name == "-",
-                    interval,
-                );
-            }
         }
 
         // Translate left and right expressions
@@ -4492,7 +4578,23 @@ impl PostgreSQLTranslator {
             } else {
                 *right
             };
-            return Ok(function_call(func_name, vec![*left, key]));
+            // FIXME(pg-catalog): PostgreSQL refuses a string literal or NULL without a type as the left operand of `->` and `#>` with 42725, because json and jsonb both have the operator. tursopg reads it as json, so that the result has a type and a comparison of the result is checked. Operator resolution in pg_operator replaces this.
+            let document = match *left {
+                literal @ ast::Expr::Literal(ast::Literal::String(_) | ast::Literal::Null)
+                    if matches!(op_name, "->" | "#>") =>
+                {
+                    ast::Expr::Cast {
+                        expr: Box::new(literal),
+                        type_name: Some(ast::Type {
+                            name: "json".to_string(),
+                            size: None,
+                            array_dimensions: 0,
+                        }),
+                    }
+                }
+                left => left,
+            };
+            return Ok(function_call(func_name, vec![document, key]));
         }
 
         // Map PostgreSQL operators to Turso operators
@@ -4533,6 +4635,11 @@ impl PostgreSQLTranslator {
                 };
                 return Ok(ast::Expr::Binary(lhs, ast::Operator::ArrayContains, rhs));
             }
+            "&&" if self.generation_expression_table.borrow().is_none()
+                && !self.translating_index.get() =>
+            {
+                return Ok(ast::Expr::Binary(left, ast::Operator::ArrayOverlap, right));
+            }
             "@>" | "<@" | "&&" => {
                 let (func_name, args) = match op_name {
                     "@>" => ("array_contains_all", vec![left, right]),
@@ -4550,6 +4657,7 @@ impl PostgreSQLTranslator {
                         filter_clause: None,
                         over_clause: None,
                     },
+                    schema_expr: Default::default(),
                 });
             }
             _ => {
@@ -4563,61 +4671,6 @@ impl PostgreSQLTranslator {
         Ok(ast::Expr::Binary(left, binary_op, right))
     }
 
-    /// `lhs + interval '...'` or `lhs - interval '...'`, as a call of the
-    /// frontend function that adds the interval's parts. The function refuses
-    /// a `lhs` whose type is not timestamp or timestamptz, and its result has
-    /// the type of `lhs`.
-    fn translate_plus_interval(
-        &self,
-        lhs: &pg_query::protobuf::Node,
-        subtract: bool,
-        interval: IntervalParts,
-    ) -> Result<ast::Expr, ParseError> {
-        // Index and generation expressions run without the frontend's
-        // functions.
-        if self.translating_index.get() {
-            return Err(ParseError::not_supported(
-                "an interval in an index expression",
-            ));
-        }
-        if self.generation_expression_table.borrow().is_some() {
-            return Err(ParseError::not_supported(
-                "an interval in a generated column",
-            ));
-        }
-        let interval = if subtract {
-            interval.negated()
-        } else {
-            Some(interval)
-        }
-        .ok_or_else(|| ParseError::not_supported("this interval value"))?;
-        let integer = |value: i64| {
-            let literal = Box::new(ast::Expr::Literal(ast::Literal::Numeric(
-                value.unsigned_abs().to_string(),
-            )));
-            Box::new(if value < 0 {
-                ast::Expr::Unary(ast::UnaryOperator::Negative, literal)
-            } else {
-                *literal
-            })
-        };
-        Ok(ast::Expr::FunctionCall {
-            name: exact_name(crate::TIMESTAMP_PLUS_INTERVAL_FUNCTION),
-            distinctness: None,
-            args: vec![
-                Box::new(self.translate_operand(lhs)?),
-                integer(i64::from(interval.months)),
-                integer(i64::from(interval.days)),
-                integer(interval.micros),
-            ],
-            order_by: vec![],
-            within_group: vec![],
-            filter_over: ast::FunctionTail {
-                filter_clause: None,
-                over_clause: None,
-            },
-        })
-    }
     fn translate_in_expr(
         &self,
         a_expr: &pg_query::protobuf::AExpr,
@@ -4737,6 +4790,7 @@ impl PostgreSQLTranslator {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         };
         Ok(if not {
             ast::Expr::Unary(ast::UnaryOperator::Not, Box::new(call))
@@ -4781,14 +4835,7 @@ impl PostgreSQLTranslator {
                 "Missing right expression for LIKE operator".to_string(),
             ));
         };
-        let fold_case = |expr: ast::Expr| {
-            if ignore_case {
-                function_call("lower", vec![expr])
-            } else {
-                expr
-            }
-        };
-        let lhs = fold_case(self.translate_operand(lexpr)?);
+        let lhs = self.translate_operand(lexpr)?;
 
         // The dialect chooses the function that runs `~~` for the types of the
         // operands: SQLite's own LIKE ignores case and has no default escape
@@ -4802,7 +4849,14 @@ impl PostgreSQLTranslator {
                 "CREATE INDEX does not support LIKE with ESCAPE".to_string(),
             ));
         }
-        let rhs = fold_case(rhs);
+        if ignore_case {
+            let call = function_call("~~*", vec![lhs, rhs]);
+            return Ok(if not {
+                ast::Expr::Unary(ast::UnaryOperator::Not, Box::new(call))
+            } else {
+                call
+            });
+        }
         Ok(ast::Expr::Like {
             lhs: Box::new(lhs),
             not,
@@ -4865,10 +4919,14 @@ impl PostgreSQLTranslator {
         {
             return Err(star_argument_error(&func_call.funcname));
         }
+        if is_operator_function_of_time(&func_name) {
+            return Err(ParseError::not_supported(format!("{func_name}()")));
+        }
         if let Some(result_type) = datetime_result_type(&func_name) {
-            // tursopg implements none of the functions that return a date,
-            // and SQLite's date() would run in their place.
-            if result_type == "date" {
+            // tursopg implements none of the functions that the table lists
+            // for a date or an interval, and SQLite's date() would run in
+            // place of `date`.
+            if result_type == "date" || result_type == "interval" {
                 let error = ParseError::not_supported(format!("{func_name}()"));
                 return Err(if func_name.eq_ignore_ascii_case("date") {
                     error.with_hint("Cast to date: x::date.")
@@ -4883,6 +4941,17 @@ impl PostgreSQLTranslator {
         {
             return Err(ParseError::not_supported(
                 "substring() with a regular expression or SIMILAR pattern",
+            ));
+        }
+        // A call with another number of arguments finds no function, which is
+        // the error PostgreSQL reports first.
+        if polymorphic_argument_counts(&func_name)
+            .is_some_and(|counts| counts.contains(&func_call.args.len()))
+            && is_untyped_literal(&func_call.args[0])
+        {
+            return Err(ParseError::sqlstate(
+                SQLSTATE_DATATYPE_MISMATCH,
+                "could not determine polymorphic type because input has type unknown",
             ));
         }
         if func_call.func_variadic {
@@ -4914,15 +4983,34 @@ impl PostgreSQLTranslator {
             return Ok(ast::Expr::FunctionCallStar {
                 name: exact_name(func_name),
                 filter_over,
+                schema_expr: Default::default(),
             });
         }
 
         // Translate function arguments
-        let args = func_call
+        let mut args = func_call
             .args
             .iter()
             .map(|arg| Ok(Box::new(self.translate_expr(arg)?)))
             .collect::<Result<Vec<_>, ParseError>>()?;
+        // FIXME(pg-catalog): This hand-codes the first entry of proargtypes of jsonb_extract_path in pg_proc, which is jsonb: PostgreSQL reads a string literal or NULL without a type there as jsonb. Function resolution in pg_proc replaces this.
+        if func_name.eq_ignore_ascii_case("jsonb_extract_path") {
+            if let Some(document) = args.first_mut() {
+                if matches!(
+                    **document,
+                    ast::Expr::Literal(ast::Literal::String(_) | ast::Literal::Null)
+                ) {
+                    *document = Box::new(ast::Expr::Cast {
+                        expr: document.clone(),
+                        type_name: Some(ast::Type {
+                            name: "jsonb".to_string(),
+                            size: None,
+                            array_dimensions: 0,
+                        }),
+                    });
+                }
+            }
+        }
 
         let distinctness = if func_call.agg_distinct {
             Some(ast::Distinctness::Distinct)
@@ -4966,10 +5054,11 @@ impl PostgreSQLTranslator {
             _ => func_name,
         };
 
-        // FIXME(pg-catalog): This hand-codes the pg_proc functions named after a type (float8, float4, int4, int2, int8, bool, text) as casts, and casts float4 to the wider REAL. Function resolution in pg_proc, which finds the cast functions of pg_cast, replaces this.
+        // FIXME(pg-catalog): This hand-codes the pg_proc functions named after a type (float8, float4, int4, int2, int8, bool, text) as casts. Function resolution in pg_proc, which finds the cast functions of pg_cast, replaces this.
         // PG type-cast functions: float8(x) → CAST(x AS REAL), int4(x) → CAST(x AS int4), etc.
         let cast_type = match func_name.to_uppercase().as_str() {
-            "FLOAT8" | "FLOAT4" => Some("REAL"),
+            "FLOAT8" => Some("float8"),
+            "FLOAT4" => Some("float4"),
             "INT2" => Some("smallint"),
             "INT4" => Some("int4"),
             "INT8" => Some("bigint"),
@@ -5022,6 +5111,30 @@ impl PostgreSQLTranslator {
             (translated_order, vec![])
         };
 
+        let args = if func_call.agg_within_group
+            && ["percentile_cont", "percentile_disc"]
+                .iter()
+                .any(|name| func_name.eq_ignore_ascii_case(name))
+        {
+            args.into_iter()
+                .map(|fraction| {
+                    if matches!(*fraction, ast::Expr::Array { .. }) {
+                        return fraction;
+                    }
+                    Box::new(ast::Expr::Cast {
+                        expr: fraction,
+                        type_name: Some(ast::Type {
+                            name: "float8".to_string(),
+                            size: None,
+                            array_dimensions: 0,
+                        }),
+                    })
+                })
+                .collect()
+        } else {
+            args
+        };
+
         Ok(ast::Expr::FunctionCall {
             name: exact_name(func_name),
             distinctness,
@@ -5029,6 +5142,7 @@ impl PostgreSQLTranslator {
             order_by,
             within_group,
             filter_over,
+            schema_expr: Default::default(),
         })
     }
 
@@ -5429,6 +5543,7 @@ impl PostgreSQLTranslator {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         };
 
         ast::Expr::Subquery(Box::new(ast::Select {
@@ -5599,8 +5714,16 @@ impl PostgreSQLTranslator {
             None => None,
         };
 
+        // OFFSET NULL stays in the query as OFFSET 0: it skips no row, but
+        // EXISTS evaluates the result columns of a query with OFFSET
+        // (simplify_EXISTS_query).
         let offset = match limit_offset {
-            Some(node) => self.translate_limit_value(node, "OFFSET", "0")?,
+            Some(node) => Some(
+                self.translate_limit_value(node, "OFFSET", "0")?
+                    .unwrap_or_else(|| {
+                        Box::new(ast::Expr::Literal(ast::Literal::Numeric("0".into())))
+                    }),
+            ),
             None => None,
         };
 
@@ -5637,6 +5760,14 @@ impl PostgreSQLTranslator {
             }
             _ => {}
         }
+        let value = ast::Expr::Cast {
+            expr: Box::new(value),
+            type_name: Some(ast::Type {
+                name: "bigint".to_string(),
+                size: None,
+                array_dimensions: 0,
+            }),
+        };
         let checked_value = function_call(
             "pg_limit_value",
             vec![
@@ -5972,20 +6103,7 @@ impl PostgreSQLTranslator {
                         _ => None, // Default or undefined
                     };
 
-                    let nulls =
-                        match pg_query::protobuf::SortByNulls::try_from(sort_by.sortby_nulls) {
-                            Ok(pg_query::protobuf::SortByNulls::SortbyNullsFirst) => {
-                                Some(ast::NullsOrder::First)
-                            }
-                            Ok(pg_query::protobuf::SortByNulls::SortbyNullsLast) => {
-                                Some(ast::NullsOrder::Last)
-                            }
-                            _ => match order {
-                                Some(ast::SortOrder::Desc) => Some(ast::NullsOrder::First),
-                                _ => Some(ast::NullsOrder::Last),
-                            },
-                        };
-
+                    let nulls = Self::translate_nulls_order(sort_by.sortby_nulls, order);
                     sorted_columns.push(ast::SortedColumn { expr, order, nulls });
                 }
                 _ => {
@@ -5997,6 +6115,26 @@ impl PostgreSQLTranslator {
             }
         }
         Ok(sorted_columns)
+    }
+
+    /// The NULL order of a sort key. A key written without NULLS FIRST or NULLS LAST gets
+    /// PostgreSQL's default: NULLs last for ASC and first for DESC.
+    fn translate_nulls_order(nulls: i32, order: Option<ast::SortOrder>) -> Option<ast::NullsOrder> {
+        match pg_query::protobuf::SortByNulls::try_from(nulls) {
+            Ok(pg_query::protobuf::SortByNulls::SortbyNullsFirst) => Some(ast::NullsOrder::First),
+            Ok(pg_query::protobuf::SortByNulls::SortbyNullsLast) => Some(ast::NullsOrder::Last),
+            _ => Some(Self::postgres_default_nulls_order(
+                order.unwrap_or(ast::SortOrder::Asc),
+            )),
+        }
+    }
+
+    /// Where PostgreSQL puts the NULLs of an index column that names no NULL order.
+    pub fn postgres_default_nulls_order(order: ast::SortOrder) -> ast::NullsOrder {
+        match order {
+            ast::SortOrder::Asc => ast::NullsOrder::Last,
+            ast::SortOrder::Desc => ast::NullsOrder::First,
+        }
     }
 
     fn translate_bool_expr(
@@ -6118,19 +6256,20 @@ impl PostgreSQLTranslator {
             .as_ref()
             .ok_or_else(|| ParseError::internal_error("CREATE DOMAIN missing base type"))?;
         let pg_type = extract_type_name_from_typename(type_name_node)?;
+        if !type_name_node.typmods.is_empty() {
+            let error =
+                ParseError::not_supported(format!("a type modifier on {pg_type} in CREATE DOMAIN"));
+            let error = if pg_type == "varchar" {
+                error.with_hint("Use varchar with CHECK (length(VALUE) <= n). A cast of a longer value to the domain then fails instead of being cut to n characters.")
+            } else {
+                error
+            };
+            return Err(self.type_modifier_error(&pg_type, error));
+        }
         if !type_name_node.array_bounds.is_empty() {
             return Err(ParseError::not_supported(
                 "CREATE DOMAIN over an array type",
             ));
-        }
-        if !type_name_node.typmods.is_empty() {
-            let error =
-                ParseError::not_supported(format!("a type modifier on {pg_type} in CREATE DOMAIN"));
-            return Err(if pg_type == "varchar" {
-                error.with_hint("Use varchar with CHECK (length(VALUE) <= n). A cast of a longer value to the domain then fails instead of being cut to n characters.")
-            } else {
-                error
-            });
         }
         if domain
             .coll_clause
@@ -6231,6 +6370,22 @@ struct RewrittenFunction {
     /// The column of the engine's table function that holds each column of the result,
     /// and the name PostgreSQL gives that column, for a call with this many arguments.
     columns: fn(usize) -> Vec<(ast::Expr, String)>,
+}
+
+fn is_cast_to_interval_or_time(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Cast {
+            type_name: Some(ty),
+            ..
+        } => {
+            ty.array_dimensions == 0
+                && matches!(ty.name.to_ascii_lowercase().as_str(), "interval" | "time")
+        }
+        ast::Expr::Parenthesized(inner) => {
+            inner.iter().any(|expr| is_cast_to_interval_or_time(expr))
+        }
+        _ => false,
+    }
 }
 
 /// The most arrays one call of unnest() in FROM can take.
@@ -6367,6 +6522,16 @@ fn translate_rewritten_function(
     call: CallShape,
 ) -> Result<ast::SelectTable, ParseError> {
     (function.check_call)(call)?;
+    // FIXME(pg-catalog): The engine's generate_series reads an interval as a step
+    // of 1 and never ends. A call is refused only when an argument is written as
+    // an interval or a time: the types of a column or a function result are not
+    // known here. Resolving the call by the pg_proc rows of generate_series replaces this.
+    if function.name == "generate_series" && args.iter().any(|arg| is_cast_to_interval_or_time(arg))
+    {
+        return Err(ParseError::not_supported(
+            "generate_series with an interval or time argument",
+        ));
+    }
     if call.has_column_definition_list {
         return Err(ParseError::syntax_error(
             "a column definition list is only allowed for functions returning \"record\"",
@@ -6455,6 +6620,7 @@ fn row_number() -> ast::Expr {
                 frame_clause: None,
             }))),
         },
+        schema_expr: Default::default(),
     })
 }
 
@@ -6983,6 +7149,7 @@ pub fn is_catalog_table_name(name: &str) -> bool {
             | "pg_collation"
             | "pg_attrdef"
             | "pg_description"
+            | "pg_enum"
             | "pg_seclabels"
             | "pg_publication"
             | "pg_publication_namespace"
@@ -7030,6 +7197,31 @@ pub fn is_catalog_table_name(name: &str) -> bool {
             | "pg_indexes"
             | "pg_policies"
     )
+}
+
+/// Whether `name` is a view of information_schema that tursopg has.
+///
+/// FIXME(pg-catalog): This hand-codes the information_schema views that
+/// tursopg implements. A lookup of the name in pg_class, in the
+/// information_schema namespace, would replace it.
+pub fn is_information_schema_view(name: &str) -> bool {
+    matches!(name, "schemata" | "tables" | "columns")
+}
+
+/// Whether `name` is a table or view of pg_catalog: a catalog table name
+/// that is not a table function. `name` is compared as PostgreSQL compares
+/// names, with its case, so the quoted name "PG_CLASS" is not pg_class.
+///
+/// FIXME(pg-catalog): This hand-codes which names are relations of
+/// pg_catalog, from the names that a FROM clause reads from the main
+/// database. A lookup of the name in pg_class, in the pg_catalog
+/// namespace, would replace it.
+pub fn is_catalog_relation_name(name: &str) -> bool {
+    // Every catalog name is in lowercase.
+    !name.bytes().any(|byte| byte.is_ascii_uppercase())
+        && is_catalog_table_name(name)
+        && !POSTGRES_TABLE_FUNCTIONS.contains(&name)
+        && rewritten_function(name).is_none()
 }
 
 /// Whether the catalog relation `name` is a view in PostgreSQL. PostgreSQL
@@ -7503,7 +7695,7 @@ fn is_serial_type(pg_type: &str) -> bool {
 /// built-in Turso type exists, otherwise returns the base SQLite type.
 /// For array types (e.g. `INTEGER[]`, `_int4`), returns the base scalar type
 /// with `array_dimensions > 0` so native Turso arrays are used.
-// FIXME(pg-catalog): This maps PostgreSQL type names to Turso or SQLite type names by hand, and lowers types Turso does not have to another type: money to REAL; point, bit and xml to TEXT; oid and the reg types to INTEGER. It also maps numeric without a precision to REAL and char without a length to TEXT, where pg_type keeps numeric and makes char a bpchar of length 1. A pg_type lookup replaces this.
+// FIXME(pg-catalog): This maps PostgreSQL type names to Turso or SQLite type names by hand, and lowers types Turso does not have to another type: money to REAL; point, bit and xml to TEXT; oid and the reg types to INTEGER. A pg_type lookup replaces this.
 pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
     // Check for array types first
     if pg_type.ends_with("[]") || pg_type.starts_with('_') {
@@ -7531,6 +7723,7 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
         "SMALLINT" | "INT2" => "smallint".into(),
         "BIGINT" | "INT8" => "bigint".into(),
         "UUID" => "uuid".into(),
+        "CHAR" => "char".into(),
         "DATE" => "date".into(),
         "TIME" => "time".into(),
         "TIMESTAMP" => "timestamp".into(),
@@ -7541,17 +7734,22 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
         "JSONB" => "jsonb".into(),
 
         // Parametric types — return base name + params separately
-        "VARCHAR" | "CHAR" => {
+        "VARCHAR" | "BPCHAR" => {
+            let name = if pg_type.eq_ignore_ascii_case("varchar") {
+                "varchar"
+            } else {
+                "bpchar"
+            };
             return match params.first() {
-                Some(_) => Some(PgTypeMapping::with_params("varchar", params.to_vec())),
-                None => Some(PgTypeMapping::scalar("TEXT")),
+                Some(_) => Some(PgTypeMapping::with_params(name, params.to_vec())),
+                None => Some(PgTypeMapping::scalar(name)),
             };
         }
         "NUMERIC" | "DECIMAL" => {
             return match params {
                 [p, s] => Some(PgTypeMapping::with_params("numeric", vec![*p, *s])),
                 [p] => Some(PgTypeMapping::with_params("numeric", vec![*p, 0])),
-                _ => Some(PgTypeMapping::scalar("REAL")),
+                _ => Some(PgTypeMapping::scalar("numeric")),
             };
         }
 
@@ -7560,8 +7758,9 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
         "SMALLSERIAL" | "SERIAL2" => "smallint".into(),
 
         // Base types (no Turso custom type needed)
-        "REAL" | "FLOAT4" | "DOUBLE PRECISION" | "FLOAT8" => "REAL".into(),
-        "TEXT" | "BPCHAR" | "NAME" => "TEXT".into(),
+        "REAL" | "FLOAT4" => "float4".into(),
+        "DOUBLE PRECISION" | "FLOAT8" => "float8".into(),
+        "TEXT" => "TEXT".into(),
         "BLOB" => "BLOB".into(),
 
         // Network types → custom types for proper PG wire OIDs
@@ -7573,11 +7772,11 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
         "MONEY" => "REAL".into(),
         "BIT" | "VARBIT" => "TEXT".into(),
         "OID" => "oid".into(),
+        "NAME" => "name".into(),
         "REGCLASS" => "regclass".into(),
         "REGTYPE" => "regtype".into(),
         "REGPROC" | "REGPROCEDURE" | "REGOPER" | "REGOPERATOR" | "REGCONFIG" | "REGDICTIONARY"
         | "REGNAMESPACE" | "REGROLE" => "INTEGER".into(),
-        "VOID" => "TEXT".into(),
 
         // Unknown types pass through as-is (e.g. user-defined enums).
         // The custom type system will validate at CREATE TABLE time.
@@ -7780,6 +7979,7 @@ fn role_function(name: &str) -> ast::Expr {
             filter_clause: None,
             over_clause: None,
         },
+        schema_expr: Default::default(),
     }
 }
 
@@ -7869,8 +8069,8 @@ fn role_list(
         .collect()
 }
 
-/// Translate `CREATE TYPE <name> AS ENUM (...)` to a Turso `CREATE TYPE` with
-/// an ENCODE expression that validates values against the enum labels.
+/// Translate `CREATE TYPE <name> AS ENUM (...)` to a Turso `CREATE TYPE ... AS
+/// ENUM`, which keeps the labels in the order they are given.
 fn translate_create_enum(
     enum_stmt: &pg_query::protobuf::CreateEnumStmt,
 ) -> Result<ast::Stmt, ParseError> {
@@ -7880,77 +8080,100 @@ fn translate_create_enum(
 
     // check_enum_labels checks the labels once the type's name is known to be
     // free, as PostgreSQL does.
-    let mut labels: Vec<&str> = Vec::new();
+    let mut labels = Vec::with_capacity(enum_stmt.vals.len());
     for val_node in &enum_stmt.vals {
         let Some(Node::String(s)) = &val_node.node else {
             return Err(ParseError::internal_error(
                 "ENUM label must be a string literal",
             ));
         };
-        labels.push(&s.sval);
+        labels.push(ast::EnumLabel {
+            label: s.sval.clone(),
+            id: None,
+        });
     }
-
-    // Build: CASE WHEN value IN ('a','b','c') THEN value
-    //        ELSE RAISE(ABORT, 'invalid input value for enum <name>: "' || value || '"') END
-    // An enum with no labels gets an empty IN list, which matches no value.
-    let string = |text: &str| {
-        Box::new(ast::Expr::Literal(ast::Literal::String(format!(
-            "'{}'",
-            text.replace('\'', "''")
-        ))))
-    };
-    let in_list: Vec<Box<ast::Expr>> = labels.iter().map(|label| string(label)).collect();
-
-    let value = || Box::new(ast::Expr::Id(exact_name("value")));
-    let error_msg = ast::Expr::Binary(
-        Box::new(ast::Expr::Binary(
-            string(&format!(
-                "invalid input value for enum {}: \"",
-                crate::quote_identifier(&type_name)
-            )),
-            ast::Operator::Concat,
-            value(),
-        )),
-        ast::Operator::Concat,
-        string("\""),
-    );
-    let encode = ast::Expr::Case {
-        base: None,
-        when_then_pairs: vec![(
-            Box::new(ast::Expr::InList {
-                lhs: value(),
-                not: false,
-                rhs: in_list,
-            }),
-            value(),
-        )],
-        else_expr: Some(Box::new(ast::Expr::Raise(
-            ast::ResolveType::Abort,
-            Some(Box::new(error_msg)),
-        ))),
-    };
-
-    let decode = ast::Expr::Id(exact_name("value"));
 
     Ok(ast::Stmt::CreateType {
         if_not_exists: false,
         type_name,
-        body: ast::CreateTypeBody::CustomType {
-            params: vec![ast::TypeParam {
-                name: "value".into(),
-                ty: Some("text".into()),
-            }],
-            base: "text".into(),
-            encode: Some(Box::new(encode)),
-            coerce: None,
-            decode: Some(Box::new(decode)),
-            operators: vec![ast::TypeOperator {
-                op: "<".into(),
-                func_name: None,
-            }],
-            default: None,
+        body: ast::CreateTypeBody::Enum {
+            labels,
+            identity: None,
         },
     })
+}
+
+/// The reason that `sql`, which is `ALTER TYPE ... ADD VALUE` or `ALTER TYPE
+/// ... RENAME VALUE`, cannot be run, when its parse tree cannot tell what it
+/// says: the parse tree holds no difference between an empty label and none,
+/// so `RENAME VALUE '' TO 'x'` is the one of `ADD VALUE 'x'`, and so is `ADD
+/// VALUE 'x' BEFORE ''`. `has_position` says whether the parse tree has a
+/// label that the new one goes before or after.
+pub fn unsupported_alter_enum(sql: &str, has_position: bool) -> Option<&'static str> {
+    use pg_query::protobuf::Token;
+    let tokens = pg_query::scan_tokens(sql).ok()?;
+    let tokens: Vec<_> = tokens
+        .into_iter()
+        .filter(|token| {
+            token.token != Token::CComment as i32 && token.token != Token::SqlComment as i32
+        })
+        .collect();
+    if tokens
+        .windows(2)
+        .any(|pair| pair[0].token == Token::Rename as i32 && pair[1].token == Token::ValueP as i32)
+    {
+        return Some("ALTER TYPE ... RENAME VALUE of an empty label is not supported");
+    }
+    let is_string = |token: &pg_query::protobuf::ScanToken| {
+        token.token == Token::Sconst as i32 || token.token == Token::Usconst as i32
+    };
+    if !has_position
+        && tokens.windows(2).any(|pair| {
+            (pair[0].token == Token::Before as i32 || pair[0].token == Token::After as i32)
+                && is_string(&pair[1])
+        })
+    {
+        return Some("ALTER TYPE ... ADD VALUE next to an empty label is not supported");
+    }
+    None
+}
+
+/// Translate `ALTER TYPE <name> ADD VALUE ...` and `ALTER TYPE <name> RENAME
+/// VALUE ... TO ...`.
+fn translate_alter_enum(
+    alter: &pg_query::protobuf::AlterEnumStmt,
+) -> Result<ast::Stmt, ParseError> {
+    let type_name = object_name(&alter.type_name, is_default_schema, "type")?;
+    let check_label = |label: &str| {
+        if label.len() > MAX_IDENTIFIER_BYTES {
+            return Err(ParseError::sqlstate(
+                SQLSTATE_INVALID_NAME,
+                format!("invalid enum label \"{label}\""),
+            ));
+        }
+        Ok(())
+    };
+    check_label(&alter.new_val)?;
+    let body = if alter.old_val.is_empty() {
+        let position = if alter.new_val_neighbor.is_empty() {
+            None
+        } else if alter.new_val_is_after {
+            Some(ast::EnumPosition::After(alter.new_val_neighbor.clone()))
+        } else {
+            Some(ast::EnumPosition::Before(alter.new_val_neighbor.clone()))
+        };
+        ast::AlterTypeBody::AddValue {
+            label: alter.new_val.clone(),
+            if_not_exists: alter.skip_if_new_val_exists,
+            position,
+        }
+    } else {
+        ast::AlterTypeBody::RenameValue {
+            from: alter.old_val.clone(),
+            to: alter.new_val.clone(),
+        }
+    };
+    Ok(ast::Stmt::AlterType { type_name, body })
 }
 
 #[allow(clippy::vec_box)]
@@ -7965,6 +8188,7 @@ fn json_type(args: Vec<Box<ast::Expr>>) -> ast::Expr {
             filter_clause: None,
             over_clause: None,
         },
+        schema_expr: Default::default(),
     }
 }
 
@@ -7998,6 +8222,7 @@ fn json_type_or_raise(
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         })),
         when_then_pairs: std::iter::once((expected_type, Box::new(value)))
             .chain(
@@ -8164,7 +8389,7 @@ fn non_decimal_literal_as_decimal(literal: &str) -> Option<String> {
     Some(format!("{sign}{digits}"))
 }
 
-/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; numeric and money to REAL; varchar, json and inet to TEXT; every array element type), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
+/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; money to REAL; inet to TEXT; the element type of most arrays), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
 /// Convert a pg_query TypeName to a Turso AST Type for use in CAST expressions.
 /// A type that the frontend registers, such as boolean, keeps its name, and
 /// so do other names, so that enums and domains resolve to their custom type.
@@ -8181,16 +8406,19 @@ fn pg_type_name_to_ast_type(
         ("REAL" | "FLOAT4", false) => "float4",
         ("DOUBLE PRECISION" | "FLOAT8", false) => "float8",
         ("TEXT", false) => "text",
-        ("UUID", false) => "uuid",
+        ("UUID", _) => "uuid",
+        ("MACADDR", false) => "macaddr",
+        ("MACADDR8", false) => "macaddr8",
+        ("INET", false) => "inet",
+        ("CIDR", false) => "cidr",
         ("OID", false) => "oid",
+        ("NAME", _) => "name",
         ("REGCLASS", false) => "regclass",
         ("REGTYPE", false) => "regtype",
         ("SERIAL" | "SMALLSERIAL" | "OID" | "REGCLASS" | "REGTYPE", _) => "INTEGER",
         ("BIGSERIAL", _) => "BIGINT",
-        (
-            "REAL" | "FLOAT4" | "DOUBLE PRECISION" | "FLOAT8" | "NUMERIC" | "DECIMAL" | "MONEY",
-            _,
-        ) => "REAL",
+        ("NUMERIC" | "DECIMAL", _) => "numeric",
+        ("REAL" | "FLOAT4" | "DOUBLE PRECISION" | "FLOAT8" | "MONEY", _) => "REAL",
         // The frontend registers these types, so the cast names the type
         // and converts the value as a column of the type does.
         ("SMALLINT" | "INT2", _) => "smallint",
@@ -8201,12 +8429,17 @@ fn pg_type_name_to_ast_type(
         ("TIME", _) => "time",
         ("TIMESTAMP", _) => "timestamp",
         ("TIMESTAMPTZ", _) => "timestamptz",
+        // A json or jsonb value is checked and stored as a column of the type
+        // does, and the cast gives the value that type, which to_json() and
+        // the operators read. A cast to an array of json or jsonb converts
+        // each element so, and the operators see an array of that type.
+        ("JSON", _) => "json",
+        ("JSONB", _) => "jsonb",
         // For CAST expressions, map all text-like PG types to TEXT.
-        (
-            "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "NAME" | "UUID" | "INET" | "JSON" | "JSONB"
-            | "XML" | "CIDR" | "MACADDR" | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY",
-            _,
-        ) => "TEXT",
+        ("VARCHAR", _) => "varchar",
+        ("BPCHAR", _) => "bpchar",
+        ("CHAR", false) => "char",
+        ("TEXT" | "XML" | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY", _) => "TEXT",
         ("BYTEA", false) => "bytea",
         ("BYTEA" | "BLOB", _) => "BLOB",
         _ => &pg_type,
@@ -8243,7 +8476,8 @@ fn supported_type_name(type_name: &pg_query::protobuf::TypeName) -> Result<Strin
 }
 
 /// Refuses the date and time types that tursopg does not support, and arrays
-/// of every date and time type. `_name` is PostgreSQL's name for the array of
+/// of every date and time type and of numeric, whose elements core cannot
+/// order. `_name` is PostgreSQL's name for the array of
 /// `name`. The names are compared without regard to case, so a quoted `"DATE"`
 /// is refused too, although PostgreSQL would not find a type of that name.
 fn check_type_is_supported(name: &str, array_dimensions: usize) -> Result<(), ParseError> {
@@ -8256,156 +8490,27 @@ fn check_type_is_supported(name: &str, array_dimensions: usize) -> Result<(), Pa
         "interval",
     ];
     // The date and time types tursopg supports, as scalars only.
-    const SUPPORTED_DATETIME_TYPES: &[&str] = &["date", "timestamp", "timestamptz"];
+    const SUPPORTED_DATETIME_TYPES: &[&str] =
+        &["date", "time", "timestamp", "timestamptz", "interval"];
     let (element, is_array) = match name.strip_prefix('_') {
         Some(element) => (element, true),
         None => (name, array_dimensions > 0),
     };
     let element = element.to_ascii_lowercase();
-    let is_supported = !DATETIME_TYPES.contains(&element.as_str())
-        || (!is_array && SUPPORTED_DATETIME_TYPES.contains(&element.as_str()));
+    let is_supported = match element.as_str() {
+        "numeric" | "decimal" => !is_array,
+        _ => {
+            !DATETIME_TYPES.contains(&element.as_str())
+                || (!is_array && SUPPORTED_DATETIME_TYPES.contains(&element.as_str()))
+        }
+    };
     if is_supported {
         return Ok(());
     }
-    let quoted = format!("type \"{name}{}\"", "[]".repeat(array_dimensions));
-    if element == "interval" {
-        // Tells the user what does work, as a workaround for the refusal.
-        // FIXME(pg-interval): tursopg has no interval type. An interval literal
-        // works only on the right of `timestamp + ` or `timestamp - `, which the
-        // translator rewrites into pg_timestamp_plus_interval. An interval type
-        // with its input function and pg_operator rows replaces this refusal.
-        return Err(ParseError::sqlstate(crate::sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED, format!(
-                "{quoted} is not supported, except in a timestamp plus or minus an interval literal, such as now() - interval '7 days'"
-            )));
-    }
-    Err(ParseError::not_supported(quoted))
-}
-
-/// The months, days and microseconds of an interval literal, the three fields
-/// PostgreSQL keeps an interval in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct IntervalParts {
-    months: i32,
-    days: i32,
-    micros: i64,
-}
-
-impl IntervalParts {
-    /// The interval with each part negated, as PostgreSQL's interval_um
-    /// negates it, or None if a part has no negation in its range.
-    fn negated(self) -> Option<Self> {
-        Some(Self {
-            months: self.months.checked_neg()?,
-            days: self.days.checked_neg()?,
-            micros: self.micros.checked_neg()?,
-        })
-    }
-}
-
-/// The parts of `node` if it is an interval literal, `interval '...'` or
-/// `'...'::interval`, or None if it is something else. An interval literal
-/// with a type modifier, such as `interval '1' day`, or with text that
-/// `interval_parts` does not read is an error.
-fn interval_literal(node: &pg_query::protobuf::Node) -> Result<Option<IntervalParts>, ParseError> {
-    use pg_query::protobuf::{a_const::Val, node::Node};
-    let Some(Node::TypeCast(cast)) = &node.node else {
-        return Ok(None);
-    };
-    let Some(type_name) = cast.type_name.as_ref() else {
-        return Ok(None);
-    };
-    let names: Vec<_> = type_name
-        .names
-        .iter()
-        .map(|name| match &name.node {
-            Some(Node::String(name)) => Some(name.sval.as_str()),
-            _ => None,
-        })
-        .collect();
-    if !matches!(
-        names.as_slice(),
-        [Some("interval")] | [Some("pg_catalog"), Some("interval")]
-    ) || !type_name.array_bounds.is_empty()
-    {
-        return Ok(None);
-    }
-    let text = match cast.arg.as_deref().and_then(|arg| arg.node.as_ref()) {
-        Some(Node::AConst(constant)) => match &constant.val {
-            Some(Val::Sval(text)) => text.sval.as_str(),
-            _ => return Ok(None),
-        },
-        _ => return Ok(None),
-    };
-    if !type_name.typmods.is_empty() {
-        return Err(ParseError::not_supported(
-            "an interval literal with a type modifier",
-        ));
-    }
-    interval_parts(text)
-        .map(Some)
-        .ok_or_else(|| ParseError::not_supported(format!("the interval literal \"{text}\"")))
-}
-
-/// The parts of the interval text `text`, or None unless it is a list of
-/// optionally signed integers, each followed by a unit: microsecond,
-/// millisecond, second, minute, hour, day, week, month or year, in any
-/// spelling of `DatetimeUnit::parse`. As in PostgreSQL, the units are read without regard to case, a
-/// unit may appear only once, and a value out of the range of its part is an
-/// error. PostgreSQL reads many more forms, such as `1:30` or `1 day ago`,
-/// which are not supported.
-// FIXME(pg-interval): this reads a subset of PostgreSQL's interval input
-// (DecodeInterval in src/backend/utils/adt/datetime.c) by hand. The input
-// function of an interval type replaces it.
-fn interval_parts(text: &str) -> Option<IntervalParts> {
-    let mut words = text.split_ascii_whitespace();
-    let mut parts = IntervalParts {
-        months: 0,
-        days: 0,
-        micros: 0,
-    };
-    let mut seen_units = Vec::new();
-    let mut any = false;
-    while let Some(number) = words.next() {
-        let digits = number.strip_prefix(['+', '-']).unwrap_or(number);
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let value: i64 = number.parse().ok()?;
-        let unit = DatetimeUnit::parse(words.next()?)?;
-        if seen_units.contains(&unit) {
-            return None;
-        }
-        let small = |value: i64| i32::try_from(value).ok();
-        match unit {
-            DatetimeUnit::Microsecond => parts.micros = parts.micros.checked_add(value)?,
-            DatetimeUnit::Millisecond => {
-                parts.micros = parts.micros.checked_add(value.checked_mul(1_000)?)?
-            }
-            DatetimeUnit::Second => {
-                parts.micros = parts.micros.checked_add(value.checked_mul(1_000_000)?)?
-            }
-            DatetimeUnit::Minute => {
-                parts.micros = parts.micros.checked_add(value.checked_mul(60_000_000)?)?
-            }
-            DatetimeUnit::Hour => {
-                parts.micros = parts
-                    .micros
-                    .checked_add(value.checked_mul(3_600_000_000)?)?
-            }
-            DatetimeUnit::Day => parts.days = parts.days.checked_add(small(value)?)?,
-            DatetimeUnit::Week => {
-                parts.days = parts.days.checked_add(small(value.checked_mul(7)?)?)?
-            }
-            DatetimeUnit::Month => parts.months = parts.months.checked_add(small(value)?)?,
-            DatetimeUnit::Year => {
-                parts.months = parts.months.checked_add(small(value.checked_mul(12)?)?)?
-            }
-            _ => return None,
-        }
-        seen_units.push(unit);
-        any = true;
-    }
-    any.then_some(parts)
+    Err(ParseError::not_supported(format!(
+        "type \"{name}{}\"",
+        "[]".repeat(array_dimensions)
+    )))
 }
 
 /// Extract an integer value from a DefElem's arg node.
@@ -8443,12 +8548,20 @@ fn extract_type_name(col_def: &pg_query::protobuf::ColumnDef) -> Result<String, 
 fn extract_integer_typmods(
     col_def: &pg_query::protobuf::ColumnDef,
 ) -> Result<Vec<i64>, ParseError> {
+    match &col_def.type_name {
+        Some(type_name) => type_name_integer_typmods(type_name),
+        None => Ok(vec![]),
+    }
+}
+
+/// The integer type modifiers written after a type name, such as `[10, 2]`
+/// for `numeric(10, 2)`.
+fn type_name_integer_typmods(
+    type_name: &pg_query::protobuf::TypeName,
+) -> Result<Vec<i64>, ParseError> {
     use pg_query::protobuf::a_const::Val;
     use pg_query::protobuf::node::Node;
 
-    let Some(type_name) = &col_def.type_name else {
-        return Ok(vec![]);
-    };
     type_name
         .typmods
         .iter()
@@ -8463,20 +8576,35 @@ fn extract_integer_typmods(
         .collect()
 }
 
-fn map_column_type(pg_type: &str, typmods: &[i64]) -> Result<PgTypeMapping, ParseError> {
-    let mapping = map_pg_type(pg_type, typmods).ok_or_else(|| {
-        ParseError::sqlstate(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
-            format!("unsupported PostgreSQL type: {pg_type}"),
-        )
-    })?;
-    if !typmods.is_empty() && mapping.type_params.is_empty() {
-        return Err(ParseError::not_supported(format!(
-            "a type modifier on {pg_type}"
-        )));
+/// Whether a CAST to this type may write a type modifier: the types whose
+/// COERCE, or whose CAST conversion, takes the length or the digits.
+fn takes_modifier_in_cast(type_name: &pg_query::protobuf::TypeName) -> bool {
+    type_name.array_bounds.is_empty()
+        && extract_type_name_from_typename(type_name)
+            .ok()
+            .is_some_and(|name| {
+                ["varchar", "bpchar", "numeric"]
+                    .iter()
+                    .any(|takes| name.eq_ignore_ascii_case(takes))
+            })
+}
+
+/// The size that a type is written with: `varchar(5)` is `(5)` and
+/// `numeric(10)` is `(10, 0)`, as a column of the type has it.
+fn type_size_of_modifiers(modifiers: &[i64]) -> Option<ast::TypeSize> {
+    let number = |value: i64| {
+        let literal = ast::Expr::Literal(ast::Literal::Numeric(value.unsigned_abs().to_string()));
+        Box::new(if value < 0 {
+            ast::Expr::Unary(ast::UnaryOperator::Negative, Box::new(literal))
+        } else {
+            literal
+        })
+    };
+    match modifiers {
+        [] => None,
+        [length] => Some(ast::TypeSize::MaxSize(number(*length))),
+        [precision, scale, ..] => Some(ast::TypeSize::TypeSize(number(*precision), number(*scale))),
     }
-    check_array_dimensions(mapping.array_dimensions)?;
-    Ok(mapping)
 }
 
 /// PostgreSQL accepts any number of `[]` in a type name, but a Turso column
@@ -8929,7 +9057,7 @@ impl ExprType {
     fn from_type_name(type_name: Option<&pg_query::protobuf::TypeName>) -> Option<Self> {
         let name = last_string(&type_name?.names)?;
         Some(match name.to_lowercase().as_str() {
-            "text" | "varchar" | "bpchar" | "char" | "name" => Self::Text,
+            "text" | "varchar" | "bpchar" | "name" => Self::Text,
             "date" => Self::Date,
             "time" => Self::Time,
             "timetz" => Self::TimeTz,
@@ -9448,6 +9576,11 @@ pub fn unnamed_index_name<E>(
 /// PostgreSQL keeps only the first 63 bytes (NAMEDATALEN - 1) of an
 /// identifier, and refuses an enum label longer than that.
 const MAX_IDENTIFIER_BYTES: usize = 63;
+
+/// `s` cut to the longest identifier, at the end of a character.
+pub fn clip_to_identifier_length(s: &str) -> &str {
+    char_boundary_prefix(s, MAX_IDENTIFIER_BYTES)
+}
 
 /// Chooses a generated relation name, adding a suffix until the namespace
 /// accepts it. Rebuild each candidate so the suffix fits in the identifier limit.
@@ -10424,6 +10557,8 @@ pub enum FrontendStmt {
     Grant(PgGrantStmt),
     CopyFrom(PgCopyFromStmt),
     CopyTo(crate::copy::CopyToStdout),
+    Prepare(crate::prepared::PgPrepareStmt),
+    Deallocate(crate::prepared::PgDeallocateStmt),
 }
 
 /// The statement of `parse_result` if the frontend runs it itself, `None` if
@@ -10436,6 +10571,12 @@ pub fn frontend_stmt(
         parse_result.protobuf.nodes().first().map(|(node, ..)| node)
     {
         return Err(crate::create_function::reject_create_function(sql, stmt));
+    }
+    if let Some(stmt) = crate::prepared::try_extract_prepare(parse_result)? {
+        return Ok(Some(FrontendStmt::Prepare(stmt)));
+    }
+    if let Some(stmt) = crate::prepared::try_extract_deallocate(parse_result) {
+        return Ok(Some(FrontendStmt::Deallocate(stmt)));
     }
     if let Some(stmt) = try_extract_set(parse_result) {
         return Ok(Some(FrontendStmt::Set(stmt)));
@@ -10618,6 +10759,7 @@ fn function_call(name: &str, args: Vec<ast::Expr>) -> ast::Expr {
             filter_clause: None,
             over_clause: None,
         },
+        schema_expr: Default::default(),
     }
 }
 
@@ -11111,7 +11253,7 @@ fn is_text_pattern(node: &pg_query::protobuf::Node) -> bool {
                 names.last().is_some_and(|name| {
                     matches!(
                         name.to_ascii_lowercase().as_str(),
-                        "text" | "varchar" | "bpchar" | "char" | "name"
+                        "text" | "varchar" | "bpchar" | "name"
                     )
                 })
             })
@@ -11122,6 +11264,37 @@ fn is_text_pattern(node: &pg_query::protobuf::Node) -> bool {
             .any(|n| matches!(&n.node, Some(Node::String(s)) if s.sval == "||")),
         _ => false,
     }
+}
+
+/// The numbers of arguments that the function `name` takes, when its first
+/// parameter is polymorphic: PostgreSQL takes its type from the argument.
+// FIXME(pg-catalog): This hand-codes the proargtypes of to_json and to_jsonb
+// in pg_proc, which are (anyelement), and of array_to_json, which are
+// (anyarray) and (anyarray, boolean). Function resolution in pg_proc, which
+// refuses an argument of the type unknown for a polymorphic parameter,
+// replaces this list.
+fn polymorphic_argument_counts(name: &str) -> Option<std::ops::RangeInclusive<usize>> {
+    match name.to_ascii_lowercase().as_str() {
+        "to_json" | "to_jsonb" => Some(1..=1),
+        "array_to_json" => Some(1..=2),
+        _ => None,
+    }
+}
+
+/// Whether `node` is a quoted literal or NULL without a type. PostgreSQL gives
+/// such a literal the type unknown until something decides its type.
+fn is_untyped_literal(node: &pg_query::protobuf::Node) -> bool {
+    use pg_query::protobuf::node::Node;
+    matches!(
+        &node.node,
+        Some(Node::AConst(pg_query::protobuf::AConst {
+            isnull: true,
+            ..
+        })) | Some(Node::AConst(pg_query::protobuf::AConst {
+            val: Some(pg_query::protobuf::a_const::Val::Sval(_)),
+            ..
+        }))
+    )
 }
 
 /// The error PostgreSQL reports for `f(*)` when the function named by
@@ -11166,7 +11339,7 @@ fn function_name(names: &[pg_query::protobuf::Node]) -> Result<String, ParseErro
     // "LOWER" names no function. Reject it here because core, like SQLite,
     // matches function names without regard to case.
     if name.bytes().any(|b| b.is_ascii_uppercase())
-        || FUNCTIONS_ONLY_THE_TRANSLATOR_CALLS.contains(&name.as_str())
+        || FUNCTIONS_USER_SQL_CANNOT_CALL.contains(&name.as_str())
     {
         return Err(ParseError::sqlstate(
             SQLSTATE_UNDEFINED_FUNCTION,
@@ -11176,8 +11349,11 @@ fn function_name(names: &[pg_query::protobuf::Node]) -> Result<String, ParseErro
     Ok(name)
 }
 
-/// tursopg functions that PostgreSQL does not have, so user SQL cannot call them.
-const FUNCTIONS_ONLY_THE_TRANSLATOR_CALLS: &[&str] = &["int8_out_of_range", "pg_cast"];
+/// FIXME(pg-catalog): A call of jsonb_delete by name is refused because tursopg cannot check the types of its arguments as PostgreSQL does: a string literal and a text value both have the type text in core, and only the literal is jsonb input for PostgreSQL. Core still calls the function for the operator `-`, whose rows check the types. Argument types from pg_proc, checked when the statement is planned, replace this, and jsonb_delete leaves the list.
+/// tursopg functions that user SQL cannot call: the translator and the
+/// operators call them. PostgreSQL does not have int8_out_of_range and
+/// pg_cast.
+const FUNCTIONS_USER_SQL_CANNOT_CALL: &[&str] = &["int8_out_of_range", "pg_cast", "jsonb_delete"];
 
 // FIXME(pg-collation): This hand-codes the pg_collation entries that compare bytes (C, POSIX, ucs_basic) and counts default among them, where PostgreSQL's default collation is the one of the database (pg_database.datcollate, en_US.utf8 in the postgres:18 image). It matches the names without regard to case, so it accepts `COLLATE C`, which PostgreSQL folds to "c" and refuses. A lookup in a pg_collation table replaces this.
 fn is_binary_collation(collname: &[pg_query::protobuf::Node]) -> bool {
@@ -11223,6 +11399,8 @@ mod tests {
                 FrontendStmt::Grant(_) => "grant",
                 FrontendStmt::CopyFrom(_) => "copy from",
                 FrontendStmt::CopyTo(_) => "copy to",
+                FrontendStmt::Prepare(_) => "prepare",
+                FrontendStmt::Deallocate(_) => "deallocate",
             })
         };
         for (sql, want) in [
@@ -11389,7 +11567,13 @@ mod tests {
         // Base types (no Turso custom type)
         assert_eq!(map_pg_type("INTEGER", no_params), Some(s("int4")));
         assert_eq!(map_pg_type("SERIAL", no_params), Some(s("int4")));
-        assert_eq!(map_pg_type("REAL", no_params), Some(s("REAL")));
+        assert_eq!(map_pg_type("REAL", no_params), Some(s("float4")));
+        assert_eq!(map_pg_type("FLOAT4", no_params), Some(s("float4")));
+        assert_eq!(map_pg_type("FLOAT8", no_params), Some(s("float8")));
+        assert_eq!(
+            map_pg_type("DOUBLE PRECISION", no_params),
+            Some(s("float8"))
+        );
         assert_eq!(map_pg_type("TEXT", no_params), Some(s("TEXT")));
         assert_eq!(map_pg_type("BLOB", no_params), Some(s("BLOB")));
 
@@ -11415,7 +11599,7 @@ mod tests {
             map_pg_type("VARCHAR", &[100]),
             Some(PgTypeMapping::with_params("varchar", vec![100]))
         );
-        assert_eq!(map_pg_type("VARCHAR", no_params), Some(s("TEXT")));
+        assert_eq!(map_pg_type("VARCHAR", no_params), Some(s("varchar")));
         assert_eq!(
             map_pg_type("NUMERIC", &[10, 2]),
             Some(PgTypeMapping::with_params("numeric", vec![10, 2]))
@@ -11424,7 +11608,7 @@ mod tests {
             map_pg_type("NUMERIC", &[10]),
             Some(PgTypeMapping::with_params("numeric", vec![10, 0]))
         );
-        assert_eq!(map_pg_type("NUMERIC", no_params), Some(s("REAL")));
+        assert_eq!(map_pg_type("NUMERIC", no_params), Some(s("numeric")));
 
         // Network types → custom types
         assert_eq!(map_pg_type("CIDR", no_params), Some(s("cidr")));
@@ -11437,7 +11621,7 @@ mod tests {
         assert_eq!(map_pg_type("TEXT[][]", no_params), Some(a("TEXT", 2)));
         assert_eq!(map_pg_type("BOOLEAN[]", no_params), Some(a("boolean", 1)));
         assert_eq!(map_pg_type("BIGINT[]", no_params), Some(a("bigint", 1)));
-        assert_eq!(map_pg_type("VARCHAR[]", no_params), Some(a("TEXT", 1)));
+        assert_eq!(map_pg_type("VARCHAR[]", no_params), Some(a("varchar", 1)));
         // PG internal array notation
         assert_eq!(map_pg_type("_int4", no_params), Some(a("int4", 1)));
         assert_eq!(map_pg_type("_text", no_params), Some(a("TEXT", 1)));
@@ -11862,12 +12046,16 @@ mod tests {
                     panic!("Expected expression result column");
                 }
 
-                // Check float literal
+                // A decimal literal is a numeric, as in PostgreSQL
                 if let ast::ResultColumn::Expr(expr, _) = &columns[2] {
-                    if let ast::Expr::Literal(ast::Literal::Numeric(n)) = &**expr {
-                        assert_eq!(n, "3.14");
+                    if let ast::Expr::Cast { expr, type_name } = &**expr {
+                        assert!(matches!(
+                            &**expr,
+                            ast::Expr::Literal(ast::Literal::String(s)) if s == "'3.14'"
+                        ));
+                        assert_eq!(type_name.as_ref().unwrap().name, "numeric");
                     } else {
-                        panic!("Expected numeric literal");
+                        panic!("Expected a cast to numeric");
                     }
                 } else {
                     panic!("Expected expression result column");
@@ -12091,23 +12279,12 @@ mod tests {
     }
 
     #[test]
-    fn test_ilike_translation_folds_case_of_both_sides() {
+    fn test_ilike_translation_calls_the_operator() {
         let where_expr = where_clause_of("SELECT * FROM users WHERE name ILIKE 'John%'");
-        let ast::Expr::Like {
-            lhs,
-            op: ast::LikeOperator::Like,
-            rhs,
-            ..
-        } = &where_expr
-        else {
-            panic!("Expected LIKE expression but got: {where_expr:?}");
-        };
-        for side in [lhs, rhs] {
-            assert!(
-                matches!(&**side, ast::Expr::FunctionCall { name, .. } if name.as_str() == "lower"),
-                "Expected lower() call but got: {side:?}"
-            );
-        }
+        assert!(
+            matches!(&where_expr, ast::Expr::FunctionCall { name, args, .. } if name.as_str() == "~~*" && args.len() == 2),
+            "Expected a call of ~~* but got: {where_expr:?}"
+        );
     }
 
     #[test]
@@ -13380,7 +13557,7 @@ mod tests {
         assert_eq!(name.as_str(), "array_contains");
         assert_eq!(args.len(), 2);
         assert!(
-            matches!(&*args[0], ast::Expr::Variable(_)),
+            matches!(&*args[0], ast::Expr::Parameter(_)),
             "array argument must come first, got: {:?}",
             args[0]
         );
@@ -13479,11 +13656,10 @@ mod tests {
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { where_clause, .. } = &select.body.select {
                 let wc = where_clause.as_ref().expect("Expected WHERE clause");
-                if let ast::Expr::FunctionCall { name, .. } = &**wc {
-                    assert_eq!(name.as_str(), "array_overlap");
-                } else {
-                    panic!("Expected FunctionCall for &&, got: {wc:?}");
-                }
+                assert!(
+                    matches!(&**wc, ast::Expr::Binary(_, ast::Operator::ArrayOverlap, _)),
+                    "Expected the operator for &&, got: {wc:?}"
+                );
             } else {
                 panic!("Expected Select variant");
             }
@@ -13678,6 +13854,51 @@ mod tests {
             }
         } else {
             panic!("Expected Select statement");
+        }
+    }
+
+    #[test]
+    fn test_create_index_nulls_ordering() {
+        let translator = PostgreSQLTranslator::new();
+
+        let cases = [
+            ("CREATE INDEX i ON t (a)", Some(ast::NullsOrder::Last)),
+            (
+                "CREATE INDEX i ON t (a NULLS FIRST)",
+                Some(ast::NullsOrder::First),
+            ),
+            (
+                "CREATE INDEX i ON t (a NULLS LAST)",
+                Some(ast::NullsOrder::Last),
+            ),
+            ("CREATE INDEX i ON t (a ASC)", Some(ast::NullsOrder::Last)),
+            (
+                "CREATE INDEX i ON t (a ASC NULLS FIRST)",
+                Some(ast::NullsOrder::First),
+            ),
+            (
+                "CREATE INDEX i ON t (a ASC NULLS LAST)",
+                Some(ast::NullsOrder::Last),
+            ),
+            ("CREATE INDEX i ON t (a DESC)", Some(ast::NullsOrder::First)),
+            (
+                "CREATE INDEX i ON t (a DESC NULLS FIRST)",
+                Some(ast::NullsOrder::First),
+            ),
+            (
+                "CREATE INDEX i ON t (a DESC NULLS LAST)",
+                Some(ast::NullsOrder::Last),
+            ),
+        ];
+
+        for (sql, expected_nulls) in cases {
+            let parsed = crate::parse(sql).unwrap();
+            let translated = translator.translate(&parsed).unwrap();
+            let ast::Stmt::CreateIndex { columns, .. } = translated else {
+                panic!("expected CREATE INDEX statement for {sql}");
+            };
+            assert_eq!(columns.len(), 1, "for {sql}");
+            assert_eq!(columns[0].nulls, expected_nulls, "for {sql}");
         }
     }
 
@@ -14576,7 +14797,7 @@ mod tests {
     #[test]
     fn fail_closed_column_type_modifiers() {
         assert_not_supported("CREATE TABLE t (a timestamp(3))", "a type modifier");
-        assert_not_supported("CREATE TABLE t (a time(0))", "type \"time\"");
+        assert_not_supported("CREATE TABLE t (a time(0))", "a type modifier");
         assert_not_supported("CREATE TABLE t (a bit(8))", "a type modifier");
         assert_not_supported(
             "ALTER TABLE t ADD COLUMN a timestamptz(0)",
@@ -14586,7 +14807,6 @@ mod tests {
             "CREATE TABLE t (a mytype('x'))",
             "non-integer type modifier",
         );
-        assert_not_supported("CREATE TABLE t (a char(2))", "a type modifier on bpchar");
         assert_translates("CREATE TABLE t (a varchar(3), b numeric(10, 2), c text, d int[])");
     }
 
@@ -15323,13 +15543,12 @@ mod tests {
 
     #[test]
     fn fail_closed_cast_type_modifiers() {
-        assert_not_supported("SELECT '1.239'::numeric(5, 2)", "a type modifier in a cast");
-        assert_not_supported(
-            "SELECT CAST('abcdef' AS varchar(3))",
-            "a type modifier in a cast",
-        );
         assert_not_supported("SELECT now()::timestamp(0)", "a type modifier in a cast");
+        assert_not_supported("SELECT 'a'::varchar(3)[]", "a type modifier in a cast");
         assert_translates("SELECT '1.5'::numeric, 'a'::varchar, 1::int[]");
+        assert_translates(
+            "SELECT '1.239'::numeric(5, 2), CAST('abcdef' AS varchar(3)), 'a'::char(3)",
+        );
     }
 
     #[test]

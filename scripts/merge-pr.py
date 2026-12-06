@@ -340,23 +340,35 @@ def merge_pr(pr_number, use_api=True):
 
 
 def remove_pr_template(body, template_path=".github/pull_request_template.md"):
-    """Remove the first unchanged copy of the PR template from the PR body."""
-    # The template is one HTML comment, and GitHub does not show it. To find all the HTML
-    # comments, a full Markdown parser is necessary. A pattern that is not exact can remove
-    # text that GitHub shows, for example text in code. Thus only the template is removed.
+    """Remove the unchanged parts of the PR template from the PR body."""
+    # The template is one HTML comment, which GitHub does not show, and then the section
+    # headings. To find all the HTML comments, a full Markdown parser is necessary. A pattern
+    # that is not exact can remove text that GitHub shows, for example text in code. Thus
+    # only text that is the same as the template is removed.
     try:
         with open(template_path, encoding="utf-8") as f:
             template = f.read().replace("\r\n", "\n").replace("\r", "\n").strip()
     except FileNotFoundError:
         return body
-    if not template:
+    # An author who writes nothing leaves the full template, with the empty sections.
+    body = remove_first_copy(body, template)
+    # An author who fills in the sections leaves only the comment.
+    comment_end = template.find("-->")
+    if template.startswith("<!--") and comment_end != -1:
+        body = remove_first_copy(body, template[: comment_end + len("-->")])
+    return body
+
+
+def remove_first_copy(body, text):
+    """Remove the first copy of the lines of `text` from the PR body."""
+    if not text:
         return body
     # Some editors remove the spaces at the end of a line, so the comparison ignores them.
-    template_lines = [line.rstrip() for line in template.split("\n")]
+    text_lines = [line.rstrip() for line in text.split("\n")]
     body_lines = body.split("\n")
-    for start in range(len(body_lines) - len(template_lines) + 1):
-        end = start + len(template_lines)
-        if [line.rstrip() for line in body_lines[start:end]] == template_lines:
+    for start in range(len(body_lines) - len(text_lines) + 1):
+        end = start + len(text_lines)
+        if [line.rstrip() for line in body_lines[start:end]] == text_lines:
             return "\n".join(body_lines[:start] + body_lines[end:])
     return body
 

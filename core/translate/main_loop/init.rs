@@ -1,6 +1,7 @@
 use super::*;
 use crate::alloc::TursoIteratorExt;
 use crate::function::AggFunc;
+use crate::schema::ident::Ident;
 use crate::translate::expr_context::ExprContext;
 
 pub fn init_distinct(
@@ -62,7 +63,7 @@ impl InitLoop {
                 program,
                 t_ctx.resolver.schema(),
                 changed_table.namespace.database_id,
-                Some(changed_table.table.get_name()),
+                Some(&changed_table.table.legacy_name()),
             )?;
             if let Some((cdc_cursor_id, _)) = prepared {
                 t_ctx.cdc_cursor_id = Some(cdc_cursor_id);
@@ -210,16 +211,14 @@ impl InitLoop {
                             t_ctx
                                 .resolver
                                 .with_schema(table.namespace.database_id, |s| {
-                                    s.get_indices(table.namespace.id, table.table.get_name())
+                                    s.get_indices(table.namespace.id, table.table.name())
                                         .cloned()
                                         .collect()
                                 });
                         for index in &indices {
-                            if table
-                                .op
-                                .index()
-                                .is_some_and(|table_index| table_index.name == index.name)
-                            {
+                            if table.op.index().is_some_and(|table_index| {
+                                table_index.name.eq_ignore_ascii_case(index.name.as_str())
+                            }) {
                                 continue;
                             }
                             let cursor_id = program.alloc_cursor_index(
@@ -330,19 +329,14 @@ impl InitLoop {
                                     t_ctx
                                         .resolver
                                         .with_schema(table.namespace.database_id, |s| {
-                                            s.get_indices(
-                                                table.namespace.id,
-                                                table.table.get_name(),
-                                            )
-                                            .cloned()
-                                            .collect()
+                                            s.get_indices(table.namespace.id, table.table.name())
+                                                .cloned()
+                                                .collect()
                                         });
                                 for index in &indices {
-                                    if table
-                                        .op
-                                        .index()
-                                        .is_some_and(|table_index| table_index.name == index.name)
-                                    {
+                                    if table.op.index().is_some_and(|table_index| {
+                                        table_index.name.eq_ignore_ascii_case(index.name.as_str())
+                                    }) {
                                         continue;
                                     }
                                     let cursor_id = program.alloc_cursor_index(
@@ -439,16 +433,14 @@ impl InitLoop {
                             t_ctx
                                 .resolver
                                 .with_schema(table.namespace.database_id, |s| {
-                                    s.get_indices(table.namespace.id, table.table.get_name())
+                                    s.get_indices(table.namespace.id, table.table.name())
                                         .cloned()
                                         .collect()
                                 });
                         for index in &indices {
-                            if table
-                                .op
-                                .index()
-                                .is_some_and(|table_index| table_index.name == index.name)
-                            {
+                            if table.op.index().is_some_and(|table_index| {
+                                table_index.name.eq_ignore_ascii_case(index.name.as_str())
+                            }) {
                                 continue;
                             }
                             let cursor_id = program.alloc_cursor_index(
@@ -611,17 +603,22 @@ fn right_join_metadata(
     };
     let key_len = key_columns.len();
     let matched_rows_index = Arc::new(Index {
-        name: format!("right_join_matches_{}", usize::from(table.internal_id)),
-        table_name: table.table.get_name().to_string(),
+        name: Ident::new(format!(
+            "right_join_matches_{}",
+            usize::from(table.internal_id)
+        )),
+        table_name: table.table.legacy_name(),
         root_page: 0,
         columns: key_columns,
         unique: true,
         ephemeral: true,
         has_rowid: false,
         where_clause: None,
+        prefilter: None,
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        bound: None,
     });
     Ok(RightJoinMetadata {
         matched_rows_cursor_id: program.alloc_cursor_id(CursorType::BTreeIndex(matched_rows_index)),

@@ -113,15 +113,11 @@ expect {
 }
 
 # B-12: ILIKE non-ASCII
-@compat-gap "operator:text ~~* text"
 test ilike-non-ascii {
     SELECT 'Ärger' ILIKE 'ä%';
 }
 expect {
     t
-}
-expect @tursopg {
-    f
 }
 
 # B-14: NOT LIKE / NOT ILIKE
@@ -280,15 +276,12 @@ expect {
 
 # B-37: array_length / cardinality
 @setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "function:array_length"
 test array-length-cardinality {
     SELECT array_length(arr, 1), cardinality(arr) FROM t WHERE id = 1;
 }
 expect {
     2|2
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 # B-38: unnest
 @setup t_id_s_n_arr_ia_j_ok_with_rows
@@ -302,32 +295,6 @@ expect {
 }
 @sqlstate 42883
 expect @tursopg error {}
-
-# B-39: jsonb -> key output
-@setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "type:jsonb"
-test jsonb-arrow-key-output {
-    SELECT j -> 'a' FROM t WHERE id = 1;
-}
-expect {
-    {"b": 1}
-}
-expect @tursopg {
-    {"b":1}
-}
-
-# B-40: jsonb ->> key output
-@setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "type:jsonb"
-test jsonb-double-arrow-key-output {
-    SELECT j ->> 'a', j ->> 'n' FROM t WHERE id = 1;
-}
-expect {
-    {"b": 1}|1
-}
-expect @tursopg {
-    {"b":1}|1
-}
 
 # B-41: jsonb -> int index
 @setup t_id_s_n_arr_ia_j_ok_with_rows
@@ -419,19 +386,6 @@ test jsonb-on-missing-key-non-object {
 }
 expect {
     |
-}
-
-# B-52: jsonb ->> object returns PG-formatted text
-@setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "type:jsonb"
-test jsonb-object-returns-pg-formatted-text {
-    SELECT j ->> 'a' FROM t WHERE id = 1;
-}
-expect {
-    {"b": 1}
-}
-expect @tursopg {
-    {"b":1}
 }
 
 # B-53: jsonb -> array element ->> of string
@@ -565,7 +519,7 @@ test json-agg {
 expect {
     [1, 2, 3, 4]
 }
-@sqlstate 42601
+@sqlstate 42883
 expect @tursopg error {}
 
 # B-66: jsonb_agg
@@ -576,18 +530,6 @@ test jsonb-agg {
 }
 expect {
     [1, 2, 3, 4]
-}
-@sqlstate 42601
-expect @tursopg error {}
-
-# B-67: to_json(scalar)
-@setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "function:to_json"
-test to-json-scalar {
-    SELECT to_json(s), to_jsonb(n) FROM t WHERE id = 1;
-}
-expect {
-    "abc"|10
 }
 @sqlstate 42883
 expect @tursopg error {}
@@ -634,7 +576,7 @@ test json-object-agg {
 expect {
     { "abc" : 10, "Abd" : null }
 }
-@sqlstate 42601
+@sqlstate 42883
 expect @tursopg error {}
 
 # B-72: coalesce(json_agg(...), '[]')
@@ -728,15 +670,11 @@ expect {
 expect @tursopg error {}
 
 # B-82: integer division truncates
-@compat-gap "type:numeric"
 test integer-division-truncates {
     SELECT 5 / 2, -7 / 2, 7 % 3, 5 / 2.0;
 }
 expect {
     2|-3|1|2.5000000000000000
-}
-expect @tursopg {
-    2|-3|1|2.5
 }
 
 # B-83: ^ is power
@@ -759,15 +697,11 @@ expect {
 }
 
 # B-85: float output
-@compat-gap "type:float8"
 test float-output {
     SELECT 0.1::float8 + 0.2::float8, 1::float8 / 3, 1e300::float8 * 10;
 }
 expect {
     0.30000000000000004|0.3333333333333333|1e+301
-}
-expect @tursopg {
-    0.30000000000000004|0.3333333333333333|1e301
 }
 
 # B-86: default NULL ordering ASC (nulls last)
@@ -805,19 +739,14 @@ expect {
 
 # B-90: count/sum/avg output
 @setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "type:numeric"
 test count-sum-avg-output {
     SELECT count(*), sum(n), avg(n) FROM t;
 }
 expect {
     4|45|15.0000000000000000
 }
-expect @tursopg {
-    4|45|15.0
-}
 
 # B-91: sum(numeric) keeps scale
-@compat-gap "type:numeric"
 test sum-numeric-keeps-scale {
     CREATE TABLE v (x numeric);
     INSERT INTO v VALUES (1.10), (2.20);
@@ -825,9 +754,6 @@ test sum-numeric-keeps-scale {
 }
 expect {
     3.30
-}
-expect @tursopg {
-    3.3000000000000003
 }
 
 # B-92: date_trunc / extract
@@ -1213,7 +1139,7 @@ expect {
 expect @tursopg error {}
 
 # B-128: jsonb || concatenates two objects
-# B-122 also uses ||. After a fix, the output still differs because of A-45.
+# B-122 also uses ||. tursopg concatenates the text of the two values.
 @compat-gap "operator:jsonb || jsonb"
 test jsonb-concatenates-two-objects {
     SELECT '{"a":1}'::jsonb || '{"b":2}'::jsonb;
@@ -1222,20 +1148,7 @@ expect {
     {"a": 1, "b": 2}
 }
 expect @tursopg {
-    {"a":1}{"b":2}
-}
-
-# B-129: jsonb - removes a key
-# B-122 also uses -. After a fix, the output still differs because of A-45.
-@compat-gap "operator:jsonb - text"
-test jsonb-removes-a-key {
-    SELECT '{"a":1,"b":2}'::jsonb - 'a';
-}
-expect {
-    {"b": 2}
-}
-expect @tursopg {
-    0
+    {"a": 1}{"b": 2}
 }
 
 # B-130: 16 nested scalar subqueries

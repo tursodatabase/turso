@@ -3,20 +3,15 @@
 
 use super::{SchemaBuilder, Table};
 use crate::pragma::PragmaVirtualTable;
-use crate::sync::Arc;
+use crate::sync::{Arc, OnceLock};
 use crate::vtab::{VirtualTable, VirtualTableType};
 use turso_ext::VTabKind;
 
 /// Starts the schema of a database: the built-in catalog tables and, if
-/// `enable_custom_types`, the built-in types. A dialect adds its own tables
+/// `enable_custom_types`, the catalog of types. A dialect adds its own tables
 /// and types to the builder.
 pub fn schema_builder(enable_custom_types: bool) -> crate::Result<SchemaBuilder> {
-    let mut builder = SchemaBuilder::new()?.custom_types(enable_custom_types);
-    if enable_custom_types {
-        for ty in crate::types::builtin_types() {
-            builder = builder.builtin_type(ty.as_ref())?;
-        }
-    }
+    let builder = SchemaBuilder::new()?.custom_types(enable_custom_types);
     builtin_catalog(builder, enable_custom_types)
 }
 
@@ -29,11 +24,8 @@ fn builtin_catalog(
     mut builder: SchemaBuilder,
     enable_custom_types: bool,
 ) -> crate::Result<SchemaBuilder> {
-    for vtab in pragma_vtabs()? {
-        builder = builder.table(
-            vtab.name.to_owned(),
-            Arc::new(Table::Virtual(Arc::new((*vtab).clone()))),
-        );
+    for (name, table) in pragma_tables()? {
+        builder = builder.table(name.clone(), Arc::clone(table));
     }
 
     #[cfg(feature = "json")]
@@ -54,22 +46,36 @@ fn builtin_catalog(
     Ok(builder)
 }
 
-/// Build a `VirtualTable` for each PRAGMA table-valued function.
-fn pragma_vtabs() -> crate::Result<Vec<Arc<VirtualTable>>> {
-    PragmaVirtualTable::functions()
+/// The `pragma_*` virtual tables, by name. They hold no state of a database,
+/// so every schema shares them. A schema change that alters a shared table
+/// copies it first, with `Arc::make_mut`.
+fn pragma_tables() -> crate::Result<&'static [(String, Arc<Table>)]> {
+    // Built once per process: building them parses the column definitions
+    // of every PRAGMA, which was most of the time of opening an empty
+    // in-memory database.
+    static TABLES: OnceLock<Vec<(String, Arc<Table>)>> = OnceLock::new();
+    if let Some(tables) = TABLES.get() {
+        return Ok(tables);
+    }
+    let tables = PragmaVirtualTable::functions()
         .into_iter()
         .map(|(tab, columns)| {
-            Ok(Arc::new(VirtualTable {
+            let vtab = VirtualTable {
                 name: format!("pragma_{}", tab.pragma_name),
                 columns: VirtualTable::columns_from_definitions(&columns)?,
+                strict: false,
                 kind: VTabKind::TableValuedFunction,
                 vtab_type: VirtualTableType::Pragma(tab),
                 vtab_id: 0,
                 is_droppable: false,
                 innocuous: true,
-            }))
+            };
+            Ok((vtab.name.clone(), Arc::new(Table::Virtual(Arc::new(vtab)))))
         })
-        .collect()
+        .collect::<crate::Result<Vec<_>>>()?;
+    // `OnceLock` rather than `LazyLock`, so a failed build returns its error.
+    // Threads that race here build the same tables; the first one wins.
+    Ok(TABLES.get_or_init(|| tables))
 }
 
 #[cfg(test)]

@@ -204,3 +204,16 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {}
+
+@compat-gap "syntax:create table as with custom type"
+test ctas-name-column {
+    CREATE TABLE t (n name);
+    INSERT INTO t VALUES ('abc');
+    CREATE TABLE c AS SELECT n FROM t;
+    SELECT n[0] FROM c;
+}
+expect {
+    a
+}
+@sqlstate 0A000
+expect @tursopg error {}

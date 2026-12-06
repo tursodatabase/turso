@@ -599,10 +599,12 @@ fn constraint_details_show_custom_type_values_as_the_user_wrote_them() {
         "INSERT INTO t_j VALUES ('{\"a\":1}')",
         "CREATE TABLE t_u (k INT PRIMARY KEY, id uuid UNIQUE)",
         "INSERT INTO t_u VALUES (1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'), (2, 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
-        // A column named `value` must not stand in for the value DECODE reads.
+        // A column named `value` is not the `value` of a type.
         "CREATE TABLE t_ck (value INT, id uuid, n INT CHECK (n > 0))",
         "CREATE TABLE t_nn (id uuid, n INT NOT NULL, b uuid NOT NULL)",
         "CREATE TABLE t_arr (a INT[] UNIQUE, ids uuid[], n INT CHECK (n > 0))",
+        "CREATE TABLE t_bool (b boolean UNIQUE, bs boolean[], n INT CHECK (n > 0))",
+        "INSERT INTO t_bool VALUES (true, NULL, 1)",
         "INSERT INTO t_arr VALUES ('{1,2}', NULL, 1)",
     ] {
         conn.execute(sql).unwrap();
@@ -614,7 +616,7 @@ fn constraint_details_show_custom_type_values_as_the_user_wrote_them() {
         ),
         (
             "INSERT INTO t_j VALUES ('{\"a\":1}')",
-            "Key (j)=({\"a\":1}) already exists.",
+            "Key (j)=({\"a\": 1}) already exists.",
         ),
         (
             "UPDATE t_u SET id = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHERE k = 2",
@@ -637,6 +639,14 @@ fn constraint_details_show_custom_type_values_as_the_user_wrote_them() {
         (
             "INSERT INTO t_nn VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1, NULL)",
             "Failing row contains (a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11, 1, null).",
+        ),
+        (
+            "INSERT INTO t_bool VALUES (true, NULL, 1)",
+            "Key (b)=(t) already exists.",
+        ),
+        (
+            "INSERT INTO t_bool VALUES (false, '{t,f}', 0)",
+            "Failing row contains (f, {t,f}, 0).",
         ),
         (
             "INSERT INTO t_arr VALUES ('{1,2}', NULL, 1)",
@@ -840,6 +850,40 @@ fn syntax_error_aborts_transaction() {
     conn.execute("ROLLBACK").unwrap();
     let mut stmt = conn.prepare("SELECT COUNT(*) FROM t").unwrap();
     assert_eq!(stmt.run_collect_rows().unwrap()[0][0], Value::from_i64(0));
+}
+
+#[test]
+fn execute_in_an_aborted_transaction_fails_with_25p02() {
+    let (_io, conn) = pg_connection();
+    conn.execute("BEGIN").unwrap();
+    assert!(conn.prepare("SELCT 1").is_err());
+    let e = exec_err(&conn, "EXECUTE nothing");
+    assert_eq!(e.sqlstate, "25P02");
+    conn.execute("ROLLBACK").unwrap();
+}
+
+#[test]
+fn execute_reports_the_command_tag_of_the_prepared_statement() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t (id INT)").unwrap();
+    conn.execute("PREPARE ins AS INSERT INTO t VALUES (1)")
+        .unwrap();
+    let stmt = conn.prepare("EXECUTE ins").unwrap();
+    assert_eq!(
+        stmt.executed_command_tag(),
+        Some(turso_pg_parser::cmdtag::CommandTag::Insert)
+    );
+}
+
+#[test]
+fn prepare_of_a_write_in_a_read_only_transaction_fails_at_execute() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t (id INT)").unwrap();
+    conn.execute("BEGIN READ ONLY").unwrap();
+    conn.execute("PREPARE p AS INSERT INTO t VALUES (1)")
+        .unwrap();
+    assert!(conn.prepare("EXECUTE p").is_err());
+    conn.execute("ROLLBACK").unwrap();
 }
 
 #[test]
@@ -1076,7 +1120,7 @@ fn copy_text_encoding_returns_one_record_per_row() {
     let encoder = turso_pg::CopyTextEncoder::new(&stmt);
     let expected = [
         "t\t-17\t1.25\t\\\\N\\t\\n\\r\\b\\f\\vé\t{2,7}\t2026-10-31 12:34:56+00\t2026-10-31 12:34:56\t\\\\x00ff\n",
-        "f\t0\t1e100\t\t{}\t\\N\t\\N\t\\N\n",
+        "f\t0\t1e+100\t\t{}\t\\N\t\\N\t\\N\n",
         "\\N\t\\N\t-1e-100\t\\N\t\\N\t\\N\t\\N\t\\N\n",
     ];
     let mut rows = 0;

@@ -82,7 +82,13 @@ fn test_database_rename_registry_stale() {
 }
 
 fn open_plain_file(path: &std::path::Path) -> turso_core::Result<Arc<Database>> {
-    let io: Arc<dyn turso_core::IO + Send> = Arc::new(turso_core::PlatformIO::new().unwrap());
+    open_plain_file_with_io(Arc::new(turso_core::PlatformIO::new().unwrap()), path)
+}
+
+fn open_plain_file_with_io(
+    io: Arc<dyn turso_core::IO>,
+    path: &std::path::Path,
+) -> turso_core::Result<Arc<Database>> {
     Database::open_file_with_flags(
         io,
         path.to_str().unwrap(),
@@ -107,7 +113,14 @@ fn assert_sqlite_says_not_a_database(path: &std::path::Path) {
 }
 
 fn assert_turso_says_not_a_database(path: &std::path::Path) {
-    match open_plain_file(path) {
+    assert_turso_says_not_a_database_with_io(
+        Arc::new(turso_core::PlatformIO::new().unwrap()),
+        path,
+    );
+}
+
+fn assert_turso_says_not_a_database_with_io(io: Arc<dyn turso_core::IO>, path: &std::path::Path) {
+    match open_plain_file_with_io(io, path) {
         Err(turso_core::LimboError::NotADB) => {}
         Err(other) => panic!("expected NotADB for {}, got {other:?}", path.display()),
         Ok(_) => panic!(
@@ -152,6 +165,28 @@ fn test_open_short_file_reports_not_a_database() {
     std::fs::write(&truncated, bytes).unwrap();
     assert_sqlite_says_not_a_database(&truncated);
     assert_turso_says_not_a_database(&truncated);
+}
+
+/// The same short files must give "file is not a database" when the I/O back
+/// end completes the header read after `pread` returns, as io_uring does.
+/// `QueuedIo` completes each read only when the caller waits for it.
+#[test]
+fn test_open_short_file_reports_not_a_database_when_the_read_completes_later() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+
+    let garbage = tmp_dir.path().join("short-garbage.db");
+    std::fs::write(&garbage, vec![0x42u8; 100]).unwrap();
+
+    let magic_only = tmp_dir.path().join("short-magic.db");
+    std::fs::write(&magic_only, b"SQLite format 3\0").unwrap();
+
+    for path in [&garbage, &magic_only] {
+        assert_sqlite_says_not_a_database(path);
+        let io = Arc::new(crate::queued_io::QueuedIo::new_with_io(Arc::new(
+            turso_core::PlatformIO::new().unwrap(),
+        )));
+        assert_turso_says_not_a_database_with_io(io, path);
+    }
 }
 
 /// Turso has no fts5 module. Opening a file that has an fts5 table must fail:
@@ -233,44 +268,493 @@ fn test_open_refuses_file_with_postgres_table() {
     assert_that!(msg).contains("malformed database schema");
 }
 
-/// Earlier Turso versions accepted built-in function calls with an argument
-/// count the function does not take, such as `lpad` with 4 arguments, in
-/// generated columns and expression indexes. A database with such a schema must
-/// still open; only statements that evaluate the call fail.
+/// A file whose schema stores a generated column that CREATE TABLE refuses,
+/// written by SQLite with writable_schema. SQLite refuses the schema, so
+/// Turso must not compute the column.
 #[test]
-fn test_open_file_with_wrong_argument_count_in_schema() {
+fn test_stored_generated_column_with_random_is_refused() {
     let tmp_dir = tempfile::TempDir::new().unwrap();
-    let path = tmp_dir.path().join("wrong_arg_count.db");
+    let path = tmp_dir.path().join("gencol_random.db");
     let sqlite = rusqlite::Connection::open(&path).unwrap();
     sqlite
         .execute_batch(
-            "CREATE TABLE g(a, b AS (upper(a)));
-             CREATE TABLE i(a);
-             CREATE INDEX ia ON i(upper(a));
-             INSERT INTO g(a) VALUES ('x');
-             INSERT INTO i VALUES ('y');
+            "CREATE TABLE t(a INT, c AS (a+1));
              PRAGMA writable_schema = ON;
-             UPDATE sqlite_schema SET sql = 'CREATE TABLE g(a, b AS (lpad(a, 3, ''x'', ''y'')))'
-              WHERE name = 'g';
-             UPDATE sqlite_schema SET sql = 'CREATE INDEX ia ON i(lpad(a, 3, ''x'', ''y''))'
-              WHERE name = 'ia';",
+             UPDATE sqlite_schema SET sql = 'CREATE TABLE t(a INT, c AS (random()))'
+              WHERE name = 't';",
+        )
+        .unwrap();
+    drop(sqlite);
+
+    let err = match open_plain_file(&path) {
+        Err(err) => err,
+        Ok(db) => {
+            let conn = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            conn.execute("INSERT INTO t(a) VALUES (1)")
+                .and_then(|_| conn.execute("SELECT a FROM t"))
+                .expect_err("expected the stored generated column to be refused")
+        }
+    };
+    assert_that!(err.to_string())
+        .contains("non-deterministic functions prohibited in generated columns");
+}
+
+/// A file whose schema stores a generated column that names a column with a
+/// table qualifier, written by SQLite with writable_schema. The qualifier
+/// must not be ignored: the schema is refused, as CREATE TABLE refuses it.
+#[test]
+fn test_stored_generated_column_with_qualified_name_is_refused() {
+    // As in SQLite, a qualifier that names the table itself is refused as the
+    // "." operator, and any other qualifier names no column.
+    for (qualifier, expected) in [
+        ("x", "no such column: x.a"),
+        ("temp.t", "no such column: temp.t.a"),
+        ("t", "the \".\" operator prohibited in generated columns"),
+        (
+            "main.t",
+            "the \".\" operator prohibited in generated columns",
+        ),
+    ] {
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        let path = tmp_dir.path().join("gencol_qualified.db");
+        let sqlite = rusqlite::Connection::open(&path).unwrap();
+        sqlite
+            .execute_batch(&format!(
+                "CREATE TABLE t(a INT, c AS (a+1));
+                 INSERT INTO t(a) VALUES (5);
+                 PRAGMA writable_schema = ON;
+                 UPDATE sqlite_schema SET sql = 'CREATE TABLE t(a INT, c AS ({qualifier}.a))'
+                  WHERE name = 't';"
+            ))
+            .unwrap();
+        drop(sqlite);
+
+        let err = match open_plain_file(&path) {
+            Err(err) => err,
+            Ok(db) => {
+                let conn = db
+                    .connect(ConnectOpts::new(SessionRole::Superuser))
+                    .unwrap();
+                conn.execute("INSERT INTO t(a) VALUES (1)")
+                    .and_then(|_| conn.execute("SELECT a FROM t"))
+                    .expect_err("expected the stored generated column to be refused")
+            }
+        };
+        assert_that!(err.to_string()).contains(expected);
+    }
+}
+
+/// A file whose schema stores a CHECK constraint with a subquery, written by
+/// SQLite with writable_schema. A write must be refused, not panic.
+#[test]
+fn test_stored_check_with_subquery_is_refused() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("check_subquery.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            "CREATE TABLE t(a INT, CHECK(a > 0));
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET sql = 'CREATE TABLE t(a INT, CHECK(a > (SELECT 0)))'
+              WHERE name = 't';",
+        )
+        .unwrap();
+    drop(sqlite);
+
+    let err = match open_plain_file(&path) {
+        Err(err) => err,
+        Ok(db) => {
+            let conn = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            conn.execute("INSERT INTO t(a) VALUES (1)")
+                .expect_err("expected the stored CHECK constraint to be refused")
+        }
+    };
+    assert_that!(err.to_string()).contains("subqueries prohibited in CHECK constraints");
+}
+
+/// A partial index can name a function that this connection does not have,
+/// for example an application function. As in SQLite, a query that does not
+/// use the index still runs, and a write to the table fails.
+#[test]
+fn test_partial_index_with_unknown_function_allows_reads() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("partial_unknown_fn.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            "CREATE TABLE t(a INT, b INT);
+             INSERT INTO t VALUES (1, 2), (3, 4);
+             CREATE INDEX ti ON t(a) WHERE b > 0;
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET sql = 'CREATE INDEX ti ON t(a) WHERE nosuchfn(b) > 0'
+              WHERE name = 'ti';",
+        )
+        .unwrap();
+    drop(sqlite);
+
+    let db = open_plain_file(&path).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let rows: Vec<(i64, i64)> = conn.exec_rows("SELECT a, b FROM t WHERE a = 1");
+    assert_eq!(rows, vec![(1, 2)]);
+    let err = conn
+        .execute("INSERT INTO t VALUES (5, 6)")
+        .expect_err("expected the unknown function to be refused");
+    assert_that!(err.to_string()).contains("no such function: nosuchfn");
+}
+
+/// Earlier Turso versions accepted a FOREIGN KEY on a column that the table
+/// does not have. A database with such a table must still open. VACUUM, which
+/// creates the tables of the database again, and ALTER TABLE on the table
+/// must still work.
+#[test]
+fn test_file_with_foreign_key_on_unknown_column_opens_vacuums_and_alters() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("fk_unknown_column.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE p(id PRIMARY KEY);
+             CREATE TABLE c(a);
+             INSERT INTO c VALUES (1);
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET sql = 'CREATE TABLE c(a, FOREIGN KEY(zz) REFERENCES p(id))'
+              WHERE name = 'c';",
         )
         .unwrap();
     drop(sqlite);
 
     let db = crate::common::TempDatabase::new_with_existent(&path);
     let conn = db.connect_limbo();
-    let rows: Vec<(i64,)> = conn.exec_rows("SELECT 1");
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT a FROM c");
     assert_eq!(rows, vec![(1,)]);
-    let rows: Vec<(String,)> = conn.exec_rows("SELECT a FROM g");
-    assert_eq!(rows, vec![("x".to_string(),)]);
-    let rows: Vec<(String,)> = conn.exec_rows("SELECT a FROM i");
-    assert_eq!(rows, vec![("y".to_string(),)]);
+    conn.execute("VACUUM").unwrap();
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT a FROM c");
+    assert_eq!(rows, vec![(1,)]);
 
-    for sql in ["SELECT b FROM g", "INSERT INTO i VALUES ('z')"] {
-        let err = conn.execute(sql).unwrap_err();
-        assert_that!(err.to_string()).contains("wrong number of arguments to function lpad()");
+    conn.execute("ALTER TABLE c ADD COLUMN b INTEGER").unwrap();
+    conn.execute("ALTER TABLE c ALTER COLUMN a TO a2 TEXT")
+        .unwrap();
+    conn.execute("INSERT INTO c VALUES ('x', 2)").unwrap();
+    let rows: Vec<(String, i64)> = conn.exec_rows("SELECT a2, b FROM c WHERE b IS NOT NULL");
+    assert_eq!(rows, vec![("x".to_string(), 2)]);
+}
+
+/// The type, name and tbl_name of each row of sqlite_schema, read by SQLite.
+fn sqlite_schema_rows(path: &std::path::Path) -> Vec<(String, String, String)> {
+    let sqlite = rusqlite::Connection::open(path).unwrap();
+    let mut stmt = sqlite
+        .prepare("SELECT type, name, tbl_name FROM sqlite_schema ORDER BY rowid")
+        .unwrap();
+    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn sqlite_integrity_check(path: &std::path::Path) -> String {
+    let sqlite = rusqlite::Connection::open(path).unwrap();
+    sqlite
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap()
+}
+
+/// SQLite keeps the case that CREATE gave a name in the name and tbl_name
+/// columns of sqlite_schema. The tbl_name of a trigger is the table name as
+/// CREATE TRIGGER wrote it. Turso must find these rows when it drops or
+/// renames the objects.
+#[test]
+fn test_drop_and_rename_objects_of_sqlite_file_with_mixed_case_names() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("mixed_case.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            r#"CREATE TABLE "MixedCase"(a UNIQUE, b);
+               CREATE INDEX "MyIdx" ON mixedcase(b);
+               CREATE VIEW "MyView" AS SELECT a FROM "MixedCase";
+               CREATE TRIGGER "MyTrig" AFTER INSERT ON MIXEDCASE BEGIN SELECT 1; END;
+               CREATE TABLE "Other"(x UNIQUE);
+               CREATE TRIGGER "OtherTrig" AFTER INSERT ON OTHER BEGIN SELECT 1; END;
+               CREATE TABLE "Kept"(y);
+               CREATE TRIGGER "KeptTrig" AFTER INSERT ON "Kept" BEGIN SELECT 1; END;"#,
+        )
+        .unwrap();
+    drop(sqlite);
+
+    {
+        let db = crate::common::TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("DROP INDEX myidx").unwrap();
+        conn.execute("DROP VIEW myview").unwrap();
+        conn.execute("DROP TRIGGER mytrig").unwrap();
+        conn.execute("DROP TABLE OTHER").unwrap();
+        conn.execute(r#"ALTER TABLE mixedcase RENAME TO "NewName""#)
+            .unwrap();
+        conn.execute("ALTER TABLE newname ADD COLUMN c").unwrap();
+        conn.execute("DROP TRIGGER KEPTTRIG").unwrap();
+        conn.execute("DROP TABLE kept").unwrap();
     }
+
+    let s = |v: &str| v.to_string();
+    assert_eq!(
+        sqlite_schema_rows(&path),
+        vec![
+            (s("table"), s("NewName"), s("NewName")),
+            (s("index"), s("sqlite_autoindex_NewName_1"), s("NewName")),
+        ]
+    );
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    let columns: i64 = sqlite
+        .query_row(
+            "SELECT count(*) FROM pragma_table_info('NewName')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(columns, 3);
+    assert_eq!(sqlite_integrity_check(&path), "ok");
+}
+
+/// Older Turso versions wrote names in lowercase in the name and tbl_name
+/// columns of sqlite_schema, while the SQL text keeps the case that CREATE
+/// gave the name. Turso must find these rows by the names they have.
+#[test]
+fn test_drop_objects_of_file_with_lowercase_schema_names() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("lowercase_names.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            r#"CREATE TABLE "MixedCase"(a UNIQUE, b);
+               CREATE INDEX "MyIdx" ON "MixedCase"(b);
+               CREATE VIEW "MyView" AS SELECT a FROM "MixedCase";
+               CREATE TRIGGER "MyTrig" AFTER INSERT ON "MixedCase" BEGIN SELECT 1; END;
+               CREATE TABLE "Other"(x);
+               CREATE TRIGGER "OtherTrig" AFTER INSERT ON "Other" BEGIN SELECT 1; END;
+               PRAGMA writable_schema = ON;
+               UPDATE sqlite_schema SET name = lower(name), tbl_name = lower(tbl_name);"#,
+        )
+        .unwrap();
+    drop(sqlite);
+
+    {
+        let db = crate::common::TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("CREATE INDEX NewIdx ON MIXEDCASE(a)").unwrap();
+        conn.execute("DROP INDEX MYIDX").unwrap();
+        conn.execute("DROP VIEW MyView").unwrap();
+        conn.execute("DROP TRIGGER MyTrig").unwrap();
+    }
+
+    let s = |v: &str| v.to_string();
+    assert_eq!(
+        sqlite_schema_rows(&path),
+        vec![
+            (s("table"), s("mixedcase"), s("mixedcase")),
+            (
+                s("index"),
+                s("sqlite_autoindex_mixedcase_1"),
+                s("mixedcase")
+            ),
+            (s("table"), s("other"), s("other")),
+            (s("trigger"), s("othertrig"), s("other")),
+            (s("index"), s("NewIdx"), s("MixedCase")),
+        ]
+    );
+
+    {
+        let db = crate::common::TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("DROP TABLE MixedCase").unwrap();
+        conn.execute("DROP TABLE Other").unwrap();
+    }
+    assert_eq!(sqlite_schema_rows(&path), vec![]);
+    assert_eq!(sqlite_integrity_check(&path), "ok");
+}
+
+/// The text rows of `query`, read by SQLite, with the columns joined by `|`.
+fn sqlite_rows(path: &std::path::Path, query: &str) -> Vec<String> {
+    let sqlite = rusqlite::Connection::open(path).unwrap();
+    let mut stmt = sqlite.prepare(query).unwrap();
+    let columns = stmt.column_count();
+    stmt.query_map([], |row| {
+        let mut values = Vec::new();
+        for column in 0..columns {
+            let value: rusqlite::types::Value = row.get(column)?;
+            values.push(match value {
+                rusqlite::types::Value::Text(text) => text,
+                rusqlite::types::Value::Integer(integer) => integer.to_string(),
+                other => format!("{other:?}"),
+            });
+        }
+        Ok(values.join("|"))
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+/// SQLite keeps the case that CREATE gave a table name in sqlite_sequence.
+/// Turso must find these rows and write the names in the same case, so that
+/// SQLite finds the rows that Turso wrote.
+#[test]
+fn test_sequence_rows_of_sqlite_file_with_mixed_case_names() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("mixed_case_sequence.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            r#"CREATE TABLE "MixedCase"(x INTEGER PRIMARY KEY AUTOINCREMENT, y);
+               INSERT INTO mixedcase(y) VALUES (1), (2), (3);
+               DELETE FROM mixedcase WHERE x = 3;"#,
+        )
+        .unwrap();
+    drop(sqlite);
+
+    {
+        let db = crate::common::TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("INSERT INTO mixedcase(y) VALUES (4)").unwrap();
+        conn.execute(r#"ALTER TABLE mixedcase RENAME TO "NewName""#)
+            .unwrap();
+        conn.execute("INSERT INTO newname(y) VALUES (5)").unwrap();
+        conn.execute(r#"CREATE TABLE "Other"(x INTEGER PRIMARY KEY AUTOINCREMENT, y)"#)
+            .unwrap();
+        conn.execute("INSERT INTO other(y) VALUES (1), (2)")
+            .unwrap();
+        conn.execute("DELETE FROM other").unwrap();
+    }
+
+    assert_eq!(
+        sqlite_rows(&path, "SELECT x FROM newname ORDER BY x"),
+        vec!["1", "2", "4", "5"]
+    );
+    assert_eq!(
+        sqlite_rows(&path, "SELECT name, seq FROM sqlite_sequence ORDER BY name"),
+        vec!["NewName|5", "Other|2"]
+    );
+
+    // SQLite finds the sqlite_sequence row that Turso wrote.
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch("INSERT INTO other(y) VALUES (3)")
+        .unwrap();
+    drop(sqlite);
+    assert_eq!(sqlite_rows(&path, "SELECT x FROM other"), vec!["3"]);
+    assert_eq!(
+        sqlite_rows(&path, "SELECT name, seq FROM sqlite_sequence ORDER BY name"),
+        vec!["NewName|5", "Other|3"]
+    );
+    assert_eq!(sqlite_integrity_check(&path), "ok");
+}
+
+/// Older Turso versions wrote lowercase names in sqlite_sequence, as in
+/// sqlite_schema. Turso must find these rows and must not add a row for the
+/// same table in another case.
+#[test]
+fn test_sequence_rows_of_file_with_lowercase_names() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("lowercase_sequence.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            r#"CREATE TABLE "MixedCase"(x INTEGER PRIMARY KEY AUTOINCREMENT, y);
+               INSERT INTO "MixedCase"(y) VALUES (1), (2), (3);
+               DELETE FROM "MixedCase" WHERE x = 3;
+               PRAGMA writable_schema = ON;
+               UPDATE sqlite_schema SET name = lower(name), tbl_name = lower(tbl_name);
+               UPDATE sqlite_sequence SET name = lower(name);"#,
+        )
+        .unwrap();
+    drop(sqlite);
+
+    {
+        let db = crate::common::TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("INSERT INTO mixedcase(y) VALUES (4)").unwrap();
+    }
+
+    assert_eq!(
+        sqlite_rows(&path, "SELECT x FROM mixedcase ORDER BY x"),
+        vec!["1", "2", "4"]
+    );
+    assert_eq!(
+        sqlite_rows(&path, "SELECT name, seq FROM sqlite_sequence"),
+        vec!["mixedcase|4"]
+    );
+}
+
+/// SQLite keeps the case that CREATE gave the names of tables and indexes in
+/// sqlite_stat1. ANALYZE in Turso must replace these rows and write the names
+/// in the same case.
+#[test]
+fn test_stat_rows_of_sqlite_file_with_mixed_case_names() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("mixed_case_stat.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            r#"CREATE TABLE "MixedCase"(x INTEGER PRIMARY KEY, y);
+               CREATE INDEX "MyIdx" ON mixedcase(y);
+               INSERT INTO mixedcase(y) VALUES (1), (2);
+               ANALYZE;"#,
+        )
+        .unwrap();
+    drop(sqlite);
+
+    {
+        let db = crate::common::TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("INSERT INTO mixedcase(y) VALUES (3)").unwrap();
+        conn.execute("ANALYZE").unwrap();
+    }
+
+    assert_eq!(
+        sqlite_rows(&path, "SELECT tbl, idx, stat FROM sqlite_stat1"),
+        vec!["MixedCase|MyIdx|3 1"]
+    );
+    assert_eq!(sqlite_integrity_check(&path), "ok");
+}
+
+/// Older Turso versions wrote lowercase names in sqlite_stat1, as in
+/// sqlite_schema. ANALYZE replaces these rows and writes the names as the
+/// CREATE statements wrote them.
+#[test]
+fn test_stat_rows_of_file_with_lowercase_names() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("lowercase_stat.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            r#"CREATE TABLE "MixedCase"(x INTEGER PRIMARY KEY, y);
+               CREATE INDEX "MyIdx" ON "MixedCase"(y);
+               INSERT INTO "MixedCase"(y) VALUES (1), (2);
+               ANALYZE;
+               PRAGMA writable_schema = ON;
+               UPDATE sqlite_schema SET name = lower(name), tbl_name = lower(tbl_name);
+               UPDATE sqlite_stat1 SET tbl = lower(tbl), idx = lower(idx);"#,
+        )
+        .unwrap();
+    drop(sqlite);
+
+    {
+        let db = crate::common::TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("INSERT INTO mixedcase(y) VALUES (3)").unwrap();
+        conn.execute("ANALYZE").unwrap();
+    }
+
+    assert_eq!(
+        sqlite_rows(&path, "SELECT tbl, idx, stat FROM sqlite_stat1"),
+        vec!["MixedCase|MyIdx|3 1"]
+    );
 }
 
 /// Regression test: TursoConnection.close() must finalize outstanding statements
@@ -550,6 +1034,14 @@ fn test_errors_on_zero_divisor_dialect() {
 
     struct DivisionRaisesErrorDialect;
     impl Dialect for DivisionRaisesErrorDialect {
+        fn type_of(
+            &self,
+            expr: &turso_core::ast::Expr,
+            typer: &turso_core::dialect::ExprTyper,
+        ) -> turso_core::dialect::ExprType {
+            turso_sqlite::sqlite_type_of(expr, typer)
+        }
+
         fn name(&self) -> &'static str {
             SqliteDialect.name()
         }
@@ -577,6 +1069,9 @@ fn test_errors_on_zero_divisor_dialect() {
 
         fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
             Arc::new(SqliteDialect)
+        }
+        fn checks(&self) -> &dyn turso_core::DialectChecks {
+            &SqliteDialect
         }
         fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
             SqliteDialect.parse(sql)

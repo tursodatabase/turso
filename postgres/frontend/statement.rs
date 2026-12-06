@@ -13,6 +13,7 @@ use turso_core::{
 use crate::error::in_failed_sql_transaction_error;
 use crate::session::DeferredExecution;
 use crate::Result;
+use turso_pg_parser::cmdtag::CommandTag;
 
 /// How a statement interacts with PostgreSQL's aborted-transaction state.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -141,6 +142,7 @@ pub struct Statement {
     rollback: Option<Box<RollbackExecution>>,
     tx_tracking: Option<TxTracking>,
     commit_became_rollback: bool,
+    executed_tag: Option<CommandTag>,
     /// Applied by all run/step methods after the core statement completes. Used
     /// for BEGIN/COMMIT/ROLLBACK, SAVEPOINT, and SET TRANSACTION so that
     /// connection state changes (access mode, savepoint modes) and benign
@@ -164,6 +166,7 @@ impl Statement {
             rollback: None,
             tx_tracking: None,
             commit_became_rollback: false,
+            executed_tag: None,
             post_run: None,
             marks_query_start: false,
         }
@@ -238,6 +241,16 @@ impl Statement {
     /// performed a rollback, and PostgreSQL reports it as ROLLBACK.
     pub fn command_tag_override(&self) -> Option<&'static str> {
         self.commit_became_rollback.then_some("ROLLBACK")
+    }
+
+    pub(crate) fn with_executed_tag(mut self, tag: CommandTag) -> Self {
+        self.executed_tag = Some(tag);
+        self
+    }
+
+    /// The tag of the statement that this one runs for an `EXECUTE`.
+    pub fn executed_command_tag(&self) -> Option<CommandTag> {
+        self.executed_tag
     }
 
     /// Enforce PostgreSQL's aborted-transaction rules before running the
@@ -470,15 +483,23 @@ impl Statement {
     }
 
     pub fn run_ignore_rows(&mut self) -> Result<()> {
-        self.run_with_row_callback(|_| Ok(()))
+        turso_macros::funnel_bypass!(
+            id = "pg-nonblocking-step",
+            reason = "a blocking API for callers outside the nonblocking path",
+            self.run_with_row_callback(|_| Ok(()))
+        )
     }
 
     pub fn run_collect_rows(&mut self) -> Result<Vec<Vec<Value>>> {
         let mut rows = Vec::new();
-        self.run_with_row_callback(|row| {
-            rows.push(row.get_values().cloned().collect());
-            Ok(())
-        })?;
+        turso_macros::funnel_bypass!(
+            id = "pg-nonblocking-step",
+            reason = "a blocking API for callers outside the nonblocking path",
+            self.run_with_row_callback(|row| {
+                rows.push(row.get_values().cloned().collect());
+                Ok(())
+            })
+        )?;
         Ok(rows)
     }
 
@@ -499,10 +520,25 @@ impl Statement {
         }
     }
 
+    // The frontend runs on a path that must yield on I/O, so it runs
+    // statements only through the *_nonblock methods. A blocking run helper
+    // spins the I/O loop inside that path (PR 11194).
+    #[turso_macros::funnel(
+        id = "pg-nonblocking-step",
+        bans = [
+            "$S.run_ignore_rows()",
+            "$S.run_collect_rows()",
+            "$S.run_with_row_callback($$$)",
+            "$S.run_one_step_blocking($$$)",
+        ],
+        scope = ["postgres/frontend/**/*.rs", "postgres/server/**/*.rs"],
+        ignores = ["postgres/**/tests/**"],
+    )]
     pub fn run_ignore_rows_nonblock(&mut self) -> Result<IOResult<()>> {
         self.run_with_row_callback_nonblock(|_| Ok(()))
     }
 
+    #[turso_macros::funnel(id = "pg-nonblocking-step")]
     pub fn run_with_row_callback_nonblock(
         &mut self,
         mut callback: impl FnMut(&Row) -> Result<()>,

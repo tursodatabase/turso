@@ -1,0 +1,242 @@
+//! Deletes, updates and truncates of the parent table, whose child table is
+//! in another schema. The foreign keys here have no `ON DELETE` or
+//! `ON UPDATE` action, or the action `RESTRICT`.
+//!
+//! `TRUNCATE` of the parent and the child in one statement is not here.
+//! tursopg refuses each `TRUNCATE` of several tables. Gap B-100 in
+//! `conformance/pg-sqltests/gaps/operators-functions.sqltest` is the test of
+//! that.
+
+use super::{connect_to_users_and_profiles, connect_with_foreign_keys, rows};
+use crate::common::TempDatabase;
+
+// Not a gap: tursopg gives the PostgreSQL SQLSTATE. It gives the message of
+// SQLite and no DETAIL. PostgreSQL gives the message
+// update or delete on table "users" violates foreign key constraint "profiles_user_id_fkey" on table "profiles"
+// and the DETAIL
+// Key (id)=(1) is still referenced from table "profiles".
+#[turso_macros::test]
+fn delete_of_a_row_that_another_schema_references_fails(db: TempDatabase) {
+    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
+    let conn = connect_to_users_and_profiles(&db);
+
+    // WHEN: user 1 is deleted.
+    let error = conn
+        .execute("DELETE FROM auth.users WHERE id = 1")
+        .unwrap_err();
+
+    // THEN: the delete fails and the user stays. The error does not name the
+    // foreign key, the child table or the key.
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(error.message, "FOREIGN KEY constraint failed");
+    assert_eq!(error.detail, None);
+    assert_eq!(
+        rows(&conn, "SELECT id FROM auth.users ORDER BY id"),
+        "1 ; 2"
+    );
+}
+
+#[turso_macros::test]
+fn delete_of_a_row_that_no_row_references_is_accepted(db: TempDatabase) {
+    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
+    let conn = connect_to_users_and_profiles(&db);
+
+    // WHEN: user 2, who has no profile, is deleted.
+    conn.execute("DELETE FROM auth.users WHERE id = 2").unwrap();
+
+    // THEN: the user is gone.
+    assert_eq!(rows(&conn, "SELECT id FROM auth.users"), "1");
+}
+
+#[turso_macros::test]
+fn delete_of_several_rows_with_one_referenced_row_deletes_none(db: TempDatabase) {
+    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
+    let conn = connect_to_users_and_profiles(&db);
+
+    // WHEN: all users are deleted in one statement.
+    let error = conn.execute("DELETE FROM auth.users").unwrap_err();
+
+    // THEN: the delete fails, and user 2, who has no profile, stays too.
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(
+        rows(&conn, "SELECT id FROM auth.users ORDER BY id"),
+        "1 ; 2"
+    );
+}
+
+#[turso_macros::test]
+fn delete_of_a_public_row_that_a_table_of_a_schema_references_fails(db: TempDatabase) {
+    // GIVEN: an order in `app` that references customer 1 in `public`.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE SCHEMA app;
+         CREATE TABLE customers (id int PRIMARY KEY);
+         CREATE TABLE app.orders (id int PRIMARY KEY, customer_id int REFERENCES public.customers (id));
+         INSERT INTO customers VALUES (1);
+         INSERT INTO app.orders VALUES (100, 1);",
+    )
+    .unwrap();
+
+    // WHEN: customer 1 is deleted.
+    let error = conn
+        .execute("DELETE FROM customers WHERE id = 1")
+        .unwrap_err();
+
+    // THEN: the delete fails and the customer stays.
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(rows(&conn, "SELECT id FROM customers"), "1");
+}
+
+#[turso_macros::test]
+fn delete_of_a_parent_is_accepted_after_truncate_of_the_child_table(db: TempDatabase) {
+    // GIVEN: users 1 and 2 in `auth`, and a `profiles` table in `public`
+    // that was truncated.
+    let conn = connect_to_users_and_profiles(&db);
+    conn.execute("TRUNCATE profiles").unwrap();
+
+    // WHEN: user 1 is deleted.
+    conn.execute("DELETE FROM auth.users WHERE id = 1").unwrap();
+
+    // THEN: the user is gone.
+    assert_eq!(rows(&conn, "SELECT id FROM auth.users"), "2");
+}
+
+// Not a gap: tursopg gives the PostgreSQL SQLSTATE. It gives the message of
+// SQLite and no DETAIL. PostgreSQL gives the message
+// update or delete on table "users" violates foreign key constraint "profiles_user_id_fkey" on table "profiles"
+// and the DETAIL
+// Key (id)=(1) is still referenced from table "profiles".
+#[turso_macros::test]
+fn update_of_a_key_that_another_schema_references_fails(db: TempDatabase) {
+    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
+    let conn = connect_to_users_and_profiles(&db);
+
+    // WHEN: the key of user 1 is changed to 5.
+    let error = conn
+        .execute("UPDATE auth.users SET id = 5 WHERE id = 1")
+        .unwrap_err();
+
+    // THEN: the update fails and the key stays. The error does not name the
+    // foreign key, the child table or the key.
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(error.message, "FOREIGN KEY constraint failed");
+    assert_eq!(error.detail, None);
+    assert_eq!(
+        rows(&conn, "SELECT id FROM auth.users ORDER BY id"),
+        "1 ; 2"
+    );
+}
+
+#[turso_macros::test]
+fn update_of_a_key_that_no_row_references_is_accepted(db: TempDatabase) {
+    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
+    let conn = connect_to_users_and_profiles(&db);
+
+    // WHEN: the key of user 2, who has no profile, is changed to 6.
+    conn.execute("UPDATE auth.users SET id = 6 WHERE id = 2")
+        .unwrap();
+
+    // THEN: the user has the new key.
+    assert_eq!(
+        rows(&conn, "SELECT id FROM auth.users ORDER BY id"),
+        "1 ; 6"
+    );
+}
+
+#[turso_macros::test]
+fn update_that_keeps_the_key_of_a_referenced_row_is_accepted(db: TempDatabase) {
+    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
+    let conn = connect_to_users_and_profiles(&db);
+
+    // WHEN: an update sets all columns of user 1 and gives the key the value
+    // that it has.
+    conn.execute("UPDATE auth.users SET id = 1, email = 'ada@new.example' WHERE id = 1")
+        .unwrap();
+
+    // THEN: the user has the new email, and the profile still references it.
+    assert_eq!(
+        rows(&conn, "SELECT id, email FROM auth.users WHERE id = 1"),
+        "1|ada@new.example"
+    );
+    assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "10|1");
+}
+
+#[turso_macros::test]
+fn upsert_of_a_referenced_row_that_keeps_its_key_is_accepted(db: TempDatabase) {
+    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
+    let conn = connect_to_users_and_profiles(&db);
+
+    // WHEN: user 1 is inserted again, and the conflict updates the email.
+    conn.execute(
+        "INSERT INTO auth.users VALUES (1, 'ada@new.example')
+         ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email",
+    )
+    .unwrap();
+
+    // THEN: the user has the new email, and the profile still references it.
+    assert_eq!(
+        rows(&conn, "SELECT id, email FROM auth.users WHERE id = 1"),
+        "1|ada@new.example"
+    );
+    assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "10|1");
+}
+
+// D-51: delete of a row referenced with ON DELETE RESTRICT
+// tursopg: SQLSTATE 23503 with the message of SQLite and no DETAIL.
+// PostgreSQL: SQLSTATE 23001 with the message
+// update or delete on table "users" violates RESTRICT setting of foreign key constraint "profiles_user_id_fkey" on table "profiles"
+// and the DETAIL
+// Key (id)=(1) is referenced from table "profiles".
+#[turso_macros::test]
+fn gap_d_51_tursopg_returns_wrong_result_delete_of_a_row_referenced_with_on_delete_restrict(
+    db: TempDatabase,
+) {
+    // GIVEN: a profile in `public` that references user 1 in `auth` with
+    // `ON DELETE RESTRICT`.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE SCHEMA auth;
+         CREATE TABLE auth.users (id int PRIMARY KEY);
+         CREATE TABLE profiles (
+             id int PRIMARY KEY,
+             user_id int REFERENCES auth.users (id) ON DELETE RESTRICT
+         );
+         INSERT INTO auth.users VALUES (1);
+         INSERT INTO profiles VALUES (10, 1);",
+    )
+    .unwrap();
+
+    // WHEN: user 1 is deleted.
+    let error = conn
+        .execute("DELETE FROM auth.users WHERE id = 1")
+        .unwrap_err();
+
+    // THEN: the delete fails and the user stays. The SQLSTATE is the one of
+    // a foreign key without an action.
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(rows(&conn, "SELECT id FROM auth.users"), "1");
+}
+
+// D-52: TRUNCATE of a table that a foreign key references
+// tursopg: SQLSTATE 23503 with the message of SQLite.
+// PostgreSQL: SQLSTATE 0A000 with the message
+// cannot truncate a table referenced in a foreign key constraint
+// the DETAIL
+// Table "profiles" references "users".
+// and the HINT
+// Truncate table "profiles" at the same time, or use TRUNCATE ... CASCADE.
+#[turso_macros::test]
+fn gap_d_52_tursopg_returns_wrong_result_truncate_of_a_table_that_another_schema_references(
+    db: TempDatabase,
+) {
+    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
+    let conn = connect_to_users_and_profiles(&db);
+
+    // WHEN: `auth.users` is truncated.
+    let error = conn.execute("TRUNCATE auth.users").unwrap_err();
+
+    // THEN: the truncate fails and the users stay. The SQLSTATE is the one
+    // of a row that is still referenced.
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(rows(&conn, "SELECT count(*) FROM auth.users"), "2");
+}

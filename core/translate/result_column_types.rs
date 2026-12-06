@@ -60,6 +60,7 @@ fn table_column_type(
         declared_name: column.ty_str.clone(),
         array_dimensions: column.array_dimensions(),
         base_type,
+        output: schema.type_output(&column.ty_str, true),
         kind,
     })
 }
@@ -91,6 +92,7 @@ fn expression_type(ty: &ExprType, schema: &Schema) -> Option<ColumnTypeInfo> {
             declared_name: type_def.name.clone(),
             array_dimensions,
             base_type,
+            output: schema.type_output(&type_def.name, true),
             kind,
         });
     }
@@ -108,6 +110,7 @@ fn expression_type(ty: &ExprType, schema: &Schema) -> Option<ColumnTypeInfo> {
         declared_name,
         array_dimensions,
         base_type: None,
+        output: None,
         kind: ColumnTypeKind::Builtin,
     })
 }

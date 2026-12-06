@@ -478,6 +478,124 @@ fn ddl_create_index(bencher: Bencher) {
     );
 }
 
+// --- Expression and partial indexes ----------------------------------------
+//
+// One table with `n` indexes, cycling through expression indexes (some with
+// COLLATE) and partial indexes. Planning and write codegen must test every
+// index against the statement, so cost grows with `n`; the last query matches
+// no index, which is the worst case.
+
+fn expr_index_setup(n: usize) -> (Arc<Database>, Arc<Connection>) {
+    let (db, conn) = open_db();
+    execute(
+        &db,
+        &conn,
+        "CREATE TABLE ex (id INTEGER PRIMARY KEY, c1 TEXT, c2 INTEGER, c3 INTEGER, \
+         c4 INTEGER, c5 TEXT, c6 INTEGER, c7 INTEGER)",
+    );
+    execute(
+        &db,
+        &conn,
+        "CREATE TABLE ex_u (id INTEGER PRIMARY KEY, name TEXT)",
+    );
+    for i in 0..n {
+        // `k` keeps the indexed expressions distinct once the kinds repeat.
+        let k = i / 8;
+        // The text after `ON ex`: the indexed columns, then an optional WHERE.
+        let rest = match i % 8 {
+            0 => "(lower(c1))".to_string(),
+            1 => format!("(c2 + c3 + {k})"),
+            2 => format!("(abs(c4 + {k}))"),
+            3 => format!("(substr(c5, 1, {}))", k + 3),
+            4 => "((c1 || c2) COLLATE NOCASE)".to_string(),
+            5 => "((lower(c1)) COLLATE NOCASE, c2)".to_string(),
+            // Partial indexes.
+            6 => format!("(lower(c1)) WHERE c6 > {k}"),
+            _ => format!("(c6) WHERE c7 IS NOT NULL AND c7 > {k}"),
+        };
+        execute(&db, &conn, &format!("CREATE INDEX ex_i{i} ON ex{rest}"));
+    }
+    (db, conn)
+}
+
+fn bench_prepare_expr_indexes(bencher: Bencher, n: usize, sql: &str) {
+    let (_db, conn) = expr_index_setup(n);
+    let _warmup = conn.prepare(sql).unwrap();
+    bencher.bench_local(|| {
+        black_box(conn.prepare(black_box(sql)).unwrap());
+    });
+}
+
+#[turso_macros::divan_bench_single_call(args = [1, 8, 32])]
+fn expr_index_select_eq(bencher: Bencher, n: usize) {
+    bench_prepare_expr_indexes(bencher, n, "SELECT id, c2 FROM ex WHERE lower(c1) = ?");
+}
+
+#[turso_macros::divan_bench_single_call(args = [1, 8, 32])]
+fn expr_index_range_order_by(bencher: Bencher, n: usize) {
+    bench_prepare_expr_indexes(
+        bencher,
+        n,
+        "SELECT id FROM ex WHERE c2 + c3 > ? ORDER BY c2 + c3 LIMIT 20",
+    );
+}
+
+#[turso_macros::divan_bench_single_call(args = [1, 8, 32])]
+fn expr_index_covering_candidate(bencher: Bencher, n: usize) {
+    bench_prepare_expr_indexes(
+        bencher,
+        n,
+        "SELECT lower(c1), c2 + c3 FROM ex WHERE lower(c1) > ?",
+    );
+}
+
+#[turso_macros::divan_bench_single_call(args = [1, 8, 32])]
+fn expr_index_partial_where_match(bencher: Bencher, n: usize) {
+    bench_prepare_expr_indexes(
+        bencher,
+        n,
+        "SELECT id FROM ex WHERE c6 > 5 AND lower(c1) = ? AND c7 IS NOT NULL AND c7 > 5",
+    );
+}
+
+// The optimizer tests each index expression against the join constraint, so the
+// join needs no data or index on `ex_u`.
+#[turso_macros::divan_bench_single_call(args = [1, 8, 32])]
+fn expr_index_join(bencher: Bencher, n: usize) {
+    bench_prepare_expr_indexes(
+        bencher,
+        n,
+        "SELECT u.id, e.c2 FROM ex_u u JOIN ex e ON lower(e.c1) = u.name WHERE u.id > ?",
+    );
+}
+
+#[turso_macros::divan_bench_single_call(args = [1, 8, 32])]
+fn expr_index_update(bencher: Bencher, n: usize) {
+    bench_prepare_expr_indexes(
+        bencher,
+        n,
+        "UPDATE ex SET c1 = ?, c2 = ?, c6 = ? WHERE lower(c1) = ?",
+    );
+}
+
+#[turso_macros::divan_bench_single_call(args = [1, 8, 32])]
+fn expr_index_insert(bencher: Bencher, n: usize) {
+    bench_prepare_expr_indexes(
+        bencher,
+        n,
+        "INSERT INTO ex (c1, c2, c3, c4, c5, c6, c7) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    );
+}
+
+#[turso_macros::divan_bench_single_call(args = [1, 8, 32])]
+fn expr_index_no_match(bencher: Bencher, n: usize) {
+    bench_prepare_expr_indexes(
+        bencher,
+        n,
+        "SELECT id FROM ex WHERE upper(c1) = ? AND c3 * c4 > ? ORDER BY c5 || c1",
+    );
+}
+
 // --- Established corpora: TPC-H, ClickBench, JOB, TPC-DS -------------------
 //
 // Prepare-only runs over the industry-standard query sets vendored under

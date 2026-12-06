@@ -4,16 +4,14 @@
 use crate::connection::Connection;
 use crate::namespace::NamespaceId;
 use crate::schema::{
-    Schema, Sequence, SequencesByNamespace, StoredView, TURSO_NAMESPACES_TABLE_NAME,
+    Schema, Sequence, SequencesByNamespace, UnbuiltViewsAndIndexes, TURSO_NAMESPACES_TABLE_NAME,
     TURSO_TYPES_TABLE_NAME,
 };
 use crate::statement::StatementOrigin;
 use crate::sync::Arc;
 use crate::types::{IOResult, IOResultOr};
-use crate::util::UnparsedFromSqlIndex;
 use crate::vdbe::Row;
 use crate::{turso_assert, LimboError, Result, Statement};
-use rustc_hash::FxHashMap as HashMap;
 use std::collections::VecDeque;
 
 /// One part of reading a schema from the database file. A step runs
@@ -97,19 +95,11 @@ pub struct SchemaLoad {
     type_sqls: Vec<String>,
 }
 
-struct UnbuiltViewsAndIndexes {
-    from_sql_indexes: crate::alloc::Vec<UnparsedFromSqlIndex>,
-    automatic_indices: HashMap<String, crate::alloc::Vec<(String, i64)>>,
-    dbsp_state_roots: HashMap<String, i64>,
-    dbsp_state_index_roots: HashMap<String, i64>,
-    materialized_view_info: HashMap<String, StoredView>,
-}
-
 impl SchemaLoad {
     pub(crate) fn new(schema: Arc<Schema>) -> Self {
         Self {
             schema,
-            unbuilt: Some(UnbuiltViewsAndIndexes::new()),
+            unbuilt: Some(UnbuiltViewsAndIndexes::default()),
             type_sqls: Vec::new(),
         }
     }
@@ -120,20 +110,6 @@ impl SchemaLoad {
 
     pub fn schema_mut(&mut self) -> Result<&mut Schema> {
         Ok(Schema::try_make_mut(&mut self.schema)?)
-    }
-}
-
-impl UnbuiltViewsAndIndexes {
-    fn new() -> Self {
-        Self {
-            from_sql_indexes:
-                <crate::alloc::Vec<_> as crate::alloc::TursoTryWithCapacityExt>::try_with_capacity_ext(10)
-                    .expect(crate::alloc::ALLOC_ERR_MSG),
-            automatic_indices: HashMap::with_capacity_and_hasher(10, Default::default()),
-            dbsp_state_roots: HashMap::default(),
-            dbsp_state_index_roots: HashMap::default(),
-            materialized_view_info: HashMap::default(),
-        }
     }
 }
 
@@ -338,11 +314,7 @@ impl LoadStep for SchemaRows {
             root_page,
             sql,
             &self.conn.syms.read(),
-            &mut unbuilt.from_sql_indexes,
-            &mut unbuilt.automatic_indices,
-            &mut unbuilt.dbsp_state_roots,
-            &mut unbuilt.dbsp_state_index_roots,
-            &mut unbuilt.materialized_view_info,
+            unbuilt,
             &attached_database_id,
             self.conn.db.dialect().as_ref(),
         )
@@ -650,14 +622,10 @@ impl LoadStep for ViewsAndIndexes {
             .take()
             .expect("views and indexes are built once");
         Schema::try_make_mut(&mut load.schema)?.populate_types_views_then_indices(
-            self.conn.db.dialect().as_ref(),
+            &self.conn.db.dialect(),
             &self.conn.syms.read(),
             &load.type_sqls,
-            unbuilt.materialized_view_info,
-            unbuilt.dbsp_state_roots,
-            unbuilt.dbsp_state_index_roots,
-            unbuilt.from_sql_indexes,
-            unbuilt.automatic_indices,
+            unbuilt,
             self.conn.mv_store().is_some(),
         )?;
         Ok(None)

@@ -40,6 +40,15 @@ impl StatementValues<'_> {
 /// the type check, which needs the converted values. `sources` has the source
 /// of the value of each column of the table, and a column past its end has a
 /// value with no known source type.
+// INSERT, UPDATE, UPSERT and ALTER convert new values only here and in
+// assignment_cast, so the cast, the type check and their order are the same
+// for each statement (PR 12382). Insn::TypeCheck is not banned: the check
+// after ENCODE (BTreeTable::type_check_table_ref) is a different step.
+#[turso_macros::funnel(
+    id = "input-conversion",
+    bans = ["$T::input_type_check_table_ref($$$)", "CastContext::Assignment"],
+    scope = ["core/translate/**/*.rs"],
+)]
 pub(crate) fn emit_input_conversion(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -114,6 +123,13 @@ pub(crate) fn emit_assignment_cast(
 ) -> Result<()> {
     let Some(converted) = assignment_cast(&ast::Expr::register(reg), source, column, resolver)?
     else {
+        crate::translate::expr::emit_output_for_assignment(
+            program,
+            source(),
+            column,
+            reg,
+            resolver,
+        )?;
         return Ok(());
     };
     translate_expr_no_constant_opt(
@@ -127,6 +143,18 @@ pub(crate) fn emit_assignment_cast(
     Ok(())
 }
 
+/// `value`, an element of an array that `column` holds, converted to the type
+/// of its elements as the dialect does a cast on assignment, or None when the
+/// dialect leaves it to the rules of the engine. An element is a text that
+/// nothing has read yet.
+pub(crate) fn element_assignment_cast(
+    value: &ast::Expr,
+    column: &Column,
+    resolver: &Resolver,
+) -> Result<Option<ast::Expr>> {
+    cast_on_assignment(value, &|| CastSource::Untyped, column, resolver)
+}
+
 /// `value` converted to the type of `column` as the dialect does a cast on
 /// assignment, or None when the dialect leaves the value to the rules of the
 /// engine: the type check and the ENCODE of the column.
@@ -136,11 +164,28 @@ pub(crate) fn assignment_cast(
     column: &Column,
     resolver: &Resolver,
 ) -> Result<Option<ast::Expr>> {
-    if column.is_array() || column.ty_str.is_empty() {
+    if column.is_array() {
         return Ok(None);
     }
-    let target =
-        crate::translate::expr::expr_type::type_ref_of_name(&column.ty_str, 0, resolver.schema());
+    cast_on_assignment(value, source, column, resolver)
+}
+
+#[turso_macros::funnel(id = "input-conversion")]
+fn cast_on_assignment(
+    value: &ast::Expr,
+    source: &dyn Fn() -> CastSource,
+    column: &Column,
+    resolver: &Resolver,
+) -> Result<Option<ast::Expr>> {
+    if column.ty_str.is_empty() {
+        return Ok(None);
+    }
+    let target = crate::translate::expr::expr_type::type_ref_of_name(
+        &column.ty_str,
+        0,
+        crate::translate::expr::expr_type::column_modifiers(column),
+        resolver.schema(),
+    );
     let applied =
         resolver
             .catalog

@@ -67,7 +67,7 @@ pub(crate) fn is_default_schema(schema: &str) -> bool {
 /// The schema that a qualifier written in a statement names. PostgreSQL has
 /// no schema called main or temp: those name databases of the engine, and
 /// an object stored under them would be in no schema the catalogs show.
-pub(crate) fn schema_qualifier(schema: &str) -> Result<&str, ParseError> {
+pub fn schema_qualifier(schema: &str) -> Result<&str, ParseError> {
     if schema.eq_ignore_ascii_case("main") || schema.eq_ignore_ascii_case("temp") {
         return Err(ParseError::sqlstate(
             SQLSTATE_INVALID_SCHEMA_NAME,

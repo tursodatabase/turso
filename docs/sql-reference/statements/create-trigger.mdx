@@ -123,6 +123,8 @@ The `RAISE` function is used inside trigger bodies (and other contexts) to inter
 | `RAISE(ROLLBACK, message)` | Aborts the current statement and rolls back the entire transaction. |
 | `RAISE(FAIL, message)` | Aborts the current statement. Changes already made by the statement (previous rows) are preserved, but the current row and subsequent rows are not processed. |
 
+`RAISE(FAIL)` does not keep the changes of a statement that leaves a foreign key violation. As with the `FAIL` [conflict action](/docs/sql-reference/statements/insert#conflict-handling), the statement then fails with `FOREIGN KEY constraint failed` and its changes are undone.
+
 ```sql
 CREATE TRIGGER validate_age
     BEFORE INSERT ON users

@@ -289,7 +289,6 @@ expect {
 }
 # E-23: pg_enum
 @setup type_mood
-@compat-gap "syntax:catalog"
 test pg-enum {
     SELECT enumlabel FROM pg_enum ORDER BY enumsortorder;
 }
@@ -297,8 +296,6 @@ expect {
     happy
     sad
 }
-@sqlstate 42P01
-expect @tursopg error {}
 
 # E-24: enum in pg_type typtype e
 @setup type_mood
@@ -437,6 +434,7 @@ expect {
     items_pkey|p
 }
 expect @tursopg {
+    items_pkey|p
 }
 
 # E-37: cross-schema FK (public -> auth)
@@ -741,15 +739,12 @@ expect error {}
 expect @tursopg error {}
 
 # E-65: ALTER TYPE ADD VALUE
-@compat-gap "syntax:alter-type"
 test alter-type-add-value {
     CREATE TYPE mood AS ENUM ('happy');
     ALTER TYPE mood ADD VALUE 'sad';
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-66: CHECK constraint on smallint column
 test check-constraint-on-smallint-column {
@@ -988,6 +983,24 @@ expect error {}
 expect @tursopg {
 }
 
+# PostgreSQL skips CREATE TABLE IF NOT EXISTS when the table already exists,
+# before it resolves a regclass constant in a column default. tursopg resolves
+# regclass constants before it checks IF NOT EXISTS, so a name with no
+# relation still returns an error.
+@compat-gap "syntax:create-table"
+test create-table-if-not-exists-skips-unknown-regclass-default {
+    CREATE TABLE c (x int);
+    CREATE TABLE IF NOT EXISTS c (x regclass DEFAULT 'nosuch'::regclass);
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+@sqlstate 42P01
+expect @tursopg error {
+    relation "nosuch" does not exist
+}
+
 # E-98: pg_policies
 @setup t_id_s_policy_p
 test pg-policies {
@@ -1194,4 +1207,101 @@ expect {
     1
 }
 @sqlstate 42P01
+expect @tursopg error {}
+
+# DROP TYPE and DROP DOMAIN on an array type never drop its element type.
+# Turso has no array types for user-defined types, so it refuses them.
+@compat-gap "syntax:drop-type"
+test drop-type-on-the-array-of-a-domain {
+    CREATE DOMAIN gap_dn AS int;
+    DROP TYPE gap_dn[];
+}
+@sqlstate 2BP01
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:drop-type"
+test drop-type-if-exists-on-the-array-of-a-domain {
+    CREATE DOMAIN gap_dn AS int;
+    DROP TYPE IF EXISTS gap_dn[][];
+}
+@sqlstate 2BP01
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:drop-type"
+test drop-type-on-the-array-of-an-enum {
+    CREATE TYPE gap_e AS ENUM ('a');
+    DROP TYPE gap_e[3];
+}
+@sqlstate 2BP01
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:drop-type"
+test drop-type-if-exists-on-the-array-of-a-missing-type {
+    DROP TYPE IF EXISTS gap_missing[];
+    SELECT 1;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:drop-domain"
+test drop-domain-on-the-array-of-a-domain {
+    CREATE DOMAIN gap_dn AS int;
+    DROP DOMAIN gap_dn[];
+}
+@sqlstate 42809
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# PostgreSQL refuses a type modifier in DROP TYPE and DROP DOMAIN only after
+# it finds the type, so a missing type is skipped with IF EXISTS. Turso
+# refuses the modifier before it looks the type up.
+@compat-gap "syntax:drop-type"
+test drop-type-with-a-modifier-on-a-domain {
+    CREATE DOMAIN gap_dn AS int;
+    DROP TYPE gap_dn(5);
+}
+@sqlstate 42601
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:drop-type"
+test drop-type-with-a-modifier-on-an-enum {
+    CREATE TYPE gap_e AS ENUM ('a');
+    DROP TYPE gap_e(1);
+}
+@sqlstate 42601
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:drop-type"
+test drop-type-if-exists-with-a-modifier-on-a-missing-type {
+    DROP TYPE IF EXISTS gap_missing(5);
+    SELECT 1;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:drop-domain"
+test drop-domain-with-a-modifier-on-a-domain {
+    CREATE DOMAIN gap_dn AS int;
+    DROP DOMAIN gap_dn(3);
+}
+@sqlstate 42601
+expect error {}
+@sqlstate 0A000
 expect @tursopg error {}

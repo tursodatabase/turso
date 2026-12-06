@@ -89,7 +89,6 @@ expect {
 @sqlstate 42883
 expect @tursopg error {}
 
-@compat-gap "syntax:update"
 @setup todo_schema
 test todos-update-from {
     UPDATE todos t SET priority = 3 FROM todo_tags tt WHERE tt.todo_id = t.id AND tt.tag_id = 3 RETURNING t.id;
@@ -97,10 +96,7 @@ test todos-update-from {
 expect {
     1
 }
-@sqlstate 42P01
-expect @tursopg error {}
 
-@compat-gap "type:timestamptz"
 @setup todo_schema
 test todos-insert-javascript-date-string {
     INSERT INTO todos (user_id, title, due_at) VALUES (1, 'js', 'Sun Mar 01 2026 09:00:00 GMT+0000') RETURNING due_at;
@@ -108,8 +104,6 @@ test todos-insert-javascript-date-string {
 expect {
     2026-03-01 09:00:00+00
 }
-@sqlstate 22007
-expect @tursopg error {}
 
 test todos-overdue-by-due-date {
     CREATE TABLE todos (id serial PRIMARY KEY, title text NOT NULL, completed boolean NOT NULL DEFAULT false, due_date date, created_at timestamptz NOT NULL DEFAULT now());

@@ -254,6 +254,7 @@ pub fn py_turso_sync_new(
         pull_bytes_threshold: sync_config.pull_bytes_threshold,
         pull_parallel_requests: None,
         logical_mvcc_pull: sync_config.logical_mvcc_pull,
+        busy_timeout_ms: None,
     };
     let database =
         TursoDatabaseSync::<Vec<u8>>::new(db_config, sync_config).map_err(turso_error_to_py_err)?;
@@ -391,18 +392,20 @@ impl PyTursoAsyncOperation {
     pub fn take_result(&self, py: Python) -> PyResult<PyTursoAsyncOperationResult> {
         let result = self.operation.take_result();
         match result {
-            Ok(TursoAsyncOperationResult::Changes { changes }) => Ok(PyTursoAsyncOperationResult {
-                kind: PyTursoAsyncOperationResultKind::Changes,
-                changes: Some(pyo3::Py::new(
-                    py,
-                    PyTursoSyncDatabaseChanges {
-                        changes: Some(changes),
-                    },
-                )?),
-                connection: None,
-                stats: None,
-            }),
-            Ok(TursoAsyncOperationResult::Connection { connection }) => {
+            Some(TursoAsyncOperationResult::Changes { changes }) => {
+                Ok(PyTursoAsyncOperationResult {
+                    kind: PyTursoAsyncOperationResultKind::Changes,
+                    changes: Some(pyo3::Py::new(
+                        py,
+                        PyTursoSyncDatabaseChanges {
+                            changes: Some(changes),
+                        },
+                    )?),
+                    connection: None,
+                    stats: None,
+                })
+            }
+            Some(TursoAsyncOperationResult::Connection { connection }) => {
                 Ok(PyTursoAsyncOperationResult {
                     kind: PyTursoAsyncOperationResultKind::Connection,
                     changes: None,
@@ -410,7 +413,7 @@ impl PyTursoAsyncOperation {
                     stats: None,
                 })
             }
-            Ok(TursoAsyncOperationResult::Stats { stats }) => Ok(PyTursoAsyncOperationResult {
+            Some(TursoAsyncOperationResult::Stats { stats }) => Ok(PyTursoAsyncOperationResult {
                 kind: PyTursoAsyncOperationResultKind::Stats,
                 changes: None,
                 connection: None,
@@ -428,8 +431,7 @@ impl PyTursoAsyncOperation {
                     },
                 )?),
             }),
-            // The only possible error is Misuse in case when operation doesn't have any result
-            Err(..) => Ok(PyTursoAsyncOperationResult {
+            None => Ok(PyTursoAsyncOperationResult {
                 kind: PyTursoAsyncOperationResultKind::No,
                 changes: None,
                 connection: None,

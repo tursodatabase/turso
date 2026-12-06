@@ -1,4 +1,5 @@
 use super::*;
+use crate::schema::ident::Ident;
 
 /// Emit the start of the two-level loop for an `IN` search.
 ///
@@ -147,9 +148,9 @@ pub(super) fn open_in_seek_source_cursor(
             let collation = index
                 .as_ref()
                 .and_then(|idx| idx.columns.first())
-                .map_or(CollationSeq::BINARY, |c| c.collation);
+                .map_or(CollationSeq::BINARY, |c| c.collation.clone());
             let ephemeral_index = Arc::new(Index {
-                name: String::new(),
+                name: Ident::new(String::new()),
                 table_name: String::new(),
                 root_page: 0,
                 columns: crate::alloc::try_vec![IndexColumn {
@@ -166,9 +167,11 @@ pub(super) fn open_in_seek_source_cursor(
                 ephemeral: true,
                 has_rowid: false,
                 where_clause: None,
+                prefilter: None,
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             });
             let eph_cursor = program.alloc_cursor_id(CursorType::BTreeIndex(ephemeral_index));
             program.emit_insn(Insn::OpenEphemeral {

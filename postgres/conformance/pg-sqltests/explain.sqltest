@@ -198,6 +198,39 @@ expect {
     1|0|0|SCAN k3 USING COVERING INDEX k3_code
 }
 
+# smallint, integer and bigint are stored as the numbers they are, so an index
+# on such a column is in the order of its values.
+test explain-index-on-integer-column-serves-order-by-and-range {
+    CREATE TABLE n (id int PRIMARY KEY, s smallint NOT NULL, i int NOT NULL, b bigint NOT NULL);
+    CREATE INDEX n_s ON n (s);
+    CREATE INDEX n_i ON n (i);
+    CREATE INDEX n_b ON n (b);
+    EXPLAIN SELECT s FROM n ORDER BY s LIMIT 3;
+    EXPLAIN SELECT i FROM n ORDER BY i DESC LIMIT 3;
+    EXPLAIN SELECT b FROM n ORDER BY b LIMIT 3;
+    EXPLAIN SELECT i FROM n WHERE i > 5;
+}
+expect {
+    1|0|0|SCAN n USING COVERING INDEX n_s
+    1|0|0|SCAN n USING COVERING INDEX n_i
+    1|0|0|SCAN n USING COVERING INDEX n_b
+    1|0|0|SEARCH n USING COVERING INDEX n_i (i>?)
+}
+
+test explain-default-order-by-uses-index-on-nullable-column {
+    CREATE TABLE t (id int PRIMARY KEY, a int);
+    CREATE INDEX t_a ON t (a);
+    EXPLAIN SELECT id, a FROM t ORDER BY a LIMIT 3;
+    EXPLAIN SELECT id, a FROM t ORDER BY a DESC LIMIT 3;
+    EXPLAIN SELECT id, a FROM t ORDER BY a NULLS FIRST LIMIT 3;
+}
+expect {
+    1|0|0|SCAN t USING COVERING INDEX t_a
+    1|0|0|SCAN t USING COVERING INDEX t_a
+    1|0|0|SCAN t
+    12|0|0|USE SORTER FOR ORDER BY
+}
+
 # The parts of a row-level security policy are conditions the optimizer can
 # use, so a role reads its rows through the index on the column the policy
 # compares with the role.

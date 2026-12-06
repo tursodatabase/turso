@@ -221,7 +221,6 @@ fn allocation_site_id(site: AllocationSite) -> u64 {
         },
         AllocationSite::MvStore(site) => match site {
             MvStoreAllocationSite::RootpageMappingInsert => 1,
-            MvStoreAllocationSite::TxInsert => 2,
             MvStoreAllocationSite::FinalizedTxStateInsert => 3,
             MvStoreAllocationSite::TableRowsEntry => 4,
             MvStoreAllocationSite::IndexRowsEntry => 5,

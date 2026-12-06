@@ -276,6 +276,28 @@ expect {
 }
 
 @setup data
+test reads-the-left-table-only-in-a-nested-subquery {
+    SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = (SELECT t1.a)) AS s ORDER BY 1, 2;
+}
+expect {
+    1|10
+    2|20
+    2|30
+    3|40
+}
+
+@setup data
+test reads-the-left-table-only-in-a-subquery-of-a-from-subquery {
+    SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM (SELECT c FROM t2 WHERE t2.a = (SELECT t1.a))) AS s ORDER BY 1, 2;
+}
+expect {
+    1|10
+    2|20
+    2|30
+    3|40
+}
+
+@setup data
 test chain-of-two-laterals {
     SELECT t1.a, x.v, y.w FROM t1, LATERAL (SELECT t1.a * 2 AS v) AS x, LATERAL (SELECT x.v + 1 AS w) AS y ORDER BY 1;
 }

@@ -27,7 +27,8 @@ use turso_parser::parser::Parser;
 use turso_sqlite::SqliteDialect;
 
 use crate::memory::MemorySimIO;
-use crate::oracle::{DifferentialOracle, QueryResult, QueryValue};
+use crate::oracle::{DifferentialOracle, QueryResult, QueryValue, chosen_value_columns};
+use query_result_oracle::diff_result_sets_with_chosen_values;
 use turso_core::SessionRole;
 
 /// Upper bound on candidate executions per shrink, so a pathological
@@ -150,7 +151,21 @@ impl EnginePair {
             (QueryResult::Error(te), _) => Some(Divergence::TursoErr(error_prefix(te))),
             (_, QueryResult::Error(se)) => Some(Divergence::SqliteErr(error_prefix(se))),
             _ => {
-                if query_results_differ(&t, &s) || self.states_differ() {
+                // Compare as the differential oracle does, so that shrinking
+                // does not end at a statement whose engines only keep
+                // different members of a class of equal values.
+                let results_differ = match (&t, &s) {
+                    (QueryResult::Rows(turso_rows), QueryResult::Rows(sqlite_rows)) => {
+                        !diff_result_sets_with_chosen_values(
+                            turso_rows,
+                            sqlite_rows,
+                            &chosen_value_columns(&self.sqlite, sql),
+                        )
+                        .is_empty()
+                    }
+                    _ => query_results_differ(&t, &s),
+                };
+                if results_differ || self.states_differ() {
                     Some(Divergence::ResultMismatch)
                 } else {
                     None
