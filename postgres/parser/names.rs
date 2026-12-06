@@ -16,9 +16,10 @@ pub(crate) fn object_name(
     unqualified_name(&names, allowed_schema)
         .cloned()
         .ok_or_else(|| match names.as_slice() {
-            [schema, _] => ParseError::SchemaQualifiedName {
+            [schema, name] => ParseError::SchemaQualifiedName {
                 kind: kind.to_string(),
                 schema: schema.clone(),
+                name: name.clone(),
             },
             _ => ParseError::not_supported(format!("a schema-qualified {kind} name")),
         })

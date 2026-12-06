@@ -613,7 +613,12 @@ fn translate_statement<'a>(
     }
     let conn_for_names = Arc::clone(&pg_conn.conn);
     let conn_for_functions = Arc::clone(&pg_conn.conn);
+    let conn_for_types = Arc::clone(&pg_conn.conn);
     let translator = PostgreSQLTranslator::new()
+        .with_source_text(&sql)
+        .with_type_resolver(move |schema, name, resolution| {
+            crate::pg_type::resolve_user_type(&conn_for_types, schema, name, resolution)
+        })
         .with_relation_name_check(move |schema, name| {
             schema_has_relation(&conn_for_names, schema, name)
         })
@@ -623,6 +628,7 @@ fn translate_statement<'a>(
     let translated = translator
         .translate_with_prereqs(&parse_result)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;
+    let sql = splice_type_keys(sql, &translator.type_name_splices())?;
     let sql = write_out_renamed_serial_columns(&pg_conn.conn, sql, &translated.serial_sequences)?;
     reject_catalog_dml(translated.cmd.stmt())?;
     reject_catalog_ddl(translated.cmd.stmt())?;
@@ -1930,6 +1936,18 @@ fn is_scalar_function(conn: &Arc<Connection>, name: &str) -> bool {
     }
 }
 
+/// `sql` with the key of each resolved type written in place of its name.
+fn splice_type_keys<'a>(sql: Cow<'a, str>, splices: &[(usize, String)]) -> Result<Cow<'a, str>> {
+    if splices.is_empty() {
+        return Ok(sql);
+    }
+    let mut sql = sql.into_owned();
+    for (location, key) in splices {
+        sql = turso_pg_parser::name_at(&sql, *location, key).map_err(sql_parse_error)?;
+    }
+    Ok(Cow::Owned(sql))
+}
+
 /// `sql`, a CREATE TABLE statement, with each serial column whose sequence
 /// is not named `<table>_<column>_seq` written out with its sequence. The
 /// table is loaded from its stored text, which otherwise implies that name.
@@ -2184,11 +2202,22 @@ fn try_prepare_special(
 fn translation_error(conn: &Arc<Connection>, error: ParseError) -> LimboError {
     match error {
         ParseError::PgQuery(_) | ParseError::Sqlstate { .. } => sql_parse_error(error),
-        ParseError::SchemaQualifiedName { ref schema, .. } => {
-            match check_schema_exists(conn, schema) {
-                Err(missing_schema) => missing_schema,
-                Ok(()) => sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, error.to_string(), None),
+        ParseError::SchemaQualifiedName {
+            ref kind,
+            ref schema,
+            ref name,
+        } => {
+            if let Err(missing_schema) = check_schema_exists(conn, schema) {
+                return missing_schema;
             }
+            if kind == "type" && !type_exists(conn, Some(schema), name) {
+                return sqlstate_error(
+                    SQLSTATE_UNDEFINED_OBJECT,
+                    format!("type \"{schema}.{name}\" does not exist"),
+                    None,
+                );
+            }
+            sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, error.to_string(), None)
         }
         ParseError::UnresolvedFunctionType {
             ref schema,

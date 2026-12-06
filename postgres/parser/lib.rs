@@ -58,7 +58,11 @@ pub enum ParseError {
     /// without a schema. If the schema does not exist, PostgreSQL reports the
     /// missing schema. Only a caller with a connection can find that out.
     #[error("a schema-qualified {kind} name is not supported")]
-    SchemaQualifiedName { kind: String, schema: String },
+    SchemaQualifiedName {
+        kind: String,
+        schema: String,
+        name: String,
+    },
     /// A type of a function's parameter or result that is not built in. It
     /// is a relation or a custom type, which tursopg does not support in a
     /// function, or it does not exist. Only a caller with a connection can
@@ -78,7 +82,7 @@ pub enum ParseError {
 
 impl ParseError {
     /// An error that PostgreSQL reports with SQLSTATE `sqlstate`.
-    pub(crate) fn sqlstate(sqlstate: &'static str, message: impl Into<String>) -> Self {
+    pub fn sqlstate(sqlstate: &'static str, message: impl Into<String>) -> Self {
         Self::Sqlstate {
             sqlstate,
             message: message.into(),

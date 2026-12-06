@@ -3062,7 +3062,7 @@ pub fn translate_create_type(
                 if let Some(holder) = holder {
                     bail_parse_error!(
                         "enum identity {identity} is already the identity of type {}",
-                        holder.stored_name()
+                        holder.display_name()
                     );
                 }
             }
@@ -3693,7 +3693,7 @@ fn find_enum_label_dependent(
             })?;
         }
         if mentions_label {
-            return Ok(Some(format!("domain {}", domain.stored_name())));
+            return Ok(Some(format!("domain {}", domain.display_name())));
         }
     }
     let mut dependent = None;

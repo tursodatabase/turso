@@ -195,13 +195,37 @@ impl ExprType {
 /// as in PostgreSQL.
 impl std::fmt::Display for ExprType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.write_name(f, TypeDef::display_name)
+    }
+}
+
+impl ExprType {
+    /// The name that the schema stores the type under, which a lookup by name finds again.
+    pub(crate) fn stored_name_text(&self) -> String {
+        struct Stored<'a>(&'a ExprType);
+        impl std::fmt::Display for Stored<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.write_name(f, TypeDef::stored_name)
+            }
+        }
+        Stored(self).to_string()
+    }
+
+    fn write_name(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+        custom_name: fn(&TypeDef) -> &str,
+    ) -> std::fmt::Result {
         match self {
-            Self::Custom { type_def, .. } => f.write_str(&type_def.stored_name()),
+            Self::Custom { type_def, .. } => f.write_str(custom_name(type_def)),
             Self::Array { element, .. } if element.is_unknown_element() => f.write_str("anyarray"),
             Self::Array {
                 element,
                 dimensions,
-            } => write!(f, "{element}{}", "[]".repeat(*dimensions as usize)),
+            } => {
+                element.write_name(f, custom_name)?;
+                f.write_str(&"[]".repeat(*dimensions as usize))
+            }
             Self::Builtin(builtin) => f.write_str(match builtin {
                 // SQLite has no boolean type, so a message names it as SQLite
                 // computes with it.
@@ -1383,8 +1407,8 @@ pub(crate) fn name_without_domains(ty: ExprType, schema: &Schema) -> String {
         ExprType::Array {
             element,
             dimensions,
-        } => ExprType::array(scalar(*element), dimensions).to_string(),
-        ty => scalar(ty).to_string(),
+        } => ExprType::array(scalar(*element), dimensions).stored_name_text(),
+        ty => scalar(ty).stored_name_text(),
     }
 }
 
@@ -1425,5 +1449,41 @@ fn builtin_type_of_affinity(affinity: Affinity) -> BuiltinType {
         Affinity::Numeric => BuiltinType::Numeric,
         Affinity::Text => BuiltinType::Text,
         Affinity::Blob | Affinity::None => BuiltinType::Any,
+    }
+}
+
+#[cfg(test)]
+mod type_name_tests {
+    use super::*;
+
+    fn type_of_schema(key: &str) -> ExprType {
+        ExprType::Custom {
+            type_def: Arc::new(TypeDef::from_domain(
+                key,
+                "integer",
+                false,
+                &[],
+                None,
+                format!("CREATE DOMAIN {key} AS integer"),
+            )),
+            params: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_message_names_a_user_type_without_the_prefix_of_its_key() {
+        let ty = type_of_schema("__turso_ns2_color");
+        assert_eq!(ty.to_string(), "color");
+        assert_eq!(ExprType::array(ty, 2).to_string(), "color[][]");
+    }
+
+    #[test]
+    fn a_lookup_name_keeps_the_key_of_a_user_type() {
+        let ty = type_of_schema("__turso_ns2_color");
+        assert_eq!(ty.stored_name_text(), "__turso_ns2_color");
+        assert_eq!(
+            ExprType::array(ty, 1).stored_name_text(),
+            "__turso_ns2_color[]"
+        );
     }
 }

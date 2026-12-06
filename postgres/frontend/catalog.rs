@@ -113,7 +113,8 @@ impl Dialect for PostgresDialect {
             Some(next) => next.stmt_location as usize,
             None => sql.len(),
         };
-        let translator = turso_pg_parser::translator::PostgreSQLTranslator::new();
+        let translator =
+            turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(sql);
         match translator.translate_with_prereqs(&parse_result) {
             Ok(translated) => Ok((Some(translated.cmd), consumed)),
             Err(_) => self.parse_internal(sql),
@@ -165,7 +166,8 @@ impl Dialect for PostgresDialect {
         };
 
         let parse_result = turso_pg_parser::parse_stored_table(raw_sql).map_err(sql_parse_error)?;
-        let translator = turso_pg_parser::translator::PostgreSQLTranslator::new();
+        let translator =
+            turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(raw_sql);
         let stmt = translator
             .translate(&parse_result)
             .map_err(sql_parse_error)?;
@@ -190,7 +192,8 @@ impl Dialect for PostgresDialect {
         };
 
         let parse_result = turso_pg_parser::parse_stored_table(raw_sql).map_err(sql_parse_error)?;
-        let translator = turso_pg_parser::translator::PostgreSQLTranslator::new();
+        let translator =
+            turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(raw_sql);
         let stmt = translator
             .translate(&parse_result)
             .map_err(sql_parse_error)?;
@@ -2926,26 +2929,27 @@ pub(crate) fn custom_type_name(conn: &Connection, oid: i64) -> Option<String> {
             && (suffix.is_empty() || ty.enum_values().is_some())
     })?;
     let name = quote_identifier(ty.display_name());
-    // A type is in public, and format_type names the schema when the search
-    // path does not reach it, as it does in a session of pg_dump.
-    let visible = crate::session::current_schemas(conn, true)
-        .iter()
-        .any(|schema| schema.eq_ignore_ascii_case("public"));
-    Some(if visible {
+    Some(if type_is_visible(conn, ty) {
         format!("{name}{suffix}")
     } else {
+        let namespace = user_type_namespace(ty);
         format!(
             "{}.{name}{suffix}",
-            quote_identifier(type_schema_name(&schema, ty))
+            quote_identifier(schema_name_of(&schema, namespace))
         )
     })
 }
 
-/// The name of the schema that has the type: public for a key without a namespace.
-fn type_schema_name<'a>(schema: &'a Schema, type_def: &TypeDef) -> &'a str {
+/// Whether the search path reaches `type_def` before any other type of its name.
+fn type_is_visible(conn: &Connection, type_def: &TypeDef) -> bool {
+    let found = crate::pg_type::resolve_type(conn, None, type_def.display_name());
+    matches!(found, Some(crate::pg_type::ResolvedType::User(found)) if found.key() == type_def.key())
+}
+
+fn user_type_namespace(type_def: &TypeDef) -> NamespaceId {
     type_def
         .namespace()
-        .map_or("public", |namespace| schema_name_of(schema, namespace))
+        .expect("a type that a user made belongs to a namespace")
 }
 
 /// The name of a type of the registry as it was written, without the quotes
@@ -3065,11 +3069,7 @@ impl SnapshotRows for PgTypeTable {
 
 /// The oid of the schema that has the type.
 fn type_namespace_oid(schema: &Schema, type_def: &TypeDef) -> i64 {
-    type_def
-        .namespace()
-        .map_or(PUBLIC_NAMESPACE_OID, |namespace| {
-            namespace_oid(schema, namespace)
-        })
+    namespace_oid(schema, user_type_namespace(type_def))
 }
 
 /// The `pg_type` row of the array type of an enum type.

@@ -847,15 +847,12 @@ expect @tursopg {
 }
 
 # E-82: CREATE TYPE in a non-public schema
-@compat-gap "syntax:create-type"
 test create-type-in-a-non-public-schema {
     CREATE SCHEMA api;
     CREATE TYPE api.mood AS ENUM ('sad', 'happy');
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-85: table in a quoted non-ASCII schema
 @compat-gap "syntax:create-schema"
@@ -1305,3 +1302,29 @@ test drop-domain-with-a-modifier-on-a-domain {
 expect error {}
 @sqlstate 0A000
 expect @tursopg error {}
+
+# A quoted type name keeps its case, so two names that differ in case are two types
+@compat-gap "syntax:create-type"
+test type-names-that-differ-in-case-are-two-types {
+    CREATE TYPE color AS ENUM ('a');
+    CREATE TYPE "Color" AS ENUM ('b');
+    SELECT count(*) FROM pg_type WHERE typtype = 'e';
+}
+expect {
+    2
+}
+@sqlstate 42710
+expect @tursopg error {}
+
+# A built-in type is a type of pg_catalog and no other schema
+@compat-gap "syntax:schema-qualified-type"
+test a-built-in-type-is-not-a-type-of-public {
+    SELECT 1::public.int4;
+}
+@sqlstate 42704
+expect error {
+    type "public.int4" does not exist
+}
+expect @tursopg {
+    1
+}
