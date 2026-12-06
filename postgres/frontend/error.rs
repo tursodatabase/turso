@@ -432,6 +432,8 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         SQLSTATE_GENERATED_ALWAYS
     } else if is_invalid_sequence_parameter(msg) {
         SQLSTATE_INVALID_PARAMETER_VALUE
+    } else if msg.starts_with("type ") && msg.ends_with(" already exists") {
+        SQLSTATE_DUPLICATE_OBJECT
     } else if is_duplicate_object_error(msg) {
         SQLSTATE_DUPLICATE_TABLE
     } else if msg.starts_with("role \"") && msg.ends_with("\" already exists") {
@@ -522,14 +524,13 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
 /// start and can end with ` already exists` when the column name does, so it
 /// is excluded.
 fn is_duplicate_object_error(msg: &str) -> bool {
-    const KINDS: [&str; 8] = [
+    const KINDS: [&str; 7] = [
         "table ",
         "view ",
         "View ",
         "index ",
         "trigger ",
         "schema ",
-        "type ",
         "sequence ",
     ];
     msg.ends_with(" already exists")
@@ -755,6 +756,7 @@ mod tests {
             ),
             ("no such function: f", SQLSTATE_UNDEFINED_FUNCTION),
             ("table t already exists", SQLSTATE_DUPLICATE_TABLE),
+            ("type t already exists", SQLSTATE_DUPLICATE_OBJECT),
             ("relation \"t\" already exists", SQLSTATE_DUPLICATE_TABLE),
             ("role \"r\" already exists", SQLSTATE_DUPLICATE_OBJECT),
             (
