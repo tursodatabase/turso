@@ -1402,11 +1402,11 @@ pub(crate) fn parse_ops_from_plaintext(
     let mut cursor = 0usize;
     for _ in 0..op_count {
         match try_parse_one_op_from_buf(&plaintext[cursor..], commit_ts)? {
-            Some((op, consumed)) => {
+            OpParse::Op(op, consumed) => {
                 cursor += consumed;
                 ops.push(op);
             }
-            None => {
+            OpParse::Short { .. } => {
                 return Err(LimboError::Corrupt(
                     "incomplete op in decrypted payload".into(),
                 ));
@@ -1422,14 +1422,28 @@ pub(crate) fn parse_ops_from_plaintext(
     Ok(ops)
 }
 
-/// Parse one op entry from a contiguous byte slice (no IO).
-/// Returns `Ok(Some((parsed_op, bytes_consumed)))` on success,
-/// `Ok(None)` when not enough bytes, or `Err` on structural corruption.
+/// The result of the parse of one op from a slice.
+enum OpParse {
+    /// The op, and the count of bytes that it has in the slice.
+    Op(ParsedOp, usize),
+    /// The slice ends before the end of the op. The parser can continue only
+    /// with a slice of `need` bytes or more. `need` is always larger than the
+    /// length of the slice. It is not always the full size of the op,
+    /// because the parser learns the lengths of the op step by step.
+    Short { need: usize },
+}
+
+/// Parse one op entry from a contiguous byte slice (no IO). The slice can
+/// continue after the end of the op. Returns `Err` on structural corruption.
 ///
 /// Op layout: tag(1) | flags(1) | table_id(4, le i32) | payload_len(varint) | payload(variable)
-fn try_parse_one_op_from_buf(buf: &[u8], commit_ts: u64) -> Result<Option<(ParsedOp, usize)>> {
+/// | when OP_FLAG_PORTABLE_EXTENSION is set: extension_len(varint) | extension(variable)
+///
+/// A length that overflows `usize` gives `Short` with a `need` that no log
+/// can supply, so a caller that reads a log sees the end of the log.
+fn try_parse_one_op_from_buf(buf: &[u8], commit_ts: u64) -> Result<OpParse> {
     if buf.len() < 6 {
-        return Ok(None);
+        return Ok(OpParse::Short { need: 6 });
     }
 
     let tag = buf[0];
@@ -1458,7 +1472,9 @@ fn try_parse_one_op_from_buf(buf: &[u8], commit_ts: u64) -> Result<Option<(Parse
     let btree_resident = (flags & OP_FLAG_BTREE_RESIDENT) != 0;
 
     let Some((payload_len_u64, varint_bytes)) = read_varint_partial(&buf[6..])? else {
-        return Ok(None);
+        return Ok(OpParse::Short {
+            need: buf.len() + 1,
+        });
     };
     let payload_len = match usize::try_from(payload_len_u64) {
         Ok(v) => v,
@@ -1466,9 +1482,9 @@ fn try_parse_one_op_from_buf(buf: &[u8], commit_ts: u64) -> Result<Option<(Parse
     };
 
     let fixed = 6 + varint_bytes;
-    let total = fixed + payload_len;
+    let total = fixed.saturating_add(payload_len);
     if buf.len() < total {
-        return Ok(None);
+        return Ok(OpParse::Short { need: total });
     }
 
     let payload = &buf[fixed..total];
@@ -1477,16 +1493,18 @@ fn try_parse_one_op_from_buf(buf: &[u8], commit_ts: u64) -> Result<Option<(Parse
     } else {
         let Some((extension_len_u64, extension_len_bytes)) = read_varint_partial(&buf[total..])?
         else {
-            return Ok(None);
+            return Ok(OpParse::Short {
+                need: buf.len() + 1,
+            });
         };
         let extension_len = usize::try_from(extension_len_u64)
             .map_err(|_| LimboError::Corrupt("op extension length overflows usize".into()))?;
         let extension_start = total + extension_len_bytes;
-        let extension_end = extension_start
-            .checked_add(extension_len)
-            .ok_or_else(|| LimboError::Corrupt("op extension length overflow".into()))?;
+        let extension_end = extension_start.saturating_add(extension_len);
         if buf.len() < extension_end {
-            return Ok(None);
+            return Ok(OpParse::Short {
+                need: extension_end,
+            });
         }
         (&buf[extension_start..extension_end], extension_end)
     };
@@ -1565,7 +1583,7 @@ fn try_parse_one_op_from_buf(buf: &[u8], commit_ts: u64) -> Result<Option<(Parse
         _ => unreachable!("tag validated above"),
     };
 
-    Ok(Some((parsed_op, total)))
+    Ok(OpParse::Op(parsed_op, total))
 }
 
 #[derive(Debug)]
@@ -2015,9 +2033,7 @@ mod tests {
         mvcc::database::{
             tests::generate_simple_string_row, MVTableId, Row, RowID, RowKey, SortableIndexKey,
         },
-        storage::sqlite3_ondisk::{
-            read_varint, read_varint_partial, varint_len, write_varint, DatabaseHeader,
-        },
+        storage::sqlite3_ondisk::{read_varint_partial, varint_len, write_varint, DatabaseHeader},
         types::{ImmutableRecord, IndexInfo, Text},
         Buffer, Completion, SharedBufferData, Value,
     };
@@ -2178,19 +2194,6 @@ mod tests {
             crate::mvcc::database::LogRecord::for_test(commit_ts, &[(row.id, row_version)], None);
         let c = log.log_tx(tx).unwrap();
         io.wait_for_completion(c).unwrap();
-    }
-
-    fn decode_streaming_varint(bytes: &[u8]) -> crate::Result<Option<(u64, [u8; 9], usize)>> {
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        let mut decoder = LogDecoder::over_bytes(bytes);
-        match decoder.consume_varint_bytes().map_err(|err| *err)? {
-            Decode::Done(varint) => Ok(varint),
-            Decode::NeedData(request) => {
-                unreachable!("the decoder asked for {request:?} past the end of the log")
-            }
-        }
     }
 
     /// A test `File` that DEFERS every pread and SHORT-READS at most `max_read`
@@ -4410,6 +4413,73 @@ mod tests {
         }
     }
 
+    /// What this test checks: a delete op with a portable extension, in a
+    /// frame that is not encrypted, decodes to the same op with each feed
+    /// size. A log that is cut in that frame ends at the frame before it.
+    /// Why this matters: the parser learns the lengths of such an op in
+    /// four steps, and each step can end at the end of the fed bytes. A
+    /// wrong count of the bytes that a step needs would stop the decode or
+    /// lose the op.
+    #[test]
+    fn decoder_reads_an_op_extension_with_each_feed_size() {
+        let written = write_prop_log(&[vec![(1, 10)]], None);
+        let seed = decode_log_without_io(&written.bytes, None, || usize::MAX).running_crc;
+        let mut log = written.bytes;
+        let frame_start = log.len();
+
+        let pk_record = vec![7u8; 300];
+        // The extension has one field: the key of the field (the field
+        // number and wire type 2), the length 300 as a varint, the bytes.
+        let mut extension = vec![
+            (super::OP_EXT_FIELD_DELETE_PK_RECORD as u8) << 3 | 2,
+            0xac,
+            0x02,
+        ];
+        extension.extend_from_slice(&pk_record);
+        let mut extension_len = [0u8; 9];
+        let extension_len_size = write_varint(&mut extension_len, extension.len() as u64);
+        assert_eq!(extension_len_size, 2, "the length must have 2 bytes");
+        let mut op = vec![super::OP_DELETE_TABLE, super::OP_FLAG_PORTABLE_EXTENSION];
+        op.extend_from_slice(&(-2i32).to_le_bytes());
+        // The payload is the varint of rowid 5, with no record.
+        op.extend_from_slice(&[1, 5]);
+        op.extend_from_slice(&extension_len[..extension_len_size]);
+        op.extend_from_slice(&extension);
+
+        log.extend_from_slice(&FRAME_MAGIC.to_le_bytes());
+        log.extend_from_slice(&(op.len() as u64).to_le_bytes());
+        log.extend_from_slice(&1u32.to_le_bytes());
+        log.extend_from_slice(&99u64.to_le_bytes());
+        log.extend_from_slice(&op);
+        let crc = crc32c::crc32c_append(seed, &log[frame_start..]);
+        log.extend_from_slice(&crc.to_le_bytes());
+        log.extend_from_slice(&END_MAGIC.to_le_bytes());
+
+        let whole = decode_log_without_io(&log, None, || usize::MAX);
+        assert_eq!(whole.error, None);
+        assert_eq!(whole.last_valid_offset, log.len());
+        assert_eq!(whole.frames.len(), 2);
+        assert!(
+            matches!(
+                &whole.frames[1][..],
+                [ParsedOp::DeleteTable { pk_record_bytes, commit_ts: 99, .. }]
+                    if pk_record_bytes[..] == pk_record[..]
+            ),
+            "wrong op: {:?}",
+            whole.frames[1]
+        );
+
+        for feed_size in 1..=log.len() - frame_start {
+            let split = decode_log_without_io(&log, None, || feed_size);
+            assert_eq!(split, whole, "feed size {feed_size} changed the result");
+        }
+        for cut in frame_start..log.len() {
+            let torn = decode_log_without_io(&log[..cut], None, || 3);
+            assert_eq!(torn.frames.len(), 1, "cut at {cut}");
+            assert_eq!(torn.last_valid_offset, frame_start, "cut at {cut}");
+        }
+    }
+
     /// What this test checks: one field of a frame gets a value that the
     /// format does not permit, and the CRC of the frame is made correct
     /// again. The decoder must refuse the frame for each such field, and
@@ -4682,53 +4752,6 @@ mod tests {
     fn prop_encrypted_empty_feed_stops_decode(txs: Vec<PropTx>, feeds_before_empty: u8) {
         let encryption = (test_enc_ctx(), 2 * 1024);
         check_empty_feed_stops_decode(txs, feeds_before_empty, Some(encryption));
-    }
-
-    /// What this property checks: Streaming varint decode returns the original value for encoded inputs.
-    #[quickcheck]
-    fn prop_streaming_varint_roundtrip(value: u64) -> bool {
-        let mut encoded = [0u8; 9];
-        let len = write_varint(&mut encoded, value);
-        if len == 0 || len > 9 {
-            return false;
-        }
-        let encoded = &encoded[..len];
-
-        let parsed_streaming = match decode_streaming_varint(encoded) {
-            Ok(Some(v)) => v,
-            _ => return false,
-        };
-        let parsed_read = match read_varint(encoded) {
-            Ok(v) => v,
-            Err(_) => return false,
-        };
-
-        parsed_streaming.0 == value
-            && parsed_streaming.2 == len
-            && parsed_streaming.1[..len] == encoded[..]
-            && parsed_read.0 == value
-            && parsed_read.1 == len
-    }
-
-    /// What this property checks: The streaming varint decoder agrees with the reference decoder on the same bytes.
-    #[quickcheck]
-    fn prop_streaming_varint_matches_read_varint(bytes: Vec<u8>) -> bool {
-        let bytes = if bytes.len() > 16 {
-            &bytes[..16]
-        } else {
-            bytes.as_slice()
-        };
-        let streaming = decode_streaming_varint(bytes);
-        let plain = read_varint(bytes);
-
-        match (streaming, plain) {
-            (Ok(Some((v1, b1, l1))), Ok((v2, l2))) => {
-                v1 == v2 && l1 == l2 && b1[..l1] == bytes[..l1]
-            }
-            (Ok(None), Err(_)) => true, // truncated varint in streaming path
-            (Err(_), Err(_)) => true,   // malformed varint in both paths
-            _ => false,
-        }
     }
 
     /// What this test checks: The btree_resident flag survives write/read round-trip unchanged,

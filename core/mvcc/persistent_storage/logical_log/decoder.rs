@@ -15,23 +15,17 @@
 //! the same decoder can run on any IO backend.
 
 use crate::storage::encryption::EncryptionContext;
-use crate::storage::sqlite3_ondisk::{read_varint, DatabaseHeader};
 use crate::turso_assert;
-use crate::{
-    mvcc::database::{MVTableId, RowID, RowKey},
-    LimboError, Result,
-};
+use crate::{LimboError, Result};
 use turso_macros::spec;
 
 use super::{
-    build_encrypted_chunk_aad, decode_delete_portable_extension, derive_initial_crc,
-    encrypted_chunk_blob_size, encrypted_chunk_plaintext_len, encrypted_payload_chunk_count,
-    find_extension_payload, parse_ops_from_plaintext, valid_extension_header, HeaderReadResult,
-    LogHeader, ParseResult, ParsedFrame, ParsedOp, END_MAGIC, EXTENSION_TYPE_PORTABLE_CHANGES,
-    EXT_FRAME_MAGIC, FRAME_MAGIC, LOG_HDR_SIZE, LOG_VERSION_V2, OP_ALLOWED_FLAGS, OP_DELETE_INDEX,
-    OP_DELETE_TABLE, OP_FLAG_BTREE_RESIDENT, OP_FLAG_PORTABLE_EXTENSION, OP_UPDATE_HEADER,
-    OP_UPSERT_INDEX, OP_UPSERT_TABLE, TX_EXT_HEADER_SIZE, TX_HEADER_SIZE, TX_MIN_FRAME_SIZE,
-    TX_TRAILER_SIZE,
+    build_encrypted_chunk_aad, derive_initial_crc, encrypted_chunk_blob_size,
+    encrypted_chunk_plaintext_len, encrypted_payload_chunk_count, find_extension_payload,
+    parse_ops_from_plaintext, try_parse_one_op_from_buf, valid_extension_header, HeaderReadResult,
+    LogHeader, OpParse, ParseResult, ParsedFrame, ParsedOp, END_MAGIC,
+    EXTENSION_TYPE_PORTABLE_CHANGES, EXT_FRAME_MAGIC, FRAME_MAGIC, LOG_HDR_SIZE, LOG_VERSION_V2,
+    TX_EXT_HEADER_SIZE, TX_HEADER_SIZE, TX_MIN_FRAME_SIZE, TX_TRAILER_SIZE,
 };
 
 /// A range of the log that the decoder needs. The caller reads the range and
@@ -226,16 +220,6 @@ impl LogDecoder {
             frame_in_progress: None,
             at_end: false,
         }
-    }
-
-    /// A decoder of `bytes` with no log header, for a test of one consume
-    /// function.
-    #[cfg(test)]
-    pub(super) fn over_bytes(bytes: &[u8]) -> Self {
-        let mut decoder = Self::new(None, 0);
-        decoder.log_size = bytes.len();
-        decoder.feed(bytes).expect("the test bytes are not empty");
-        decoder
     }
 
     /// The log header, when `read_header` found a valid one.
@@ -590,7 +574,7 @@ impl LogDecoder {
     fn parse_payload_phase(&mut self) -> DecodeResult<PayloadOutcome> {
         match self.encryption_ctx.is_some() {
             true => self.parse_encrypted_payload(),
-            false => self.parse_streaming_payload(),
+            false => self.parse_plain_payload(),
         }
     }
 
@@ -715,28 +699,19 @@ impl LogDecoder {
         Ok(Decode::Done(PayloadOutcome::Ok))
     }
 
-    /// Parse an unencrypted payload field by field from the fed bytes.
+    /// Parses the ops of a frame that is not encrypted, one op for each
+    /// step. The slice parser gets the buffered bytes from the start of the
+    /// op, so the two kinds of frame have one parser of the op format.
     ///
-    /// Resumable: progress lives in `self.frame_in_progress` (op index, parsed
-    /// ops, chained CRC, payload byte count). Each fully consumed op is committed
-    /// there and the consume cursor is checkpointed (`advance_checkpoint`), so a
-    /// mid-op request for data re-parses only the in-flight op on re-entry and the buffer
-    /// compacts as ops are consumed. Corruption is reported as
-    /// `Err(LimboError::Corrupt(..))`; the caller maps it to an invalid frame.
-    fn parse_streaming_payload(&mut self) -> DecodeResult<PayloadOutcome> {
+    /// Each complete op goes into `self.frame_in_progress`, and the
+    /// checkpoint moves past it. Thus a request for data parses only the op
+    /// in flight again, and the buffer holds one op, not the frame.
+    fn parse_plain_payload(&mut self) -> DecodeResult<PayloadOutcome> {
         loop {
-            let fip = self
-                .frame_in_progress
-                .as_ref()
-                .expect("frame in progress while parsing streaming payload");
-            let commit_ts = fip.header.commit_ts;
-            // The CRC and the size of this op are stored in the frame only
-            // when the op is complete.
-            let mut running_crc = fip.running_crc;
-            let mut payload_bytes_read = fip.payload_bytes_read;
-
+            let fip = self.frame_in_progress.as_ref().expect("frame in progress");
             if fip.parsed_ops.len() >= fip.header.op_count as usize {
                 let payload_size = fip.header.payload_size;
+                let payload_bytes_read = fip.payload_bytes_read;
                 if payload_size as u64 != payload_bytes_read {
                     return Err(LimboError::Corrupt(format!(
                         "payload_size ({payload_size}) != payload_bytes_read ({payload_bytes_read})"
@@ -746,242 +721,35 @@ impl LogDecoder {
                 return Ok(Decode::Done(PayloadOutcome::Ok));
             }
 
-            // Op header (6 bytes): tag(1) | flags(1) | table_id(4, little-endian i32)
-            let op_bytes = match return_if_need_data!(self.try_consume_fixed::<6>()) {
-                Some(bytes) => bytes,
-                None => return Ok(Decode::Done(PayloadOutcome::Eof)),
-            };
-            running_crc = crc32c::crc32c_append(running_crc, &op_bytes);
-            let tag = op_bytes[0];
-            let flags = op_bytes[1];
-            let table_id_i32 =
-                i32::from_le_bytes([op_bytes[2], op_bytes[3], op_bytes[4], op_bytes[5]]);
-            let table_id = match tag {
-                OP_UPSERT_TABLE | OP_DELETE_TABLE | OP_UPSERT_INDEX | OP_DELETE_INDEX => {
-                    if flags & !OP_ALLOWED_FLAGS != 0 || table_id_i32 >= 0 {
-                        return Err(LimboError::Corrupt(format!(
-                            "invalid op flags={flags:#x} or table_id={table_id_i32} for tag={tag}"
-                        ))
-                        .into());
+            let op_start = self.buffer_offset;
+            let (op, op_size) =
+                match try_parse_one_op_from_buf(&self.buffer[op_start..], fip.header.commit_ts)? {
+                    OpParse::Op(op, op_size) => (op, op_size),
+                    OpParse::Short { need } => {
+                        if self.remaining_bytes() < need {
+                            return Ok(Decode::Done(PayloadOutcome::Eof));
+                        }
+                        match self.read_more_data(need)? {
+                            Decode::NeedData(request) => return Ok(Decode::NeedData(request)),
+                            Decode::Done(()) => {
+                                unreachable!("the op parser asked for bytes that it has")
+                            }
+                        }
                     }
-                    Some(MVTableId::from(table_id_i32 as i64))
-                }
-                OP_UPDATE_HEADER => {
-                    if flags != 0 || table_id_i32 != 0 {
-                        return Err(LimboError::Corrupt(format!(
-                            "OP_UPDATE_HEADER has non-zero flags={flags:#x} or table_id={table_id_i32}"
-                        )).into());
-                    }
-                    None
-                }
-                _ => {
-                    return Err(LimboError::Corrupt(format!("unknown op tag {tag}")).into());
-                }
-            };
-            let btree_resident = (flags & OP_FLAG_BTREE_RESIDENT) != 0;
-            let has_portable_extension = (flags & OP_FLAG_PORTABLE_EXTENSION) != 0;
-
-            let (payload_len, payload_len_bytes, payload_len_bytes_len) =
-                match return_if_need_data!(self.consume_varint_bytes()) {
-                    Some((value, bytes, len)) => (value, bytes, len),
-                    None => return Ok(Decode::Done(PayloadOutcome::Eof)),
                 };
-            running_crc =
-                crc32c::crc32c_append(running_crc, &payload_len_bytes[..payload_len_bytes_len]);
-            let payload_len = usize::try_from(payload_len)
-                .map_err(|e| LimboError::Corrupt(format!("payload_len overflows usize: {e}")))?;
-
-            let Some(payload_start) = return_if_need_data!(self.try_consume_buffered(payload_len))
-            else {
-                return Ok(Decode::Done(PayloadOutcome::Eof));
-            };
-            // Get the portable extension of the op into the buffer before
-            // the work on the payload. A request for data runs this op again
-            // from its start, so a request after the work on the payload
-            // would compute the checksum of the payload, and copy it, a
-            // second time. The positions in the buffer stay valid, because
-            // only a request for data moves the bytes of the buffer.
-            let extension = if has_portable_extension {
-                let Some((extension_len, len_bytes, len_bytes_len)) =
-                    return_if_need_data!(self.consume_varint_bytes())
-                else {
-                    return Ok(Decode::Done(PayloadOutcome::Eof));
-                };
-                let extension_len = usize::try_from(extension_len).map_err(|e| {
-                    LimboError::Corrupt(format!("op extension length overflows usize: {e}"))
-                })?;
-                let Some(extension_start) =
-                    return_if_need_data!(self.try_consume_buffered(extension_len))
-                else {
-                    return Ok(Decode::Done(PayloadOutcome::Eof));
-                };
-                Some((len_bytes, len_bytes_len, extension_start, extension_len))
-            } else {
-                None
-            };
-
-            // The payload of a table op starts with the varint of its rowid.
-            // Only the record after the varint is copied out of the buffer, so
-            // the record is not moved again to remove the rowid. An error of
-            // the varint is reported with the op below.
-            let (payload, table_rowid) = {
-                let buffer = &self.buffer;
-                let bytes = &buffer[payload_start..payload_start + payload_len];
-                running_crc = crc32c::crc32c_append(running_crc, bytes);
-                if matches!(tag, OP_UPSERT_TABLE | OP_DELETE_TABLE) {
-                    let rowid = read_varint(bytes);
-                    let record_start = rowid
-                        .as_ref()
-                        .map_or(bytes.len(), |&(_, len)| len.min(bytes.len()));
-                    (
-                        crate::types::value_blob_from_slice(&bytes[record_start..])?,
-                        Some(rowid),
-                    )
-                } else {
-                    (crate::types::value_blob_from_slice(bytes)?, None)
-                }
-            };
-
-            // The checksum takes the bytes in their order in the log: the
-            // payload, then the extension.
-            let (portable_extension, extension_total_bytes) = match extension {
-                Some((len_bytes, len_bytes_len, extension_start, extension_len)) => {
-                    let bytes = &self.buffer[extension_start..extension_start + extension_len];
-                    running_crc = crc32c::crc32c_append(running_crc, &len_bytes[..len_bytes_len]);
-                    running_crc = crc32c::crc32c_append(running_crc, bytes);
-                    (
-                        crate::types::value_blob_from_slice(bytes)?,
-                        len_bytes_len + extension_len,
-                    )
-                }
-                None => (crate::alloc::vec![], 0),
-            };
-
-            let op_total_bytes = 6 + payload_len_bytes_len + payload_len + extension_total_bytes;
-            payload_bytes_read = u64::try_from(op_total_bytes)
-                .ok()
-                .and_then(|op_size| payload_bytes_read.checked_add(op_size))
+            let op_end = op_start + op_size;
+            let running_crc =
+                crc32c::crc32c_append(fip.running_crc, &self.buffer[op_start..op_end]);
+            let payload_bytes_read = fip
+                .payload_bytes_read
+                .checked_add(op_size as u64)
                 .ok_or_else(|| LimboError::Corrupt("payload_bytes_read overflow".to_string()))?;
 
-            let parsed_op = match tag {
-                OP_UPSERT_TABLE => {
-                    let table_id = table_id.expect("table op must carry table id");
-                    let (rowid_u64, rowid_len) = table_rowid
-                        .expect("the varint of the rowid of a table op is read")
-                        .map_err(|e| {
-                            LimboError::Corrupt(format!(
-                                "failed to read rowid varint in upsert op: {e}"
-                            ))
-                        })?;
-                    let rowid_i64 = rowid_u64 as i64;
-                    if rowid_len > payload_len {
-                        return Err(LimboError::Corrupt(
-                            "upsert op rowid varint extends beyond payload".to_string(),
-                        )
-                        .into());
-                    }
-                    // The payload holds the record without the rowid.
-                    let record_bytes = payload;
-                    let rowid = RowID::new(table_id, RowKey::Int(rowid_i64));
-                    ParsedOp::UpsertTable {
-                        table_id,
-                        rowid,
-                        record_bytes,
-                        commit_ts,
-                        btree_resident,
-                    }
-                }
-                OP_DELETE_TABLE => {
-                    let table_id = table_id.expect("table op must carry table id");
-                    let (rowid_u64, rowid_len) = table_rowid
-                        .expect("the varint of the rowid of a table op is read")
-                        .map_err(|e| {
-                            LimboError::Corrupt(format!(
-                                "failed to read rowid varint in delete op: {e}"
-                            ))
-                        })?;
-                    if rowid_len > payload_len {
-                        return Err(LimboError::Corrupt(format!(
-                            "delete op rowid varint len {rowid_len} > payload len {payload_len}"
-                        ))
-                        .into());
-                    }
-                    let rowid_i64 = rowid_u64 as i64;
-                    // See OP_UPSERT_TABLE: the payload holds the record without the rowid.
-                    let mut record_bytes = payload;
-                    let mut pk_record_bytes = crate::alloc::vec![];
-                    if !portable_extension.is_empty() {
-                        let decoded = decode_delete_portable_extension(&portable_extension)?;
-                        if record_bytes.is_empty() {
-                            record_bytes = decoded.identity_record;
-                        }
-                        pk_record_bytes = decoded.pk_record;
-                    }
-                    let rowid = RowID::new(table_id, RowKey::Int(rowid_i64));
-                    ParsedOp::DeleteTable {
-                        rowid,
-                        record_bytes,
-                        pk_record_bytes,
-                        commit_ts,
-                        btree_resident,
-                    }
-                }
-                OP_UPSERT_INDEX => {
-                    let table_id = table_id.expect("index op must carry table id");
-                    ParsedOp::UpsertIndex {
-                        table_id,
-                        payload,
-                        commit_ts,
-                        btree_resident,
-                    }
-                }
-                OP_DELETE_INDEX => {
-                    let table_id = table_id.expect("index op must carry table id");
-                    ParsedOp::DeleteIndex {
-                        table_id,
-                        payload,
-                        commit_ts,
-                        btree_resident,
-                    }
-                }
-                OP_UPDATE_HEADER => {
-                    if payload.len() != DatabaseHeader::SIZE {
-                        return Err(LimboError::Corrupt(format!(
-                            "OP_UPDATE_HEADER payload len {} != DatabaseHeader::SIZE {}",
-                            payload.len(),
-                            DatabaseHeader::SIZE
-                        ))
-                        .into());
-                    }
-                    let mut bytes = [0u8; DatabaseHeader::SIZE];
-                    bytes.copy_from_slice(&payload);
-                    let header = *bytemuck::from_bytes::<DatabaseHeader>(&bytes);
-                    if header.magic != *b"SQLite format 3\0" {
-                        return Err(LimboError::Corrupt(
-                            "OP_UPDATE_HEADER has invalid SQLite magic".to_string(),
-                        )
-                        .into());
-                    }
-                    ParsedOp::UpdateHeader { header, commit_ts }
-                }
-                _ => {
-                    return Err(
-                        LimboError::Corrupt(format!("unknown op tag {tag} in payload")).into(),
-                    );
-                }
-            };
-
-            // Op fully parsed and folded: commit it and checkpoint the cursor so
-            // re-entry resumes at the next op and the buffer can compact this one.
-            {
-                let fip = self
-                    .frame_in_progress
-                    .as_mut()
-                    .expect("frame in progress while parsing streaming payload");
-                fip.parsed_ops.push(parsed_op);
-                fip.running_crc = running_crc;
-                fip.payload_bytes_read = payload_bytes_read;
-            }
+            let fip = self.frame_in_progress.as_mut().expect("frame in progress");
+            fip.parsed_ops.push(op);
+            fip.running_crc = running_crc;
+            fip.payload_bytes_read = payload_bytes_read;
+            self.buffer_offset = op_end;
             self.advance_checkpoint();
         }
     }
@@ -1145,51 +913,6 @@ impl LogDecoder {
         Ok(Decode::Done(Some(out)))
     }
 
-    /// Reads a SQLite-format varint one byte at a time from the buffer.
-    /// Returns `(decoded_value, raw_bytes, byte_count)`. The raw bytes are returned
-    /// so callers can feed them into the CRC computation without re-encoding.
-    /// Unlike `read_varint` from sqlite3_ondisk (which requires a contiguous buffer),
-    /// this reads byte-by-byte via `try_consume_u8`, because the end of the varint
-    /// can be after the end of the fed bytes. Returns `None` when the log ends
-    /// before the end of the varint.
-    #[allow(clippy::type_complexity)]
-    pub(super) fn consume_varint_bytes(&mut self) -> DecodeResult<Option<(u64, [u8; 9], usize)>> {
-        let mut v: u64 = 0;
-        let mut bytes = [0u8; 9];
-        let mut len = 0usize;
-        for _ in 0..8 {
-            let Some(c) = return_if_need_data!(self.try_consume_u8()) else {
-                return Ok(Decode::Done(None));
-            };
-            bytes[len] = c;
-            len += 1;
-            v = (v << 7) + (c & 0x7f) as u64;
-            if (c & 0x80) == 0 {
-                return Ok(Decode::Done(Some((v, bytes, len))));
-            }
-        }
-        let Some(c) = return_if_need_data!(self.try_consume_u8()) else {
-            return Ok(Decode::Done(None));
-        };
-        bytes[len] = c;
-        len += 1;
-        if (v >> 48) == 0 {
-            return Err(LimboError::Corrupt("Invalid varint".to_string()).into());
-        }
-        v = (v << 8) + c as u64;
-        Ok(Decode::Done(Some((v, bytes, len))))
-    }
-
-    fn try_consume_u8(&mut self) -> DecodeResult<Option<u8>> {
-        if self.remaining_bytes() == 0 {
-            return Ok(Decode::Done(None));
-        }
-        return_if_need_data!(self.read_more_data(1));
-        let r = self.buffer[self.buffer_offset];
-        self.buffer_offset += 1;
-        Ok(Decode::Done(Some(r)))
-    }
-
     fn remaining_bytes(&self) -> usize {
         let bytes_in_buffer = self.bytes_can_read();
         let bytes_in_file = self.log_size.saturating_sub(self.offset);
@@ -1233,7 +956,7 @@ impl LogDecoder {
         // latest checkpoint (`frame_anchor`) first, so the buffer doesn't
         // grow without bound. `frame_anchor` advances at every parse
         // checkpoint (each header / extension block / op), so for the
-        // streaming path this drains fully-consumed ops and bounds the buffer
+        // frame that is not encrypted this drains fully-consumed ops and bounds the buffer
         // to roughly the in-flight unit rather than the whole frame. Bytes at
         // `frame_anchor..` must stay buffered because the next call rewinds
         // `buffer_offset` back to `frame_anchor` and parses that unit again.
