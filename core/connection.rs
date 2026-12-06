@@ -2180,6 +2180,7 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
+        self.check_reload_after_external_restore()?;
         // Checkpointing invalidates this connection's cursors and page cache,
         // which breaks any statement suspended mid-execution, so refuse to run
         // while statements are active — same rule as PRAGMA wal_checkpoint.
@@ -2230,6 +2231,25 @@ impl Connection {
                 .load()
                 .blocking_checkpoint(mode, self.get_sync_mode())
         }
+    }
+
+    /// Fails if a reload after an external restore published the restored
+    /// state and then failed, and no reload has succeeded since. The
+    /// bootstrap connection of a reload does not fail, so that the next
+    /// reload can run.
+    pub(crate) fn check_reload_after_external_restore(&self) -> Result<()> {
+        if self
+            .db
+            .reload_after_external_restore_failed
+            .load(Ordering::SeqCst)
+            && !self.is_mvcc_bootstrap_connection()
+        {
+            return Err(LimboError::InvalidArgument(
+                "a reload after an external restore failed; reload again before using the database"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Close a connection and checkpoint. Fails with `StatementsInProgress`

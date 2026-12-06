@@ -605,6 +605,7 @@ impl Statement {
                 "cannot run a statement while a commit is in progress",
             ));
         }
+        self.connection.check_reload_after_external_restore()?;
         self.stepped = true;
         // ANALYZE already ran to Done; only its stats refresh is outstanding.
         // Checked first: the root-statement count was released at Done, so
