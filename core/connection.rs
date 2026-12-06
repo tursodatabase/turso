@@ -2191,26 +2191,37 @@ impl Connection {
         pager.io.block(|| pager.cacheflush())
     }
 
+    /// The checkpoint result for a read-only connection that has nothing to
+    /// copy, or `None` when the caller may run the checkpoint itself.
+    ///
+    /// A checkpoint writes only when WAL frames must be copied into the
+    /// database file, or when TRUNCATE or RESTART resets the log. With an
+    /// empty or fully backfilled WAL a read-only connection reports the same
+    /// counts without writing; otherwise it is refused, and MVCC checkpoints
+    /// (which always write) are refused too.
+    pub(crate) fn checkpoint_without_writing(&self, db: usize) -> Result<Option<CheckpointResult>> {
+        if !self.is_readonly(db) {
+            return Ok(None);
+        }
+        let pager = self.get_pager_from_database_index(&db)?;
+        let (max_frame, backfilled) = pager.wal.as_ref().map_or((0, 0), |wal| {
+            (wal.get_max_frame_in_wal(), wal.backfill_frame())
+        });
+        if self.mv_store_for_db(db).is_some() || max_frame > backfilled {
+            return Err(LimboError::ReadOnly);
+        }
+        Ok(Some(CheckpointResult::new(max_frame, backfilled, 0)))
+    }
+
     pub fn checkpoint(self: &Arc<Self>, mode: CheckpointMode) -> Result<CheckpointResult> {
         use crate::mvcc::database::CheckpointStateMachine;
         use crate::state_machine::{StateTransition, TransitionResult};
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
-        // This API only checkpoints the main database. A checkpoint writes
-        // only when it must copy WAL frames into the database file (or reset
-        // the log for TRUNCATE and RESTART), so a read-only connection runs it
-        // only when the WAL is empty or fully backfilled and then reports the
-        // same result. MVCC checkpoints always write, so they stay refused.
-        if self.is_readonly(crate::MAIN_DB_ID) {
-            let pager = self.pager.load();
-            let (max_frame, backfilled) = pager.wal.as_ref().map_or((0, 0), |wal| {
-                (wal.get_max_frame_in_wal(), wal.backfill_frame())
-            });
-            if self.mv_store().as_ref().is_some() || max_frame > backfilled {
-                return Err(LimboError::ReadOnly);
-            }
-            return Ok(CheckpointResult::new(max_frame, backfilled, 0));
+        // This API only checkpoints the main database.
+        if let Some(result) = self.checkpoint_without_writing(crate::MAIN_DB_ID)? {
+            return Ok(result);
         }
         // Checkpointing invalidates this connection's cursors and page cache,
         // which breaks any statement suspended mid-execution, so refuse to run

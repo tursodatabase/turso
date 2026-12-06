@@ -244,6 +244,79 @@ fn readonly_connection_checkpoint_on_backfilled_wal_returns_the_normal_row() {
 }
 
 #[test]
+fn readonly_connection_allows_temp_writes_and_deferred_begin() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("ro_temp.db");
+    let path = path.to_str().unwrap();
+    let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+    create_db_with_table(&io, path);
+
+    let db = open(&io, path, OpenFlags::default()).unwrap();
+    let conn_rw = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn_rw.execute("INSERT INTO t VALUES (2)").unwrap();
+    let conn_ro = db
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_flags(OpenFlags::ReadOnly))
+        .unwrap();
+
+    // TEMP objects and their rows live in the connection's private database,
+    // which SQLite lets a read-only connection write.
+    conn_ro.execute("CREATE TEMP TABLE tt(z)").unwrap();
+    conn_ro.execute("INSERT INTO tt VALUES (1)").unwrap();
+    assert_eq!(
+        limbo_exec_rows(&conn_ro, "SELECT z FROM tt"),
+        vec![vec![Value::Integer(1)]]
+    );
+    conn_ro
+        .execute("CREATE TEMP VIEW tv AS SELECT z FROM tt")
+        .unwrap();
+    assert_eq!(
+        limbo_exec_rows(&conn_ro, "SELECT z FROM tv"),
+        vec![vec![Value::Integer(1)]]
+    );
+    conn_ro.execute("PRAGMA temp.user_version=3").unwrap();
+    assert_eq!(
+        limbo_exec_rows(&conn_ro, "PRAGMA temp.user_version"),
+        vec![vec![Value::Integer(3)]]
+    );
+    conn_ro.execute("ANALYZE temp").unwrap();
+    conn_ro
+        .execute("CREATE TEMP TRIGGER tr AFTER INSERT ON tt BEGIN SELECT 1; END")
+        .unwrap();
+    conn_ro.execute("DROP TABLE tt").unwrap();
+
+    // BEGIN IMMEDIATE and BEGIN EXCLUSIVE open a transaction without writing,
+    // so they succeed; the first write to main fails.
+    conn_ro.execute("BEGIN IMMEDIATE").unwrap();
+    let err = conn_ro
+        .execute("INSERT INTO t VALUES (3)")
+        .expect_err("read-only connection wrote to main inside BEGIN IMMEDIATE");
+    assert!(matches!(err, LimboError::ReadOnly), "{err:?}");
+    conn_ro.execute("COMMIT").unwrap();
+    conn_ro.execute("BEGIN EXCLUSIVE").unwrap();
+    conn_ro.execute("COMMIT").unwrap();
+    conn_ro.execute("SAVEPOINT s1").unwrap();
+    conn_ro.execute("RELEASE s1").unwrap();
+
+    let err = conn_ro
+        .execute("INSERT INTO t VALUES (4)")
+        .expect_err("read-only connection wrote to main");
+    assert!(matches!(err, LimboError::ReadOnly), "{err:?}");
+    let err = conn_ro
+        .execute("ANALYZE")
+        .expect_err("read-only connection analyzed the main database");
+    assert!(matches!(err, LimboError::ReadOnly), "{err:?}");
+
+    // VACUUM INTO reads main and writes a new file, which SQLite allows.
+    let output = tmp_dir.path().join("vacuumed.db");
+    conn_ro
+        .execute(format!("VACUUM INTO '{}'", output.display()))
+        .unwrap();
+    assert!(output.exists());
+}
+
+#[test]
 fn readonly_connection_attaches_databases_readonly() {
     let tmp_dir = tempfile::TempDir::new().unwrap();
     let path = tmp_dir.path().join("main.db");

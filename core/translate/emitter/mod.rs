@@ -1327,7 +1327,7 @@ pub fn prepare_cdc_if_necessary(
     // change to a table of the main database has recorded that write already,
     // and a COMMIT record joins the open transaction.
     if database_id != crate::MAIN_DB_ID {
-        program.begin_write_operation()?;
+        program.begin_main_write_operation()?;
     }
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(cdc_btree.clone()));
     program.emit_insn(Insn::OpenWrite {

@@ -584,21 +584,17 @@ pub fn op_checkpoint(
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
     }
-    // A checkpoint writes only when it has frames to copy into the database
-    // file, so a read-only connection may run it when the WAL is empty or
-    // every frame is already backfilled: SQLite returns the normal row then.
-    // The log reset that TRUNCATE and RESTART do needs a write, so it is
-    // skipped. MVCC checkpoints always write, so they stay refused.
-    if connection.is_readonly(*database) {
-        let (max_frame, backfilled) = pager.wal.as_ref().map_or((0, 0), |wal| {
-            (wal.get_max_frame_in_wal(), wal.backfill_frame())
-        });
-        if connection.mv_store_for_db(*database).is_some() || max_frame > backfilled {
-            return Err(LimboError::ReadOnly.into());
-        }
+    // A read-only connection runs the checkpoint only when it has nothing to
+    // copy: SQLite returns the normal row for an empty or fully backfilled
+    // WAL, and the counts say so.
+    if let Some(result) = connection.checkpoint_without_writing(*database)? {
         state.registers.set_int(*dest, 0);
-        state.registers.set_int(*dest + 1, max_frame as i64);
-        state.registers.set_int(*dest + 2, backfilled as i64);
+        state
+            .registers
+            .set_int(*dest + 1, result.wal_max_frame as i64);
+        state
+            .registers
+            .set_int(*dest + 2, result.wal_total_backfilled as i64);
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
     }
@@ -4798,6 +4794,11 @@ pub fn op_transaction_inner(
     // `write_databases` count for same-connection writer blocking and
     // active-writer cleanup.
     let statement_writes_db = program.write_databases.get(*db);
+    // BEGIN IMMEDIATE and BEGIN EXCLUSIVE emit a write Transaction for every
+    // open database, but they are not write statements. On a read-only
+    // database SQLite accepts them and fails at the first write, so open a
+    // deferred transaction there unless this statement writes the database.
+    let write = write && (!connection.is_readonly(*db) || statement_writes_db);
     if *db == crate::TEMP_DB_ID {
         // BEGIN IMMEDIATE / EXCLUSIVE / CONCURRENT emit a write Transaction for
         // temp without touching it. Like SQLite (OP_Transaction is a no-op when

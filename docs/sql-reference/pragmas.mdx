@@ -687,6 +687,8 @@ PRAGMA wal_checkpoint;
 
 A checkpoint writes pages from the WAL file back to the database file.
 
+On a read-only connection, the checkpoint fails with `attempt to write a readonly database` when WAL frames are not yet copied into the database file. When the WAL is empty or every frame is already copied, it returns the normal result row and changes nothing. In that case `TRUNCATE` and `RESTART` also leave the WAL file in place instead of resetting it.
+
 Inside a transaction, the checkpoint fails with `database table is locked` once the transaction has read or written the database. Right after `BEGIN`, before any read, it runs normally.
 
 In MVCC mode, `FULL`, `RESTART` and `TRUNCATE` all run as a `TRUNCATE` checkpoint. If another checkpoint is in progress, the checkpoint fails with a busy error (`SQLITE_BUSY`) in every mode, `PASSIVE` included, and does not change the logical log.
@@ -703,7 +705,7 @@ PRAGMA wal_autocheckpoint = 1000;
 PRAGMA wal_autocheckpoint = 0;    -- turn automatic checkpoints off
 ```
 
-The setting applies only to the connection that sets it. Closing the last connection to the database still checkpoints the WAL. In MVCC mode the setting has no effect; use `mvcc_checkpoint_threshold` instead.
+The setting applies only to the connection that sets it. Closing the last connection to the database checkpoints the WAL, unless that connection is read-only: a read-only connection skips the checkpoint on close and leaves the WAL in place. In MVCC mode the setting has no effect; use `mvcc_checkpoint_threshold` instead.
 
 ## MVCC Tuning
 
