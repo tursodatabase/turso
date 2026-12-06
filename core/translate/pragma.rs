@@ -1875,14 +1875,14 @@ fn query_pragma(
             {
                 // Skip aliases where key != canonical name
                 let mut type_names: Vec<_> = schema
-                    .type_registry
+                    .type_registry()
                     .iter()
                     .filter(|(key, td)| *key == &td.name.to_lowercase())
                     .map(|(key, _)| key)
                     .collect();
                 type_names.sort();
                 for type_name in type_names {
-                    let type_def = &schema.type_registry[type_name];
+                    let type_def = &schema.type_registry()[type_name];
                     let display_name = if type_def.params().is_empty() {
                         type_def.name.clone()
                     } else {

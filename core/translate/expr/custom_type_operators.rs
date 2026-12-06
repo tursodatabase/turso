@@ -57,7 +57,7 @@ pub(crate) fn choose_aggregate_function(
     tables: Option<&TableReferences>,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    if resolver.schema().type_registry.is_empty() {
+    if resolver.schema().type_registry().is_empty() {
         return Ok(());
     }
     let ast::Expr::FunctionCall {
@@ -95,7 +95,7 @@ pub(crate) fn read_literal_operands(
     tables: Option<&TableReferences>,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    if resolver.schema().type_registry.is_empty() {
+    if resolver.schema().type_registry().is_empty() {
         return Ok(());
     }
     let context = ExprContext::new(tables, resolver);
@@ -243,7 +243,7 @@ pub(crate) fn check_in_subquery_operator(
     rhs_type: ExprType,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    if resolver.schema().type_registry.is_empty() {
+    if resolver.schema().type_registry().is_empty() {
         return Ok(());
     }
     let lhs_type = type_of(lhs, lhs_env);
@@ -768,7 +768,7 @@ fn decided_operator<'a>(
     expr: &'a ast::Expr,
     env: &TypeEnv,
 ) -> Option<(&'static str, Vec<&'a ast::Expr>)> {
-    if env.schema().type_registry.is_empty() {
+    if env.schema().type_registry().is_empty() {
         return None;
     }
     let (op, operands, known) = match expr {

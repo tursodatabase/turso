@@ -173,7 +173,7 @@ pub(crate) fn translate_in_lhs_for_element(
     element: &ast::Expr,
     resolver: &Resolver,
 ) -> Result<usize> {
-    if resolver.schema().type_registry.is_empty() {
+    if resolver.schema().type_registry().is_empty() {
         return Ok(lhs_reg);
     }
     let mut converted = Vec::new();
@@ -271,7 +271,7 @@ pub(crate) fn untyped_values_type<'e>(
     resolver: &Resolver,
 ) -> Result<Option<ResolvedType>> {
     let schema = resolver.schema();
-    if schema.type_registry.is_empty() {
+    if schema.type_registry().is_empty() {
         return Ok(None);
     }
     let mut has_untyped_value = false;
@@ -476,7 +476,7 @@ pub(crate) fn read_untyped_operand_as(
     schema: &crate::schema::Schema,
     other_type: impl FnOnce() -> Result<ExprType>,
 ) -> Result<Option<ResolvedType>> {
-    if schema.type_registry.is_empty() || !is_untyped_operand(operand)? {
+    if schema.type_registry().is_empty() || !is_untyped_operand(operand)? {
         return Ok(None);
     }
     untyped_operands_read_as(schema, other_type()?)

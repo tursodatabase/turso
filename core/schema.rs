@@ -212,6 +212,7 @@ pub mod builtin;
 pub mod ident;
 mod indexes;
 pub(crate) mod load;
+pub mod type_registry;
 pub mod view;
 
 /// Recursively rewrite `Expr::Id("value")` (case-insensitive) to `Expr::Id(col_name)`.
@@ -1247,7 +1248,7 @@ pub struct Schema {
     pub dropped_root_pages: HashSet<i64>,
 
     /// Custom type registry, loaded from sqlite_turso_types
-    pub type_registry: HashMap<String, Arc<TypeDef>>,
+    type_registry: type_registry::TypeRegistry,
 
     /// Whether the database was opened with custom types enabled. Without
     /// them, a schema that uses custom types is refused when it is loaded.
@@ -1384,7 +1385,7 @@ impl SchemaBuilder {
                 schema_version: 0,
                 analyze_stats: AnalyzeStats::default(),
                 dropped_root_pages: HashSet::default(),
-                type_registry: HashMap::default(),
+                type_registry: type_registry::TypeRegistry::default(),
                 custom_types_enabled: false,
                 supports_namespaces: false,
                 default_namespaces: &[],
@@ -2443,6 +2444,15 @@ impl Schema {
             }
         }
         Ok((resolved.not_null(), checks))
+    }
+
+    pub fn type_registry(&self) -> &type_registry::TypeRegistry {
+        &self.type_registry
+    }
+
+    /// Adds a type that a user made.
+    pub(crate) fn add_user_type(&mut self, key: String, type_def: Arc<TypeDef>) {
+        self.type_registry.insert(key, type_def);
     }
 
     pub fn remove_type(&mut self, type_name: &str) {

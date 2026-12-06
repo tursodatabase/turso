@@ -2920,7 +2920,7 @@ pub(crate) fn custom_type_name(conn: &Connection, oid: i64) -> Option<String> {
         (oid, "")
     };
     let name = schema
-        .type_registry
+        .type_registry()
         .values()
         .find(|ty| {
             !ty.is_builtin
@@ -2980,7 +2980,7 @@ impl SnapshotRows for PgTypeTable {
         }
 
         let schema = conn.current_schema();
-        for td in schema.type_registry.values() {
+        for td in schema.type_registry().values() {
             if td.is_builtin {
                 continue;
             }

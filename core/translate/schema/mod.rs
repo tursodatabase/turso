@@ -3054,7 +3054,7 @@ pub fn translate_create_type(
             if let Some(identity) = identity {
                 let holder = resolver
                     .schema()
-                    .type_registry
+                    .type_registry()
                     .values()
                     .find(|type_def| type_def.enum_identity() == Some(*identity));
                 if let Some(holder) = holder {
@@ -3632,7 +3632,7 @@ fn find_enum_label_dependent(
 ) -> Result<Option<String>> {
     let quoted_label = format!("'{}'", label.replace('\'', "''"));
     let domains_over_type: Vec<&Arc<TypeDef>> = schema
-        .type_registry
+        .type_registry()
         .values()
         .filter(|type_def| type_def.is_domain)
         .filter(|type_def| {
@@ -3749,7 +3749,7 @@ fn find_cast_to_type(
 /// The name of the first other type or domain whose definition names the
 /// type (see type_def_uses_type).
 fn find_type_using(schema: &Schema, registry_key: &str) -> Result<Option<String>> {
-    for (name, type_def) in schema.type_registry.iter() {
+    for (name, type_def) in schema.type_registry().iter() {
         if type_registry_key(name) != registry_key && type_def_uses_type(type_def, registry_key)? {
             return Ok(Some(name.clone()));
         }
