@@ -93,6 +93,16 @@ pub fn translate(
     origin: crate::statement::StatementOrigin,
 ) -> Result<Program> {
     tracing::trace!("querying {}", input);
+    let is_encryption_pragma = pragma::is_encryption_pragma(&stmt);
+    if matches!(origin, crate::statement::StatementOrigin::Root) && !is_encryption_pragma {
+        connection.check_encryption_setup_complete()?;
+    }
+    // A locked connection has no key for its encrypted database. Statements
+    // of every origin would read or write it, so only the PRAGMAs that set
+    // the key run.
+    if !is_encryption_pragma {
+        connection.check_unlocked()?;
+    }
     let change_cnt_on = matches!(
         stmt,
         ast::Stmt::Delete { .. } | ast::Stmt::Insert { .. } | ast::Stmt::Update { .. }

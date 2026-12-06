@@ -14,7 +14,9 @@ mod test_vacuum_into_mvcc;
 mod test_write_path;
 
 mod encryption;
+mod encryption_pragma;
 mod encryption_races;
+mod encryption_unlock;
 mod test_expr_index;
 mod test_multi_thread;
 mod test_non_utf8_text;
