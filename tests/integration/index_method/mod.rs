@@ -1558,6 +1558,71 @@ fn test_fts_en_stem_tokenizer_matches_other_forms_of_a_word(tmp_db: TempDatabase
     }
 }
 
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+#[turso_macros::test]
+fn test_fts_ru_stem_tokenizer_matches_russian_word_forms(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+
+    conn.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO notes VALUES (1, 'Красивая машина'), (2, 'Пользуюсь машинами')")
+        .unwrap();
+    conn.execute(
+        "CREATE INDEX notes_ru_stem ON notes USING fts (body) WITH (tokenizer = 'ru_stem')",
+    )
+    .unwrap();
+
+    for query in ["машиной", "МАШИНАМИ"] {
+        let rows = limbo_exec_rows(
+            &conn,
+            &format!("SELECT id FROM notes WHERE fts_match(body, '{query}') ORDER BY id"),
+        );
+        assert_that!(rows)
+            .column(0)
+            .contains_exactly([Cell::from(1), Cell::from(2)]);
+    }
+
+    let long_token = "я".repeat(21); // 42 UTF-8 bytes; unlike en_stem, ru_stem has no 40-byte filter.
+    conn.execute(format!("INSERT INTO notes VALUES (3, '{long_token}')"))
+        .unwrap();
+    let rows = limbo_exec_rows(
+        &conn,
+        &format!("SELECT id FROM notes WHERE fts_match(body, '{long_token}')"),
+    );
+    assert_that!(rows)
+        .column(0)
+        .single_element()
+        .is_equal_to(Cell::from(3));
+
+    let score_rows = limbo_exec_rows(
+        &conn,
+        "SELECT fts_score(body, 'машиной') FROM notes WHERE fts_match(body, 'машиной') LIMIT 1",
+    );
+    assert_eq!(score_rows.len(), 1);
+    assert!(matches!(
+        score_rows[0][0],
+        rusqlite::types::Value::Real(score) if score.is_finite() && score > 0.0
+    ));
+
+    let highlighted = limbo_exec_rows(
+        &conn,
+        "SELECT fts_highlight(body, '<b>', '</b>', 'машина') FROM notes WHERE id = 1",
+    );
+    assert_that!(highlighted)
+        .column(0)
+        .single_element()
+        .is_equal_to(Cell::from("Красивая <b>машина</b>"));
+
+    let highlighted = limbo_exec_rows(
+        &conn,
+        "SELECT fts_highlight(body, '<b>', '</b>', 'машиной') FROM notes WHERE id = 1",
+    );
+    assert_that!(highlighted)
+        .column(0)
+        .single_element()
+        .is_equal_to(Cell::from("Красивая машина"));
+}
+
 /// A one-character typo in a WITH clause key must be an error, not a
 /// silently different index (issue #8169).
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]

@@ -106,12 +106,15 @@ CREATE INDEX idx_products ON products USING fts (name) WITH (tokenizer = 'ngram'
 
 | Tokenizer | Description | Use Case |
 |-----------|-------------|----------|
-| `default` | Lowercase, punctuation split, 40 char limit | General English text |
-| `en_stem` | Like `default`, plus English stemming | Natural-language text |
+| `default` | Lowercase, punctuation split, 40-byte token limit | General text |
+| `en_stem` | Like `default`, plus English stemming and its 40-byte token limit | English text |
+| `ru_stem` | Lowercases tokens and applies Tantivy's Russian Snowball stemmer | Russian text with inflected word forms |
 | `raw` | No tokenization - exact match only | IDs, UUIDs, tags, categories |
 | `simple` | Basic whitespace/punctuation split | Simple text without lowercase |
 | `whitespace` | Split on whitespace only | Space-separated tokens |
 | `ngram` | 2-3 character n-grams | Autocomplete, substring matching |
+
+`ru_stem` uses the `simple` tokenizer, which splits on whitespace and punctuation, then lowercases tokens and applies Tantivy's Russian Snowball stemmer. It does not apply the 40-byte `RemoveLongFilter` used by `en_stem`: Cyrillic letters use two UTF-8 bytes, so that filter would discard many ordinary Russian words. Tantivy drops tokens at its 65,530-byte maximum, and FTS query strings are limited to 16 KiB. Stemming does not perform Unicode normalization or lemmatization.
 
 ### Field Weights
 
@@ -202,7 +205,7 @@ SELECT fts_highlight('The quick brown fox', '<em>', '</em>', 'quick fox');
 **Features:**
 - Supports multiple text columns (concatenated with spaces)
 - Case-insensitive matching (uses the default tokenizer)
-- Does not stem: with the `en_stem` tokenizer, only the exact query words are highlighted
+- Does not stem: with `en_stem` or `ru_stem`, only the exact query words are highlighted
 - Highlights all occurrences of matching terms
 - Works as a standalone function (doesn't require an FTS index)
 - Returns original text if no matches found
@@ -472,5 +475,5 @@ The FTS implementation has some known limitations that may be addressed in futur
 | Phrase search | `"exact phrase"` | `"exact phrase"` ✓ |
 | Prefix search | `word*` | `word*` ✓ |
 | Column filter | `col:term` | `col:term` ✓ |
-| Tokenizers | unicode61, ascii, porter | default, en_stem, raw, simple, whitespace, ngram ✓ |
+| Tokenizers | unicode61, ascii, porter | default, en_stem, ru_stem, raw, simple, whitespace, ngram ✓ |
 | External content | contentless tables | Not supported |

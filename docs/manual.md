@@ -925,7 +925,9 @@ CREATE INDEX idx_tags ON articles USING fts (tag) WITH (tokenizer = 'raw');
 
 | Tokenizer | Description | Use Case |
 |-----------|-------------|----------|
-| `default` | Lowercase, punctuation split, 40 char limit | General English text |
+| `default` | Lowercase, punctuation split, 40-byte token limit | General text |
+| `en_stem` | Like `default`, plus English stemming and its 40-byte token limit | English text |
+| `ru_stem` | Russian Snowball stemming; splits on whitespace and punctuation | Russian text with inflected word forms |
 | `raw` | No tokenization - exact match only | IDs, UUIDs, tags |
 | `simple` | Basic whitespace/punctuation split | Simple text without lowercase |
 | `whitespace` | Split on whitespace only | Space-separated tokens |

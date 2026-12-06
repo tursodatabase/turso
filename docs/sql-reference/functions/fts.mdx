@@ -44,12 +44,22 @@ CREATE INDEX idx_tags ON tags USING fts (tag) WITH (tokenizer = 'raw');
 
 | Tokenizer | Description | Use case |
 |-----------|-------------|----------|
-| `default` | Unicode-aware tokenizer with lowercasing and punctuation splitting (40-char limit) | General-purpose text search |
-| `en_stem` | Like `default`, plus English stemming, so `running` matches `runs` | Natural-language text |
+| `default` | Unicode-aware tokenizer with lowercasing and punctuation splitting (40-byte token limit) | General-purpose text search |
+| `en_stem` | Like `default`, plus English stemming and its 40-byte token limit | English text |
+| `ru_stem` | Lowercases tokens and applies Tantivy's Russian Snowball stemmer | Russian text with inflected word forms |
 | `raw` | No tokenization -- matches the entire field value as a single token | IDs, UUIDs, tags, exact-match fields |
 | `simple` | Splits on whitespace and punctuation without lowercasing | Simple text without case-insensitive needs |
 | `whitespace` | Splits on whitespace only | Whitespace-delimited tokens |
 | `ngram` | Generates 2-3 character n-grams from the text | Autocomplete, substring matching |
+
+`ru_stem` uses the `simple` tokenizer, which splits on whitespace and punctuation, then lowercases tokens and applies Tantivy's Russian Snowball stemmer. It does not apply the 40-byte `RemoveLongFilter` used by `en_stem`: Cyrillic letters use two UTF-8 bytes, so that filter would discard many ordinary Russian words. Tantivy drops tokens at its 65,530-byte maximum, and FTS query strings are limited to 16 KiB. Stemming does not perform Unicode normalization or lemmatization.
+
+```sql
+CREATE INDEX articles_ru_fts ON articles USING fts (body)
+WITH (tokenizer = 'ru_stem');
+
+SELECT id FROM articles WHERE fts_match(body, 'машиной');
+```
 
 **Tokenizer examples:**
 
@@ -73,6 +83,8 @@ WHERE fts_match(title, body, properties, 'properties.person:PERSON-1');
 `json_fields` lists indexed SQL columns, separated by commas. Column names are case-insensitive; empty entries, duplicates and unknown columns are rejected.
 
 `json_tokenizer` uses the same tokenizer names as `tokenizer` and defaults to its value. It applies to all strings in the selected JSON columns. Tantivy's `raw` tokenizer emits each string as one unchanged token, preserving case, whitespace and punctuation. Use `raw` for exact identifiers and `default` for word searches. Other indexed columns keep their `tokenizer` setting.
+
+For example, `json_tokenizer='ru_stem'` applies Russian stemming to string values in the selected JSON columns.
 
 JSON columns accept object text, SQL `NULL` and JSON `null`. Nested objects, array values, numbers and booleans are searchable. Invalid JSON, root arrays/scalars and non-text SQL values, including JSONB blobs, are rejected.
 
@@ -167,7 +179,7 @@ fts_highlight(column1, column2, ..., open_tag, close_tag, query)
 
 When multiple columns are provided, their text is concatenated with spaces.
 
-`fts_highlight` does not use the index's tokenizer. It always splits on punctuation and lowercases, so with the `en_stem` tokenizer it highlights only the exact query words, not other forms of the same word.
+`fts_highlight` does not use the index's tokenizer. It always splits on punctuation and lowercases, so with `en_stem` or `ru_stem` it highlights only the exact query words, not other forms of the same word.
 
 ```sql
 SELECT fts_highlight(title, '<b>', '</b>', 'database') AS highlighted
@@ -352,7 +364,7 @@ DELETE FROM articles WHERE id = 5;
 | Phrase search | `"exact phrase"` | `"exact phrase"` |
 | Prefix search | `word*` | `word*` |
 | Column filter | `col:term` | `col:term` |
-| Tokenizers | unicode61, ascii, porter | default, en_stem, raw, simple, whitespace, ngram |
+| Tokenizers | unicode61, ascii, porter | default, en_stem, ru_stem, raw, simple, whitespace, ngram |
 | Segment management | Automatic | Manual via `OPTIMIZE INDEX` |
 | Transaction visibility | Immediate | After COMMIT |
 

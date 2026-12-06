@@ -57,8 +57,8 @@ use tantivy::{
         TextFieldIndexing, TextOptions,
     },
     tokenizer::{
-        NgramTokenizer, RawTokenizer, SimpleTokenizer, TextAnalyzer, TokenStream,
-        WhitespaceTokenizer,
+        Language, NgramTokenizer, RawTokenizer, SimpleTokenizer, Stemmer, TextAnalyzer,
+        TokenStream, WhitespaceTokenizer,
     },
     DocAddress, DocSet, Index, IndexReader, IndexSettings, Searcher, SegmentReader,
     TantivyDocument, Term, TERMINATED,
@@ -678,6 +678,7 @@ pub struct FtsIndexAttachment {
 pub const SUPPORTED_TOKENIZERS: &[&str] = &[
     "default",    // Tantivy default: lowercase + punctuation split + 40 char limit
     "en_stem",    // Like default, plus English stemming ("running" matches "runs")
+    "ru_stem",    // Lowercase and apply Russian Snowball stemming
     "raw",        // No tokenization - exact match only
     "simple",     // Basic whitespace/punctuation split
     "whitespace", // Split on whitespace only
@@ -1463,6 +1464,13 @@ impl FtsCursor {
         tokenizers.register("raw", RawTokenizer::default());
         tokenizers.register("simple", SimpleTokenizer::default());
         tokenizers.register("whitespace", WhitespaceTokenizer::default());
+        let russian_stemmer = TextAnalyzer::builder(SimpleTokenizer::default())
+            .filter(tantivy::tokenizer::LowerCaser)
+            .filter(Stemmer::new(Language::Russian))
+            .build();
+        // Do not add en_stem's 40-byte RemoveLongFilter here: common Russian
+        // words can exceed 40 UTF-8 bytes because Cyrillic letters use two bytes.
+        tokenizers.register("ru_stem", russian_stemmer);
         // Full n-grams for substring matching (not prefix-only). The window
         // comes from the WITH clause `min_gram`/`max_gram` keys and was
         // validated at CREATE INDEX time, so construction cannot fail here.
