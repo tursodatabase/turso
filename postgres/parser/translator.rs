@@ -7,8 +7,8 @@ use crate::functions::{
     datetime_result_type, is_operator_function_of_time, is_system_column, pg_func, Immutability,
 };
 use crate::names::{
-    extract_key_columns, is_default_schema, is_pg_catalog, object_name, schema_qualifier,
-    unqualified_name,
+    extract_key_columns, is_default_schema, is_mangled_name, is_pg_catalog, object_name,
+    schema_qualifier, strip_mangled_prefix, unqualified_name,
 };
 use crate::policy_condition::written_condition;
 use crate::sqlstate::{
@@ -27,6 +27,10 @@ use pg_query::protobuf::JoinType as PgJoinType;
 use pg_query::{NodeRef, ParseResult};
 use turso_ast as ast;
 use turso_ast::GroupBy;
+
+mod type_names;
+pub use type_names::TypeResolution;
+use type_names::{cast_target_type, check_type_is_supported, takes_modifier_in_cast};
 
 /// Result of translating a PostgreSQL command, which may include
 /// prerequisite statements (e.g., implicit CREATE SEQUENCE for serial columns).
@@ -88,6 +92,7 @@ pub struct PostgreSQLTranslator {
     generation_expression_table: std::cell::RefCell<Option<String>>,
     /// Generated columns already present in the table, used for ADD COLUMN validation.
     existing_generated_columns: Vec<String>,
+    type_naming: type_names::TypeNaming,
 }
 
 impl PostgreSQLTranslator {
@@ -334,8 +339,8 @@ impl PostgreSQLTranslator {
             NodeRef::TruncateStmt(truncate) => self.translate_truncate(truncate)?,
             NodeRef::ViewStmt(view) => self.translate_create_view(view)?,
             NodeRef::CreateTableAsStmt(ctas) => self.translate_create_table_as(ctas)?,
-            NodeRef::CreateEnumStmt(enum_stmt) => translate_create_enum(enum_stmt)?,
-            NodeRef::AlterEnumStmt(alter) => translate_alter_enum(alter)?,
+            NodeRef::CreateEnumStmt(enum_stmt) => self.translate_create_enum(enum_stmt)?,
+            NodeRef::AlterEnumStmt(alter) => self.translate_alter_enum(alter)?,
             NodeRef::CreateDomainStmt(domain) => self.translate_create_domain(domain)?,
             NodeRef::CreateRoleStmt(role) => translate_create_role(role)?,
             NodeRef::CreatePolicyStmt(policy) => self.translate_create_policy(policy)?,
@@ -776,7 +781,7 @@ impl PostgreSQLTranslator {
 
         reject_column_def_clauses(col_def)?;
         let name = col_def.colname.clone();
-        let pg_type = extract_type_name(col_def)?;
+        let pg_type = self.column_type_name(col_def)?;
         let typmods = extract_integer_typmods(col_def)?;
 
         let is_serial = is_serial_type(&pg_type);
@@ -1601,7 +1606,7 @@ impl PostgreSQLTranslator {
         let col_name = exact_name(&col_def.colname);
         reject_column_def_clauses(col_def)?;
 
-        let pg_type = extract_type_name(col_def)?;
+        let pg_type = self.column_type_name(col_def)?;
         if is_serial_type(&pg_type) {
             let integer_type = match pg_type.to_uppercase().as_str() {
                 "SERIAL2" | "SMALLSERIAL" => "smallint",
@@ -1859,11 +1864,14 @@ impl PostgreSQLTranslator {
                     drop_object_type_name(remove_type)
                 )));
             }
-            Some(Node::TypeName(tn)) => ast::QualifiedName::single(exact_name(object_name(
-                &tn.names,
-                is_default_schema,
-                "type",
-            )?)),
+            Some(Node::TypeName(tn)) => ast::QualifiedName::single(exact_name(match remove_type {
+                ObjectType::ObjectType | ObjectType::ObjectDomain => self.type_target_name(
+                    &tn.names,
+                    usize::try_from(tn.location).ok(),
+                    TypeResolution::Dropped,
+                )?,
+                _ => object_name(&tn.names, is_default_schema, "type")?,
+            })),
             _ => {
                 return Err(ParseError::sqlstate(
                     SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -3368,13 +3376,10 @@ impl PostgreSQLTranslator {
                 let type_name = col_def.type_name.as_ref().ok_or_else(|| {
                     ParseError::internal_error(format!("column {} missing type", col_def.colname))
                 })?;
-                let is_json = matches!(
-                    extract_type_name_from_typename(type_name)?
-                        .to_lowercase()
-                        .as_str(),
-                    "json" | "jsonb"
-                );
-                let cast_type = Some(pg_type_name_to_ast_type(type_name)?);
+                let written = self.read_type_name(type_name)?;
+                let is_json = written.dimensions() == 0
+                    && matches!(written.base().to_lowercase().as_str(), "json" | "jsonb");
+                let cast_type = Some(cast_target_type(&written)?);
                 // jsonb_field() finds the field as -> does: of two fields with
                 // the same name, the last one counts, as in PostgreSQL. A JSON
                 // path of SQLite finds the first one. SQLite's operators then
@@ -3789,9 +3794,12 @@ impl PostgreSQLTranslator {
                     .type_name
                     .as_ref()
                     .ok_or_else(|| ParseError::internal_error("TypeCast missing type name"))?;
-                if !pg_type_name.typmods.is_empty() && !takes_modifier_in_cast(pg_type_name) {
+                let written = self.read_type_name(pg_type_name);
+                if !pg_type_name.typmods.is_empty()
+                    && !written.as_ref().is_ok_and(takes_modifier_in_cast)
+                {
                     let error = ParseError::not_supported("a type modifier in a cast");
-                    let written = extract_type_name_from_typename(pg_type_name).ok();
+                    let written = written.ok().map(|written| written.sql_name());
                     let hint = match written.as_deref().map(str::to_ascii_lowercase).as_deref() {
                         Some("varchar") => Some("Use substr(x, 1, n)."),
                         _ => None,
@@ -3805,15 +3813,15 @@ impl PostgreSQLTranslator {
                         None => error,
                     });
                 }
-                if extract_type_name_from_typename(pg_type_name)?.eq_ignore_ascii_case("int8") {
+                let written = written?;
+                if written.sql_name().eq_ignore_ascii_case("int8") {
                     expr = Box::new(int8_cast_operand(arg, *expr));
                 }
-                let mut type_name = pg_type_name_to_ast_type(pg_type_name)?;
+                let mut type_name = cast_target_type(&written)?;
                 let modifiers = type_name_integer_typmods(pg_type_name)?;
-                let params =
-                    map_pg_type(&extract_type_name_from_typename(pg_type_name)?, &modifiers)
-                        .map(|mapping| mapping.type_params)
-                        .unwrap_or_default();
+                let params = map_pg_type(&written.sql_name(), &modifiers)
+                    .map(|mapping| mapping.type_params)
+                    .unwrap_or_default();
                 type_name.size = type_size_of_modifiers(&params);
                 Ok(ast::Expr::Cast {
                     expr,
@@ -6198,14 +6206,18 @@ impl PostgreSQLTranslator {
         use pg_query::protobuf::node::Node;
         use pg_query::protobuf::ConstrType;
 
-        let domain_name = object_name(&domain.domainname, is_default_schema, "type")?;
+        let domain_name = self.type_target_name(
+            &domain.domainname,
+            self.statement_target_location(),
+            TypeResolution::Created,
+        )?;
 
         // Extract base type from type_name and map PG type names to Turso names
         let type_name_node = domain
             .type_name
             .as_ref()
             .ok_or_else(|| ParseError::internal_error("CREATE DOMAIN missing base type"))?;
-        let pg_type = extract_type_name_from_typename(type_name_node)?;
+        let pg_type = self.read_type_name(type_name_node)?.sql_name();
         if !type_name_node.typmods.is_empty() {
             let error =
                 ParseError::not_supported(format!("a type modifier on {pg_type} in CREATE DOMAIN"));
@@ -7071,7 +7083,7 @@ fn serial_sequence_namespace(tbl_name: &ast::QualifiedName) -> String {
 /// stored text of a CREATE TABLE names it so; a constraint is named after
 /// the bare name, as PostgreSQL names it. See docs/internals/namespaces.md.
 fn bare_table_name(name: &str) -> &str {
-    let Some(rest) = name.strip_prefix("__turso_ns") else {
+    let Some(rest) = strip_mangled_prefix(name) else {
         return name;
     };
     let digits = rest
@@ -7648,7 +7660,7 @@ fn is_serial_type(pg_type: &str) -> bool {
 // FIXME(pg-catalog): This maps PostgreSQL type names to Turso or SQLite type names by hand, and lowers types Turso does not have to another type: money to REAL; point, bit and xml to TEXT; oid and the reg types to INTEGER. A pg_type lookup replaces this.
 pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
     // Check for array types first
-    if pg_type.ends_with("[]") || pg_type.starts_with('_') {
+    if pg_type.ends_with("[]") || (pg_type.starts_with('_') && !is_mangled_name(pg_type)) {
         let (base, dims) = if pg_type.ends_with("[]") {
             // Count and strip all trailing [] (handles text[][] etc.)
             let trimmed = pg_type.trim_end_matches("[]");
@@ -8019,38 +8031,45 @@ fn role_list(
         .collect()
 }
 
-/// Translate `CREATE TYPE <name> AS ENUM (...)` to a Turso `CREATE TYPE ... AS
-/// ENUM`, which keeps the labels in the order they are given.
-fn translate_create_enum(
-    enum_stmt: &pg_query::protobuf::CreateEnumStmt,
-) -> Result<ast::Stmt, ParseError> {
-    use pg_query::protobuf::node::Node;
+impl PostgreSQLTranslator {
+    /// Translate `CREATE TYPE <name> AS ENUM (...)` to a Turso `CREATE TYPE ... AS
+    /// ENUM`, which keeps the labels in the order they are given.
+    fn translate_create_enum(
+        &self,
+        enum_stmt: &pg_query::protobuf::CreateEnumStmt,
+    ) -> Result<ast::Stmt, ParseError> {
+        use pg_query::protobuf::node::Node;
 
-    let type_name = object_name(&enum_stmt.type_name, is_default_schema, "type")?;
+        let type_name = self.type_target_name(
+            &enum_stmt.type_name,
+            self.statement_target_location(),
+            TypeResolution::Created,
+        )?;
 
-    // check_enum_labels checks the labels once the type's name is known to be
-    // free, as PostgreSQL does.
-    let mut labels = Vec::with_capacity(enum_stmt.vals.len());
-    for val_node in &enum_stmt.vals {
-        let Some(Node::String(s)) = &val_node.node else {
-            return Err(ParseError::internal_error(
-                "ENUM label must be a string literal",
-            ));
-        };
-        labels.push(ast::EnumLabel {
-            label: s.sval.clone(),
-            id: None,
-        });
+        // check_enum_labels checks the labels once the type's name is known to be
+        // free, as PostgreSQL does.
+        let mut labels = Vec::with_capacity(enum_stmt.vals.len());
+        for val_node in &enum_stmt.vals {
+            let Some(Node::String(s)) = &val_node.node else {
+                return Err(ParseError::internal_error(
+                    "ENUM label must be a string literal",
+                ));
+            };
+            labels.push(ast::EnumLabel {
+                label: s.sval.clone(),
+                id: None,
+            });
+        }
+
+        Ok(ast::Stmt::CreateType {
+            if_not_exists: false,
+            type_name,
+            body: ast::CreateTypeBody::Enum {
+                labels,
+                identity: None,
+            },
+        })
     }
-
-    Ok(ast::Stmt::CreateType {
-        if_not_exists: false,
-        type_name,
-        body: ast::CreateTypeBody::Enum {
-            labels,
-            identity: None,
-        },
-    })
 }
 
 /// The reason that `sql`, which is `ALTER TYPE ... ADD VALUE` or `ALTER TYPE
@@ -8088,42 +8107,49 @@ pub fn unsupported_alter_enum(sql: &str, has_position: bool) -> Option<&'static 
     None
 }
 
-/// Translate `ALTER TYPE <name> ADD VALUE ...` and `ALTER TYPE <name> RENAME
-/// VALUE ... TO ...`.
-fn translate_alter_enum(
-    alter: &pg_query::protobuf::AlterEnumStmt,
-) -> Result<ast::Stmt, ParseError> {
-    let type_name = object_name(&alter.type_name, is_default_schema, "type")?;
-    let check_label = |label: &str| {
-        if label.len() > MAX_IDENTIFIER_BYTES {
-            return Err(ParseError::sqlstate(
-                SQLSTATE_INVALID_NAME,
-                format!("invalid enum label \"{label}\""),
-            ));
-        }
-        Ok(())
-    };
-    check_label(&alter.new_val)?;
-    let body = if alter.old_val.is_empty() {
-        let position = if alter.new_val_neighbor.is_empty() {
-            None
-        } else if alter.new_val_is_after {
-            Some(ast::EnumPosition::After(alter.new_val_neighbor.clone()))
-        } else {
-            Some(ast::EnumPosition::Before(alter.new_val_neighbor.clone()))
+impl PostgreSQLTranslator {
+    /// Translate `ALTER TYPE <name> ADD VALUE ...` and `ALTER TYPE <name> RENAME
+    /// VALUE ... TO ...`.
+    fn translate_alter_enum(
+        &self,
+        alter: &pg_query::protobuf::AlterEnumStmt,
+    ) -> Result<ast::Stmt, ParseError> {
+        let type_name = self.type_target_name(
+            &alter.type_name,
+            self.statement_target_location(),
+            TypeResolution::Existing,
+        )?;
+        let check_label = |label: &str| {
+            if label.len() > MAX_IDENTIFIER_BYTES {
+                return Err(ParseError::sqlstate(
+                    SQLSTATE_INVALID_NAME,
+                    format!("invalid enum label \"{label}\""),
+                ));
+            }
+            Ok(())
         };
-        ast::AlterTypeBody::AddValue {
-            label: alter.new_val.clone(),
-            if_not_exists: alter.skip_if_new_val_exists,
-            position,
-        }
-    } else {
-        ast::AlterTypeBody::RenameValue {
-            from: alter.old_val.clone(),
-            to: alter.new_val.clone(),
-        }
-    };
-    Ok(ast::Stmt::AlterType { type_name, body })
+        check_label(&alter.new_val)?;
+        let body = if alter.old_val.is_empty() {
+            let position = if alter.new_val_neighbor.is_empty() {
+                None
+            } else if alter.new_val_is_after {
+                Some(ast::EnumPosition::After(alter.new_val_neighbor.clone()))
+            } else {
+                Some(ast::EnumPosition::Before(alter.new_val_neighbor.clone()))
+            };
+            ast::AlterTypeBody::AddValue {
+                label: alter.new_val.clone(),
+                if_not_exists: alter.skip_if_new_val_exists,
+                position,
+            }
+        } else {
+            ast::AlterTypeBody::RenameValue {
+                from: alter.old_val.clone(),
+                to: alter.new_val.clone(),
+            }
+        };
+        Ok(ast::Stmt::AlterType { type_name, body })
+    }
 }
 
 #[allow(clippy::vec_box)]
@@ -8339,130 +8365,6 @@ fn non_decimal_literal_as_decimal(literal: &str) -> Option<String> {
     Some(format!("{sign}{digits}"))
 }
 
-/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; money to REAL; inet to TEXT; the element type of most arrays), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
-/// Convert a pg_query TypeName to a Turso AST Type for use in CAST expressions.
-/// A type that the frontend registers, such as boolean, keeps its name, and
-/// so do other names, so that enums and domains resolve to their custom type.
-fn pg_type_name_to_ast_type(
-    type_name: &pg_query::protobuf::TypeName,
-) -> Result<ast::Type, ParseError> {
-    let pg_type = supported_type_name(type_name)?;
-    let is_array = !type_name.array_bounds.is_empty();
-
-    let name = match (pg_type.to_uppercase().as_str(), is_array) {
-        // The dialect applies the casts to these types, and tells them apart
-        // by their PostgreSQL names. An array keeps the SQLite name of its
-        // element type, which is the name core's arrays know.
-        ("REAL" | "FLOAT4", false) => "float4",
-        ("DOUBLE PRECISION" | "FLOAT8", false) => "float8",
-        ("TEXT", false) => "text",
-        ("UUID", _) => "uuid",
-        ("MACADDR", false) => "macaddr",
-        ("MACADDR8", false) => "macaddr8",
-        ("INET", false) => "inet",
-        ("CIDR", false) => "cidr",
-        ("OID", false) => "oid",
-        ("NAME", _) => "name",
-        ("REGCLASS", false) => "regclass",
-        ("REGTYPE", false) => "regtype",
-        ("SERIAL" | "SMALLSERIAL" | "OID" | "REGCLASS" | "REGTYPE", _) => "INTEGER",
-        ("BIGSERIAL", _) => "BIGINT",
-        ("NUMERIC" | "DECIMAL", _) => "numeric",
-        ("REAL" | "FLOAT4" | "DOUBLE PRECISION" | "FLOAT8" | "MONEY", _) => "REAL",
-        // The frontend registers these types, so the cast names the type
-        // and converts the value as a column of the type does.
-        ("SMALLINT" | "INT2", _) => "smallint",
-        ("INTEGER" | "INT" | "INT4", _) => "int4",
-        ("BIGINT" | "INT8", _) => "bigint",
-        ("BOOLEAN" | "BOOL", _) => "boolean",
-        ("DATE", _) => "date",
-        ("TIME", _) => "time",
-        ("TIMESTAMP", _) => "timestamp",
-        ("TIMESTAMPTZ", _) => "timestamptz",
-        // A json or jsonb value is checked and stored as a column of the type
-        // does, and the cast gives the value that type, which to_json() and
-        // the operators read. A cast to an array of json or jsonb converts
-        // each element so, and the operators see an array of that type.
-        ("JSON", _) => "json",
-        ("JSONB", _) => "jsonb",
-        // For CAST expressions, map all text-like PG types to TEXT.
-        ("VARCHAR", _) => "varchar",
-        ("BPCHAR", _) => "bpchar",
-        ("CHAR", false) => "char",
-        ("TEXT" | "XML" | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY", _) => "TEXT",
-        ("BYTEA", false) => "bytea",
-        ("BYTEA" | "BLOB", _) => "BLOB",
-        _ => &pg_type,
-    };
-
-    let array_dimensions = type_name.array_bounds.len() as u32;
-    check_array_dimensions(array_dimensions)?;
-    Ok(ast::Type {
-        name: name.to_string(),
-        size: None,
-        array_dimensions,
-    })
-}
-
-fn extract_type_name_from_typename(
-    type_name: &pg_query::protobuf::TypeName,
-) -> Result<String, ParseError> {
-    let mut name = supported_type_name(type_name)?;
-    if !type_name.array_bounds.is_empty() {
-        for _ in &type_name.array_bounds {
-            name.push_str("[]");
-        }
-    }
-    Ok(name)
-}
-
-/// The type name without its schema and array bounds, or an error if tursopg
-/// does not support the type. Casts, typed literals, column types and domains
-/// all read their type name here.
-fn supported_type_name(type_name: &pg_query::protobuf::TypeName) -> Result<String, ParseError> {
-    let name = object_name(&type_name.names, is_default_schema, "type")?;
-    check_type_is_supported(&name, type_name.array_bounds.len())?;
-    Ok(name)
-}
-
-/// Refuses the date and time types that tursopg does not support, and arrays
-/// of every date and time type and of numeric, whose elements core cannot
-/// order. `_name` is PostgreSQL's name for the array of
-/// `name`. The names are compared without regard to case, so a quoted `"DATE"`
-/// is refused too, although PostgreSQL would not find a type of that name.
-fn check_type_is_supported(name: &str, array_dimensions: usize) -> Result<(), ParseError> {
-    const DATETIME_TYPES: &[&str] = &[
-        "date",
-        "time",
-        "timetz",
-        "timestamp",
-        "timestamptz",
-        "interval",
-    ];
-    // The date and time types tursopg supports, as scalars only.
-    const SUPPORTED_DATETIME_TYPES: &[&str] =
-        &["date", "time", "timestamp", "timestamptz", "interval"];
-    let (element, is_array) = match name.strip_prefix('_') {
-        Some(element) => (element, true),
-        None => (name, array_dimensions > 0),
-    };
-    let element = element.to_ascii_lowercase();
-    let is_supported = match element.as_str() {
-        "numeric" | "decimal" => !is_array,
-        _ => {
-            !DATETIME_TYPES.contains(&element.as_str())
-                || (!is_array && SUPPORTED_DATETIME_TYPES.contains(&element.as_str()))
-        }
-    };
-    if is_supported {
-        return Ok(());
-    }
-    Err(ParseError::not_supported(format!(
-        "type \"{name}{}\"",
-        "[]".repeat(array_dimensions)
-    )))
-}
-
 /// Extract an integer value from a DefElem's arg node.
 fn extract_def_elem_int(elem: &pg_query::protobuf::DefElem) -> Option<i64> {
     use pg_query::protobuf::node::Node;
@@ -8483,14 +8385,6 @@ fn extract_def_elem_bool(elem: &pg_query::protobuf::DefElem) -> bool {
         Some(Node::Integer(i)) => i.ival != 0,
         _ => false,
     }
-}
-
-fn extract_type_name(col_def: &pg_query::protobuf::ColumnDef) -> Result<String, ParseError> {
-    let type_name = col_def
-        .type_name
-        .as_ref()
-        .ok_or_else(|| ParseError::internal_error("column missing type"))?;
-    extract_type_name_from_typename(type_name)
 }
 
 /// Extract integer type modifiers from a column definition.
@@ -8524,19 +8418,6 @@ fn type_name_integer_typmods(
             _ => Err(ParseError::not_supported("non-integer type modifier")),
         })
         .collect()
-}
-
-/// Whether a CAST to this type may write a type modifier: the types whose
-/// COERCE, or whose CAST conversion, takes the length or the digits.
-fn takes_modifier_in_cast(type_name: &pg_query::protobuf::TypeName) -> bool {
-    type_name.array_bounds.is_empty()
-        && extract_type_name_from_typename(type_name)
-            .ok()
-            .is_some_and(|name| {
-                ["varchar", "bpchar", "numeric"]
-                    .iter()
-                    .any(|takes| name.eq_ignore_ascii_case(takes))
-            })
 }
 
 /// The size that a type is written with: `varchar(5)` is `(5)` and

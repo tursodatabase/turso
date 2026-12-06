@@ -1,0 +1,416 @@
+# Types belong to a schema: two types of two schemas can have the same name.
+
+@database :memory:
+
+test enums-of-two-schemas-take-their-own-labels {
+    CREATE SCHEMA s;
+    CREATE TYPE public.color AS ENUM ('red', 'green');
+    CREATE TYPE s.color AS ENUM ('blue', 'yellow', 'red');
+    CREATE TABLE public.pa (c public.color);
+    CREATE TABLE s.sb (c s.color);
+    INSERT INTO public.pa VALUES ('red'), ('green');
+    INSERT INTO s.sb VALUES ('red'), ('blue'), ('yellow');
+    SELECT (SELECT string_agg(c::text, ',' ORDER BY c) FROM public.pa),
+           (SELECT string_agg(c::text, ',' ORDER BY c) FROM s.sb);
+}
+expect {
+    red,green|blue,yellow,red
+}
+
+test a-label-of-the-other-schema-is-refused {
+    CREATE SCHEMA s;
+    CREATE TYPE public.color AS ENUM ('red', 'green');
+    CREATE TYPE s.color AS ENUM ('blue', 'yellow', 'red');
+    CREATE TABLE public.pa (c public.color);
+    INSERT INTO public.pa VALUES ('blue');
+}
+@sqlstate 22P02
+expect error {
+    invalid input value for enum color: "blue"
+}
+
+test the-other-schema-refuses-a-label-of-public {
+    CREATE SCHEMA s;
+    CREATE TYPE public.color AS ENUM ('red', 'green');
+    CREATE TYPE s.color AS ENUM ('blue', 'yellow', 'red');
+    CREATE TABLE s.sb (c s.color);
+    INSERT INTO s.sb VALUES ('green');
+}
+@sqlstate 22P02
+expect error {
+    color: "green"
+}
+
+test two-enums-of-the-same-name-do-not-compare {
+    CREATE SCHEMA s;
+    CREATE TYPE public.color AS ENUM ('red', 'green');
+    CREATE TYPE s.color AS ENUM ('blue', 'yellow', 'red');
+    CREATE TABLE public.pa (c public.color);
+    CREATE TABLE s.sb (c s.color);
+    INSERT INTO public.pa VALUES ('red');
+    INSERT INTO s.sb VALUES ('red');
+    SELECT pa.c = sb.c FROM public.pa, s.sb;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist
+}
+
+test pg_type-has-a-row-for-each-schema {
+    CREATE SCHEMA s;
+    CREATE TYPE public.color AS ENUM ('red', 'green');
+    CREATE TYPE s.color AS ENUM ('blue', 'yellow', 'red');
+    SELECT n.nspname
+    FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+    WHERE t.typname = 'color' AND t.typtype = 'e'
+    ORDER BY n.nspname;
+}
+expect {
+    public
+    s
+}
+
+test a-name-without-a-schema-is-found-through-the-search-path {
+    CREATE SCHEMA s;
+    CREATE TYPE public.color AS ENUM ('red', 'green');
+    CREATE TYPE s.color AS ENUM ('blue', 'yellow', 'red');
+    SELECT 'green'::color;
+    SET search_path = s, public;
+    SELECT 'blue'::color;
+}
+expect {
+    green
+    blue
+}
+
+test a-name-without-a-schema-is-created-in-the-first-schema-of-the-search-path {
+    CREATE SCHEMA s;
+    SET search_path = s, public;
+    CREATE TYPE mood AS ENUM ('ok', 'sad');
+    CREATE TABLE t (m mood);
+    INSERT INTO t VALUES ('sad');
+    SELECT n.nspname FROM pg_type ty JOIN pg_namespace n ON n.oid = ty.typnamespace WHERE ty.typname = 'mood';
+}
+expect {
+    s
+}
+
+test a-type-of-one-schema-is-dropped-without-the-other {
+    CREATE SCHEMA s;
+    CREATE TYPE public.color AS ENUM ('red', 'green');
+    CREATE TYPE s.color AS ENUM ('blue', 'yellow', 'red');
+    CREATE TABLE public.pa (c public.color);
+    CREATE TABLE s.sb (c s.color);
+    INSERT INTO public.pa VALUES ('green');
+    DROP TABLE s.sb;
+    DROP TYPE s.color;
+    SELECT c FROM public.pa;
+}
+expect {
+    green
+}
+
+test a-type-that-a-table-uses-is-not-dropped {
+    CREATE SCHEMA s;
+    CREATE TYPE public.color AS ENUM ('red', 'green');
+    CREATE TYPE s.color AS ENUM ('blue', 'yellow', 'red');
+    CREATE TABLE s.sb (c s.color);
+    DROP TYPE s.color;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop type .*color
+}
+
+test an-enum-can-have-the-name-of-a-pseudo-type {
+    CREATE TYPE public.void AS ENUM ('a');
+    CREATE TABLE enum_named_void (c public.void);
+    INSERT INTO enum_named_void VALUES ('a');
+    SELECT c FROM enum_named_void;
+}
+expect {
+    a
+}
+
+test the-pseudo-type-is-still-refused-without-a-schema {
+    CREATE TYPE public.void AS ENUM ('a');
+    CREATE TABLE t (c void);
+}
+@sqlstate 42P16
+expect error {
+    column "c" has pseudo-type void
+}
+
+test a-type-name-near-the-identifier-limit-works-after-the-table-is-renamed {
+    CREATE SCHEMA s;
+    CREATE TYPE s.a_type_whose_name_has_sixty_three_characters_in_total_aaaaaaaa AS ENUM ('x', 'y');
+    CREATE TABLE s.t (c s.a_type_whose_name_has_sixty_three_characters_in_total_aaaaaaaa);
+    INSERT INTO s.t VALUES ('y');
+    ALTER TABLE s.t RENAME TO t2;
+    SELECT c FROM s.t2;
+}
+expect {
+    y
+}
+
+test a-type-name-with-a-space-works {
+    CREATE SCHEMA s;
+    CREATE TYPE s."my color" AS ENUM ('a', 'b');
+    CREATE TABLE s.t (c s."my color");
+    INSERT INTO s.t VALUES ('b');
+    SELECT c FROM s.t;
+}
+expect {
+    b
+}
+
+test the-prefix-of-a-key-is-not-a-type-name {
+    CREATE TABLE t (c "__turso_ns1_color");
+}
+@sqlstate 42704
+expect error {
+    type "__turso_ns1_color" does not exist
+}
+
+test a-domain-of-a-schema-is-dropped-and-made-again {
+    CREATE SCHEMA s;
+    CREATE DOMAIN s.positive AS int CHECK (VALUE > 0);
+    DROP DOMAIN s.positive;
+    CREATE DOMAIN s.positive AS int;
+    SELECT count(*) FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = 's' AND t.typname = 'positive';
+}
+expect {
+    1
+}
+
+test two-domains-of-the-same-name-keep-their-own-checks {
+    CREATE SCHEMA s;
+    CREATE DOMAIN public.small AS int CHECK (VALUE < 10);
+    CREATE DOMAIN s.small AS int CHECK (VALUE < 100);
+    CREATE TABLE public.a (v public.small);
+    CREATE TABLE s.b (v s.small);
+    INSERT INTO s.b VALUES (50);
+    INSERT INTO public.a VALUES (50);
+}
+@sqlstate 23514
+expect error {
+    violates check constraint
+}
+
+test a-schema-that-has-a-type-is-not-dropped-without-cascade {
+    CREATE SCHEMA s;
+    CREATE TYPE s.color AS ENUM ('red');
+    DROP SCHEMA s;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop schema "?s"? because other objects depend on it
+}
+
+test dropping-a-schema-with-cascade-drops-its-types-and-not-the-types-of-public {
+    CREATE SCHEMA s;
+    CREATE TYPE public.color AS ENUM ('red', 'green');
+    CREATE TYPE s.color AS ENUM ('blue');
+    CREATE DOMAIN s.positive AS int CHECK (VALUE > 0);
+    CREATE TABLE public.pa (c public.color);
+    INSERT INTO public.pa VALUES ('green');
+    DROP SCHEMA s CASCADE;
+    SELECT count(*) FROM pg_type WHERE typname IN ('color', 'positive');
+    SELECT c FROM public.pa;
+}
+expect {
+    1
+    green
+}
+
+test a-schema-made-again-after-a-drop-has-none-of-the-old-types {
+    CREATE SCHEMA s;
+    CREATE TYPE s.color AS ENUM ('blue');
+    DROP SCHEMA s CASCADE;
+    CREATE SCHEMA s;
+    SELECT count(*) FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = 's' AND t.typname = 'color';
+}
+expect {
+    0
+}
+
+test a-column-added-with-a-type-that-needs-quotes-keeps-the-type {
+    CREATE SCHEMA s;
+    CREATE TYPE s."my color" AS ENUM ('a', 'b');
+    CREATE TABLE s.t (id int);
+    ALTER TABLE s.t ADD COLUMN c s."my color";
+    INSERT INTO s.t (id, c) VALUES (1, 'b');
+    SELECT c FROM s.t;
+}
+expect {
+    b
+}
+
+test a-column-added-with-a-type-of-a-schema-refuses-the-labels-of-another {
+    CREATE SCHEMA s;
+    CREATE TYPE public.color AS ENUM ('red', 'green');
+    CREATE TYPE s.color AS ENUM ('blue');
+    CREATE TABLE s.t (id int);
+    ALTER TABLE s.t ADD COLUMN c s.color;
+    INSERT INTO s.t (id, c) VALUES (1, 'red');
+}
+@sqlstate 22P02
+expect error {
+    color: "red"
+}
+
+test format-type-names-the-schema-of-a-type-that-the-search-path-does-not-reach {
+    CREATE SCHEMA s;
+    CREATE TYPE public.color AS ENUM ('b');
+    CREATE TYPE s.color AS ENUM ('a');
+    SELECT format_type('s.color'::regtype, NULL), format_type('public.color'::regtype, NULL);
+    SET search_path = s, public;
+    SELECT format_type('s.color'::regtype, NULL), format_type('public.color'::regtype, NULL);
+}
+expect {
+    s.color|color
+    color|public.color
+}
+
+test a-schema-called-main-is-no-schema-for-a-type {
+    CREATE TYPE main.color AS ENUM ('a');
+}
+@sqlstate 3F000
+expect error {
+    schema "main" does not exist
+}
+
+test dropping-a-schema-drops-a-domain-before-the-domain-it-is-based-on {
+    CREATE SCHEMA s;
+    CREATE DOMAIN s.a AS int;
+    CREATE DOMAIN s.b AS s.a;
+    DROP SCHEMA s CASCADE;
+    SELECT count(*) FROM pg_type WHERE typname IN ('a', 'b');
+}
+expect {
+    0
+}
+
+test a-view-that-casts-to-a-type-of-a-schema-keeps-the-type {
+    CREATE SCHEMA s;
+    CREATE TYPE s.color AS ENUM ('red', 'blue');
+    CREATE VIEW public.v AS SELECT 'red'::s.color AS c;
+    SELECT c FROM public.v;
+}
+expect {
+    red
+}
+
+test a-check-constraint-that-casts-to-a-type-of-a-schema-keeps-the-type {
+    CREATE SCHEMA s;
+    CREATE TYPE s.color AS ENUM ('red', 'blue');
+    CREATE TABLE public.t (c text, CHECK (c::s.color IS NOT NULL));
+    INSERT INTO public.t VALUES ('red');
+    INSERT INTO public.t VALUES ('green');
+}
+@sqlstate 22P02
+expect error {
+    invalid input value for enum
+}
+
+test an-array-of-a-type-of-a-schema-is-cast {
+    CREATE SCHEMA s;
+    CREATE TYPE s.color AS ENUM ('red', 'blue');
+    SELECT ARRAY['red', 'blue']::s.color[];
+}
+expect {
+    {red,blue}
+}
+
+test a-domain-of-public-can-be-based-on-an-enum-of-another-schema {
+    CREATE SCHEMA s;
+    CREATE TYPE s.color AS ENUM ('red', 'blue');
+    CREATE DOMAIN public.shade AS s.color;
+    CREATE TABLE public.t (c public.shade);
+    INSERT INTO public.t VALUES ('blue');
+    SELECT c FROM public.t;
+}
+expect {
+    blue
+}
+
+test a-type-made-in-a-rolled-back-transaction-can-be-made-again {
+    CREATE SCHEMA s;
+    BEGIN;
+    CREATE TYPE s.t AS ENUM ('a');
+    ROLLBACK;
+    CREATE TYPE s.t AS ENUM ('b');
+    SELECT e.enumlabel FROM pg_enum e JOIN pg_type t ON t.oid = e.enumtypid WHERE t.typname = 't';
+}
+expect {
+    b
+}
+
+test a-type-of-public-is-found-first-when-pg-catalog-is-listed-last {
+    SET search_path = public, pg_catalog;
+    CREATE TYPE public.void AS ENUM ('a');
+    SELECT 'a'::void;
+    SELECT format_type('public.void'::regtype, NULL);
+}
+expect {
+    a
+    void
+}
+
+test a-prepared-statement-finds-its-types-again-after-search-path-changes {
+    CREATE SCHEMA s;
+    CREATE TYPE public.color AS ENUM ('red', 'green');
+    CREATE TYPE s.color AS ENUM ('blue');
+    PREPARE p AS SELECT 'green'::color;
+    SET search_path = s, public;
+    EXECUTE p;
+}
+@sqlstate 22P02
+expect error {
+    invalid input value for enum
+}
+
+test drop-type-if-exists-skips-a-missing-type-of-a-schema {
+    CREATE SCHEMA s;
+    DROP TYPE IF EXISTS s.missing;
+    SELECT 1;
+}
+expect {
+    1
+}
+
+test drop-type-of-a-missing-type-of-a-schema-fails-with-42704 {
+    CREATE SCHEMA s;
+    DROP TYPE s.missing;
+}
+@sqlstate 42704
+expect error {
+    (does not exist|no such type)
+}
+
+@skip-if postgres "PostgreSQL lets a superuser create a type in pg_catalog; tursopg refuses it with 42501 for everyone"
+test a-type-cannot-be-made-in-pg-catalog {
+    CREATE TYPE pg_catalog.foo AS ENUM ('a');
+}
+@sqlstate 42501
+expect error {
+    permission denied
+}
+
+@skip-if postgres "PostgreSQL lets a superuser create a type in pg_catalog; tursopg refuses it with 42501 for everyone"
+test a-domain-cannot-be-made-in-pg-catalog {
+    CREATE DOMAIN pg_catalog.foo AS int;
+}
+@sqlstate 42501
+expect error {
+    permission denied
+}
+
+test a-message-about-a-type-of-a-schema-shows-the-name-that-the-user-wrote {
+    CREATE SCHEMA s;
+    CREATE TYPE s.color AS ENUM ('r', 'g');
+    SELECT 'r'::s.color COLLATE "C";
+}
+expect error {
+    collations are not supported by type (s\.)?color
+}

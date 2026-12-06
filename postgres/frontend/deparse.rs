@@ -75,7 +75,7 @@ fn enum_type_name(conn: &Connection, declared_type: &str) -> Option<String> {
     let schema = conn.current_schema();
     let type_def = schema.get_type_def_unchecked(declared_type)?;
     type_def.enum_values()?;
-    crate::catalog::custom_type_name(conn, crate::catalog::user_type_oid(&type_def.name))
+    crate::catalog::custom_type_name(conn, crate::catalog::user_type_oid(type_def.stored_name()))
 }
 
 /// FIXME(pg-catalog): This recomputes the PostgreSQL type of each printed expression by hand: it hand-codes the implicit pg_cast entries among smallint, integer, bigint and numeric (`number_rank`), and finds a boolean constant by the shape `CAST(1 AS boolean)` that the translator lowers `true` to. The typed expression tree of the binder, with its implicit casts from pg_cast, replaces this.

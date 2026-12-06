@@ -1161,7 +1161,7 @@ impl TypeRef {
     /// written with.
     pub fn name(&self) -> &str {
         match &self.identity {
-            TypeIdentity::Registered(type_def) => &type_def.name,
+            TypeIdentity::Registered(type_def) => type_def.stored_name(),
             TypeIdentity::Name(name) => name,
         }
     }

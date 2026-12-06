@@ -1958,7 +1958,8 @@ fn translate_function_call_expr(
                     let Some((tag_index, variant)) = union_td.find_union_variant(&tag_name) else {
                         return Err(crate::LimboError::ParseError(format!(
                             "unknown variant '{}' in union type '{}'",
-                            tag_name, union_td.name
+                            tag_name,
+                            union_td.display_name()
                         )));
                     };
                     // If the variant's type is itself a union, set

@@ -286,7 +286,7 @@ pub fn translate_create_index(
                         bail_parse_error!(
                             "cannot create index on column '{}' of type '{}': type has no order",
                             col.name,
-                            type_def.name
+                            type_def.display_name()
                         );
                     }
                 }
@@ -1116,7 +1116,7 @@ fn resolve_sorted_columns_with_catalog(
                         crate::bail_parse_error!(
                             "cannot index the virtual column {} of enum type {}: the index would sort its ids as integers, not in the order of the enum",
                             column_name,
-                            type_def.name
+                            type_def.display_name()
                         );
                     }
                 }
@@ -1144,7 +1144,7 @@ fn resolve_sorted_columns_with_catalog(
                     if schema.type_is_enum(type_def) {
                         crate::bail_parse_error!(
                             "cannot index an expression of enum type {}: the index would sort its ids as integers, not in the order of the enum",
-                            type_def.name
+                            type_def.display_name()
                         );
                     }
                 }

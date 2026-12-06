@@ -58,7 +58,11 @@ pub enum ParseError {
     /// without a schema. If the schema does not exist, PostgreSQL reports the
     /// missing schema. Only a caller with a connection can find that out.
     #[error("a schema-qualified {kind} name is not supported")]
-    SchemaQualifiedName { kind: String, schema: String },
+    SchemaQualifiedName {
+        kind: String,
+        schema: String,
+        name: String,
+    },
     /// A type of a function's parameter or result that is not built in. It
     /// is a relation or a custom type, which tursopg does not support in a
     /// function, or it does not exist. Only a caller with a connection can
@@ -78,7 +82,7 @@ pub enum ParseError {
 
 impl ParseError {
     /// An error that PostgreSQL reports with SQLSTATE `sqlstate`.
-    pub(crate) fn sqlstate(sqlstate: &'static str, message: impl Into<String>) -> Self {
+    pub fn sqlstate(sqlstate: &'static str, message: impl Into<String>) -> Self {
         Self::Sqlstate {
             sqlstate,
             message: message.into(),
@@ -190,7 +194,7 @@ fn restore_stored_relation_names(
         // name. Applying its identifier limit again can sever table/index and
         // foreign-key references when loading a schema.
         if relation.schemaname.is_empty()
-            && relation.relname.starts_with("__turso_ns")
+            && names::is_mangled_name(&relation.relname)
             && relation.location >= 0
         {
             let start = relation.location as usize;
@@ -309,9 +313,9 @@ pub fn quote_identifier(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
-/// `sql` with `schema` in front of the table name that starts at byte
+/// `sql` with `schema` in front of the name that starts at byte
 /// offset `location`.
-pub fn qualify_create_table_name(sql: &str, location: usize, schema: &str) -> String {
+pub fn qualify_name_at(sql: &str, location: usize, schema: &str) -> String {
     let mut sql = sql.to_string();
     sql.insert_str(location, &format!("{}.", quote_identifier(schema)));
     sql
@@ -794,6 +798,32 @@ fn identity_constraint_end(sql: &str, location: usize) -> Result<usize, ParseErr
         }
     }
     Ok(end)
+}
+
+/// The offset of the name that `CREATE TYPE`, `CREATE DOMAIN` or `ALTER TYPE`
+/// makes or changes: the token after the two first words of `sql`.
+pub(crate) fn type_statement_target_location(sql: &str) -> Option<usize> {
+    use pg_query::protobuf::Token;
+
+    let scan = pg_query::scan(sql).ok()?;
+    let mut tokens = scan.tokens.iter().filter(|token| {
+        token.token != Token::CComment as i32 && token.token != Token::SqlComment as i32
+    });
+    let first = tokens.next()?.token;
+    let second = tokens.next()?.token;
+    let makes_or_changes = first == Token::Create as i32 || first == Token::Alter as i32;
+    let is_type = second == Token::TypeP as i32 || second == Token::DomainP as i32;
+    (makes_or_changes && is_type)
+        .then(|| tokens.next().map(|token| token.start as usize))
+        .flatten()
+}
+
+/// The identifier at byte offset `location` of `sql`, read whole: the name
+/// that pg_query cut at its identifier limit.
+pub(crate) fn name_at_location(sql: &str, location: usize) -> Option<String> {
+    let end = qualified_name_end(sql, location).ok()?;
+    sql.get(location..end)
+        .map(|text| turso_ast::Name::from_string(text).as_str().to_string())
 }
 
 /// The byte offset just past the name that starts at byte offset

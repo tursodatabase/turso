@@ -9,7 +9,8 @@ use std::fmt::{self, Debug, Display, Formatter};
 use std::marker::PhantomData;
 use std::sync::Arc;
 use turso_core::ast::{self, NullsOrder, RefAct, SortOrder};
-use turso_core::schema::{ForeignKeyTargetProblem, RelationKind};
+use turso_core::schema::type_key::TypeKey;
+use turso_core::schema::{ForeignKeyTargetProblem, RelationKind, TypeDef};
 use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
@@ -112,7 +113,8 @@ impl Dialect for PostgresDialect {
             Some(next) => next.stmt_location as usize,
             None => sql.len(),
         };
-        let translator = turso_pg_parser::translator::PostgreSQLTranslator::new();
+        let translator =
+            turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(sql);
         match translator.translate_with_prereqs(&parse_result) {
             Ok(translated) => Ok((Some(translated.cmd), consumed)),
             Err(_) => self.parse_internal(sql),
@@ -164,7 +166,8 @@ impl Dialect for PostgresDialect {
         };
 
         let parse_result = turso_pg_parser::parse_stored_table(raw_sql).map_err(sql_parse_error)?;
-        let translator = turso_pg_parser::translator::PostgreSQLTranslator::new();
+        let translator =
+            turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(raw_sql);
         let stmt = translator
             .translate(&parse_result)
             .map_err(sql_parse_error)?;
@@ -189,7 +192,8 @@ impl Dialect for PostgresDialect {
         };
 
         let parse_result = turso_pg_parser::parse_stored_table(raw_sql).map_err(sql_parse_error)?;
-        let translator = turso_pg_parser::translator::PostgreSQLTranslator::new();
+        let translator =
+            turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(raw_sql);
         let stmt = translator
             .translate(&parse_result)
             .map_err(sql_parse_error)?;
@@ -669,7 +673,7 @@ impl DialectChecks for PostgresDialect {
             turso_pg_parser::sqlstate::SQLSTATE_INVALID_TABLE_DEFINITION,
             format!(
                 "column \"{column}\" has pseudo-type {}{}",
-                type_def.name,
+                type_def.display_name(),
                 "[]".repeat(array_dimensions as usize)
             ),
             None,
@@ -684,7 +688,7 @@ impl DialectChecks for PostgresDialect {
             turso_pg_parser::sqlstate::SQLSTATE_DATATYPE_MISMATCH,
             format!(
                 "\"{}\" is not a valid base type for a domain",
-                type_def.name
+                type_def.display_name()
             ),
             None,
         ))
@@ -2132,7 +2136,7 @@ fn attribute_type_oid(
     is_strict: bool,
 ) -> i64 {
     let (element, is_enum) = match schema.get_type_def(&column.ty_str, is_strict) {
-        Some(td) if !td.is_builtin => (user_type_oid(&td.name), td.enum_values().is_some()),
+        Some(td) if !td.is_builtin => (user_type_oid(td.stored_name()), td.enum_values().is_some()),
         _ => (sqlite_type_to_pg_oid(&column.ty_str), false),
     };
     if column.array_dimensions() == 0 {
@@ -2919,25 +2923,33 @@ pub(crate) fn custom_type_name(conn: &Connection, oid: i64) -> Option<String> {
     } else {
         (oid, "")
     };
-    let name = schema
-        .type_registry
-        .values()
-        .find(|ty| {
-            !ty.is_builtin
-                && user_type_oid(&ty.name) == element_oid
-                && (suffix.is_empty() || ty.enum_values().is_some())
-        })
-        .map(|ty| quote_identifier(&written_type_name(&ty.name)))?;
-    // A type is in public, and format_type names the schema when the search
-    // path does not reach it, as it does in a session of pg_dump.
-    let visible = crate::session::current_schemas(conn, true)
-        .iter()
-        .any(|schema| schema.eq_ignore_ascii_case("public"));
-    Some(if visible {
+    let ty = schema.type_registry().values().find(|ty| {
+        !ty.is_builtin
+            && user_type_oid(ty.stored_name()) == element_oid
+            && (suffix.is_empty() || ty.enum_values().is_some())
+    })?;
+    let name = quote_identifier(ty.display_name());
+    Some(if type_is_visible(conn, ty) {
         format!("{name}{suffix}")
     } else {
-        format!("public.{name}{suffix}")
+        let namespace = user_type_namespace(ty);
+        format!(
+            "{}.{name}{suffix}",
+            quote_identifier(schema_name_of(&schema, namespace))
+        )
     })
+}
+
+/// Whether the search path reaches `type_def` before any other type of its name.
+fn type_is_visible(conn: &Connection, type_def: &TypeDef) -> bool {
+    let found = crate::pg_type::resolve_type(conn, None, type_def.display_name());
+    matches!(found, Some(crate::pg_type::ResolvedType::User(found)) if found.key() == type_def.key())
+}
+
+fn user_type_namespace(type_def: &TypeDef) -> NamespaceId {
+    type_def
+        .namespace()
+        .expect("a type that a user made belongs to a namespace")
 }
 
 /// The name of a type of the registry as it was written, without the quotes
@@ -2980,7 +2992,7 @@ impl SnapshotRows for PgTypeTable {
         }
 
         let schema = conn.current_schema();
-        for td in schema.type_registry.values() {
+        for td in schema.type_registry().values() {
             if td.is_builtin {
                 continue;
             }
@@ -2996,7 +3008,7 @@ impl SnapshotRows for PgTypeTable {
             };
             let (typtype, typcategory, typbasetype) = if td.is_domain {
                 let base_oid = match schema.get_type_def_unchecked(td.base()) {
-                    Some(base) if !base.is_builtin => user_type_oid(&base.name),
+                    Some(base) if !base.is_builtin => user_type_oid(base.stored_name()),
                     _ => sqlite_type_to_pg_oid(td.base()),
                 };
                 let base_category = built_in_type(base_oid).map_or("U", |ty| ty.category);
@@ -3006,49 +3018,58 @@ impl SnapshotRows for PgTypeTable {
             } else {
                 ("b", "U", 0)
             };
-            let oid = user_type_oid(&td.name);
-            let storage = type_storage(&schema, &td.name);
+            let oid = user_type_oid(td.stored_name());
+            let storage = type_storage(&schema, td.stored_name());
             let not_null = i64::from(td.is_domain && td.not_null);
             rows.push(vec![
                 Value::from_i64(oid),                                                // oid
-                Value::Text(written_type_name(&td.name).into()),                     // typname
-                Value::from_i64(2200),          // typnamespace (public)
-                Value::from_i64(10),            // typowner
-                Value::from_i64(4),             // typlen
-                Value::from_i64(1),             // typbyval
-                Value::build_text(typtype),     // typtype
-                Value::build_text(typcategory), // typcategory
-                Value::from_i64(0),             // typispreferred
-                Value::from_i64(1),             // typisdefined
-                Value::build_text(","),         // typdelim
-                Value::from_i64(0),             // typrelid
-                Value::Null,                    // typsubscript
-                Value::from_i64(0),             // typelem
+                Value::Text(td.display_name().into()),                               // typname
+                Value::from_i64(type_namespace_oid(&schema, td)),                    // typnamespace
+                Value::from_i64(10),                                                 // typowner
+                Value::from_i64(4),                                                  // typlen
+                Value::from_i64(1),                                                  // typbyval
+                Value::build_text(typtype),                                          // typtype
+                Value::build_text(typcategory),                                      // typcategory
+                Value::from_i64(0),     // typispreferred
+                Value::from_i64(1),     // typisdefined
+                Value::build_text(","), // typdelim
+                Value::from_i64(0),     // typrelid
+                Value::Null,            // typsubscript
+                Value::from_i64(0),     // typelem
                 Value::from_i64(if is_enum { enum_array_type_oid(oid) } else { 0 }), // typarray
-                enum_proc(3506),                // typinput (enum_in)
-                enum_proc(3507),                // typoutput (enum_out)
-                enum_proc(3532),                // typreceive (enum_recv)
-                enum_proc(3533),                // typsend (enum_send)
-                Value::build_text("-"),         // typmodin
-                Value::Null,                    // typmodout
-                Value::Null,                    // typanalyze
-                Value::build_text("i"),         // typalign
-                Value::build_text(storage),     // typstorage
-                Value::from_i64(not_null),      // typnotnull
-                Value::from_i64(typbasetype),   // typbasetype
-                Value::from_i64(-1),            // typtypmod
-                Value::from_i64(0),             // typndims
-                Value::from_i64(0),             // typcollation
-                Value::Null,                    // typdefaultbin
-                Value::Null,                    // typdefault
-                Value::Null,                    // typacl
+                enum_proc(3506),        // typinput (enum_in)
+                enum_proc(3507),        // typoutput (enum_out)
+                enum_proc(3532),        // typreceive (enum_recv)
+                enum_proc(3533),        // typsend (enum_send)
+                Value::build_text("-"), // typmodin
+                Value::Null,            // typmodout
+                Value::Null,            // typanalyze
+                Value::build_text("i"), // typalign
+                Value::build_text(storage), // typstorage
+                Value::from_i64(not_null), // typnotnull
+                Value::from_i64(typbasetype), // typbasetype
+                Value::from_i64(-1),    // typtypmod
+                Value::from_i64(0),     // typndims
+                Value::from_i64(0),     // typcollation
+                Value::Null,            // typdefaultbin
+                Value::Null,            // typdefault
+                Value::Null,            // typacl
             ]);
             if is_enum {
-                rows.push(enum_array_type_row(&written_type_name(&td.name), oid));
+                rows.push(enum_array_type_row(
+                    td.display_name(),
+                    oid,
+                    type_namespace_oid(&schema, td),
+                ));
             }
         }
         rows
     }
+}
+
+/// The oid of the schema that has the type.
+fn type_namespace_oid(schema: &Schema, type_def: &TypeDef) -> i64 {
+    namespace_oid(schema, user_type_namespace(type_def))
 }
 
 /// The `pg_type` row of the array type of an enum type.
@@ -3056,11 +3077,11 @@ impl SnapshotRows for PgTypeTable {
 /// FIXME(pg-catalog): The functions of an array type are the ones that
 /// `pg_proc` lists, which tursopg does not have under their oids. A `pg_proc`
 /// with them replaces these names.
-fn enum_array_type_row(enum_name: &str, enum_oid: i64) -> Vec<Value> {
+fn enum_array_type_row(enum_name: &str, enum_oid: i64, namespace_oid: i64) -> Vec<Value> {
     vec![
         Value::from_i64(enum_array_type_oid(enum_oid)), // oid
         Value::Text(format!("_{enum_name}").into()),    // typname
-        Value::from_i64(2200),                          // typnamespace (public)
+        Value::from_i64(namespace_oid),                 // typnamespace
         Value::from_i64(10),                            // typowner
         Value::from_i64(-1),                            // typlen
         Value::from_i64(0),                             // typbyval
@@ -5233,9 +5254,9 @@ impl PgGetTableDefCursor {
 }
 
 /// `sql`, the stored text of table `table_name` of `namespace`, with the
-/// names a user writes: the stored text names the table and the tables its
-/// foreign keys refer to by their mangled names. A foreign key target in
-/// another schema is named with its schema.
+/// names a user writes: the stored text names the table, the tables its
+/// foreign keys refer to and the types of its columns by their mangled names.
+/// A name in another schema is written with its schema.
 fn ddl_with_user_names(
     schema: &Schema,
     namespace: NamespaceId,
@@ -5245,27 +5266,36 @@ fn ddl_with_user_names(
     let Ok(parse_result) = turso_pg_parser::parse(sql) else {
         return sql.to_string();
     };
+    let translator = turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(sql);
+    if translator.translate(&parse_result).is_err() {
+        return sql.to_string();
+    }
+    let mut names: Vec<(usize, NamespaceId, String)> =
+        turso_pg_parser::foreign_key_tables(&parse_result)
+            .into_iter()
+            .map(|table| {
+                let (target, bare) = schema.demangle_name(&table.name);
+                (table.location, target, bare.to_string())
+            })
+            .filter(|(_, target, _)| !target.is_root())
+            .collect();
+    for (location, text) in translator.written_type_keys() {
+        let key = TypeKey::parse(&text);
+        if let Some(type_namespace) = key.namespace() {
+            names.push((location, type_namespace, key.name().to_string()));
+        }
+    }
+    names.sort_by_key(|(location, ..)| std::cmp::Reverse(*location));
     let mut ddl = sql.to_string();
     // From the last name to the first, so the offsets of the others hold.
-    for table in turso_pg_parser::foreign_key_tables(&parse_result)
-        .iter()
-        .rev()
-    {
-        let (target, bare) = schema.demangle_name(&table.name);
-        if target.is_root() {
-            continue;
-        }
-        let Ok(renamed) = turso_pg_parser::name_at(&ddl, table.location, bare) else {
+    for (location, target, bare) in names {
+        let Ok(renamed) = turso_pg_parser::name_at(&ddl, location, &bare) else {
             return sql.to_string();
         };
         ddl = if target == namespace {
             renamed
         } else {
-            turso_pg_parser::qualify_create_table_name(
-                &renamed,
-                table.location,
-                schema_name_of(schema, target),
-            )
+            turso_pg_parser::qualify_name_at(&renamed, location, schema_name_of(schema, target))
         };
     }
     turso_pg_parser::name_create_table(&ddl, table_name).unwrap_or(ddl)

@@ -2752,7 +2752,7 @@ pub(crate) fn validate_pg_input(
     // FIXME(pg-catalog): The text of an array, of an enum or a domain, and of a row type is not checked, because none of them has an INPUT. An INPUT for each type made by CREATE TYPE and for arrays replaces this refusal (see `Type::input`).
     let element_name = match ty.kind {
         NamedTypeKind::BuiltIn { typname, .. } => typname,
-        NamedTypeKind::Custom | NamedTypeKind::RowOfRelation => ty.written_name.as_str(),
+        NamedTypeKind::Custom { .. } | NamedTypeKind::RowOfRelation => ty.written_name.as_str(),
     };
     let not_supported = || {
         sqlstate_error(

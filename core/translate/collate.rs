@@ -1126,7 +1126,7 @@ fn check_comparable(
 fn dialect_casts_to_compare(dialect: &dyn Dialect, x: &TypeDef, y: &TypeDef) -> bool {
     let operand = |ty: &TypeDef| {
         OperandType::Registered(crate::ast::Type {
-            name: ty.name.clone(),
+            name: ty.stored_name().to_string(),
             size: None,
             array_dimensions: 0,
         })
@@ -1147,7 +1147,7 @@ fn dialect_casts_to_compare(dialect: &dyn Dialect, x: &TypeDef, y: &TypeDef) -> 
 /// PostgreSQL's result is a timestamptz, which we would print without `+00`.
 /// Delete it when pg_operator and pg_cast are vendored.
 fn timestamp_compared_with_timestamptz(x: &TypeDef, y: &TypeDef) -> bool {
-    let is = |ty: &TypeDef, name: &str| ty.name.eq_ignore_ascii_case(name);
+    let is = |ty: &TypeDef, name: &str| ty.stored_name().eq_ignore_ascii_case(name);
     (is(x, "timestamp") && is(y, "timestamptz")) || (is(x, "timestamptz") && is(y, "timestamp"))
 }
 

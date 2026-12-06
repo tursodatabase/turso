@@ -16,9 +16,10 @@ pub(crate) fn object_name(
     unqualified_name(&names, allowed_schema)
         .cloned()
         .ok_or_else(|| match names.as_slice() {
-            [schema, _] => ParseError::SchemaQualifiedName {
+            [schema, name] => ParseError::SchemaQualifiedName {
                 kind: kind.to_string(),
                 schema: schema.clone(),
+                name: name.clone(),
             },
             _ => ParseError::not_supported(format!("a schema-qualified {kind} name")),
         })
@@ -51,6 +52,17 @@ pub(crate) fn unqualified_name(
         [schema, name] if allowed_schema(schema) => Some(name),
         _ => None,
     }
+}
+
+/// What the name of an object of a namespace starts with in stored text.
+const MANGLED_NAME_PREFIX: &str = "__turso_ns";
+
+pub(crate) fn is_mangled_name(name: &str) -> bool {
+    name.starts_with(MANGLED_NAME_PREFIX)
+}
+
+pub(crate) fn strip_mangled_prefix(name: &str) -> Option<&str> {
+    name.strip_prefix(MANGLED_NAME_PREFIX)
 }
 
 pub(crate) fn is_pg_catalog(schema: &str) -> bool {

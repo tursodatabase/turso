@@ -27,6 +27,7 @@ mod operator_function;
 mod pseudo;
 mod regclass;
 mod regtype;
+mod resolve;
 mod text;
 mod uuid;
 mod varchar;
@@ -66,6 +67,9 @@ pub(crate) use numeric_operators::{
 pub(crate) use oid::{check_oid_range, oid_input};
 pub(crate) use regclass::{parse_regclass, RegClassInput};
 pub(crate) use regtype::{regtype_oid_of_text, regtype_text};
+pub(crate) use resolve::{
+    resolve_type, resolve_user_type, type_exists, type_has_array, ResolvedType,
+};
 pub use text::Text;
 pub(crate) use uuid::{random_uuid, uuid_bytes, uuid_output};
 pub use varchar::Varchar;
@@ -77,9 +81,8 @@ fn is_c_space(byte: u8) -> bool {
 }
 
 use crate::error::sqlstate_error;
-use crate::session::relation_lookup_namespaces;
 use std::sync::Arc;
-use turso_core::schema::{RelationKind, SchemaBuilder};
+use turso_core::schema::SchemaBuilder;
 use turso_core::types::{Order, TextInput, Type};
 use turso_core::{Connection, Result};
 use turso_pg_parser::sqlstate::{
@@ -377,7 +380,7 @@ pub fn type_input(oid: i64) -> Option<TextInput> {
     built_in_type(oid)?.support.input()
 }
 
-// FIXME(pg-catalog): `lookup_type_name` is the one place that says what a type name written as text is. The names written in a statement do not come here yet: the translator of turso_pg_parser maps them by its own lists (`map_pg_type`, `pg_type_name_to_ast_type`, and `BASE_TYPES`, `PSEUDO_TYPES` and `POLYMORPHIC_TYPES` in create_function.rs) and passes a name it does not know on, so `1::nosuchtype` is not refused. `pg_type_oid` of catalog.rs is not a lookup of a written name: it reads the type of a stored column, and knows names of SQLite such as `tinyint`. When casts, column types and function signatures resolve their type names here, those lists go away.
+// FIXME(pg-catalog): `lookup_type_name` is the one place that says what a type name written as text is. The names written in a statement do not come here yet: the translator of turso_pg_parser maps them by its own lists (`map_pg_type`, `cast_target_type`, and `BASE_TYPES`, `PSEUDO_TYPES` and `POLYMORPHIC_TYPES` in create_function.rs) and passes a name it does not know on, so `1::nosuchtype` is not refused. `pg_type_oid` of catalog.rs is not a lookup of a written name: it reads the type of a stored column, and knows names of SQLite such as `tinyint`. When casts, column types and function signatures resolve their type names here, those lists go away.
 
 /// A type that a name written in SQL stands for.
 #[derive(Debug)]
@@ -385,8 +388,6 @@ pub(crate) struct NamedType {
     /// The name of the type as PostgreSQL writes it in an error, with its
     /// schema when the name was written with one.
     pub(crate) written_name: String,
-    /// The name without its schema.
-    pub(crate) name: String,
     /// The modifiers written after the name, such as 10 and 2 in
     /// `numeric(10, 2)`.
     pub(crate) modifiers: Vec<i64>,
@@ -400,8 +401,8 @@ pub(crate) enum NamedTypeKind {
     /// A type with a row in the pg_type of tursopg, and the typname of the
     /// row.
     BuiltIn { oid: i64, typname: &'static str },
-    /// A type made by CREATE TYPE or CREATE DOMAIN.
-    Custom,
+    /// A type made by CREATE TYPE or CREATE DOMAIN, with its key.
+    Custom { key: String },
     /// The row type of a table, a view or a sequence.
     RowOfRelation,
 }
@@ -443,7 +444,7 @@ pub(crate) fn lookup_type_name(conn: &Arc<Connection>, text: &str) -> Result<Nam
     };
     let takes_modifiers = match kind {
         NamedTypeKind::BuiltIn { oid, .. } => type_modifier_input(oid).is_some(),
-        NamedTypeKind::Custom | NamedTypeKind::RowOfRelation => false,
+        NamedTypeKind::Custom { .. } | NamedTypeKind::RowOfRelation => false,
     };
     if !written.modifiers.is_empty() && !takes_modifiers {
         return Err(sqlstate_error(
@@ -454,7 +455,6 @@ pub(crate) fn lookup_type_name(conn: &Arc<Connection>, text: &str) -> Result<Nam
     }
     Ok(NamedType {
         written_name,
-        name: written.name,
         modifiers: written.modifiers,
         array_dimensions,
         kind,
@@ -570,17 +570,12 @@ fn lookup_type(conn: &Arc<Connection>, written: &WrittenTypeName) -> Option<(Nam
             ));
         }
     }
-    if schema == Some("pg_catalog") {
-        return None;
-    }
-    let kind = match type_in_schemas(conn, schema, &written.name)? {
-        TypeInSchema::Registered {
-            is_builtin: false, ..
-        } => NamedTypeKind::Custom,
-        TypeInSchema::Registered {
-            is_builtin: true, ..
-        } => return None,
-        TypeInSchema::RowOfRelation => NamedTypeKind::RowOfRelation,
+    let kind = match resolve_type(conn, schema, &written.name)? {
+        ResolvedType::User(type_def) => NamedTypeKind::Custom {
+            key: type_def.stored_name().to_string(),
+        },
+        ResolvedType::BuiltIn(_) => return None,
+        ResolvedType::RowOfRelation => NamedTypeKind::RowOfRelation,
     };
     Some((kind, written.array_dimensions))
 }
@@ -595,53 +590,6 @@ pub(crate) fn built_in_type_named(typname: &str) -> Option<(i64, &'static str, u
     }
     let element = named(typname.strip_prefix('_')?)?;
     Some((element.oid, element.name, 1))
-}
-
-/// Whether `name` is a type that the schemas of `schema` have: the row type
-/// of a table, view or sequence, or a type of the type registry.
-pub(crate) fn type_exists(conn: &Arc<Connection>, schema: Option<&str>, name: &str) -> bool {
-    type_in_schemas(conn, schema, name).is_some()
-}
-
-/// Whether the type `name` has an array type. A pseudo-type has none.
-pub(crate) fn type_has_array(conn: &Arc<Connection>, schema: Option<&str>, name: &str) -> bool {
-    match type_in_schemas(conn, schema, name) {
-        Some(TypeInSchema::Registered { is_pseudo, .. }) => !is_pseudo,
-        Some(TypeInSchema::RowOfRelation) => true,
-        None => false,
-    }
-}
-
-enum TypeInSchema {
-    /// A type of the type registry: one that core or the frontend registers
-    /// (`is_builtin`), or one made by CREATE TYPE or CREATE DOMAIN.
-    Registered { is_builtin: bool, is_pseudo: bool },
-    /// The row type of a table, a view or a sequence.
-    RowOfRelation,
-}
-
-/// The type that `name` is in the first schema that has it, of the schema
-/// `schema` or of the search path when there is none.
-fn type_in_schemas(
-    conn: &Arc<Connection>,
-    schema: Option<&str>,
-    name: &str,
-) -> Option<TypeInSchema> {
-    relation_lookup_namespaces(conn, schema)
-        .iter()
-        .find_map(|namespace| {
-            conn.with_schema(namespace.database_id(), |s| {
-                if let Some(type_def) = s.get_type_def_unchecked(name) {
-                    return Some(TypeInSchema::Registered {
-                        is_builtin: type_def.is_builtin,
-                        is_pseudo: type_def.is_pseudo,
-                    });
-                }
-                s.relation_kind(namespace.target.id, name)
-                    .filter(|kind| *kind != RelationKind::Index)
-                    .map(|_| TypeInSchema::RowOfRelation)
-            })
-        })
 }
 
 #[cfg(test)]

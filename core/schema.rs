@@ -212,6 +212,8 @@ pub mod builtin;
 pub mod ident;
 mod indexes;
 pub(crate) mod load;
+pub mod type_key;
+pub mod type_registry;
 pub mod view;
 
 /// Recursively rewrite `Expr::Id("value")` (case-insensitive) to `Expr::Id(col_name)`.
@@ -435,7 +437,8 @@ impl ResolvedType {
 
 #[derive(Debug, Clone)]
 pub struct TypeDef {
-    pub name: String,
+    pub(crate) name: String,
+    pub(crate) key: type_key::TypeKey,
     pub is_builtin: bool,
     pub not_null: bool,
     /// Whether this is a domain (CREATE DOMAIN) vs a custom type (CREATE TYPE).
@@ -489,6 +492,28 @@ pub struct TypeDef {
 }
 
 impl TypeDef {
+    /// The text that the schema stores the type under: its key.
+    pub fn stored_name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn key(&self) -> &type_key::TypeKey {
+        &self.key
+    }
+
+    pub fn registry_key(&self) -> String {
+        self.key.registry_key()
+    }
+
+    pub fn namespace(&self) -> Option<NamespaceId> {
+        self.key.namespace()
+    }
+
+    /// The name that a user wrote for the type.
+    pub fn display_name(&self) -> &str {
+        self.key.name()
+    }
+
     /// Returns true if this is a STRUCT type.
     pub fn is_struct(&self) -> bool {
         matches!(self.kind, TypeDefKind::Struct(_))
@@ -762,6 +787,7 @@ impl TypeDef {
                     .try_collect()?;
                 Self {
                     name: type_name.to_string(),
+                    key: type_key::TypeKey::parse(type_name),
                     is_builtin: false,
                     not_null: false,
                     is_domain: false,
@@ -805,6 +831,7 @@ impl TypeDef {
                     .try_collect()?;
                 Self {
                     name: type_name.to_string(),
+                    key: type_key::TypeKey::parse(type_name),
                     is_builtin: false,
                     not_null: false,
                     is_domain: false,
@@ -842,6 +869,7 @@ impl TypeDef {
     ) -> Self {
         Self {
             name: ty.name().to_string(),
+            key: type_key::TypeKey::parse(ty.name()),
             is_builtin,
             not_null: false,
             is_domain: false,
@@ -886,6 +914,7 @@ impl TypeDef {
     ) -> Self {
         Self {
             name: domain_name.to_string(),
+            key: type_key::TypeKey::parse(domain_name),
             is_builtin: false,
             not_null,
             is_domain: true,
@@ -1247,7 +1276,7 @@ pub struct Schema {
     pub dropped_root_pages: HashSet<i64>,
 
     /// Custom type registry, loaded from sqlite_turso_types
-    pub type_registry: HashMap<String, Arc<TypeDef>>,
+    type_registry: type_registry::TypeRegistry,
 
     /// Whether the database was opened with custom types enabled. Without
     /// them, a schema that uses custom types is refused when it is loaded.
@@ -1384,7 +1413,7 @@ impl SchemaBuilder {
                 schema_version: 0,
                 analyze_stats: AnalyzeStats::default(),
                 dropped_root_pages: HashSet::default(),
-                type_registry: HashMap::default(),
+                type_registry: type_registry::TypeRegistry::default(),
                 custom_types_enabled: false,
                 supports_namespaces: false,
                 default_namespaces: &[],
@@ -1424,11 +1453,11 @@ impl SchemaBuilder {
     pub fn builtin_type(mut self, ty: &dyn crate::types::Type) -> crate::Result<Self> {
         let type_def = Arc::new(TypeDef::builtin(ty)?);
         for name in std::iter::once(ty.name()).chain(ty.aliases().iter().copied()) {
-            let Some(replaced) = self.schema.type_registry.get(&name.to_lowercase()) else {
+            let Some(replaced) = self.schema.type_registry.builtin_get(&name.to_lowercase()) else {
                 continue;
             };
             let replaced = Arc::clone(replaced);
-            for registered in self.schema.type_registry.values_mut() {
+            for registered in self.schema.type_registry.builtin_values_mut() {
                 if Arc::ptr_eq(registered, &replaced) {
                     *registered = Arc::clone(&type_def);
                 }
@@ -1455,7 +1484,7 @@ impl SchemaBuilder {
     pub fn type_def(mut self, name: &str, type_def: Arc<TypeDef>) -> Self {
         self.schema
             .type_registry
-            .insert(name.to_lowercase(), type_def);
+            .insert_builtin(name.to_lowercase(), type_def);
         self
     }
 
@@ -2169,7 +2198,10 @@ impl Schema {
         let resolved = self
             .resolve_type_unchecked(&type_def.name)?
             .ok_or_else(|| {
-                LimboError::InternalError(format!("type {} is not registered", type_def.name))
+                LimboError::InternalError(format!(
+                    "type {} is not registered",
+                    type_def.display_name()
+                ))
             })?;
         Ok(resolved.accepts_collate())
     }
@@ -2191,8 +2223,8 @@ impl Schema {
         if self.type_ordering(type_def).is_some() && !self.type_is_enum(type_def) {
             crate::bail_parse_error!(
                 "arrays of type {} are not supported, because their elements would not compare in the order of {}",
-                type_def.name,
-                type_def.name
+                type_def.display_name(),
+                type_def.display_name()
             );
         }
         Ok(())
@@ -2230,7 +2262,7 @@ impl Schema {
             crate::bail_parse_error!(
                 "column '{}' of type '{}[]' cannot be a key: the elements of an array of an enum type compare as their ids, not in the order of the enum",
                 column.name.as_deref().unwrap_or_default(),
-                column.ty_str
+                type_key::display_name_of_key(&column.ty_str)
             );
         }
         if !self.column_is_lossy(column, is_strict) {
@@ -2242,11 +2274,11 @@ impl Schema {
         // so the hint falls back to the type's name.
         let primitive = match self.resolve_type_unchecked(&column.ty_str) {
             Ok(Some(resolved)) => resolved.primitive,
-            _ => column.ty_str.clone(),
+            _ => type_key::display_name_of_key(&column.ty_str),
         };
         crate::bail_parse_error!(
             "column '{name}' of type '{}{brackets}' cannot be a key: its type cannot be resolved. Index CAST({name} AS {primitive}{brackets}) instead",
-            column.ty_str
+            type_key::display_name_of_key(&column.ty_str)
         );
     }
 
@@ -2255,6 +2287,10 @@ impl Schema {
     /// treat as equal. A type that cannot be resolved is lossy.
     pub fn column_is_lossy(&self, column: &Column, is_strict: bool) -> bool {
         self.resolve_type(&column.ty_str, is_strict).is_err()
+    }
+
+    pub fn type_by_key(&self, key: &type_key::TypeKey) -> Option<&Arc<TypeDef>> {
+        self.type_registry.get(&key.registry_key())
     }
 
     /// Look up a custom type definition by name without a strictness check.
@@ -2402,7 +2438,10 @@ impl Schema {
         let resolved = self
             .resolve_type_unchecked(&type_def.name)?
             .ok_or_else(|| {
-                LimboError::InternalError(format!("domain {} is not registered", type_def.name))
+                LimboError::InternalError(format!(
+                    "domain {} is not registered",
+                    type_def.display_name()
+                ))
             })?;
         Ok(resolved.base_type().cloned())
     }
@@ -2432,7 +2471,7 @@ impl Schema {
                 let name = dc
                     .name
                     .clone()
-                    .unwrap_or_else(|| format!("{}_{}", td.name, i));
+                    .unwrap_or_else(|| format!("{}_{}", td.display_name(), i));
                 checks.try_push(CheckConstraint {
                     name: Some(name),
                     expr: *rewritten,
@@ -2445,8 +2484,64 @@ impl Schema {
         Ok((resolved.not_null(), checks))
     }
 
+    pub fn type_registry(&self) -> &type_registry::TypeRegistry {
+        &self.type_registry
+    }
+
+    /// Adds a type that a user made.
+    pub(crate) fn add_user_type(&mut self, key: String, type_def: Arc<TypeDef>) {
+        self.type_registry.insert_user(key, type_def);
+    }
+
     pub fn remove_type(&mut self, type_name: &str) {
         self.type_registry.remove(&type_registry_key(type_name));
+    }
+
+    /// The types that users made in `namespace`, each before the types that its
+    /// definition names.
+    pub fn user_types_in_drop_order(&self, namespace: NamespaceId) -> Result<Vec<Arc<TypeDef>>> {
+        let mut remaining: Vec<Arc<TypeDef>> = self
+            .type_registry
+            .types_of(namespace)
+            .cloned()
+            .try_collect()?;
+        remaining.sort_by_key(|type_def| type_def.registry_key());
+        let mut ordered = <Vec<_> as TursoVecExt<_>>::with_capacity(remaining.len());
+        while !remaining.is_empty() {
+            let mut free = None;
+            for (index, candidate) in remaining.iter().enumerate() {
+                let mut is_named = false;
+                for other in &remaining {
+                    if !Arc::ptr_eq(other, candidate)
+                        && crate::translate::schema::type_def_uses_type(
+                            other,
+                            &candidate.registry_key(),
+                        )?
+                    {
+                        is_named = true;
+                        break;
+                    }
+                }
+                if !is_named {
+                    free = Some(index);
+                    break;
+                }
+            }
+            let index = free.expect("the definitions of types do not name each other in a cycle");
+            ordered.try_push(remaining.remove(index))?;
+        }
+        Ok(ordered)
+    }
+
+    /// Describes the first column, stored expression or type outside
+    /// `namespace` that uses `type_def`.
+    pub fn first_use_of_type_outside(
+        &self,
+        dialect: &dyn crate::dialect::Dialect,
+        type_def: &TypeDef,
+        namespace: NamespaceId,
+    ) -> Result<Option<String>> {
+        crate::translate::schema::first_use_of_type_outside(self, dialect, type_def, namespace)
     }
 
     /// Chase the base type chain: domain_a → domain_b → integer
@@ -2519,7 +2614,7 @@ impl Schema {
                     sql.to_string(),
                 )?;
                 self.type_registry
-                    .insert(type_registry_key(&type_name), Arc::new(type_def));
+                    .insert_user(type_registry_key(&type_name), Arc::new(type_def));
             }
             Ok(Some(Cmd::Stmt(Stmt::CreateDomain {
                 domain_name,
@@ -2538,7 +2633,7 @@ impl Schema {
                     sql.to_string(),
                 );
                 self.type_registry
-                    .insert(type_registry_key(&domain_name), Arc::new(type_def));
+                    .insert_user(type_registry_key(&domain_name), Arc::new(type_def));
             }
             _ => {
                 return Err(crate::LimboError::ParseError(format!(
@@ -2599,12 +2694,12 @@ impl Schema {
                 let Some(stored) = stored_value_type(type_def, self) else {
                     return Err(LimboError::ParseError(format!(
                         "cannot tell what kind of value type {} stores",
-                        type_def.name
+                        type_def.display_name()
                     )));
                 };
                 let mut updated = (**type_def).clone();
                 updated.set_kinds(stored);
-                self.type_registry.insert(key, Arc::new(updated));
+                self.type_registry.replace(key, Arc::new(updated));
             }
             waits_for = waiting;
         }

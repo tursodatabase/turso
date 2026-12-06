@@ -57,7 +57,7 @@ pub(crate) fn choose_aggregate_function(
     tables: Option<&TableReferences>,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    if resolver.schema().type_registry.is_empty() {
+    if resolver.schema().type_registry().is_empty() {
         return Ok(());
     }
     let ast::Expr::FunctionCall {
@@ -95,7 +95,7 @@ pub(crate) fn read_literal_operands(
     tables: Option<&TableReferences>,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    if resolver.schema().type_registry.is_empty() {
+    if resolver.schema().type_registry().is_empty() {
         return Ok(());
     }
     let context = ExprContext::new(tables, resolver);
@@ -243,7 +243,7 @@ pub(crate) fn check_in_subquery_operator(
     rhs_type: ExprType,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    if resolver.schema().type_registry.is_empty() {
+    if resolver.schema().type_registry().is_empty() {
         return Ok(());
     }
     let lhs_type = type_of(lhs, lhs_env);
@@ -768,7 +768,7 @@ fn decided_operator<'a>(
     expr: &'a ast::Expr,
     env: &TypeEnv,
 ) -> Option<(&'static str, Vec<&'a ast::Expr>)> {
-    if env.schema().type_registry.is_empty() {
+    if env.schema().type_registry().is_empty() {
         return None;
     }
     let (op, operands, known) = match expr {
@@ -893,7 +893,7 @@ impl<'a> Operand<'a> {
     /// The operand's type for an error message: `date`, `integer`, ...
     fn type_name(&self) -> String {
         match (&self.value_type, self.expr_type) {
-            (Some(ty), _) => ty.type_def.name.clone(),
+            (Some(ty), _) => ty.type_def.display_name().to_string(),
             // A value whose type is only known when the statement runs, such as
             // the result of json_extract().
             (
@@ -968,7 +968,8 @@ fn call_for(
     let Some(function) = env.resolve_function(func, signature.args.len())? else {
         return Err(LimboError::InternalError(format!(
             "function {func} for operator {} on type {} does not exist",
-            signature.op, ty.type_def.name
+            signature.op,
+            ty.type_def.display_name()
         )));
     };
     let encode = signature
@@ -987,13 +988,15 @@ fn call_for(
     if !function.is_deterministic() {
         return Err(LimboError::InternalError(format!(
             "operator {} on type {} must be deterministic",
-            signature.op, ty.type_def.name
+            signature.op,
+            ty.type_def.display_name()
         )));
     }
     let Some(result) = signature.result else {
         return Err(LimboError::InternalError(format!(
             "function {func} for operator {} on type {} has no result type",
-            signature.op, ty.type_def.name
+            signature.op,
+            ty.type_def.display_name()
         )));
     };
     let result = ast::Type {
@@ -1116,13 +1119,15 @@ fn emit_encode(
     if to.encode().is_none() {
         return Err(LimboError::InternalError(format!(
             "type {} has no ENCODE",
-            to.name
+            to.display_name()
         )));
     }
     let resolved = resolver
         .schema()
-        .resolve_type_unchecked(&to.name)?
-        .ok_or_else(|| LimboError::InternalError(format!("type {} does not resolve", to.name)))?;
+        .resolve_type_unchecked(to.stored_name())?
+        .ok_or_else(|| {
+            LimboError::InternalError(format!("type {} does not resolve", to.display_name()))
+        })?;
     program.emit_insn(Insn::Copy {
         src_reg: value_reg,
         dst_reg: dest_reg,

@@ -19,6 +19,7 @@ use crate::statement::{PgTxState, PostRunFn, StatementResultKind, TxRole};
 use turso_core::ast::{self};
 use turso_core::dialect::Dialect;
 use turso_core::function::Func;
+use turso_core::schema::type_key::TypeKey;
 use turso_core::schema::{Schema, Table};
 use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::{
@@ -555,9 +556,7 @@ fn translate_statement<'a>(
     let rewritten_sql = if let Some((location, schema)) =
         create_table_schema_from_search_path(pg_conn, &parse_result)?
     {
-        Some(turso_pg_parser::qualify_create_table_name(
-            sql, location, &schema,
-        ))
+        Some(turso_pg_parser::qualify_name_at(sql, location, &schema))
     } else {
         unnamed_index_name(sql, &parse_result, |schema, table, name| {
             relation_name_is_taken(&pg_conn.conn, schema, table, name)
@@ -615,7 +614,12 @@ fn translate_statement<'a>(
     }
     let conn_for_names = Arc::clone(&pg_conn.conn);
     let conn_for_functions = Arc::clone(&pg_conn.conn);
+    let conn_for_types = Arc::clone(&pg_conn.conn);
     let translator = PostgreSQLTranslator::new()
+        .with_source_text(&sql)
+        .with_type_resolver(move |schema, name, resolution| {
+            crate::pg_type::resolve_user_type(&conn_for_types, schema, name, resolution)
+        })
         .with_relation_name_check(move |schema, name| {
             schema_has_relation(&conn_for_names, schema, name)
         })
@@ -625,6 +629,7 @@ fn translate_statement<'a>(
     let translated = translator
         .translate_with_prereqs(&parse_result)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;
+    let sql = splice_type_keys(sql, &translator.type_name_splices())?;
     let sql = write_out_renamed_serial_columns(&pg_conn.conn, sql, &translated.serial_sequences)?;
     reject_catalog_dml(translated.cmd.stmt())?;
     reject_catalog_ddl(translated.cmd.stmt())?;
@@ -1932,6 +1937,18 @@ fn is_scalar_function(conn: &Arc<Connection>, name: &str) -> bool {
     }
 }
 
+/// `sql` with the key of each resolved type written in place of its name.
+fn splice_type_keys<'a>(sql: Cow<'a, str>, splices: &[(usize, String)]) -> Result<Cow<'a, str>> {
+    if splices.is_empty() {
+        return Ok(sql);
+    }
+    let mut sql = sql.into_owned();
+    for (location, key) in splices {
+        sql = turso_pg_parser::name_at(&sql, *location, key).map_err(sql_parse_error)?;
+    }
+    Ok(Cow::Owned(sql))
+}
+
 /// `sql`, a CREATE TABLE statement, with each serial column whose sequence
 /// is not named `<table>_<column>_seq` written out with its sequence. The
 /// table is loaded from its stored text, which otherwise implies that name.
@@ -2186,11 +2203,22 @@ fn try_prepare_special(
 fn translation_error(conn: &Arc<Connection>, error: ParseError) -> LimboError {
     match error {
         ParseError::PgQuery(_) | ParseError::Sqlstate { .. } => sql_parse_error(error),
-        ParseError::SchemaQualifiedName { ref schema, .. } => {
-            match check_schema_exists(conn, schema) {
-                Err(missing_schema) => missing_schema,
-                Ok(()) => sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, error.to_string(), None),
+        ParseError::SchemaQualifiedName {
+            ref kind,
+            ref schema,
+            ref name,
+        } => {
+            if let Err(missing_schema) = check_schema_exists(conn, schema) {
+                return missing_schema;
             }
+            if kind == "type" && !type_exists(conn, Some(schema), name) {
+                return sqlstate_error(
+                    SQLSTATE_UNDEFINED_OBJECT,
+                    format!("type \"{schema}.{name}\" does not exist"),
+                    None,
+                );
+            }
+            sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, error.to_string(), None)
         }
         ParseError::UnresolvedFunctionType {
             ref schema,
@@ -2316,13 +2344,14 @@ fn grant_commands(conn: &Arc<Connection>, stmt: &PgGrantStmt) -> Result<Vec<Defe
                     )));
                 }
                 relations.extend(
-                    schema_objects(conn, &schema)
+                    schema_objects(conn, &schema)?
                         .into_iter()
                         .filter_map(|object| match object {
                             SchemaObject::Table(name) | SchemaObject::View(name) => {
                                 (!stmt.on_sequences).then_some(name)
                             }
                             SchemaObject::Sequence(name) => stmt.on_sequences.then_some(name),
+                            SchemaObject::Type(_) => None,
                         })
                         .map(|name| {
                             ast::QualifiedName::fullname(
@@ -2677,7 +2706,7 @@ fn drop_schema_commands(
         return Err(undefined_schema(&name));
     }
 
-    let objects = schema_objects(conn, &name);
+    let objects = schema_objects(conn, &name)?;
     if !stmt.cascade && !objects.is_empty() {
         return Err(sqlstate_error(
             SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
@@ -2685,6 +2714,7 @@ fn drop_schema_commands(
             None,
         ));
     }
+    reject_users_of_types_outside(conn, &name)?;
 
     let dropped_with_a_table = sequences_owned_by_tables(conn, &name, &objects);
     let mut commands: Vec<_> = views_of_other_schemas_that_read(conn, &name, &objects)
@@ -2702,7 +2732,7 @@ fn drop_schema_commands(
             !matches!(object, SchemaObject::Sequence(sequence) if dropped_with_a_table.contains(sequence))
         })
         .map(|object| DeferredStatement {
-            command: DeferredCommand::Sqlite(object.drop_sql(&name)),
+            command: object.drop_command(&name),
             context: CommandContext::DropSchema {
                 schema: name.clone(),
             },
@@ -2721,6 +2751,29 @@ fn drop_schema_commands(
         context: CommandContext::DropSchema { schema: name },
     });
     Ok(commands)
+}
+
+/// Refuses DROP SCHEMA ... CASCADE when a column or a type of another schema
+/// uses a type of the schema.
+// FIXME(pg-depend): The users of a type are found by reading every table and type. The pg_depend rows of a type replace this scan, and CASCADE then drops them.
+fn reject_users_of_types_outside(conn: &Arc<Connection>, schema_name: &str) -> Result<()> {
+    let Some(namespace) = conn.qualifier(schema_name) else {
+        return Ok(());
+    };
+    let namespace = namespace.target.id;
+    let current = conn.current_schema();
+    let dialect = conn.dialect();
+    for type_def in current.type_registry().types_of(namespace) {
+        if let Some(user) =
+            current.first_use_of_type_outside(dialect.as_ref(), type_def, namespace)?
+        {
+            return Err(not_supported(format!(
+                "DROP SCHEMA \"{schema_name}\" CASCADE with {user} that uses the type \"{}\"",
+                type_def.display_name()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn engine_statement(sql: String) -> DeferredStatement {
@@ -2878,7 +2931,7 @@ fn in_drop_order(schema: &Schema, relations: &[Relation], with_dependents: bool)
 /// The statement that drops view `view`, when its namespace has a name.
 fn drop_view_sql(schema: &Schema, view: &Relation) -> Option<String> {
     let schema_name = schema.namespace_name(view.0)?;
-    Some(SchemaObject::View(view.1.clone()).drop_sql(schema_name))
+    Some(drop_relation_sql("VIEW", schema_name, &view.1))
 }
 
 /// `DROP ... CASCADE` drops the views that read what it drops. A statement
@@ -2916,8 +2969,10 @@ fn views_of_other_schemas_that_read(
     let current = conn.current_schema();
     let relations: Vec<Relation> = objects
         .iter()
-        .filter(|object| !matches!(object, SchemaObject::Sequence(_)))
-        .map(|object| (namespace, object.name().to_string()))
+        .filter_map(|object| match object {
+            SchemaObject::View(name) | SchemaObject::Table(name) => Some((namespace, name.clone())),
+            SchemaObject::Sequence(_) | SchemaObject::Type(_) => None,
+        })
         .collect();
     in_drop_order(&current, &relations, true)
         .iter()
@@ -2940,7 +2995,7 @@ fn sequences_owned_by_tables(
         .iter()
         .filter_map(|object| match object {
             SchemaObject::Table(table) => Some(table),
-            SchemaObject::View(_) | SchemaObject::Sequence(_) => None,
+            SchemaObject::View(_) | SchemaObject::Sequence(_) | SchemaObject::Type(_) => None,
         })
         .flat_map(|table| {
             crate::classes::owned_sequences(&current, namespace.target.id, table, None)
@@ -2971,39 +3026,45 @@ enum SchemaObject {
     View(String),
     Table(String),
     Sequence(String),
+    Type(TypeKey),
 }
 
 impl SchemaObject {
-    /// The statement that drops the object, named with its schema so that
-    /// the search path does not change what it names.
-    fn drop_sql(&self, schema: &str) -> String {
-        let kind = match self {
-            SchemaObject::View(_) => "VIEW",
-            SchemaObject::Table(_) => "TABLE",
-            SchemaObject::Sequence(_) => "SEQUENCE",
-        };
-        format!(
-            "DROP {kind} \"{}\".\"{}\"",
-            schema.replace('"', "\"\""),
-            self.name().replace('"', "\"\"")
-        )
-    }
-
-    fn name(&self) -> &str {
+    /// The command that drops the object.
+    fn drop_command(&self, schema: &str) -> DeferredCommand {
         match self {
-            SchemaObject::View(name) | SchemaObject::Table(name) | SchemaObject::Sequence(name) => {
-                name
+            SchemaObject::View(name) => {
+                DeferredCommand::Sqlite(drop_relation_sql("VIEW", schema, name))
             }
+            SchemaObject::Table(name) => {
+                DeferredCommand::Sqlite(drop_relation_sql("TABLE", schema, name))
+            }
+            SchemaObject::Sequence(name) => {
+                DeferredCommand::Sqlite(drop_relation_sql("SEQUENCE", schema, name))
+            }
+            SchemaObject::Type(key) => DeferredCommand::Ast(ast::Stmt::DropType {
+                if_exists: false,
+                type_name: key.to_string(),
+            }),
         }
     }
 }
 
-/// The objects of schema `schema`, in the order that DROP SCHEMA drops
-/// them: views first, because they depend on tables. Indexes and triggers
-/// go with their tables.
-fn schema_objects(conn: &Arc<Connection>, schema: &str) -> Vec<SchemaObject> {
+/// The statement that drops a relation, named with its schema so that the
+/// search path does not change what it names.
+fn drop_relation_sql(kind: &str, schema: &str, name: &str) -> String {
+    format!(
+        "DROP {kind} \"{}\".\"{}\"",
+        schema.replace('"', "\"\""),
+        name.replace('"', "\"\"")
+    )
+}
+
+/// The objects of schema `schema`, in the order that DROP SCHEMA drops them:
+/// views, tables, sequences, and types last.
+fn schema_objects(conn: &Arc<Connection>, schema: &str) -> Result<Vec<SchemaObject>> {
     let Some(namespace) = conn.qualifier(schema) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let namespace = namespace.target.id;
     let current = conn.current_schema();
@@ -3034,12 +3095,18 @@ fn schema_objects(conn: &Arc<Connection>, schema: &str) -> Vec<SchemaObject> {
     views.sort();
     tables.sort();
     sequences.sort();
-    views
+    let types = current.user_types_in_drop_order(namespace)?;
+    Ok(views
         .into_iter()
         .map(SchemaObject::View)
         .chain(tables.into_iter().map(SchemaObject::Table))
         .chain(sequences.into_iter().map(SchemaObject::Sequence))
-        .collect()
+        .chain(
+            types
+                .into_iter()
+                .map(|type_def| SchemaObject::Type(type_def.key().clone())),
+        )
+        .collect())
 }
 
 /// Whether `schema_name` is a schema: a namespace stored in the main

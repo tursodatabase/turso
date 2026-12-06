@@ -2271,7 +2271,7 @@ fn check_custom_types(
     // Only custom types and arrays refuse an operator, a COLLATE or a
     // comparison. Without custom types enabled there are neither: the type
     // registry is empty and arrays are refused.
-    if resolver.schema().type_registry.is_empty() {
+    if resolver.schema().type_registry().is_empty() {
         return Ok(());
     }
     let context = ExprContext::new(tables, resolver);
@@ -3046,17 +3046,17 @@ pub(super) fn make_field_access_expr(
             crate::bail_parse_error!(
                 "no such field '{}' in struct type '{}'",
                 field_name,
-                td.name
+                td.display_name()
             );
         }
         if td.is_union() {
             crate::bail_parse_error!(
                 "no such variant '{}' in union type '{}'",
                 field_name,
-                td.name
+                td.display_name()
             );
         }
-        crate::bail_parse_error!("type '{}' is not a struct or union type", td.name);
+        crate::bail_parse_error!("type '{}' is not a struct or union type", td.display_name());
     };
     Ok(Expr::FieldAccess {
         base: Box::new(Expr::Column {
