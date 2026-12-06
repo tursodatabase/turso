@@ -291,8 +291,9 @@ that none has. A primary key of one smallint, integer or bigint column is the
 rowid of its table and has no index of its own. boolean, smallint, integer, bigint, uuid, date, time, timestamp[tz], bytea, json, jsonb, inet,
 cidr, macaddr, macaddr8 map to Turso custom types. varchar(n), char(n) and
 numeric(p,s) keep their type modifiers; type modifiers on any other type,
-including time(p), timestamp(p) and bit(n), are rejected. xml, tsvector/tsquery,
-bit/varbit, geometric types degrade to TEXT; money to REAL; OID/reg* types to
+including time(p), timestamp(p) and interval(p), are rejected. xml,
+tsvector/tsquery, bit/varbit, and geometric types are rejected with 0A000;
+money degrades to REAL; reg* types other than regclass and regtype degrade to
 INTEGER. Unknown type names pass through as custom types.
 
 float4 and float8 are registered types. Their INPUT functions read text for
@@ -429,12 +430,12 @@ that pair, so Turso accepts a comparison that PostgreSQL rejects.
 | time data type | 🟡 Partial | A registered type, stored as the microseconds since midnight, so the stored numbers sort as the values do, and `24:00:00` is the largest. The OUTPUT writes `10:00:00.5`, in a result, `COPY`, a cast to text, `||`, `concat`, `format` and JSON. Text is read as `time_in` reads it (`DecodeTimeOnly`): a date and a time zone in the text are read and left out, as are the other forms of the timestamp INPUT, and a date alone, `epoch`, `infinity`, `today` and a month name fail with 22007. The comparisons have the rows of `pg_operator`, and a string literal is read as the type; a time compared with a date or a timestamp, or with an integer, fails, and a time compared with an interval is cast to an interval. A timestamp, timestamptz or interval casts to a time, which is the time of the day or the part of the interval below one day, and a time casts to an interval. `time ± interval`, `interval + time`, `time - time`, `date + time` and `time + date` are rows of `pg_operator`. Any other operator on a time (`time * 2`, `-time`, `timestamp + time`, `date - time`) runs as the operator of interval, as in PostgreSQL, and `time + time` fails with 42725. `sum` and `avg` of a time give an interval. `LOCALTIME` is `now()::time`. Gaps: a zone of the time zone database after a time fails with 0A000 where PostgreSQL gives 22007; the type has no arrays and no precision modifier; the binary format is refused. |
 | Multiranges | ❌ Not supported | |
 | NULLs in Array | ✅ Supported | `ARRAY[1, NULL, 3]` round-trips |
-| Phrase search | ❌ Not supported | tsvector/tsquery degrade to TEXT; no full-text search |
+| Phrase search | ❌ Not supported | tsvector/tsquery rejected with 0A000; no full-text search |
 | Range types | ❌ Not supported | |
 | smallserial type | ✅ Supported | serial2/serial4/serial8 aliases too; serial implies NOT NULL + implicit sequence, not PRIMARY KEY |
-| Type modifier support | 🟡 Partial | varchar(n) and char(n) lengths enforced (22001 "value too long for type character varying(n)"), char(n) padded with spaces; numeric(p,s) scale applied; a cast to varchar(n), char(n) and numeric(p,s) cuts, pads or rounds as PostgreSQL does; a modifier on a type that takes none (`int4(3)`, `text(5)`, `date(2)`, `"char"(2)`), in a column, a cast or `CREATE DOMAIN`, fails with 42601 as in PostgreSQL, which `typmodin` of `pg_type` decides; an array such as `text(3)[]` is decided by the row of its array (`_text`), and the message names `text[]`; a modifier on another type, such as `timestamp(0)` or `bit(8)`, and a modifier on an enum or a domain, is rejected with 0A000 |
+| Type modifier support | 🟡 Partial | varchar(n) and char(n) lengths enforced (22001 "value too long for type character varying(n)"), char(n) padded with spaces; numeric(p,s) scale applied; a cast to varchar(n), char(n) and numeric(p,s) cuts, pads or rounds as PostgreSQL does; a modifier on a type that takes none (`int4(3)`, `text(5)`, `date(2)`, `"char"(2)`), in a column, a cast or `CREATE DOMAIN`, fails with 42601 as in PostgreSQL, which `typmodin` of `pg_type` decides; an array such as `text(3)[]` is decided by the row of its array (`_text`), and the message names `text[]`; a modifier on another type, such as `timestamp(0)` or `interval(2)`, and a modifier on an enum or a domain, is rejected with 0A000 |
 | UUIDv7 | ❌ Not supported | |
-| XML data type | ❌ Not supported | xml columns degrade to TEXT; no XML functions |
+| XML data type | ❌ Not supported | xml type rejected with 0A000; no XML functions |
 
 ## Indexing & Constraints
 
