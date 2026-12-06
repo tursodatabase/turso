@@ -25,9 +25,9 @@ use turso_core::{
     },
     security::policy::RowPolicy,
     security::roles::RoleId,
-    text_array_literal, walk_expr_mut, Connection, Dialect, DialectChecks, Func, IOResult,
-    LimboError, NamespaceId, NamespaceRef, OpenOptions, Register, Result, ScalarFunc, Statement,
-    Value, WalkControl, MAIN_DB_ID,
+    walk_expr_mut, ArrayValue, Connection, Dialect, DialectChecks, Func, IOResult, LimboError,
+    NamespaceId, NamespaceRef, OpenOptions, Register, Result, ScalarFunc, Statement, Value,
+    WalkControl, MAIN_DB_ID,
 };
 use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
@@ -2673,12 +2673,12 @@ impl SnapshotRows for PgPolicyTable {
         catalog_policies(conn, &schema)
             .into_iter()
             .map(|policy| {
-                let roles = policy
-                    .roles
-                    .iter()
-                    .map(|role| role_oid(*role).to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
+                let roles = encode_array_value(
+                    policy
+                        .roles
+                        .iter()
+                        .map(|role| Value::from_i64(role_oid(*role))),
+                );
                 vec![
                     Value::from_i64(policy.oid),
                     Value::build_text(policy.policy.name.clone()),
@@ -2687,7 +2687,7 @@ impl SnapshotRows for PgPolicyTable {
                         crate::policies::command_letter(policy.policy.command).to_string(),
                     ),
                     Value::from_i64(i64::from(policy.policy.permissive)),
-                    Value::build_text(format!("{{{roles}}}")),
+                    roles,
                     policy.qual.map_or(Value::Null, Value::build_text),
                     policy.with_check.map_or(Value::Null, Value::build_text),
                 ]
@@ -2744,12 +2744,13 @@ impl SnapshotRows for PgPoliciesTable {
                     ast::PolicyCommand::Update => "UPDATE",
                     ast::PolicyCommand::Delete => "DELETE",
                 };
+                let roles = encode_array_value(roles.into_iter().map(Value::build_text));
                 vec![
                     Value::build_text(schema_name_of(&schema, policy.namespace).to_string()),
                     Value::build_text(policy.table_name.to_string()),
                     Value::build_text(policy.policy.name.clone()),
                     Value::build_text(permissive),
-                    Value::build_text(text_array_literal(roles.iter().map(String::as_str))),
+                    roles,
                     Value::build_text(command),
                     policy.qual.map_or(Value::Null, Value::build_text),
                     policy.with_check.map_or(Value::Null, Value::build_text),
@@ -3912,7 +3913,7 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
         VTabKind::TableValuedFunction,
         EmptyPgCatalogTable {
             create_sql: "CREATE TABLE pg_tablespace (
-                oid INTEGER, spcname name, spcowner INTEGER, spcacl TEXT[], spcoptions TEXT[],
+                oid INTEGER, spcname name, spcowner INTEGER, spcacl TEXT, spcoptions TEXT[],
                 tableoid INTEGER HIDDEN
             ) STRICT"
                 .to_string(),
@@ -3924,7 +3925,7 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
         EmptyPgCatalogTable {
             create_sql: "CREATE TABLE pg_init_privs (
                 objoid INTEGER, classoid INTEGER, objsubid INTEGER, privtype \"char\",
-                initprivs TEXT[], tableoid INTEGER HIDDEN
+                initprivs TEXT, tableoid INTEGER HIDDEN
             )"
             .to_string(),
         },
@@ -3991,21 +3992,21 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
             "pg_foreign_data_wrapper",
             "CREATE TABLE pg_foreign_data_wrapper (
             oid INTEGER, fdwname name, fdwowner INTEGER, fdwhandler INTEGER,
-            fdwvalidator INTEGER, fdwacl TEXT[], fdwoptions TEXT[], tableoid INTEGER HIDDEN
+            fdwvalidator INTEGER, fdwacl TEXT, fdwoptions TEXT[], tableoid INTEGER HIDDEN
         ) STRICT",
         ),
         (
             "pg_foreign_server",
             "CREATE TABLE pg_foreign_server (
             oid INTEGER, srvname name, srvowner INTEGER, srvfdw INTEGER, srvtype TEXT,
-            srvversion TEXT, srvacl TEXT[], srvoptions TEXT[], tableoid INTEGER HIDDEN
+            srvversion TEXT, srvacl TEXT, srvoptions TEXT[], tableoid INTEGER HIDDEN
         ) STRICT",
         ),
         (
             "pg_default_acl",
             "CREATE TABLE pg_default_acl (
             oid INTEGER, defaclrole INTEGER, defaclnamespace INTEGER, defaclobjtype \"char\",
-            defaclacl TEXT[], tableoid INTEGER HIDDEN
+            defaclacl TEXT, tableoid INTEGER HIDDEN
         )",
         ),
         (
@@ -4044,7 +4045,7 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
         (
             "pg_largeobject_metadata",
             "CREATE TABLE pg_largeobject_metadata (
-            oid INTEGER, lomowner INTEGER, lomacl TEXT[], tableoid INTEGER HIDDEN
+            oid INTEGER, lomowner INTEGER, lomacl TEXT, tableoid INTEGER HIDDEN
         )",
         ),
         (
@@ -4081,7 +4082,7 @@ impl SnapshotRows for PgLanguageTable {
     const SCHEMA: &'static str = "CREATE TABLE pg_language (
         oid INTEGER, lanname name, lanowner INTEGER, lanispl BOOLEAN,
         lanpltrusted BOOLEAN, lanplcallfoid INTEGER, laninline INTEGER,
-        lanvalidator INTEGER, lanacl TEXT[], tableoid INTEGER HIDDEN
+        lanvalidator INTEGER, lanacl TEXT, tableoid INTEGER HIDDEN
     ) STRICT";
     const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
     const ESTIMATED_COST: f64 = 1.0;
@@ -4958,6 +4959,13 @@ impl VirtualTableCursor for SnapshotCursor {
         }
         Ok(IOResult::Done(!self.rows.is_empty()))
     }
+}
+
+/// Encodes a one-dimensional catalog array column value.
+fn encode_array_value(values: impl IntoIterator<Item = Value>) -> Value {
+    ArrayValue::new(values.into_iter().collect())
+        .encode()
+        .expect("catalog array values fit in an array")
 }
 
 #[derive(Debug)]

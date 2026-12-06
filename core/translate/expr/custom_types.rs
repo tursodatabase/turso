@@ -625,6 +625,9 @@ pub(crate) fn emit_output_for_assignment(
     reg: usize,
     resolver: &Resolver,
 ) -> Result<()> {
+    if column.is_array() {
+        return Ok(());
+    }
     let CastSource::Typed(TypeRef {
         identity: TypeIdentity::Registered(source_type),
         array_dimensions: 0,
@@ -633,10 +636,54 @@ pub(crate) fn emit_output_for_assignment(
     else {
         return Ok(());
     };
-    if column.is_array() {
-        return Ok(());
-    }
     emit_output_for_other_type(program, &source_type, &column.ty_str, reg, resolver)
+}
+
+/// Decodes a stored array in `reg` to its text form when casting or assigning
+/// it to a non-array target whose storage type has text affinity. Returns
+/// whether an `ArrayDecode` instruction was emitted.
+pub(crate) fn emit_array_decode_to_text(
+    program: &mut ProgramBuilder,
+    source: &CastSource,
+    target_name: &str,
+    target_is_array: bool,
+    reg: usize,
+    resolver: &Resolver,
+) -> Result<bool> {
+    if target_is_array {
+        return Ok(false);
+    }
+    let CastSource::Typed(TypeRef {
+        identity,
+        array_dimensions,
+        ..
+    }) = source
+    else {
+        return Ok(false);
+    };
+    if *array_dimensions == 0 || !target_has_text_affinity(target_name, resolver.schema())? {
+        return Ok(false);
+    }
+    let element_output = match (identity, *array_dimensions) {
+        (TypeIdentity::Registered(type_def), 1) => {
+            resolver.schema().type_output(type_def.stored_name(), true)
+        }
+        _ => None,
+    };
+    program.emit_insn(Insn::ArrayDecode {
+        reg,
+        element_output,
+    });
+    Ok(true)
+}
+
+/// Whether `target` (or its resolved base type, for a registered type or
+/// domain) has text affinity.
+fn target_has_text_affinity(target: &str, schema: &crate::schema::Schema) -> Result<bool> {
+    Ok(match schema.resolve_type_unchecked(target)? {
+        Some(resolved) => Affinity::of_written_type(&resolved.primitive) == Affinity::Text,
+        None => Affinity::of_written_type(target) == Affinity::Text,
+    })
 }
 
 /// Emits the OUTPUT of the value in `reg`, of type `source`, when the value

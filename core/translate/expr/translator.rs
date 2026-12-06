@@ -956,7 +956,8 @@ fn translate_cast_expr(
 
 /// Emits the OUTPUT of the value in `reg`, of type `source`, or of each of its
 /// elements when it is an array, before a CAST to `type_name` (see
-/// `emit_output_for_other_type`).
+/// `emit_output_for_other_type`). An array cast to a text type is printed as
+/// its text first, as PostgreSQL's I/O conversion cast does.
 fn emit_output_before_cast(
     program: &mut ProgramBuilder,
     source: &ExprType,
@@ -964,6 +965,19 @@ fn emit_output_before_cast(
     reg: usize,
     resolver: &Resolver,
 ) -> Result<()> {
+    let target = crate::util::dequote(&type_name.name);
+    if source.is_array()
+        && super::custom_types::emit_array_decode_to_text(
+            program,
+            &super::expr_type::dialect_cast_source(source.clone(), resolver.schema()),
+            &target,
+            type_name.array_dimensions > 0,
+            reg,
+            resolver,
+        )?
+    {
+        return Ok(());
+    }
     let (element, dimensions) = match source {
         ExprType::Array {
             element,
@@ -977,7 +991,6 @@ fn emit_output_before_cast(
     if dimensions != type_name.array_dimensions {
         return Ok(());
     }
-    let target = crate::util::dequote(&type_name.name);
     if dimensions == 0 {
         return emit_output_for_other_type(program, type_def, &target, reg, resolver);
     }

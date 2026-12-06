@@ -78,6 +78,7 @@ written.
 | -- | -- |
 | `INSERT`, `UPDATE`, `CAST(x AS integer[])` | `ArrayEncode` reads the value as a text or a stored array, converts each element to the element type, and writes the stored form. It keeps the lower bound, including those of inner arrays. |
 | `SELECT` of an array column | `ArrayDecode` prints the array as text. |
+| `a::text`, `CAST(a AS text)` | `ArrayDecode` prints the array as text, and the cast then converts that text. |
 | `a[i]`, `a[i:j]`, `a[i] = x` | `ArrayElement`, the function `array_slice` and `ArraySetElement` count subscripts from the lower bound. A slice starts at 1. |
 | `array_length`, `array_lower`, `array_upper` | `ArrayLength`, and the scalar functions of the same names, read the bounds of one dimension. |
 | `a || b`, `array_append`, `array_cat` | `ArrayConcat` calls the functions in `core/vdbe/array.rs`. |

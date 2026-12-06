@@ -121,25 +121,34 @@ pub(crate) fn emit_assignment_cast(
     reg: usize,
     source: &dyn Fn() -> CastSource,
 ) -> Result<()> {
-    let Some(converted) = assignment_cast(&ast::Expr::register(reg), source, column, resolver)?
-    else {
-        crate::translate::expr::emit_output_for_assignment(
-            program,
-            source(),
-            column,
-            reg,
-            resolver,
-        )?;
-        return Ok(());
-    };
-    translate_expr_no_constant_opt(
+    let converted = assignment_cast(&ast::Expr::register(reg), source, column, resolver)?;
+    let source = source();
+    let decoded_array = crate::translate::expr::emit_array_decode_to_text(
         program,
-        None,
-        &converted,
+        &source,
+        &column.ty_str,
+        column.is_array(),
         reg,
         resolver,
-        NoConstantOptReason::RegisterReuse,
     )?;
+    match converted {
+        Some(converted) => {
+            translate_expr_no_constant_opt(
+                program,
+                None,
+                &converted,
+                reg,
+                resolver,
+                NoConstantOptReason::RegisterReuse,
+            )?;
+        }
+        None if !decoded_array => {
+            crate::translate::expr::emit_output_for_assignment(
+                program, source, column, reg, resolver,
+            )?;
+        }
+        None => {}
+    }
     Ok(())
 }
 
