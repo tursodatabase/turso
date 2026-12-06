@@ -87,6 +87,7 @@ struct QueuedIoState {
     owner: Mutex<String>,
     ordinals: Mutex<HashMap<String, u32>>,
     fail_next: Mutex<Option<QueuedIoOpKind>>,
+    fail_next_submit: Mutex<Option<QueuedIoOpKind>>,
     wal_read_limit: Mutex<Option<usize>>,
 }
 
@@ -100,6 +101,7 @@ impl QueuedIoState {
             owner: Mutex::new("unowned".to_string()),
             ordinals: Mutex::new(HashMap::new()),
             fail_next: Mutex::new(None),
+            fail_next_submit: Mutex::new(None),
             wal_read_limit: Mutex::new(None),
         }
     }
@@ -274,10 +276,19 @@ impl QueuedIo {
         *self.state.fail_next.lock().unwrap() = Some(kind);
     }
 
+    /// Makes the next submitted request of this kind, on any file, fail in
+    /// the `File` call itself, as `pwrite` and `fsync` fail on unix
+    /// `PlatformIO`. The request is recorded but not queued. Only one request
+    /// fails.
+    pub(crate) fn fail_next_submit(&self, kind: QueuedIoOpKind) {
+        *self.state.fail_next_submit.lock().unwrap() = Some(kind);
+    }
+
     /// Removes the active queued-I/O fault so cleanup and integrity checks can run normally.
     pub(crate) fn clear_fault(&self) {
         *self.state.fault.lock().unwrap() = None;
         *self.state.fail_next.lock().unwrap() = None;
+        *self.state.fail_next_submit.lock().unwrap() = None;
     }
 }
 
@@ -382,6 +393,22 @@ impl QueuedFile {
             offset,
             len,
         };
+        let fail_submit = self
+            .state
+            .fail_next_submit
+            .lock()
+            .unwrap()
+            .take_if(|next| *next == kind)
+            .is_some();
+        if fail_submit {
+            self.state.records.lock().unwrap().push(QueuedIoRecord {
+                event,
+                injected_error: true,
+                aborted_before_dispatch: false,
+                completion,
+            });
+            return Err(CompletionError::IOError(ErrorKind::Other, "queued_io").into());
+        }
         let fail_next = {
             let mut next = self.state.fail_next.lock().unwrap();
             if *next == Some(kind) {

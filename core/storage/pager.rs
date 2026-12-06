@@ -1936,13 +1936,18 @@ enum AllocatePageState {
 #[derive(Clone)]
 enum AllocatePage1State {
     Start,
+    /// Writing page 1 to the main database file. `c` is the completion of
+    /// the write.
     Writing {
         page: PageRef,
+        c: Completion,
     },
     /// Fsyncing the freshly written page 1 to the main database file, so a
     /// WAL can never exist next to an empty (0-byte on disk) database file.
+    /// `c` is the completion of the fsync.
     Syncing {
         page: PageRef,
+        c: Completion,
     },
     Done,
 }
@@ -5979,11 +5984,24 @@ impl Pager {
 
                 // Pin page1 to prevent eviction while stored in state machine
                 page1.pin();
-                *self.allocate_page1_state.write() = AllocatePage1State::Writing { page: page1 };
+                *self.allocate_page1_state.write() = AllocatePage1State::Writing {
+                    page: page1,
+                    c: c.clone(),
+                };
                 io_yield_one!(c);
             }
-            AllocatePage1State::Writing { page } => {
+            AllocatePage1State::Writing { page, c } => {
                 turso_assert!(page.is_loaded(), "page should be loaded");
+                // When the write fails, the statement returns the error and
+                // leaves this state as it is. The next write of this pager
+                // comes back here, and must start again from page 1. A write
+                // that did not finish (the reset of its statement failed to
+                // wait for it) is started again too: it writes the same bytes.
+                if !c.succeeded() {
+                    page.unpin();
+                    *self.allocate_page1_state.write() = AllocatePage1State::Start;
+                    return self.allocate_page1();
+                }
                 tracing::trace!("allocate_page1(Writing done)");
                 if self.wal.is_some() {
                     // Fsync page 1 to the main database file before any commit
@@ -5999,13 +6017,27 @@ impl Pager {
                         self.db_file.as_ref(),
                         self.syncing.clone(),
                         self.get_sync_type(),
-                    )?;
-                    *self.allocate_page1_state.write() = AllocatePage1State::Syncing { page };
+                    )
+                    .inspect_err(|_| {
+                        // Write page 1 again before the next fsync, as in `Syncing`.
+                        page.unpin();
+                        *self.allocate_page1_state.write() = AllocatePage1State::Start;
+                    })?;
+                    *self.allocate_page1_state.write() =
+                        AllocatePage1State::Syncing { page, c: c.clone() };
                     io_yield_one!(c);
                 }
                 self.finish_allocate_page1(page)
             }
-            AllocatePage1State::Syncing { page } => {
+            AllocatePage1State::Syncing { page, c } => {
+                // After a failed fsync the OS can drop the unsynced data and
+                // report a later fsync as a success, so start again from the
+                // write of page 1.
+                if !c.succeeded() {
+                    page.unpin();
+                    *self.allocate_page1_state.write() = AllocatePage1State::Start;
+                    return self.allocate_page1();
+                }
                 tracing::trace!("allocate_page1(Syncing done)");
                 self.finish_allocate_page1(page)
             }
