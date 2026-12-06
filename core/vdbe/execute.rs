@@ -584,11 +584,23 @@ pub fn op_checkpoint(
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
     }
-    // A checkpoint copies WAL frames into the database file (TRUNCATE and
-    // RESTART also reset the WAL), so it is a write. Like SQLite, refuse it on
-    // a read-only connection to the target database.
+    // A checkpoint writes only when it has frames to copy into the database
+    // file, so a read-only connection may run it when the WAL is empty or
+    // every frame is already backfilled: SQLite returns the normal row then.
+    // The log reset that TRUNCATE and RESTART do needs a write, so it is
+    // skipped. MVCC checkpoints always write, so they stay refused.
     if connection.is_readonly(*database) {
-        return Err(LimboError::ReadOnly.into());
+        let (max_frame, backfilled) = pager.wal.as_ref().map_or((0, 0), |wal| {
+            (wal.get_max_frame_in_wal(), wal.backfill_frame())
+        });
+        if connection.mv_store_for_db(*database).is_some() || max_frame > backfilled {
+            return Err(LimboError::ReadOnly.into());
+        }
+        state.registers.set_int(*dest, 0);
+        state.registers.set_int(*dest + 1, max_frame as i64);
+        state.registers.set_int(*dest + 2, backfilled as i64);
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
     }
     if state.explicit_checkpoint_guard.is_none() {
         // No exemption for nested statements: nothing in the engine prepares

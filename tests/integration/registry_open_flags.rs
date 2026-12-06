@@ -1,7 +1,9 @@
 use crate::common::limbo_exec_rows;
 use rusqlite::types::Value;
 use std::sync::Arc;
-use turso_core::{ConnectOpts, Database, DatabaseOpts, LimboError, OpenFlags, SessionRole};
+use turso_core::{
+    CheckpointMode, ConnectOpts, Database, DatabaseOpts, LimboError, OpenFlags, SessionRole,
+};
 use turso_sqlite::SqliteDialect;
 
 fn open(
@@ -133,6 +135,111 @@ fn readonly_connection_cannot_checkpoint() {
         std::fs::metadata(&wal_path).unwrap().len(),
         0,
         "the read-write connection lost the ability to checkpoint"
+    );
+}
+
+#[test]
+fn readonly_connection_checkpoint_on_empty_wal_returns_the_normal_row() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("ro_empty_checkpoint.db");
+    let path = path.to_str().unwrap();
+    let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+    create_db_with_table(&io, path);
+
+    let db = open(&io, path, OpenFlags::default()).unwrap();
+    let conn_rw = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn_rw.execute("PRAGMA wal_autocheckpoint=0").unwrap();
+    conn_rw.execute("INSERT INTO t VALUES (2)").unwrap();
+    // TRUNCATE copies every frame and leaves an empty WAL behind.
+    conn_rw.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+
+    let conn_ro = db
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_flags(OpenFlags::ReadOnly))
+        .unwrap();
+    for mode in ["", "(PASSIVE)", "(FULL)", "(RESTART)", "(TRUNCATE)"] {
+        assert_eq!(
+            limbo_exec_rows(&conn_ro, &format!("PRAGMA wal_checkpoint{mode}")),
+            vec![vec![
+                Value::Integer(0),
+                Value::Integer(0),
+                Value::Integer(0)
+            ]],
+            "mode {mode}"
+        );
+    }
+    let result = conn_ro
+        .checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    assert_eq!((result.wal_max_frame, result.wal_total_backfilled), (0, 0));
+}
+
+#[test]
+fn readonly_connection_checkpoint_on_backfilled_wal_returns_the_normal_row() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("ro_backfilled_checkpoint.db");
+    let path = path.to_str().unwrap();
+    let wal_path = format!("{path}-wal");
+    let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+    create_db_with_table(&io, path);
+
+    let db = open(&io, path, OpenFlags::default()).unwrap();
+    let conn_rw = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn_rw.execute("PRAGMA wal_autocheckpoint=0").unwrap();
+    conn_rw.execute("INSERT INTO t VALUES (2)").unwrap();
+    // PASSIVE copies every frame into the database file and leaves the WAL
+    // in place.
+    let rows = limbo_exec_rows(&conn_rw, "PRAGMA wal_checkpoint(PASSIVE)");
+    let frames = match rows[0][1] {
+        Value::Integer(frames) => frames,
+        _ => panic!("wal_checkpoint returned a non-integer frame count"),
+    };
+    assert!(frames > 0);
+    assert_eq!(rows[0][2], Value::Integer(frames));
+    let wal_size = std::fs::metadata(&wal_path).unwrap().len();
+    assert!(wal_size > 0);
+    let db_file = std::fs::read(path).unwrap();
+
+    let conn_ro = db
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_flags(OpenFlags::ReadOnly))
+        .unwrap();
+    for mode in ["", "(PASSIVE)", "(FULL)", "(RESTART)", "(TRUNCATE)"] {
+        assert_eq!(
+            limbo_exec_rows(&conn_ro, &format!("PRAGMA wal_checkpoint{mode}")),
+            vec![vec![
+                Value::Integer(0),
+                Value::Integer(frames),
+                Value::Integer(frames)
+            ]],
+            "mode {mode}"
+        );
+    }
+    let result = conn_ro
+        .checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    assert_eq!(
+        (
+            result.wal_max_frame as i64,
+            result.wal_total_backfilled as i64
+        ),
+        (frames, frames)
+    );
+    assert_eq!(
+        std::fs::metadata(&wal_path).unwrap().len(),
+        wal_size,
+        "a read-only checkpoint with nothing to copy changed the WAL"
+    );
+    assert_eq!(
+        std::fs::read(path).unwrap(),
+        db_file,
+        "a read-only checkpoint with nothing to copy wrote the database file"
     );
 }
 

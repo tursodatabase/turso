@@ -2197,11 +2197,20 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
-        // This API only checkpoints the main database, and a checkpoint is a
-        // write: a read-only connection must not run one (sqlite3_wal_checkpoint
-        // on a read-only handle returns SQLITE_READONLY).
+        // This API only checkpoints the main database. A checkpoint writes
+        // only when it must copy WAL frames into the database file (or reset
+        // the log for TRUNCATE and RESTART), so a read-only connection runs it
+        // only when the WAL is empty or fully backfilled and then reports the
+        // same result. MVCC checkpoints always write, so they stay refused.
         if self.is_readonly(crate::MAIN_DB_ID) {
-            return Err(LimboError::ReadOnly);
+            let pager = self.pager.load();
+            let (max_frame, backfilled) = pager.wal.as_ref().map_or((0, 0), |wal| {
+                (wal.get_max_frame_in_wal(), wal.backfill_frame())
+            });
+            if self.mv_store().as_ref().is_some() || max_frame > backfilled {
+                return Err(LimboError::ReadOnly);
+            }
+            return Ok(CheckpointResult::new(max_frame, backfilled, 0));
         }
         // Checkpointing invalidates this connection's cursors and page cache,
         // which breaks any statement suspended mid-execution, so refuse to run
