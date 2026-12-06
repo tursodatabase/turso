@@ -3989,19 +3989,17 @@ fn read_text_payload(data: &[u8], start: usize, len: usize) -> Result<&[u8]> {
     Ok(bytes)
 }
 
-/// Picks the element type for an object key created from a path label.
-/// A quoted label that contains a backslash carries escape sequences
-/// that must stay escape sequences, so it is stored as TEXT5 exactly
-/// like SQLite stores it; a quoted label without escapes is raw text
-/// (TEXTRAW). An unquoted label keeps the historical TEXT encoding,
-/// whose serialization also escapes the raw bytes.
+/// Picks the element type for an object key created from a path label,
+/// as SQLite's jsonLookupStep does. A quoted label that contains a
+/// backslash carries escape sequences that must stay escape sequences,
+/// so it is stored as TEXT5. Any other label is raw text (TEXTRAW): an
+/// unquoted label can hold characters such as `"` that JSON text must
+/// escape, so TEXT would be wrong for it.
 fn new_key_element_type(path_key: &str, is_quoted: bool) -> ElementType {
     if is_quoted && path_key.contains('\\') {
         ElementType::TEXT5
-    } else if is_quoted {
-        ElementType::TEXTRAW
     } else {
-        ElementType::TEXT
+        ElementType::TEXTRAW
     }
 }
 
