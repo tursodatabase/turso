@@ -6685,7 +6685,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             "passive MVCC begin must not hold the blocking checkpoint read guard"
         );
         turso_assert!(
-            !checkpoint_read_guard.is_held() || pager.holds_read_lock(),
+            !checkpoint_read_guard.is_held() || !pager.has_wal() || pager.holds_read_lock(),
             "checkpoint read guard must be paired with a pager read mark before MVCC begin"
         );
         // Existing transactions already hold one blocking-checkpoint read guard
@@ -6930,7 +6930,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             "passive MVCC begin must not hold the blocking checkpoint read guard"
         );
         turso_assert!(
-            !checkpoint_read_guard.is_held() || pager.holds_read_lock(),
+            !checkpoint_read_guard.is_held() || !pager.has_wal() || pager.holds_read_lock(),
             "checkpoint read guard must be paired with a pager read mark before MVCC begin"
         );
         let passive = self.experimental_mvcc_passive_checkpoint;

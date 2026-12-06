@@ -2180,13 +2180,22 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
+        if self.is_readonly(MAIN_DB_ID) {
+            return Err(LimboError::ReadOnly);
+        }
         // Checkpointing invalidates this connection's cursors and page cache,
         // which breaks any statement suspended mid-execution, so refuse to run
         // while statements are active — same rule as PRAGMA wal_checkpoint.
         // The guard also rejects new statements until the checkpoint finishes
         // and cleans up pager checkpoint state if we bail out mid-flight.
-        let _checkpoint_guard = self.begin_explicit_checkpoint(self.pager.load().clone(), false)?;
+        let pager = self.pager.load().clone();
+        let _checkpoint_guard = self.begin_explicit_checkpoint(pager.clone(), false)?;
         if let Some(mv_store) = self.mv_store().as_ref() {
+            if !pager.has_wal() {
+                return Err(LimboError::InternalError(
+                    "checkpoint() called on database without WAL".to_string(),
+                ));
+            }
             let mode = if self.experimental_mvcc_passive_checkpoint_enabled() {
                 assert!(
                     matches!(
@@ -2201,7 +2210,6 @@ impl Connection {
                     upper_bound_inclusive: None,
                 }
             };
-            let pager = self.pager.load().clone();
             let io = pager.io.clone();
             let mut ckpt_sm = CheckpointStateMachine::new(
                 pager,

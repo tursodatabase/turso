@@ -1180,6 +1180,171 @@ fn test_readonly_mvcc_db_can_be_read() {
     assert_that!(read_header_versions(&db_path)).is_equal_to((255, 255));
 }
 
+/// Regression test for #12899: readonly open of an MVCC database must succeed
+/// without panicking when the `-wal` file is missing, across both checkpointed
+/// B-tree rows and logical-log overlays, as well as attached readonly reads
+/// inside an exclusive main transaction.
+#[test]
+fn test_readonly_mvcc_db_can_be_read_when_wal_missing() {
+    let tmp_dir = TempDir::new().unwrap();
+    let db_path = tmp_dir.path().join("app.db");
+    let wal_path = tmp_dir.path().join("app.db-wal");
+
+    {
+        let io = std::sync::Arc::new(turso_core::PlatformIO::new().unwrap());
+        let db = Database::open_file_with_flags(
+            io,
+            db_path.to_str().unwrap(),
+            OpenFlags::default(),
+            DatabaseOpts::new(),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .expect("Failed to create database");
+
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.pragma_update("journal_mode", "'mvcc'")
+            .expect("PRAGMA journal_mode = 'mvcc' should work");
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            .unwrap();
+        // Checkpoint base rows into the B-tree, then layer log-only overlay mutations.
+        conn.checkpoint(turso_core::CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+        conn.execute("UPDATE t SET val = 'b2' WHERE id = 2")
+            .unwrap();
+        conn.execute("DELETE FROM t WHERE id = 3").unwrap();
+        conn.execute("INSERT INTO t VALUES (4, 'd')").unwrap();
+    }
+
+    if wal_path.exists() {
+        std::fs::remove_file(&wal_path).unwrap();
+    }
+    assert!(!wal_path.exists(), "-wal file should be removed");
+
+    // 1. Direct readonly open (blocking checkpoint mode): reads merged B-tree + log rows
+    //    and rejects Connection::checkpoint without panicking.
+    {
+        let io = std::sync::Arc::new(turso_core::PlatformIO::new().unwrap());
+        let db = Database::open_file_with_flags(
+            io,
+            db_path.to_str().unwrap(),
+            OpenFlags::ReadOnly,
+            DatabaseOpts::new(),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .expect("Failed to open MVCC database readonly without -wal");
+
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+
+        let rows: Vec<(i64, String)> = conn.exec_rows("SELECT id, val FROM t ORDER BY id");
+        assert_eq!(
+            rows,
+            vec![
+                (1, "a".to_string()),
+                (2, "b2".to_string()),
+                (4, "d".to_string()),
+            ]
+        );
+
+        assert!(matches!(
+            conn.execute("INSERT INTO t VALUES (5, 'e')"),
+            Err(turso_core::LimboError::ReadOnly)
+        ));
+        assert!(matches!(
+            conn.checkpoint(turso_core::CheckpointMode::Truncate {
+                upper_bound_inclusive: None,
+            }),
+            Err(turso_core::LimboError::ReadOnly)
+        ));
+    }
+
+    // 2. Readonly open with passive checkpoint enabled also rejects Connection::checkpoint cleanly.
+    {
+        let io = std::sync::Arc::new(turso_core::PlatformIO::new().unwrap());
+        let db = Database::open_file_with_flags(
+            io,
+            db_path.to_str().unwrap(),
+            OpenFlags::ReadOnly,
+            DatabaseOpts::new().with_experimental_mvcc_passive_checkpoint(true),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .expect("Failed to open passive MVCC database readonly without -wal");
+
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        assert!(matches!(
+            conn.checkpoint(turso_core::CheckpointMode::Passive {
+                upper_bound_inclusive: None,
+            }),
+            Err(turso_core::LimboError::ReadOnly)
+        ));
+    }
+
+    // 3. Writable MVCC main DB attaching the WAL-less readonly MVCC DB under BEGIN IMMEDIATE
+    //    exercises `begin_exclusive_tx_with_checkpoint_read_guard` on the attached DB.
+    {
+        let main_path = tmp_dir.path().join("main.db");
+        let io = std::sync::Arc::new(turso_core::PlatformIO::new().unwrap());
+        let db = Database::open_file_with_flags(
+            io,
+            main_path.to_str().unwrap(),
+            OpenFlags::default(),
+            DatabaseOpts::new().with_attach(true),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .expect("Failed to create writable main database");
+
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.pragma_update("journal_mode", "'mvcc'")
+            .expect("PRAGMA journal_mode = 'mvcc' should work");
+        conn.execute(&format!(
+            "ATTACH 'file:{}?mode=ro' AS aux",
+            db_path.display()
+        ))
+        .unwrap();
+        // Normal attached read succeeds without recreating -wal.
+        let rows: Vec<(i64, String)> = conn.exec_rows("SELECT id, val FROM aux.t ORDER BY id");
+        assert_eq!(
+            rows,
+            vec![
+                (1, "a".to_string()),
+                (2, "b2".to_string()),
+                (4, "d".to_string()),
+            ]
+        );
+
+        // Inside a write transaction on main, attached reads inherit Write mode
+        // and reach `begin_exclusive_tx_with_checkpoint_read_guard`; this must
+        // succeed cleanly without panicking on the missing WAL read mark.
+        conn.execute("CREATE TABLE main_t(x)").unwrap();
+        conn.execute("BEGIN").unwrap();
+        conn.execute("INSERT INTO main_t VALUES (1)").unwrap();
+        let rows_in_write_tx: Vec<(i64, String)> =
+            conn.exec_rows("SELECT id, val FROM aux.t ORDER BY id");
+        assert_eq!(rows_in_write_tx, rows);
+        conn.execute("ROLLBACK").unwrap();
+    }
+
+    assert!(
+        !wal_path.exists(),
+        "readonly opens must not recreate the missing -wal file"
+    );
+}
+
 fn read_text_encoding(db_path: &Path) -> u32 {
     let bytes = std::fs::read(db_path).expect("Failed to read database file");
     assert!(
