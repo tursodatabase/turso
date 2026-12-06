@@ -676,8 +676,8 @@ pub struct FtsIndexAttachment {
 
 /// Supported tokenizer names for FTS indexes
 pub const SUPPORTED_TOKENIZERS: &[&str] = &[
-    "default",    // Tantivy default: lowercase + punctuation split + 40 char limit
-    "en_stem",    // Like default, plus English stemming ("running" matches "runs")
+    "default",    // Tantivy default: lowercase + punctuation split + 40-byte token limit
+    "en_stem",    // Like default, plus English stemming and a 40-byte token limit
     "ru_stem",    // Lowercase and apply Russian Snowball stemming
     "raw",        // No tokenization - exact match only
     "simple",     // Basic whitespace/punctuation split
@@ -1468,7 +1468,7 @@ impl FtsCursor {
             .filter(tantivy::tokenizer::LowerCaser)
             .filter(Stemmer::new(Language::Russian))
             .build();
-        // Do not add en_stem's 40-byte RemoveLongFilter here: common Russian
+        // Do not add en_stem's 40-byte RemoveLongFilter here: long Russian
         // words can exceed 40 UTF-8 bytes because Cyrillic letters use two bytes.
         tokenizers.register("ru_stem", russian_stemmer);
         // Full n-grams for substring matching (not prefix-only). The window

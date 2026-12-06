@@ -1591,6 +1591,19 @@ fn test_fts_ru_stem_tokenizer_matches_russian_word_forms(tmp_db: TempDatabase) {
     );
     assert!(rows.is_empty(), "unrelated Russian terms must not match");
 
+    conn.execute("INSERT INTO notes VALUES (5, 'ёлки'), (6, 'елки')")
+        .unwrap();
+    for (query, expected_id) in [("ёлки", 5), ("елки", 6)] {
+        let rows = limbo_exec_rows(
+            &conn,
+            &format!("SELECT id FROM notes WHERE fts_match(body, '{query}') ORDER BY id"),
+        );
+        assert_that!(rows)
+            .column(0)
+            .single_element()
+            .is_equal_to(Cell::from(expected_id));
+    }
+
     let long_token = "я".repeat(21); // 42 UTF-8 bytes; unlike en_stem, ru_stem has no 40-byte filter.
     conn.execute(format!("INSERT INTO notes VALUES (4, '{long_token}')"))
         .unwrap();

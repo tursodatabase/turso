@@ -32,7 +32,7 @@ test fts-russian-stem {
     INSERT INTO notes VALUES (1, 'Красивая машина'), (2, 'Пользуюсь машинами');
     SELECT id FROM notes WHERE fts_match(body, 'машиной') ORDER BY id;
     SELECT id FROM notes WHERE fts_match(body, 'МАШИНАМИ') ORDER BY id;
-    SELECT fts_score(body, 'машиной') > 0 FROM notes WHERE id = 1;
+    SELECT fts_score(body, 'машиной') > 0 FROM notes WHERE fts_match(body, 'машиной') AND id = 1;
     SELECT fts_highlight(body, '<b>', '</b>', 'машина') FROM notes WHERE id = 1;
     SELECT fts_highlight(body, '<b>', '</b>', 'машиной') FROM notes WHERE id = 1;
 }
