@@ -30,6 +30,7 @@ use crate::storage::btree::{
     integrity_check, CursorStep, CursorTrait, IntegrityCheckError, IntegrityCheckState, KeptRead,
     PageCategory,
 };
+use crate::storage::buffer_pool::BufferPool;
 use crate::storage::database::DatabaseFile;
 use crate::storage::encryption::CipherMode;
 use crate::storage::journal_mode;
@@ -16229,7 +16230,15 @@ pub fn op_open_ephemeral(
                 Arc::new(DatabaseFile::new(temp_file.file.clone()));
             let db_file_io: Arc<dyn crate::IO> = io;
 
-            let buffer_pool = connection.db.buffer_pool.clone();
+            // The first write of the database sets the page size of the buffer pool of the
+            // database. Until then, PRAGMA page_size can change the page size, so a temporary
+            // table must not set it, and uses a pool of its own.
+            let buffer_pool =
+                if connection.db.buffer_pool.page_size() == Some(page_size.get() as usize) {
+                    connection.db.buffer_pool.clone()
+                } else {
+                    BufferPool::without_arena(page_size.get() as usize)
+                };
 
             let pager = Arc::new(Pager::new(
                 db_file,
