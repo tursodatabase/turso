@@ -6304,8 +6304,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ///
     /// Passive never falls through: it reclaims a chain only when no snapshot
     /// is open, so a live passive reader always finds its row in the SkipMap.
-    /// Truncate may fall through for a sole materialized current when no
-    /// checkpoint is in progress.
     fn btree_covers_chain_for_tx(
         &self,
         tx: &Transaction<A>,
@@ -6322,9 +6320,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         versions: &[RowVersion],
     ) -> bool {
         if self.experimental_mvcc_passive_checkpoint {
-            return false;
-        }
-        if self.checkpoint_in_progress.load(Ordering::Acquire) {
             return false;
         }
         let ckpt_max = self.durable_txid_max.load(Ordering::SeqCst);
