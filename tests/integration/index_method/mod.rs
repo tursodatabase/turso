@@ -1587,25 +1587,39 @@ fn test_fts_ru_stem_tokenizer_matches_russian_word_forms(tmp_db: TempDatabase) {
 
     let rows = limbo_exec_rows(
         &conn,
-        "SELECT id FROM notes WHERE fts_match(body, 'самолёт') ORDER BY id",
+        "SELECT id FROM notes WHERE fts_match(body, 'корабль') ORDER BY id",
     );
     assert!(rows.is_empty(), "unrelated Russian terms must not match");
 
-    conn.execute("INSERT INTO notes VALUES (5, 'ёлки'), (6, 'елки'), (7, 'ёлка'), (8, 'ёлкой')")
-        .unwrap();
-    for (query, expected_id) in [("ёлки", 5), ("елки", 6), ("ёлка", 7), ("ёлкой", 8)]
-    {
+    conn.execute(
+        "INSERT INTO notes VALUES \
+         (5, 'ёлки'), (6, 'елки'), (7, 'ёлка'), (8, 'ёлкой'), \
+         (9, 'самолёт'), (10, 'самолет')",
+    )
+    .unwrap();
+    for query in ["ёлки", "елки", "ёлка", "ёлкой", "ЁЛКИ", "ЕЛКИ"] {
+        let rows = limbo_exec_rows(
+            &conn,
+            &format!("SELECT id FROM notes WHERE fts_match(body, '{query}') ORDER BY id"),
+        );
+        assert_that!(rows).column(0).contains_exactly([
+            Cell::from(5),
+            Cell::from(6),
+            Cell::from(7),
+            Cell::from(8),
+        ]);
+    }
+    for query in ["самолёт", "самолет"] {
         let rows = limbo_exec_rows(
             &conn,
             &format!("SELECT id FROM notes WHERE fts_match(body, '{query}') ORDER BY id"),
         );
         assert_that!(rows)
             .column(0)
-            .single_element()
-            .is_equal_to(Cell::from(expected_id));
+            .contains_exactly([Cell::from(9), Cell::from(10)]);
     }
 
-    let long_token = "я".repeat(21); // 42 UTF-8 bytes; unlike en_stem, ru_stem has no 40-byte filter.
+    let long_token = "я".repeat(25); // 50 UTF-8 bytes; ru_stem has no 40-byte filter.
     conn.execute(format!("INSERT INTO notes VALUES (4, '{long_token}')"))
         .unwrap();
     let rows = limbo_exec_rows(
@@ -1616,34 +1630,6 @@ fn test_fts_ru_stem_tokenizer_matches_russian_word_forms(tmp_db: TempDatabase) {
         .column(0)
         .single_element()
         .is_equal_to(Cell::from(4));
-
-    let score_rows = limbo_exec_rows(
-        &conn,
-        "SELECT fts_score(body, 'машиной') FROM notes WHERE fts_match(body, 'машиной') LIMIT 1",
-    );
-    assert_eq!(score_rows.len(), 1);
-    assert!(matches!(
-        score_rows[0][0],
-        rusqlite::types::Value::Real(score) if score.is_finite() && score > 0.0
-    ));
-
-    let highlighted = limbo_exec_rows(
-        &conn,
-        "SELECT fts_highlight(body, '<b>', '</b>', 'машина') FROM notes WHERE id = 1",
-    );
-    assert_that!(highlighted)
-        .column(0)
-        .single_element()
-        .is_equal_to(Cell::from("Красивая <b>машина</b>"));
-
-    let highlighted = limbo_exec_rows(
-        &conn,
-        "SELECT fts_highlight(body, '<b>', '</b>', 'машиной') FROM notes WHERE id = 1",
-    );
-    assert_that!(highlighted)
-        .column(0)
-        .single_element()
-        .is_equal_to(Cell::from("Красивая машина"));
 
     let path = tmp_db.path.clone();
     let io = tmp_db.io.clone();

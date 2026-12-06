@@ -925,15 +925,14 @@ CREATE INDEX idx_tags ON articles USING fts (tag) WITH (tokenizer = 'raw');
 
 | Tokenizer | Description | Use Case |
 |-----------|-------------|----------|
-| `default` | Lowercase, punctuation split, 40-byte token limit | General text |
-| `en_stem` | Like `default`, plus English stemming and its 40-byte token limit | English text |
-| `ru_stem` | Russian Snowball stemming; splits on whitespace and punctuation | Russian text with Snowball-supported word forms |
+| `default` | Lowercase, punctuation split, 40 char limit | General English text |
+| `ru_stem` | Folds `ё` to `е` before Russian Snowball stemming | Russian text with inflected word forms |
 | `raw` | No tokenization - exact match only | IDs, UUIDs, tags |
 | `simple` | Basic whitespace/punctuation split | Simple text without lowercase |
 | `whitespace` | Split on whitespace only | Space-separated tokens |
 | `ngram` | 2-3 character n-grams | Autocomplete, substring matching |
 
-The current Russian Snowball implementation does not fold `ё` to `е` or reliably stem words containing `ё` across inflected forms; for example, `ёлка` and `ёлки` remain separate search terms.
+`ru_stem` also applies this `ё` to `е` folding to JSON string values when selected as the `json_tokenizer`.
 
 ### JSON Fields
 

@@ -164,8 +164,16 @@ async fn json_tokenizer_inherits_the_text_tokenizer() {
 #[tokio::test]
 async fn russian_stemming_applies_to_json_string_values() {
     let (_db, conn) = docs("json_fields='properties',json_tokenizer='ru_stem'").await;
-    insert(&conn, 1, r#"{"description":"Красивая машина"}"#).await;
+    insert(
+        &conn,
+        1,
+        r#"{"description":"Красивая машина ёлки самолёт"}"#,
+    )
+    .await;
     hits(&conn, "properties.description:машиной", &[1]).await;
+    hits(&conn, "properties.description:елка", &[1]).await;
+    hits(&conn, "properties.description:елкой", &[1]).await;
+    hits(&conn, "properties.description:самолет", &[1]).await;
 }
 
 #[tokio::test]

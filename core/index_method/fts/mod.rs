@@ -57,8 +57,8 @@ use tantivy::{
         TextFieldIndexing, TextOptions,
     },
     tokenizer::{
-        Language, NgramTokenizer, RawTokenizer, SimpleTokenizer, Stemmer, TextAnalyzer,
-        TokenStream, WhitespaceTokenizer,
+        Language, NgramTokenizer, RawTokenizer, SimpleTokenizer, Stemmer, TextAnalyzer, Token,
+        TokenFilter, TokenStream, Tokenizer, WhitespaceTokenizer,
     },
     DocAddress, DocSet, Index, IndexReader, IndexSettings, Searcher, SegmentReader,
     TantivyDocument, Term, TERMINATED,
@@ -676,14 +676,80 @@ pub struct FtsIndexAttachment {
 
 /// Supported tokenizer names for FTS indexes
 pub const SUPPORTED_TOKENIZERS: &[&str] = &[
-    "default",    // Tantivy default: lowercase + punctuation split + 40-byte token limit
-    "en_stem",    // Like default, plus English stemming and a 40-byte token limit
+    "default",    // Tantivy default: lowercase + punctuation split + 40 char limit
+    "en_stem",    // Like default, plus English stemming ("running" matches "runs")
     "ru_stem",    // Lowercase and apply Russian Snowball stemming
     "raw",        // No tokenization - exact match only
     "simple",     // Basic whitespace/punctuation split
     "whitespace", // Split on whitespace only
     "ngram",      // N-gram tokenizer (2-3 chars by default)
 ];
+
+#[derive(Clone)]
+struct RussianYoToYeFilter;
+
+impl TokenFilter for RussianYoToYeFilter {
+    type Tokenizer<T: Tokenizer> = RussianYoToYeFilterWrapper<T>;
+
+    fn transform<T: Tokenizer>(self, tokenizer: T) -> Self::Tokenizer<T> {
+        RussianYoToYeFilterWrapper {
+            tokenizer,
+            buffer: String::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RussianYoToYeFilterWrapper<T> {
+    tokenizer: T,
+    buffer: String,
+}
+
+impl<T: Tokenizer> Tokenizer for RussianYoToYeFilterWrapper<T> {
+    type TokenStream<'a> = RussianYoToYeTokenStream<'a, T::TokenStream<'a>>;
+
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
+        self.buffer.clear();
+        RussianYoToYeTokenStream {
+            buffer: &mut self.buffer,
+            tail: self.tokenizer.token_stream(text),
+        }
+    }
+}
+
+struct RussianYoToYeTokenStream<'a, T> {
+    buffer: &'a mut String,
+    tail: T,
+}
+
+impl<T: TokenStream> TokenStream for RussianYoToYeTokenStream<'_, T> {
+    fn advance(&mut self) -> bool {
+        if !self.tail.advance() {
+            return false;
+        }
+        let text = &self.tail.token().text;
+        if text.contains('ё') || text.contains('Ё') {
+            self.buffer.clear();
+            for character in text.chars() {
+                self.buffer.push(if matches!(character, 'ё' | 'Ё') {
+                    'е'
+                } else {
+                    character
+                });
+            }
+            std::mem::swap(&mut self.tail.token_mut().text, self.buffer);
+        }
+        true
+    }
+
+    fn token(&self) -> &Token {
+        self.tail.token()
+    }
+
+    fn token_mut(&mut self) -> &mut Token {
+        self.tail.token_mut()
+    }
+}
 
 /// Supported keys in the WITH clause of an FTS index
 pub const SUPPORTED_WITH_KEYS: &[&str] = &[
@@ -1466,6 +1532,7 @@ impl FtsCursor {
         tokenizers.register("whitespace", WhitespaceTokenizer::default());
         let russian_stemmer = TextAnalyzer::builder(SimpleTokenizer::default())
             .filter(tantivy::tokenizer::LowerCaser)
+            .filter(RussianYoToYeFilter)
             .filter(Stemmer::new(Language::Russian))
             .build();
         // Do not add en_stem's 40-byte RemoveLongFilter here: long Russian

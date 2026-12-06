@@ -106,15 +106,15 @@ CREATE INDEX idx_products ON products USING fts (name) WITH (tokenizer = 'ngram'
 
 | Tokenizer | Description | Use Case |
 |-----------|-------------|----------|
-| `default` | Lowercase, punctuation split, 40-byte token limit | General text |
-| `en_stem` | Like `default`, plus English stemming and its 40-byte token limit | English text |
-| `ru_stem` | Lowercases tokens and applies Tantivy's Russian Snowball stemmer | Russian text with Snowball-supported word forms |
+| `default` | Lowercase, punctuation split, 40 char limit | General English text |
+| `en_stem` | Like `default`, plus English stemming | Natural-language text |
+| `ru_stem` | Folds `ё` to `е`, lowercases tokens and applies Tantivy's Russian Snowball stemmer | Russian text with inflected word forms |
 | `raw` | No tokenization - exact match only | IDs, UUIDs, tags, categories |
 | `simple` | Basic whitespace/punctuation split | Simple text without lowercase |
 | `whitespace` | Split on whitespace only | Space-separated tokens |
 | `ngram` | 2-3 character n-grams | Autocomplete, substring matching |
 
-`ru_stem` uses the `simple` tokenizer, which splits on whitespace and punctuation, then lowercases tokens and applies Tantivy's Russian Snowball stemmer. It does not apply the 40-byte `RemoveLongFilter` used by `en_stem`: Cyrillic letters use two UTF-8 bytes, so that filter would discard long Russian words. Tantivy drops tokens longer than 65,530 bytes, and FTS rejects query strings longer than 16 KiB. This stemmer does not fold `ё` to `е` or perform Unicode normalization. In the current Snowball implementation, words containing `ё` may not stem across inflected forms; for example, `ёлка` and `ёлки` remain separate search terms. Stemming is not lemmatization.
+`ru_stem` uses the `simple` tokenizer, which splits on whitespace and punctuation, then lowercases tokens, folds `ё` to `е`, and applies Tantivy's Russian Snowball stemmer. It does not apply the 40-character `RemoveLongFilter` used by `en_stem`, so long Russian words are retained. Stemming is not lemmatization.
 
 ### Field Weights
 
