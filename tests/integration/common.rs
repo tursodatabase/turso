@@ -669,6 +669,39 @@ pub fn rusqlite_integrity_check(db_path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Returns the "never used" and "pointer map referenced" lines that SQLite and
+/// Turso report for the database at `path`.
+pub fn page_usage_errors(path: &Path) -> (Vec<String>, Vec<String>) {
+    fn page_usage_lines(rows: Vec<String>) -> Vec<String> {
+        rows.iter()
+            .flat_map(|row| row.lines())
+            .filter(|line| line.ends_with("never used") || line.ends_with("pointer map referenced"))
+            .map(str::to_string)
+            .collect()
+    }
+    let sqlite_conn = rusqlite::Connection::open(path).unwrap();
+    let sqlite_rows = sqlite_conn
+        .prepare("PRAGMA integrity_check(100000)")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    drop(sqlite_conn);
+
+    let opts = turso_core::DatabaseOpts::new().with_autovacuum(true);
+    let db = TempDatabase::new_with_existent_with_opts(path, opts);
+    let conn = db.connect_limbo();
+    let turso_rows = conn
+        .pragma_query("integrity_check(100000)")
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .map(|value| value.to_string())
+        .collect();
+    (page_usage_lines(sqlite_rows), page_usage_lines(turso_rows))
+}
+
 /// Compute dbhash of the test database.
 pub fn compute_dbhash(tmp_db: &TempDatabase) -> turso_dbhash::DbHashResult {
     let path = tmp_db.path.to_str().unwrap();

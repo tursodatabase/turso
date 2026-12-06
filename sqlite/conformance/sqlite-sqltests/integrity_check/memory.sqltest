@@ -36,6 +36,62 @@ expect unordered {
     row 3 missing from index idx_b
 }
 
+# With a table name, only that table and its indexes are checked
+test integrity-check-of-one-table {
+    CREATE TABLE main.other(x);
+    PRAGMA integrity_check(other);
+    PRAGMA quick_check(other);
+}
+expect {
+    ok
+    ok
+}
+
+test integrity-check-of-unknown-table {
+    PRAGMA main.integrity_check(nope);
+}
+expect error {
+    no such table: main.nope
+}
+
+test integrity-check-of-index-name {
+    CREATE TABLE t(x);
+    CREATE INDEX i ON t(x);
+    PRAGMA integrity_check(i);
+}
+expect error {
+    no such table: i
+}
+
+# A number that does not fit in 32 bits is a table name, as in SQLite
+test integrity-check-of-number-out-of-range {
+    PRAGMA integrity_check(99999999999999999999);
+}
+expect error {
+    no such table: 99999999999999999999
+}
+
+test integrity-check-of-negative-number-out-of-range {
+    PRAGMA integrity_check(-2147483648);
+}
+expect error {
+    no such table: -2147483648
+}
+
+test integrity-check-of-hex-out-of-range {
+    PRAGMA integrity_check(0x80000000);
+}
+expect error {
+    no such table: 0x80000000
+}
+
+test integrity-check-of-keyword {
+    PRAGMA integrity_check(on);
+}
+expect error {
+    no such table: on
+}
+
 # Test basic quick_check on empty database
 test quick-check-empty {
     PRAGMA quick_check;

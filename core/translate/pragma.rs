@@ -44,17 +44,6 @@ fn list_pragmas(program: &mut ProgramBuilder) {
     program.add_pragma_result_column("pragma_list".into());
 }
 
-/// Parse max_errors from an optional value expression.
-/// Returns the parsed integer if value is a numeric literal, otherwise returns the default.
-fn parse_max_errors_from_value(value: &Option<Expr>) -> usize {
-    match value {
-        Some(Expr::Literal(Literal::Numeric(n))) => {
-            n.parse::<usize>().unwrap_or(MAX_INTEGRITY_CHECK_ERRORS)
-        }
-        _ => MAX_INTEGRITY_CHECK_ERRORS,
-    }
-}
-
 fn visible_database_ids_for_table_list(connection: &crate::Connection) -> crate::Result<BitSet> {
     use crate::alloc::*;
     let mut ids = BitSet::default();
@@ -1624,26 +1613,69 @@ fn query_pragma(
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
-        PragmaName::IntegrityCheck => {
-            let max_errors = parse_max_errors_from_value(&value);
-            translate_integrity_check(
-                program,
-                resolver,
-                database_id,
-                max_errors,
-                connection.as_ref(),
-            )?;
-            Ok(TransactionMode::Read)
-        }
-        PragmaName::QuickCheck => {
-            let max_errors = parse_max_errors_from_value(&value);
-            translate_quick_check(
-                program,
-                resolver,
-                database_id,
-                max_errors,
-                connection.as_ref(),
-            )?;
+        PragmaName::IntegrityCheck | PragmaName::QuickCheck => {
+            let (max_errors, table_name) = integrity_check_argument(&value)?;
+            let object_table = match table_name {
+                Some(written_name) => {
+                    let name = normalize_ident(&written_name);
+                    let table = resolve_table_pragma_namespace(
+                        resolver,
+                        namespace,
+                        schema_was_explicit,
+                        &name,
+                    )
+                    .ok()
+                    .map(|table_namespace| {
+                        let lookup_name =
+                            normalize_table_pragma_lookup_name(table_namespace.database_id, &name);
+                        (table_namespace, lookup_name)
+                    })
+                    .filter(|(table_namespace, lookup_name)| {
+                        // SQLite accepts a view too, and then checks no b-tree.
+                        resolver.with_schema(table_namespace.database_id, |schema| {
+                            schema.get_table(table_namespace.id, lookup_name).is_some()
+                                || schema.get_view(table_namespace.id, lookup_name).is_some()
+                        })
+                    });
+                    let Some(table) = table else {
+                        if schema_was_explicit {
+                            let database_name = resolver
+                                .namespace_name(database_id)
+                                .expect("resolved pragma database must still exist");
+                            bail_parse_error!("no such table: {database_name}.{written_name}");
+                        }
+                        bail_parse_error!("no such table: {written_name}");
+                    };
+                    Some(table)
+                }
+                None => None,
+            };
+            let (database_id, object_table) = match &object_table {
+                Some((table_namespace, name)) => (
+                    table_namespace.database_id,
+                    Some((table_namespace.id, name.as_str())),
+                ),
+                None => (database_id, None),
+            };
+            if pragma == PragmaName::IntegrityCheck {
+                translate_integrity_check(
+                    program,
+                    resolver,
+                    database_id,
+                    max_errors,
+                    object_table,
+                    connection.as_ref(),
+                )?;
+            } else {
+                translate_quick_check(
+                    program,
+                    resolver,
+                    database_id,
+                    max_errors,
+                    object_table,
+                    connection.as_ref(),
+                )?;
+            }
             Ok(TransactionMode::Read)
         }
         PragmaName::CaptureDataChangesConn | PragmaName::UnstableCaptureDataChangesConn => {
@@ -2098,6 +2130,78 @@ fn emit_columns_for_table_info(
 
         program.emit_result_row(base_reg, 6 + if extended { 1 } else { 0 });
     }
+}
+
+/// Reads the argument of integrity_check and quick_check as SQLite's pragma.c does.
+/// Returns the maximum number of errors, and the name of the only table to check.
+/// An argument that `sqlite3GetInt32` reads as an integer is the maximum number of
+/// errors, and the default replaces a value that is not positive. Any other argument
+/// is a table name, as written.
+fn integrity_check_argument(value: &Option<Expr>) -> Result<(usize, Option<String>)> {
+    // SQLite's grammar drops the sign from the token that sqlite3GetInt32 reads,
+    // so `-5` allows 5 errors. The table name keeps a minus sign.
+    let (minus, number) = match value {
+        None => return Ok((MAX_INTEGRITY_CHECK_ERRORS, None)),
+        Some(Expr::Literal(Literal::Numeric(number))) => ("", Some(number)),
+        Some(Expr::Unary(op, inner)) => match inner.as_ref() {
+            Expr::Literal(Literal::Numeric(number)) => (
+                if *op == ast::UnaryOperator::Negative {
+                    "-"
+                } else {
+                    ""
+                },
+                Some(number),
+            ),
+            _ => bail_parse_error!("unexpected pragma argument"),
+        },
+        Some(_) => ("", None),
+    };
+    if let Some(max_errors) = number.and_then(|number| sqlite_get_int32(number)) {
+        let max_errors = usize::try_from(max_errors)
+            .ok()
+            .filter(|&max_errors| max_errors > 0)
+            .unwrap_or(MAX_INTEGRITY_CHECK_ERRORS);
+        return Ok((max_errors, None));
+    }
+    let name = match (value, number) {
+        (_, Some(number)) => format!("{minus}{number}"),
+        (Some(Expr::Name(name)), None) => name.as_str().to_string(),
+        (Some(Expr::Literal(Literal::Keyword(keyword))), None) => keyword.clone(),
+        _ => bail_parse_error!("unexpected pragma argument"),
+    };
+    Ok((MAX_INTEGRITY_CHECK_ERRORS, Some(name)))
+}
+
+/// Reads a number token as SQLite's `sqlite3GetInt32` does: a hexadecimal number
+/// or decimal digits. Text after them is ignored, so `1.5` and `1e5` are 1.
+/// Returns `None` if the token does not start with a number, or if the number does
+/// not fit in 32 bits. The token has no sign: the parser keeps it in `Expr::Unary`.
+fn sqlite_get_int32(token: &str) -> Option<i32> {
+    let bytes = token.as_bytes();
+    if bytes.len() > 2
+        && bytes[0] == b'0'
+        && matches!(bytes[1], b'x' | b'X')
+        && bytes[2].is_ascii_hexdigit()
+    {
+        let digits = token[2..].trim_start_matches('0');
+        let len = digits.bytes().take_while(u8::is_ascii_hexdigit).count();
+        if len > 8 {
+            return None;
+        }
+        let value = u32::from_str_radix(&digits[..len], 16).unwrap_or(0);
+        return i32::try_from(value).ok();
+    }
+    if !bytes.first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let digits = token.trim_start_matches('0');
+    let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+    // The longest 32-bit integer has 10 digits.
+    if len > 10 {
+        return None;
+    }
+    let value = digits[..len].parse::<i64>().unwrap_or(0);
+    i32::try_from(value).ok()
 }
 
 /// Reads the value of an integer PRAGMA the way SQLite's `sqlite3Atoi` does:

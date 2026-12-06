@@ -8472,6 +8472,17 @@ pub enum IntegrityCheckError {
     },
     #[error("Page {page_id}: never used")]
     PageNeverUsed { page_id: i64 },
+    #[error("Page {page_id}: pointer map referenced")]
+    PointerMapReferenced { page_id: i64 },
+    #[cfg(feature = "autovacuum")]
+    #[error("max rootpage ({max_root_page}) disagrees with header ({header_root_page})")]
+    LargestRootPageMismatch {
+        max_root_page: i64,
+        header_root_page: u32,
+    },
+    #[cfg(feature = "autovacuum")]
+    #[error("incremental_vacuum enabled with a max rootpage of zero")]
+    IncrementalVacuumWithoutAutoVacuum,
     #[error("Pending byte page {page_id} is being used")]
     PendingBytePageUsed { page_id: i64 },
     #[error("Freelist: freelist leaf count too big on page {page_id}")]
@@ -11590,6 +11601,9 @@ mod tests {
                 current_root_idx: 0,
                 current_dropped_idx: 0,
                 state: IntegrityCheckState::new(0),
+                freelist_checked: false,
+                largest_root_page: 0,
+                incremental_vacuum: 0,
             };
         let crate::vdbe::execute::OpIntegrityCheckState::CheckingBTreeStructure { errors, .. } =
             op_integrity_check

@@ -1,6 +1,6 @@
 use crate::alloc::Arc;
 use crate::ast::{self, TableInternalId};
-use crate::namespace::NamespaceRef;
+use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::Column;
 use crate::translate::collate::CollationSeq;
 use crate::translate::expr::{emit_stored_column, emit_table_column};
@@ -48,6 +48,7 @@ pub fn translate_integrity_check(
     resolver: &Resolver,
     database_id: usize,
     max_errors: usize,
+    object_table: Option<(NamespaceId, &str)>,
     connection: &crate::Connection,
 ) -> crate::Result<()> {
     translate_integrity_check_impl(
@@ -55,6 +56,7 @@ pub fn translate_integrity_check(
         resolver,
         database_id,
         max_errors,
+        object_table,
         false,
         connection,
     )
@@ -66,9 +68,18 @@ pub fn translate_quick_check(
     resolver: &Resolver,
     database_id: usize,
     max_errors: usize,
+    object_table: Option<(NamespaceId, &str)>,
     connection: &crate::Connection,
 ) -> crate::Result<()> {
-    translate_integrity_check_impl(program, resolver, database_id, max_errors, true, connection)
+    translate_integrity_check_impl(
+        program,
+        resolver,
+        database_id,
+        max_errors,
+        object_table,
+        true,
+        connection,
+    )
 }
 
 fn translate_integrity_check_impl(
@@ -76,6 +87,7 @@ fn translate_integrity_check_impl(
     resolver: &Resolver,
     database_id: usize,
     max_errors: usize,
+    object_table: Option<(NamespaceId, &str)>,
     quick: bool,
     connection: &crate::Connection,
 ) -> crate::Result<()> {
@@ -94,6 +106,7 @@ fn translate_integrity_check_impl(
                     resolver,
                     database_id,
                     max_errors,
+                    object_table,
                     quick,
                     Some(mv_store.as_ref()),
                 )
@@ -107,6 +120,7 @@ fn translate_integrity_check_impl(
                 resolver,
                 database_id,
                 max_errors,
+                object_table,
                 quick,
                 None,
             )
@@ -169,22 +183,29 @@ fn translate_integrity_check_for_schema(
     resolver: &Resolver,
     database_id: usize,
     max_errors: usize,
+    object_table: Option<(NamespaceId, &str)>,
     quick: bool,
     mv_store: Option<&crate::MvStore>,
 ) -> crate::Result<()> {
+    // As in SQLite, `PRAGMA integrity_check(t)` checks only the table t and its
+    // indexes.
+    let object_table = object_table.map(|(namespace, name)| schema.get_table(namespace, name));
+
     // 1) Run low-level btree/freelist/overflow verification first. This mirrors
     // SQLite's OP_IntegrityCk front-pass and can already emit corruption errors
     // before any row-by-row semantic checks run.
-    let mut root_pages = resolved_root_pages(schema, mv_store);
+    let mut root_pages = resolved_root_pages(schema, mv_store, &object_table);
     let live_root_pages: HashSet<i64> = root_pages.iter().copied().collect();
-    let connection_root_pages: HashSet<i64> = resolved_root_pages(connection_schema, mv_store)
-        .into_iter()
-        .collect();
+    let connection_root_pages: HashSet<i64> =
+        resolved_root_pages(connection_schema, mv_store, &None)
+            .into_iter()
+            .collect();
 
     let passive = mv_store.is_some_and(|mv_store| mv_store.uses_passive_checkpoint());
     let mut dropped_roots = Vec::new();
     for &dropped_root in &schema.dropped_root_pages {
-        if live_root_pages.contains(&dropped_root) {
+        // The b-tree of a dropped table belongs to no table that a partial check checks.
+        if object_table.is_some() || live_root_pages.contains(&dropped_root) {
             continue;
         }
         if passive {
@@ -203,6 +224,7 @@ fn translate_integrity_check_for_schema(
             roots: root_pages,
             dropped_roots,
             message_register: registers.message,
+            partial: object_table.is_some(),
         }),
     });
 
@@ -237,6 +259,9 @@ fn translate_integrity_check_for_schema(
             .tables(namespace)
             .map(move |table| (namespace, table))
     }) {
+        if !is_checked(&object_table, table) {
+            continue;
+        }
         let Table::BTree(btree_table) = table.as_ref() else {
             continue;
         };
@@ -642,7 +667,13 @@ fn translate_integrity_check_for_schema(
     Ok(())
 }
 
-fn resolved_root_pages(schema: &Schema, mv_store: Option<&crate::MvStore>) -> Vec<i64> {
+/// The root pages of the b-trees that the check covers. See [is_checked] for
+/// `object_table`.
+fn resolved_root_pages(
+    schema: &Schema,
+    mv_store: Option<&crate::MvStore>,
+    object_table: &Option<Option<Arc<Table>>>,
+) -> Vec<i64> {
     let mut root_pages = Vec::new();
 
     // integrity_check verifies the physical file, so a placeholder (negative) root for an
@@ -659,6 +690,9 @@ fn resolved_root_pages(schema: &Schema, mv_store: Option<&crate::MvStore>) -> Ve
             .tables(namespace)
             .map(move |table| (namespace, table))
     }) {
+        if !is_checked(object_table, table) {
+            continue;
+        }
         if let Table::BTree(btree_table) = table.as_ref() {
             let table_root = resolve_root(btree_table.root_page);
             if table_root < 0 {
@@ -685,6 +719,7 @@ fn resolved_root_pages(schema: &Schema, mv_store: Option<&crate::MvStore>) -> Ve
     for root_page in schema
         .namespace_ids()
         .flat_map(|namespace| schema.incompatible_materialized_view_roots(namespace))
+        .filter(|_| object_table.is_none())
     {
         let view_root = resolve_root(root_page);
         if view_root > 0 {
@@ -693,6 +728,19 @@ fn resolved_root_pages(schema: &Schema, mv_store: Option<&crate::MvStore>) -> Ve
     }
 
     root_pages
+}
+
+/// Whether the check covers `table`. `object_table` is None for a check of the
+/// whole database, and holds the table that `PRAGMA integrity_check(t)` names
+/// otherwise. That table can be absent from the file schema in MVCC mode, and then
+/// the check covers no table.
+fn is_checked(object_table: &Option<Option<Arc<Table>>>, table: &Arc<Table>) -> bool {
+    match object_table {
+        None => true,
+        Some(object_table) => object_table
+            .as_ref()
+            .is_some_and(|object_table| Arc::ptr_eq(object_table, table)),
+    }
 }
 
 struct Registers {

@@ -348,6 +348,22 @@ pragma after the database has been initialized is silently ignored. Opening a da
 that already has auto-vacuum enabled without the flag logs a warning and opens the
 connection read-only.
 
+As in SQLite, the positions of the pointer map pages depend on the usable page size (the
+page size minus the reserved bytes at the end of each page) and on the page that holds
+the pending byte at offset 1 GiB. Earlier versions used the page size. In a database
+with reserved bytes, for example with checksums or encryption, they wrote some pointer
+map pages at the wrong positions once the file grew past about 800 pages (with 4096-byte
+pages). In an `INCREMENTAL` database, earlier versions did not create the pointer map
+pages that come after page 2 and wrote table pages at their positions. `PRAGMA
+integrity_check` reports such a file with `Page N: pointer map referenced` and
+`Page N: never used`.
+
+<Warning>
+Do not write to such a file before you run `VACUUM` (with `--experimental-vacuum`).
+A write can put a pointer map entry into a page that holds table rows, and change
+the rows.
+</Warning>
+
 ### cache_size
 
 Returns or sets the suggested maximum number of database pages held in memory.
@@ -640,10 +656,29 @@ Performs a thorough integrity check of the entire database.
 PRAGMA integrity_check;
 -- ok
 
-PRAGMA integrity_check(N);    -- check only the first N errors
+PRAGMA integrity_check(N);    -- report at most N errors
+PRAGMA integrity_check(t);    -- check only table t and its indexes
 ```
 
 Returns `ok` if no problems are found, otherwise returns one row per error.
+
+As in SQLite, a number that fits in 32 bits is the maximum number of errors. Its sign
+is ignored, and only the integer at its start counts, so `1.5` and `-1` both mean 1.
+`0` means the default of 100. Any other argument, such as `99999999999` or `on`, is a
+table name.
+
+When the argument is a table name, as in SQLite, the check covers only that table and
+its indexes. It does not check page usage (`Page N: never used`), and it checks the
+freelist only for `sqlite_schema`. A view name gives `ok`. Another name gives the error
+`no such table`.
+
+In an auto-vacuum database, as in SQLite, the pointer map pages are not reported as
+never used, and a pointer map page that a B-tree uses is reported as
+`Page N: pointer map referenced`. A check of the full database also compares the
+header with the B-trees, as SQLite does. In an auto-vacuum database, the largest root
+page in the header must be the largest root page of the B-trees (`max rootpage (N)
+disagrees with header (M)`). In a database without auto-vacuum, the incremental-vacuum
+flag in the header must be zero (`incremental_vacuum enabled with a max rootpage of zero`).
 
 For custom index methods, this checks the structure of their backing B-trees.
 It does not compare their custom records with table rows as it does for ordinary indexes.
@@ -654,7 +689,11 @@ Performs a faster but less thorough integrity check than `integrity_check`.
 
 ```sql
 PRAGMA quick_check;
+PRAGMA quick_check(N);
+PRAGMA quick_check(t);
 ```
+
+The argument has the same meaning as for `integrity_check`.
 
 ## Debugging
 
