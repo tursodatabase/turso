@@ -2175,9 +2175,8 @@ impl PostgreSQLTranslator {
         // with IF EXISTS or CASCADE too, and DROP DOMAIN says it is not a domain,
         // each with its own SQLSTATE. Any built-in name left for the engine is one
         // PostgreSQL has no type by, such as `bigint`
-        // (`Dialect::drop_type_finds_builtin_types`). An array of a type is
-        // dropped only with its element type, which tursopg does not check, so it
-        // is refused rather than dropping the element type.
+        // (`Dialect::drop_type_finds_builtin_types`). The array of any other
+        // type is refused below.
         if let (ObjectType::ObjectType | ObjectType::ObjectDomain, [object]) =
             (remove_type, drop.objects.as_slice())
         {
@@ -2197,25 +2196,19 @@ impl PostgreSQLTranslator {
                         )
                     });
                 }
-                if !tn.array_bounds.is_empty() {
+                if !tn.array_bounds.is_empty() && !drop.missing_ok {
                     // A built-in type without an array type, such as `void[]`.
+                    // With IF EXISTS PostgreSQL skips it, but the engine would
+                    // drop a custom type named `"void[]"`, so it is refused below.
                     let element = pg_query::protobuf::TypeName {
                         array_bounds: Vec::new(),
                         ..tn.clone()
                     };
-                    // With IF EXISTS PostgreSQL skips it, but the engine would
-                    // drop a custom type named `"void[]"`, so it is refused below.
-                    if !drop.missing_ok
-                        && crate::create_function::builtin_type_name(&element)?.is_some()
-                    {
+                    if crate::create_function::builtin_type_name(&element)?.is_some() {
                         return Err(type_does_not_exist(
                             &crate::create_function::type_name_text(tn)?,
                         ));
                     }
-                    return Err(ParseError::not_supported(format!(
-                        "DROP {} of an array type",
-                        drop_object_type_name(remove_type)
-                    )));
                 }
             }
         }

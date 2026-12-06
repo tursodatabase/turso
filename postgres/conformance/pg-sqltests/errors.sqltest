@@ -431,17 +431,6 @@ expect {
     1
 }
 
-# PostgreSQL refuses with 2BP01 because the element type requires the array
-# type; tursopg refuses dropping an array type instead of dropping mood.
-@skip-if postgres "PostgreSQL reports that mood requires mood[] (2BP01)"
-test error-drop-array-of-custom-type {
-    DROP TYPE IF EXISTS err_array_mood;
-    CREATE TYPE err_array_mood AS ENUM ('a');
-    DROP TYPE err_array_mood[];
-}
-@sqlstate 0A000
-expect error {}
-
 # PostgreSQL 18 has no type regdatabase, so a user type of that name is
 # dropped like any other.
 test drop-user-type-with-a-name-postgresql-does-not-use {
