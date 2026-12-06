@@ -1156,7 +1156,7 @@ pub(crate) fn emit_replace_delete(
     cdc_cursor_id: Option<usize>,
     recheck_after_replace_reg: Option<usize>,
 ) -> Result<()> {
-    let table_name = table.name.to_ascii_lowercase();
+    let table_name = table.name.key();
     let prepared_fk_actions = if connection.foreign_keys_enabled() {
         ForeignKeyActions::prepare_fk_delete_actions(
             program,

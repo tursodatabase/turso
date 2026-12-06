@@ -768,7 +768,7 @@ pub fn emit_upsert(
                 bt.columns(),
                 new_start,
                 None,
-                &bt.name.to_ascii_lowercase(),
+                &bt.name.key(),
                 &layout,
             )?;
 

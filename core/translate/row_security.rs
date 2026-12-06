@@ -582,7 +582,7 @@ pub(crate) fn translate_set_row_security(
     translate_access_statement(
         &AccessStatement::SetRowSecurity {
             namespace: namespace.id,
-            name: &table.name.to_ascii_lowercase(),
+            name: &table.name.key(),
             enabled,
         },
         resolver,
@@ -632,7 +632,7 @@ pub(crate) fn translate_create_policy(
     translate_access_statement(
         &AccessStatement::CreatePolicy {
             namespace: namespace.id,
-            name: &table.name.to_ascii_lowercase(),
+            name: &table.name.key(),
             policy: &stored,
         },
         resolver,
@@ -667,7 +667,7 @@ pub(crate) fn translate_drop_policy(
     translate_access_statement(
         &AccessStatement::DropPolicy {
             namespace: namespace.id,
-            name: &table.name.to_ascii_lowercase(),
+            name: &table.name.key(),
             policy_name: policy_name.as_str(),
             if_exists,
         },
@@ -793,7 +793,7 @@ fn prepare_policy_expr(
     table: &BTreeTable,
     resolver: &Resolver,
 ) -> Result<()> {
-    let table_name = table.name.to_ascii_lowercase();
+    let table_name = table.name.key();
     walk_expr_mut(expr, &mut |expr: &mut ast::Expr| {
         match expr {
             ast::Expr::Subquery(select) => {

@@ -232,6 +232,7 @@ impl ReturningBufferCtx {
             })
             .try_collect()?;
         let buffer_table = Arc::new(BTreeTable::new(
+            program.ident_rules(),
             0,
             table_name.to_string(),
             crate::alloc::vec![],

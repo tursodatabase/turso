@@ -146,7 +146,7 @@ pub fn emit_stored_column(
         program,
         column,
         default_expr,
-        &table.name.to_ascii_lowercase(),
+        &table.name.key(),
         DefaultTarget::Register(target_register),
         resolver,
     )?;

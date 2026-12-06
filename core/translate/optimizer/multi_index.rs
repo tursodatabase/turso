@@ -1258,6 +1258,7 @@ mod tests {
 
     fn create_btree_table(name: &str, columns: Vec<Column>) -> Arc<BTreeTable> {
         Arc::new(BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             1,
             name.to_string(),
             crate::alloc::vec![],
@@ -1275,7 +1276,7 @@ mod tests {
         join_info: Option<JoinInfo>,
         internal_id: TableInternalId,
     ) -> JoinedTable {
-        let name = table.name.to_ascii_lowercase();
+        let name = table.name.key();
         let table = Table::BTree(table);
         JoinedTable {
             op: Operation::default_scan_for(&table),
@@ -1423,7 +1424,7 @@ mod tests {
             &joined_tables,
             "item",
             VecDeque::from([Arc::new(Index {
-                name: Ident::new("idx_item_id".to_string()),
+                name: Ident::internal("idx_item_id".to_string()),
                 table_name: "item".to_string(),
                 where_clause: None,
                 prefilter: None,
@@ -1563,7 +1564,7 @@ mod tests {
             &joined_tables,
             "item",
             VecDeque::from([Arc::new(Index {
-                name: Ident::new("idx_item_a".to_string()),
+                name: Ident::internal("idx_item_a".to_string()),
                 table_name: "item".to_string(),
                 where_clause: None,
                 prefilter: None,
@@ -1672,7 +1673,7 @@ mod tests {
             &joined_tables,
             "item",
             VecDeque::from([Arc::new(Index {
-                name: Ident::new("idx_item_id_kind".to_string()),
+                name: Ident::internal("idx_item_id_kind".to_string()),
                 table_name: "item".to_string(),
                 where_clause: None,
                 prefilter: None,
@@ -1850,7 +1851,7 @@ mod tests {
             &joined_tables,
             "item",
             VecDeque::from([Arc::new(Index {
-                name: Ident::new("idx_item_id".to_string()),
+                name: Ident::internal("idx_item_id".to_string()),
                 table_name: "item".to_string(),
                 where_clause: None,
                 prefilter: None,

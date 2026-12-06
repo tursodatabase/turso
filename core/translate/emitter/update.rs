@@ -2100,7 +2100,7 @@ fn emit_update_insns<'a>(
                 let seq_name = crate::schema::autoincrement_sequence_name(
                     &t_ctx
                         .resolver
-                        .mangle_name(update_namespace, &table.name.to_ascii_lowercase()),
+                        .mangle_name(update_namespace, &table.name.key()),
                 );
                 let seq = t_ctx
                     .resolver

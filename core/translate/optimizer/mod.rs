@@ -1962,6 +1962,7 @@ pub(crate) fn write_set_plan(
     skip_null_key: bool,
 ) -> WriteSetPlan {
     let scratch_table = Arc::new(BTreeTable::new(
+        program.ident_rules(),
         0, // root_page, not relevant for ephemeral table definition
         "ephemeral_scratch".to_string(),
         crate::alloc::vec![],
@@ -4626,7 +4627,7 @@ fn ephemeral_index_build(
             let (pos, column) = btree.get_column(pk_name).ok_or_else(|| {
                 LimboError::InternalError(format!(
                     "PRIMARY KEY column {pk_name} not found in table {}",
-                    btree.name.to_ascii_lowercase()
+                    btree.name.key()
                 ))
             })?;
             if ephemeral_columns.iter().all(|c| c.pos_in_table != pos) {
@@ -4649,7 +4650,7 @@ fn ephemeral_index_build(
         where_clause: None,
     };
     let ephemeral_index = Index {
-        name: Ident::new(format!(
+        name: Ident::internal(format!(
             "ephemeral_{}_{}",
             table_reference.table.legacy_name(),
             table_reference.internal_id

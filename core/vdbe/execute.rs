@@ -12073,7 +12073,7 @@ fn materialized_view_record_change(
             "materialized view {table_name} record has {} fields, expected {} logical fields and one weight",
             physical_values.len(),
             logical_width,
-            table_name = table.name.to_ascii_lowercase()
+            table_name = table.name.key()
         )));
     }
     let stored_weight = match physical_values.pop() {
@@ -12081,26 +12081,26 @@ fn materialized_view_record_change(
         _ => {
             return Err(LimboError::Corrupt(format!(
                 "materialized view {} record has a non-integer weight",
-                table.name.to_ascii_lowercase()
+                table.name.key()
             )));
         }
     };
     if stored_weight <= 0 {
         return Err(LimboError::Corrupt(format!(
             "materialized view {} record has non-positive weight {stored_weight}",
-            table.name.to_ascii_lowercase()
+            table.name.key()
         )));
     }
     let stored_weight = isize::try_from(stored_weight).map_err(|_| {
         LimboError::Corrupt(format!(
             "materialized view {} weight does not fit the maintenance weight type",
-            table.name.to_ascii_lowercase()
+            table.name.key()
         ))
     })?;
     let weight = stored_weight.checked_mul(direction).ok_or_else(|| {
         LimboError::Corrupt(format!(
             "materialized view {} maintenance weight overflow",
-            table.name.to_ascii_lowercase()
+            table.name.key()
         ))
     })?;
     Ok((physical_values, weight))
@@ -12114,7 +12114,7 @@ fn normalize_table_change_record(
     if values.len() > table.columns().len() {
         return Err(LimboError::Corrupt(format!(
             "table {} record has {} fields, but the schema has {} columns",
-            table.name.to_ascii_lowercase(),
+            table.name.key(),
             values.len(),
             table.columns().len()
         )));
@@ -17086,7 +17086,7 @@ pub fn op_rename_table(
                     &mangled_from,
                     &mangled_to,
                 ) {
-                    index.name = Ident::new(name);
+                    index.name = Ident::with_rules(name, index.name.rules());
                 }
             });
 
@@ -17108,7 +17108,7 @@ pub fn op_rename_table(
                         && normalize_ident(connection.ident_rules(), fk.parent_table.as_str())
                             == normalized_from
                     {
-                        fk.parent_table = Ident::new(to.clone());
+                        fk.parent_table = Ident::with_rules(to.clone(), fk.parent_table.rules());
                     }
                 }
 
@@ -17127,7 +17127,7 @@ pub fn op_rename_table(
 
                 // The name keeps the case that the statement gave the new
                 // name, as the schema row does.
-                btree.name = Ident::new(to.clone());
+                btree.name = Ident::with_rules(to.clone(), btree.name.rules());
             }
             Table::Virtual(vtab) => {
                 Arc::make_mut(vtab).name.clone_from(&normalized_to);
@@ -17162,7 +17162,7 @@ pub fn op_rename_table(
                 for fk_arc in &mut child_btree.foreign_keys {
                     if references_renamed_table(fk_arc) {
                         let fk = Arc::make_mut(fk_arc);
-                        fk.parent_table = Ident::new(to.clone());
+                        fk.parent_table = Ident::with_rules(to.clone(), fk.parent_table.rules());
                     }
                 }
             }
@@ -17215,7 +17215,7 @@ pub fn op_rename_table(
             {
                 if let Table::BTree(btree_arc) = Arc::make_mut(&mut backing_arc) {
                     let btree = Arc::make_mut(btree_arc);
-                    btree.name = Ident::new(new_backing_table.clone());
+                    btree.name = Ident::with_rules(new_backing_table.clone(), btree.name.rules());
                 }
                 schema.insert_table(NamespaceId::ROOT, new_backing_table, backing_arc);
             }

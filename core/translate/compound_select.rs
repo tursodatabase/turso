@@ -688,7 +688,7 @@ fn create_dedupe_index(
 
     let dedupe_index = Arc::new(Index {
         columns: dedupe_columns,
-        name: Ident::new("compound_dedupe".to_string()),
+        name: Ident::internal("compound_dedupe".to_string()),
         root_page: 0,
         ephemeral: true,
         table_name: String::new(),
@@ -875,7 +875,7 @@ fn create_collection_index(
 
     let index = Arc::new(Index {
         columns,
-        name: Ident::new("compound_collection".to_string()),
+        name: Ident::internal("compound_collection".to_string()),
         root_page: 0,
         ephemeral: true,
         table_name: String::new(),

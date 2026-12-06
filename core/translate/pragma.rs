@@ -2006,7 +2006,7 @@ fn without_rowid_primary_key_index(table: &BTreeTable) -> Result<Option<Index>> 
         (
             format!(
                 "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_1",
-                table.name.to_ascii_lowercase()
+                table.name.key()
             ),
             table.root_page,
         ),

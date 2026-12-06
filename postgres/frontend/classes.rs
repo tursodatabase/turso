@@ -337,7 +337,7 @@ impl ClassCatalog {
                             .index_columns
                             .get(&(class.relnamespace, name.clone()))
                             .ok_or_else(invalid)?;
-                        if table_name.as_str() != table.name.to_ascii_lowercase() {
+                        if table_name.as_str() != table.name.key() {
                             return Err(invalid());
                         }
                         *count
@@ -570,7 +570,7 @@ impl RelationSchemas {
                     .filter(move |index| !is_stored_catalog_table(ns, &index.table_name))
                     .map(move |index| {
                         (
-                            (ns, index.name.to_ascii_lowercase()),
+                            (ns, index.name.key()),
                             (index.table_name.clone(), index.columns.len()),
                         )
                     })

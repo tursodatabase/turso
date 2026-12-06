@@ -2426,7 +2426,7 @@ pub(crate) fn emit_check_constraints<'a>(
                 halt_on_error,
                 skip_row_label,
                 referenced_tables,
-                &table.name.to_ascii_lowercase(),
+                &table.name.key(),
                 stored_column_mappings,
             )
         },

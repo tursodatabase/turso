@@ -166,6 +166,7 @@ pub fn translate_create_materialized_view(
 
     // Create a proper BTreeTable for the cursor with the actual view columns
     let view_table = Arc::new(BTreeTable::new(
+        resolver.schema().ident_rules(),
         0, // root_page, will be set to actual root page after creation
         normalized_view_name.clone(),
         crate::alloc::vec![], // primary_key_columns — materialized views use implicit rowid

@@ -1790,7 +1790,7 @@ impl Schema {
                         *namespace,
                         // The name that code looks the index up by, as for
                         // the other relations.
-                        index.name.to_ascii_lowercase(),
+                        index.name.key(),
                         RelationKind::Index,
                     ));
                 }
@@ -3254,12 +3254,8 @@ impl Schema {
         namespace: NamespaceId,
         table: Arc<BTreeTable>,
     ) -> Result<()> {
-        self.check_object_name_conflict(
-            namespace,
-            &table.name.to_ascii_lowercase(),
-            SchemaObjectType::Table,
-        )?;
-        let name = table.name.to_ascii_lowercase();
+        self.check_object_name_conflict(namespace, &table.name.key(), SchemaObjectType::Table)?;
+        let name = table.name.key();
         #[cfg(feature = "conn_raw_api")]
         self.table_names_by_root_page
             .insert(table.root_page, name.clone());
@@ -3771,14 +3767,14 @@ impl Schema {
                         table.primary_key_columns.len() == unique_set.columns.len(),
                         "trying to add a {}-column primary key index for table {}, but the table has {} primary key columns",
                         unique_set.columns.len(),
-                        table.name.to_ascii_lowercase(),
+                        table.name.key(),
                         table.primary_key_columns.len()
                     );
                     // Add composite primary key index
                     assert!(
                         !pk_index_added,
                         "trying to add a second primary key index for table {}",
-                        table.name.to_ascii_lowercase()
+                        table.name.key()
                     );
                     pk_index_added = true;
 
@@ -3787,7 +3783,7 @@ impl Schema {
                         let Some((_, column)) = table.get_column(col_name) else {
                             return Err(LimboError::ParseError(format!(
                                 "Column {col_name} not found in table {}",
-                                table.name.to_ascii_lowercase()
+                                table.name.key()
                             )));
                         };
                         if column.is_rowid_alias() {
@@ -3815,7 +3811,7 @@ impl Schema {
                     } else {
                         return Err(LimboError::InternalError(format!(
                             "Missing automatic index entry for primary key on table {}",
-                            table.name.to_ascii_lowercase()
+                            table.name.key()
                         )));
                     }
                 } else {
@@ -3827,7 +3823,7 @@ impl Schema {
                             return Err(crate::LimboError::ParseError(format!(
                                 "Column {} not found in table {}",
                                 unique_column.name,
-                                table.name.to_ascii_lowercase()
+                                table.name.key()
                             )));
                         };
                         column_indices_and_sort_orders
@@ -3853,7 +3849,7 @@ impl Schema {
                     } else {
                         return Err(LimboError::InternalError(format!(
                             "Missing automatic index entry for UNIQUE constraint on table {}",
-                            table.name.to_ascii_lowercase()
+                            table.name.key()
                         )));
                     }
                 }
@@ -3893,8 +3889,8 @@ impl Schema {
                 self,
             )?;
             let index_name = self.demangle_name(index.name.as_str()).1.to_string();
-            index.name = Ident::new(index_name);
-            index.table_name = table.name.to_ascii_lowercase();
+            index.name = Ident::with_rules(index_name, self.ident_rules);
+            index.table_name = table.name.key();
             self.add_index(namespace, Arc::new(index))?;
         }
         Ok(())
@@ -4018,10 +4014,8 @@ impl Schema {
                     .find_map(|t| t.btree().filter(|bt| bt.root_page == table_root));
                 if let Some(state_table) = state_table {
                     let mut index = create_dbsp_state_index(index_root, &state_table)?;
-                    index.name = Ident::new(format!(
-                        "sqlite_autoindex_{}_1",
-                        state_table.name.to_ascii_lowercase()
-                    ));
+                    index.name =
+                        Ident::internal(format!("sqlite_autoindex_{}_1", state_table.name.key()));
                     if let Err(e) = self.add_index(NamespaceId::ROOT, std::sync::Arc::new(index)) {
                         if !e.to_string().contains("already exists") {
                             return Err(e);
@@ -4086,9 +4080,9 @@ impl Schema {
             // Create a BTreeTable for the materialized view
             let cols = incremental_view.column_schema.flat_columns()?;
             let logical_to_physical_map =
-                BTreeTable::build_logical_to_physical_map(&cols, &[], true);
+                BTreeTable::build_logical_to_physical_map(self.ident_rules, &cols, &[], true);
             let table = Arc::new(Table::BTree(Arc::new(BTreeTable {
-                name: Ident::new(view_name.clone()),
+                name: Ident::with_rules(view_name.clone(), self.ident_rules),
                 root_page: main_root,
                 columns: cols,
                 primary_key_columns: vec![],
@@ -4546,7 +4540,7 @@ impl Schema {
             {
                 return Err(LimboError::ParseError(format!(
                     "column {}.{} has a custom type. {CUSTOM_TYPES_REMOVED_ADVICE}",
-                    btree.name.to_ascii_lowercase(),
+                    btree.name.key(),
                     column.name.as_deref().unwrap_or_default()
                 )));
             }
@@ -4701,7 +4695,7 @@ impl Schema {
                 } else {
                     let mut table = dialect.parse_table_sql(sql, root_page)?;
                     let (namespace, table_name_len) = {
-                        let stored_name = table.name.to_ascii_lowercase();
+                        let stored_name = table.name.key();
                         let (namespace, table_name) = self.demangle_name(&stored_name);
                         (namespace, table_name.len())
                     };
@@ -4709,11 +4703,13 @@ impl Schema {
                         // The written name ends with the name of the table, in
                         // the case that CREATE TABLE wrote.
                         let written = table.name.as_str();
-                        table.name =
-                            Ident::new(written[written.len() - table_name_len..].to_string());
+                        table.name = Ident::with_rules(
+                            written[written.len() - table_name_len..].to_string(),
+                            self.ident_rules,
+                        );
                         self.add_namespace_of_object(namespace);
                     }
-                    let table_name = table.name.to_ascii_lowercase();
+                    let table_name = table.name.key();
                     // Detect sequence-backing tables by name prefix.
                     // Just add the table (for B-tree access); sequences are created by
                     // AddSequence at CREATE time or initialize_sequences at open time.
@@ -5062,7 +5058,7 @@ impl Schema {
                 .resolve_child_fk(namespace, fk, &child)?
                 .ok_or_else(|| {
                     fk_mismatch_err(
-                        &child.name.to_ascii_lowercase(),
+                        &child.name.key(),
                         &normalize_ident(self.ident_rules, fk.parent_table.as_str()),
                     )
                 })?;
@@ -5089,10 +5085,7 @@ impl Schema {
                     .get_materialized_view(fk.parent_namespace, &parent_name)
                     .is_some()
             {
-                return Err(fk_mismatch_err(
-                    &child.name.to_ascii_lowercase(),
-                    &parent_name,
-                ));
+                return Err(fk_mismatch_err(&child.name.key(), &parent_name));
             }
             return Ok(None);
         };
@@ -5120,9 +5113,9 @@ impl Schema {
                 let parent_name = normalize_ident(self.ident_rules, fk.parent_table.as_str());
                 let mut child_pos = Vec::try_with_capacity_ext(fk.child_columns.len())?;
                 for column_name in fk.child_columns.iter() {
-                    let (pos, _) = child.get_column(column_name).ok_or_else(|| {
-                        fk_mismatch_err(&child.name.to_ascii_lowercase(), &parent_name)
-                    })?;
+                    let (pos, _) = child
+                        .get_column(column_name)
+                        .ok_or_else(|| fk_mismatch_err(&child.name.key(), &parent_name))?;
                     child_pos.try_push(pos)?;
                 }
                 out.try_push(FkCheckItem {
@@ -5161,20 +5154,14 @@ impl Schema {
         // child_columns is validated non-empty at parse time, but keep a defensive check
         // because schema can be loaded from user-provided sqlite files.
         if fk.child_columns.is_empty() {
-            return Err(fk_mismatch_err(
-                &child.name.to_ascii_lowercase(),
-                &parent_tbl.name.to_ascii_lowercase(),
-            ));
+            return Err(fk_mismatch_err(&child.name.key(), &parent_tbl.name.key()));
         }
 
         let mut child_pos: Vec<usize> = Vec::try_with_capacity_ext(fk.child_columns.len())?;
         for cname in fk.child_columns.iter() {
-            let (i, _) = child.get_column(cname).ok_or_else(|| {
-                fk_mismatch_err(
-                    &child.name.to_ascii_lowercase(),
-                    &parent_tbl.name.to_ascii_lowercase(),
-                )
-            })?;
+            let (i, _) = child
+                .get_column(cname)
+                .ok_or_else(|| fk_mismatch_err(&child.name.key(), &parent_tbl.name.key()))?;
             child_pos
                 .push_within_capacity(i)
                 .expect("child FK position vector was preallocated to fk.child_columns.len()");
@@ -5183,10 +5170,7 @@ impl Schema {
         // Resolve parent columns: explicit list, or default to parent's PK columns.
         let parent_cols: Box<[String]> = if fk.parent_columns.is_empty() {
             if parent_tbl.primary_key_columns.is_empty() {
-                return Err(fk_mismatch_err(
-                    &child.name.to_ascii_lowercase(),
-                    &parent_tbl.name.to_ascii_lowercase(),
-                ));
+                return Err(fk_mismatch_err(&child.name.key(), &parent_tbl.name.key()));
             }
             parent_tbl
                 .primary_key_columns
@@ -5198,10 +5182,7 @@ impl Schema {
         };
 
         if parent_cols.len() != fk.child_columns.len() {
-            return Err(fk_mismatch_err(
-                &child.name.to_ascii_lowercase(),
-                &parent_tbl.name.to_ascii_lowercase(),
-            ));
+            return Err(fk_mismatch_err(&child.name.key(), &parent_tbl.name.key()));
         }
 
         let mut parent_pos: Vec<usize> = Vec::try_with_capacity_ext(parent_cols.len())?;
@@ -5215,12 +5196,7 @@ impl Schema {
                     (i, CollationSeq::BINARY, column.affinity(), true)
                 }
                 Some((i, column)) => (i, column.collation(), column.affinity(), false),
-                None => {
-                    return Err(fk_mismatch_err(
-                        &child.name.to_ascii_lowercase(),
-                        &parent_tbl.name.to_ascii_lowercase(),
-                    ))
-                }
+                None => return Err(fk_mismatch_err(&child.name.key(), &parent_tbl.name.key())),
             };
             key_affinities
                 .push_within_capacity(crate::translate::expr::do_comparison_affinity(
@@ -5264,10 +5240,7 @@ impl Schema {
                 })
                 .cloned();
             if require_unique && found.is_none() {
-                return Err(fk_mismatch_err(
-                    &child.name.to_ascii_lowercase(),
-                    &parent_tbl.name.to_ascii_lowercase(),
-                ));
+                return Err(fk_mismatch_err(&child.name.key(), &parent_tbl.name.key()));
             }
             found
         };
@@ -5751,8 +5724,11 @@ impl ColumnLayout {
     }
 
     /// The layout of `columns` stored in the order of a rowid table.
-    pub fn from_columns(columns: &[Column]) -> Result<Self, TryReserveError> {
-        let offsets = BTreeTable::try_build_logical_to_physical_map(columns, &[], true)?;
+    pub fn from_columns(
+        rules: &dyn IdentRules,
+        columns: &[Column],
+    ) -> Result<Self, TryReserveError> {
+        let offsets = BTreeTable::try_build_logical_to_physical_map(rules, columns, &[], true)?;
         Self::from_offsets(columns, offsets)
     }
 
@@ -5898,7 +5874,7 @@ impl Table {
     /// allocates, so do not add one: use `name`.
     pub fn legacy_name(&self) -> String {
         match self {
-            Self::BTree(table) => table.name.to_ascii_lowercase(),
+            Self::BTree(table) => table.name.key(),
             Self::Virtual(_) | Self::FromClauseSubquery(_) | Self::RecursiveCteInput(_) => {
                 self.name().to_string()
             }
@@ -5923,7 +5899,7 @@ impl Table {
             Self::Virtual(table) => table.columns.iter().enumerate().find(|(_, col)| {
                 col.name
                     .as_ref()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                    .is_some_and(|n| crate::schema::ident::same(self.ident_rules(), n, name))
             }),
             Self::FromClauseSubquery(from_clause_subquery) => from_clause_subquery
                 .columns
@@ -5932,12 +5908,12 @@ impl Table {
                 .find(|(_, col)| {
                     col.name
                         .as_ref()
-                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                        .is_some_and(|n| crate::schema::ident::same(self.ident_rules(), n, name))
                 }),
             Self::RecursiveCteInput(input) => input.columns.iter().enumerate().find(|(_, col)| {
                 col.name
                     .as_ref()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                    .is_some_and(|n| crate::schema::ident::same(self.ident_rules(), n, name))
             }),
         }
     }
@@ -6301,6 +6277,7 @@ impl Drop for ColumnsMut<'_> {
         self.table.has_virtual_columns =
             self.table.columns.iter().any(|c| c.is_virtual_generated());
         self.table.logical_to_physical_map = BTreeTable::build_logical_to_physical_map(
+            self.table.name.rules(),
             &self.table.columns,
             &self.table.primary_key_columns,
             self.table.has_rowid,
@@ -6311,6 +6288,7 @@ impl Drop for ColumnsMut<'_> {
 impl BTreeTable {
     #[expect(clippy::too_many_arguments)]
     pub fn new(
+        rules: &'static dyn IdentRules,
         root_page: i64,
         name: String,
         primary_key_columns: Vec<(String, SortOrder)>,
@@ -6324,7 +6302,7 @@ impl BTreeTable {
         let has_virtual_columns = columns.iter().any(|c| c.is_virtual_generated());
         let has_rowid = characteristics.contains(BTreeCharacteristics::HAS_ROWID);
         let logical_to_physical_map =
-            Self::build_logical_to_physical_map(&columns, &primary_key_columns, has_rowid);
+            Self::build_logical_to_physical_map(rules, &columns, &primary_key_columns, has_rowid);
         let primary_key_constraint_name = unique_sets
             .iter()
             .find(|set| set.is_primary_key)
@@ -6346,7 +6324,7 @@ impl BTreeTable {
         };
         Self {
             root_page,
-            name: Ident::new(name),
+            name: Ident::with_rules(name, rules),
             primary_key_columns,
             primary_key_placement,
             columns,
@@ -6502,14 +6480,15 @@ impl BTreeTable {
             .flat_map(|fk| fk.child_columns.iter().map(String::as_str));
         unique_columns
             .chain(foreign_columns)
-            .any(|key| key.eq_ignore_ascii_case(name))
+            .any(|key| crate::schema::ident::same(self.name.rules(), key, name))
     }
 
     /// Renames a column inside the UNIQUE, PRIMARY KEY and FOREIGN KEY lists.
     /// Does not touch the column itself.
     pub(crate) fn rename_column_in_keys(&mut self, old_name: &str, new_name: &str) {
+        let rules = self.name.rules();
         for key in self.unique_sets.iter_mut().flat_map(|set| &mut set.columns) {
-            if key.name.eq_ignore_ascii_case(old_name) {
+            if crate::schema::ident::same(rules, &key.name, old_name) {
                 key.name = new_name.to_string();
             }
         }
@@ -6517,11 +6496,11 @@ impl BTreeTable {
             if foreign_key
                 .child_columns
                 .iter()
-                .any(|name| name.eq_ignore_ascii_case(old_name))
+                .any(|name| crate::schema::ident::same(rules, name, old_name))
             {
                 let foreign_key = Arc::make_mut(foreign_key);
                 for name in foreign_key.child_columns.iter_mut() {
-                    if name.eq_ignore_ascii_case(old_name) {
+                    if crate::schema::ident::same(rules, &*name, old_name) {
                         *name = new_name.to_string();
                     }
                 }
@@ -6569,7 +6548,7 @@ impl BTreeTable {
         let Some(column) = self.columns.iter_mut().find(|col| {
             col.name
                 .as_deref()
-                .is_some_and(|name| name.eq_ignore_ascii_case(&key_name))
+                .is_some_and(|name| crate::schema::ident::same(self.name.rules(), name, &key_name))
         }) else {
             return Ok(());
         };
@@ -6586,7 +6565,7 @@ impl BTreeTable {
         let key_set = self.unique_sets.iter().position(|set| {
             set.is_primary_key
                 && set.columns.len() == 1
-                && set.columns[0].name.eq_ignore_ascii_case(&key_name)
+                && crate::schema::ident::same(self.name.rules(), &set.columns[0].name, &key_name)
         });
         if let Some(key_set) = key_set {
             self.rowid_alias_conflict_clause = self.unique_sets[key_set].conflict_clause;
@@ -6668,11 +6647,11 @@ impl BTreeTable {
                 .as_str()
                 .starts_with(crate::util::PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
             && index.columns.len() == self.primary_key_columns.len()
-            && index
-                .columns
-                .iter()
-                .zip(&self.primary_key_columns)
-                .all(|(index_col, (pk_col, _))| index_col.name.eq_ignore_ascii_case(pk_col))
+            && index.columns.iter().zip(&self.primary_key_columns).all(
+                |(index_col, (pk_col, _))| {
+                    crate::schema::ident::same(self.name.rules(), &index_col.name, pk_col)
+                },
+            )
     }
 
     pub fn has_virtual_columns(&self) -> bool {
@@ -6697,7 +6676,7 @@ impl BTreeTable {
             column
                 .name
                 .as_ref()
-                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                .is_some_and(|n| crate::schema::ident::same(self.name.rules(), n, name))
         })
     }
 
@@ -6759,7 +6738,7 @@ impl BTreeTable {
     /// For example, if a user creates a table like: `CREATE TABLE t              (x)`, we store it as
     /// `CREATE TABLE t (x)`, whereas sqlite stores it with the original extra whitespace.
     pub fn to_sql(&self) -> String {
-        self.to_sql_as(&self.name.to_ascii_lowercase())
+        self.to_sql_as(&self.name.key())
     }
 
     /// The `CREATE TABLE` text of the table under `name`: the mangled name
@@ -6859,7 +6838,11 @@ impl BTreeTable {
 
             for fk in &self.foreign_keys {
                 if fk.placement == ConstraintPlacement::Column
-                    && fk.child_columns[0].eq_ignore_ascii_case(column_name)
+                    && crate::schema::ident::same(
+                        self.name.rules(),
+                        &fk.child_columns[0],
+                        column_name,
+                    )
                 {
                     if let Some(name) = &fk.constraint_name {
                         sql.push_str(" CONSTRAINT ");
@@ -7011,7 +6994,11 @@ impl BTreeTable {
     fn inline_unique_conflict_clause(&self, column_name: &str) -> Option<ResolveType> {
         let is_single_column_set = |unique_set: &&UniqueSet| {
             unique_set.columns.len() == 1
-                && unique_set.columns[0].name.eq_ignore_ascii_case(column_name)
+                && crate::schema::ident::same(
+                    self.name.rules(),
+                    &unique_set.columns[0].name,
+                    column_name,
+                )
         };
         self.unique_sets
             .iter()
@@ -7066,15 +7053,17 @@ impl BTreeTable {
     }
 
     pub fn build_logical_to_physical_map(
+        rules: &dyn IdentRules,
         columns: &[Column],
         primary_key_columns: &[(String, SortOrder)],
         has_rowid: bool,
     ) -> Vec<usize> {
-        Self::try_build_logical_to_physical_map(columns, primary_key_columns, has_rowid)
+        Self::try_build_logical_to_physical_map(rules, columns, primary_key_columns, has_rowid)
             .expect(crate::alloc::ALLOC_ERR_MSG)
     }
 
     pub fn try_build_logical_to_physical_map(
+        rules: &dyn IdentRules,
         columns: &[Column],
         primary_key_columns: &[(String, SortOrder)],
         has_rowid: bool,
@@ -7087,7 +7076,7 @@ impl BTreeTable {
                 let Some((pk_idx, col)) = columns.iter().enumerate().find(|(_, col)| {
                     col.name
                         .as_ref()
-                        .is_some_and(|name| name.eq_ignore_ascii_case(pk_name))
+                        .is_some_and(|name| crate::schema::ident::same(rules, name, pk_name))
                 }) else {
                     continue;
                 };
@@ -7136,7 +7125,7 @@ impl BTreeTable {
         self.foreign_keys.retain(|fk| {
             !fk.child_columns
                 .iter()
-                .any(|child| child.eq_ignore_ascii_case(column_name))
+                .any(|child| crate::schema::ident::same(self.name.rules(), child, column_name))
         });
     }
 
@@ -7663,7 +7652,7 @@ pub fn create_table(
     body: &CreateTableBody,
     root_page: i64,
     supports_namespaces: bool,
-    rules: &dyn IdentRules,
+    rules: &'static dyn IdentRules,
     fk_column_count_check: ForeignKeyColumnCountCheck,
 ) -> Result<BTreeTable> {
     let table_name = normalize_ident(rules, tbl_name);
@@ -7801,10 +7790,11 @@ pub fn create_table(
                         demangle_name(supports_namespaces, &mangled_parent_table);
                     // The foreign key keeps the name of the parent table as
                     // the REFERENCES clause wrote it, as in SQLite.
-                    let parent_table = Ident::new(
+                    let parent_table = Ident::with_rules(
                         demangle_name(supports_namespaces, clause.tbl_name.as_str())
                             .1
                             .to_string(),
+                        rules,
                     );
                     let parent_columns: Box<[String]> = clause
                         .columns
@@ -8206,7 +8196,7 @@ pub fn create_table(
 
     let mut table = BTreeTable {
         root_page,
-        name: Ident::new(tbl_name.to_string()),
+        name: Ident::with_rules(tbl_name.to_string(), rules),
         has_rowid,
         primary_key_columns,
         primary_key_placement,
@@ -8273,16 +8263,13 @@ pub fn create_table(
     }
     if !table.has_rowid {
         if table.primary_key_columns.is_empty() {
-            crate::bail_parse_error!(
-                "PRIMARY KEY missing on table {}",
-                table.name.to_ascii_lowercase()
-            );
+            crate::bail_parse_error!("PRIMARY KEY missing on table {}", table.name.key());
         }
         for (pk_name, _) in &table.primary_key_columns {
             let Some((_, col)) = table.get_column(pk_name) else {
                 crate::bail_parse_error!(
                     "PRIMARY KEY column {pk_name} not found in table {}",
-                    table.name.to_ascii_lowercase()
+                    table.name.key()
                 );
             };
             if !col.notnull() {
@@ -8294,6 +8281,7 @@ pub fn create_table(
         }
     }
     table.logical_to_physical_map = BTreeTable::build_logical_to_physical_map(
+        rules,
         &table.columns,
         &table.primary_key_columns,
         table.has_rowid,
@@ -8355,7 +8343,7 @@ impl ForeignKey {
         constraint: &ast::NamedColumnConstraint,
         decl_order: usize,
         supports_namespaces: bool,
-        rules: &dyn IdentRules,
+        rules: &'static dyn IdentRules,
         column_count_check: ForeignKeyColumnCountCheck,
     ) -> Result<Self> {
         let ast::ColumnConstraint::ForeignKey {
@@ -8390,10 +8378,11 @@ impl ForeignKey {
             constraint_name: constraint.name.as_ref().map(|n| n.as_str().to_owned()),
             // The foreign key keeps the name of the parent table as the
             // REFERENCES clause wrote it, as in SQLite.
-            parent_table: Ident::new(
+            parent_table: Ident::with_rules(
                 demangle_name(supports_namespaces, clause.tbl_name.as_str())
                     .1
                     .to_string(),
+                rules,
             ),
             parent_namespace,
             parent_columns: clause
@@ -9197,7 +9186,7 @@ impl Column {
         StrictType::named(&self.ty_str).ok_or_else(|| {
             LimboError::InternalError(format!(
                 "STRICT column {}.{} has type {}, which is not INTEGER, REAL, TEXT, BLOB or ANY",
-                table_name.to_ascii_lowercase(),
+                table_name.key(),
                 self.name.as_deref().unwrap_or(""),
                 self.ty_str
             ))
@@ -9260,11 +9249,15 @@ pub fn sqlite_schema_table() -> Result<BTreeTable> {
         Column::new_default_integer(Some("rootpage".to_string()), "INT".to_string(), None),
         Column::new_default_text(Some("sql".to_string()), "TEXT".to_string(), None),
     ]?;
-    let logical_to_physical_map =
-        BTreeTable::try_build_logical_to_physical_map(&columns, &[], true)?;
+    let logical_to_physical_map = BTreeTable::try_build_logical_to_physical_map(
+        SqliteIdentRules::get(),
+        &columns,
+        &[],
+        true,
+    )?;
     Ok(BTreeTable {
         root_page: 1,
-        name: Ident::new("sqlite_schema".to_string()),
+        name: Ident::internal("sqlite_schema".to_string()),
         has_rowid: true,
         is_strict: false,
         has_autoincrement: false,
@@ -9445,12 +9438,8 @@ impl IndexColumn {
 /// sqlite_schema that an older Turso version wrote has the name with the
 /// table name in lowercase.
 fn written_automatic_index_name(name: &str, table: &BTreeTable) -> String {
-    crate::util::renamed_automatic_index_name(
-        name,
-        &table.name.to_ascii_lowercase(),
-        table.name.as_str(),
-    )
-    .unwrap_or_else(|| name.to_string())
+    crate::util::renamed_automatic_index_name(name, &table.name.key(), table.name.as_str())
+        .unwrap_or_else(|| name.to_string())
 }
 
 impl Index {
@@ -9488,14 +9477,17 @@ impl Index {
                         bail_parse_error!("unknown module name: '{}'", using);
                     };
                     let configuration = IndexMethodConfiguration {
-                        table_name: table.name.to_ascii_lowercase(),
+                        table_name: table.name.key(),
                         index_name,
                         columns: index_columns.try_clone()?,
                         parameters,
                     };
                     let descriptor = module.attach(dialect, &configuration)?;
                     Ok(Index {
-                        name: Ident::new(idx_name.name.as_str().to_string()),
+                        name: Ident::with_rules(
+                            idx_name.name.as_str().to_string(),
+                            schema.ident_rules(),
+                        ),
                         table_name: normalize_ident(schema.ident_rules(), tbl_name.as_str()),
                         root_page,
                         columns: index_columns,
@@ -9511,7 +9503,10 @@ impl Index {
                     })
                 } else {
                     Ok(Index {
-                        name: Ident::new(idx_name.name.as_str().to_string()),
+                        name: Ident::with_rules(
+                            idx_name.name.as_str().to_string(),
+                            schema.ident_rules(),
+                        ),
                         table_name: normalize_ident(schema.ident_rules(), tbl_name.as_str()),
                         root_page,
                         columns: index_columns,
@@ -9600,7 +9595,7 @@ impl Index {
                 return Err(crate::LimboError::ParseError(format!(
                     "Column {} not found in table {}",
                     col_name,
-                    table.name.to_ascii_lowercase()
+                    table.name.key()
                 )));
             };
             let (_, column) = table.get_column(col_name).unwrap();
@@ -9623,8 +9618,11 @@ impl Index {
         assert!(primary_keys.len() == column_count);
 
         Ok(Index {
-            name: Ident::new(written_automatic_index_name(index_name.as_str(), table)),
-            table_name: table.name.to_ascii_lowercase(),
+            name: Ident::with_rules(
+                written_automatic_index_name(index_name.as_str(), table),
+                table.name.rules(),
+            ),
+            table_name: table.name.key(),
             root_page,
             columns: primary_keys,
             unique: true,
@@ -9659,7 +9657,7 @@ impl Index {
             else {
                 return Err(crate::LimboError::ParseError(format!(
                     "Unique constraint column not found in table {}",
-                    table.name.to_ascii_lowercase()
+                    table.name.key()
                 )));
             };
             let explicit_collation = constraint_columns.get(i).and_then(|c| c.collation);
@@ -9679,8 +9677,11 @@ impl Index {
         }
 
         Ok(Index {
-            name: Ident::new(written_automatic_index_name(index_name.as_str(), table)),
-            table_name: table.name.to_ascii_lowercase(),
+            name: Ident::with_rules(
+                written_automatic_index_name(index_name.as_str(), table),
+                table.name.rules(),
+            ),
+            table_name: table.name.key(),
             root_page,
             columns: unique_cols,
             unique: true,
@@ -9972,6 +9973,7 @@ mod tests {
             schema.add_btree_table(
                 NamespaceId::ROOT,
                 Arc::new(BTreeTable::new(
+                    crate::schema::ident::SqliteIdentRules::get(),
                     root_page,
                     name.to_string(),
                     vec![],
@@ -10132,10 +10134,10 @@ mod tests {
             None,
         )];
         let logical_to_physical_map =
-            BTreeTable::build_logical_to_physical_map(&columns, &[], true);
+            BTreeTable::build_logical_to_physical_map(SqliteIdentRules::get(), &columns, &[], true);
         let table = BTreeTable {
             root_page: 0,
-            name: Ident::new("t1".to_string()),
+            name: Ident::internal("t1".to_string()),
             has_rowid: true,
             is_strict: false,
             has_autoincrement: false,
@@ -10443,6 +10445,7 @@ mod tests {
     /// `CREATE TABLE` sets up its generated columns.
     fn table_t(columns: Vec<Column>) -> Result<BTreeTable> {
         let mut table = BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             0,
             "t".to_string(),
             vec![],

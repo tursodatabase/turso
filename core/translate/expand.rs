@@ -1826,9 +1826,9 @@ fn add_schema_table(
             resolver,
             connection,
             namespace,
-            &table.name.to_ascii_lowercase(),
+            &table.name.key(),
             ast::Privilege::Select,
-            Object::Table(table.name.to_ascii_lowercase()),
+            Object::Table(table.name.key()),
         )?;
         match resolver.table_overlay(namespace, table.name.as_str()) {
             Some(overlay) => {
@@ -2069,6 +2069,7 @@ fn add_materialized_view_table(
     // Create a BTreeTable from the view's metadata
     let columns = view_guard.column_schema.flat_columns()?;
     let btree_table = Arc::new(crate::schema::BTreeTable::new(
+        resolver.schema().ident_rules(),
         root_page,
         view_guard.name().to_string(),
         crate::alloc::vec![],

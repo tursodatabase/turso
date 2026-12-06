@@ -1991,10 +1991,7 @@ fn collect_autoindexes(
         }
         let col_name = &us.columns.first().unwrap().name;
         let Some((_pos, col)) = table.get_column(col_name) else {
-            bail_parse_error!(
-                "Column {col_name} not found in table {}",
-                table.name.to_ascii_lowercase()
-            );
+            bail_parse_error!("Column {col_name} not found in table {}", table.name.key());
         };
 
         let needs_index = if us.is_primary_key {
@@ -2399,6 +2396,7 @@ pub fn translate_drop_table(
             ColDef::default(),
         )]?;
         let simple_table_rc = Arc::new(BTreeTable::new(
+            resolver.schema().ident_rules(),
             0, // root_page, not relevant for ephemeral table definition
             "ephemeral_scratch".to_string(),
             crate::alloc::vec![],

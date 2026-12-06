@@ -319,7 +319,7 @@ pub fn translate_create_index(
             index_method = Some(index_module.attach(
                 connection.dialect().as_ref(),
                 &IndexMethodConfiguration {
-                    table_name: tbl.name.to_ascii_lowercase(),
+                    table_name: tbl.name.key(),
                     index_name: idx_name.clone(),
                     columns: columns.try_clone()?,
                     parameters,
@@ -340,8 +340,11 @@ pub fn translate_create_index(
     };
     let idx = Arc::new(Index {
         // The name as the statement wrote it, as in SQLite.
-        name: Ident::new(original_idx_name.name.as_str().to_string()),
-        table_name: tbl.name.to_ascii_lowercase(),
+        name: Ident::with_rules(
+            original_idx_name.name.as_str().to_string(),
+            tbl.name.rules(),
+        ),
+        table_name: tbl.name.key(),
         root_page: 0, //  we dont have access till its created, after we parse the schema table
         columns,
         unique,
@@ -484,7 +487,7 @@ pub(crate) fn emit_refill_index(
         column_count: tbl.columns().len(),
     }));
     let columns = &idx.columns;
-    let tbl_name = tbl.name.to_ascii_lowercase();
+    let tbl_name = tbl.name.key();
 
     let mut table_references = TableReferences::new(
         vec![JoinedTable {
@@ -992,7 +995,7 @@ fn find_reindex_table_in_namespace(
         };
         Some(
             schema
-                .indices_including_backing(namespace.id, &table.name.to_ascii_lowercase())
+                .indices_including_backing(namespace.id, &table.name.key())
                 .cloned()
                 .map(|index| (namespace, table.clone(), index))
                 .collect(),

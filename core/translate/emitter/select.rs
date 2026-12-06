@@ -568,6 +568,7 @@ pub(crate) fn emit_materialized_build_inputs(
             } => build_materialized_input_columns(*num_keys, payload_columns)?,
         };
         let ephemeral_table = Arc::new(BTreeTable::new(
+            resolver.schema().ident_rules(),
             0,
             format!("hash_build_input_{internal_id}"),
             crate::alloc::vec![],

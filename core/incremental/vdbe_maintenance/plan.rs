@@ -222,6 +222,7 @@ fn synthesized_derived_table(
     columns: crate::alloc::Vec<crate::schema::Column>,
 ) -> BTreeTable {
     BTreeTable::new(
+        crate::schema::ident::SqliteIdentRules::get(),
         0,
         name.to_string(),
         crate::alloc::vec![],
@@ -2025,6 +2026,7 @@ mod tests {
 
     fn test_table() -> Arc<BTreeTable> {
         Arc::new(BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             1,
             "t".to_string(),
             crate::alloc::vec![],

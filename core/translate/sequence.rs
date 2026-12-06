@@ -1658,7 +1658,7 @@ fn is_identity_sequence(resolver: &Resolver, namespace: NamespaceRef, sequence: 
                                 .owned_sequences(
                                     schema,
                                     namespace.id,
-                                    &table.name.to_ascii_lowercase(),
+                                    &table.name.key(),
                                     Some(column_name),
                                 )
                                 .iter()

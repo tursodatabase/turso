@@ -1248,7 +1248,7 @@ pub(crate) fn fk_constraint_info(
     let columns = fk.child_columns.to_vec();
     let name = fk.constraint_name.clone();
     let mut info = ConstraintInfo::fk(
-        &child_table.name.to_ascii_lowercase(),
+        &child_table.name.key(),
         name,
         columns,
         regs,
@@ -1562,7 +1562,7 @@ fn generate_fk_action_stmt(
     db_name: Option<&str>,
 ) -> (Box<ast::Stmt>, &'static str) {
     let child_cols = &fk_ref.fk.child_columns;
-    let tbl_name = qualified_table_name(&fk_ref.child_table.name.to_ascii_lowercase(), db_name);
+    let tbl_name = qualified_table_name(&fk_ref.child_table.name.key(), db_name);
     let where_clause = Some(Box::new(build_fk_match_where_clause(
         child_cols,
         &fk_ref.parent_collations,

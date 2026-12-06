@@ -290,8 +290,7 @@ pub fn translate_analyze(
         // older Turso version wrote has the normalized names, so the deletes
         // find the rows of both spellings.
         let mangled_table_name = resolver.mangle_name(namespace, target_table.name.as_str());
-        let normalized_table_name =
-            resolver.mangle_name(namespace, &target_table.name.to_ascii_lowercase());
+        let normalized_table_name = resolver.mangle_name(namespace, &target_table.name.key());
         let target_tbl_reg = program.alloc_register();
         program.emit_insn(Insn::String8 {
             value: normalized_table_name.clone(),
@@ -325,7 +324,7 @@ pub fn translate_analyze(
                 dest: idx_col_reg,
                 default: None,
             });
-            let normalized_index_name = idx.name.to_ascii_lowercase();
+            let normalized_index_name = idx.name.key();
             let target_idx_reg = program.alloc_register();
             program.emit_insn(Insn::String8 {
                 value: normalized_index_name.clone(),

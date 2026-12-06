@@ -183,7 +183,7 @@ pub(crate) fn emit_virtual_column_store(
         std::slice::from_ref(column),
         reg,
         None,
-        &table.name.to_ascii_lowercase(),
+        &table.name.key(),
         &ColumnLayout::Identity { column_count: 1 },
     )
 }

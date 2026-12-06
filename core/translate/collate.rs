@@ -2041,6 +2041,7 @@ mod tests {
             ColDef::default(),
         )];
         let table = Table::BTree(Arc::new(BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             0,
             "foo".to_string(),
             vec![],
@@ -2106,6 +2107,7 @@ mod tests {
             plan_estimate: None,
             row_filter: None,
             table: Table::BTree(Arc::new(BTreeTable::new(
+                crate::schema::ident::SqliteIdentRules::get(),
                 0,
                 "t1".to_string(),
                 vec![],
@@ -2145,6 +2147,7 @@ mod tests {
             plan_estimate: None,
             row_filter: None,
             table: Table::BTree(Arc::new(BTreeTable::new(
+                crate::schema::ident::SqliteIdentRules::get(),
                 0,
                 "t2".to_string(),
                 vec![],
@@ -2195,6 +2198,7 @@ mod tests {
             row_filter: None,
             indexed: None,
             table: Table::BTree(Arc::new(BTreeTable::new(
+                crate::schema::ident::SqliteIdentRules::get(),
                 0,
                 "bar".to_string(),
                 vec![("id".to_string(), SortOrder::Asc)],

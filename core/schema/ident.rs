@@ -18,6 +18,11 @@ pub trait IdentRules: fmt::Debug + Send + Sync + 'static {
     fn collation(&self) -> CollationSeq;
 }
 
+/// Whether `a` and `b` are the same name under `rules`.
+pub fn same(rules: &dyn IdentRules, a: impl AsRef<str>, b: impl AsRef<str>) -> bool {
+    rules.key(a.as_ref()) == rules.key(b.as_ref())
+}
+
 /// SQLite's rules: names that differ only in ASCII case are the same name.
 #[derive(Debug)]
 pub struct SqliteIdentRules;
@@ -63,8 +68,9 @@ pub struct Ident {
 }
 
 impl Ident {
-    /// A name under SQLite's rules.
-    pub fn new(name: String) -> Self {
+    /// A name that the engine made up, which no name written by a user
+    /// is compared with.
+    pub fn internal(name: String) -> Self {
         Self::with_rules(name, SqliteIdentRules::get())
     }
 
@@ -79,18 +85,6 @@ impl Ident {
 
     pub fn rules(&self) -> &'static dyn IdentRules {
         self.rules
-    }
-
-    /// Makes a copy of the name with its ASCII letters in lowercase.
-    ///
-    /// Before the schema kept the names as written, it kept them in
-    /// lowercase, and code looked up, compared and stored the lowercase
-    /// names. Code that still needs the lowercase name calls this method.
-    /// Each call allocates, so do not add one: to compare the name with a
-    /// string, use `eq_ignore_ascii_case`, and give `as_str` to a function
-    /// that ignores the case of the name it gets.
-    pub fn to_ascii_lowercase(&self) -> String {
-        self.text.to_ascii_lowercase()
     }
 
     /// The form of the name that decides equality, to key a map.
@@ -122,22 +116,22 @@ mod tests {
 
     #[test]
     fn keeps_the_name_as_written() {
-        let name = Ident::new("MyTable".to_string());
+        let name = Ident::internal("MyTable".to_string());
         assert_eq!(name.as_str(), "MyTable");
-        assert_eq!(name.to_ascii_lowercase(), "mytable");
+        assert_eq!(name.key(), "mytable");
     }
 
     #[test]
     fn folds_only_ascii_letters() {
-        let name = Ident::new("ÄbC".to_string());
-        assert_eq!(name.to_ascii_lowercase(), "Äbc");
+        let name = Ident::internal("ÄbC".to_string());
+        assert_eq!(name.key(), "Äbc");
         assert!(name.eq_ignore_ascii_case("Äbc"));
         assert!(!name.eq_ignore_ascii_case("äbc"));
     }
 
     #[test]
     fn compares_without_ascii_case() {
-        let name = Ident::new("mytable".to_string());
+        let name = Ident::internal("mytable".to_string());
         assert!(name.eq_ignore_ascii_case("MYTABLE"));
         assert!(!name.eq_ignore_ascii_case("mytable2"));
     }

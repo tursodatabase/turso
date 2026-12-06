@@ -320,7 +320,7 @@ fn emit_add_column_custom_type_default_check(
                 program,
                 column,
                 default_expr,
-                &original_btree.name.to_ascii_lowercase(),
+                &original_btree.name.key(),
                 crate::translate::expr::DefaultTarget::Register(default_reg),
                 resolver,
             )
@@ -405,7 +405,7 @@ fn emit_column_constraints_validation(
     let (new_column_idx, _) = resolved_table.get_column(new_column_name).ok_or_else(|| {
         LimboError::ParseError(format!(
             "new generated column unexpectedly missing from table {}",
-            resolved_table.name.to_ascii_lowercase()
+            resolved_table.name.key()
         ))
     })?;
 
@@ -495,7 +495,7 @@ fn emit_column_constraints_validation(
                 std::slice::from_ref(column),
                 store_reg,
                 None,
-                &table.name.to_ascii_lowercase(),
+                &table.name.key(),
                 &ColumnLayout::Identity { column_count: 1 },
             )?;
         }
@@ -509,7 +509,7 @@ fn emit_column_constraints_validation(
                 op: Operation::default_scan_for(&table),
                 unmatched_right_rows_plan: None,
                 table,
-                identifier: resolved_table.name.to_ascii_lowercase(),
+                identifier: resolved_table.name.key(),
                 has_alias: false,
                 internal_id: program.table_reference_counter.next(),
                 join_info: None,
@@ -1023,7 +1023,7 @@ pub fn translate_alter_table(
             program.emit_insn(Insn::DropColumn {
                 db: database_id,
                 namespace: namespace.id,
-                table: btree.name.to_ascii_lowercase(),
+                table: btree.name.key(),
                 column_index: dropped_index,
             });
         }
@@ -1066,7 +1066,7 @@ pub fn translate_alter_table(
             if btree.columns().len() >= crate::types::MAX_COLUMN {
                 return Err(LimboError::ParseError(format!(
                     "too many columns on {}",
-                    btree.name.to_ascii_lowercase()
+                    btree.name.key()
                 )));
             }
 
@@ -2543,7 +2543,7 @@ fn emit_rewrite_table_rows(
 
     let non_virtual_column_count = layout.num_non_virtual_cols();
     let root_page = rewritten_table.root_page;
-    let table_name = rewritten_table.name.to_ascii_lowercase();
+    let table_name = rewritten_table.name.key();
     let affinity_str = non_virtual_affinity_str(rewritten_table);
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(original_btree.clone()));
 
@@ -2701,7 +2701,7 @@ fn emit_strict_column_conversion(
         rewritten_table.columns(),
         start_reg,
         Some(&column_mask),
-        &rewritten_table.name.to_ascii_lowercase(),
+        &rewritten_table.name.key(),
         layout,
     )?;
     program.emit_insn(Insn::TypeCheck {

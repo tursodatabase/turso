@@ -97,7 +97,7 @@ pub fn create_dbsp_state_index(
             .ok_or_else(|| {
                 LimboError::InternalError(format!(
                     "state table {} primary key column {name} not found",
-                    state_table.name.to_ascii_lowercase()
+                    state_table.name.key()
                 ))
             })?;
         columns.try_push(IndexColumn {
@@ -114,8 +114,8 @@ pub fn create_dbsp_state_index(
         })?;
     }
     Ok(Index {
-        name: Ident::new("dbsp_state_pk".to_string()),
-        table_name: state_table.name.to_ascii_lowercase(),
+        name: Ident::internal("dbsp_state_pk".to_string()),
+        table_name: state_table.name.key(),
         root_page,
         columns,
         unique: true,
@@ -1062,6 +1062,7 @@ mod tests {
             SchemaColumn::new_default_text(Some("name".to_string()), "TEXT".to_string(), None),
         ];
         let customers_table = BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             2,
             "customers".to_string(),
             vec![("id".to_string(), ast::SortOrder::Asc)],
@@ -1103,6 +1104,7 @@ mod tests {
             ),
         ];
         let orders_table = BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             3,
             "orders".to_string(),
             vec![("id".to_string(), ast::SortOrder::Asc)],
@@ -1140,6 +1142,7 @@ mod tests {
             ),
         ];
         let products_table = BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             4,
             "products".to_string(),
             vec![("id".to_string(), ast::SortOrder::Asc)],
@@ -1175,6 +1178,7 @@ mod tests {
         ];
         // logs has no primary key (no rowid alias) but does have an implicit rowid.
         let logs_table = BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             5,
             "logs".to_string(),
             vec![],
