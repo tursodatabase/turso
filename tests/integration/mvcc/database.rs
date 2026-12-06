@@ -10,6 +10,7 @@ use super::checkpoint::{
 };
 use super::test_db::MvccTestDbNoConn;
 use super::transactions::{generate_simple_string_row, get_record_value, write_synthetic_row};
+use crate::common::read_db_files;
 use crate::unreliable_io::UnreliableIo;
 use rand::Rng;
 use rand::SeedableRng;
@@ -169,14 +170,6 @@ fn test_bootstrap_completes_interrupted_checkpoint_with_committed_wal() {
     let wal_path = wal_path_for_db(&db_path);
     let wal_len = wal_path.metadata().map(|m| m.len()).unwrap_or(0);
     assert_eq!(wal_len, 0);
-}
-
-/// Reads the database file, the WAL and the logical log; a missing file reads as `None`.
-fn read_db_files(db_path: &str) -> Vec<Option<Vec<u8>>> {
-    ["", "-wal", "-log"]
-        .iter()
-        .map(|suffix| std::fs::read(format!("{db_path}{suffix}")).ok())
-        .collect()
 }
 
 /// Opens `db_path` read-only with `opts`, returns the ids of table `t`, and checks that the

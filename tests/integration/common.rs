@@ -669,6 +669,29 @@ pub fn rusqlite_integrity_check(db_path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The path suffixes of the database file, the WAL and the MVCC logical log.
+const DB_FILE_SUFFIXES: [&str; 3] = ["", "-wal", "-log"];
+
+/// Reads the database file, the WAL and the logical log; a missing file reads as `None`.
+pub fn read_db_files(db_path: &str) -> Vec<Option<Vec<u8>>> {
+    DB_FILE_SUFFIXES
+        .iter()
+        .map(|suffix| std::fs::read(format!("{db_path}{suffix}")).ok())
+        .collect()
+}
+
+/// Copies the database file, the WAL and the logical log of `from` to `to`; a
+/// missing file is not copied.
+pub fn copy_db_files(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::Result<()> {
+    for suffix in DB_FILE_SUFFIXES {
+        let source = format!("{}{suffix}", from.as_ref().display());
+        if Path::new(&source).exists() {
+            std::fs::copy(&source, format!("{}{suffix}", to.as_ref().display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Compute dbhash of the test database.
 pub fn compute_dbhash(tmp_db: &TempDatabase) -> turso_dbhash::DbHashResult {
     let path = tmp_db.path.to_str().unwrap();

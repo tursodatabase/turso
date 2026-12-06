@@ -1,6 +1,6 @@
 use crate::common::{
-    compute_dbhash, compute_dbhash_with_options, do_flush, run_query, run_query_on_row, ExecRows,
-    TempDatabase, TempDatabaseBuilder,
+    compute_dbhash, compute_dbhash_with_options, copy_db_files, do_flush, run_query,
+    run_query_on_row, ExecRows, TempDatabase, TempDatabaseBuilder,
 };
 use asserting::prelude::*;
 use rand::{rng, RngCore};
@@ -2919,7 +2919,7 @@ fn encrypted_restore_recovers_torn_sidecar_tail() -> anyhow::Result<()> {
             std::fs::write(path, bytes)?;
             let fresh_dir = tempfile::tempdir()?;
             let fresh_path = fresh_dir.path().join("fresh.db");
-            copy_encrypted_test_files(&target, &fresh_path)?;
+            copy_db_files(&target.path, &fresh_path)?;
             assert_eq!(fresh_encrypted_rows(&fresh_path, cipher)?.len(), 2);
             owner.reload_wal_after_external_restore()?;
             owner.publish_schema_after_external_restore()?;
@@ -2973,7 +2973,7 @@ fn encrypted_recovery_rejects_files_encrypted_with_another_key() -> anyhow::Resu
                 let after_reload = std::fs::read(&target_path)?;
                 let fresh_dir = tempfile::tempdir()?;
                 let fresh_path = fresh_dir.path().join("fresh.db");
-                copy_encrypted_test_files(&target, &fresh_path)?;
+                copy_db_files(&target.path, &fresh_path)?;
                 std::fs::write(&target_path, original)?;
                 let error = result.expect_err(&format!("accepted {cipher} mvcc={mvcc} {suffix}"));
                 assert!(
@@ -3003,16 +3003,6 @@ fn encrypted_recovery_rejects_files_encrypted_with_another_key() -> anyhow::Resu
                     ]
                 );
             }
-        }
-    }
-    Ok(())
-}
-
-fn copy_encrypted_test_files(source: &TempDatabase, path: &std::path::Path) -> anyhow::Result<()> {
-    for suffix in ["", "-wal", "-log"] {
-        let source_path = format!("{}{suffix}", source.path.display());
-        if std::path::Path::new(&source_path).exists() {
-            std::fs::copy(source_path, format!("{}{suffix}", path.display()))?;
         }
     }
     Ok(())

@@ -580,6 +580,20 @@ pub fn op_checkpoint(
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
     }
+    if let Some(result) = connection.read_only_checkpoint_result(*database, &pager) {
+        let CheckpointResult {
+            wal_max_frame,
+            wal_total_backfilled,
+            ..
+        } = result?;
+        state.registers.set_int(*dest, 0);
+        state.registers.set_int(*dest + 1, wal_max_frame as i64);
+        state
+            .registers
+            .set_int(*dest + 2, wal_total_backfilled as i64);
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
     if state.explicit_checkpoint_guard.is_none() {
         // No exemption for nested statements: nothing in the engine prepares
         // wal_checkpoint as a nested helper (VACUUM checkpoints through

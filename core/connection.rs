@@ -2180,6 +2180,9 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
+        if let Some(result) = self.read_only_checkpoint_result(MAIN_DB_ID, &self.pager.load()) {
+            return result;
+        }
         // Checkpointing invalidates this connection's cursors and page cache,
         // which breaks any statement suspended mid-execution, so refuse to run
         // while statements are active — same rule as PRAGMA wal_checkpoint.
@@ -2230,6 +2233,32 @@ impl Connection {
                 .load()
                 .blocking_checkpoint(mode, self.get_sync_mode())
         }
+    }
+
+    /// Returns the result of a checkpoint of database `index`, whose pager is
+    /// `pager`, if the database is read-only, and `None` if it is not.
+    ///
+    /// A checkpoint writes the database file and resets the WAL and the MVCC
+    /// log, which a read-only database cannot do. Like SQLite, the result is
+    /// a `ReadOnly` error when the WAL or the log has changes to copy. With
+    /// nothing to copy, it is the result of a checkpoint of an empty WAL. The
+    /// caller returns this result and does not start a checkpoint.
+    pub(crate) fn read_only_checkpoint_result(
+        &self,
+        index: usize,
+        pager: &Pager,
+    ) -> Option<Result<CheckpointResult>> {
+        if !self.is_readonly(index) {
+            return None;
+        }
+        let wal_has_frames = pager.wal_max_frame().is_some_and(|max_frame| max_frame > 0);
+        let log_has_txns = self
+            .mv_store_for_db(index)
+            .is_some_and(|mv_store| mv_store.has_uncheckpointed_log());
+        if wal_has_frames || log_has_txns {
+            return Some(Err(LimboError::ReadOnly));
+        }
+        Some(Ok(CheckpointResult::default()))
     }
 
     /// Close a connection and checkpoint. Fails with `StatementsInProgress`
