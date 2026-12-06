@@ -51,7 +51,10 @@ use crate::Result;
 #[cfg(feature = "conn_raw_api")]
 use crate::Value;
 use crate::{io::FileSyncType, io_yield_one, return_if_io};
-use crate::{turso_assert, turso_assert_eq, turso_assert_less_than, turso_assert_reachable};
+use crate::{
+    turso_assert, turso_assert_eq, turso_assert_less_than, turso_assert_reachable,
+    turso_assert_unreachable, turso_debug_assert,
+};
 use crate::{Connection, Pager, SyncMode};
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
@@ -4764,8 +4767,7 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// [`Self::index_rows_epoch`].
     table_rows_epoch: AtomicU64,
     txs: SkipMap<TxID, Transaction<A>, BasicComparator, A>,
-    /// Final state for removed transactions. Readers may still race with stale TxID
-    /// references in row versions after a transaction is removed from `txs`.
+    /// Commit state of writers removed from `txs`, until `drop_unused_row_versions` prunes it.
     finalized_tx_states: SkipMap<TxID, TransactionState, BasicComparator, A>,
     /// Allocator backing every skiplist in this store, including lazily
     /// created per-index maps in `index_rows`.
@@ -7042,10 +7044,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             // `finalized_tx_states` before it leaves `txs`. Other transactions'
             // commit validation (`check_version_conflicts`) and visibility
             // checks (`is_end_visible`) look a tombstone's TxID marker up in
-            // `txs` first and `finalized_tx_states` second; a writer absent
-            // from both is treated as "no conflict" / "visible", so reordering
-            // the insert above after this remove would let a conflicting
-            // commit through instead of returning WriteWriteConflict.
+            // `txs` first and `finalized_tx_states` second. Commit validation
+            // treats a writer absent from both as "no conflict", and the
+            // visibility checks fail on it, so reordering the insert above
+            // after this remove would let a conflicting commit through or
+            // crash a read.
             turso_assert!(
                 !matches!(tx.state.load(), TransactionState::Committed(_))
                     || tx.write_set.lock().is_empty()
@@ -8446,6 +8449,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         ckpt_max: u64,
         min_reader_mark: WalPos,
     ) -> usize {
+        turso_debug_assert!(
+            versions
+                .iter()
+                .flat_map(|version| [version.begin(), version.end()])
+                .all(|marker| match marker {
+                    Some(TxTimestampOrID::TxID(tx_id)) => self.txs.contains_key(&tx_id),
+                    _ => true,
+                }),
+            "a version names a transaction that already left txs"
+        );
         let lwm = if lwm == u64::MAX {
             self.compute_lwm()
         } else {
@@ -8677,23 +8690,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ) -> usize {
         let ckpt_max = self.durable_txid_max.load(Ordering::SeqCst);
         let lwm = self.sample_gc_lwm();
-        let mut referenced_tx_ids = HashSet::default();
 
-        let dropped = self.gc_table_row_versions(
-            lwm,
-            ckpt_max,
-            &mut referenced_tx_ids,
-            remove_empty_slots,
-            reader_mark_floor,
-        ) + self.gc_index_row_versions(
-            lwm,
-            ckpt_max,
-            &mut referenced_tx_ids,
-            remove_empty_slots,
-            reader_mark_floor,
-        );
+        let dropped =
+            self.gc_table_row_versions(lwm, ckpt_max, remove_empty_slots, reader_mark_floor)
+                + self.gc_index_row_versions(lwm, ckpt_max, remove_empty_slots, reader_mark_floor);
         self.dec_live_version_count_approx(dropped);
-        let pruned_finalized = self.prune_finalized_tx_states(&referenced_tx_ids);
+        let pruned_finalized = self.prune_finalized_tx_states();
 
         tracing::trace!(
             "drop_unused_row_versions() -> dropped {dropped}, pruned_finalized={pruned_finalized}, txs: {}, finalized_tx_states: {}, rows: {}",
@@ -8708,7 +8710,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         &self,
         lwm: u64,
         ckpt_max: u64,
-        referenced_tx_ids: &mut HashSet<TxID>,
         remove_empty_slots: bool,
         reader_mark_floor: WalPos,
     ) -> usize {
@@ -8734,7 +8735,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             }
             let mut versions = entry.value().write();
             dropped += self.gc_chain_now(&mut versions, lwm, ckpt_max, min_reader_mark);
-            Self::collect_referenced_txids(&versions, referenced_tx_ids);
             if remove_empty_slots && versions.is_empty() {
                 entry.remove();
             }
@@ -8746,7 +8746,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         &self,
         lwm: u64,
         ckpt_max: u64,
-        referenced_tx_ids: &mut HashSet<TxID>,
         remove_empty_slots: bool,
         reader_mark_floor: WalPos,
     ) -> usize {
@@ -8774,7 +8773,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 next_inner_entry = inner_entry.next();
                 let mut versions = inner_entry.value().write();
                 dropped += self.gc_chain_now(&mut versions, lwm, ckpt_max, min_reader_mark);
-                Self::collect_referenced_txids(&versions, referenced_tx_ids);
                 if remove_empty_slots && versions.is_empty() {
                     self.bump_index_rows_epoch();
                     // Inner key only — the outer per-index map stays (bounded by index count).
@@ -8785,18 +8783,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         dropped
     }
 
-    fn collect_referenced_txids(versions: &[RowVersion], referenced_tx_ids: &mut HashSet<TxID>) {
-        for version in versions {
-            if let Some(TxTimestampOrID::TxID(tx_id)) = version.begin() {
-                referenced_tx_ids.insert(tx_id);
-            }
-            if let Some(TxTimestampOrID::TxID(tx_id)) = version.end() {
-                referenced_tx_ids.insert(tx_id);
-            }
-        }
-    }
-
-    fn prune_finalized_tx_states(&self, referenced_tx_ids: &HashSet<TxID>) -> usize {
+    fn prune_finalized_tx_states(&self) -> usize {
         if self.finalized_tx_states.is_empty() {
             return 0;
         }
@@ -8807,7 +8794,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .filter_map(|entry| {
                 let tx_id = *entry.key();
                 let still_retiring = self.txs.contains_key(&tx_id);
-                (!referenced_tx_ids.contains(&tx_id) && !still_retiring).then_some(tx_id)
+                (!still_retiring).then_some(tx_id)
             })
             .collect();
 
@@ -11527,10 +11514,15 @@ fn is_begin_visible<A: ConcurrentAllocator>(
                         );
                     }
                     None => {
-                        // Transaction was removed from the map after converting its TxID refs
-                        // to Timestamps. The begin field should have been updated but we still
-                        // see the stale TxID. Conservative fallback.
-                        false
+                        // Commit and rollback rewrite every marker of a transaction under the
+                        // chain lock before it leaves `txs`, and GC prunes only the finalized
+                        // states of transactions that left `txs`. The caller holds the chain
+                        // lock, so a marker it sees names a transaction that one of the two
+                        // maps still holds.
+                        turso_assert_unreachable!(
+                            "is_begin_visible: TxID marker names a transaction that is in neither txs nor the finalized cache",
+                            { "tx_id": rv_begin }
+                        );
                     }
                 },
             };
@@ -11597,9 +11589,11 @@ fn is_end_visible<A: ConcurrentAllocator>(
                         );
                     }
                     None => {
-                        // Transaction was removed after converting its TxID refs to Timestamps.
-                        // The end field should have been updated. Conservative fallback.
-                        true
+                        // See the same case in `is_begin_visible`.
+                        turso_assert_unreachable!(
+                            "is_end_visible: TxID marker names a transaction that is in neither txs nor the finalized cache",
+                            { "tx_id": rv_end }
+                        );
                     }
                 },
             };
