@@ -1624,9 +1624,12 @@ fn prepare_create_table_target_check(
         return Ok(None);
     };
     let database = database_of(conn, &namespace);
+    let name_collation = conn.with_schema(namespace.database_id(), |schema| {
+        schema.ident_rules().collation().name()
+    });
     let mut stmt = conn.prepare_sqlite(format!(
         "SELECT EXISTS (SELECT 1 FROM \"{database}\".sqlite_schema \
-         WHERE type IN ('table', 'view') AND name COLLATE NOCASE = ?1)"
+         WHERE type IN ('table', 'view') AND name COLLATE {name_collation} = ?1)"
     ))?;
     stmt.bind_at(
         NonZero::new(1).unwrap(),

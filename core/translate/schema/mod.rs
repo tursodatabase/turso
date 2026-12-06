@@ -2581,7 +2581,7 @@ pub fn translate_drop_table(
             rhs: dropped_table_name_reg,
             target_pc: continue_loop_label,
             flags: CmpInsFlags::default().jump_if_null(),
-            collation: CollationSeq::NOCASE,
+            collation: resolver.schema().ident_rules().collation(),
         });
 
         program.emit_insn(Insn::Delete {
@@ -2660,7 +2660,7 @@ pub fn translate_drop_table(
             rhs: dropped_name_reg,
             target_pc: continue_ver_label,
             flags: CmpInsFlags::default(),
-            collation: CollationSeq::NOCASE,
+            collation: resolver.schema().ident_rules().collation(),
         });
 
         if let (Some(index), Some(cursor_id)) = (&version_index, ver_index_cursor_id) {

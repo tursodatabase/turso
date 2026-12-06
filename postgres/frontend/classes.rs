@@ -2020,6 +2020,7 @@ fn resolve_role(
 /// its name index.
 struct ClassTableCursors {
     writer: CatalogWriter,
+    name_collation: CollationSeq,
 }
 
 /// Opens the classes table of the main database for writing, or returns None
@@ -2030,8 +2031,12 @@ fn open_class_table_for_writing(
     schema: &Schema,
 ) -> turso_core::Result<Option<ClassTableCursors>> {
     Ok(
-        CatalogWriter::open_table(program, schema, CLASSES_TABLE_NAME, 1)?
-            .map(|writer| ClassTableCursors { writer }),
+        CatalogWriter::open_table(program, schema, CLASSES_TABLE_NAME, 1)?.map(|writer| {
+            ClassTableCursors {
+                writer,
+                name_collation: schema.ident_rules().collation(),
+            }
+        }),
     )
 }
 
@@ -2869,7 +2874,7 @@ fn emit_find_class_row_by(
                 rhs: name_reg,
                 target_pc: next,
                 flags: CmpInsFlags::default().jump_if_null(),
-                collation: CollationSeq::NOCASE,
+                collation: cursors.name_collation.clone(),
             });
         }
         ClassKey::RowidPrimaryKeyIndexOf(table_oid) => {
