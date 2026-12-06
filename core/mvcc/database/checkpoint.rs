@@ -2810,7 +2810,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                             } else {
                                 // DROP INDEX destroy path: schema may no longer contain the index definition.
                                 // We only need a cursor to destroy pages so num_columns is not important.
-                                Arc::new(RwLock::new(BTreeCursor::new_table(
+                                Arc::new(RwLock::new(BTreeCursor::new_any_kind(
                                     self.pager.clone(),
                                     known_root_page as i64,
                                     num_columns,

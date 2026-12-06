@@ -13994,9 +13994,8 @@ pub fn op_destroy(
     loop {
         match state.active_op_state.destroy() {
             OpDestroyState::CreateCursor => {
-                // Destroy doesn't do anything meaningful with the table/index distinction so we can just use a
-                // table btree cursor for both.
-                let cursor = BTreeCursor::new(destroy_pager.clone(), *root, 0);
+                // Destroy does not use the keys, so one cursor destroys table and index b-trees.
+                let cursor = BTreeCursor::new_any_kind(destroy_pager.clone(), *root, 0);
                 *state.active_op_state.destroy() =
                     OpDestroyState::DestroyBtree(Arc::new(RwLock::new(cursor)));
             }
@@ -14065,7 +14064,11 @@ fn op_clear_btree_inner(
     loop {
         match state.active_op_state.clear_btree() {
             OpClearBtreeState::CreateCursor => {
-                let cursor = Arc::new(RwLock::new(BTreeCursor::new(clear_pager.clone(), *root, 0)));
+                let cursor = Arc::new(RwLock::new(BTreeCursor::new_any_kind(
+                    clear_pager.clone(),
+                    *root,
+                    0,
+                )));
                 cursor.read().register_with_pager();
                 *state.active_op_state.clear_btree() = OpClearBtreeState::ClearBtree {
                     pager: clear_pager.clone(),

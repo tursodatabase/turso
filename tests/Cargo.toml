@@ -28,6 +28,12 @@ path = "fuzz/pending_byte.rs"
 name = "leak_tests"
 path = "leak/mod.rs"
 
+# Separate binary: uses a #[global_allocator] with a per-thread memory budget
+# to check that B-tree operations on a corrupt file use bounded memory.
+[[test]]
+name = "corruption_tests"
+path = "corruption/mod.rs"
+
 [dependencies]
 turso_sqlite = { workspace = true }
 anyhow.workspace = true

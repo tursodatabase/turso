@@ -179,7 +179,7 @@ impl InternalVirtualTableCursor for BtreeDumpCursor {
             }
         };
 
-        let mut btree_cursor = BTreeCursor::new(self.pager.clone(), root_page, 0);
+        let mut btree_cursor = BTreeCursor::new_any_kind(self.pager.clone(), root_page, 0);
         self.pager.io.block(|| btree_cursor.rewind())?;
         self.cursor = Some(btree_cursor);
         self.read_current_record()?;
