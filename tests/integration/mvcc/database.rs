@@ -10,6 +10,7 @@ use super::checkpoint::{
 };
 use super::test_db::MvccTestDbNoConn;
 use super::transactions::{generate_simple_string_row, get_record_value, write_synthetic_row};
+use crate::queued_io::{QueuedIo, QueuedIoOpKind};
 use crate::unreliable_io::UnreliableIo;
 use rand::Rng;
 use rand::SeedableRng;
@@ -7208,21 +7209,498 @@ fn test_abandoned_commit_rolls_back_insert_with_injected_yield() {
     observer.close().unwrap();
 }
 
-/// `PRAGMA journal_mode=mvcc` installs the shared `MvStore` and demotes the
-/// connection in `Finalize`, then yields repeatedly while the store bootstraps
-/// (reparse, checkpoint, log recovery). If the statement is dropped while
-/// parked at one of those bootstrap yields, the abandonment guard must
-/// re-promote the connection and uninstall the un-bootstrapped store. Without
-/// the guard, `is_mvcc_bootstrap_connection` would stay set forever (silently
-/// bypassing MVCC) and other connections on the same `Database` could trip an
-/// assertion on the un-bootstrapped store (`global_header = None`) at commit.
-///
+#[test]
+fn journal_modes_stay_matched_until_detach() {
+    let main =
+        MvccTestDbNoConn::new_with_random_db_with_opts(DatabaseOpts::new().with_attach(true));
+    let aux = MvccTestDbNoConn::new_with_random_db_with_opts(DatabaseOpts::new().with_attach(true));
+    let conn = main.connect();
+    let peer = main.connect();
+    let aux_peer = aux.connect();
+    aux_peer.execute("CREATE TABLE t(x INTEGER)").unwrap();
+    conn.execute(format!("ATTACH '{}' AS aux", aux.path()))
+        .unwrap();
+
+    for handle in [&conn, &peer, &aux_peer] {
+        assert!(matches!(
+            handle.execute("PRAGMA journal_mode=wal"),
+            Err(LimboError::Busy)
+        ));
+    }
+    conn.execute("BEGIN; INSERT INTO aux.t VALUES(1); ROLLBACK")
+        .unwrap();
+    assert_eq!(
+        get_rows(&conn, "SELECT count(*) FROM aux.t")[0][0].as_int(),
+        Some(0)
+    );
+    conn.execute("DETACH aux").unwrap();
+    let closing = main.connect();
+    closing
+        .execute(format!("ATTACH '{}' AS aux", aux.path()))
+        .unwrap();
+    closing.close().unwrap();
+    aux_peer.execute("PRAGMA journal_mode=wal").unwrap();
+    peer.execute("PRAGMA journal_mode=wal").unwrap();
+}
+
+#[test]
+fn completed_analyze_releases_the_journal_mode() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    let peer = db.connect();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    let mut analyze = conn.prepare("ANALYZE").unwrap();
+    analyze.run_ignore_rows().unwrap();
+    peer.execute("PRAGMA journal_mode=wal").unwrap();
+    drop(analyze);
+}
+
+#[test]
+fn journal_mode_change_waits_for_an_idle_transaction() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let reader = db.connect();
+    let switcher = db.connect();
+    switcher
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    for next_mode in ["wal", "mvcc"] {
+        switcher.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        reader.execute("BEGIN; SELECT * FROM t").unwrap();
+        let switch = format!("PRAGMA journal_mode={next_mode}");
+        assert!(matches!(switcher.execute(&switch), Err(LimboError::Busy)));
+        reader.execute("COMMIT").unwrap();
+        switcher.execute(&switch).unwrap();
+    }
+}
+
+#[test]
+fn journal_mode_change_waits_for_a_pending_wal_cache_flush() {
+    let path = "journal-mode-pending-cache-flush.db";
+    let io = Arc::new(QueuedIo::new());
+    let db = Database::open_file(io.clone(), path, Arc::new(SqliteDialect)).unwrap();
+    let writer = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let peer = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    writer.execute("CREATE TABLE t(x)").unwrap();
+    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    // Cache page 1 so the peer can try the switch without driving I/O for the flush.
+    peer.execute("PRAGMA journal_mode").unwrap();
+
+    writer.execute("BEGIN; INSERT INTO t VALUES (1)").unwrap();
+    let flush = writer.cacheflush().unwrap();
+    writer.execute("ROLLBACK").unwrap();
+    // The transaction has released its locks, but the VFS still owns its WAL write.
+    assert!(io
+        .pending_events()
+        .iter()
+        .any(|event| event.kind == QueuedIoOpKind::Pwritev && event.path.ends_with("-wal")));
+    let change = peer.execute("PRAGMA journal_mode=mvcc");
+    assert!(matches!(change, Err(LimboError::Busy)), "{change:?}");
+
+    for completion in flush {
+        io.wait_for_completion(completion).unwrap();
+    }
+    assert_eq!(
+        get_rows(&peer, "PRAGMA journal_mode=mvcc")[0][0].to_string(),
+        "mvcc"
+    );
+    assert_eq!(
+        get_rows(&peer, "SELECT count(*) FROM t")[0][0].as_int(),
+        Some(0)
+    );
+}
+
+#[test]
+fn journal_mode_keeps_the_original_header_write_error() {
+    for next in ["wal", "mvcc"] {
+        assert_journal_header_write_error(next);
+    }
+}
+
+fn assert_journal_header_write_error(next: &str) {
+    let path = format!("journal-mode-failed-write-to-{next}.db");
+    let io = Arc::new(QueuedIo::new());
+    let db = Database::open_file(io.clone(), &path, Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    if next == "wal" {
+        conn.execute("PRAGMA journal_mode=mvcc").unwrap();
+    }
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let mut switch = conn.prepare(format!("PRAGMA journal_mode={next}")).unwrap();
+    io.fault_after(path, QueuedIoOpKind::Pwrite, 0);
+    loop {
+        match switch.step() {
+            Ok(StepResult::IO) => io.step().unwrap(),
+            Err(error) => {
+                assert!(
+                    matches!(
+                        error,
+                        LimboError::CompletionError(turso_core::CompletionError::IOError(
+                            std::io::ErrorKind::Other,
+                            "queued_io"
+                        ))
+                    ),
+                    "{error:?}"
+                );
+                break;
+            }
+            result => panic!("expected the header write to fail, got {result:?}"),
+        }
+    }
+    assert!(matches!(
+        conn.prepare("SELECT 1"),
+        Err(LimboError::JournalModeUncertain)
+    ));
+}
+
+/// Return the public wait while the VFS still owns the page-1 write.
+fn pending_journal_header_write(
+    switch: &mut Statement,
+    io: &QueuedIo,
+    path: &str,
+) -> turso_core::types::IOCompletions {
+    loop {
+        let turso_core::IOResult::IO(wait) = switch.run_ignore_rows_nonblock().unwrap() else {
+            panic!("journal-mode change did not submit a header write");
+        };
+        if io.pending_events().iter().any(|event| {
+            event.path == path && event.kind == QueuedIoOpKind::Pwrite && event.offset == 0
+        }) {
+            return wait;
+        }
+        wait.wait(io).unwrap();
+    }
+}
+
+#[test]
+fn journal_mode_switch_excludes_raw_wal_import() {
+    let path = "journal-mode-raw-wal-import.db";
+    let io = Arc::new(QueuedIo::new());
+    let db = Database::open_file(io.clone(), path, Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let importer = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t(x); PRAGMA user_version=7")
+        .unwrap();
+    let mut page1 = [0; WAL_FRAME_HEADER_SIZE + 4096];
+    let last = conn.wal_state().unwrap().max_frame;
+    let info = conn.wal_get_frame(last, &mut page1).unwrap();
+    assert_eq!(info.page_no, 1);
+    assert!(info.is_commit_frame());
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+
+    let mut switch = conn.prepare("PRAGMA journal_mode=mvcc").unwrap();
+    let wait = pending_journal_header_write(&mut switch, &io, path);
+    let frame = importer.wal_insert_frame(1, &page1);
+    let begin = importer.wal_insert_begin();
+    assert!(matches!(begin, Err(LimboError::Busy)), "{begin:?}");
+    assert!(matches!(frame, Err(LimboError::Busy)), "{frame:?}");
+    wait.wait(io.as_ref()).unwrap();
+    switch.run_ignore_rows().unwrap();
+
+    // A new import can start once the header change is complete.
+    importer.wal_insert_begin().unwrap();
+    importer.wal_insert_end(false).unwrap();
+    importer.execute("INSERT INTO t VALUES (7)").unwrap();
+    drop((switch, importer, conn, db));
+    let reopened = Database::open_file(io, path, Arc::new(SqliteDialect)).unwrap();
+    let conn = reopened
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(
+        get_rows(&conn, "PRAGMA journal_mode")[0][0].to_string(),
+        "mvcc"
+    );
+    assert_eq!(get_rows(&conn, "SELECT x FROM t")[0][0].as_int(), Some(7));
+}
+
+#[test]
+fn raw_wal_frame_keeps_its_writer_until_io_finishes() {
+    for raw_session in [true, false] {
+        let io = Arc::new(QueuedIo::new());
+        let path = format!("raw-wal-frame-{raw_session}.db");
+        let db = Database::open_file(io.clone(), &path, Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("CREATE TABLE t(x); INSERT INTO t VALUES (7)")
+            .unwrap();
+        let last = conn.wal_state().unwrap().max_frame;
+        let mut frame = [0; WAL_FRAME_HEADER_SIZE + 4096];
+        assert_eq!(conn.wal_get_frame(last, &mut frame).unwrap().page_no, 2);
+        if raw_session {
+            conn.wal_insert_begin().unwrap();
+        } else {
+            conn.execute("BEGIN IMMEDIATE").unwrap();
+        }
+
+        // Run a competing end and close while the frame write is in the VFS queue.
+        let signal = io.open_file("signal", OpenFlags::Create, false).unwrap();
+        let check = Completion::new_sync({
+            let conn = Arc::downgrade(&conn);
+            let io = Arc::downgrade(&io);
+            move |_| {
+                let conn = conn.upgrade().unwrap();
+                let io = io.upgrade().unwrap();
+                assert!(io.pending_events().iter().any(|event| {
+                    event.kind == QueuedIoOpKind::Pwrite && event.path.ends_with("-wal")
+                }));
+                assert!(!conn.try_wal_insert_end(false).unwrap());
+                assert!(matches!(conn.wal_insert_end(false), Err(LimboError::Busy)));
+                assert!(matches!(conn.close(), Err(LimboError::Busy)));
+            }
+        });
+        let check = signal
+            .sync(check, turso_core::io::FileSyncType::Fsync)
+            .unwrap();
+        conn.wal_insert_frame(last + 1, &frame).unwrap();
+        assert!(check.succeeded());
+        if raw_session {
+            conn.wal_insert_end(false).unwrap();
+        } else {
+            conn.execute("COMMIT").unwrap();
+        }
+        assert_eq!(get_rows(&conn, "SELECT x FROM t")[0][0].as_int(), Some(7));
+    }
+}
+
+#[test]
+fn journal_mode_waits_for_raw_wal_session_end() {
+    let path = "journal-mode-raw-wal-session.db";
+    let io = Arc::new(QueuedIo::new());
+    let db = Database::open_file(io.clone(), path, Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let peer = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    for force_commit in [true, false] {
+        conn.wal_insert_begin().unwrap();
+        conn.execute("INSERT INTO t VALUES (1)").unwrap();
+        let switch = peer.execute("PRAGMA journal_mode=mvcc");
+        assert!(matches!(switch, Err(LimboError::Busy)), "{switch:?}");
+        conn.wal_insert_end(force_commit).unwrap();
+        peer.execute("PRAGMA journal_mode=mvcc; PRAGMA journal_mode=wal")
+            .unwrap();
+    }
+
+    // SQL can end the underlying transaction before the raw session is closed.
+    // The session still owns its journal mode until wal_insert_end returns.
+    conn.wal_insert_begin().unwrap();
+    conn.execute("ROLLBACK").unwrap();
+    let switch = peer.execute("PRAGMA journal_mode=mvcc");
+    assert!(matches!(switch, Err(LimboError::Busy)), "{switch:?}");
+    assert!(matches!(
+        conn.wal_insert_end(false),
+        Err(LimboError::TxError(_))
+    ));
+
+    conn.wal_insert_begin().unwrap();
+    conn.execute("INSERT INTO t VALUES (2)").unwrap();
+    io.fault_after(format!("{path}-wal"), QueuedIoOpKind::Pwritev, 0);
+    assert!(matches!(
+        conn.wal_insert_end(true),
+        Err(LimboError::CompletionError(_))
+    ));
+    peer.execute("PRAGMA journal_mode=mvcc").unwrap();
+    assert_eq!(
+        get_rows(&peer, "SELECT x FROM t"),
+        [vec![Value::from_i64(1)]]
+    );
+    conn.wal_insert_begin().unwrap();
+    conn.close().unwrap();
+    peer.execute("PRAGMA journal_mode=wal").unwrap();
+}
+
+#[test]
+fn journal_mode_cancelled_header_write_blocks_reopen_until_the_vfs_finishes() {
+    let path = "journal-mode-cancelled-header.db";
+    let io = Arc::new(QueuedIo::new());
+    let db = Database::open_file(io.clone(), path, Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let mut switch = conn.prepare("PRAGMA journal_mode=mvcc").unwrap();
+    let wait = pending_journal_header_write(&mut switch, &io, path);
+    wait.abort();
+    assert!(matches!(
+        switch.step(),
+        Err(LimboError::CompletionError(
+            turso_core::CompletionError::Aborted
+        ))
+    ));
+    drop((switch, conn, db));
+
+    let early = Database::open_file(io.clone(), path, Arc::new(SqliteDialect)).unwrap();
+    assert!(matches!(
+        early.connect(ConnectOpts::new(SessionRole::Superuser)),
+        Err(LimboError::JournalModeUncertain)
+    ));
+    drop(early);
+    io.drain_all().unwrap();
+
+    let fresh = Database::open_file(io, path, Arc::new(SqliteDialect)).unwrap();
+    let conn = fresh
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(
+        get_rows(&conn, "PRAGMA journal_mode")[0][0].to_string(),
+        "mvcc"
+    );
+}
+
+#[test]
+fn journal_mode_peer_observes_the_new_header_after_the_write() {
+    for previously_mvcc in [false, true] {
+        assert_peer_observes_new_journal_mode(previously_mvcc);
+    }
+}
+
+fn assert_peer_observes_new_journal_mode(previously_mvcc: bool) {
+    let path = format!("journal-mode-peer-header-{previously_mvcc}.db");
+    let io = Arc::new(QueuedIo::new());
+    let db = Database::open_file(io.clone(), &path, Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let peer = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    if previously_mvcc {
+        // With metadata already present the bootstrap has no new WAL frame
+        // to invalidate another connection's cached page 1.
+        conn.execute("PRAGMA journal_mode=mvcc").unwrap();
+        conn.execute("PRAGMA journal_mode=wal").unwrap();
+    }
+    // Warm the other connection's cache before the switch.
+    peer.execute("SELECT count(*) FROM sqlite_schema").unwrap();
+    assert_eq!(
+        get_rows(&peer, "PRAGMA journal_mode")[0][0].to_string(),
+        "wal"
+    );
+    let mut read = peer.prepare("SELECT count(*) FROM sqlite_schema").unwrap();
+    let mut write = peer.prepare("CREATE TABLE x(v TEXT)").unwrap();
+    let mut other_switch = peer.prepare("PRAGMA journal_mode=mvcc").unwrap();
+    let mut switch = conn.prepare("PRAGMA journal_mode=mvcc").unwrap();
+    let wait = pending_journal_header_write(&mut switch, &io, &path);
+    for stmt in [&mut read, &mut write, &mut other_switch] {
+        assert!(matches!(stmt.step(), Err(LimboError::Busy)));
+    }
+    wait.wait(io.as_ref()).unwrap();
+    switch.run_ignore_rows().unwrap();
+    assert_eq!(
+        get_rows(&peer, "PRAGMA journal_mode")[0][0].to_string(),
+        "mvcc"
+    );
+    peer.execute("INSERT INTO t VALUES(1)").unwrap();
+    peer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    drop((read, write, other_switch, switch, peer, conn, db));
+    let reopened = Database::open_file(io, &path, Arc::new(SqliteDialect)).unwrap();
+    let conn = reopened
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(
+        get_rows(&conn, "PRAGMA journal_mode")[0][0].to_string(),
+        "mvcc"
+    );
+    assert_eq!(
+        get_rows(&conn, "SELECT x FROM t"),
+        vec![vec![Value::from_i64(1)]]
+    );
+}
+
+#[test]
+fn metadata_bootstrap_error_rolls_back_before_state_is_dropped() {
+    use turso_core::mvcc::database::BootstrapState;
+
+    let db = MvccTestDb::new();
+    db.conn.demote_to_mvcc_connection();
+    // The seed INSERT fails after BEGIN and CREATE TABLE IF NOT EXISTS.
+    db.conn
+        .execute("CREATE TABLE __turso_internal_mvcc_meta(k TEXT)")
+        .unwrap();
+    let mut state = BootstrapState::FinishInit {
+        init_st: Default::default(),
+    };
+    let error = db
+        .db
+        .io
+        .block(|| db.mvcc_store.bootstrap_nonblock(&db.conn, &mut state))
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("has no column named v"),
+        "{error}"
+    );
+    assert!(
+        db.conn.get_auto_commit(),
+        "failed metadata bootstrap left BEGIN active"
+    );
+    db.conn.execute("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+    drop(state);
+}
+
+#[cfg(feature = "io_memory_yield")]
+#[test]
+fn dropping_metadata_bootstrap_state_releases_its_retained_connection() {
+    use turso_core::mvcc::database::BootstrapState;
+
+    let io = Arc::new(turso_core::MemoryYieldIO::new());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metadata.db");
+    let db =
+        Database::open_file(io.clone(), path.to_str().unwrap(), Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("PRAGMA journal_mode=mvcc").unwrap();
+    conn.demote_to_mvcc_connection();
+    conn.execute("DELETE FROM __turso_internal_mvcc_meta WHERE rowid=1")
+        .unwrap();
+    conn.get_pager().clear_page_cache(false);
+    let store = db.get_mv_store().clone().unwrap();
+    let mut state = BootstrapState::FinishInit {
+        init_st: Default::default(),
+    };
+    loop {
+        let turso_core::IOResult::IO(wait) = store.bootstrap_nonblock(&conn, &mut state).unwrap()
+        else {
+            panic!("metadata bootstrap completed without yielding during its write");
+        };
+        wait.wait(io.as_ref()).unwrap();
+        if !conn.get_auto_commit() && conn.get_pager().holds_write_lock() {
+            break;
+        }
+    }
+    drop(state);
+    assert!(conn.get_auto_commit());
+    assert!(!conn.get_pager().holds_write_lock());
+    conn.execute("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+}
+
+/// A failed bootstrap can leave an MVCC header on disk. All live handles
+/// must wait for recovery on a fresh open.
 /// Gated on `io_memory_yield`: the test needs [`turso_core::MemoryYieldIO`] to defer
 /// completions so the bootstrap yields are observable. CI exercises it via the
 /// `--all-features` test job.
 #[cfg(feature = "io_memory_yield")]
 #[test]
-fn test_abandoned_journal_mode_mvcc_bootstrap_restores_connection() {
+fn test_abandoned_journal_mode_mvcc_bootstrap_requires_reopen() {
     let _ = tracing_subscriber::fmt::try_init();
     let temp_dir = tempfile::TempDir::new().unwrap();
     let path = temp_dir
@@ -7261,10 +7739,8 @@ fn test_abandoned_journal_mode_mvcc_bootstrap_restores_connection() {
     for _ in 0..10_000 {
         match stmt.step().unwrap() {
             StepResult::IO => {
-                // Once `Finalize` has run, the connection is demoted and the
-                // store is installed: we are now parked at a bootstrap yield.
-                // Abandon here, leaving the IO completion undriven.
-                if conn.is_mvcc_bootstrap_connection() {
+                // The private bootstrap connection uses the switcher's pager.
+                if db.get_mv_store().is_some() && conn.get_pager().holds_write_lock() {
                     reached_bootstrap_window = true;
                     break;
                 }
@@ -7276,25 +7752,25 @@ fn test_abandoned_journal_mode_mvcc_bootstrap_restores_connection() {
     }
     assert!(
         reached_bootstrap_window,
-        "expected to observe the demoted mid-bootstrap window",
+        "expected an I/O yield while bootstrapping MVCC",
     );
     assert!(
         db.get_mv_store().is_some(),
         "store should be installed during bootstrap",
     );
 
-    // Abandon the statement mid-bootstrap; dropping it drops the
-    // `MvccBootstrapGuard` held in its `active_op_state`.
+    assert!(matches!(conn.prepare("SELECT 1"), Err(LimboError::Busy)));
     drop(stmt);
-
-    assert!(
-        !conn.is_mvcc_bootstrap_connection(),
-        "abandonment guard must re-promote the connection",
-    );
-    assert!(
-        db.get_mv_store().is_none(),
-        "abandonment guard must uninstall the un-bootstrapped store",
-    );
+    assert!(!conn.get_pager().holds_write_lock());
+    assert!(db.get_mv_store().is_none());
+    assert!(matches!(
+        conn.prepare("SELECT 1"),
+        Err(LimboError::JournalModeUncertain)
+    ));
+    assert!(matches!(
+        db.connect(ConnectOpts::new(SessionRole::Superuser)),
+        Err(LimboError::JournalModeUncertain)
+    ));
 }
 
 /// `step_build_log_record` chunks the commit's write_set into batches of
@@ -12973,6 +13449,84 @@ fn test_power_loss_after_checkpoint_recovery_skips_checkpointed_log_frames() {
     assert_integrity_ok(&recovered);
 }
 
+#[test]
+fn journal_mode_waits_for_async_connection_setup() -> Result<()> {
+    let io = Arc::new(QueuedIo::new());
+    let db = Database::open_file(
+        io.clone(),
+        "journal-mode-async-connect.db",
+        Arc::new(SqliteDialect),
+    )?;
+    let opts = ConnectOpts::new(SessionRole::Superuser);
+    let conn = db.connect(opts.clone())?;
+    conn.execute("CREATE TABLE t(v)")?;
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    let mut state = turso_core::ConnectAsyncState::new();
+    let turso_core::IOResult::IO(wait) = db.connect_async(opts.clone(), &mut state)? else {
+        panic!("expected connection setup to read the database");
+    };
+    assert!(matches!(
+        conn.execute("PRAGMA journal_mode=mvcc"),
+        Err(LimboError::Busy)
+    ));
+    wait.wait(io.as_ref())?;
+    let peer = loop {
+        match db.connect_async(opts.clone(), &mut state)? {
+            turso_core::IOResult::Done(peer) => break peer,
+            turso_core::IOResult::IO(wait) => wait.wait(io.as_ref())?,
+        }
+    };
+    conn.execute("PRAGMA journal_mode=mvcc")?;
+    assert_eq!(
+        get_rows(&peer, "PRAGMA journal_mode")[0][0].to_string(),
+        "mvcc"
+    );
+
+    let turso_core::IOResult::IO(wait) = db.connect_async(opts, &mut state)? else {
+        panic!("expected connection setup to read the database");
+    };
+    drop(state);
+    wait.wait(io.as_ref())?;
+    conn.execute("PRAGMA journal_mode=wal")?;
+    Ok(())
+}
+
+#[test]
+fn journal_mode_refreshes_peer_pagers_and_prepared_statements() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("peer-journal-mode.db");
+    let db = Database::open_file(
+        Arc::new(PlatformIO::new()?),
+        path.to_str().unwrap(),
+        Arc::new(SqliteDialect),
+    )?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    conn.execute("PRAGMA journal_mode=mvcc")?;
+    conn.execute("CREATE TABLE t(v TEXT)")?;
+    conn.execute("INSERT INTO t VALUES ('a')")?;
+    let idle = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    let peer = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    let mut read = peer.prepare("SELECT v FROM t")?;
+    let mut write = peer.prepare("INSERT INTO t VALUES ('b')")?;
+    assert_eq!(
+        get_rows(&peer, "PRAGMA journal_mode")[0][0].to_string(),
+        "mvcc"
+    );
+    conn.execute("PRAGMA journal_mode=wal")?;
+    assert_eq!(read.run_collect_rows()?[0][0].to_string(), "a");
+    assert_eq!(
+        get_rows(&idle, "PRAGMA journal_mode")[0][0].to_string(),
+        "wal"
+    );
+    assert_eq!(
+        get_rows(&peer, "PRAGMA journal_mode")[0][0].to_string(),
+        "wal"
+    );
+    write.run_ignore_rows()?;
+    assert_eq!(get_rows(&idle, "SELECT v FROM t ORDER BY rowid").len(), 2);
+    Ok(())
+}
+
 /// What this test checks: A switch from MVCC to WAL mode makes the truncation of the logical log
 /// durable before the header says WAL.
 /// Why this matters: A database in WAL mode does not open while its logical log has frames.
@@ -12997,8 +13551,6 @@ fn test_switch_from_mvcc_to_wal_survives_power_loss() {
         .unwrap();
     conn.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
     conn.execute("PRAGMA journal_mode = 'wal'").unwrap();
-    // This checkpoint fsyncs the database file, so the WAL-mode header becomes durable.
-    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
 
     assert_eq!(
         io.durable_files()[db_path][18..20],
@@ -13010,6 +13562,68 @@ fn test_switch_from_mvcc_to_wal_survives_power_loss() {
     assert_eq!(
         get_rows(&recovered, "SELECT id, v FROM t"),
         vec![vec![Value::from_i64(1), Value::from_text("a".to_string())]]
+    );
+}
+
+#[test]
+fn first_mvcc_switch_recovers_at_each_fsync() {
+    let path = "first-mvcc-switch.db";
+    let disk = Arc::new(UnreliableIo::new());
+    let io = Arc::new(QueuedIo::new_with_io(disk.clone()));
+    let db = Database::open_file(io.clone(), path, Arc::new(SqliteDialect)).unwrap();
+    let owner = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    owner.execute("CREATE TABLE t(v TEXT)").unwrap();
+    owner.execute("INSERT INTO t VALUES('w1')").unwrap();
+    let mut switch = owner.prepare("PRAGMA journal_mode=mvcc").unwrap();
+    let mut syncs = 0;
+    let mut modes = HashSet::default();
+    loop {
+        match switch.step().unwrap() {
+            StepResult::IO => {
+                let Some(event) = io.step_one().unwrap() else {
+                    continue;
+                };
+                if event.kind == QueuedIoOpKind::Sync {
+                    syncs += 1;
+                    let (_dir, conn) = disk.crash_now_and_recover(path).unwrap_or_else(|e| {
+                        panic!("reopen after sync {syncs} of {}: {e}", event.path)
+                    });
+                    assert_eq!(get_rows(&conn, "SELECT v FROM t")[0][0].to_string(), "w1");
+                    modes.insert(get_rows(&conn, "PRAGMA journal_mode")[0][0].to_string());
+                    assert_integrity_ok(&conn);
+                }
+            }
+            StepResult::Row => {}
+            StepResult::Done => break,
+            other => panic!("unexpected journal_mode outcome: {other:?}"),
+        }
+    }
+    assert!(modes.contains("wal") && modes.contains("mvcc"));
+}
+
+#[test]
+fn journal_mode_switch_back_to_mvcc_survives_power_loss() {
+    let path = "switch-back-to-mvcc-power-loss.db";
+    let io = Arc::new(UnreliableIo::new());
+    let db = Database::open_file(io.clone(), path, Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("PRAGMA journal_mode=mvcc").unwrap();
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    conn.execute("INSERT INTO t VALUES(1)").unwrap();
+    conn.execute("PRAGMA journal_mode=wal").unwrap();
+    conn.execute("INSERT INTO t VALUES(2)").unwrap();
+    conn.execute("PRAGMA journal_mode=mvcc").unwrap();
+    conn.execute("INSERT INTO t VALUES(3)").unwrap();
+    let (_dir, recovered) = io.crash_now_and_recover(path).unwrap();
+    assert_eq!(
+        get_rows(&recovered, "SELECT x FROM t ORDER BY x"),
+        (1..=3)
+            .map(|x| vec![Value::from_i64(x)])
+            .collect::<Vec<_>>()
     );
 }
 

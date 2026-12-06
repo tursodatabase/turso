@@ -646,6 +646,7 @@ pub enum TursoError {
     DatabaseFull(String),
     NotAdb(String),
     Corrupt(String),
+    JournalModeUncertain(String),
     IoError(std::io::ErrorKind, &'static str),
     /// A value has the wrong type for the operation, as SQLITE_MISMATCH reports.
     /// For example, an INTEGER PRIMARY KEY column set to a value that is not an integer.
@@ -695,7 +696,9 @@ impl TursoError {
             TursoError::DatabaseFull(_) => capi::c::turso_status_code_t::TURSO_DATABASE_FULL,
             TursoError::NotAdb(_) => capi::c::turso_status_code_t::TURSO_NOTADB,
             TursoError::Corrupt(_) => capi::c::turso_status_code_t::TURSO_CORRUPT,
-            TursoError::IoError(..) => capi::c::turso_status_code_t::TURSO_IOERR,
+            TursoError::JournalModeUncertain(_) | TursoError::IoError(..) => {
+                capi::c::turso_status_code_t::TURSO_IOERR
+            }
             TursoError::Mismatch(_) => capi::c::turso_status_code_t::TURSO_MISMATCH,
         }
     }
@@ -713,6 +716,7 @@ impl Display for TursoError {
             | TursoError::Readonly(s)
             | TursoError::DatabaseFull(s)
             | TursoError::NotAdb(s)
+            | TursoError::JournalModeUncertain(s)
             | TursoError::Corrupt(s)
             | TursoError::Mismatch(s) => f.write_str(s),
             TursoError::IoError(kind, op) => write!(f, "I/O error ({op}): {kind}"),
@@ -754,6 +758,7 @@ impl From<LimboError> for TursoError {
             e @ (LimboError::DatabaseFull | LimboError::SequenceExhausted { .. }) => {
                 TursoError::DatabaseFull(e.to_string())
             }
+            e @ LimboError::JournalModeUncertain => TursoError::JournalModeUncertain(e.to_string()),
             LimboError::ReadOnly => TursoError::Readonly("database is readonly".to_string()),
             LimboError::Busy => TursoError::Busy("database is locked".to_string()),
             // Same-connection rejections carry SQLITE_BUSY semantics, but the

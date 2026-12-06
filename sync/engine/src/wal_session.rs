@@ -69,7 +69,10 @@ impl WalSession {
     }
     pub fn end(&mut self, force_commit: bool) -> Result<()> {
         assert!(self.in_txn);
-        let result = self.conn.wal_insert_end(force_commit);
+        let result = self.conn.try_wal_insert_end(force_commit);
+        if matches!(result, Ok(false)) {
+            return Err(LimboError::Busy.into());
+        }
         // Do not use `?` before clearing this flag: an error here can still
         // mean the WAL transaction was ended, so Drop must not retry cleanup.
         self.in_txn = false;
@@ -266,6 +269,7 @@ mod tests {
             err.to_string().contains("pwritev"),
             "expected injected pwritev error, got {err:?}"
         );
+        assert!(!session.in_txn());
 
         drop(session);
     }

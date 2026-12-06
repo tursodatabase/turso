@@ -378,6 +378,7 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         | LimboError::SchemaUpdated
         | LimboError::Conflict(_) => SQLSTATE_SERIALIZATION_FAILURE,
         LimboError::DatabaseFull => SQLSTATE_DISK_FULL,
+        LimboError::JournalModeUncertain => SQLSTATE_IO_ERROR,
         LimboError::OutOfMemory => SQLSTATE_OUT_OF_MEMORY,
         LimboError::TableLocked | LimboError::Busy => SQLSTATE_LOCK_NOT_AVAILABLE,
         LimboError::Interrupt => SQLSTATE_QUERY_CANCELED,
@@ -689,6 +690,7 @@ mod tests {
             ),
             (LimboError::SchemaConflict, SQLSTATE_SERIALIZATION_FAILURE),
             (LimboError::DatabaseFull, SQLSTATE_DISK_FULL),
+            (LimboError::JournalModeUncertain, SQLSTATE_IO_ERROR),
             (LimboError::OutOfMemory, SQLSTATE_OUT_OF_MEMORY),
             (LimboError::Busy, SQLSTATE_LOCK_NOT_AVAILABLE),
             (LimboError::ReadOnly, SQLSTATE_READ_ONLY_SQL_TRANSACTION),

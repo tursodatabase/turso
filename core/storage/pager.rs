@@ -94,8 +94,15 @@ pub(crate) struct HeaderRefMut(PageRef);
 
 impl HeaderRefMut {
     pub(crate) fn from_pager(pager: &Pager) -> IOResultOr<Self> {
+        let header = return_if_io!(Self::for_direct_write(pager));
+        pager.add_dirty(header.page())?;
+        Ok(IOResult::Done(header))
+    }
+
+    /// The journal-mode switch writes page 1 directly while it owns the database.
+    /// It must not add page 1 to a transaction's dirty pages.
+    pub(crate) fn for_direct_write(pager: &Pager) -> IOResultOr<Self> {
         let page = return_if_io!(pager.read_header_page());
-        pager.add_dirty(&page)?;
         Ok(IOResult::Done(Self(page)))
     }
 

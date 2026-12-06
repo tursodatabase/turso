@@ -665,6 +665,7 @@ pub struct ConnectAsyncState {
     opts: Option<ConnectOpts>,
     init: InitState,
     database: Option<Arc<Database>>,
+    journal_mode_pin: Option<JournalModeReadGuard>,
 }
 
 impl ConnectAsyncState {
@@ -743,18 +744,40 @@ impl Drop for OpenDbAsyncState {
         if let HeaderValidationState::Start { init, .. } = &mut self.header_validation_state {
             init.cancel();
         }
-        if let Some(registry_key) = self.registry_key.take() {
-            let mut registry = DATABASE_MANAGER.lock();
-            registry.remove(&registry_key);
-        }
+        self.abandon_registry_open();
     }
 }
 
 impl OpenDbAsyncState {
+    fn abandon_registry_open(&mut self) {
+        self.mvcc_bootstrap_state.rollback_metadata_transaction();
+        // Dropping the conversion marks the journal mode uncertain if its header
+        // write was submitted, even when the caller never polled the error.
+        self.mvcc_convert_stmt = None;
+        let Some(key) = self.registry_key.take() else {
+            return;
+        };
+        let mut registry = DATABASE_MANAGER.lock();
+        if let Some(db) = self
+            .db
+            .as_ref()
+            .filter(|db| db.require_finished_journal_mode().is_err())
+        {
+            // The VFS callback holds this Database until it finishes. Keep other
+            // openers from reading the old header while the write is outstanding.
+            db.registry_key
+                .set(key.clone())
+                .expect("database is registered once");
+            registry.insert(key, RegistryEntry::Abandoned(Arc::downgrade(db)));
+        } else {
+            registry.remove(&key);
+        }
+    }
+
     fn clear_open_resources(&mut self) {
         self.schema_guard = None;
         self.make_from_btree_state = schema::MakeFromBtreeState::new();
-        self.mvcc_convert_stmt = None;
+        self.abandon_registry_open();
         self.mvcc_bootstrap_state = mvcc::database::BootstrapState::default();
         self.schema_loader = None;
         self.mvcc_bootstrap_conn = None;
@@ -774,6 +797,8 @@ pub(crate) enum RegistryEntry {
     /// Another caller is currently opening this database. Callers that see
     /// this should yield and retry later.
     Opening,
+    /// An abandoned open may still write the journal header until its last owner drops.
+    Abandoned(Weak<Database>),
     /// The database has been opened and is (or was) live.
     Ready(Weak<Database>),
 }
@@ -832,6 +857,8 @@ pub struct Database<
     F: alloc::ConcurrentAllocator = alloc::DynAllocator,
 > {
     pub(crate) mv_store: ArcSwapOption<mvcc::MvStore<mvcc::MvccClock, A>>,
+    journal_mode_lock: Arc<crate::storage::wal::TursoRwLock>,
+    journal_mode_generation: AtomicU64,
     pub(crate) allocators: DatabaseAllocators<A, F>,
     pub(crate) schema: Arc<Mutex<Arc<Schema>>>,
     /// The ranks of the enum types of this database, shared by all of its
@@ -942,9 +969,43 @@ impl<A: alloc::ConcurrentAllocator, F: alloc::ConcurrentAllocator> Drop for Data
         };
         let mut registry = DATABASE_MANAGER.lock();
         // Another open of the same file may have replaced the entry already.
-        if matches!(registry.get(key), Some(RegistryEntry::Ready(weak)) if weak.strong_count() == 0)
+        if matches!(registry.get(key), Some(RegistryEntry::Ready(weak) | RegistryEntry::Abandoned(weak)) if weak.strong_count() == 0)
         {
             registry.remove(key);
+        }
+    }
+}
+
+pub(crate) struct JournalModeReadGuard {
+    lock: Arc<crate::storage::wal::TursoRwLock>,
+    pub(crate) generation: u64,
+}
+
+impl Drop for JournalModeReadGuard {
+    fn drop(&mut self) {
+        self.lock.unlock();
+    }
+}
+
+pub(crate) struct JournalModeTransition {
+    db: Arc<Database>,
+    _pin: JournalModeReadGuard,
+    pub(crate) header_write_started: bool,
+}
+
+impl JournalModeTransition {
+    pub(crate) fn complete(&mut self) {
+        self.db
+            .journal_mode_generation
+            .fetch_add(1, Ordering::Release);
+        self.header_write_started = false;
+    }
+}
+
+impl Drop for JournalModeTransition {
+    fn drop(&mut self) {
+        if self.header_write_started {
+            self.db.journal_mode_lock.set_value_exclusive(1);
         }
     }
 }
@@ -953,6 +1014,60 @@ const CUSTOM_TYPES_REMOVED: &str =
     "the custom types flag is no longer supported: custom types were removed from SQLite mode. Remove the flag";
 
 impl Database {
+    pub(crate) fn pin_journal_mode(self: &Arc<Self>) -> Result<JournalModeReadGuard> {
+        if !self.journal_mode_lock.read() {
+            return Err(LimboError::Busy);
+        }
+        let guard = JournalModeReadGuard {
+            lock: self.journal_mode_lock.clone(),
+            generation: self.journal_mode_generation.load(Ordering::Acquire),
+        };
+        self.require_finished_journal_mode()?;
+        Ok(guard)
+    }
+
+    pub(crate) fn begin_journal_mode_transition(
+        self: &Arc<Self>,
+        pin: JournalModeReadGuard,
+    ) -> Result<JournalModeTransition> {
+        debug_assert!(Arc::ptr_eq(&pin.lock, &self.journal_mode_lock));
+        if !pin.lock.upgrade() {
+            return Err(LimboError::Busy);
+        }
+        Ok(JournalModeTransition {
+            db: self.clone(),
+            _pin: pin,
+            header_write_started: false,
+        })
+    }
+
+    fn require_finished_journal_mode(&self) -> Result<()> {
+        if self.journal_mode_lock.get_value() != 0 {
+            return Err(LimboError::JournalModeUncertain);
+        }
+        Ok(())
+    }
+
+    /// Only this private connection may run SQL while the new MVCC store is
+    /// being initialized. The caller's public connection stays locked out.
+    pub(crate) fn journal_mode_bootstrap_connection(
+        self: &Arc<Self>,
+        source: &Connection,
+    ) -> Result<Arc<Connection>> {
+        let bootstrap = self.new_connection(
+            source.current_role(),
+            true,
+            source.get_pager(),
+            source.encryption_key.clone(),
+            source.get_cache_size(),
+            ConnectionContext::default(),
+        )?;
+        *bootstrap.schema.write() = source.schema.read().clone();
+        bootstrap.syms.write().extend(&source.syms.read());
+        bootstrap.set_sync_mode(source.get_sync_mode());
+        Ok(bootstrap)
+    }
+
     /// Returns true if this database is backed by MemoryIO.
     pub fn is_in_memory_db(&self) -> bool {
         is_memory_like(&self.path)
@@ -1015,6 +1130,8 @@ impl Database {
 
         let enum_ranks = Arc::new(crate::type_ordering::EnumRanks::default());
         let db = Database {
+            journal_mode_lock: Arc::new(crate::storage::wal::TursoRwLock::new()),
+            journal_mode_generation: AtomicU64::new(0),
             mv_store,
             allocators: options.allocators.clone(),
             path,
@@ -1305,6 +1422,9 @@ impl Database {
         let key = DatabaseKey::File(file_id);
         let registry = DATABASE_MANAGER.lock();
         let db = match registry.get(&key) {
+            Some(RegistryEntry::Abandoned(weak)) if weak.strong_count() != 0 => {
+                return Err(LimboError::JournalModeUncertain);
+            }
             Some(RegistryEntry::Ready(weak)) => match weak.upgrade() {
                 Some(db) => db,
                 None => return Ok(None),
@@ -1591,8 +1711,6 @@ impl Database {
                             db.validate_requested_page_size(options.page_size)?;
                             return Ok(IOResult::Done(db));
                         }
-                        // Weak ref expired — treat as absent, fall through to insert Opening.
-                        registry.insert(key.clone(), RegistryEntry::Opening);
                     }
                     Some(RegistryEntry::Opening) => {
                         // Another caller is already opening this path. Yield so the
@@ -1601,11 +1719,13 @@ impl Database {
                             io::Completion::new_yield(),
                         )));
                     }
-                    None => {
-                        // Not in registry — mark as Opening and proceed.
-                        registry.insert(key.clone(), RegistryEntry::Opening);
+                    Some(RegistryEntry::Abandoned(weak)) if weak.strong_count() != 0 => {
+                        return Err(LimboError::JournalModeUncertain.into());
                     }
+                    Some(RegistryEntry::Abandoned(_)) | None => {}
                 }
+                // A missing entry or an expired owner can be replaced by this open.
+                registry.insert(key.clone(), RegistryEntry::Opening);
                 state.registry_key = Some(key);
             }
             // Lock is dropped here — the Opening sentinel prevents concurrent opens
@@ -1628,13 +1748,7 @@ impl Database {
                     registry.insert(registry_key, RegistryEntry::Ready(Arc::downgrade(db)));
                 }
             }
-            Err(_) => {
-                // On error, remove the Opening sentinel so other callers can proceed.
-                if let Some(registry_key) = state.registry_key.take() {
-                    let mut registry = DATABASE_MANAGER.lock();
-                    registry.remove(&registry_key);
-                }
-            }
+            Err(_) => state.abandon_registry_open(),
             Ok(IOResult::IO(_)) => {}
         }
         result
@@ -2823,6 +2937,7 @@ impl Database {
                 None => {
                     if state.opts.is_none() {
                         self.validate_page_codec(opts.page_codec.as_deref())?;
+                        state.journal_mode_pin = Some(self.pin_journal_mode()?);
                         state.database = Some(self.clone());
                         state.opts = Some(opts);
                     }
@@ -2872,6 +2987,7 @@ impl Database {
         pager: Option<Arc<Pager>>,
         stats: StatsRefresh,
     ) -> Result<Arc<Connection>> {
+        let _mode = self.pin_journal_mode()?;
         let ConnectOpts {
             encryption_key,
             page_codec,
@@ -2988,6 +3104,7 @@ impl Database {
             database_schemas: RwLock::new(HashMap::default()),
             auto_commit: AtomicBool::new(true),
             explicit_transaction_start: RwLock::new(None),
+            explicit_transaction_generation: AtomicU64::new(0),
             command_times: RwLock::new(None),
             transaction_state: AtomicTransactionState::new(TransactionState::None),
             poisoned_tx: AtomicBool::new(false),
@@ -3045,6 +3162,12 @@ impl Database {
             progress_handler: ProgressHandler::new(),
             query_timeout_ms: AtomicU64::new(0),
             interrupt_requested: AtomicBool::new(false),
+            private_mvcc_bootstrap: is_mvcc_bootstrap_connection,
+            journal_mode_generation: AtomicU64::new(
+                self.journal_mode_generation.load(Ordering::Acquire),
+            ),
+            #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
+            wal_insert_session: Mutex::new(None),
             is_mvcc_bootstrap_connection: AtomicBool::new(is_mvcc_bootstrap_connection),
             full_column_names: AtomicBool::new(false),
             short_column_names: AtomicBool::new(true),
@@ -4173,7 +4296,14 @@ fn journal_mode_mvcc_pragma() -> ast::Stmt {
     }
 }
 
+/// Blocks journal-mode changes on the main and attached databases until DETACH.
+pub struct AttachedJournalModes {
+    pub(crate) _main: JournalModeReadGuard,
+    pub(crate) _attached: JournalModeReadGuard,
+}
+
 pub(crate) struct AttachedDatabase {
+    pub(crate) journal_modes: Option<Arc<AttachedJournalModes>>,
     pub(crate) db: Arc<Database>,
     pub(crate) pager: Arc<Pager>,
     pub(crate) sync_mode: SyncMode,
@@ -4204,11 +4334,17 @@ impl DatabaseCatalog {
         self.index_to_data.get(idx).map(|entry| entry.pager.clone())
     }
 
-    pub(crate) fn insert(&mut self, db: Arc<Database>, pager: Arc<Pager>) -> usize {
+    pub(crate) fn insert(
+        &mut self,
+        db: Arc<Database>,
+        pager: Arc<Pager>,
+        journal_modes: Arc<AttachedJournalModes>,
+    ) -> usize {
         let idx = self.allocate_index();
         self.index_to_data.insert(
             idx,
             AttachedDatabase {
+                journal_modes: Some(journal_modes),
                 db,
                 pager,
                 sync_mode: SyncMode::Full,

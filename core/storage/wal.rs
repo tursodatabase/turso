@@ -4863,8 +4863,16 @@ impl Wal for WalFile {
         // durability would let a reader or a checkpoint pick up a frame whose
         // bytes are not on disk yet. On write failure `res` is `Err`, so we
         // publish nothing.
+        // A cache flush can return before its write finishes. Keep the file
+        // in use until the VFS publishes the frames, even if the caller ends
+        // its transaction first.
+        let pending_write = Mutex::new(Some(
+            VacuumLockGuard::try_read(self.coordination.shared_wal_state())
+                .ok_or(LimboError::Busy)?,
+        ));
         let coordination = self.coordination.clone();
         let on_complete = move |res: Result<i32, CompletionError>| {
+            let _pending_write = pending_write.lock().take();
             let Ok(bytes_written) = res else {
                 return;
             };

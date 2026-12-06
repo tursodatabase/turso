@@ -878,10 +878,12 @@ impl ActiveOpStateSlot {
     }
 
     fn cleanup_journal_mode_checkpoint(&mut self) -> Result<()> {
-        match &mut self.state {
-            ActiveOpState::JournalMode(state) => state.cleanup_checkpoint(),
-            _ => Ok(()),
+        if let ActiveOpState::JournalMode(state) = &mut self.state {
+            let result = state.cleanup_checkpoint();
+            self.clear();
+            return result;
         }
+        Ok(())
     }
 
     active_state_accessor!(
@@ -1298,6 +1300,7 @@ pub struct ProgramState {
     pub n_total_change: AtomicI64,
     /// The connection's MvStore handle, revalidated with one pointer compare
     /// per use instead of a full ArcSwap load (see `ProgramState::mv_store`).
+    pub(crate) journal_mode_pin: Option<crate::database::JournalModeReadGuard>,
     mv_store_cache: Option<arc_swap::Cache<MvStoreHandle, Option<Arc<MvStore>>>>,
     /// Set when `begin_fresh_mvcc_tx` succeeds for the first statement of a
     /// deferred explicit transaction (`Pending { .. }`). Holds (db_index,
@@ -1418,6 +1421,7 @@ impl ProgramState {
             pending_cdc_info: None,
             subprogram_stmt_cache: FxHashMap::default(),
             subprogram_depth: 0,
+            journal_mode_pin: None,
             mv_store_cache: None,
             pending_fresh_tx: None,
         }
@@ -1516,6 +1520,11 @@ impl ProgramState {
         self.parameters.get(i).cloned().unwrap_or(Value::Null)
     }
 
+    /// Whether this statement holds the exclusive journal-mode lock.
+    pub(crate) fn owns_journal_mode_transition(&self) -> bool {
+        matches!(&self.active_op_state.state, ActiveOpState::JournalMode(op) if op.journal_transition.is_some())
+    }
+
     /// Whether this statement is stepping an MVCC commit state machine: its
     /// own commit, or the commit of the transaction `nextval()` opens.
     pub(crate) fn has_active_mvcc_commit(&self) -> bool {
@@ -1601,6 +1610,7 @@ impl ProgramState {
         // replacing commit_state with Ready.
         self.commit_state.cleanup_mvcc_checkpoint_state();
         self.active_op_state.clear();
+        self.journal_mode_pin = None;
         self.seek_state = OpSeekState::Start;
         self.commit_state = CommitState::Ready;
         // Drop any in-flight sequence inner-tx commit-state-machine. If

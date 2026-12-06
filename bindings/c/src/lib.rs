@@ -3751,6 +3751,7 @@ fn limbo_err_code(err: &LimboError) -> i32 {
     match err {
         LimboError::Corrupt(..) => SQLITE_CORRUPT,
         LimboError::NotADB => SQLITE_NOTADB,
+        LimboError::JournalModeUncertain => SQLITE_IOERR,
         // A Raise is a constraint error that carries its own conflict
         // resolution, and SQLite reports it as SQLITE_CONSTRAINT.
         LimboError::ForeignKeyConstraint(_) | LimboError::Raise(..) => SQLITE_CONSTRAINT,

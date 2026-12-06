@@ -43,6 +43,11 @@ pub enum Error {
     NotAdb(String),
     #[error("{0}")]
     Corrupt(String),
+    /// The database needs to reopen after a journal-mode change. Shared with
+    /// the embedded driver. The serverless protocol has only a generic I/O
+    /// error code for this condition.
+    #[error("{0}")]
+    JournalModeUncertain(String),
     /// A value has the wrong type for the operation (SQLITE_MISMATCH), for
     /// example a non-integer value written to an INTEGER PRIMARY KEY column.
     #[error("{0}")]

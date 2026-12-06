@@ -4400,7 +4400,7 @@ pub enum BootstrapState {
     MetadataIo(MetadataIoInFlight),
     /// Finish: create/seed the MVCC metadata table (non-blocking).
     FinishInit {
-        init_st: InitMetadataTableState,
+        init_st: InitMetadataTransaction,
     },
     /// Finish: reconcile the interrupted checkpoint again after metadata writes.
     FinishCheckpoint {
@@ -4426,6 +4426,14 @@ pub enum BootstrapState {
         sync_st: crate::connection::SyncAutoincrementState,
     },
     AwaitingGlobalHeader,
+}
+
+impl BootstrapState {
+    pub(crate) fn rollback_metadata_transaction(&mut self) {
+        if let Self::FinishInit { init_st } = self {
+            init_st.rollback();
+        }
+    }
 }
 
 #[doc(hidden)]
@@ -4518,17 +4526,50 @@ pub enum ReadPersistentTxTsMaxState {
     },
 }
 
-/// Sub state machine for `MvStore::initialize_mvcc_metadata_table_nonblock`.
-/// Sequences the CREATE TABLE then INSERT statements, holding each prepared
-/// statement across IO yields.
+/// The private WAL transaction that creates and seeds the MVCC metadata table.
+#[derive(Default)]
+pub struct InitMetadataTransaction {
+    statement: InitMetadataTableState,
+    connection: Option<Arc<Connection>>,
+}
+
+impl InitMetadataTransaction {
+    fn rollback(&mut self) {
+        // Reset an in-flight statement before rolling back the transaction.
+        self.statement = InitMetadataTableState::default();
+        if let Some(conn) = self.connection.take() {
+            if !conn.get_auto_commit() {
+                conn.rollback_manual_txn_cleanup(&conn.get_pager(), true);
+            }
+        }
+    }
+}
+
+impl Drop for InitMetadataTransaction {
+    fn drop(&mut self) {
+        // A caller of bootstrap_nonblock can drop just the state after a yield
+        // and retain its connection, without another poll or an explicit reset.
+        if self.connection.is_some() {
+            self.rollback();
+        }
+    }
+}
+
+/// Holds the current statement across I/O yields during first-time MVCC setup.
 #[derive(Default)]
 pub enum InitMetadataTableState {
     #[default]
     Start,
+    Begin {
+        stmt: Box<crate::Statement>,
+    },
     CreateTable {
         stmt: Box<crate::Statement>,
     },
     Insert {
+        stmt: Box<crate::Statement>,
+    },
+    Commit {
         stmt: Box<crate::Statement>,
     },
 }
@@ -5353,21 +5394,25 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.global_header.write().replace(header);
     }
 
-    /// Creates the `__turso_internal_mvcc_meta` table and seeds it with
-    /// `persistent_tx_ts_max` (initialized to 0). This table stores the durable replay
-    /// boundary: on recovery, only logical-log frames with `commit_ts > persistent_tx_ts_max`
-    /// are replayed. Called once during first MVCC bootstrap.
-    /// Creates and seeds the MVCC metadata table, driving the CREATE TABLE then
-    /// INSERT statements cooperatively via the supplied [`InitMetadataTableState`]
-    /// so bootstrap does not block on backends without a synchronous IO pump.
+    /// Create the MVCC metadata table and its initial replay boundary in a single
+    /// WAL transaction. Recovery requires the boundary whenever the table exists.
     fn initialize_mvcc_metadata_table_nonblock(
         &self,
         connection: &Arc<Connection>,
-        st: &mut InitMetadataTableState,
+        transaction: &mut InitMetadataTransaction,
     ) -> IOResultOr<()> {
+        let st = &mut transaction.statement;
         loop {
             match st {
                 InitMetadataTableState::Start => {
+                    // A PostgreSQL client BEGIN requests MVCC. Bootstrap still runs in WAL.
+                    *st = InitMetadataTableState::Begin {
+                        stmt: Box::new(connection.prepare_engine_schema_statement("BEGIN")?),
+                    };
+                }
+                InitMetadataTableState::Begin { stmt } => {
+                    return_if_io!(stmt.run_ignore_rows_nonblock());
+                    transaction.connection = Some(connection.clone());
                     let stmt = connection.prepare(format!(
                         "CREATE TABLE IF NOT EXISTS {MVCC_META_TABLE_NAME}(k TEXT, v INTEGER NOT NULL)"
                     ))?;
@@ -5386,7 +5431,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 }
                 InitMetadataTableState::Insert { stmt } => {
                     return_if_io!(stmt.run_ignore_rows_nonblock());
-                    *st = InitMetadataTableState::Start;
+                    *st = InitMetadataTableState::Commit {
+                        stmt: Box::new(connection.prepare_engine_schema_statement("COMMIT")?),
+                    };
+                }
+                InitMetadataTableState::Commit { stmt } => {
+                    return_if_io!(stmt.run_ignore_rows_nonblock());
+                    transaction.connection = None;
+                    *st = InitMetadataTableState::default();
                     return Ok(IOResult::Done(()));
                 }
             }
@@ -5484,6 +5536,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let mut st = BootstrapState::default();
         let io = bootstrap_conn.db.io.clone();
         io.block(|| self.bootstrap_nonblock(&bootstrap_conn, &mut st))
+            .inspect_err(|_| st.rollback_metadata_transaction())
     }
 
     #[doc(hidden)]
@@ -5573,7 +5626,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                 // Loop to re-check succeeded immediately
                             } else {
                                 *st = BootstrapState::FinishInit {
-                                    init_st: InitMetadataTableState::default(),
+                                    init_st: InitMetadataTransaction::default(),
                                 };
                             }
                         }
@@ -5587,21 +5640,21 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                 };
                             } else {
                                 *st = BootstrapState::FinishInit {
-                                    init_st: InitMetadataTableState::default(),
+                                    init_st: InitMetadataTransaction::default(),
                                 };
                             }
                         }
                         MetadataIoStep::AfterSync => {
                             *st = BootstrapState::FinishInit {
-                                init_st: InitMetadataTableState::default(),
+                                init_st: InitMetadataTransaction::default(),
                             };
                         }
                     }
                 }
                 BootstrapState::FinishInit { init_st } => {
-                    return_if_io!(
-                        self.initialize_mvcc_metadata_table_nonblock(bootstrap_conn, init_st)
-                    );
+                    let result =
+                        self.initialize_mvcc_metadata_table_nonblock(bootstrap_conn, init_st);
+                    return_if_io!(result.inspect_err(|_| init_st.rollback()));
                     *st = BootstrapState::FinishCheckpoint {
                         checkpoint_st: CompleteCheckpointState::default(),
                     };

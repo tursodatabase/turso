@@ -579,6 +579,9 @@ impl Statement {
                 .n_active_root_statements
                 .fetch_sub(1, Ordering::SeqCst);
             if previous == 1 {
+                if self.connection.is_closed() {
+                    self.connection.release_closed_attachment_pins();
+                }
                 self.connection.clear_interrupt_if_idle();
             }
             self.counted_as_active_root = false;
@@ -605,6 +608,20 @@ impl Statement {
                 "cannot run a statement while a commit is in progress",
             ));
         }
+        if self.state.journal_mode_pin.is_none() && !self.state.owns_journal_mode_transition() {
+            self.state.journal_mode_pin = self.connection.pin_sql_journal_mode()?;
+        }
+        let result = self.step_with_pinned_mode(waker);
+        if matches!(
+            result,
+            Ok(StepResult::Done | StepResult::Interrupt) | Err(_)
+        ) {
+            self.state.journal_mode_pin = None;
+        }
+        result
+    }
+
+    fn step_with_pinned_mode(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
         self.stepped = true;
         // ANALYZE already ran to Done; only its stats refresh is outstanding.
         // Checked first: the root-statement count was released at Done, so
@@ -1266,11 +1283,13 @@ impl Statement {
         };
         // Repreparing a root statement must not make it disappear from
         // `n_active_root_statements` while it is still logically in progress.
+        let mode_pin = self.state.journal_mode_pin.take();
         self.reset_internal(
             Some(max_registers),
             Some(cursor_count),
             self.counted_as_active_root,
         )?;
+        self.state.journal_mode_pin = mode_pin;
         self.state.metrics.reprepares = self.state.metrics.reprepares.saturating_add(1);
         self.program = new_program;
         // Load the parameters back into the state
