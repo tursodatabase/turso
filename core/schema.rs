@@ -1431,11 +1431,11 @@ impl SchemaBuilder {
     pub fn builtin_type(mut self, ty: &dyn crate::types::Type) -> crate::Result<Self> {
         let type_def = Arc::new(TypeDef::builtin(ty)?);
         for name in std::iter::once(ty.name()).chain(ty.aliases().iter().copied()) {
-            let Some(replaced) = self.schema.type_registry.get(&name.to_lowercase()) else {
+            let Some(replaced) = self.schema.type_registry.builtin_get(&name.to_lowercase()) else {
                 continue;
             };
             let replaced = Arc::clone(replaced);
-            for registered in self.schema.type_registry.values_mut() {
+            for registered in self.schema.type_registry.builtin_values_mut() {
                 if Arc::ptr_eq(registered, &replaced) {
                     *registered = Arc::clone(&type_def);
                 }
@@ -1462,7 +1462,7 @@ impl SchemaBuilder {
     pub fn type_def(mut self, name: &str, type_def: Arc<TypeDef>) -> Self {
         self.schema
             .type_registry
-            .insert(name.to_lowercase(), type_def);
+            .insert_builtin(name.to_lowercase(), type_def);
         self
     }
 
@@ -2464,7 +2464,7 @@ impl Schema {
 
     /// Adds a type that a user made.
     pub(crate) fn add_user_type(&mut self, key: String, type_def: Arc<TypeDef>) {
-        self.type_registry.insert(key, type_def);
+        self.type_registry.insert_user(key, type_def);
     }
 
     pub fn remove_type(&mut self, type_name: &str) {
@@ -2541,7 +2541,7 @@ impl Schema {
                     sql.to_string(),
                 )?;
                 self.type_registry
-                    .insert(type_registry_key(&type_name), Arc::new(type_def));
+                    .insert_user(type_registry_key(&type_name), Arc::new(type_def));
             }
             Ok(Some(Cmd::Stmt(Stmt::CreateDomain {
                 domain_name,
@@ -2560,7 +2560,7 @@ impl Schema {
                     sql.to_string(),
                 );
                 self.type_registry
-                    .insert(type_registry_key(&domain_name), Arc::new(type_def));
+                    .insert_user(type_registry_key(&domain_name), Arc::new(type_def));
             }
             _ => {
                 return Err(crate::LimboError::ParseError(format!(
@@ -2626,7 +2626,7 @@ impl Schema {
                 };
                 let mut updated = (**type_def).clone();
                 updated.set_kinds(stored);
-                self.type_registry.insert(key, Arc::new(updated));
+                self.type_registry.replace(key, Arc::new(updated));
             }
             waits_for = waiting;
         }

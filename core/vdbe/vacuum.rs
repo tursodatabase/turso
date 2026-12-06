@@ -462,8 +462,7 @@ pub(crate) fn capture_custom_types(
     source.with_schema(db_id, |schema| {
         schema
             .type_registry()
-            .iter()
-            .filter(|(_, td)| !td.is_builtin)
+            .user_types()
             .map(|(name, td)| (name.clone(), td.clone()))
             .collect()
     })
