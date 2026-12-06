@@ -1,5 +1,7 @@
 use super::gencol::{compute_generated_columns, emit_row_from_cursor, sets_custom_type_column};
-use super::new_values::{emit_input_conversion, emit_stored_values, StatementValues};
+use super::new_values::{
+    emit_generated_column_type_check, emit_input_conversion, emit_stored_values, StatementValues,
+};
 use super::TranslateCtx;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ast::{RefAct, ResolveType, TriggerEvent, TriggerTime};
@@ -1514,6 +1516,7 @@ fn emit_update_insns<'a>(
                         btree,
                     )?;
                 }
+                emit_generated_column_type_check(program, &t_ctx.resolver, &btree_table, start)?;
 
                 let new_registers = (0..col_len)
                     .map(|i| layout.to_register(start, i))
