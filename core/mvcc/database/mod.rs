@@ -9480,6 +9480,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                             checkpoint_result,
                         };
                     } else {
+                        if let Err(err) = wal.restart_log_after_checkpoint(&checkpoint_result) {
+                            self.storage.on_checkpoint_end(Err(err.clone()))?;
+                            return Err(err.into());
+                        }
                         *st = CompleteCheckpointState::RetryHeader {
                             checkpoint_result,
                             retried_crc: false,
@@ -9494,6 +9498,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     if !completion.succeeded() {
                         let c = completion.clone();
                         io_yield_one!(c);
+                    }
+                    // Start the new WAL generation only now: the restart makes the old
+                    // frames invalid, so the backfilled pages must be durable first.
+                    if let Err(err) = wal.restart_log_after_checkpoint(checkpoint_result) {
+                        self.storage.on_checkpoint_end(Err(err.clone()))?;
+                        return Err(err.into());
                     }
                     let checkpoint_result =
                         std::mem::replace(checkpoint_result, CheckpointResult::new(0, 0, 0));

@@ -1878,6 +1878,25 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         }
     }
 
+    /// Finish the WAL part of the checkpoint after the DB file sync succeeds (or is
+    /// skipped). Passive publishes `nbackfills`. Truncate/Restart start a new WAL
+    /// generation: this must not happen before the DB sync, because the restart
+    /// makes the old frames invalid.
+    fn finish_wal_checkpoint_after_db_sync(&mut self) -> Result<()> {
+        if !self.mode.should_restart_log() {
+            self.publish_wal_backfill_if_needed();
+            return Ok(());
+        }
+        let Some(wal) = &self.pager.wal else {
+            panic!("No WAL to restart");
+        };
+        let checkpoint_result = self
+            .checkpoint_result
+            .as_ref()
+            .expect("checkpoint_result should be set");
+        wal.restart_log_after_checkpoint(checkpoint_result)
+    }
+
     /// Publish `nbackfills` after Passive backfill + DB sync. Skip Truncate/Restart.
     /// Drop exclusive `read_locks[0]` first so `BEGIN CONCURRENT` is not forced
     /// onto slot 0 while the checkpointer still holds it.
@@ -3389,7 +3408,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 // Crash after truncate but before fsync would lose checkpointed data.
                 if self.sync_mode == SyncMode::Off {
                     tracing::debug!("Skipping fsync of database file (synchronous=off)");
-                    self.publish_wal_backfill_if_needed();
+                    self.finish_wal_checkpoint_after_db_sync()?;
                     self.state = CheckpointState::TruncateLogicalLog;
                     return Ok(TransitionResult::Continue);
                 }
@@ -3401,13 +3420,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
 
                 // Only sync if we actually backfilled any frames
                 if checkpoint_result.wal_checkpoint_backfilled == 0 {
+                    self.finish_wal_checkpoint_after_db_sync()?;
                     self.state = CheckpointState::TruncateLogicalLog;
                     return Ok(TransitionResult::Continue);
                 }
 
                 // Check if we already sent the sync
                 if checkpoint_result.db_sync_sent {
-                    self.publish_wal_backfill_if_needed();
+                    self.finish_wal_checkpoint_after_db_sync()?;
                     self.state = CheckpointState::TruncateLogicalLog;
                     return Ok(TransitionResult::Continue);
                 }

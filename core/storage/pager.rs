@@ -1310,9 +1310,10 @@ enum CheckpointPhase {
     TruncateDbFile {
         sync_mode: crate::SyncMode,
         clear_page_cache: bool,
-        /// Whether we've invalidated page 1 from cache (needed because checkpoint may write
-        /// pages directly from WALto DB file, so cached page 1 of the checkpointer connection may have stale database_size)
-        page1_invalidated: bool,
+        /// Read of the database header from the DB file. The checkpointer must not read
+        /// page 1 through the pager: its connection can hold an old WAL snapshot, and
+        /// page 1 in that snapshot can have an old database_size.
+        db_header_read: Option<PendingCheckpointDbIdentityRead>,
     },
     /// Sync the database file after checkpoint (if sync_mode != Off and we backfilled any frames from the WAL).
     SyncDbFile { clear_page_cache: bool },
@@ -1331,6 +1332,9 @@ enum CheckpointPhase {
         clear_page_cache: bool,
         max_frame: u64,
     },
+    /// Start a new WAL generation (only for RESTART and TRUNCATE checkpoint modes).
+    /// This must happen AFTER SyncDbFile: the restart makes the old WAL frames invalid.
+    RestartLog { clear_page_cache: bool },
     /// Truncate the WAL file after DB file is safely synced (only for TRUNCATE checkpoint mode).
     /// This must happen AFTER SyncDbFile to ensure data durability.
     TruncateWalFile { clear_page_cache: bool },
@@ -5202,36 +5206,84 @@ impl Pager {
         let state = self.checkpoint_state.read();
         let result = state.result.as_ref().expect("result should be set");
         let mode = state.mode.expect("mode should be set");
-        if result.wal_checkpoint_backfilled > 0
-            && !matches!(
-                mode,
-                CheckpointMode::Restart | CheckpointMode::Truncate { .. }
-            )
-        {
-            // if we are using a custom codec, then we might have to read the whole page 1 so that
-            // it can be decoded. Otherwise reading the header is enough.
-            let read_page = self.io_ctx.read().has_codec_transform();
-            let read_size = if read_page {
-                self.get_page_size_unchecked().get() as usize
-            } else {
-                PageSize::MIN as usize
-            };
+        if result.wal_checkpoint_backfilled > 0 {
             return CheckpointPhase::ReadDbIdentity {
                 clear_page_cache,
-                read: PendingCheckpointDbIdentityRead {
-                    max_frame: result.wal_total_backfilled,
-                    header_buf: Arc::new(Buffer::new_temporary(read_size)),
-                    bytes_read: Arc::new(AtomicUsize::new(usize::MAX)),
-                    read_page,
-                    completion: None,
-                },
+                read: self.new_db_header_read(result.wal_total_backfilled),
             };
         }
-        if matches!(mode, CheckpointMode::Truncate { .. }) {
-            CheckpointPhase::TruncateWalFile { clear_page_cache }
+        phase_after_durable_backfill(mode, clear_page_cache)
+    }
+
+    fn new_db_header_read(&self, max_frame: u64) -> PendingCheckpointDbIdentityRead {
+        // if we are using a custom codec, then we might have to read the whole page 1 so that
+        // it can be decoded. Otherwise reading the header is enough.
+        let read_page = self.io_ctx.read().has_codec_transform();
+        let read_size = if read_page {
+            self.get_page_size_unchecked().get() as usize
         } else {
-            CheckpointPhase::Finalize { clear_page_cache }
+            PageSize::MIN as usize
+        };
+        PendingCheckpointDbIdentityRead {
+            max_frame,
+            header_buf: Arc::new(Buffer::new_temporary(read_size)),
+            bytes_read: Arc::new(AtomicUsize::new(usize::MAX)),
+            read_page,
+            completion: None,
         }
+    }
+
+    fn start_db_header_read(&self, read: &PendingCheckpointDbIdentityRead) -> Result<Completion> {
+        let bytes_read = read.bytes_read.clone();
+        let completion = Completion::new_read(read.header_buf.clone(), {
+            Box::new(move |res| {
+                if let Ok((_buf, count)) = res {
+                    bytes_read.store(count as usize, Ordering::Release);
+                }
+                None
+            })
+        });
+        if read.read_page {
+            self.db_file
+                .read_page(DatabaseHeader::PAGE_ID, &self.io_ctx.read(), completion)
+        } else {
+            self.db_file.read_header(completion)
+        }
+    }
+
+    /// Returns the database size in pages and the header CRC32C of a finished header read.
+    fn finish_db_header_read(&self, read: &PendingCheckpointDbIdentityRead) -> Result<(u32, u32)> {
+        let completion = read
+            .completion
+            .as_ref()
+            .expect("database header read completion should be set");
+        if !completion.succeeded() {
+            return Err(completion
+                .get_error()
+                .expect("finished database header read should have an error")
+                .into());
+        }
+        let bytes_read = read.bytes_read.load(Ordering::Acquire);
+        turso_assert!(
+            bytes_read != usize::MAX,
+            "successful database header read must record the byte count"
+        );
+        if read.read_page && bytes_read != read.header_buf.len() {
+            return Err(CompletionError::ShortRead {
+                page_idx: DatabaseHeader::PAGE_ID,
+                expected: read.header_buf.len(),
+                actual: bytes_read,
+            }
+            .into());
+        }
+        if bytes_read < DatabaseHeader::SIZE {
+            return Err(LimboError::Corrupt(
+                "database header unreadable after checkpoint".into(),
+            ));
+        }
+        super::wal::database_identity_from_header_bytes(
+            &read.header_buf.as_slice()[..DatabaseHeader::SIZE],
+        )
     }
 
     #[instrument(skip_all, level = Level::DEBUG, name = "pager_checkpoint",)]
@@ -5320,12 +5372,12 @@ impl Pager {
                         state.phase = CheckpointPhase::TruncateDbFile {
                             sync_mode,
                             clear_page_cache,
-                            page1_invalidated: false,
+                            db_header_read: None,
                         };
                     } else if res.wal_checkpoint_backfilled == 0
                         || sync_mode == crate::SyncMode::Off
                     {
-                        state.phase = CheckpointPhase::Finalize { clear_page_cache };
+                        state.phase = phase_after_durable_backfill(mode, clear_page_cache);
                     } else {
                         state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
                     }
@@ -5334,7 +5386,7 @@ impl Pager {
                 CheckpointPhase::TruncateDbFile {
                     sync_mode,
                     clear_page_cache,
-                    page1_invalidated,
+                    db_header_read,
                 } => {
                     let should_skip_truncate_db_file = {
                         let state = self.checkpoint_state.read();
@@ -5350,51 +5402,80 @@ impl Pager {
                     if should_skip_truncate_db_file {
                         let mut state = self.checkpoint_state.write();
                         if sync_mode == crate::SyncMode::Off {
-                            // Skip DB sync, proceed to WAL truncation
-                            state.phase = CheckpointPhase::TruncateWalFile { clear_page_cache };
+                            // Skip DB sync, proceed to WAL restart and truncation
+                            state.phase = CheckpointPhase::RestartLog { clear_page_cache };
                         } else {
-                            // Sync DB first, then SyncDbFile will transition to TruncateWalFile
+                            // Sync DB first, then SyncDbFile will transition to RestartLog
                             state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
                         }
                         continue;
                     }
-                    // Invalidate page 1 (header) in cache before reading - checkpoint potentially wrote pages
-                    // directly to DB file from the WAL, so the checkpointer connections' page 1 may have stale database_size.
-                    if !page1_invalidated {
-                        let page1_key = PageCacheKey::new(DatabaseHeader::PAGE_ID);
-                        self.page_cache.write().delete(page1_key)?;
-                        let mut state = self.checkpoint_state.write();
-                        state.phase = CheckpointPhase::TruncateDbFile {
-                            sync_mode,
-                            clear_page_cache,
-                            page1_invalidated: true,
-                        };
-                    }
-
-                    // Truncate the database file unless already at correct size
-                    let db_size =
-                        return_if_io!(self.with_header(|header| header.database_size)).get();
                     let page_size = self.get_page_size().unwrap_or_default();
-                    let expected = db_size as u64 * page_size.get() as u64;
-                    let should_skip_db_truncate = match self.db_file.size() {
-                        Ok(current_size) => expected >= current_size,
+                    let current_size = match self.db_file.size() {
+                        Ok(current_size) => Some(current_size),
                         Err(err) => {
                             // e.g. file.size() is not supported in web worker environment, so we should
                             // skip the truncate if we can't check the size.
                             tracing::debug!(
                                 "checkpoint(TRUNCATE): db_file.size unavailable, skipping db truncate pre-check: {err}"
                             );
-                            true
+                            None
                         }
                     };
+                    // The database has at least one page, so a DB file of one page or less
+                    // (for example, an empty file that no checkpoint wrote yet) has nothing
+                    // to truncate, and may have no header to read.
+                    let should_skip_db_truncate =
+                        current_size.is_none_or(|size| size <= page_size.get() as u64);
                     if should_skip_db_truncate {
+                        let mut state = self.checkpoint_state.write();
+                        if sync_mode == crate::SyncMode::Off {
+                            state.phase = CheckpointPhase::RestartLog { clear_page_cache };
+                        } else {
+                            state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
+                        }
+                        continue;
+                    }
+                    // All frames are backfilled and this connection holds the writer lock, so
+                    // page 1 in the DB file is current. Read it from the DB file, not through
+                    // the WAL snapshot of this connection, which can be older than the WAL.
+                    let mut read = match db_header_read {
+                        Some(read) => read,
+                        None => {
+                            let page1_key = PageCacheKey::new(DatabaseHeader::PAGE_ID);
+                            self.page_cache.write().delete(page1_key)?;
+                            self.new_db_header_read(0)
+                        }
+                    };
+                    if read.completion.is_none() {
+                        let c = self.start_db_header_read(&read)?;
+                        read.completion = Some(c.clone());
+                        self.checkpoint_state.write().phase = CheckpointPhase::TruncateDbFile {
+                            sync_mode,
+                            clear_page_cache,
+                            db_header_read: Some(read),
+                        };
+                        io_yield_one!(c);
+                    }
+                    let completion = read
+                        .completion
+                        .as_ref()
+                        .expect("database header read completion should be set");
+                    if !completion.finished() {
+                        io_yield_one!(completion.clone());
+                    }
+                    let (db_size, _) = self.finish_db_header_read(&read)?;
+                    let expected = db_size as u64 * page_size.get() as u64;
+                    let current_size =
+                        current_size.expect("current_size is checked before the header read");
+                    if expected >= current_size {
                         // No DB truncation needed (or unsupported size pre-check), move to next phase.
                         let mut state = self.checkpoint_state.write();
                         if sync_mode == crate::SyncMode::Off {
-                            // Skip DB sync, proceed to WAL truncation
-                            state.phase = CheckpointPhase::TruncateWalFile { clear_page_cache };
+                            // Skip DB sync, proceed to WAL restart and truncation
+                            state.phase = CheckpointPhase::RestartLog { clear_page_cache };
                         } else {
-                            // Sync DB first, then SyncDbFile will transition to TruncateWalFile
+                            // Sync DB first, then SyncDbFile will transition to RestartLog
                             state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
                         }
                         continue;
@@ -5451,25 +5532,7 @@ impl Pager {
                     mut read,
                 } => {
                     if read.completion.is_none() {
-                        let header_buf = read.header_buf.clone();
-                        let bytes_read = read.bytes_read.clone();
-                        let completion = Completion::new_read(header_buf, {
-                            Box::new(move |res| {
-                                if let Ok((_buf, count)) = res {
-                                    bytes_read.store(count as usize, Ordering::Release);
-                                }
-                                None
-                            })
-                        });
-                        let c = if read.read_page {
-                            self.db_file.read_page(
-                                DatabaseHeader::PAGE_ID,
-                                &self.io_ctx.read(),
-                                completion,
-                            )?
-                        } else {
-                            self.db_file.read_header(completion)?
-                        };
+                        let c = self.start_db_header_read(&read)?;
                         read.completion = Some(c.clone());
                         self.checkpoint_state.write().phase = CheckpointPhase::ReadDbIdentity {
                             clear_page_cache,
@@ -5477,7 +5540,6 @@ impl Pager {
                         };
                         io_yield_one!(c);
                     }
-
                     let completion = read
                         .completion
                         .as_ref()
@@ -5485,35 +5547,7 @@ impl Pager {
                     if !completion.finished() {
                         io_yield_one!(completion.clone());
                     }
-                    if !completion.succeeded() {
-                        return Err(completion
-                            .get_error()
-                            .expect("finished database identity read should have an error")
-                            .into());
-                    }
-                    let bytes_read = read.bytes_read.load(Ordering::Acquire);
-                    turso_assert!(
-                        bytes_read != usize::MAX,
-                        "successful database identity read must record the byte count"
-                    );
-                    if read.read_page && bytes_read != read.header_buf.len() {
-                        return Err(CompletionError::ShortRead {
-                            page_idx: DatabaseHeader::PAGE_ID,
-                            expected: read.header_buf.len(),
-                            actual: bytes_read,
-                        }
-                        .into());
-                    }
-                    if bytes_read < DatabaseHeader::SIZE {
-                        return Err(LimboError::Corrupt(
-                            "database header unreadable after checkpoint sync".into(),
-                        )
-                        .into());
-                    }
-                    let (db_size_pages, db_header_crc32c) =
-                        super::wal::database_identity_from_header_bytes(
-                            &read.header_buf.as_slice()[..DatabaseHeader::SIZE],
-                        )?;
+                    let (db_size_pages, db_header_crc32c) = self.finish_db_header_read(&read)?;
                     if let Some(c) = wal.install_durable_backfill_proof(
                         read.max_frame,
                         db_size_pages,
@@ -5577,16 +5611,30 @@ impl Pager {
                         );
                     }
                     wal.publish_backfill(max_frame);
-                    let next_phase = {
-                        let state = self.checkpoint_state.read();
-                        if matches!(state.mode, Some(CheckpointMode::Truncate { .. })) {
-                            CheckpointPhase::TruncateWalFile { clear_page_cache }
-                        } else {
-                            CheckpointPhase::Finalize { clear_page_cache }
-                        }
-                    };
-                    self.checkpoint_state.write().phase = next_phase;
+                    let mode = self
+                        .checkpoint_state
+                        .read()
+                        .mode
+                        .expect("mode should be set");
+                    self.checkpoint_state.write().phase =
+                        phase_after_durable_backfill(mode, clear_page_cache);
                     continue;
+                }
+                CheckpointPhase::RestartLog { clear_page_cache } => {
+                    let mut state = self.checkpoint_state.write();
+                    let mode = state.mode.expect("mode should be set");
+                    turso_assert!(
+                        mode.should_restart_log(),
+                        "mode should be restart or truncate in CheckpointPhase::RestartLog"
+                    );
+                    wal.restart_log_after_checkpoint(
+                        state.result.as_ref().expect("result should be set"),
+                    )?;
+                    state.phase = if matches!(mode, CheckpointMode::Truncate { .. }) {
+                        CheckpointPhase::TruncateWalFile { clear_page_cache }
+                    } else {
+                        CheckpointPhase::Finalize { clear_page_cache }
+                    };
                 }
                 CheckpointPhase::TruncateWalFile { clear_page_cache } => {
                     // Truncate WAL file after DB is safely synced - this ensures data durability.
@@ -6510,6 +6558,16 @@ impl Pager {
     /// pager, which is then used to set it on the IOContext.
     pub(crate) fn enable_encryption(&self, enable: bool) {
         self.enable_encryption.store(enable, Ordering::SeqCst);
+    }
+}
+
+/// The checkpoint phase that comes after the backfilled pages are durable in the
+/// DB file (or after the DB sync is skipped).
+fn phase_after_durable_backfill(mode: CheckpointMode, clear_page_cache: bool) -> CheckpointPhase {
+    if mode.should_restart_log() {
+        CheckpointPhase::RestartLog { clear_page_cache }
+    } else {
+        CheckpointPhase::Finalize { clear_page_cache }
     }
 }
 

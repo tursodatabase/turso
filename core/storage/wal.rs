@@ -776,6 +776,11 @@ pub trait Wal: Debug + Send + Sync {
         sync_type: FileSyncType,
     ) -> Result<Option<Completion>>;
     fn publish_backfill(&self, max_frame: u64);
+    /// Start a new WAL generation after a RESTART or TRUNCATE checkpoint.
+    /// Call this only after the DB file sync succeeds: the restart makes all
+    /// frames of the old generation invalid. `result` must hold the writer
+    /// checkpoint locks. Returns `Busy` if a reader still uses the WAL.
+    fn restart_log_after_checkpoint(&self, result: &CheckpointResult) -> Result<()>;
     fn sync(&self, sync_type: FileSyncType) -> Result<Completion>;
     fn is_syncing(&self) -> bool;
     /// Whether the WAL file is dirty: frames were appended that no successful
@@ -4279,6 +4284,22 @@ impl Wal for WalFile {
         )
     }
 
+    fn restart_log_after_checkpoint(&self, result: &CheckpointResult) -> Result<()> {
+        turso_assert!(
+            matches!(result.maybe_guard, Some(CheckpointLocks::Writer { .. })),
+            "We must hold writer and checkpoint locks to restart the log",
+            { "checkpoint_guard": result.maybe_guard }
+        );
+        tracing::debug!("restart_log_after_checkpoint");
+        let snapshot = self.coordination.begin_restart(self.io.as_ref())?;
+        self.apply_restart_snapshot(snapshot);
+        self.coordination.end_restart();
+        // The restart reuses frame numbers, so pages cached from the old
+        // generation must not match frames of the new one.
+        self.increment_checkpoint_epoch();
+        Ok(())
+    }
+
     fn publish_backfill(&self, max_frame: u64) {
         let snapshot = self.load_coordination_snapshot();
         turso_assert!(
@@ -5315,7 +5336,7 @@ impl WalFile {
                     }
                 }
                 // All eligible frames copied to the db file.
-                // Compute checkpoint result, update nBackfills, restart log if needed.
+                // Compute checkpoint result.
                 CheckpointState::DetermineResult => {
                     let mut ongoing_chkpt = self.ongoing_checkpoint.write();
                     turso_assert!(
@@ -5340,17 +5361,10 @@ impl WalFile {
                     if mode.require_all_backfilled() && !checkpoint_result.everything_backfilled() {
                         return Err(LimboError::Busy.into());
                     }
-                    if mode.should_restart_log() {
-                        turso_assert!(
-                            matches!(
-                                *self.checkpoint_guard.read(),
-                                Some(CheckpointLocks::Writer { .. })
-                            ),
-                            "We must hold writer and checkpoint locks to restart the log",
-                            { "checkpoint_guard": *self.checkpoint_guard.read() }
-                        );
-                        self.restart_log()?;
-                    }
+                    // RESTART and TRUNCATE do not restart the log here. The caller
+                    // calls `restart_log_after_checkpoint` after the DB file sync
+                    // succeeds: a restart makes the old frames invalid, so it must
+                    // not happen while the backfilled pages are not durable.
                     ongoing_chkpt.state = CheckpointState::Finalize {
                         checkpoint_result: Some(checkpoint_result),
                     };
@@ -5362,9 +5376,6 @@ impl WalFile {
                     // This ensures data durability: if a crash occurs after WAL truncation
                     // but before DB sync, the data would be lost. By truncating the WAL
                     // only after the DB is safely synced, we guarantee recoverability.
-                    if mode.should_restart_log() {
-                        Self::unlock_after_restart(&self.coordination, None);
-                    }
                     let mut checkpoint_result = {
                         let mut oc = self.ongoing_checkpoint.write();
                         let CheckpointState::Finalize {
@@ -5498,13 +5509,6 @@ impl WalFile {
         result
     }
 
-    fn restart_log(&self) -> Result<()> {
-        tracing::debug!("restart_log");
-        let snapshot = self.coordination.begin_restart(self.io.as_ref())?;
-        self.apply_restart_snapshot(snapshot);
-        Ok(())
-    }
-
     /// Truncate WAL file to zero and sync it. Called by pager AFTER DB file is synced.
     #[aristo::intent("WAL truncate is atomic: no committed frame can be observed lost across the truncate operation\n", id = "aristos:wal_truncate_atomic_under_concurrent_writers", verify = "full", parent = "wal_protocol_correctness")]
     fn truncate_log(
@@ -5556,16 +5560,6 @@ impl WalFile {
     }
 
     // unlock shared read locks taken by RESTART/TRUNCATE checkpoint modes
-    fn unlock_after_restart(coordination: &Arc<dyn WalCoordination>, e: Option<&LimboError>) {
-        coordination.end_restart();
-        if let Some(e) = e {
-            mark_unlikely();
-            tracing::debug!(
-                "Failed to restart WAL header: {:?}, releasing read locks",
-                e
-            );
-        }
-    }
 
     fn acquire_proper_checkpoint_guard(
         &self,
