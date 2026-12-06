@@ -54,9 +54,9 @@ use crate::{
     types::{self, IOCompletions},
     vdbe::metrics::ConnectionMetrics,
     AtomicSyncMode, AtomicTempStore, AtomicTransactionState, Buffer, BufferPool, CipherMode,
-    Completion, CompletionError, Connection, DatabaseStorage, Dialect, EncryptionKey, IOResult,
-    InternalVirtualTable, LimboError, MemoryIO, MvStore, OpenFlags, PageCodec, PageCodecId,
-    PageRef, Pager, PlatformIO, Result, SymbolTable, SyncMode, SyscallIO, TempStore,
+    Completion, CompletionError, Connection, DatabaseStorage, Dialect, EncryptionKey, File,
+    IOResult, InternalVirtualTable, LimboError, MemoryIO, MvStore, OpenFlags, PageCodec,
+    PageCodecId, PageRef, Pager, PlatformIO, Result, SymbolTable, SyncMode, SyscallIO, TempStore,
     TransactionState, VirtualTable, Wal, WalAutoActions, WalFile, WalFileShared, IO,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -383,6 +383,9 @@ pub fn is_memory_like(path: &str) -> bool {
     path.starts_with(":memory:") || path.starts_with("file::memory:") || path.is_empty()
 }
 
+/// SQLite rollback journal magic bytes found at offset 0 of an active/hot rollback journal header.
+pub(crate) const SQLITE_JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+
 /// Creates a read completion for a read of page 1 that fails on a short read.
 /// The header is always on page 1, so this function hardcodes that page index.
 fn new_header_read_completion(buf: Arc<Buffer>) -> Completion {
@@ -552,6 +555,17 @@ enum HeaderValidationState {
         pager: Box<Pager>,
         is_readonly: bool,
         log_exists: bool,
+    },
+    /// Check `<path>-journal` non-blockingly for an unrecovered SQLite hot
+    /// rollback journal before upgrading or opening the WAL.
+    CheckHotJournal {
+        pager: Box<Pager>,
+        open_mv_store: bool,
+        header_modified: bool,
+        page: PageRef,
+        _file: Option<Arc<dyn File>>,
+        buf: Option<Arc<Buffer>>,
+        completion: Option<Completion>,
     },
     /// A modified header (e.g. Legacy→WAL conversion) must be written to disk
     /// before the WAL is attached. `completion` is the in-flight write.
@@ -2349,6 +2363,130 @@ impl Database {
                     // Move the owned pager out of the state to build the next.
                     let HeaderValidationState::Validate { pager, .. } = std::mem::take(st) else {
                         unreachable!("state is Validate");
+                    };
+                    // Check for an active hot rollback journal across all header versions
+                    // unless this is an in-memory DB or an empty (0-byte / uninitialized) DB file.
+                    *st = if !is_memory_like(&self.path) && self.initialized() {
+                        HeaderValidationState::CheckHotJournal {
+                            pager,
+                            open_mv_store,
+                            header_modified,
+                            page,
+                            _file: None,
+                            buf: None,
+                            completion: None,
+                        }
+                    } else if header_modified {
+                        HeaderValidationState::WriteHeader {
+                            pager,
+                            page,
+                            open_mv_store,
+                            completion: None,
+                        }
+                    } else {
+                        HeaderValidationState::OpenWal {
+                            pager,
+                            open_mv_store,
+                            driver: None,
+                            discarded_orphan_wal: false,
+                        }
+                    };
+                }
+                HeaderValidationState::CheckHotJournal {
+                    open_mv_store,
+                    header_modified,
+                    _file,
+                    buf,
+                    completion,
+                    ..
+                } => {
+                    let journal_path = format!("{}-journal", self.path);
+                    let mut journal_absent = false;
+                    if completion.is_none() {
+                        let open_res = self.io.open_file(&journal_path, OpenFlags::ReadOnly, false);
+                        let is_not_found = matches!(
+                            &open_res,
+                            Err(LimboError::CompletionError(CompletionError::IOError(
+                                std::io::ErrorKind::NotFound,
+                                _,
+                            )))
+                        ) || {
+                            #[cfg(target_family = "unix")]
+                            {
+                                matches!(
+                                    &open_res,
+                                    Err(LimboError::CompletionError(
+                                        CompletionError::RustixIOError(rustix::io::Errno::NOENT)
+                                    ))
+                                )
+                            }
+                            #[cfg(not(target_family = "unix"))]
+                            {
+                                false
+                            }
+                        };
+                        if is_not_found {
+                            journal_absent = true;
+                        } else {
+                            let file = match open_res {
+                                Ok(f) => f,
+                                Err(err) => {
+                                    return Err(LimboError::CantOpen(format!(
+                                        "cannot open database '{}': rollback journal '{journal_path}' could not be opened: {err}",
+                                        self.path
+                                    ))
+                                    .into());
+                                }
+                            };
+                            let read_buf =
+                                Arc::new(Buffer::new(vec![0u8; SQLITE_JOURNAL_MAGIC.len()]));
+                            let c = match file
+                                .pread(0, Completion::new_read(read_buf.clone(), |_| None))
+                            {
+                                Ok(c) => c,
+                                Err(err) => {
+                                    return Err(LimboError::CantOpen(format!(
+                                        "cannot open database '{}': failed reading rollback journal '{journal_path}': {err}",
+                                        self.path
+                                    ))
+                                    .into());
+                                }
+                            };
+                            *_file = Some(file);
+                            *buf = Some(read_buf);
+                            *completion = Some(c);
+                        }
+                    }
+
+                    if !journal_absent {
+                        let c = completion.as_ref().expect("completion initialized above");
+                        if !c.succeeded() {
+                            if c.failed() {
+                                return Err(LimboError::CantOpen(format!(
+                                    "cannot open database '{}': failed reading rollback journal '{journal_path}'",
+                                    self.path
+                                ))
+                                .into());
+                            }
+                            io_yield_one!(c.clone());
+                        }
+
+                        let read_buf = buf.as_ref().expect("buffer initialized above");
+                        if read_buf.as_slice() == SQLITE_JOURNAL_MAGIC {
+                            return Err(LimboError::CantOpen(format!(
+                                "cannot open database '{}': hot rollback journal '{journal_path}' must be recovered by SQLite first",
+                                self.path
+                            ))
+                            .into());
+                        }
+                    }
+
+                    let open_mv_store = *open_mv_store;
+                    let header_modified = *header_modified;
+                    let HeaderValidationState::CheckHotJournal { pager, page, .. } =
+                        std::mem::take(st)
+                    else {
+                        unreachable!("state is CheckHotJournal");
                     };
                     *st = if header_modified {
                         HeaderValidationState::WriteHeader {
