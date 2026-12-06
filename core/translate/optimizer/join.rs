@@ -19,7 +19,7 @@ use super::{
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::translate::plan::BitSet;
 use crate::{
-    schema::Schema,
+    schema::{Schema, Table},
     stats::AnalyzeStats,
     translate::{
         emitter::Resolver,
@@ -1041,11 +1041,24 @@ fn join_lhs_and_rhs(
                                 lhs_mask,
                             )?;
 
+                        // The materialization runs once, but the rows of the recursive
+                        // CTE input change at each step of the recursion. A build input
+                        // that reads them would keep the rows of the first step only.
+                        let materialization_reads_the_recursive_input = needs_materialization
+                            && join_order.iter().any(|member| {
+                                lhs_mask.get(member.original_idx)
+                                    && matches!(
+                                        joined_tables[member.original_idx].table,
+                                        Table::RecursiveCteInput(_)
+                                    )
+                            });
+
                         hash_join_allowed = build_is_eligible
                             && (!needs_materialization || build_has_rowid)
                             && (!materialization_too_large
                                 || *join_type == HashJoinType::FullOuter)
-                            && !materialization_reads_an_outer_query;
+                            && !materialization_reads_an_outer_query
+                            && !materialization_reads_the_recursive_input;
 
                         if hash_join_allowed {
                             let should_materialize = needs_materialization && build_has_rowid;
@@ -1507,7 +1520,7 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
     // The member of each table in a join order does not depend on where the
     // table is in the order. The search builds many join orders, so it copies
     // the members from here, and does not read them from the joined tables
-    // each time. In this order, they are also the naive left-to-right plan.
+    // each time.
     let members: Vec<JoinOrderMember> = joined_tables
         .iter()
         .enumerate()
@@ -1518,8 +1531,15 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
         })
         .collect();
 
+    let required_lhs_by_table = required_lhs_by_table(joined_tables)?;
+
     // Compute naive left-to-right plan to use as pruning threshold
-    let naive_plan = compute_naive_left_deep_plan(&search, &members, access_methods_arena)?;
+    let naive_plan = compute_naive_left_deep_plan(
+        &search,
+        &members,
+        &required_lhs_by_table,
+        access_methods_arena,
+    )?;
 
     // Keep track of both 1. the best plan overall (not considering sorting), and 2. the best ordered plan (which might not be the same).
     // We assign Some Cost (tm) to any required sort operation, so the best ordered plan may end up being
@@ -1616,7 +1636,6 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
     // "a LEFT JOIN b" can NOT be reordered as "b LEFT JOIN a".
     // If there are outer joins in the plan, ensure correct ordering.
     let (left_join_illegal_map, required_lhs_by_table) = {
-        let required_lhs_by_table = required_lhs_by_table(joined_tables)?;
         if required_lhs_by_table.iter().all(TableMask::is_empty) {
             (None, None)
         } else {
@@ -2095,6 +2114,33 @@ fn required_lhs_by_table(joined_tables: &[JoinedTable]) -> Result<Vec<TableMask>
             required_lhs.set(k)?;
         }
     }
+    // The recursive step of a CTE runs once for each queue row, and its recursive
+    // input holds only that row. A table read before the recursive input is read
+    // again in every step, which the cost model, seeing one execution of the loop,
+    // does not count. Reading the recursive input first lets every other table use
+    // the join terms on it, so it goes first unless an outer join requires a table
+    // before it.
+    if let Some(recursive) = joined_tables
+        .iter()
+        .position(|t| matches!(t.table, Table::RecursiveCteInput(_)))
+    {
+        let mut recursive_lhs = required_lhs_by_table[recursive].try_clone()?;
+        loop {
+            let mut closure = recursive_lhs.try_clone()?;
+            for lhs in recursive_lhs.iter() {
+                closure.union_with(&required_lhs_by_table[lhs])?;
+            }
+            if closure == recursive_lhs {
+                break;
+            }
+            recursive_lhs = closure;
+        }
+        for (j, required_lhs) in required_lhs_by_table.iter_mut().enumerate() {
+            if j != recursive && !recursive_lhs.get(j) {
+                required_lhs.set(recursive)?;
+            }
+        }
+    }
     Ok(required_lhs_by_table)
 }
 
@@ -2357,16 +2403,34 @@ fn get_best_seek_score(
 }
 
 /// Specialized version of [compute_best_join_order] that just joins tables in the order they are given
-/// in the SQL query. This is used as an upper bound for any other plans -- we can give up enumerating
+/// in the SQL query, except that a table moves after the tables `required_lhs_by_table` puts
+/// before it. This is used as an upper bound for any other plans -- we can give up enumerating
 /// permutations if they exceed this cost during enumeration.
 fn compute_naive_left_deep_plan(
     search: &JoinSearch,
-    join_order: &[JoinOrderMember],
+    members: &[JoinOrderMember],
+    required_lhs_by_table: &[TableMask],
     access_methods_arena: &mut Vec<AccessMethod>,
 ) -> Result<Option<JoinN>> {
     let joined_tables = search.joined_tables;
     let n = joined_tables.len();
     turso_assert_greater_than!(n, 0);
+
+    // Each step places the first table in SQL order whose required tables are all placed.
+    let mut join_order = Vec::with_capacity(n);
+    let mut placed = TableMask::default();
+    while join_order.len() < n {
+        let i = (0..n)
+            .find(|&i| {
+                !placed.get(i)
+                    && required_lhs_by_table[i]
+                        .iter()
+                        .all(|required| placed.get(required))
+            })
+            .expect("the join order constraints have no cycle");
+        placed.set(i)?;
+        join_order.push(members[i]);
+    }
 
     // Start with first table
     let mut lhs_mask = TableMask::default();
@@ -2378,8 +2442,8 @@ fn compute_naive_left_deep_plan(
             ready_where: &ready_where_after_join(
                 search.where_terms,
                 &lhs_mask,
-                0,
-                joined_tables[0].internal_id,
+                join_order[0].original_idx,
+                join_order[0].table_id,
             )?,
         },
         &join_order[..1],
@@ -2391,9 +2455,9 @@ fn compute_naive_left_deep_plan(
         return Ok(None);
     }
 
-    // Add remaining tables one at a time from left to right
+    // Add remaining tables one at a time in that order
     for i in 1..n {
-        lhs_mask.set(i - 1)?;
+        lhs_mask.set(join_order[i - 1].original_idx)?;
         best_plan = join_lhs_and_rhs(
             search,
             best_plan.as_ref(),
@@ -2402,8 +2466,8 @@ fn compute_naive_left_deep_plan(
                 ready_where: &ready_where_after_join(
                     search.where_terms,
                     &lhs_mask,
-                    i,
-                    joined_tables[i].internal_id,
+                    join_order[i].original_idx,
+                    join_order[i].table_id,
                 )?,
             },
             &join_order[..=i],
@@ -2595,7 +2659,10 @@ mod tests {
             collate::CollationSeq,
             optimizer::{
                 access_method::AccessMethodParams,
-                constraints::{constraints_from_where_clause, BinaryExprSide, RangeConstraintRef},
+                constraints::{
+                    automatic_index_key, constraints_from_where_clause, BinaryExprSide,
+                    RangeConstraintRef,
+                },
                 cost_params::DEFAULT_PARAMS,
                 order::{ColumnOrder, ColumnTarget, EliminatesSortBy, OrderTargetPurpose},
             },
@@ -2731,18 +2798,29 @@ mod tests {
         )
         .unwrap();
 
-        let operators: Vec<_> = constraints[1]
-            .temporary_index_terms
+        let mut lhs_mask = TableMask::default();
+        lhs_mask.set(0).unwrap();
+        let (_, key) = automatic_index_key(
+            &constraints[1].constraints,
+            &constraints[1].temporary_index_terms,
+            &lhs_mask,
+            1,
+        );
+        let key_shapes: Vec<_> = key
             .iter()
             .map(|term| {
-                constraints[1].constraints[term.constraint_vec_pos]
-                    .operator
-                    .as_ast_operator()
-                    .unwrap()
+                (
+                    term.table_col_pos,
+                    term.eq.is_some(),
+                    term.lower_bound.is_some(),
+                )
             })
             .collect();
 
-        assert_eq!(operators, vec![Operator::Equals, Operator::Greater]);
+        assert_eq!(
+            key_shapes,
+            vec![(Some(1), true, false), (Some(0), false, true)]
+        );
     }
 
     /// `WHERE` work waits for every table it needs.
