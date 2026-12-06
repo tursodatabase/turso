@@ -1141,6 +1141,10 @@ impl EngineType {
 pub enum CastContext {
     Implicit,
     Assignment,
+    /// An assignment in a procedural language, such as `NEW.column := value`
+    /// in a PL/pgSQL trigger. PostgreSQL converts the value with the
+    /// assignment cast when one exists, and else through text.
+    ProceduralAssignment,
     Explicit,
 }
 
