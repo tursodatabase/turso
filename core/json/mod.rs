@@ -8,7 +8,7 @@ pub(crate) mod vtab;
 use crate::alloc::TryClone;
 use crate::json::error::Error as JsonError;
 pub use crate::json::ops::{json_edit, json_patch, json_remove};
-use crate::json::path::{json_path, JsonPath, PathElement};
+use crate::json::path::{json_path, json_path_steps, JsonPath, PathElement};
 use crate::numeric::{str_to_i64, Numeric};
 use crate::types::{
     validate_utf8, value_blob_from_slice, AsValueRef, Text, TextSubtype, Value, ValueBlob,
@@ -941,15 +941,34 @@ pub(crate) fn json_path_text(path: ValueRef<'_>) -> Option<Cow<'_, str>> {
 }
 
 fn json_path_from_text(text: &str, strict: bool) -> crate::Result<JsonPath<'_>> {
-    if strict || text.starts_with('$') {
+    if strict || text.starts_with('$') || text.is_empty() {
         return json_path(text);
     }
-    Ok(JsonPath {
-        elements: vec![
-            PathElement::Root(),
-            PathElement::Key(Cow::Borrowed(text), true),
-        ],
-    })
+    // Match SQLite's short-path rewrite for -> and ->>:
+    // - ASCII letters/digits/underscore become `$.label`
+    // - `[..]` of 3+ bytes becomes `$[..]`
+    // - all other non-empty text becomes `$."text"`
+    if text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Ok(JsonPath {
+            elements: vec![
+                PathElement::Root(),
+                PathElement::Key(Cow::Borrowed(text), false),
+            ],
+        });
+    }
+    if text.len() >= 3 && text.starts_with('[') && text.ends_with(']') {
+        return Ok(json_path_steps(text, text));
+    }
+    if !text.contains(['"', '\\']) {
+        return Ok(JsonPath {
+            elements: vec![
+                PathElement::Root(),
+                PathElement::Key(Cow::Borrowed(text), true),
+            ],
+        });
+    }
+    let wrapped = format!(".\"{text}\"");
+    Ok(json_path_steps(&wrapped, text).into_owned())
 }
 
 /// Parses the path of a json_set, json_insert or json_replace path/value pair.
@@ -1946,7 +1965,7 @@ mod tests {
 
         let result = result.unwrap();
         match &result.elements[..] {
-            [PathElement::Root(), PathElement::Key(field, true)] if *field == "field" => {}
+            [PathElement::Root(), PathElement::Key(field, false)] if *field == "field" => {}
             _ => panic!("Expected root and field"),
         }
     }

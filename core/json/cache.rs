@@ -635,7 +635,7 @@ mod tests {
         // of a member, and in strict mode, it is not a path.
         let label = vec![
             crate::json::path::PathElement::Root(),
-            crate::json::path::PathElement::Key(Cow::Borrowed("a"), true),
+            crate::json::path::PathElement::Key(Cow::Borrowed("a"), false),
         ];
         for _ in 0..3 {
             assert_eq!(cell.path("a", false).unwrap().elements, label);

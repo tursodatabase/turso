@@ -96,17 +96,23 @@ fn estimate_path_capacity(input: &str) -> usize {
     // After $ we need either . or [ for each component
     // So divide remaining length by 2 (minimum chars per component)
     // Add 1 for the root component
-    1 + (input.len() - 1) / 2
+    1 + input.len().saturating_sub(1) / 2
 }
 
 /// Parses a path that starts with `$` into its elements. Like SQLite, the
 /// path is read one step at a time, and a step that is not valid path
 /// syntax becomes a [PathElement::Malformed] element that ends the path.
 pub fn json_path(path: &str) -> crate::Result<JsonPath<'_>> {
-    let Some(mut rest) = path.strip_prefix('$') else {
+    let Some(rest) = path.strip_prefix('$') else {
         return Err(bad_path_error(path));
     };
-    let mut elements = Vec::with_capacity(estimate_path_capacity(path));
+    Ok(json_path_steps(rest, path))
+}
+
+/// Parses the steps after `$` in `rest`, recording `error_path` on any
+/// [PathElement::Malformed] step so error messages quote the original path.
+pub fn json_path_steps<'a>(mut rest: &'a str, error_path: &'a str) -> JsonPath<'a> {
+    let mut elements = Vec::with_capacity(estimate_path_capacity(error_path));
     elements.push(PathElement::Root());
     while !rest.is_empty() {
         let step = match rest.as_bytes()[0] {
@@ -123,7 +129,7 @@ pub fn json_path(path: &str) -> crate::Result<JsonPath<'_>> {
                 MalformedStepKind::Other
             };
             elements.push(PathElement::Malformed(MalformedStep {
-                path: Cow::Borrowed(path),
+                path: Cow::Borrowed(error_path),
                 kind,
             }));
             break;
@@ -131,7 +137,7 @@ pub fn json_path(path: &str) -> crate::Result<JsonPath<'_>> {
         elements.push(element);
         rest = &rest[step_len..];
     }
-    Ok(JsonPath { elements })
+    JsonPath { elements }
 }
 
 /// Parses the `.` step at the start of `step` the way SQLite's

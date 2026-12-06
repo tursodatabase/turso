@@ -1,0 +1,145 @@
+# Regression test for https://github.com/tursodatabase/turso/issues/13221
+# The -> and ->> operators must reject an empty path (including empty or
+# NUL-prefixed text/blob paths) with "bad JSON path: ''", matching SQLite.
+
+@database :memory:
+
+test json-arrow-empty-path-errors {
+    SELECT '{"a":1}' -> '';
+}
+expect error {
+    bad JSON path: ''$
+}
+
+test json-arrow-empty-path-errors-even-with-empty-key {
+    SELECT '{"":1}' -> '';
+}
+expect error {
+    bad JSON path: ''$
+}
+
+test json-arrow-shift-empty-path-errors {
+    SELECT '{"a":1}' ->> '';
+}
+expect error {
+    bad JSON path: ''$
+}
+
+test json-arrow-shift-empty-path-errors-even-with-empty-key {
+    SELECT '{"":1}' ->> '';
+}
+expect error {
+    bad JSON path: ''$
+}
+
+test jsonb-arrow-empty-path-errors {
+    SELECT jsonb('{"":1}') -> '';
+}
+expect error {
+    bad JSON path: ''$
+}
+
+test json-arrow-empty-blob-path-errors {
+    SELECT '{"a":1}' -> x'';
+}
+expect error {
+    bad JSON path: ''$
+}
+
+test json-arrow-nul-blob-path-errors {
+    SELECT '{"a":1}' -> x'00';
+}
+expect error {
+    bad JSON path: ''$
+}
+
+test json-arrow-nul-prefixed-text-path-errors {
+    SELECT '{"a":1}' -> (char(0) || 'a');
+}
+expect error {
+    bad JSON path: ''$
+}
+
+test json-arrow-null-value-with-empty-path-returns-null {
+    SELECT NULL -> '', NULL ->> '';
+}
+expect {
+    |
+}
+
+test json-arrow-malformed-json-with-empty-path-reports-malformed {
+    SELECT 'malformed' -> '';
+}
+expect error {
+    malformed JSON
+}
+
+test json-arrow-quoted-empty-key-still-works {
+    SELECT '{"":1}' -> '$.""', '{"":1}' ->> '$.""';
+}
+expect {
+    1|1
+}
+
+test json-arrow-short-array-index {
+    SELECT '[1,2]' -> '[0]', '[1,2]' ->> '[0]', '[1,2]' ->> '[#-1]', '[[10,20]]' ->> '[0][1]';
+}
+expect {
+    1|1|2|20
+}
+
+test json-arrow-short-array-syntax-on-object-returns-null {
+    SELECT '{"[ab]":1}' -> '[ab]', '{"[0]":1}' -> '[0]';
+}
+expect {
+    |
+}
+
+test json-arrow-short-malformed-array-on-array-errors {
+    SELECT '[1,2]' -> '[ab]';
+}
+expect error {
+    bad JSON path: '\[ab\]'$
+}
+
+test json-arrow-two-char-brackets-and-trailing-text-are-keys {
+    SELECT '{"[]":1}' -> '[]', '{"[":1}' -> '[', '{"[0]x":1}' -> '[0]x', '{"a.b":1}' -> 'a.b';
+}
+expect {
+    1|1|1|1
+}
+
+test json-arrow-quote-in-label-errors-when-prefix-matches {
+    SELECT '{"a":1}' -> 'a"';
+}
+expect error {
+    bad JSON path: 'a"'$
+}
+
+test json-arrow-quote-in-label-returns-null-when-prefix-misses {
+    SELECT '{"b":1}' -> 'a"', '{"a":1}' -> '""', '{"a":1}' -> 'a"[0]';
+}
+expect {
+    ||
+}
+
+test json-arrow-empty-quoted-label-errors-when-empty-key-exists {
+    SELECT '{"":1}' -> '""';
+}
+expect error {
+    bad JSON path: '""'$
+}
+
+test json-arrow-trailing-backslash-label-errors {
+    SELECT '{"a":1}' -> 'a\';
+}
+expect error {
+    bad JSON path: 'a\\\\'$
+}
+
+test json-arrow-escaped-quote-and-backslash-labels {
+    SELECT '{"a\"":1}' -> 'a\"', ('{"a' || char(92) || char(92) || '":1}') -> ('a' || char(92) || char(92));
+}
+expect {
+    1|1
+}
