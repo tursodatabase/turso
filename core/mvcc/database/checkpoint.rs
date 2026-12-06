@@ -2118,7 +2118,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         // boundary stored below), so the next checkpoint still materializes the physical delete.
         if let Some(ts) = seq_delete_ts {
             for rowid in std::mem::replace(&mut self.pending_seq_deletes, crate::alloc::vec![]) {
-                self.mvstore.seqcompact_commit_delete(rowid, ts);
+                self.mvstore
+                    .seqcompact_commit_delete(rowid, self.snapshot_ts, ts);
             }
         }
         let ops = std::mem::replace(&mut self.pending_rootmap_ops, crate::alloc::vec![]);

@@ -9257,8 +9257,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     /// Passive sequence compaction: record end-stamped deletes instead of inline B-tree purge.
-    pub fn seqcompact_commit_delete(&self, rowid: RowID, end_ts: u64) {
-        if !self.seqcompact_stamp_delete(&rowid, end_ts) {
+    /// `snapshot_ts` is the snapshot of the checkpoint that chose to delete `rowid`.
+    pub fn seqcompact_commit_delete(&self, rowid: RowID, snapshot_ts: u64, end_ts: u64) {
+        if !self.seqcompact_stamp_delete(&rowid, snapshot_ts, end_ts) {
             return;
         }
         if self.mark_checkpoint_dirty_key(&rowid, end_ts).is_err() {
@@ -9266,7 +9267,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
     }
 
-    fn seqcompact_stamp_delete(&self, rowid: &RowID, end_ts: u64) -> bool {
+    fn seqcompact_stamp_delete(&self, rowid: &RowID, snapshot_ts: u64, end_ts: u64) -> bool {
         loop {
             let Ok(entry) = self.get_or_create_table_row_entry(rowid.clone()) else {
                 return false;
@@ -9278,14 +9279,22 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             }
             // End-stamp the live committed version, if any — collection then
             // materializes the B-tree delete (begin <= durable_max => exists_in_db_file).
+            // Only a version the checkpoint saw in its snapshot is part of its plan. A
+            // version that began after the snapshot was written by a later transaction
+            // (for example setval, which deletes every row and inserts a new one at a
+            // key the plan may hold), and it must stay.
             if let Some(rv) = versions.iter_mut().find(|rv| {
-                matches!(rv.begin(), Some(TxTimestampOrID::Timestamp(_))) && rv.end().is_none()
+                matches!(rv.begin(), Some(TxTimestampOrID::Timestamp(b)) if b <= snapshot_ts)
+                    && rv.end().is_none()
             }) {
                 rv.set_end(Some(TxTimestampOrID::Timestamp(end_ts)));
                 return true;
             }
-            // Already tombstoned / no live version: nothing to delete again.
-            if versions.iter().any(|rv| rv.end().is_some()) {
+            // Already tombstoned, or rewritten after the snapshot: nothing to delete.
+            if versions.iter().any(|rv| {
+                rv.end().is_some()
+                    || matches!(rv.begin(), Some(TxTimestampOrID::Timestamp(b)) if b > snapshot_ts)
+            }) {
                 return false;
             }
             // B-tree-only row: btree-resident tombstone so collection materializes the delete.
