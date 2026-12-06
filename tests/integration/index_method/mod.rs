@@ -1591,9 +1591,10 @@ fn test_fts_ru_stem_tokenizer_matches_russian_word_forms(tmp_db: TempDatabase) {
     );
     assert!(rows.is_empty(), "unrelated Russian terms must not match");
 
-    conn.execute("INSERT INTO notes VALUES (5, 'ёлки'), (6, 'елки')")
+    conn.execute("INSERT INTO notes VALUES (5, 'ёлки'), (6, 'елки'), (7, 'ёлка'), (8, 'ёлкой')")
         .unwrap();
-    for (query, expected_id) in [("ёлки", 5), ("елки", 6)] {
+    for (query, expected_id) in [("ёлки", 5), ("елки", 6), ("ёлка", 7), ("ёлкой", 8)]
+    {
         let rows = limbo_exec_rows(
             &conn,
             &format!("SELECT id FROM notes WHERE fts_match(body, '{query}') ORDER BY id"),

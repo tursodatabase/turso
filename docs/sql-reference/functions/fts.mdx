@@ -46,13 +46,13 @@ CREATE INDEX idx_tags ON tags USING fts (tag) WITH (tokenizer = 'raw');
 |-----------|-------------|----------|
 | `default` | Unicode-aware tokenizer with lowercasing and punctuation splitting (40-byte token limit) | General-purpose text search |
 | `en_stem` | Like `default`, plus English stemming and its 40-byte token limit | English text |
-| `ru_stem` | Lowercases tokens and applies Tantivy's Russian Snowball stemmer | Russian text with inflected word forms |
+| `ru_stem` | Lowercases tokens and applies Tantivy's Russian Snowball stemmer | Russian text with Snowball-supported word forms |
 | `raw` | No tokenization -- matches the entire field value as a single token | IDs, UUIDs, tags, exact-match fields |
 | `simple` | Splits on whitespace and punctuation without lowercasing | Simple text without case-insensitive needs |
 | `whitespace` | Splits on whitespace only | Whitespace-delimited tokens |
 | `ngram` | Generates 2-3 character n-grams from the text | Autocomplete, substring matching |
 
-`ru_stem` uses the `simple` tokenizer, which splits on whitespace and punctuation, then lowercases tokens and applies Tantivy's Russian Snowball stemmer. It does not apply the 40-byte `RemoveLongFilter` used by `en_stem`: Cyrillic letters use two UTF-8 bytes, so that filter would discard long Russian words. Tantivy drops tokens longer than 65,530 bytes, and FTS rejects query strings longer than 16 KiB. This stemmer does not fold `ё` to `е`, perform Unicode normalization, or lemmatize words.
+`ru_stem` uses the `simple` tokenizer, which splits on whitespace and punctuation, then lowercases tokens and applies Tantivy's Russian Snowball stemmer. It does not apply the 40-byte `RemoveLongFilter` used by `en_stem`: Cyrillic letters use two UTF-8 bytes, so that filter would discard long Russian words. Tantivy drops tokens longer than 65,530 bytes, and FTS rejects query strings longer than 16 KiB. This stemmer does not fold `ё` to `е` or perform Unicode normalization. In the current Snowball implementation, words containing `ё` may not stem across inflected forms; for example, `ёлка` and `ёлки` remain separate search terms. Stemming is not lemmatization.
 
 ```sql
 CREATE INDEX articles_ru_fts ON articles USING fts (body)
