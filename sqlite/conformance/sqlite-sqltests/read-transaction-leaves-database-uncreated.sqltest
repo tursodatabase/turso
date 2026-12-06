@@ -1,0 +1,50 @@
+@database :memory:
+
+# A read must not create the database that it reads. In MVCC mode, beginning
+# the read transaction allocated page 1, which created the database, so the
+# page size could no longer change although nothing had written the database.
+test read-of-sqlite-schema-leaves-page-size-open {
+    SELECT count(*) FROM sqlite_schema;
+    PRAGMA page_size = 8192;
+    CREATE TABLE m(x);
+    PRAGMA page_size;
+}
+expect {
+    0
+    8192
+}
+
+# The same read inside an explicit transaction.
+test read-transaction-leaves-page-size-open {
+    BEGIN;
+    SELECT count(*) FROM sqlite_schema;
+    COMMIT;
+    PRAGMA page_size = 8192;
+    CREATE TABLE m(x);
+    PRAGMA page_size;
+}
+expect {
+    0
+    8192
+}
+
+# An ephemeral database, which a temporary b-tree uses, shares the buffer pool
+# of the connection and finalizes it to the page size of main. While main does
+# not exist yet, its page size can still change, and an open transaction holds
+# the header that it captured when it began. The ephemeral database must use
+# the size that page 1 of main gets. Before, the next write to main built
+# page 1 with a usable space larger than its buffer and panicked.
+test temporary-btree-after-page-size-change-on-uncreated-main {
+    BEGIN;
+    SELECT 1 FROM sqlite_schema;
+    PRAGMA page_size = 8192;
+    SELECT 1 EXCEPT SELECT 2;
+    COMMIT;
+    CREATE TABLE m(x);
+    INSERT INTO m VALUES (1);
+    SELECT x FROM m;
+}
+expect {
+    1
+    1
+}

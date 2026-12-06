@@ -16215,12 +16215,23 @@ pub fn op_open_ephemeral(
             }
             // Ephemeral tables always use the main DB's page size (db index 0)
             // regardless of which database triggered the ephemeral allocation.
-            let page_size = return_if_io!(
-                state,
-                with_header(pager, mv_store.as_ref(), connection, 0, |header| {
-                    header.page_size
-                })
-            );
+            // An ephemeral database shares the buffer pool of the connection and
+            // finalizes it to this size. While the main database does not exist
+            // yet, its page size can still change, and an open transaction holds
+            // the copy of the header that it captured when it began. Take the
+            // size that page 1 of the main database will get, so that the pool
+            // can serve it.
+            let main_pager = connection.get_pager_from_database_index(&0)?;
+            let page_size = if main_pager.db_initialized() {
+                return_if_io!(
+                    state,
+                    with_header(pager, mv_store.as_ref(), connection, 0, |header| {
+                        header.page_size
+                    })
+                )
+            } else {
+                main_pager.get_page_size_unchecked()
+            };
             let conn = connection.clone();
             let io = conn.pager.load().io.clone();
             let temp_store = conn.get_temp_store();

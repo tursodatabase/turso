@@ -6734,7 +6734,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             // header + schema_generation are re-read inside the clock callback below, not captured
             // here, so a passive publish (which swaps global_header + bumps schema_generation under
             // this same clock) cannot interleave between the capture and `txs.insert`.
-            self.get_new_transaction_database_header(&pager);
+            self.get_new_transaction_database_header(&pager, true);
             pager.mvcc_refresh_if_db_changed();
             let read_mark = WalPos::from_pair(pager.wal_pos());
             let mut schema_stale = false;
@@ -6841,7 +6841,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         if let Some(existing_tx_id) = maybe_existing_tx_id {
             // Upgrade path: read the (possibly blocking) header now that all
             // locks are held, then apply it to the already-published txn.
-            let header = self.get_new_transaction_database_header(&pager);
+            let header = self.get_new_transaction_database_header(&pager, true);
             // Re-fetch the Ref now that all blocking I/O is done. If the tx
             // vanished between the earlier validation and now (extraordinarily
             // narrow window — only checkpoint can remove a tx and it cannot
@@ -6940,10 +6940,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
         let tx_id = self.get_tx_id();
 
-        // Ensure page 1 / global_header is initialized. The (possibly blocking) init I/O
-        // happens here, BEFORE the clock lock; the header value itself is re-read inside the
-        // clock callback below so it pairs atomically with begin_ts + schema_generation.
-        self.get_new_transaction_database_header(&pager);
+        // Ensure global_header is set. The (possibly blocking) header I/O happens here,
+        // BEFORE the clock lock; the header value itself is re-read inside the clock callback
+        // below so it pairs atomically with begin_ts + schema_generation. This read does not
+        // allocate page 1: a read must not create a database that nothing has written.
+        self.get_new_transaction_database_header(&pager, false);
 
         // Allocate begin_ts and publish the transaction into `txs` atomically
         // under the clock lock. This closes the "begin-publish window": between
@@ -7171,12 +7172,27 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.remove_tx(tx_id);
     }
 
-    fn get_new_transaction_database_header(&self, pager: &Arc<Pager>) -> DatabaseHeader {
+    /// The header that a beginning transaction captures.
+    ///
+    /// `creates_database` is true only for a write transaction. A read must
+    /// not create the database that it reads: allocating page 1 marks the
+    /// database initialized, which fixes its page size for good, so a later
+    /// `PRAGMA page_size` on a database that nothing has written would be
+    /// dropped. `Pager::read_header_page` returns the pending page 1 of a
+    /// database that does not exist yet, so the header below is available
+    /// without writing anything.
+    fn get_new_transaction_database_header(
+        &self,
+        pager: &Arc<Pager>,
+        creates_database: bool,
+    ) -> DatabaseHeader {
         if self.global_header.read().is_none() {
-            pager
-                .io
-                .block(|| pager.maybe_allocate_page1())
-                .expect("failed to allocate page1");
+            if creates_database {
+                pager
+                    .io
+                    .block(|| pager.maybe_allocate_page1())
+                    .expect("failed to allocate page1");
+            }
             let header = pager
                 .io
                 .block(|| pager.with_header(|header| *header))
@@ -7194,10 +7210,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 .read()
                 .expect("global_header should be initialized");
             // The header could be stored, but not persisted yet
-            pager
-                .io
-                .block(|| pager.maybe_allocate_page1())
-                .expect("failed to allocate page1");
+            if creates_database {
+                pager
+                    .io
+                    .block(|| pager.maybe_allocate_page1())
+                    .expect("failed to allocate page1");
+            }
             tracing::debug!("get_transaction_database_header read: header={:?}", header);
             header
         }
