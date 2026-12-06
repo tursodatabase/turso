@@ -3010,6 +3010,92 @@ mod tests {
         assert_eq!(remote_rows[1][2], Value::Text("from-local".to_string()));
     }
 
+    /// Push test: local drops a table, an index or a column, and the remote
+    /// either still has it or already dropped it (e.g. another client pushed
+    /// the same migration first). The push must succeed, the object must be
+    /// gone from the remote, and the other changes must reach the remote.
+    #[tokio::test]
+    pub async fn test_sync_push_drop_idempotent() {
+        let _ = tracing_subscriber::fmt::try_init();
+        let cases = [
+            (
+                "CREATE TABLE old(v TEXT)",
+                "DROP TABLE old",
+                "SELECT 1 FROM sqlite_schema WHERE name = 'old'",
+            ),
+            (
+                "CREATE INDEX t_y ON t(y)",
+                "DROP INDEX t_y",
+                "SELECT 1 FROM sqlite_schema WHERE name = 't_y'",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN z TEXT",
+                "ALTER TABLE t DROP COLUMN z",
+                "SELECT 1 FROM pragma_table_info('t') WHERE name = 'z'",
+            ),
+            // these names also refer to the rowid of t
+            (
+                "ALTER TABLE t ADD COLUMN rowid TEXT",
+                "ALTER TABLE t DROP COLUMN rowid",
+                "SELECT 1 FROM pragma_table_info('t') WHERE name = 'rowid'",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN OID TEXT",
+                "ALTER TABLE t DROP COLUMN OID",
+                "SELECT 1 FROM pragma_table_info('t') WHERE name = 'OID'",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN _rowid_ TEXT",
+                "ALTER TABLE t DROP COLUMN _rowid_",
+                "SELECT 1 FROM pragma_table_info('t') WHERE name = '_rowid_'",
+            ),
+        ];
+        for (create, drop, find_dropped) in cases {
+            for remote_drops_first in [false, true] {
+                let server = TursoServer::new().await.unwrap();
+                server
+                    .db_sql("CREATE TABLE t(x TEXT PRIMARY KEY, y TEXT)")
+                    .await
+                    .unwrap();
+                server.db_sql(create).await.unwrap();
+
+                let db = crate::sync::Builder::new_remote(":memory:")
+                    .with_remote_url(server.db_url())
+                    .build()
+                    .await
+                    .unwrap();
+                let conn = db.connect().await.unwrap();
+
+                if remote_drops_first {
+                    server.db_sql(drop).await.unwrap();
+                }
+                conn.execute(drop, ()).await.unwrap();
+                conn.execute("INSERT INTO t(x, y) VALUES ('b', 'beta')", ())
+                    .await
+                    .unwrap();
+
+                let result = db.push().await;
+                assert!(
+                    result.is_ok(),
+                    "{drop} (remote_drops_first={remote_drops_first}): push failed: {result:?}"
+                );
+                assert_eq!(
+                    server.db_sql(find_dropped).await.unwrap(),
+                    Vec::<Vec<Value>>::new(),
+                    "{drop} (remote_drops_first={remote_drops_first})"
+                );
+                assert_eq!(
+                    server.db_sql("SELECT x, y FROM t").await.unwrap(),
+                    vec![vec![
+                        Value::Text("b".to_string()),
+                        Value::Text("beta".to_string())
+                    ]],
+                    "{drop} (remote_drops_first={remote_drops_first})"
+                );
+            }
+        }
+    }
+
     /// Read-only consumer: pull + checkpoint loop with concurrent readers must
     /// not panic with `frame_count must be not less than frame_watermark` when
     /// a checkpoint backfills every frame and the next write tx restarts the

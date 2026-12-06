@@ -35,7 +35,7 @@ fn sql_string_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-fn quote_ident(name: &str) -> String {
+pub(crate) fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
@@ -371,7 +371,10 @@ impl DatabaseReplayGenerator {
                             )));
                         }
                     };
-                    let query = format!("DROP {entity_type} {}", quote_ident(entity_name.as_str()));
+                    let query = format!(
+                        "DROP {entity_type} IF EXISTS {}",
+                        quote_ident(entity_name.as_str())
+                    );
                     let delete = ReplayInfo {
                         change_type: DatabaseChangeType::Delete,
                         query,
@@ -1362,7 +1365,7 @@ mod tests {
             let drop = replay_info_for(&[], SQLITE_SCHEMA_TABLE, kind, false).unwrap();
             assert_eq!(
                 drop.query,
-                format!(r#"DROP {entity_type} "my ""odd"" name""#)
+                format!(r#"DROP {entity_type} IF EXISTS "my ""odd"" name""#)
             );
         }
         let kind = sqlite_schema_delete("table; DROP TABLE x", "t");

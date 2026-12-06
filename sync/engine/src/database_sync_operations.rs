@@ -19,7 +19,7 @@ use crate::{
     client_proto::{
         LogicalOp, LogicalOpType, LogicalSchemaAction, LogicalSchemaKind, LogicalTxnData,
     },
-    database_replay_generator::DatabaseReplayGenerator,
+    database_replay_generator::{quote_ident, DatabaseReplayGenerator},
     database_sync_engine::{DataStats, DatabaseSyncEngineOpts},
     database_sync_engine_io::{DataCompletion, DataPollResult, SyncEngineIo},
     database_tape::{
@@ -30,8 +30,8 @@ use crate::{
     errors::Error,
     io_operations::IoOperations,
     server_proto::{
-        self, Batch, BatchCond, BatchStep, BatchStreamReq, PageData, PageUpdatesEncodingReq,
-        PullUpdatesApplyMode, PullUpdatesProtocol, PullUpdatesReqProtoBody,
+        self, Batch, BatchCond, BatchCondList, BatchStep, BatchStreamReq, PageData,
+        PageUpdatesEncodingReq, PullUpdatesApplyMode, PullUpdatesProtocol, PullUpdatesReqProtoBody,
         PullUpdatesRespProtoBody, PullUpdatesStreamKind, Stmt, StmtResult, StreamRequest,
     },
     sync_cipher::ChangeKind,
@@ -3111,7 +3111,7 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
         }),
     };
 
-    let mut add_column_step_indices = std::collections::HashSet::new();
+    let mut ignored_step_indices = std::collections::HashSet::new();
     let mut sql_over_http_requests = vec![
         BatchStep {
             stmt: Stmt {
@@ -3166,12 +3166,13 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                 let mut replay_info = generator.replay_info(ctx.coro, change).await?;
                 // for now we try to support DDL statements which "extends" the schema (CREATE INDEX, CREATE TABLE, ALTER TABLE ADD COLUMN) and they have `IF NOT EXISTS` semantic
                 // as ALTER TABLE has no such syntax - we ignore error for such statements from remote for now
-                let is_alter_add_column =
-                    replay_info.is_ddl_replay && is_alter_table_add_column(&replay_info.query);
+                let mut is_alter_add_column = false;
+                let mut drop_column_probe_step = None;
                 if replay_info.is_ddl_replay {
-                    // the remote may already have this schema object because another
-                    // client pushed its own version of the DDL first - replay CREATE
-                    // statements with IF NOT EXISTS so the push stays idempotent.
+                    // the remote may already have this schema change because another
+                    // client pushed the same DDL first - replay CREATE statements with
+                    // IF NOT EXISTS (DROP statements already have IF EXISTS), and run
+                    // ALTER TABLE DROP COLUMN only if a probe step finds the column.
                     //
                     // note that execute_ddl_idempotent() cannot be used here: it
                     // decides what to execute by introspecting the schema through a
@@ -3180,11 +3181,19 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                     // static batch of SQL that the remote executes in a single
                     // /v2/pipeline round trip - there is no way to inspect the
                     // remote schema before choosing what to send, so rewriting the
-                    // SQL text (or ignoring specific step errors, as done for ALTER
-                    // TABLE ADD COLUMN above) is the only available lever
-                    if let Some(rewritten) = rewrite_create_ddl_as_if_not_exists(&replay_info.query)
-                    {
-                        replay_info.query = rewritten;
+                    // SQL text, ignoring specific step errors (as done for ALTER
+                    // TABLE ADD COLUMN) and step conditions are the only
+                    // available levers
+                    match parse_pushed_ddl(&replay_info.query) {
+                        PushedDdl::Create { if_not_exists } => replay_info.query = if_not_exists,
+                        PushedDdl::AddColumn => is_alter_add_column = true,
+                        PushedDdl::DropColumn { probe } => {
+                            sql_over_http_requests.push(step(probe, Vec::new()));
+                            let probe_step = sql_over_http_requests.len() - 1;
+                            ignored_step_indices.insert(probe_step);
+                            drop_column_probe_step = Some(probe_step);
+                        }
+                        PushedDdl::Other => {}
                     }
                 }
                 match &change.change {
@@ -3262,7 +3271,24 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                     }
                 }
                 if is_alter_add_column {
-                    add_column_step_indices.insert(sql_over_http_requests.len() - 1);
+                    ignored_step_indices.insert(sql_over_http_requests.len() - 1);
+                }
+                if let Some(probe_step) = drop_column_probe_step {
+                    let drop_column = sql_over_http_requests
+                        .last_mut()
+                        .expect("the DROP COLUMN step follows its probe step");
+                    let in_transaction = drop_column
+                        .condition
+                        .take()
+                        .expect("every replayed step has the in-transaction condition");
+                    drop_column.condition = Some(BatchCond::And(BatchCondList {
+                        conds: vec![
+                            BatchCond::Ok {
+                                step: probe_step as u32,
+                            },
+                            in_transaction,
+                        ],
+                    }));
                 }
             }
         }
@@ -3302,7 +3328,7 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
         .into(),
     };
 
-    let _ = sql_execute_http(ctx, replay_hrana_request, &add_column_step_indices).await?;
+    let _ = sql_execute_http(ctx, replay_hrana_request, &ignored_step_indices).await?;
     Ok((rows_changed, last_change_id.unwrap_or(0)))
 }
 
@@ -3994,32 +4020,29 @@ async fn sql_execute_http<IO: SyncEngineIo, Ctx>(
     Ok(results)
 }
 
-fn is_alter_table_add_column(sql: &str) -> bool {
-    let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
-    let Some(Ok(ast)) = parser.next() else {
-        return false;
-    };
-    matches!(
-        ast,
-        turso_core::ast::Cmd::Stmt(turso_core::ast::Stmt::AlterTable(
-            turso_core::ast::AlterTable {
-                body: turso_core::ast::AlterTableBody::AddColumn(_),
-                ..
-            }
-        ))
-    )
+/// How the push replays a captured schema change on the remote.
+enum PushedDdl {
+    /// A CREATE statement, rewritten with `IF NOT EXISTS`.
+    Create { if_not_exists: String },
+    /// `ALTER TABLE ... ADD COLUMN`. The push ignores its error.
+    AddColumn,
+    /// `ALTER TABLE t DROP COLUMN c`. `probe` is a query that fails when the
+    /// table `t` has no column `c`.
+    DropColumn { probe: String },
+    /// Any other statement. The push sends it as it is.
+    Other,
 }
 
-/// Rewrite a CREATE statement with `IF NOT EXISTS` so it can be replayed on a
-/// remote which may already have the object (e.g. another client pushed its
-/// own version of the DDL first). Returns None for non-CREATE statements.
-fn rewrite_create_ddl_as_if_not_exists(sql: &str) -> Option<String> {
+/// Parses a captured schema change one time and returns how the push must
+/// replay it on a remote which may already have the change (e.g. another
+/// client pushed the same DDL first).
+fn parse_pushed_ddl(sql: &str) -> PushedDdl {
     let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
     let Some(Ok(mut ast)) = parser.next() else {
-        return None;
+        return PushedDdl::Other;
     };
     let turso_core::ast::Cmd::Stmt(stmt) = &mut ast else {
-        return None;
+        return PushedDdl::Other;
     };
     match stmt {
         turso_core::ast::Stmt::CreateTable { if_not_exists, .. }
@@ -4028,9 +4051,30 @@ fn rewrite_create_ddl_as_if_not_exists(sql: &str) -> Option<String> {
         | turso_core::ast::Stmt::CreateMaterializedView { if_not_exists, .. }
         | turso_core::ast::Stmt::CreateView { if_not_exists, .. } => {
             *if_not_exists = true;
-            Some(ast.to_string())
+            PushedDdl::Create {
+                if_not_exists: ast.to_string(),
+            }
         }
-        _ => None,
+        turso_core::ast::Stmt::AlterTable(turso_core::ast::AlterTable { name, body }) => {
+            match body {
+                turso_core::ast::AlterTableBody::AddColumn(_) => PushedDdl::AddColumn,
+                turso_core::ast::AlterTableBody::DropColumn(column) => {
+                    // The column is qualified because a double-quoted name that
+                    // matches no column is read as a string literal. The subquery
+                    // hides the rowid, so a column named rowid, oid or _rowid_ is
+                    // found only if the table has it.
+                    let table = quote_ident(name.name.as_str());
+                    PushedDdl::DropColumn {
+                        probe: format!(
+                            "SELECT {table}.{} FROM (SELECT * FROM {table}) AS {table} LIMIT 0",
+                            quote_ident(column.as_str())
+                        ),
+                    }
+                }
+                _ => PushedDdl::Other,
+            }
+        }
+        _ => PushedDdl::Other,
     }
 }
 
@@ -7005,25 +7049,35 @@ mod tests {
     /// remote replay stays idempotent instead of failing with "already exists".
     #[test]
     pub fn test_pushed_create_ddl_is_rewritten_as_if_not_exists() {
-        let rewritten =
-            super::rewrite_create_ddl_as_if_not_exists("CREATE TABLE q (x, y, z)").unwrap();
-        assert!(
-            rewritten.contains("IF NOT EXISTS"),
-            "unexpected rewrite: {rewritten}"
-        );
-        let rewritten =
-            super::rewrite_create_ddl_as_if_not_exists("CREATE INDEX q_x ON q (x)").unwrap();
-        assert!(
-            rewritten.contains("IF NOT EXISTS"),
-            "unexpected rewrite: {rewritten}"
-        );
+        for sql in ["CREATE TABLE q (x, y, z)", "CREATE INDEX q_x ON q (x)"] {
+            let super::PushedDdl::Create { if_not_exists } = super::parse_pushed_ddl(sql) else {
+                panic!("not parsed as CREATE: {sql}");
+            };
+            assert!(
+                if_not_exists.contains("IF NOT EXISTS"),
+                "unexpected rewrite: {if_not_exists}"
+            );
+        }
     }
 
     #[test]
     pub fn test_non_create_ddl_is_not_rewritten() {
-        assert!(super::rewrite_create_ddl_as_if_not_exists("ALTER TABLE q ADD COLUMN w").is_none());
-        assert!(super::rewrite_create_ddl_as_if_not_exists("DROP TABLE q").is_none());
-        assert!(super::rewrite_create_ddl_as_if_not_exists("not valid sql").is_none());
+        assert!(matches!(
+            super::parse_pushed_ddl("ALTER TABLE q ADD COLUMN w"),
+            super::PushedDdl::AddColumn
+        ));
+        assert!(matches!(
+            super::parse_pushed_ddl("ALTER TABLE q DROP COLUMN w"),
+            super::PushedDdl::DropColumn { .. }
+        ));
+        assert!(matches!(
+            super::parse_pushed_ddl("DROP TABLE q"),
+            super::PushedDdl::Other
+        ));
+        assert!(matches!(
+            super::parse_pushed_ddl("not valid sql"),
+            super::PushedDdl::Other
+        ));
     }
 
     #[test]
