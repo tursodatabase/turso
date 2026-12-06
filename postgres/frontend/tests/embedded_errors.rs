@@ -3062,3 +3062,66 @@ fn removal_of_referenced_table_reports_postgres_message_detail_and_hint() {
         Some(r#"Truncate table "zchild" at the same time, or use TRUNCATE ... CASCADE."#)
     );
 }
+
+#[test]
+fn truncate_of_several_tables_rolls_back_and_rechecks_when_prepared() {
+    let (_io, conn) = pg_connection_with_fk();
+    conn.execute("CREATE TABLE p (id INT PRIMARY KEY)").unwrap();
+    conn.execute("CREATE TABLE c (pid INT REFERENCES p(id) ON DELETE CASCADE)")
+        .unwrap();
+    conn.execute("INSERT INTO p VALUES (1)").unwrap();
+    conn.execute("INSERT INTO c VALUES (1)").unwrap();
+
+    let mut stmt = conn.prepare("TRUNCATE p, c").unwrap();
+    conn.execute("CREATE TABLE extra (pid INT REFERENCES p(id) ON DELETE CASCADE)")
+        .unwrap();
+    conn.execute("INSERT INTO extra VALUES (1)").unwrap();
+
+    let e = stmt.run_ignore_rows().unwrap_err();
+    assert_eq!(e.sqlstate, "0A000");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(r#"Table "extra" references "p"."#)
+    );
+    assert_eq!(
+        e.hint.as_deref(),
+        Some(r#"Truncate table "extra" at the same time, or use TRUNCATE ... CASCADE."#)
+    );
+    for table in ["p", "c", "extra"] {
+        let rows = conn
+            .prepare(format!("SELECT count(*) FROM {table}"))
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows[0][0], Value::from_i64(1), "{table} must keep its rows");
+    }
+
+    // Listing all three tables succeeds even with parent first and ON DELETE CASCADE.
+    conn.execute("TRUNCATE p, c, extra").unwrap();
+    for table in ["p", "c", "extra"] {
+        let rows = conn
+            .prepare(format!("SELECT count(*) FROM {table}"))
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows[0][0], Value::from_i64(0), "{table} must be empty");
+    }
+
+    for sql in ["TRUNCATE p CASCADE", "TRUNCATE p, c CASCADE"] {
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "0A000", "{sql}");
+        assert_eq!(
+            e.hint.as_deref(),
+            Some("Remove CASCADE, and list the referencing tables in the same TRUNCATE statement."),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        exec_err(&conn, "TRUNCATE p, c RESTART IDENTITY").sqlstate,
+        "0A000"
+    );
+
+    conn.execute("BEGIN TRANSACTION READ ONLY").unwrap();
+    assert_eq!(exec_err(&conn, "TRUNCATE p, c").sqlstate, "25006");
+    conn.execute("ROLLBACK").unwrap();
+}
