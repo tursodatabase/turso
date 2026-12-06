@@ -4852,6 +4852,19 @@ pub fn op_transaction_inner(
                     }
                 }
 
+                // Make page 1 durable before the first write of this
+                // `Database` object. The step waits for I/O, so it runs before
+                // the transaction state changes: a statement that stops here
+                // holds no transaction state, and its abort only stops the
+                // step. `Pager::begin_write_tx` then finds the step done.
+                if write && mv_store.is_none() && !conn.is_nested_stmt() {
+                    if let IOResult::IO(io) = pager.maybe_sync_page1()? {
+                        state.page1_step_pager = Some(pager.clone());
+                        return Ok(state.suspend_on_io(io));
+                    }
+                    state.page1_step_pager = None;
+                }
+
                 // 1. We try to upgrade current version
                 let current_state = conn.get_tx_state();
                 let (new_transaction_state, updated) = if conn.is_nested_stmt() {
@@ -5168,6 +5181,7 @@ pub fn op_transaction_inner(
                             &begin_w_tx_res,
                             Err(err) if matches!(**err, LimboError::Busy | LimboError::BusySnapshot)
                         ) {
+                            state.upgrading_to_write = false;
                             // We failed to upgrade to write transaction so put the transaction into its original state.
                             // That is, if the transaction had not started, end the read transaction so that next time we
                             // start a new one.
@@ -5201,8 +5215,10 @@ pub fn op_transaction_inner(
                             conn.set_tx_state(TransactionState::PendingUpgrade {
                                 has_read_txn: matches!(current_state, TransactionState::Read),
                             });
+                            state.upgrading_to_write = true;
                             return Ok(state.suspend_on_io(io));
                         }
+                        state.upgrading_to_write = false;
                     }
                 }
 

@@ -1352,10 +1352,13 @@ struct VacuumInPlaceCleanupState {
 /// Phases for the in-place VACUUM state machine.
 enum VacuumInPlacePhase {
     /// Validate preconditions (auto_commit, active statements, readonly, memory,
-    /// MVCC, WAL-backed pager). Then acquire check_point lock
+    /// MVCC, WAL-backed pager).
     Preflight,
+    /// Make page 1 of the source database file durable with
+    /// `Pager::maybe_sync_page1`. Then acquire check_point lock.
+    SyncSourcePage1,
     /// Acquire exclusive source access on the source WAL via
-    /// `begin_vacuum_blocking_tx`: checkpoint_lock is already held from Preflight;
+    /// `begin_vacuum_blocking_tx`: checkpoint_lock is already held from SyncSourcePage1;
     /// this acquires the exclusive VACUUM lock and installs the source snapshot.
     BeginSourceTx,
     /// Read source database header metadata for the target-build config.
@@ -1839,9 +1842,12 @@ fn vacuum_in_place_step(
                 }
                 reject_unsupported_vacuum_auto_vacuum_mode(source_pager.get_auto_vacuum_mode())?;
                 // 6. Reject non-WAL pagers.
-                let wal = source_pager.wal.as_ref().ok_or_else(|| {
-                    LimboError::InternalError("VACUUM requires a WAL-mode database".to_string())
-                })?;
+                if source_pager.wal.is_none() {
+                    return Err(LimboError::InternalError(
+                        "VACUUM requires a WAL-mode database".to_string(),
+                    )
+                    .into());
+                }
                 // 7. In MVCC mode, hold the existing MVCC stop-the-world
                 // gate for the full VACUUM. Callers are expected to run MVCC
                 // checkpoint before VACUUM; this gate only enforces that no
@@ -1885,10 +1891,25 @@ fn vacuum_in_place_step(
                     );
                     cleanup_state.mvcc_guard = Some(mvcc_guard);
                 }
+                *phase = VacuumInPlacePhase::SyncSourcePage1;
+                continue;
+            }
+
+            VacuumInPlacePhase::SyncSourcePage1 => {
+                // VACUUM commits to the source WAL, so page 1 must be durable
+                // first. The step takes the checkpoint lock itself, so it runs
+                // before VACUUM takes that lock.
+                if let IOResult::IO(io) = source_pager.maybe_sync_page1()? {
+                    return Ok(IOResult::IO(io));
+                }
                 // 9. Acquire the checkpoint serialization lock early. This
                 // ensures a post-commit TRUNCATE checkpoint won't fail due
                 // to a concurrent checkpointer. If the lock is unavailable
                 // we fail fast before doing any expensive work.
+                let wal = source_pager
+                    .wal
+                    .as_ref()
+                    .expect("Preflight rejects a pager without a WAL");
                 wal.try_begin_vacuum_checkpoint_lock()?;
                 cleanup_state.checkpoint_cleanup = CheckpointLockCleanup::ReleaseRaw;
                 *phase = VacuumInPlacePhase::BeginSourceTx;
@@ -1898,7 +1919,7 @@ fn vacuum_in_place_step(
             VacuumInPlacePhase::BeginSourceTx => {
                 // Acquire exclusive WAL access in one shot:
                 // vacuum lock + WAL write lock + connection snapshot.
-                // Checkpoint lock was already acquired in Preflight.
+                // Checkpoint lock was already acquired in SyncSourcePage1.
                 match source_pager.begin_vacuum_blocking_tx()? {
                     crate::IOResult::Done(()) => {
                         connection.auto_commit.store(false, Ordering::SeqCst);
@@ -2443,6 +2464,14 @@ fn vacuum_in_place_cleanup(
 ) -> Result<()> {
     if let VacuumInPlacePhase::TargetBuild { context, .. } = &mut phase {
         context.cleanup_after_error()?;
+    }
+    if matches!(phase, VacuumInPlacePhase::SyncSourcePage1) {
+        // A VACUUM that stops during the page 1 step must not keep the
+        // checkpoint lock.
+        connection
+            .get_pager_from_database_index(&db)
+            .expect("VACUUM cleanup requires source pager")
+            .abandon_page1_step();
     }
 
     match cleanup_state.checkpoint_cleanup {

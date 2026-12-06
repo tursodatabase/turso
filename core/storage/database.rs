@@ -81,6 +81,14 @@ impl IOContext {
         matches!(self.page_transform, PageTransform::Codec(_))
     }
 
+    /// An I/O context that reads and writes the bytes of a page as they are
+    /// in the file. It does not decrypt, encrypt or check them.
+    pub(crate) fn without_transform() -> Self {
+        Self {
+            page_transform: PageTransform::None,
+        }
+    }
+
     pub fn reset_checksum(&mut self) {
         if matches!(self.page_transform, PageTransform::Checksum(_)) {
             self.page_transform = PageTransform::None;

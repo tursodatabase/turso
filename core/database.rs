@@ -2441,16 +2441,17 @@ impl Database {
                     };
 
                     // A WAL never belongs to a database file with zero pages:
-                    // `Pager::allocate_page1` fsyncs page 1 to the main file
-                    // before any commit can fsync WAL frames, so no crash of
-                    // ours leaves frames next to an empty database file. When
-                    // that pair shows up anyway, the database file was deleted
-                    // (a common way to reset a database is to remove the `.db`
-                    // and forget the `-wal`) or the image predates the page-1
-                    // fsync. Either way the frames describe a database that no
-                    // longer exists: replaying them would splice a dead
-                    // database's pages into this one as soon as it grows past
-                    // zero pages.
+                    // `Pager::allocate_page1` and `Pager::maybe_sync_page1`
+                    // fsync page 1 to the main file before a commit fsyncs WAL
+                    // frames, or the writer found commits in the WAL. So no
+                    // crash of ours leaves frames next to an empty database
+                    // file. When that pair shows up anyway, the database file
+                    // was deleted (a common way to reset a database is to
+                    // remove the `.db` and forget the `-wal`) or the image
+                    // predates the page-1 fsync. Either way the frames
+                    // describe a database that no longer exists: replaying
+                    // them would splice a dead database's pages into this one
+                    // as soon as it grows past zero pages.
                     //
                     // Throw the orphan WAL away and open the database empty,
                     // which is what SQLite does — `pagerOpenWalIfPresent()`

@@ -55,7 +55,9 @@ use super::sqlite3_ondisk::{
 };
 use super::sqlite3_ondisk::{read_varint, read_varint_len, split_varint};
 use super::wal::{CheckpointMode, WalAutoActions};
-use crate::storage::encryption::{CipherMode, EncryptionContext, EncryptionKey, SQLITE_HEADER};
+use crate::storage::encryption::{
+    CipherMode, EncryptionContext, EncryptionKey, SQLITE_HEADER, TURSO_HEADER_PREFIX,
+};
 
 /// SQLite's default maximum page count
 const DEFAULT_MAX_PAGE_COUNT: u32 = 0xfffffffe;
@@ -1286,6 +1288,8 @@ struct CheckpointState {
     mode: Option<CheckpointMode>,
     /// The checkpoint state machine should acquire the lock or use the one by caller
     lock_source: CheckpointLockSource,
+    /// The fsync of the database file that this checkpoint sent.
+    db_sync: Option<Completion>,
 }
 
 #[derive(Clone, Debug)]
@@ -1597,6 +1601,15 @@ impl Savepoint {
 pub struct SharedPagerState {
     init_lock: Mutex<()>,
     init_page_1: ArcSwapOption<Page>,
+    /// Whether a pager of this `Database` object wrote page 1 to the database
+    /// file and fsynced it, in [`Pager::allocate_page1`] or
+    /// [`Pager::maybe_sync_page1`].
+    page1_synced: AtomicBool,
+    /// Whether the fsync of the database file by a RESTART or TRUNCATE
+    /// checkpoint did not succeed. Only [`Pager::maybe_sync_page1`] reads it,
+    /// so it does not stop a write after that step. See
+    /// [`Pager::cleanup_after_checkpoint_failure`].
+    checkpoint_db_sync_failed: AtomicBool,
     // Encryption
     encryption_cipher: CipherMode,
     /// Encrypted sample for checking keys before the first write and on cached opens.
@@ -1640,6 +1653,8 @@ impl SharedPagerState {
         Ok(Self {
             init_lock: Mutex::new(()),
             init_page_1: ArcSwapOption::new(init_page_1),
+            page1_synced: AtomicBool::new(false),
+            checkpoint_db_sync_failed: AtomicBool::new(false),
             encryption_cipher: cipher,
             encryption_verifier,
             page_size: AtomicU32::new(page_size),
@@ -1752,6 +1767,8 @@ pub struct Pager {
     allocate_page_state: RwLock<AllocatePageState>,
     /// The state of the current allocate page1 operation.
     allocate_page1_state: RwLock<AllocatePage1State>,
+    /// The state of the current [`Pager::maybe_sync_page1`] operation.
+    sync_page1_state: RwLock<SyncPage1State>,
     /// Cache reserved_space at Pager init and reuse for subsequent
     /// `usable_space` calls. TODO: Invalidate reserved_space when we add the functionality
     /// to change it.
@@ -1938,13 +1955,47 @@ enum AllocatePage1State {
     Start,
     Writing {
         page: PageRef,
+        write: Completion,
     },
     /// Fsyncing the freshly written page 1 to the main database file, so a
     /// WAL can never exist next to an empty (0-byte on disk) database file.
     Syncing {
         page: PageRef,
+        sync: Completion,
     },
     Done,
+}
+
+/// The steps of [`Pager::maybe_sync_page1`]. `Reading`, `Writing` and
+/// `Syncing` hold the checkpoint lock and the completion of their I/O.
+enum SyncPage1State {
+    Start,
+    /// The step found the checkpoint lock taken and the WAL with commits, so
+    /// the current read transaction goes on without it.
+    /// [`Pager::abandon_page1_step`] ends the skip.
+    Skipped,
+    Reading {
+        lock: Arc<CheckpointLockGuard>,
+        read: Completion,
+        buf: Arc<Buffer>,
+    },
+    Writing {
+        lock: Arc<CheckpointLockGuard>,
+        write: Completion,
+    },
+    Syncing {
+        lock: Arc<CheckpointLockGuard>,
+        sync: Completion,
+    },
+}
+
+/// Holds the checkpoint lock of a WAL, and releases it when dropped.
+struct CheckpointLockGuard(Arc<dyn Wal>);
+
+impl Drop for CheckpointLockGuard {
+    fn drop(&mut self) {
+        self.0.unlock_checkpoint();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2069,6 +2120,7 @@ impl Pager {
             buffer_pool,
             auto_vacuum_mode: AtomicU8::new(AutoVacuumMode::None.into()),
             allocate_page1_state,
+            sync_page1_state: RwLock::new(SyncPage1State::Start),
             reserved_space: AtomicU16::new(RESERVED_SPACE_NOT_SET),
             schema_cookie: AtomicU64::new(Self::SCHEMA_COOKIE_NOT_SET),
             free_page_state: RwLock::new(FreePageState::Start),
@@ -3499,10 +3551,15 @@ impl Pager {
     /// `try_restart_log_before_write`. Callers managing WAL state externally
     /// (sync engine) must not pass `Restart` because rotating the WAL header
     /// behind their back invalidates watermarks they have already published.
+    ///
+    /// Before it takes the WAL write lock, this can make page 1 durable with
+    /// [`Pager::maybe_sync_page1`]. That step does I/O on the database file and
+    /// can return `Busy`.
     pub fn begin_write_tx(&self, allowed_auto_actions: WalAutoActions) -> IOResultOr<()> {
         // TODO(Diego): The only possibly allocate page1 here is because OpenEphemeral needs a write transaction
         // we should have a unique API to begin transactions, something like sqlite3BtreeBeginTrans
         return_if_io!(self.maybe_allocate_page1());
+        return_if_io!(self.maybe_sync_page1());
         let Some(wal) = self.wal.as_ref() else {
             return Ok(IOResult::Done(()));
         };
@@ -3511,6 +3568,181 @@ impl Pager {
         // the positions belong to the current WAL generation.
         self.materialize_savepoint_wal_positions();
         Ok(IOResult::Done(()))
+    }
+
+    /// Writes page 1 to the database file again, with the bytes that the file
+    /// has now, and fsyncs the file. It runs before the first write
+    /// transaction or in-place VACUUM of each `Database` object, until it
+    /// succeeds once. It does not run if [`Pager::allocate_page1`] of the same
+    /// `Database` object wrote and fsynced page 1. A write that finds the
+    /// checkpoint lock taken can leave the step to a later write.
+    ///
+    /// Page 1 can be in the OS page cache but not on the disk: an earlier
+    /// process can stop before its fsync of page 1, or that fsync can fail.
+    /// After a power loss, the database file then has no pages, and the open
+    /// deletes the WAL with all its commits. An fsync alone does not fix this,
+    /// because after a failed fsync Linux marks the pages clean and the next
+    /// fsync does not write them. The new write makes page 1 dirty again.
+    ///
+    /// The step reads and writes the bytes of page 1 as they are in the file,
+    /// without decryption or checksums. If page 1 is already on the disk, the
+    /// write does not change its bytes, so a power loss during the write
+    /// cannot damage it. A new encryption of the page would give different
+    /// bytes.
+    ///
+    /// The step fsyncs also when `PRAGMA synchronous` is OFF, as
+    /// `allocate_page1` does, because a later write can skip the step when the
+    /// WAL has commits.
+    #[instrument(skip_all, level = Level::DEBUG)]
+    pub(crate) fn maybe_sync_page1(&self) -> IOResultOr<()> {
+        let Some(wal) = self.wal.as_ref() else {
+            return Ok(IOResult::Done(()));
+        };
+        // Before page 1 exists, `allocate_page1` writes and fsyncs it.
+        if self.ephemeral.load(Ordering::Relaxed)
+            || !self.db_initialized()
+            || self.shared.page1_synced.load(Ordering::Acquire)
+        {
+            return Ok(IOResult::Done(()));
+        }
+        let mut state = self.sync_page1_state.write();
+        let failed = match &*state {
+            SyncPage1State::Start => false,
+            SyncPage1State::Skipped => return Ok(IOResult::Done(())),
+            SyncPage1State::Reading { read: c, .. }
+            | SyncPage1State::Writing { write: c, .. }
+            | SyncPage1State::Syncing { sync: c, .. } => {
+                if !c.finished() {
+                    io_yield_one!(c.clone());
+                }
+                c.failed()
+            }
+        };
+        if failed {
+            // The caller got the error. This call starts again.
+            *state = SyncPage1State::Start;
+        }
+        match std::mem::replace(&mut *state, SyncPage1State::Start) {
+            SyncPage1State::Skipped => unreachable!("a skipped step returns above"),
+            SyncPage1State::Start => {
+                if self
+                    .shared
+                    .checkpoint_db_sync_failed
+                    .load(Ordering::Acquire)
+                {
+                    return Err(LimboError::InternalError(
+                        "a checkpoint did not fsync the database file: \
+                         open the database again before you write"
+                            .to_string(),
+                    )
+                    .into());
+                }
+                // A checkpoint can copy a newer page 1 from the WAL to the
+                // database file. Without the lock, our write of the old
+                // page 1 can come after it.
+                match wal.try_lock_checkpoint() {
+                    Ok(()) => {}
+                    // A checkpoint, VACUUM or the step of another write
+                    // holds the lock. If the WAL has commits, page 1 is
+                    // durable: a writer commits only after it made page 1
+                    // durable, or after it found commits in the WAL. So this
+                    // write does not wait for the lock. A later write runs
+                    // the step, because older versions of Turso can commit
+                    // when page 1 is not durable.
+                    Err(LimboError::Busy) if wal.get_max_frame_in_wal() > 0 => {
+                        *state = SyncPage1State::Skipped;
+                        return Ok(IOResult::Done(()));
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+                let lock = Arc::new(CheckpointLockGuard(wal.clone()));
+                if self.shared.page1_synced.load(Ordering::Acquire) {
+                    return Ok(IOResult::Done(()));
+                }
+                let buf = Arc::new(self.buffer_pool.get_page());
+                let page_size = buf.len();
+                let read = Completion::new_read(buf.clone(), move |res| {
+                    let bytes_read = res.ok()?.1;
+                    // The database file can be shorter than one page, for
+                    // example when something cut it short. Then the step
+                    // fails, and does not write back bytes that the file
+                    // does not have.
+                    (bytes_read as usize != page_size).then_some(CompletionError::ShortRead {
+                        page_idx: 1,
+                        expected: page_size,
+                        actual: bytes_read as usize,
+                    })
+                });
+                let read = self
+                    .db_file
+                    .read_page(1, &IOContext::without_transform(), read)?;
+                *state = SyncPage1State::Reading {
+                    lock,
+                    read: read.clone(),
+                    buf,
+                };
+                io_yield_one!(read);
+            }
+            SyncPage1State::Reading { lock, buf, .. } => {
+                // After a failed fsync, the OS can drop page 1 from its
+                // cache. Then the read gets the bytes on the disk, for
+                // example zeros. Writing them back would not make page 1
+                // durable, so the step fails instead. An external codec
+                // can change every byte of the page, but a page of zeros
+                // is never valid.
+                let bytes = buf.as_slice();
+                let valid = if self.io_ctx.read().has_external_page_codec() {
+                    bytes.iter().any(|&byte| byte != 0)
+                } else {
+                    bytes.starts_with(SQLITE_HEADER) || bytes.starts_with(TURSO_HEADER_PREFIX)
+                };
+                if !valid {
+                    return Err(LimboError::Corrupt(
+                        "page 1 in the database file is not valid".to_string(),
+                    )
+                    .into());
+                }
+                // If the step stops while the write is in flight, the write
+                // keeps the lock until it lands. Otherwise a checkpoint could
+                // copy a newer page 1, and then the old bytes would land.
+                let in_flight = Mutex::new(Some(lock.clone()));
+                let write = Completion::new_write(move |_| {
+                    in_flight.lock().take();
+                });
+                let write =
+                    self.db_file
+                        .write_page(1, buf, &IOContext::without_transform(), write)?;
+                *state = SyncPage1State::Writing {
+                    lock,
+                    write: write.clone(),
+                };
+                io_yield_one!(write);
+            }
+            SyncPage1State::Writing { lock, .. } => {
+                let sync = sqlite3_ondisk::begin_sync(
+                    self.db_file.as_ref(),
+                    self.syncing.clone(),
+                    self.get_sync_type(),
+                )?;
+                *state = SyncPage1State::Syncing {
+                    lock,
+                    sync: sync.clone(),
+                };
+                io_yield_one!(sync);
+            }
+            SyncPage1State::Syncing { lock, .. } => {
+                self.shared.page1_synced.store(true, Ordering::Release);
+                drop(lock);
+                Ok(IOResult::Done(()))
+            }
+        }
+    }
+
+    /// Stops an unfinished [`Pager::maybe_sync_page1`], or ends a skip of it.
+    /// The state drops its hold on the checkpoint lock. A write of page 1
+    /// that is still in flight keeps the lock until it lands.
+    pub(crate) fn abandon_page1_step(&self) {
+        *self.sync_page1_state.write() = SyncPage1State::Start;
     }
 
     /// Fill in the WAL position of savepoints opened before this write
@@ -3699,6 +3931,11 @@ impl Pager {
         let Some(wal) = self.wal.as_ref() else {
             return;
         };
+        // The page 1 step of a write runs inside the read transaction, except
+        // in VACUUM and in the `Transaction` instruction, which stop it
+        // themselves. So a step that is not done when the read transaction
+        // ends is abandoned, and a skip of the step ends here.
+        self.abandon_page1_step();
         wal.end_read_tx();
     }
 
@@ -5183,6 +5420,7 @@ impl Pager {
         state.result = None;
         state.mode = None;
         state.lock_source = CheckpointLockSource::Acquire;
+        state.db_sync = None;
     }
 
     /// Clean up after a auto-checkpoint failure.
@@ -5192,6 +5430,28 @@ impl Pager {
     }
 
     pub fn cleanup_after_checkpoint_failure(&self) {
+        {
+            // A RESTART or TRUNCATE checkpoint restarts the WAL before it
+            // fsyncs the database file. If that fsync did not succeed, the old
+            // WAL frames are the only durable copy of the pages that it
+            // copied, and the file can have a page 1 that points to pages that
+            // are not on the disk. Then `maybe_sync_page1` must not make that
+            // page 1 durable. A statement reset waits for the fsync before it
+            // gets here, so a stopped checkpoint whose fsync succeeded does
+            // not set the flag.
+            let state = self.checkpoint_state.read();
+            if matches!(state.phase, CheckpointPhase::SyncDbFile { .. })
+                && matches!(
+                    state.mode,
+                    Some(CheckpointMode::Restart | CheckpointMode::Truncate { .. })
+                )
+                && state.db_sync.as_ref().is_some_and(|sync| !sync.succeeded())
+            {
+                self.shared
+                    .checkpoint_db_sync_failed
+                    .store(true, Ordering::Release);
+            }
+        }
         self.reset_checkpoint_state();
         if let Some(wal) = self.wal.as_ref() {
             wal.abort_checkpoint();
@@ -5438,12 +5698,15 @@ impl Pager {
                         self.syncing.clone(),
                         self.get_sync_type(),
                     )?;
-                    self.checkpoint_state
-                        .write()
-                        .result
-                        .as_mut()
-                        .expect("result should be set")
-                        .db_sync_sent = true;
+                    {
+                        let mut state = self.checkpoint_state.write();
+                        state
+                            .result
+                            .as_mut()
+                            .expect("result should be set")
+                            .db_sync_sent = true;
+                        state.db_sync = Some(c.clone());
+                    }
                     io_yield_one!(c);
                 }
                 CheckpointPhase::ReadDbIdentity {
@@ -5975,15 +6238,22 @@ impl Pager {
                     page1.pin();
                     return self.finish_allocate_page1(page1);
                 }
-                let c = begin_write_btree_page(self, &page1, None)?;
-
                 // Pin page1 to prevent eviction while stored in state machine
                 page1.pin();
-                *self.allocate_page1_state.write() = AllocatePage1State::Writing { page: page1 };
-                io_yield_one!(c);
+                self.write_new_page1(page1)
             }
-            AllocatePage1State::Writing { page } => {
+            AllocatePage1State::Writing { page, write } => {
                 turso_assert!(page.is_loaded(), "page should be loaded");
+                // The fsync must come after the write, or it does not make
+                // page 1 durable.
+                if !write.finished() {
+                    io_yield_one!(write);
+                }
+                if write.failed() {
+                    // The caller got the error. The database file has no
+                    // page 1, so this retry writes it again.
+                    return self.write_new_page1(page);
+                }
                 tracing::trace!("allocate_page1(Writing done)");
                 if self.wal.is_some() {
                     // Fsync page 1 to the main database file before any commit
@@ -6000,17 +6270,40 @@ impl Pager {
                         self.syncing.clone(),
                         self.get_sync_type(),
                     )?;
-                    *self.allocate_page1_state.write() = AllocatePage1State::Syncing { page };
+                    *self.allocate_page1_state.write() = AllocatePage1State::Syncing {
+                        page,
+                        sync: c.clone(),
+                    };
                     io_yield_one!(c);
                 }
                 self.finish_allocate_page1(page)
             }
-            AllocatePage1State::Syncing { page } => {
+            AllocatePage1State::Syncing { page, sync } => {
+                if !sync.finished() {
+                    io_yield_one!(sync);
+                }
                 tracing::trace!("allocate_page1(Syncing done)");
+                // A retry after a failed fsync also gets here. Then the flag
+                // stays false, and `maybe_sync_page1` writes page 1 again
+                // with the bytes that the file has.
+                if sync.succeeded() {
+                    self.shared.page1_synced.store(true, Ordering::Release);
+                }
                 self.finish_allocate_page1(page)
             }
             AllocatePage1State::Done => unreachable!("cannot try to allocate page 1 again"),
         }
+    }
+
+    /// Writes page 1 of a new database to the database file. The first try of
+    /// [Pager::allocate_page1] and each retry after a failed write run this.
+    fn write_new_page1(&self, page: PageRef) -> IOResultOr<PageRef> {
+        let write = begin_write_btree_page(self, &page, None)?;
+        *self.allocate_page1_state.write() = AllocatePage1State::Writing {
+            page,
+            write: write.clone(),
+        };
+        io_yield_one!(write);
     }
 
     /// Final step of [Pager::allocate_page1]: page 1 is written (and, for
@@ -6408,6 +6701,7 @@ impl Pager {
         self.syncing.store(false, Ordering::SeqCst);
         self.commit_info.write().reset();
         *self.allocate_page_state.write() = AllocatePageState::Start;
+        self.abandon_page1_step();
         *self.free_page_state.write() = FreePageState::Start;
         *self.spill_state.write() = SpillState::Idle;
         #[cfg(feature = "autovacuum")]
