@@ -15751,9 +15751,9 @@ pub fn op_read_cookie(
                 Cookie::UserVersion => header.user_version.get().into(),
                 Cookie::SchemaVersion => header.schema_cookie.get().into(),
                 Cookie::LargestRootPageNumber => header.vacuum_mode_largest_root_page.get().into(),
+                Cookie::IncrementalVacuum => header.incremental_vacuum_enabled.get().into(),
                 Cookie::PageSize => header.page_size.get().into(),
                 Cookie::FreePageCount => header.freelist_pages.get().into(),
-                cookie => todo!("{cookie:?} is not yet implement for ReadCookie"),
             },
         ) {
             Err(_) => 0.into(),
@@ -16695,6 +16695,9 @@ pub enum OpIntegrityCheckState {
         current_root_idx: usize,
         current_dropped_idx: usize,
         state: IntegrityCheckState,
+        /// Whether pages that no b-tree uses are expected, because page 1
+        /// records an auto-vacuum mode and pointer-map pages are not walked.
+        skip_page_never_used: bool,
     },
 }
 
@@ -16727,16 +16730,22 @@ pub fn op_integrity_check(
         .filter(|mv_store| !mv_store.uses_passive_checkpoint());
     match state.active_op_state.integrity_check() {
         OpIntegrityCheckState::Start => {
-            let (freelist_trunk_page, db_size) = return_if_io!(
+            let (freelist_trunk_page, db_size, auto_vacuum_mode) = return_if_io!(
                 state,
                 with_header(
                     &target_pager,
                     physical_header_store,
                     connection,
                     *db,
-                    |header| (header.freelist_trunk_page.get(), header.database_size.get())
+                    |header| (
+                        header.freelist_trunk_page.get(),
+                        header.database_size.get(),
+                        crate::storage::pager::AutoVacuumMode::from_header(header),
+                    )
                 )
             );
+            let skip_page_never_used = cfg!(feature = "autovacuum")
+                && auto_vacuum_mode != crate::storage::pager::AutoVacuumMode::None;
             let mut errors: crate::alloc::Vec<_> = crate::alloc::vec![];
             let mut integrity_check_state = IntegrityCheckState::new(db_size as usize);
             let mut current_root_idx = 0;
@@ -16769,6 +16778,7 @@ pub fn op_integrity_check(
                     state: integrity_check_state,
                     current_root_idx,
                     current_dropped_idx: 0,
+                    skip_page_never_used,
                 };
         }
         OpIntegrityCheckState::CheckingBTreeStructure {
@@ -16776,6 +16786,7 @@ pub fn op_integrity_check(
             current_root_idx,
             current_dropped_idx,
             state: integrity_check_state,
+            skip_page_never_used,
         } => {
             return_if_io!(
                 state,
@@ -16836,15 +16847,7 @@ pub fn op_integrity_check(
                 )?;
             }
 
-            #[cfg(feature = "autovacuum")]
-            let skip_page_never_used = !matches!(
-                target_pager.get_auto_vacuum_mode(),
-                crate::storage::pager::AutoVacuumMode::None
-            );
-            #[cfg(not(feature = "autovacuum"))]
-            let skip_page_never_used = false;
-
-            if !skip_page_never_used {
+            if !*skip_page_never_used {
                 for page_number in 2..=integrity_check_state.db_size {
                     if !integrity_check_state
                         .page_reference
@@ -19888,8 +19891,6 @@ fn op_vacuum_into_inner(
                     "page_size",
                 )?;
                 let source_pager = connection.get_pager_from_database_index(&source_db_id)?;
-                let source_auto_vacuum_mode = source_pager.get_auto_vacuum_mode();
-                reject_unsupported_vacuum_auto_vacuum_mode(source_auto_vacuum_mode)?;
                 let header_meta = if let Some(mv_store) = connection.mv_store_for_db(source_db_id) {
                     let tx_id = connection.get_mv_tx_id_for_db(source_db_id);
                     mv_store.with_header(VacuumDbHeaderMeta::from_source_header, tx_id.as_ref())?
@@ -19898,6 +19899,7 @@ fn op_vacuum_into_inner(
                         source_pager.with_header(VacuumDbHeaderMeta::from_source_header)
                     })?
                 };
+                reject_unsupported_vacuum_auto_vacuum_mode(header_meta.auto_vacuum_mode)?;
 
                 let reserved_space: u8 = if !is_attached_db(source_db_id) {
                     // For main or temp db prefer cached value to avoid blocking I/O
@@ -19994,7 +19996,6 @@ fn op_vacuum_into_inner(
                     header_meta,
                     source_custom_types,
                     target_mvcc_enabled: source_db.mvcc_enabled(),
-                    target_auto_vacuum_mode: source_auto_vacuum_mode,
                     copy_mvcc_metadata_table: false,
                 };
 

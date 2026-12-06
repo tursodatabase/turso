@@ -1606,23 +1606,40 @@ fn query_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::AutoVacuum => {
-            let pager = connection.get_pager_from_database_index(&database_id)?;
-            let auto_vacuum_mode = pager.get_auto_vacuum_mode();
-            let auto_vacuum_mode_i64: i64 = match auto_vacuum_mode {
-                AutoVacuumMode::None => 0,
-                AutoVacuumMode::Full => 1,
-                AutoVacuumMode::Incremental => 2,
-            };
-            let register = program.alloc_register();
-            program.emit_insn(Insn::Int64 {
-                _p1: 0,
-                out_reg: register,
-                _p3: 0,
-                value: auto_vacuum_mode_i64,
+            // Another connection can set the mode of an empty database after
+            // this one opened it, so read it from page 1 when the statement
+            // runs, as in AutoVacuumMode::from_header: 0 for NONE, 1 for
+            // FULL, 2 for INCREMENTAL.
+            let largest_root_page = program.alloc_register();
+            let incremental_vacuum = program.alloc_register();
+            program.emit_insn(Insn::ReadCookie {
+                db: database_id,
+                dest: largest_root_page,
+                cookie: Cookie::LargestRootPageNumber,
             });
+            program.emit_insn(Insn::ReadCookie {
+                db: database_id,
+                dest: incremental_vacuum,
+                cookie: Cookie::IncrementalVacuum,
+            });
+            let done = program.allocate_label();
+            program.emit_int(0, register);
+            program.emit_insn(Insn::IfNot {
+                reg: largest_root_page,
+                target_pc: done,
+                jump_if_null: false,
+            });
+            program.emit_int(1, register);
+            program.emit_insn(Insn::IfNot {
+                reg: incremental_vacuum,
+                target_pc: done,
+                jump_if_null: false,
+            });
+            program.emit_int(2, register);
+            program.preassign_label_to_next_insn(done);
             program.emit_result_row(register, 1);
             program.add_pragma_result_column(pragma.to_string());
-            Ok(TransactionMode::None)
+            Ok(TransactionMode::Read)
         }
         PragmaName::IntegrityCheck => {
             let max_errors = parse_max_errors_from_value(&value);

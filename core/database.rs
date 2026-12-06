@@ -39,7 +39,7 @@ use crate::{
         journal_mode,
         page_cache::PageCache,
         page_transform::PageTransform,
-        pager::{self, AutoVacuumMode, HeaderRef, HeaderRefMut, SharedPagerState},
+        pager::{self, HeaderRef, HeaderRefMut, SharedPagerState},
         sqlite3_ondisk::{DatabaseHeader, PageSize, RawVersion, TextEncoding, Version},
     },
     sync::{
@@ -475,12 +475,12 @@ pub(crate) enum DbHeaderReadState {
 
 /// Resumable pager initialization for opens, connections, and attachments.
 /// Reads the page layout and authenticates encryption before building the pager.
-/// A read transaction then protects the page-1 read used to determine the
-/// autovacuum mode. Each I/O read can yield without blocking.
+/// A read transaction then protects the page-1 read that checks the decoded
+/// header. Each I/O read can yield without blocking.
 pub(crate) enum InitState {
     /// Verifies credentials and reads page 1 on cold opens to authenticate its layout.
     AuthenticateHeader(HeaderAuthenticationState),
-    /// Pager built and read-tx open; reading page 1 for the autovacuum mode.
+    /// Pager built and read-tx open; reading page 1 to check the decoded header.
     ReadPage1 { pager: Box<Pager> },
 }
 
@@ -2007,7 +2007,7 @@ impl Database {
     /// Necessary Pager initialization, so that we are prepared to read from
     /// Page 1. For encrypted databases, the encryption key must be provided to
     /// properly decrypt page 1. Non-blocking: drives header authentication
-    /// and the page-1 autovacuum read through their IO.
+    /// and the page-1 read through their IO.
     pub(crate) fn _init_nonblock(
         &self,
         st: &mut InitState,
@@ -2050,11 +2050,11 @@ impl Database {
                     };
                 }
                 InitState::ReadPage1 { pager } => {
-                    // Read page 1 within the read transaction to determine the
-                    // autovacuum mode. The read tx stays open across an IO
+                    // Read page 1 within the read transaction to check the
+                    // decoded header. The read tx stays open across an IO
                     // yield here (re-entry resumes the read); we only end it
                     // once the read completes or errors.
-                    let mode = match HeaderRef::from_pager(pager) {
+                    match HeaderRef::from_pager(pager) {
                         Ok(IOResult::Done(header_ref)) => {
                             let header = header_ref.borrow();
                             let validate_codec_header = || -> Result<()> {
@@ -2099,15 +2099,6 @@ impl Database {
                                 pager.end_read_tx();
                                 return Err(err.into());
                             }
-                            if header.vacuum_mode_largest_root_page.get() > 0 {
-                                if header.incremental_vacuum_enabled.get() > 0 {
-                                    AutoVacuumMode::Incremental
-                                } else {
-                                    AutoVacuumMode::Full
-                                }
-                            } else {
-                                AutoVacuumMode::None
-                            }
                         }
                         Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
                         Err(err) => {
@@ -2117,7 +2108,6 @@ impl Database {
                     };
 
                     pager.end_read_tx();
-                    pager.set_auto_vacuum_mode(mode);
 
                     let InitState::ReadPage1 { pager, .. } = std::mem::take(st) else {
                         unreachable!("state is ReadPage1");
