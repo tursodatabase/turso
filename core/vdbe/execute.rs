@@ -17755,6 +17755,16 @@ pub fn op_alter_column(
                     if domain_not_null {
                         btree.columns_mut()[*column_index].set_notnull(true);
                     }
+
+                    // The REFERENCES of the new definition replace those of the
+                    // old one, as in the stored SQL. The loop below then renames
+                    // a parent column that the new clauses name, as the stored
+                    // SQL does.
+                    btree.replace_column_foreign_keys(
+                        &new_name,
+                        &definition.constraints,
+                        conn.dialect().supports_namespaces(),
+                    )?;
                 }
 
                 // Update this table's OWN foreign keys: if self-referencing, rename the
