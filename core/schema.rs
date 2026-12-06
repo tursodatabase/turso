@@ -437,7 +437,7 @@ impl ResolvedType {
 
 #[derive(Debug, Clone)]
 pub struct TypeDef {
-    pub name: String,
+    pub(crate) name: String,
     pub(crate) key: type_key::TypeKey,
     pub is_builtin: bool,
     pub not_null: bool,
@@ -492,6 +492,11 @@ pub struct TypeDef {
 }
 
 impl TypeDef {
+    /// The text that the schema stores the type under: its key.
+    pub fn stored_name(&self) -> &str {
+        &self.name
+    }
+
     pub fn key(&self) -> &type_key::TypeKey {
         &self.key
     }

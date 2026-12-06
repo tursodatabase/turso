@@ -1220,7 +1220,7 @@ fn registered_type_to_declare(
         ExprType::Custom { type_def, .. }
             if type_def.is_builtin && !type_def.is_domain && !type_def.changes_stored_value() =>
         {
-            Some(type_def.name.clone())
+            Some(type_def.stored_name().to_string())
         }
         _ => None,
     }
@@ -3062,7 +3062,7 @@ pub fn translate_create_type(
                 if let Some(holder) = holder {
                     bail_parse_error!(
                         "enum identity {identity} is already the identity of type {}",
-                        holder.name
+                        holder.stored_name()
                     );
                 }
             }
@@ -3460,7 +3460,7 @@ pub fn translate_alter_type(
         catalog.emit_enum_labels(
             program,
             &cmd_context,
-            &type_def.name,
+            type_def.stored_name(),
             EnumLabelChange::Add {
                 label: &altered.values[at].label,
                 position: at,
@@ -3472,14 +3472,14 @@ pub fn translate_alter_type(
         catalog.emit_enum_labels(
             program,
             &cmd_context,
-            &type_def.name,
+            type_def.stored_name(),
             EnumLabelChange::Rename { from, to },
         )?
     } else {
         Vec::new()
     };
     let pieces = enum_type_sql(
-        &crate::util::dequote(&type_def.name),
+        &crate::util::dequote(type_def.stored_name()),
         altered.values.iter().enumerate().map(|(position, value)| {
             let id = if altered.provided_at == Some(position) {
                 EnumLabelId::Provided(0)
@@ -3642,14 +3642,14 @@ fn find_enum_label_dependent(
         .filter(|type_def| type_def.is_domain)
         .filter(|type_def| {
             schema
-                .resolve_type_unchecked(&type_def.name)
+                .resolve_type_unchecked(type_def.stored_name())
                 .ok()
                 .flatten()
                 .is_some_and(|resolved| {
                     resolved
                         .chain
                         .iter()
-                        .any(|link| type_registry_key(&link.name) == registry_key)
+                        .any(|link| type_registry_key(link.stored_name()) == registry_key)
                 })
         })
         .collect();
@@ -3658,7 +3658,7 @@ fn find_enum_label_dependent(
         key == registry_key
             || domains_over_type
                 .iter()
-                .any(|domain| type_registry_key(&domain.name) == key)
+                .any(|domain| type_registry_key(domain.stored_name()) == key)
     };
     let has_column_of_type = |table: &Table| {
         table
@@ -3693,7 +3693,7 @@ fn find_enum_label_dependent(
             })?;
         }
         if mentions_label {
-            return Ok(Some(format!("domain {}", domain.name)));
+            return Ok(Some(format!("domain {}", domain.stored_name())));
         }
     }
     let mut dependent = None;

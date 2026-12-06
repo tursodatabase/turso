@@ -1119,13 +1119,15 @@ fn emit_encode(
     if to.encode().is_none() {
         return Err(LimboError::InternalError(format!(
             "type {} has no ENCODE",
-            to.name
+            to.stored_name()
         )));
     }
     let resolved = resolver
         .schema()
-        .resolve_type_unchecked(&to.name)?
-        .ok_or_else(|| LimboError::InternalError(format!("type {} does not resolve", to.name)))?;
+        .resolve_type_unchecked(to.stored_name())?
+        .ok_or_else(|| {
+            LimboError::InternalError(format!("type {} does not resolve", to.stored_name()))
+        })?;
     program.emit_insn(Insn::Copy {
         src_reg: value_reg,
         dst_reg: dest_reg,

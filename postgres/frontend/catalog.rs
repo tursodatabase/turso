@@ -2133,7 +2133,7 @@ fn attribute_type_oid(
     is_strict: bool,
 ) -> i64 {
     let (element, is_enum) = match schema.get_type_def(&column.ty_str, is_strict) {
-        Some(td) if !td.is_builtin => (user_type_oid(&td.name), td.enum_values().is_some()),
+        Some(td) if !td.is_builtin => (user_type_oid(td.stored_name()), td.enum_values().is_some()),
         _ => (sqlite_type_to_pg_oid(&column.ty_str), false),
     };
     if column.array_dimensions() == 0 {
@@ -2922,7 +2922,7 @@ pub(crate) fn custom_type_name(conn: &Connection, oid: i64) -> Option<String> {
     };
     let ty = schema.type_registry().values().find(|ty| {
         !ty.is_builtin
-            && user_type_oid(&ty.name) == element_oid
+            && user_type_oid(ty.stored_name()) == element_oid
             && (suffix.is_empty() || ty.enum_values().is_some())
     })?;
     let name = quote_identifier(ty.display_name());
@@ -3004,7 +3004,7 @@ impl SnapshotRows for PgTypeTable {
             };
             let (typtype, typcategory, typbasetype) = if td.is_domain {
                 let base_oid = match schema.get_type_def_unchecked(td.base()) {
-                    Some(base) if !base.is_builtin => user_type_oid(&base.name),
+                    Some(base) if !base.is_builtin => user_type_oid(base.stored_name()),
                     _ => sqlite_type_to_pg_oid(td.base()),
                 };
                 let base_category = built_in_type(base_oid).map_or("U", |ty| ty.category);
@@ -3014,8 +3014,8 @@ impl SnapshotRows for PgTypeTable {
             } else {
                 ("b", "U", 0)
             };
-            let oid = user_type_oid(&td.name);
-            let storage = type_storage(&schema, &td.name);
+            let oid = user_type_oid(td.stored_name());
+            let storage = type_storage(&schema, td.stored_name());
             let not_null = i64::from(td.is_domain && td.not_null);
             rows.push(vec![
                 Value::from_i64(oid),                                                // oid

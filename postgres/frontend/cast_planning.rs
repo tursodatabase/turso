@@ -128,7 +128,7 @@ fn check_enum_cast(
         return Ok(());
     }
     let same_enum = matches!((source_enum, target_enum),
-        (Some(source), Some(target)) if source.name.eq_ignore_ascii_case(&target.name));
+        (Some(source), Some(target)) if source.stored_name().eq_ignore_ascii_case(target.stored_name()));
     let is_string = |ty: &TypeRef, place| -> Result<bool> {
         Ok(ty.array_dimensions == 0
             && matches!(cast_rule(ty, place)?, CastRule::Table(ty) if ty.is_string()))
@@ -354,7 +354,7 @@ fn is_numeric(source: CastSource) -> bool {
     match source {
         CastSource::Typed(source) => {
             source.array_dimensions == 0
-                && matches!(&source.identity, TypeIdentity::Registered(type_def) if type_def.name == "numeric")
+                && matches!(&source.identity, TypeIdentity::Registered(type_def) if type_def.stored_name() == "numeric")
         }
         _ => false,
     }
@@ -365,7 +365,7 @@ fn is_time_type(source: CastSource) -> bool {
         CastSource::Typed(source) => {
             source.array_dimensions == 0
                 && matches!(&source.identity, TypeIdentity::Registered(type_def)
-                    if matches!(type_def.name.as_str(), "date" | "timestamp" | "timestamptz" | "interval"))
+                    if matches!(type_def.stored_name(), "date" | "timestamp" | "timestamptz" | "interval"))
         }
         _ => false,
     }
@@ -375,7 +375,7 @@ fn is_jsonb(source: CastSource) -> bool {
     match source {
         CastSource::Typed(source) => {
             source.array_dimensions == 0
-                && matches!(&source.identity, TypeIdentity::Registered(type_def) if type_def.name == "jsonb")
+                && matches!(&source.identity, TypeIdentity::Registered(type_def) if type_def.stored_name() == "jsonb")
         }
         _ => false,
     }
@@ -455,8 +455,8 @@ fn cast_rule(ty: &TypeRef, place: NamePlace) -> Result<CastRule> {
         // FIXME(pg-catalog): The engine casts a type made by CREATE TYPE or CREATE DOMAIN by its own rules, where PostgreSQL casts a domain as its base type, and an enum, in an assignment or implicit context, only to or from the same enum and the string types. pg_type rows for these types, with typtype and typbasetype, let this lookup decide them.
         TypeIdentity::Registered(type_def) if !type_def.is_builtin => return Ok(CastRule::Engine),
         TypeIdentity::Registered(type_def) => (
-            registered_cast_type(&type_def.name),
-            type_def.name.to_ascii_lowercase(),
+            registered_cast_type(type_def.stored_name()),
+            type_def.stored_name().to_ascii_lowercase(),
         ),
         TypeIdentity::Name(name) => {
             let name = name.to_ascii_lowercase();

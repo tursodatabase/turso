@@ -318,7 +318,7 @@ fn refuse_two_custom_types<'e>(
         };
         match &seen {
             None => seen = Some(type_def),
-            Some(seen) if seen.name == type_def.name => {}
+            Some(seen) if seen.stored_name() == type_def.stored_name() => {}
             Some(seen) => crate::bail_parse_error!(
                 "cannot tell which type to read a string literal or parameter as: \
                  it is compared with type {} and type {}",
@@ -463,7 +463,7 @@ fn check_string_literal_against_blob_type(
             .catalog
             .dialect
             .checks()
-            .check_string_literal_comparison(&type_def.name)?;
+            .check_string_literal_comparison(type_def.stored_name())?;
     }
     Ok(())
 }
@@ -502,7 +502,7 @@ fn untyped_operands_read_as(
         | ExprType::NotKnownYet => return Ok(None),
     };
     let resolved = schema
-        .resolve_type_unchecked(&type_def.name)?
+        .resolve_type_unchecked(type_def.stored_name())?
         .ok_or_else(|| {
             LimboError::InternalError(format!("type {} does not resolve", type_def.display_name()))
         })?;
@@ -651,7 +651,7 @@ pub(crate) fn emit_output_for_other_type(
     resolver: &Resolver,
 ) -> Result<()> {
     let schema = resolver.schema();
-    let Some(source) = schema.resolve_type_unchecked(&source.name)? else {
+    let Some(source) = schema.resolve_type_unchecked(source.stored_name())? else {
         return Ok(());
     };
     let Some(base) = source.base_type() else {
@@ -798,7 +798,7 @@ pub(crate) fn emit_store_value(
         storage_class: resolved.storage_class()?,
         description: format!(
             "as type {} (BASE {})",
-            resolved.leaf().name,
+            resolved.leaf().stored_name(),
             resolved.primitive.to_uppercase()
         ),
     };
@@ -869,7 +869,10 @@ pub(crate) fn check_cast_from_text_input_type(
     let ExprType::Custom { type_def, .. } = source else {
         return Ok(());
     };
-    let Some(source_resolved) = resolver.schema().resolve_type_unchecked(&type_def.name)? else {
+    let Some(source_resolved) = resolver
+        .schema()
+        .resolve_type_unchecked(type_def.stored_name())?
+    else {
         return Ok(());
     };
     let schema = resolver.schema();

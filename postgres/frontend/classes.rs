@@ -1038,10 +1038,10 @@ impl Catalog for PostgresCatalog {
                 }
             }
             CatalogCmd::DropType(ty) => {
-                let registered = ctx
-                    .schema
-                    .get_type_def_unchecked(ty.name)
-                    .map_or_else(|| ty.name.to_string(), |type_def| type_def.name.clone());
+                let registered = ctx.schema.get_type_def_unchecked(ty.name).map_or_else(
+                    || ty.name.to_string(),
+                    |type_def| type_def.stored_name().to_string(),
+                );
                 crate::enum_labels::emit_delete_enum_labels(program, ctx.schema, &registered)?;
             }
             // A trigger has no class row, and neither has a virtual table,
