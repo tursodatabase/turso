@@ -4826,7 +4826,7 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// a db-file reader pinned at the boundary). The passive checkpoint GC reclaims a materialized version
     /// only once its `materialized_at <= backfill_floor` — otherwise a low-frame reader that
     /// cannot reach the un-backfilled WAL frame still needs the version-store copy. See
-    /// `gc_version_chain` / `gc_floor_reader_mark`. `RwLock<WalPos>` mirrors `global_header`.
+    /// `gc_version_chain` / `gc_reader_floor`. `RwLock<WalPos>` mirrors `global_header`.
     backfill_floor: Arc<RwLock<WalPos>>,
     /// The timestamp of the last committed schema change.
     /// Schema changes always cause a [SchemaUpdated] error.
@@ -8465,14 +8465,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Covers both table rows (`self.rows`) and index rows (`self.index_rows`).
     /// Returns the number of removed versions.
     pub fn drop_unused_row_versions(&self) -> usize {
-        self.drop_unused_row_versions_inner(false, WalPos::STAGED)
+        self.drop_unused_row_versions_inner(false)
     }
 
     /// Drop old versions and empty SkipMap slots, including the latest copy of each
-    /// row once the B-tree has it (Rule 3). Passive Finalize uses this.
-    /// `reader_mark_floor` should include pager-held readers, not only `txs`.
-    pub fn drop_unused_row_versions_unlink_empty_at(&self, reader_mark_floor: WalPos) -> usize {
-        self.drop_unused_row_versions_inner(true, reader_mark_floor)
+    /// row once the B-tree has it (Rule 3).
+    pub fn drop_unused_row_versions_unlink_empty(&self) -> usize {
+        self.drop_unused_row_versions_inner(true)
     }
 
     /// Incremental GC on the commit path: reclaim up to `max_chains` table chains
@@ -8537,11 +8536,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
 
         let ckpt_max = self.durable_txid_max.load(Ordering::SeqCst);
-        // Bound by the backfill boundary: never reclaim a version materialized in un-backfilled
-        // WAL frames — a db-file reader (present or future) needs the version-store copy.
-        let min_reader_mark = self
-            .compute_min_reader_mark()
-            .min(*self.backfill_floor.read());
+        let min_reader_mark = self.gc_reader_floor();
 
         let mut dropped = 0;
         let mut processed = 0;
@@ -8622,11 +8617,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let mut dropped = 0;
         let mut processed = 0;
         let mut last: Option<(MVTableId, Arc<SortableIndexKey>)> = None;
-        // Bound by the backfill boundary: never reclaim a version materialized in un-backfilled
-        // WAL frames — a db-file reader (present or future) needs the version-store copy.
-        let min_reader_mark = self
-            .compute_min_reader_mark()
-            .min(*self.backfill_floor.read());
+        let min_reader_mark = self.gc_reader_floor();
 
         let cursor = self.gc_index_cursor.lock().clone();
         let outer_start = match &cursor {
@@ -8670,28 +8661,19 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         dropped
     }
 
-    fn drop_unused_row_versions_inner(
-        &self,
-        remove_empty_slots: bool,
-        reader_mark_floor: WalPos,
-    ) -> usize {
+    fn drop_unused_row_versions_inner(&self, remove_empty_slots: bool) -> usize {
         let ckpt_max = self.durable_txid_max.load(Ordering::SeqCst);
         let lwm = self.sample_gc_lwm();
         let mut referenced_tx_ids = HashSet::default();
 
-        let dropped = self.gc_table_row_versions(
-            lwm,
-            ckpt_max,
-            &mut referenced_tx_ids,
-            remove_empty_slots,
-            reader_mark_floor,
-        ) + self.gc_index_row_versions(
-            lwm,
-            ckpt_max,
-            &mut referenced_tx_ids,
-            remove_empty_slots,
-            reader_mark_floor,
-        );
+        let dropped =
+            self.gc_table_row_versions(lwm, ckpt_max, &mut referenced_tx_ids, remove_empty_slots)
+                + self.gc_index_row_versions(
+                    lwm,
+                    ckpt_max,
+                    &mut referenced_tx_ids,
+                    remove_empty_slots,
+                );
         self.dec_live_version_count_approx(dropped);
         let pruned_finalized = self.prune_finalized_tx_states(&referenced_tx_ids);
 
@@ -8710,17 +8692,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         ckpt_max: u64,
         referenced_tx_ids: &mut HashSet<TxID>,
         remove_empty_slots: bool,
-        reader_mark_floor: WalPos,
     ) -> usize {
         let mut dropped = 0;
-        // Bound by the backfill boundary: never reclaim a version materialized in un-backfilled
-        // WAL frames — a db-file reader (present or future) needs the version-store copy.
-        // `reader_mark_floor` additionally covers pager-pinned readers not yet published as
-        // MVCC transactions (see `drop_unused_row_versions_unlink_empty_at`).
-        let min_reader_mark = self
-            .compute_min_reader_mark()
-            .min(*self.backfill_floor.read())
-            .min(reader_mark_floor);
+        let min_reader_mark = self.gc_reader_floor();
 
         let mut next_entry = self.rows.front();
         while let Some(entry) = next_entry {
@@ -8748,17 +8722,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         ckpt_max: u64,
         referenced_tx_ids: &mut HashSet<TxID>,
         remove_empty_slots: bool,
-        reader_mark_floor: WalPos,
     ) -> usize {
         let mut dropped = 0;
-        // Bound by the backfill boundary: never reclaim a version materialized in un-backfilled
-        // WAL frames — a db-file reader (present or future) needs the version-store copy.
-        // `reader_mark_floor` additionally covers pager-pinned readers not yet published as
-        // MVCC transactions (see `drop_unused_row_versions_unlink_empty_at`).
-        let min_reader_mark = self
-            .compute_min_reader_mark()
-            .min(*self.backfill_floor.read())
-            .min(reader_mark_floor);
+        let min_reader_mark = self.gc_reader_floor();
 
         for outer_entry in self.index_rows.iter() {
             // GC floor: retain a freshly-materialized index not yet visible to all readers.
@@ -8783,6 +8749,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             }
         }
         dropped
+    }
+
+    /// The lowest WAL position that a reader of the version store, present or future, can
+    /// still need.
+    fn gc_reader_floor(&self) -> WalPos {
+        // A version materialized in un-backfilled WAL frames is unreachable by a db-file
+        // reader. A reader pinned in the WAL but not yet in `txs` is covered too: backfill
+        // never passes the read mark of a busy reader (`determine_max_safe_checkpoint_frame`).
+        self.compute_min_reader_mark()
+            .min(*self.backfill_floor.read())
     }
 
     fn collect_referenced_txids(versions: &[RowVersion], referenced_tx_ids: &mut HashSet<TxID>) {
