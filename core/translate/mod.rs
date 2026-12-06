@@ -257,7 +257,8 @@ pub(crate) fn build_program(
 /// in a [Box], or in functions that are not inlined. The statement is in a [Box]
 /// for the same reason.
 ///
-/// `root` is the scope that the statement starts from.
+/// `root` is the scope that the statement starts from. It gives a statement
+/// in a trigger body the NEW and OLD rows of the trigger.
 #[turso_macros::trace_stack(detail = stmt_kind(&stmt))]
 pub fn translate_inner(
     stmt: Box<ast::Stmt>,

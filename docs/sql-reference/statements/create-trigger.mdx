@@ -82,6 +82,13 @@ NEW.email
 OLD.status
 ```
 
+A table, alias, CTE or view in the `FROM` clause can also have the name `new` or `old`. If that table has the column, `new.column` or `old.column` reads the table, not the trigger row. If no table of the query with that name has the column, the name reads the trigger row. A name with a database name, such as `main.new.column`, never reads the trigger row.
+
+```sql
+-- new.b reads column b of the table named new, not the inserted row
+INSERT INTO log SELECT new.b FROM new;
+```
+
 ## WHEN Clause
 
 The optional `WHEN` clause filters which rows cause the trigger body to execute. The expression can reference `NEW` and `OLD` columns.

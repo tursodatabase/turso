@@ -1632,6 +1632,7 @@ fn parse_table(
             table_references,
             resolver,
             program,
+            from_scope,
             &view,
             namespace,
             table_name,
@@ -1908,6 +1909,7 @@ fn parse_view_table(
     table_references: &mut TableReferences,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
+    from_scope: &BindScope,
     view: &View,
     namespace: NamespaceRef,
     table_name: &ast::Name,
@@ -1931,6 +1933,14 @@ fn parse_view_table(
     // sqlite3FixSelect/sqlite3FixSrcList): a view's unqualified names are
     // fixed to the database it was created in, not resolved TEMP-first
     // like an ordinary top-level query.
+    //
+    // The body can name nothing outside the view, except the trigger rows:
+    // SQLite binds the body in the parse of the statement that reads the
+    // view, and lookupName finds the trigger rows on that parse.
+    let view_start = BindScope {
+        trigger_rows: from_scope.trigger_rows,
+        ..BindScope::default()
+    };
     let view_plan = resolver.with_view_scope(namespace, view.name.clone(), || {
         program.with_view_expansion(namespace.database_id, &view.name, |program| {
             bind_select_plan(
@@ -1938,7 +1948,7 @@ fn parse_view_table(
                 resolver,
                 program,
                 table_references.outer_query_refs(),
-                &BindScope::default(),
+                &view_start,
                 QueryDestination::placeholder_for_subquery(),
                 connection,
             )

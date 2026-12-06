@@ -118,3 +118,13 @@ test schema-qualified-outer-cte-name-is-not-found {
 expect error {
     no such column: main.c.a
 }
+
+# A schema.table.column reference to a table of the schema that is not in
+# FROM is a missing column, as in SQLite's lookupName.
+@setup two-tables
+test schema-qualified-column-of-table-not-in-from {
+    SELECT main.mu.id FROM mt;
+}
+expect error {
+    no such column: main\.mu\.id
+}
