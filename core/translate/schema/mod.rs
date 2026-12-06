@@ -3392,9 +3392,9 @@ pub fn translate_create_domain(
 fn check_name_not_cast_to(kind: &str, normalized_name: &str, resolver: &Resolver) -> Result<()> {
     let registry_key = type_registry_key(normalized_name);
     let shown = display_name_of_key(normalized_name);
-    if let Some(name) =
-        find_in_any_database(resolver, |schema| find_type_using(schema, &registry_key))?
-    {
+    if let Some(name) = find_in_any_database(resolver, |schema| {
+        find_type_using(schema, &registry_key, None)
+    })? {
         let name = display_name_of_key(&name);
         bail_parse_error!(
             "cannot create {kind} {shown}: type {name} already casts to it; \
@@ -3402,7 +3402,12 @@ fn check_name_not_cast_to(kind: &str, normalized_name: &str, resolver: &Resolver
         );
     }
     if let Some(owner) = find_in_any_database(resolver, |schema| {
-        find_cast_to_type(schema, resolver.catalog.dialect.as_ref(), &registry_key)
+        find_cast_to_type(
+            schema,
+            resolver.catalog.dialect.as_ref(),
+            &registry_key,
+            None,
+        )
     })? {
         bail_parse_error!("cannot create {kind} {shown}: {owner} already casts to it");
     }
@@ -3544,15 +3549,20 @@ pub fn translate_drop_type(
     // Check if anything in any database uses this type
     let registry_key = type_registry_key(type_name);
     if let Some(type_use) = find_in_any_database(resolver, |schema| {
-        find_type_use(schema, resolver.catalog.dialect.as_ref(), &registry_key)
+        find_type_use(
+            schema,
+            resolver.catalog.dialect.as_ref(),
+            &registry_key,
+            None,
+        )
     })? {
         bail_parse_error!("cannot drop type {shown}: used by {type_use}");
     }
 
     // Check if any other type/domain depends on this type
-    if let Some(name) =
-        find_in_any_database(resolver, |schema| find_type_using(schema, &registry_key))?
-    {
+    if let Some(name) = find_in_any_database(resolver, |schema| {
+        find_type_using(schema, &registry_key, None)
+    })? {
         let name = display_name_of_key(&name);
         bail_parse_error!("cannot drop type {shown}: type {name} depends on it");
     }
@@ -3601,14 +3611,15 @@ fn find_in_any_database(
     Ok(None)
 }
 
-/// Describes the first object in `schema` that uses the type: a column of
-/// that type, or any stored expression that casts to it.
+/// Describes the first column or stored expression that uses the type, leaving
+/// out the namespace `except`.
 fn find_type_use(
     schema: &Schema,
     dialect: &dyn crate::dialect::Dialect,
     registry_key: &str,
+    except: Option<NamespaceId>,
 ) -> Result<Option<String>> {
-    for namespace in schema.namespace_ids() {
+    for namespace in schema.namespace_ids().filter(|ns| Some(*ns) != except) {
         for table in schema.tables(namespace) {
             for column in table.columns() {
                 if type_registry_key(&column.ty_str) == registry_key {
@@ -3621,7 +3632,7 @@ fn find_type_use(
             }
         }
     }
-    find_cast_to_type(schema, dialect, registry_key)
+    find_cast_to_type(schema, dialect, registry_key, except)
 }
 
 /// Describes the first stored object of `schema` whose meaning changes when
@@ -3731,15 +3742,17 @@ fn find_enum_label_dependent(
     Ok(dependent)
 }
 
-/// Describes the first stored expression in `schema` that casts to the type.
+/// Describes the first stored expression in `schema` that casts to the type,
+/// leaving out the namespace `except`.
 fn find_cast_to_type(
     schema: &Schema,
     dialect: &dyn crate::dialect::Dialect,
     registry_key: &str,
+    except: Option<NamespaceId>,
 ) -> Result<Option<String>> {
     let mut type_use = None;
-    walk_schema_expressions(schema, dialect, &mut |_, owner, expr| {
-        if type_use.is_none() && is_cast_to_type(expr, registry_key) {
+    walk_schema_expressions(schema, dialect, &mut |namespace, owner, expr| {
+        if type_use.is_none() && Some(namespace) != except && is_cast_to_type(expr, registry_key) {
             type_use = Some(owner.to_string());
         }
         Ok(if type_use.is_some() {
@@ -3753,9 +3766,17 @@ fn find_cast_to_type(
 
 /// The name of the first other type or domain whose definition names the
 /// type (see type_def_uses_type).
-fn find_type_using(schema: &Schema, registry_key: &str) -> Result<Option<String>> {
+fn find_type_using(
+    schema: &Schema,
+    registry_key: &str,
+    except: Option<NamespaceId>,
+) -> Result<Option<String>> {
     for (name, type_def) in schema.type_registry().iter() {
-        if type_registry_key(name) != registry_key && type_def_uses_type(type_def, registry_key)? {
+        let is_left_out = except.is_some() && type_def.namespace() == except;
+        if !is_left_out
+            && type_registry_key(name) != registry_key
+            && type_def_uses_type(type_def, registry_key)?
+        {
             return Ok(Some(name.clone()));
         }
     }
