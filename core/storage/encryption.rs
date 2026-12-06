@@ -704,46 +704,25 @@ impl EncryptionContext {
         header
     }
 
-    /// Validates and extracts cipher mode from Turso header
+    /// Checks that `header` is a Turso header that this version writes, with
+    /// the cipher of this context.
     fn validate_turso_header(&self, header: &[u8]) -> Result<()> {
-        if header.len() < TURSO_HEADER_SIZE {
-            return Err(LimboError::InternalError(
-                "Header too short for encrypted Turso db".into(),
-            ));
-        }
-
-        if &header[..TURSO_HEADER_PREFIX.len()] != TURSO_HEADER_PREFIX {
-            return Err(LimboError::InternalError(
-                "Invalid Turso header: prefix mismatch".into(),
-            ));
-        }
-
-        let version = header[VERSION_OFFSET];
-        if version != TURSO_VERSION {
-            return Err(LimboError::InternalError(format!(
-                "Unsupported Turso header version: expected {TURSO_VERSION}, got {version}"
-            )));
-        }
-
-        let cipher_id = header[CIPHER_OFFSET];
-        let header_cipher = CipherMode::from_cipher_id(cipher_id)?;
+        let header_cipher = match cipher_of_turso_header(header) {
+            Some(cipher) => cipher?,
+            None => {
+                return Err(LimboError::InternalError(
+                    "Invalid Turso header: prefix mismatch".into(),
+                ))
+            }
+        };
         if header_cipher != self.cipher_mode {
             return Err(LimboError::InternalError(format!(
                 "Cipher mode mismatch: expected {:?} (ID {}), got {:?} (ID {})",
                 self.cipher_mode,
                 self.cipher_mode.cipher_id(),
                 header_cipher,
-                cipher_id
+                header_cipher.cipher_id()
             )));
-        }
-
-        if header[CIPHER_OFFSET + 1..TURSO_HEADER_SIZE]
-            .iter()
-            .any(|&b| b != 0)
-        {
-            return Err(LimboError::InternalError(
-                "Invalid Turso header: unused bytes must be zero".into(),
-            ));
         }
         Ok(())
     }
