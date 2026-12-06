@@ -28,7 +28,7 @@ An INSERT into a writable virtual table reads its rows from `VALUES`, a `SELECT`
 | `IF NOT EXISTS` | Suppresses the error that would occur if a table with the same name already exists. |
 | `schema-name` | The name of the attached database in which to create the virtual table. Defaults to `main`. |
 | `table-name` | The name for the new virtual table. |
-| `module-name` | The name of the module that provides the virtual table implementation. |
+| `module-name` | The name of the module that provides the virtual table implementation. Module names match without regard to ASCII letter case, as in SQLite. Registering a module under a name that differs only in ASCII letter case replaces the earlier module. |
 | `module-arguments` | Comma-separated arguments passed to the module, each as the exact text written in the statement. Empty arguments, as in `(a,,b)`, are skipped. The format and meaning of these arguments are module-specific. |
 
 ## Available Modules

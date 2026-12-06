@@ -91,7 +91,7 @@ impl VirtualTable {
         name: &str,
         syms: &SymbolTable,
     ) -> crate::Result<Arc<VirtualTable>> {
-        Self::function_of_module(dialect, name, syms.vtab_modules.get(name))
+        Self::function_of_module(dialect, name, syms.resolve_vtab_module(name))
     }
 
     /// The overlay of the stored table `name`: a table-valued function of
@@ -163,7 +163,7 @@ impl VirtualTable {
         args: Vec<Value>,
         syms: &SymbolTable,
     ) -> crate::Result<Arc<VirtualTable>> {
-        let module = syms.vtab_modules.get(module_name);
+        let module = syms.resolve_vtab_module(module_name);
         let (vtab_type, schema) =
             crate::ext::create_virtual_table(module_name, module, args, VTabKind::VirtualTable)?;
         let (columns, strict) = Self::resolve_columns(dialect, schema)?;
