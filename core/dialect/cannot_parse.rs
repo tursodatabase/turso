@@ -5,10 +5,11 @@
 //! accident fails with the SQL it was asked to parse.
 
 use crate::ast;
-use crate::dialect::{CastSource, Dialect, DialectChecks, TypeRef};
-use crate::schema::{ForeignKeyTargetProblem, TypeDef};
+use crate::dialect::{CastSource, Dialect, DialectChecks, TableRemoval, TypeRef};
+use crate::namespace::NamespaceId;
+use crate::schema::{ForeignKeyTargetProblem, Schema, TypeDef};
 use crate::sync::Arc;
-use crate::{LimboError, Result};
+use crate::{Connection, LimboError, Result};
 use std::ops::Range;
 
 pub(crate) struct DialectThatCannotParse;
@@ -96,6 +97,17 @@ impl DialectChecks for DialectThatCannotParse {
     fn check_foreign_key_target<'a>(
         &self,
         _problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_table_removal(
+        &self,
+        _removal: TableRemoval,
+        _connection: &Connection,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &str,
     ) -> Result<()> {
         Ok(())
     }

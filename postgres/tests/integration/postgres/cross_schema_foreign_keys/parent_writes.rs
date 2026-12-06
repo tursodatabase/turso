@@ -1,11 +1,6 @@
 //! Deletes, updates and truncates of the parent table, whose child table is
 //! in another schema. The foreign keys here have no `ON DELETE` or
 //! `ON UPDATE` action, or the action `RESTRICT`.
-//!
-//! `TRUNCATE` of the parent and the child in one statement is not here.
-//! tursopg refuses each `TRUNCATE` of several tables. Gap B-100 in
-//! `conformance/pg-sqltests/gaps/operators-functions.sqltest` is the test of
-//! that.
 
 use super::{connect_to_users_and_profiles, connect_with_foreign_keys, rows};
 use crate::common::TempDatabase;
@@ -217,26 +212,41 @@ fn gap_d_51_tursopg_returns_wrong_result_delete_of_a_row_referenced_with_on_dele
     assert_eq!(rows(&conn, "SELECT id FROM auth.users"), "1");
 }
 
-// D-52: TRUNCATE of a table that a foreign key references
-// tursopg: SQLSTATE 23503 with the message of SQLite.
-// PostgreSQL: SQLSTATE 0A000 with the message
-// cannot truncate a table referenced in a foreign key constraint
-// the DETAIL
-// Table "profiles" references "users".
-// and the HINT
-// Truncate table "profiles" at the same time, or use TRUNCATE ... CASCADE.
 #[turso_macros::test]
-fn gap_d_52_tursopg_returns_wrong_result_truncate_of_a_table_that_another_schema_references(
-    db: TempDatabase,
-) {
+fn gap_d_52_truncate_of_a_table_that_another_schema_references(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
     let conn = connect_to_users_and_profiles(&db);
 
     // WHEN: `auth.users` is truncated.
     let error = conn.execute("TRUNCATE auth.users").unwrap_err();
 
-    // THEN: the truncate fails and the users stay. The SQLSTATE is the one
-    // of a row that is still referenced.
-    assert_eq!(error.sqlstate, "23503");
+    // THEN: the truncate fails with PostgreSQL's error and the users stay.
+    assert_eq!(error.sqlstate, "0A000");
+    assert_eq!(
+        error.message,
+        "cannot truncate a table referenced in a foreign key constraint"
+    );
+    assert_eq!(
+        error.detail.as_deref(),
+        Some(r#"Table "profiles" references "users"."#)
+    );
+    assert_eq!(
+        error.hint.as_deref(),
+        Some(r#"Truncate table "profiles" at the same time, or use TRUNCATE ... CASCADE."#)
+    );
     assert_eq!(rows(&conn, "SELECT count(*) FROM auth.users"), "2");
+}
+
+#[turso_macros::test]
+fn truncate_of_parent_and_child_in_one_statement(db: TempDatabase) {
+    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
+    let conn = connect_to_users_and_profiles(&db);
+
+    // WHEN: `auth.users` and `profiles` are truncated in one statement, the
+    // parent first.
+    conn.execute("TRUNCATE auth.users, profiles").unwrap();
+
+    // THEN: both tables are empty.
+    assert_eq!(rows(&conn, "SELECT count(*) FROM auth.users"), "0");
+    assert_eq!(rows(&conn, "SELECT count(*) FROM profiles"), "0");
 }

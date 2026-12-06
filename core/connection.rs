@@ -1688,7 +1688,7 @@ impl Connection {
         self.bump_prepare_context_generation();
     }
 
-    pub(crate) fn namespace_being_dropped(&self) -> Option<NamespaceId> {
+    pub fn namespace_being_dropped(&self) -> Option<NamespaceId> {
         *self.namespace_being_dropped.read()
     }
 

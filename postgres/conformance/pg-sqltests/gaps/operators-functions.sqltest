@@ -849,7 +849,6 @@ expect {
 expect @tursopg error {}
 
 # B-100: TRUNCATE a, b
-@compat-gap "syntax:truncate"
 test truncate-a-b {
     CREATE TABLE a (x int);
     CREATE TABLE b (x int);
@@ -861,8 +860,6 @@ test truncate-a-b {
 expect {
     0|0
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # B-101: UPDATE ... FROM
 @setup t_id_s_n_arr_ia_j_ok_with_rows

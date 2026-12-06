@@ -2175,3 +2175,238 @@ fn command_result_kind_preserves_effects_errors_and_completion() {
     assert_eq!(schema.result_kind(), Command);
     assert!(schema.run_ignore_rows().is_err());
 }
+
+/// A statement prepared before a referencing table exists compiles again when
+/// it runs, and must refuse to remove the parent instead of running the new
+/// table's ON DELETE CASCADE.
+#[test]
+fn removal_prepared_before_the_referencing_table_exists_is_rejected() {
+    for in_tx in [false, true] {
+        for (sql, sqlstate) in [("DROP TABLE p", "2BP01"), ("TRUNCATE p", "0A000")] {
+            let (_io, conn) = pg_connection_with_fk();
+            conn.execute("CREATE TABLE p (id INT PRIMARY KEY)").unwrap();
+            conn.execute("INSERT INTO p VALUES (1)").unwrap();
+            let mut stmt = conn.prepare(sql).unwrap();
+            if in_tx {
+                conn.execute("BEGIN").unwrap();
+            }
+            conn.execute("CREATE TABLE c (pid INT REFERENCES p (id) ON DELETE CASCADE)")
+                .unwrap();
+            conn.execute("INSERT INTO c VALUES (1)").unwrap();
+
+            let error = stmt
+                .run_ignore_rows()
+                .expect_err(&format!("{sql} (in_tx={in_tx}) must fail"));
+            assert_eq!(error.sqlstate, sqlstate, "{sql} (in_tx={in_tx}): {error:?}");
+
+            if in_tx {
+                conn.execute("ROLLBACK").unwrap();
+            } else {
+                let rows = conn
+                    .prepare("SELECT count(*) FROM c")
+                    .unwrap()
+                    .run_collect_rows()
+                    .unwrap();
+                assert_eq!(rows[0][0], Value::from_i64(1), "{sql}");
+            }
+            let rows = conn
+                .prepare("SELECT count(*) FROM p")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(rows[0][0], Value::from_i64(1), "{sql} (in_tx={in_tx})");
+        }
+    }
+}
+
+#[test]
+fn removal_of_referenced_table_reports_postgres_message_detail_and_hint() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE parent (id INT PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE child (pid INT REFERENCES parent(id))")
+        .unwrap();
+    conn.execute("CREATE TABLE other (id INT)").unwrap();
+
+    let e = exec_err(&conn, "DROP TABLE parent");
+    assert_eq!(e.sqlstate, "2BP01");
+    assert_eq!(
+        e.message,
+        "cannot drop table parent because other objects depend on it"
+    );
+    assert_eq!(
+        e.detail.as_deref(),
+        Some("constraint child_pid_fkey on table child depends on table parent")
+    );
+    assert_eq!(
+        e.hint.as_deref(),
+        Some("Use DROP ... CASCADE to drop the dependent objects too.")
+    );
+
+    let e = exec_err(&conn, "DROP TABLE other, parent");
+    assert_eq!(e.sqlstate, "2BP01");
+    assert_eq!(
+        e.message,
+        "cannot drop desired object(s) because other objects depend on them"
+    );
+    assert_eq!(
+        e.detail.as_deref(),
+        Some("constraint child_pid_fkey on table child depends on table parent")
+    );
+    assert_eq!(
+        e.hint.as_deref(),
+        Some("Use DROP ... CASCADE to drop the dependent objects too.")
+    );
+
+    let e = exec_err(&conn, "TRUNCATE parent");
+    assert_eq!(e.sqlstate, "0A000");
+    assert_eq!(
+        e.message,
+        "cannot truncate a table referenced in a foreign key constraint"
+    );
+    assert_eq!(
+        e.detail.as_deref(),
+        Some("Table \"child\" references \"parent\".")
+    );
+    assert_eq!(
+        e.hint.as_deref(),
+        Some("Truncate table \"child\" at the same time, or use TRUNCATE ... CASCADE.")
+    );
+
+    // Combined dependent view and referencing foreign key in DETAIL.
+    conn.execute("CREATE VIEW parent_view AS SELECT id FROM parent")
+        .unwrap();
+    let e = exec_err(&conn, "DROP TABLE parent");
+    assert_eq!(e.sqlstate, "2BP01");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(
+            "view parent_view depends on table parent\n\
+             constraint child_pid_fkey on table child depends on table parent"
+        )
+    );
+
+    // Named constraint and quoted identifiers across schemas.
+    conn.execute(r#"CREATE SCHEMA "my schema""#).unwrap();
+    conn.execute(r#"CREATE TABLE "my schema"."My Tbl" (id INT PRIMARY KEY)"#)
+        .unwrap();
+    conn.execute(
+        r#"CREATE TABLE "my schema"."My Ref" (
+            pid INT CONSTRAINT "My FK" REFERENCES "my schema"."My Tbl"(id)
+        )"#,
+    )
+    .unwrap();
+    let e = exec_err(&conn, r#"DROP TABLE "my schema"."My Tbl""#);
+    assert_eq!(e.sqlstate, "2BP01");
+    assert_eq!(
+        e.message,
+        r#"cannot drop table "my schema"."My Tbl" because other objects depend on it"#
+    );
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(
+            r#"constraint My FK on table "my schema"."My Ref" depends on table "my schema"."My Tbl""#
+        )
+    );
+    let e = exec_err(&conn, r#"TRUNCATE "my schema"."My Tbl""#);
+    assert_eq!(e.sqlstate, "0A000");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(r#"Table "My Ref" references "My Tbl"."#)
+    );
+    assert_eq!(
+        e.hint.as_deref(),
+        Some(r#"Truncate table "My Ref" at the same time, or use TRUNCATE ... CASCADE."#)
+    );
+
+    // Multiple referencing tables are reported in creation order (pg_class.oid),
+    // not alphabetical order.
+    conn.execute("CREATE TABLE order_parent (id INT PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE zchild (pid INT REFERENCES order_parent(id))")
+        .unwrap();
+    conn.execute("CREATE TABLE achild (pid INT REFERENCES order_parent(id))")
+        .unwrap();
+    let e = exec_err(&conn, "DROP TABLE order_parent");
+    assert_eq!(e.sqlstate, "2BP01");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(
+            "constraint zchild_pid_fkey on table zchild depends on table order_parent\n\
+             constraint achild_pid_fkey on table achild depends on table order_parent"
+        )
+    );
+    let e = exec_err(&conn, "TRUNCATE order_parent");
+    assert_eq!(e.sqlstate, "0A000");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(r#"Table "zchild" references "order_parent"."#)
+    );
+    assert_eq!(
+        e.hint.as_deref(),
+        Some(r#"Truncate table "zchild" at the same time, or use TRUNCATE ... CASCADE."#)
+    );
+}
+
+#[test]
+fn truncate_of_several_tables_rolls_back_and_rechecks_when_prepared() {
+    let (_io, conn) = pg_connection_with_fk();
+    conn.execute("CREATE TABLE p (id INT PRIMARY KEY)").unwrap();
+    conn.execute("CREATE TABLE c (pid INT REFERENCES p(id) ON DELETE CASCADE)")
+        .unwrap();
+    conn.execute("INSERT INTO p VALUES (1)").unwrap();
+    conn.execute("INSERT INTO c VALUES (1)").unwrap();
+
+    let mut stmt = conn.prepare("TRUNCATE p, c").unwrap();
+    conn.execute("CREATE TABLE extra (pid INT REFERENCES p(id) ON DELETE CASCADE)")
+        .unwrap();
+    conn.execute("INSERT INTO extra VALUES (1)").unwrap();
+
+    let e = stmt.run_ignore_rows().unwrap_err();
+    assert_eq!(e.sqlstate, "0A000");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(r#"Table "extra" references "p"."#)
+    );
+    assert_eq!(
+        e.hint.as_deref(),
+        Some(r#"Truncate table "extra" at the same time, or use TRUNCATE ... CASCADE."#)
+    );
+    for table in ["p", "c", "extra"] {
+        let rows = conn
+            .prepare(format!("SELECT count(*) FROM {table}"))
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows[0][0], Value::from_i64(1), "{table} must keep its rows");
+    }
+
+    // Listing all three tables succeeds even with parent first and ON DELETE CASCADE.
+    conn.execute("TRUNCATE p, c, extra").unwrap();
+    for table in ["p", "c", "extra"] {
+        let rows = conn
+            .prepare(format!("SELECT count(*) FROM {table}"))
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows[0][0], Value::from_i64(0), "{table} must be empty");
+    }
+
+    for sql in ["TRUNCATE p CASCADE", "TRUNCATE p, c CASCADE"] {
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "0A000", "{sql}");
+        assert_eq!(
+            e.hint.as_deref(),
+            Some("Remove CASCADE, and list the referencing tables in the same TRUNCATE statement."),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        exec_err(&conn, "TRUNCATE p, c RESTART IDENTITY").sqlstate,
+        "0A000"
+    );
+
+    conn.execute("BEGIN TRANSACTION READ ONLY").unwrap();
+    assert_eq!(exec_err(&conn, "TRUNCATE p, c").sqlstate, "25006");
+    conn.execute("ROLLBACK").unwrap();
+}
