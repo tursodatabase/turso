@@ -14,6 +14,77 @@ const SIZE_MARKER_8BIT: u8 = 12;
 const SIZE_MARKER_16BIT: u8 = 13;
 const SIZE_MARKER_32BIT: u8 = 14;
 const MAX_JSON_DEPTH: usize = 1000;
+const INLINE_STACK_DEPTH: usize = 4;
+const OBJECT_FRAME_BIT: usize = 1usize << (usize::BITS - 1);
+
+/// Fixed-capacity inline stack that spills to a heap `Vec` only when nesting
+/// exceeds `N`. Keeps shallow JSON documents on the stack without per-element
+/// heap-spill branches.
+struct ContainerStack<const N: usize> {
+    inline: [usize; N],
+    len: usize,
+    heap: Vec<usize>,
+}
+
+impl<const N: usize> ContainerStack<N> {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            inline: [0; N],
+            len: 0,
+            heap: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    fn push(&mut self, is_object: bool, value: usize) {
+        debug_assert!(value & OBJECT_FRAME_BIT == 0);
+        let packed = if is_object {
+            value | OBJECT_FRAME_BIT
+        } else {
+            value
+        };
+        if self.len < N {
+            self.inline[self.len] = packed;
+            self.len += 1;
+        } else {
+            self.push_heap(packed);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_heap(&mut self, value: usize) {
+        self.heap.push(value);
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) -> Option<(bool, usize)> {
+        if self.len == 0 {
+            return None;
+        }
+        let packed = if self.len <= N {
+            self.len -= 1;
+            self.inline[self.len]
+        } else {
+            self.pop_heap()?
+        };
+        Some((packed & OBJECT_FRAME_BIT != 0, packed & !OBJECT_FRAME_BIT))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pop_heap(&mut self) -> Option<usize> {
+        self.len -= 1;
+        self.heap.pop()
+    }
+}
 const INFINITY_CHAR_COUNT: u8 = 5;
 /// The bytes that the parser reserves after the input length. Each container
 /// reserves the rest of the input and 3 bytes (see [Jsonb::start_container]).
@@ -457,15 +528,6 @@ pub enum IteratorState {
 pub enum JsonIndentation<'a> {
     Indentation(Cow<'a, str>),
     None,
-}
-
-impl JsonIndentation<'_> {
-    pub fn is_pretty(&self) -> bool {
-        match self {
-            Self::Indentation(_) => true,
-            Self::None => false,
-        }
-    }
 }
 
 impl ElementType {
@@ -1136,157 +1198,209 @@ impl Jsonb {
         Ok(result)
     }
 
-    /// Writes the JSON text of the element at `cursor` to `string`, and
-    /// returns the position after the element. The function is inlined into
-    /// its callers: serialize_object and serialize_array call it for each
-    /// element, and a call saved and restored six registers each time, also
-    /// for an element as small as a number.
-    #[inline(always)]
+    /// Serializes the JSONB element at `cursor` into `string`.
+    /// Keeps the active container in local registers and spills parent frames
+    /// to an inline stack so shallow documents stay allocation-free while deep
+    /// documents never overflow the call stack. Like SQLite's
+    /// `jsonTranslateBlobToText`, serialization has no depth limit.
     fn serialize_value(
         &self,
         string: &mut String,
         cursor: usize,
-        depth: usize,
+        base_depth: usize,
         delimiter: &JsonIndentation,
     ) -> Result<usize> {
-        // Serialization recurses once per nesting level, so without this the
-        // stack depth is bounded only by the size of the document, and a
-        // deeply nested blob aborts the process instead of raising an error.
-        if depth > MAX_JSON_DEPTH {
-            bail_parse_error!("Too deep");
+        match delimiter {
+            JsonIndentation::None => self.serialize_value_impl::<false>(string, cursor, 0, ""),
+            JsonIndentation::Indentation(indent) => {
+                self.serialize_value_impl::<true>(string, cursor, base_depth, indent)
+            }
         }
+    }
 
+    fn serialize_value_impl<const PRETTY: bool>(
+        &self,
+        string: &mut String,
+        mut cursor: usize,
+        base_depth: usize,
+        indent: &str,
+    ) -> Result<usize> {
         let (header, skip_header) = self.read_header(cursor)?;
+        cursor += skip_header;
 
-        let cursor = cursor + skip_header;
-        let current_cursor = match header {
+        let (mut in_object, mut end_cursor) = match header {
             JsonbHeader(ElementType::OBJECT, len) => {
-                self.serialize_object(string, cursor, len, depth, delimiter)?
+                let end_cursor = cursor.checked_add(len).ok_or_else(|| {
+                    LimboError::ParseError("Invalid JSONB: payload size overflow".into())
+                })?;
+                string.push('{');
+                if cursor == end_cursor {
+                    string.push('}');
+                    return Ok(cursor);
+                }
+                if PRETTY {
+                    string.push('\n');
+                }
+                (true, end_cursor)
             }
             JsonbHeader(ElementType::ARRAY, len) => {
-                self.serialize_array(string, cursor, len, depth, delimiter)?
+                let end_cursor = cursor.checked_add(len).ok_or_else(|| {
+                    LimboError::ParseError("Invalid JSONB: payload size overflow".into())
+                })?;
+                string.push('[');
+                if cursor == end_cursor {
+                    string.push(']');
+                    return Ok(cursor);
+                }
+                if PRETTY {
+                    string.push('\n');
+                }
+                (false, end_cursor)
             }
+            other => return self.serialize_top_level_scalar(string, cursor, other),
+        };
+
+        let mut parents: ContainerStack<INLINE_STACK_DEPTH> = ContainerStack::new();
+
+        'container: loop {
+            loop {
+                if PRETTY {
+                    let elem_depth = base_depth + parents.len() + 1;
+                    for _ in 0..elem_depth {
+                        string.push_str(indent);
+                    }
+                }
+                if in_object {
+                    let (key_header, key_header_offset) = self.read_header(cursor)?;
+                    cursor += key_header_offset;
+                    let JsonbHeader(element_type, len) = key_header;
+                    cursor = self.serialize_key(string, cursor, len, element_type)?;
+                    string.push(':');
+                    if PRETTY {
+                        string.push(' ');
+                    }
+                }
+
+                let (header, skip_header) = self.read_header(cursor)?;
+                cursor += skip_header;
+                match header {
+                    JsonbHeader(ElementType::TEXT, len)
+                    | JsonbHeader(ElementType::TEXTRAW, len)
+                    | JsonbHeader(ElementType::TEXTJ, len)
+                    | JsonbHeader(ElementType::TEXT5, len) => {
+                        cursor = self.serialize_string(string, cursor, len, &header.0, true)?;
+                    }
+                    JsonbHeader(ElementType::INT, len)
+                    | JsonbHeader(ElementType::INT5, len)
+                    | JsonbHeader(ElementType::FLOAT, len)
+                    | JsonbHeader(ElementType::FLOAT5, len) => {
+                        cursor = self.serialize_number(string, cursor, len, &header.0)?;
+                    }
+                    JsonbHeader(ElementType::TRUE, _) => {
+                        cursor = self.serialize_boolean(string, cursor, true);
+                    }
+                    JsonbHeader(ElementType::FALSE, _) => {
+                        cursor = self.serialize_boolean(string, cursor, false);
+                    }
+                    JsonbHeader(ElementType::NULL, _) => {
+                        cursor = self.serialize_null(string, cursor);
+                    }
+                    JsonbHeader(ElementType::OBJECT, len) => {
+                        let child_end = cursor.checked_add(len).ok_or_else(|| {
+                            LimboError::ParseError("Invalid JSONB: payload size overflow".into())
+                        })?;
+                        string.push('{');
+                        if cursor == child_end {
+                            string.push('}');
+                        } else {
+                            if PRETTY {
+                                string.push('\n');
+                            }
+                            parents.push(in_object, end_cursor);
+                            in_object = true;
+                            end_cursor = child_end;
+                            continue 'container;
+                        }
+                    }
+                    JsonbHeader(ElementType::ARRAY, len) => {
+                        let child_end = cursor.checked_add(len).ok_or_else(|| {
+                            LimboError::ParseError("Invalid JSONB: payload size overflow".into())
+                        })?;
+                        string.push('[');
+                        if cursor == child_end {
+                            string.push(']');
+                        } else {
+                            if PRETTY {
+                                string.push('\n');
+                            }
+                            parents.push(in_object, end_cursor);
+                            in_object = false;
+                            end_cursor = child_end;
+                            continue 'container;
+                        }
+                    }
+                    JsonbHeader(_, _) => unreachable!(),
+                }
+
+                if cursor < end_cursor {
+                    string.push(',');
+                    if PRETTY {
+                        string.push('\n');
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            loop {
+                if PRETTY {
+                    string.push('\n');
+                    let closing_depth = base_depth + parents.len();
+                    for _ in 0..closing_depth {
+                        string.push_str(indent);
+                    }
+                }
+                string.push(if in_object { '}' } else { ']' });
+                let Some(parent) = parents.pop() else {
+                    return Ok(cursor);
+                };
+                (in_object, end_cursor) = parent;
+                if cursor < end_cursor {
+                    string.push(',');
+                    if PRETTY {
+                        string.push('\n');
+                    }
+                    continue 'container;
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn serialize_top_level_scalar(
+        &self,
+        string: &mut String,
+        cursor: usize,
+        header: JsonbHeader,
+    ) -> Result<usize> {
+        match header {
             JsonbHeader(ElementType::TEXT, len)
             | JsonbHeader(ElementType::TEXTRAW, len)
             | JsonbHeader(ElementType::TEXTJ, len)
             | JsonbHeader(ElementType::TEXT5, len) => {
-                self.serialize_string(string, cursor, len, &header.0, true)?
+                self.serialize_string(string, cursor, len, &header.0, true)
             }
             JsonbHeader(ElementType::INT, len)
             | JsonbHeader(ElementType::INT5, len)
             | JsonbHeader(ElementType::FLOAT, len)
             | JsonbHeader(ElementType::FLOAT5, len) => {
-                self.serialize_number(string, cursor, len, &header.0)?
+                self.serialize_number(string, cursor, len, &header.0)
             }
-
-            JsonbHeader(ElementType::TRUE, _) => self.serialize_boolean(string, cursor, true),
-            JsonbHeader(ElementType::FALSE, _) => self.serialize_boolean(string, cursor, false),
-            JsonbHeader(ElementType::NULL, _) => self.serialize_null(string, cursor),
-            JsonbHeader(_, _) => {
-                unreachable!();
-            }
-        };
-        Ok(current_cursor)
-    }
-
-    fn serialize_object(
-        &self,
-        string: &mut String,
-        cursor: usize,
-        len: usize,
-        mut depth: usize,
-        indent: &JsonIndentation,
-    ) -> Result<usize> {
-        let end_cursor = cursor
-            .checked_add(len)
-            .ok_or_else(|| LimboError::ParseError("Invalid JSONB: payload size overflow".into()))?;
-        let mut current_cursor = cursor;
-        depth += 1;
-        string.push('{');
-        if current_cursor == end_cursor {
-            string.push('}');
-            return Ok(current_cursor);
+            JsonbHeader(ElementType::TRUE, _) => Ok(self.serialize_boolean(string, cursor, true)),
+            JsonbHeader(ElementType::FALSE, _) => Ok(self.serialize_boolean(string, cursor, false)),
+            JsonbHeader(ElementType::NULL, _) => Ok(self.serialize_null(string, cursor)),
+            JsonbHeader(_, _) => unreachable!(),
         }
-        if indent.is_pretty() {
-            string.push('\n');
-        };
-        while current_cursor < end_cursor {
-            let (key_header, key_header_offset) = self.read_header(current_cursor)?;
-            current_cursor += key_header_offset;
-            let JsonbHeader(element_type, len) = key_header;
-            if let JsonIndentation::Indentation(value) = indent {
-                for _ in 0..depth {
-                    string.push_str(value);
-                }
-            };
-            current_cursor = self.serialize_key(string, current_cursor, len, element_type)?;
-
-            string.push(':');
-            if indent.is_pretty() {
-                string.push(' ');
-            }
-            current_cursor = self.serialize_value(string, current_cursor, depth, indent)?;
-            if current_cursor < end_cursor {
-                string.push(',');
-            }
-
-            if indent.is_pretty() {
-                string.push('\n');
-            };
-        }
-        if let JsonIndentation::Indentation(value) = indent {
-            for _ in 0..depth - 1 {
-                string.push_str(value);
-            }
-        };
-        string.push('}');
-
-        Ok(current_cursor)
-    }
-
-    fn serialize_array(
-        &self,
-        string: &mut String,
-        cursor: usize,
-        len: usize,
-        mut depth: usize,
-        indent: &JsonIndentation,
-    ) -> Result<usize> {
-        let end_cursor = cursor
-            .checked_add(len)
-            .ok_or_else(|| LimboError::ParseError("Invalid JSONB: payload size overflow".into()))?;
-        let mut current_cursor = cursor;
-        depth += 1;
-        string.push('[');
-        if current_cursor == end_cursor {
-            string.push(']');
-            return Ok(current_cursor);
-        }
-        if indent.is_pretty() {
-            string.push('\n');
-        };
-        while current_cursor < end_cursor {
-            if let JsonIndentation::Indentation(value) = indent {
-                for _ in 0..depth {
-                    string.push_str(value);
-                }
-            };
-            current_cursor = self.serialize_value(string, current_cursor, depth, indent)?;
-            if current_cursor < end_cursor {
-                string.push(',');
-            }
-            if indent.is_pretty() {
-                string.push('\n');
-            };
-        }
-        if let JsonIndentation::Indentation(value) = indent {
-            for _ in 0..depth - 1 {
-                string.push_str(value);
-            }
-        };
-        string.push(']');
-
-        Ok(current_cursor)
     }
 
     /// Writes the object key of type `element_type` with the `len`-byte
@@ -1671,192 +1785,336 @@ impl Jsonb {
         cursor
     }
 
-    /// Parses the JSON value at `pos` and returns the position after it. The
-    /// function is inlined into its callers: deserialize_obj and
-    /// deserialize_array call it for each element, and a call saved and
-    /// restored six registers each time.
-    #[inline(always)]
+    /// Parses the JSON value at `pos` and returns the position after it.
+    /// Keeps the active container in local registers and stores parent frames
+    /// in an inline stack so shallow documents avoid heap allocation and state
+    /// dispatch while nesting up to `MAX_JSON_DEPTH` never overflows small
+    /// worker-thread stacks in debug builds.
     fn deserialize_value(
         &mut self,
         input: &[u8],
         value_start: usize,
-        mut pos: usize,
-        depth: usize,
+        pos: usize,
         info: &mut ParseInfo,
     ) -> PResult<usize> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(parse_error("Too deep", pos));
-        }
-
         if pos >= input.len() {
             return Err(parse_error("Unexpected end of input", value_start));
         }
+        let first_byte = input[pos];
+        if first_byte != b'{' && first_byte != b'[' {
+            return self.deserialize_top_level_scalar(input, value_start, pos, info);
+        }
 
+        let mut in_object = first_byte == b'{';
+        let (mut pos, mut header_pos) = self.open_container(in_object, input, pos, 0)?;
+        let mut parents: ContainerStack<INLINE_STACK_DEPTH> = ContainerStack::new();
+        // Set only on the cold error path when probing a container used as a
+        // non-string object key or after a missing `:` so inner syntax/depth
+        // errors surface first, and the outer error is returned once the
+        // container closes back to `probe_depth`.
+        let mut probe_depth: usize = usize::MAX;
+        let mut probe_err: (&'static str, usize) = ("", 0);
+        let mut first = true;
+
+        'container: loop {
+            loop {
+                let value_start = if in_object {
+                    let key_start = pos;
+                    pos = skip_whitespace_tracking(input, pos, info);
+                    if pos >= input.len() {
+                        return Err(parse_error("Unexpected end of input", pos));
+                    }
+                    let c = input[pos];
+                    if c == b'}' {
+                        if !first {
+                            info.has_json5 = true;
+                        }
+                        pos += 1;
+                        self.finish_container(header_pos, ElementType::OBJECT)
+                            .map_err(|_| parse_error("Failed to write header", pos))?;
+                        break;
+                    }
+                    if c == b'"' {
+                        pos = self.deserialize_double_quoted(input, pos, info)?;
+                    } else if c == b'\'' || c == b'\\' || is_json5_id_char(c, true) {
+                        pos = self.deserialize_string(input, pos, info)?;
+                    } else if matches!(c, b']' | b',' | b':') {
+                        return Err(parse_error("Missing object key", pos));
+                    } else if c == b'{' || c == b'[' {
+                        let depth = parents.len() + 1;
+                        probe_depth = depth;
+                        probe_err = ("Object key must be a string", key_start);
+                        parents.push(true, header_pos);
+                        in_object = c == b'{';
+                        (pos, header_pos) = self.open_container(in_object, input, pos, depth)?;
+                        first = true;
+                        continue 'container;
+                    } else {
+                        return Err(self.probe_error_scalar(
+                            input,
+                            key_start,
+                            pos,
+                            info,
+                            "Object key must be a string",
+                            key_start,
+                        ));
+                    }
+
+                    pos = skip_whitespace_tracking(input, pos, info);
+                    if pos >= input.len() || input[pos] != b':' {
+                        if pos >= input.len() {
+                            return Err(parse_error("Unexpected end of input", pos));
+                        }
+                        let bad = input[pos];
+                        if bad == b'{' || bad == b'[' {
+                            let depth = parents.len() + 1;
+                            probe_depth = depth;
+                            probe_err = ("Expected : after object key", pos);
+                            parents.push(true, header_pos);
+                            in_object = bad == b'{';
+                            (pos, header_pos) =
+                                self.open_container(in_object, input, pos, depth)?;
+                            first = true;
+                            continue 'container;
+                        }
+                        return Err(self.probe_error_scalar(
+                            input,
+                            pos,
+                            pos,
+                            info,
+                            "Expected : after object key",
+                            pos,
+                        ));
+                    }
+                    pos += 1; // consume ':'
+
+                    let value_start = pos;
+                    pos = skip_whitespace_tracking(input, pos, info);
+                    if pos >= input.len() {
+                        return Err(parse_error("Unexpected end of input", value_start));
+                    }
+                    value_start
+                } else {
+                    let element_start = pos;
+                    pos = skip_whitespace_tracking(input, pos, info);
+                    if pos >= input.len() {
+                        return Err(parse_error("Unexpected end of input", element_start));
+                    }
+                    if input[pos] == b']' {
+                        if !first {
+                            info.has_json5 = true;
+                        }
+                        pos += 1;
+                        self.finish_container(header_pos, ElementType::ARRAY)
+                            .map_err(|_| parse_error("Failed to write header", pos))?;
+                        break;
+                    }
+                    element_start
+                };
+
+                match input[pos] {
+                    b'"' => {
+                        pos = self.deserialize_double_quoted(input, pos, info)?;
+                    }
+                    b'{' => {
+                        let depth = parents.len() + 1;
+                        parents.push(in_object, header_pos);
+                        in_object = true;
+                        (pos, header_pos) = self.open_container(true, input, pos, depth)?;
+                        first = true;
+                        continue 'container;
+                    }
+                    b'[' => {
+                        let depth = parents.len() + 1;
+                        parents.push(in_object, header_pos);
+                        in_object = false;
+                        (pos, header_pos) = self.open_container(false, input, pos, depth)?;
+                        first = true;
+                        continue 'container;
+                    }
+                    c if c.is_ascii_digit()
+                        || c == b'-'
+                        || c == b'+'
+                        || c == b'.'
+                        || c.eq_ignore_ascii_case(&b'i') =>
+                    {
+                        pos = self.deserialize_number(input, pos, info)?;
+                    }
+                    b't' => {
+                        pos = self.deserialize_true(input, pos)?;
+                    }
+                    b'f' => {
+                        pos = self.deserialize_false(input, pos)?;
+                    }
+                    b'n' | b'N' => {
+                        pos = self.deserialize_null_or_nan(input, pos, info)?;
+                    }
+                    b'\'' => {
+                        pos = self.deserialize_string(input, pos, info)?;
+                    }
+                    b'}' | b']' | b',' | b':' => {
+                        return Err(parse_error("Missing value", value_start));
+                    }
+                    _ => {
+                        return Err(parse_error("Unexpected character", pos));
+                    }
+                }
+
+                pos = skip_whitespace_tracking(input, pos, info);
+                if pos >= input.len() {
+                    return Err(parse_error("Unexpected end of input", pos));
+                }
+                let b = input[pos];
+                if b == b',' {
+                    pos += 1;
+                    first = false;
+                } else if b == if in_object { b'}' } else { b']' } {
+                    pos += 1;
+                    let element_type = if in_object {
+                        ElementType::OBJECT
+                    } else {
+                        ElementType::ARRAY
+                    };
+                    self.finish_container(header_pos, element_type)
+                        .map_err(|_| parse_error("Failed to write header", pos))?;
+                    break;
+                } else {
+                    return Err(parse_error(
+                        if in_object {
+                            "Should be , or }"
+                        } else {
+                            "Should be , or ]"
+                        },
+                        pos,
+                    ));
+                }
+            }
+
+            loop {
+                if parents.len() == probe_depth {
+                    return Err(parse_error(probe_err.0, probe_err.1));
+                }
+                let Some(parent) = parents.pop() else {
+                    return Ok(pos);
+                };
+                (in_object, header_pos) = parent;
+                pos = skip_whitespace_tracking(input, pos, info);
+                if pos >= input.len() {
+                    return Err(parse_error("Unexpected end of input", pos));
+                }
+                let b = input[pos];
+                if b == b',' {
+                    pos += 1;
+                    first = false;
+                    continue 'container;
+                } else if b == if in_object { b'}' } else { b']' } {
+                    pos += 1;
+                    let element_type = if in_object {
+                        ElementType::OBJECT
+                    } else {
+                        ElementType::ARRAY
+                    };
+                    self.finish_container(header_pos, element_type)
+                        .map_err(|_| parse_error("Failed to write header", pos))?;
+                } else {
+                    return Err(parse_error(
+                        if in_object {
+                            "Should be , or }"
+                        } else {
+                            "Should be , or ]"
+                        },
+                        pos,
+                    ));
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn open_container(
+        &mut self,
+        is_object: bool,
+        input: &[u8],
+        pos: usize,
+        depth: usize,
+    ) -> PResult<(usize, usize)> {
+        if depth >= MAX_JSON_DEPTH {
+            return Err(parse_error("Too deep", pos));
+        }
+        let pos = pos + 1;
+        let element_type = if is_object {
+            if self.data.capacity() - self.data.len() < 50 {
+                self.data.reserve(self.data.capacity());
+            }
+            if pos >= input.len() {
+                return Err(parse_error("Unexpected end of input", pos));
+            }
+            ElementType::OBJECT
+        } else {
+            ElementType::ARRAY
+        };
+        let header_pos = self
+            .start_container(element_type, input.len() - pos)
+            .map_err(|_| parse_error("Failed to write header", pos))?;
+        Ok((pos, header_pos))
+    }
+
+    #[inline(never)]
+    fn deserialize_top_level_scalar(
+        &mut self,
+        input: &[u8],
+        value_start: usize,
+        pos: usize,
+        info: &mut ParseInfo,
+    ) -> PResult<usize> {
+        self.deserialize_scalar(input, value_start, pos, false, info)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn probe_error_scalar(
+        &mut self,
+        input: &[u8],
+        value_start: usize,
+        pos: usize,
+        info: &mut ParseInfo,
+        err_msg: &'static str,
+        err_pos: usize,
+    ) -> PError {
+        match self.deserialize_scalar(input, value_start, pos, true, info) {
+            Ok(_) => parse_error(err_msg, err_pos),
+            Err(err) => err,
+        }
+    }
+
+    #[inline(always)]
+    fn deserialize_scalar(
+        &mut self,
+        input: &[u8],
+        value_start: usize,
+        pos: usize,
+        in_container: bool,
+        info: &mut ParseInfo,
+    ) -> PResult<usize> {
         match input[pos] {
-            b'{' => {
-                pos += 1; // consume '{'
-                pos = self.deserialize_obj(input, pos, depth + 1, info)?;
-            }
-            b'[' => {
-                pos += 1; // consume '['
-                pos = self.deserialize_array(input, pos, depth + 1, info)?;
-            }
-            b't' => {
-                pos = self.deserialize_true(input, pos)?;
-            }
-            b'f' => {
-                pos = self.deserialize_false(input, pos)?;
-            }
-            b'n' | b'N' => {
-                pos = self.deserialize_null_or_nan(input, pos, info)?;
-            }
-            b'"' => {
-                pos = self.deserialize_double_quoted(input, pos, info)?;
-            }
-            b'\'' => {
-                pos = self.deserialize_string(input, pos, info)?;
-            }
+            b't' => self.deserialize_true(input, pos),
+            b'f' => self.deserialize_false(input, pos),
+            b'n' | b'N' => self.deserialize_null_or_nan(input, pos, info),
+            b'"' => self.deserialize_double_quoted(input, pos, info),
+            b'\'' => self.deserialize_string(input, pos, info),
             c if c.is_ascii_digit()
                 || c == b'-'
                 || c == b'+'
                 || c == b'.'
                 || c.eq_ignore_ascii_case(&b'i') =>
             {
-                pos = self.deserialize_number(input, pos, info)?;
+                self.deserialize_number(input, pos, info)
             }
-            b'}' | b']' | b',' | b':' if depth > 0 => {
-                return Err(parse_error("Missing value", value_start));
+            b'}' | b']' | b',' | b':' if in_container => {
+                Err(parse_error("Missing value", value_start))
             }
-            _ => {
-                return Err(parse_error("Unexpected character", pos));
-            }
+            _ => Err(parse_error("Unexpected character", pos)),
         }
-
-        Ok(pos)
-    }
-
-    fn deserialize_obj(
-        &mut self,
-        input: &[u8],
-        mut pos: usize,
-        depth: usize,
-        info: &mut ParseInfo,
-    ) -> PResult<usize> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(parse_error("Too deep", pos));
-        }
-        if self.data.capacity() - self.data.len() < 50 {
-            self.data.reserve(self.data.capacity());
-        }
-        if pos >= input.len() {
-            return Err(parse_error("Unexpected end of input", pos));
-        }
-
-        let header_pos = self
-            .start_container(ElementType::OBJECT, input.len() - pos)
-            .map_err(|_| parse_error("Failed to write header", pos))?;
-        let mut first = true;
-
-        loop {
-            let key_start = pos;
-            pos = skip_whitespace_tracking(input, pos, info);
-            if pos >= input.len() {
-                return Err(parse_error("Unexpected end of input", pos));
-            }
-            let c = input[pos];
-            if c == b'}' {
-                if !first {
-                    info.has_json5 = true;
-                }
-                break;
-            }
-            if c == b'"' {
-                pos = self.deserialize_double_quoted(input, pos, info)?;
-            } else if c == b'\'' || c == b'\\' || is_json5_id_char(c, true) {
-                pos = self.deserialize_string(input, pos, info)?;
-            } else if matches!(c, b']' | b',' | b':') {
-                return Err(parse_error("Missing object key", pos));
-            } else {
-                self.deserialize_value(input, key_start, pos, depth + 1, info)?;
-                return Err(parse_error("Object key must be a string", key_start));
-            }
-
-            pos = skip_whitespace_tracking(input, pos, info);
-            if pos >= input.len() || input[pos] != b':' {
-                self.deserialize_value(input, pos, pos, depth + 1, info)?;
-                return Err(parse_error("Expected : after object key", pos));
-            }
-            pos += 1; // consume ':'
-
-            let value_start = pos;
-            pos = skip_whitespace_tracking(input, pos, info);
-            pos = self.deserialize_value(input, value_start, pos, depth + 1, info)?;
-            first = false;
-
-            pos = skip_whitespace_tracking(input, pos, info);
-            if pos >= input.len() {
-                return Err(parse_error("Unexpected end of input", pos));
-            }
-            match input[pos] {
-                b',' => pos += 1,
-                b'}' => break,
-                _ => {
-                    return Err(parse_error("Should be , or }", pos));
-                }
-            }
-        }
-
-        pos += 1; // consume '}'
-        self.finish_container(header_pos, ElementType::OBJECT)
-            .map_err(|_| parse_error("Failed to write header", pos))?;
-        Ok(pos)
-    }
-
-    fn deserialize_array(
-        &mut self,
-        input: &[u8],
-        mut pos: usize,
-        depth: usize,
-        info: &mut ParseInfo,
-    ) -> PResult<usize> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(parse_error("Too deep", pos));
-        }
-
-        let header_pos = self
-            .start_container(ElementType::ARRAY, input.len() - pos)
-            .map_err(|_| parse_error("Failed to write header", pos))?;
-        let mut first = true;
-
-        loop {
-            let element_start = pos;
-            pos = skip_whitespace_tracking(input, pos, info);
-            if pos < input.len() && input[pos] == b']' {
-                if !first {
-                    info.has_json5 = true;
-                }
-                break;
-            }
-            pos = self.deserialize_value(input, element_start, pos, depth + 1, info)?;
-            first = false;
-
-            pos = skip_whitespace_tracking(input, pos, info);
-            if pos >= input.len() {
-                return Err(parse_error("Unexpected end of input", pos));
-            }
-            match input[pos] {
-                b',' => pos += 1,
-                b']' => break,
-                _ => {
-                    return Err(parse_error("Should be , or ]", pos));
-                }
-            }
-        }
-
-        pos += 1; // consume ']'
-        self.finish_container(header_pos, ElementType::ARRAY)
-            .map_err(|_| parse_error("Failed to write header", pos))?;
-        Ok(pos)
     }
 
     /// Starts a container element at the end of the document: writes a 2-byte
@@ -2602,7 +2860,7 @@ impl Jsonb {
 
         // Parse the first complete JSON value
         let pos = skip_whitespace_tracking(input, 0, &mut info);
-        let mut pos = self.deserialize_value(input, 0, pos, 0, &mut info)?;
+        let mut pos = self.deserialize_value(input, 0, pos, &mut info)?;
 
         // Skip any trailing whitespace
         pos = skip_whitespace_tracking(input, pos, &mut info);
