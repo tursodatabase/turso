@@ -106,7 +106,7 @@ CREATE INDEX idx_products ON products USING fts (name) WITH (tokenizer = 'ngram'
 
 | Tokenizer | Description | Use Case |
 |-----------|-------------|----------|
-| `default` | Lowercase, punctuation split, 40 char limit | General English text |
+| `default` | Lowercase, punctuation split, 40-byte token limit | General English text |
 | `en_stem` | Like `default`, plus English stemming | Natural-language text |
 | `ru_stem` | Folds `ё` to `е`, lowercases tokens and applies Tantivy's Russian Snowball stemmer | Russian text with inflected word forms |
 | `raw` | No tokenization - exact match only | IDs, UUIDs, tags, categories |
@@ -114,7 +114,7 @@ CREATE INDEX idx_products ON products USING fts (name) WITH (tokenizer = 'ngram'
 | `whitespace` | Split on whitespace only | Space-separated tokens |
 | `ngram` | 2-3 character n-grams | Autocomplete, substring matching |
 
-`ru_stem` uses the `simple` tokenizer, which splits on whitespace and punctuation, then lowercases tokens, folds `ё` to `е`, and applies Tantivy's Russian Snowball stemmer. It does not apply the 40-character `RemoveLongFilter` used by `en_stem`, so long Russian words are retained. Stemming is not lemmatization.
+`ru_stem` uses the `simple` tokenizer, which splits on whitespace and punctuation, then lowercases tokens, folds `ё` to `е`, and applies Tantivy's Russian Snowball stemmer. It does not apply the 40-byte `RemoveLongFilter` used by `en_stem`, so long Russian words are retained. Stemming is not lemmatization.
 
 ### Field Weights
 
