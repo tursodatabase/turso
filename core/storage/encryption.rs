@@ -1332,6 +1332,31 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_turso_header_refuses_each_bad_field() {
+        let key = EncryptionKey::from_hex_string(&generate_random_hex_key()).unwrap();
+        let ctx = EncryptionContext::new(CipherMode::Aegis256, &key, DEFAULT_ENCRYPTED_PAGE_SIZE)
+            .unwrap();
+        let header = ctx.create_turso_header();
+        ctx.validate_turso_header(&header).unwrap();
+
+        for (field, offset, value) in [
+            ("prefix", 0, b'V'),
+            ("version", VERSION_OFFSET, TURSO_VERSION + 1),
+            (
+                "other cipher",
+                CIPHER_OFFSET,
+                CipherMode::Aegis128L.cipher_id(),
+            ),
+            ("unknown cipher", CIPHER_OFFSET, 99),
+            ("unused byte", TURSO_HEADER_SIZE - 1, 1),
+        ] {
+            let mut changed = header;
+            changed[offset] = value;
+            assert!(ctx.validate_turso_header(&changed).is_err(), "{field}");
+        }
+    }
+
+    #[test]
     fn test_associated_data_validation() {
         let key = EncryptionKey::from_hex_string(&generate_random_hex_key()).unwrap();
         let ctx = EncryptionContext::new(CipherMode::Aegis256, &key, DEFAULT_ENCRYPTED_PAGE_SIZE)
