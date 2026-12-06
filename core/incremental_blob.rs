@@ -242,11 +242,11 @@ fn check_column_writable(
         || table
             .primary_key_columns
             .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case(col_name))
+            .any(|(name, _)| crate::schema::ident::same(schema.ident_rules(), name, col_name))
         || table.unique_sets.iter().any(|set| {
             set.columns
                 .iter()
-                .any(|c| c.name.eq_ignore_ascii_case(col_name))
+                .any(|c| crate::schema::ident::same(schema.ident_rules(), &c.name, col_name))
         });
     if indexed {
         return Err(LimboError::InternalError(
@@ -257,7 +257,7 @@ fn check_column_writable(
         && table.foreign_keys.iter().any(|fk| {
             fk.child_columns
                 .iter()
-                .any(|name| name.eq_ignore_ascii_case(col_name))
+                .any(|name| crate::schema::ident::same(schema.ident_rules(), name, col_name))
         })
     {
         return Err(LimboError::InternalError(
@@ -439,7 +439,12 @@ fn build_blob_program(
     read_write: bool,
 ) -> Result<crate::vdbe::Program> {
     let mut b = new_program_builder(conn, StatementAllocationSite::ProgramBuilder, || {
-        ProgramBuilder::new(QueryMode::Normal, None, ProgramBuilderOpts::new(1, 64, 16))
+        ProgramBuilder::new(
+            QueryMode::Normal,
+            conn.ident_rules(),
+            None,
+            ProgramBuilderOpts::new(1, 64, 16),
+        )
     })?;
     b.prologue();
     if read_write {

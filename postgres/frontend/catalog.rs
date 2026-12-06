@@ -284,7 +284,8 @@ impl Dialect for PostgresDialect {
         &self,
         enable_custom_types: bool,
     ) -> Result<turso_core::schema::SchemaBuilder> {
-        let builder = turso_core::schema::builtin::schema_builder(enable_custom_types)?;
+        let builder =
+            turso_core::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)?;
         if !enable_custom_types {
             return Ok(builder);
         }
@@ -5806,7 +5807,7 @@ fn catalog_indexes(conn: &Connection, schema: &Schema) -> Vec<CatalogIndex> {
             };
             let index = schema
                 .get_indices(namespace, &table_name)
-                .find(|index| index.name.eq_ignore_ascii_case(engine_name))
+                .find(|index| index.name.is(engine_name))
                 .expect("every index class row has an index in the schema");
             let for_constraint = index
                 .name

@@ -1,7 +1,7 @@
 use crate::alloc::TursoIteratorExt;
 use crate::ast;
 use crate::namespace::NamespaceId;
-use crate::schema::ident::IdentRules;
+use crate::schema::ident::{same, IdentRules, SqliteIdentRules};
 use crate::schema::ColDef;
 use crate::translate::expand::star_column_uses_merged_value;
 use crate::translate::expr::{skip_parens_and_collate, unwrap_parens, WalkControl};
@@ -84,6 +84,7 @@ struct ViewSource {
     columns: Vec<ViewColumn>,
     /// The join that added this source. The first source has no join.
     join_info: Option<JoinInfo>,
+    rules: &'static dyn IdentRules,
 }
 
 fn append_view_column_schema(
@@ -124,6 +125,7 @@ fn view_source_from_select_table(
             if name.namespace.is_none() {
                 if let Some(cte) = ctes.get(&table_name) {
                     return Ok(ViewSource {
+                        rules: schema.ident_rules(),
                         qualifiers,
                         columns: append_view_column_schema(cte.clone(), tables),
                         join_info: None,
@@ -171,6 +173,7 @@ fn view_source_from_select_table(
                 })
                 .collect();
             Ok(ViewSource {
+                rules: schema.ident_rules(),
                 qualifiers,
                 columns,
                 join_info: None,
@@ -179,6 +182,7 @@ fn view_source_from_select_table(
         ast::SelectTable::Select { select, alias, .. } => {
             let derived = extract_view_columns_inner(namespace, select, schema, ctes)?;
             Ok(ViewSource {
+                rules: schema.ident_rules(),
                 qualifiers: alias
                     .as_ref()
                     .map(|a| vec![normalize_ident(schema.ident_rules(), a.name().as_str())])
@@ -203,6 +207,7 @@ fn view_source_from_select_table(
         ast::SelectTable::Sub(from, alias) => {
             let sources = view_sources_from_clause(namespace, from, schema, ctes, tables)?;
             Ok(ViewSource {
+                rules: schema.ident_rules(),
                 qualifiers: alias
                     .as_ref()
                     .map(|a| vec![normalize_ident(schema.ident_rules(), a.name().as_str())])
@@ -243,6 +248,7 @@ fn view_source_from_select_table(
                 })
                 .unwrap_or_default();
             Ok(ViewSource {
+                rules: schema.ident_rules(),
                 qualifiers,
                 columns,
                 join_info: None,
@@ -339,7 +345,9 @@ fn view_sources_from_clause(
                     .columns
                     .iter()
                     .filter_map(view_column_name)
-                    .any(|column| column.eq_ignore_ascii_case(&normalized));
+                    .any(|column| {
+                        crate::schema::ident::same(schema.ident_rules(), column, &normalized)
+                    });
                 if !in_right
                     || !has_left_view_using_column(
                         &sources,
@@ -361,6 +369,7 @@ fn view_sources_from_clause(
         };
 
         sources.push(ViewSource {
+            rules: schema.ident_rules(),
             join_info: Some(JoinInfo {
                 join_type: JoinType::from_join_operator(&join.operator),
                 using: merged.into_iter().map(ast::Name::exact).collect(),
@@ -386,6 +395,7 @@ fn has_left_view_using_column(
     has_right_or_full_join: bool,
 ) -> Result<bool> {
     let found = left_using_column_sources(
+        rules_of_sources(sources),
         sources,
         column_name,
         has_right_or_full_join,
@@ -395,7 +405,7 @@ fn has_left_view_using_column(
             source.columns.iter().position(|column| {
                 (!ignore_hidden_columns || !column.column.hidden())
                     && view_column_name(column)
-                        .is_some_and(|name| name.eq_ignore_ascii_case(column_name))
+                        .is_some_and(|name| same(source.rules, name, column_name))
             })
         },
     )?;
@@ -418,7 +428,7 @@ fn expand_view_star(sources: &[ViewSource]) -> Vec<ViewColumn> {
                 source
                     .join_info
                     .as_ref()
-                    .is_some_and(|join_info| join_info.merges_column(name))
+                    .is_some_and(|join_info| join_info.merges_column(source.rules, name))
             });
             if !is_right_using_copy {
                 columns.push(view_star_column(sources, source_index, source_column));
@@ -441,6 +451,7 @@ fn view_star_column(
         return view_output_column(source_column);
     };
     if star_column_uses_merged_value(
+        sources[source_index].rules,
         sources[source_index + 1..]
             .iter()
             .filter_map(|source| source.join_info.as_ref()),
@@ -460,12 +471,13 @@ fn view_star_column(
 /// first copy instead of failing.
 fn resolve_view_column(sources: &[ViewSource], column_name: &str) -> Option<ViewColumn> {
     let found = unqualified_column_sources(
+        rules_of_sources(sources),
         sources,
         column_name,
         |source| source.join_info.as_ref(),
         |source| match source.columns.iter().position(|column| {
             view_column_name(column)
-                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(column_name))
+                .is_some_and(|candidate| same(source.rules, candidate, column_name))
         }) {
             Some(column_index) => ColumnLookup::Found(column_index),
             None => ColumnLookup::Missing,
@@ -555,10 +567,9 @@ fn extract_view_columns_inner(
             ast::ResultColumn::TableStar(table_ref) => {
                 let qualifier = normalize_ident(schema.ident_rules(), table_ref.as_str());
                 if let Some(source_index) = sources.iter().position(|source| {
-                    source
-                        .qualifiers
-                        .iter()
-                        .any(|candidate| candidate.eq_ignore_ascii_case(&qualifier))
+                    source.qualifiers.iter().any(|candidate| {
+                        crate::schema::ident::same(schema.ident_rules(), candidate, &qualifier)
+                    })
                 }) {
                     for source_column in sources[source_index]
                         .columns
@@ -575,6 +586,7 @@ fn extract_view_columns_inner(
     // A column without a name is named ?. The names are made unique as a
     // FROM subquery makes them unique.
     crate::translate::plan::make_column_names_unique(
+        schema.ident_rules(),
         columns
             .iter_mut()
             .map(|column| column.column.name.get_or_insert_with(|| "?".to_string())),
@@ -668,6 +680,12 @@ fn view_result_column(expr: &ast::Expr, sources: &[ViewSource]) -> ViewColumn {
     }
 }
 
+fn rules_of_sources(sources: &[ViewSource]) -> &'static dyn IdentRules {
+    sources
+        .first()
+        .map_or_else(SqliteIdentRules::get, |source| source.rules)
+}
+
 fn view_referenced_column(expr: &ast::Expr, sources: &[ViewSource]) -> Option<ViewColumn> {
     match expr {
         ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => {
@@ -680,12 +698,12 @@ fn view_referenced_column(expr: &ast::Expr, sources: &[ViewSource]) -> Option<Vi
                 source
                     .qualifiers
                     .iter()
-                    .any(|candidate| candidate.eq_ignore_ascii_case(qualifier.as_str()))
+                    .any(|candidate| same(source.rules, candidate, qualifier.as_str()))
             })
             .and_then(|source| {
                 source.columns.iter().find(|column| {
                     view_column_name(column).is_some_and(|candidate| {
-                        candidate.eq_ignore_ascii_case(column_name.as_str())
+                        same(source.rules, candidate, column_name.as_str())
                     })
                 })
             })

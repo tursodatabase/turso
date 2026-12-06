@@ -391,7 +391,11 @@ fn prepare_update_plan(
         joined.namespace == namespace
             && normalize_ident(resolver.schema().ident_rules(), joined.identifier.as_str())
                 == target_identifier
-            && joined.table.name().eq_ignore_ascii_case(&target_table_name)
+            && crate::schema::ident::same(
+                resolver.schema().ident_rules(),
+                joined.table.name(),
+                &target_table_name,
+            )
     });
     if illegal_target_reference {
         bail_parse_error!(
@@ -855,7 +859,10 @@ fn collect_update_set_clauses(
 }
 
 pub(crate) fn rowid_name_column_index(table: &Table, name: &str) -> Option<usize> {
-    if !ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+    if !ROWID_STRS
+        .iter()
+        .any(|s| crate::schema::ident::same(table.ident_rules(), s, name))
+    {
         return None;
     }
     Some(
@@ -1037,9 +1044,9 @@ fn check_update_from_column_ambiguity(
                     continue;
                 }
                 let has_col = other.columns().iter().any(|c| {
-                    c.name
-                        .as_ref()
-                        .is_some_and(|n| n.eq_ignore_ascii_case(&col_name))
+                    c.name.as_ref().is_some_and(|n| {
+                        crate::schema::ident::same(connection.ident_rules(), n, &col_name)
+                    })
                 });
                 if !has_col {
                     continue;
@@ -1047,9 +1054,9 @@ fn check_update_from_column_ambiguity(
                 // If this table's own USING already covers the column,
                 // it was deduplicated by its own NATURAL/USING JOIN — skip.
                 let already_deduped = other.join_info.as_ref().is_some_and(|info| {
-                    info.using
-                        .iter()
-                        .any(|u| u.as_str().eq_ignore_ascii_case(&col_name))
+                    info.using.iter().any(|u| {
+                        crate::schema::ident::same(connection.ident_rules(), u.as_str(), &col_name)
+                    })
                 });
                 if !already_deduped {
                     found_count += 1;

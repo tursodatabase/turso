@@ -1,7 +1,7 @@
 use crate::alloc::TursoIteratorExt;
 use crate::ast;
 use crate::namespace::NamespaceId;
-use crate::schema::ident::IdentRules;
+use crate::schema::ident::{same, IdentRules};
 use crate::schema::view::{extract_view_columns, ViewColumnSchema};
 use crate::translate::expr::{walk_expr_mut, WalkControl};
 use crate::util::normalize_ident;
@@ -12,13 +12,14 @@ use crate::{
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 pub fn rewrite_fk_parent_cols_if_self_ref(
+    rules: &dyn IdentRules,
     clause: &mut ast::ForeignKeyClause,
     table: &str,
     from: &str,
     to: &str,
 ) {
     for c in &mut clause.columns {
-        if renames_fk_parent_col(&clause.tbl_name, &c.col_name, table, from) {
+        if renames_fk_parent_col(rules, &clause.tbl_name, &c.col_name, table, from) {
             c.col_name = ast::Name::exact(to.to_owned());
         }
     }
@@ -29,19 +30,19 @@ pub fn rewrite_fk_parent_cols_if_self_ref(
 /// Replaces `Id(old)` and `Name(old)` with `Id(new)`, and updates the
 /// column name in `Qualified(tbl, old)` and `DoublyQualified(schema, tbl, old)`
 /// references.
-pub fn rename_identifiers(expr: &mut ast::Expr, from: &str, to: &str) {
+pub fn rename_identifiers(rules: &dyn IdentRules, expr: &mut ast::Expr, from: &str, to: &str) {
     // The closure is infallible, so walk_expr_mut cannot fail.
     let _ = walk_expr_mut(
         expr,
         &mut |e: &mut ast::Expr| -> crate::Result<WalkControl> {
             match e {
                 ast::Expr::Id(ref name) | ast::Expr::Name(ref name)
-                    if name.as_str().eq_ignore_ascii_case(from) =>
+                    if same(rules, name.as_str(), from) =>
                 {
                     *e = ast::Expr::Id(ast::Name::exact(to.to_owned()));
                 }
                 ast::Expr::Qualified(ref tbl, ref col_name)
-                    if col_name.as_str().eq_ignore_ascii_case(from) =>
+                    if same(rules, col_name.as_str(), from) =>
                 {
                     let tbl = tbl.clone();
                     *e = ast::Expr::Qualified(tbl, ast::Name::exact(to.to_owned()));
@@ -50,7 +51,7 @@ pub fn rename_identifiers(expr: &mut ast::Expr, from: &str, to: &str) {
                 // or an index WHERE to the own table whatever the schema name
                 // is, so the schema name does not decide here.
                 ast::Expr::DoublyQualified(_, _, ref mut col_name)
-                    if col_name.as_str().eq_ignore_ascii_case(from) =>
+                    if same(rules, col_name.as_str(), from) =>
                 {
                     *col_name = ast::Name::exact(to.to_owned());
                 }
@@ -185,7 +186,11 @@ mod rename_column_view {
                     .try_collect()
                     .expect(crate::alloc::ALLOC_ERR_MSG);
 
-                let columns_changed = !columns_equivalent(&original_columns, &final_columns);
+                let columns_changed = !columns_equivalent(
+                    self.schema.ident_rules(),
+                    &original_columns,
+                    &final_columns,
+                );
 
                 if !sql_changed && !columns_changed {
                     return Ok(None);
@@ -419,6 +424,7 @@ mod rename_column_view {
 
                             let rename_map = match self.rewrite_view_sql(&view.sql)? {
                                 Some(rewritten) => build_rename_map_from_columns(
+                                    self.schema.ident_rules(),
                                     &view.columns,
                                     &rewritten.columns,
                                     &self.old_column_norm,
@@ -503,7 +509,12 @@ mod rename_column_view {
         ) -> ViewSourceInfo {
             ViewSourceInfo {
                 qualifiers: alias_qualifiers(self.schema.ident_rules(), alias),
-                rename_map: build_rename_map(&before, after, &self.old_column_norm),
+                rename_map: build_rename_map(
+                    self.schema.ident_rules(),
+                    &before,
+                    after,
+                    &self.old_column_norm,
+                ),
                 columns_before: before
                     .into_iter()
                     .map(|c| normalize_ident(self.schema.ident_rules(), &c))
@@ -570,7 +581,11 @@ mod rename_column_view {
                     let table = &view_columns.tables[view_column.table_index];
                     if self.is_target(&table.name, table.db_name.as_deref()) {
                         if let Some(ref mut name) = view_column.column.name {
-                            if name.as_str().eq_ignore_ascii_case(self.old_column) {
+                            if crate::schema::ident::same(
+                                self.schema.ident_rules(),
+                                name.as_str(),
+                                self.old_column,
+                            ) {
                                 *name = self.new_column.to_string();
                             }
                         }
@@ -583,16 +598,20 @@ mod rename_column_view {
 
         /// Whether `table_name` in the database `table_db` is the target table.
         fn is_target(&self, table_name: &str, table_db: Option<&str>) -> bool {
-            table_name.eq_ignore_ascii_case(&self.target_table_norm) && self.is_local(table_db)
+            crate::schema::ident::same(
+                self.schema.ident_rules(),
+                table_name,
+                &self.target_table_norm,
+            ) && self.is_local(table_db)
         }
 
         /// Whether the database qualifier `db` names this database. No
         /// qualifier does.
         fn is_local(&self, db: Option<&str>) -> bool {
             db.is_none_or(|db| {
-                self.local_qualifiers
-                    .iter()
-                    .any(|qualifier| qualifier.eq_ignore_ascii_case(db))
+                self.local_qualifiers.iter().any(|qualifier| {
+                    crate::schema::ident::same(self.schema.ident_rules(), qualifier, db)
+                })
             })
         }
 
@@ -673,7 +692,11 @@ mod rename_column_view {
         }
 
         fn is_old_column(&self, col: &ast::Name) -> bool {
-            col.as_str().eq_ignore_ascii_case(&self.old_column_norm)
+            crate::schema::ident::same(
+                self.schema.ident_rules(),
+                col.as_str(),
+                &self.old_column_norm,
+            )
         }
 
         fn rewrite_using_columns(
@@ -702,7 +725,11 @@ mod rename_column_view {
                 .unwrap_or(self.new_column);
 
             for col in cols {
-                if col.as_str().eq_ignore_ascii_case(old_column_norm) {
+                if crate::schema::ident::same(
+                    self.schema.ident_rules(),
+                    col.as_str(),
+                    old_column_norm,
+                ) {
                     *col = ast::Name::exact(replacement.to_string());
                     changed = true;
                 }
@@ -736,27 +763,26 @@ mod rename_column_view {
             .unwrap_or_default()
     }
 
-    fn columns_equivalent(left: &[Column], right: &[Column]) -> bool {
+    fn columns_equivalent(rules: &dyn IdentRules, left: &[Column], right: &[Column]) -> bool {
         if left.len() != right.len() {
             return false;
         }
         left.iter().zip(right.iter()).all(|(l, r)| {
             let l_name = l.name.as_deref().unwrap_or("");
             let r_name = r.name.as_deref().unwrap_or("");
-            l_name.eq_ignore_ascii_case(r_name)
+            same(rules, l_name, r_name)
         })
     }
 
     fn build_rename_map(
+        rules: &dyn IdentRules,
         before_cols: &[String],
         after_cols: &[String],
         old_column_norm: &str,
     ) -> HashMap<String, String> {
         let mut map = HashMap::default();
         for (before, after) in before_cols.iter().zip(after_cols.iter()) {
-            if before.as_str().eq_ignore_ascii_case(old_column_norm)
-                && !after.as_str().eq_ignore_ascii_case(before.as_str())
-            {
+            if same(rules, before, old_column_norm) && !same(rules, after, before) {
                 map.insert(old_column_norm.to_string(), after.to_string());
             }
         }
@@ -764,6 +790,7 @@ mod rename_column_view {
     }
 
     fn build_rename_map_from_columns(
+        rules: &dyn IdentRules,
         before_cols: &[Column],
         after_cols: &[Column],
         old_column_norm: &str,
@@ -779,11 +806,7 @@ mod rename_column_view {
             let Some(after_name) = after.name.as_ref() else {
                 continue;
             };
-            if before_name.as_str().eq_ignore_ascii_case(old_column_norm)
-                && !after_name
-                    .as_str()
-                    .eq_ignore_ascii_case(before_name.as_str())
-            {
+            if same(rules, before_name, old_column_norm) && !same(rules, after_name, before_name) {
                 map.insert(old_column_norm.to_string(), after_name.to_string());
             }
         }
@@ -834,6 +857,7 @@ pub fn rewrite_check_expr_table_refs(
 
 /// Update a column-level REFERENCES <tbl>(col,...) constraint
 pub fn rewrite_column_references_if_needed(
+    rules: &dyn IdentRules,
     col: &mut ast::ColumnDefinition,
     table: &str,
     from: &str,
@@ -842,16 +866,16 @@ pub fn rewrite_column_references_if_needed(
     for cc in &mut col.constraints {
         match &mut cc.constraint {
             ast::ColumnConstraint::ForeignKey { clause, .. } => {
-                rewrite_fk_parent_cols_if_self_ref(clause, table, from, to);
+                rewrite_fk_parent_cols_if_self_ref(rules, clause, table, from, to);
             }
             ast::ColumnConstraint::Check { expr, source } => {
-                rename_identifiers(expr, from, to);
+                rename_identifiers(rules, expr, from, to);
                 // The captured source text no longer matches the rewritten
                 // expression.
                 *source = None;
             }
             ast::ColumnConstraint::Generated { expr, .. } => {
-                rename_identifiers(expr, from, to);
+                rename_identifiers(rules, expr, from, to);
             }
             _ => {}
         }
@@ -864,6 +888,7 @@ pub fn rewrite_column_references_if_needed(
 /// `old_col -> new_col`. Returns whether a name changed. When each name that
 /// the rewrite replaces is equal to `to` already, the column does not change.
 pub fn rewrite_column_level_fk_parent_columns_if_needed(
+    rules: &dyn IdentRules,
     col: &mut ast::ColumnDefinition,
     table: &str,
     from: &str,
@@ -876,7 +901,7 @@ pub fn rewrite_column_level_fk_parent_columns_if_needed(
     // names with the same rule.
     let changes_a_name = col.constraints.iter().any(|cc| match &cc.constraint {
         ast::ColumnConstraint::ForeignKey { clause, .. } => clause.columns.iter().any(|c| {
-            renames_fk_parent_col(&clause.tbl_name, &c.col_name, table, from)
+            renames_fk_parent_col(rules, &clause.tbl_name, &c.col_name, table, from)
                 && c.col_name.as_str() != to
         }),
         _ => false,
@@ -884,7 +909,7 @@ pub fn rewrite_column_level_fk_parent_columns_if_needed(
     if changes_a_name {
         for cc in &mut col.constraints {
             if let ast::ColumnConstraint::ForeignKey { clause, .. } = &mut cc.constraint {
-                rewrite_fk_parent_cols_if_self_ref(clause, table, from, to);
+                rewrite_fk_parent_cols_if_self_ref(rules, clause, table, from, to);
             }
         }
     }
@@ -894,17 +919,24 @@ pub fn rewrite_column_level_fk_parent_columns_if_needed(
 /// Whether RENAME COLUMN replaces the name `col` of a parent column in a
 /// foreign key clause that refers to table `parent`, when it renames column
 /// `from` of table `table`.
-fn renames_fk_parent_col(parent: &ast::Name, col: &ast::Name, table: &str, from: &str) -> bool {
-    parent.as_str().eq_ignore_ascii_case(table) && col.as_str().eq_ignore_ascii_case(from)
+fn renames_fk_parent_col(
+    rules: &dyn IdentRules,
+    parent: &ast::Name,
+    col: &ast::Name,
+    table: &str,
+    from: &str,
+) -> bool {
+    same(rules, parent.as_str(), table) && same(rules, col.as_str(), from)
 }
 
 /// If a FK REFERENCES targets `old_tbl`, change it to `new_tbl`
 pub fn rewrite_fk_parent_table_if_needed(
+    rules: &dyn IdentRules,
     clause: &mut ast::ForeignKeyClause,
     old_tbl: &str,
     new_tbl: &str,
 ) -> bool {
-    if clause.tbl_name.as_str().eq_ignore_ascii_case(old_tbl) {
+    if same(rules, clause.tbl_name.as_str(), old_tbl) {
         clause.tbl_name = ast::Name::exact(new_tbl.to_owned());
         return true;
     }
@@ -913,6 +945,7 @@ pub fn rewrite_fk_parent_table_if_needed(
 
 /// For inline REFERENCES tbl in a column definition.
 pub fn rewrite_inline_col_fk_target_if_needed(
+    rules: &dyn IdentRules,
     col: &mut ast::ColumnDefinition,
     old_tbl: &str,
     new_tbl: &str,
@@ -924,7 +957,7 @@ pub fn rewrite_inline_col_fk_target_if_needed(
             ..
         } = cc
         {
-            changed |= rewrite_fk_parent_table_if_needed(clause, old_tbl, new_tbl);
+            changed |= rewrite_fk_parent_table_if_needed(rules, clause, old_tbl, new_tbl);
         }
     }
     changed
@@ -947,7 +980,7 @@ pub fn rewrite_trigger_cmd_table_refs(
             where_clause,
             ..
         } => {
-            if tbl_name.as_str().eq_ignore_ascii_case(old_tbl) {
+            if crate::schema::ident::same(rules, tbl_name.as_str(), old_tbl) {
                 *tbl_name = ast::Name::exact(new_tbl.to_owned());
             }
             let scope = TableRenameScope::new(rules, old_tbl, new_tbl);
@@ -970,7 +1003,7 @@ pub fn rewrite_trigger_cmd_table_refs(
             upsert,
             ..
         } => {
-            if tbl_name.as_str().eq_ignore_ascii_case(old_tbl) {
+            if crate::schema::ident::same(rules, tbl_name.as_str(), old_tbl) {
                 *tbl_name = ast::Name::exact(new_tbl.to_owned());
             }
             rewrite_select_table_refs(rules, select, old_tbl, new_tbl);
@@ -982,7 +1015,7 @@ pub fn rewrite_trigger_cmd_table_refs(
             tbl_name,
             where_clause,
         } => {
-            if tbl_name.as_str().eq_ignore_ascii_case(old_tbl) {
+            if crate::schema::ident::same(rules, tbl_name.as_str(), old_tbl) {
                 *tbl_name = ast::Name::exact(new_tbl.to_owned());
             }
             if let Some(ref mut wc) = where_clause {
@@ -1035,6 +1068,7 @@ pub(crate) fn output_column_aliases(
 /// Cheap in the common case: short-circuits before scanning aliases when the
 /// expr is not a bare identifier or does not match `old_col`.
 pub(crate) fn is_order_by_alias_ref(
+    rules: &dyn IdentRules,
     body: &ast::SelectBody,
     expr: &ast::Expr,
     old_col: &str,
@@ -1043,14 +1077,14 @@ pub(crate) fn is_order_by_alias_ref(
         ast::Expr::Id(n) | ast::Expr::Name(n) => n.as_str(),
         _ => return false,
     };
-    if !name.eq_ignore_ascii_case(old_col) {
+    if !same(rules, name, old_col) {
         return false;
     }
-    one_select_has_explicit_alias(&body.select, name)
+    one_select_has_explicit_alias(rules, &body.select, name)
         || body
             .compounds
             .iter()
-            .any(|c| one_select_has_explicit_alias(&c.select, name))
+            .any(|c| one_select_has_explicit_alias(rules, &c.select, name))
 }
 
 // Only user-provided aliases (`AS x` or elided form) block ORDER BY rewriting.
@@ -1058,13 +1092,17 @@ pub(crate) fn is_order_by_alias_ref(
 // expression text to label unaliased columns and is decoupled from the
 // underlying expression — it must not be treated as an alias for rename
 // purposes, since SQLite rewrites such ORDER BY refs along with the column.
-fn one_select_has_explicit_alias(one_select: &ast::OneSelect, name: &str) -> bool {
+fn one_select_has_explicit_alias(
+    rules: &dyn IdentRules,
+    one_select: &ast::OneSelect,
+    name: &str,
+) -> bool {
     let ast::OneSelect::Select { columns, .. } = one_select else {
         return false;
     };
     columns.iter().any(|col| match col {
         ast::ResultColumn::Expr(_, Some(alias)) if alias.is_explicit() => {
-            alias.name().as_str().eq_ignore_ascii_case(name)
+            same(rules, alias.name().as_str(), name)
         }
         _ => false,
     })
@@ -1489,7 +1527,11 @@ mod tests {
         // The table and the column match without regard to case.
         let mut col = column_referencing("T", "A");
         assert!(rewrite_column_level_fk_parent_columns_if_needed(
-            &mut col, "t", "a", "b"
+            crate::schema::ident::SqliteIdentRules::get(),
+            &mut col,
+            "t",
+            "a",
+            "b"
         ));
         assert_eq!(parent_column(&col).as_str(), "b");
 
@@ -1497,7 +1539,11 @@ mod tests {
         for (parent, column) in [("u", "a"), ("t", "c")] {
             let mut col = column_referencing(parent, column);
             assert!(!rewrite_column_level_fk_parent_columns_if_needed(
-                &mut col, "t", "a", "b"
+                crate::schema::ident::SqliteIdentRules::get(),
+                &mut col,
+                "t",
+                "a",
+                "b"
             ));
             assert_eq!(parent_column(&col).as_str(), column);
         }
@@ -1505,7 +1551,11 @@ mod tests {
         // A name that is already the new name keeps its quotes.
         let mut col = column_referencing("t", "\"b\"");
         assert!(!rewrite_column_level_fk_parent_columns_if_needed(
-            &mut col, "t", "b", "b"
+            crate::schema::ident::SqliteIdentRules::get(),
+            &mut col,
+            "t",
+            "b",
+            "b"
         ));
         assert!(parent_column(&col).quoted_with('"'));
     }
@@ -1531,7 +1581,13 @@ mod tests {
                 let mut copy = col.clone();
                 for cc in &mut copy.constraints {
                     if let ast::ColumnConstraint::ForeignKey { clause, .. } = &mut cc.constraint {
-                        rewrite_fk_parent_cols_if_self_ref(clause, "t", from, to);
+                        rewrite_fk_parent_cols_if_self_ref(
+                            crate::schema::ident::SqliteIdentRules::get(),
+                            clause,
+                            "t",
+                            from,
+                            to,
+                        );
                     }
                 }
                 let changed = copy != col;
@@ -1540,7 +1596,13 @@ mod tests {
                 let mut actual = col;
                 let case = format!("REFERENCES {parent}({parent_col}), {from} -> {to}");
                 assert_eq!(
-                    rewrite_column_level_fk_parent_columns_if_needed(&mut actual, "t", from, to),
+                    rewrite_column_level_fk_parent_columns_if_needed(
+                        crate::schema::ident::SqliteIdentRules::get(),
+                        &mut actual,
+                        "t",
+                        from,
+                        to
+                    ),
                     changed,
                     "{case}"
                 );

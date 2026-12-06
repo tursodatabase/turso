@@ -1416,7 +1416,7 @@ fn any_trigger_inserts_into(
             .flat_map(|trigger| trigger.commands.iter())
             .any(|command| {
                 matches!(command, ast::TriggerCmd::Insert { tbl_name, .. }
-                    if normalize_ident(resolver.schema().ident_rules(), tbl_name.as_str()).eq_ignore_ascii_case(table_name))
+                    if crate::schema::ident::same(resolver.schema().ident_rules(), normalize_ident(resolver.schema().ident_rules(), tbl_name.as_str()), table_name))
             })
     };
     resolver.with_schema(namespace.database_id, |schema| {
@@ -2617,7 +2617,11 @@ impl<'a> Insertion<'a> {
     }
 
     /// Returns the column mapping for a given column name.
-    pub fn get_col_mapping_by_name(&self, name: &str) -> Option<&ColMapping<'a>> {
+    pub fn get_col_mapping_by_name(
+        &self,
+        rules: &dyn crate::schema::ident::IdentRules,
+        name: &str,
+    ) -> Option<&ColMapping<'a>> {
         if let InsertionKey::RowidAlias(mapping) = &self.key {
             // If the key is a rowid alias, a NULL is emitted as the column value,
             // so we need to return the key mapping instead so that the non-NULL rowid is used
@@ -2626,7 +2630,7 @@ impl<'a> Insertion<'a> {
                 .column
                 .name
                 .as_ref()
-                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                .is_some_and(|n| crate::schema::ident::same(rules, n, name))
             {
                 return Some(mapping);
             }
@@ -2635,7 +2639,7 @@ impl<'a> Insertion<'a> {
             col.column
                 .name
                 .as_ref()
-                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                .is_some_and(|n| crate::schema::ident::same(rules, n, name))
         })
     }
 }
@@ -2781,7 +2785,7 @@ fn build_insertion<'a>(
                 }
             } else if !ROWID_STRS
                 .iter()
-                .any(|s| s.eq_ignore_ascii_case(&column_name))
+                .any(|s| crate::schema::ident::same(table.ident_rules(), s, &column_name))
             {
                 crate::bail_parse_error!(
                     "table {} has no column named {}",
@@ -2854,7 +2858,9 @@ fn rowid_value_index(table: &Table, columns: &[ast::Name]) -> Option<usize> {
             let name = normalize_ident(table.ident_rules(), name.as_str());
             match table.get_column_by_name(&name) {
                 Some((_, column)) => column.is_rowid_alias(),
-                None => ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&name)),
+                None => ROWID_STRS
+                    .iter()
+                    .any(|s| crate::schema::ident::same(table.ident_rules(), s, &name)),
             }
         })
     }
@@ -3095,14 +3101,14 @@ fn emit_pk_uniqueness_check(
             .iter()
             .map(|(name, _)| {
                 let col = insertion
-                    .get_col_mapping_by_name(name)
+                    .get_col_mapping_by_name(ctx.table.name.rules(), name)
                     .unwrap_or_else(|| panic!("primary key column missing from insertion: {name}"));
                 col.column.affinity().aff_mask()
             })
             .collect::<String>();
         for (i, (name, _)) in ctx.table.primary_key_columns.iter().enumerate() {
             let src_reg = insertion
-                .get_col_mapping_by_name(name)
+                .get_col_mapping_by_name(ctx.table.name.rules(), name)
                 .unwrap_or_else(|| panic!("primary key column missing from insertion: {name}"))
                 .register;
             program.emit_insn(Insn::Copy {
@@ -4066,7 +4072,7 @@ fn emit_index_column_value_for_insert(
             dest_reg,
         )?;
     } else {
-        let Some(cm) = insertion.get_col_mapping_by_name(&idx_col.name) else {
+        let Some(cm) = insertion.get_col_mapping_by_name(table.name.rules(), &idx_col.name) else {
             return Err(LimboError::PlanningError(
                 "Column not found in INSERT".to_string(),
             ));
@@ -4548,7 +4554,7 @@ fn build_parent_key_image_for_insert(
             insertion.key_register()
         } else {
             insertion
-                .get_col_mapping_by_name(pname)
+                .get_col_mapping_by_name(parent_table.name.rules(), pname)
                 .ok_or_else(|| {
                     crate::LimboError::PlanningError(format!(
                         "Column '{}' not present in INSERT image for parent {}",

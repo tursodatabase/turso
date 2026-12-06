@@ -106,13 +106,13 @@ pub fn translate(
         new_program_builder(&connection, StatementAllocationSite::ProgramBuilder, || {
             ProgramBuilder::new(
                 query_mode,
+                schema.ident_rules(),
                 capture_data_changes_info,
                 // These options will be extended whithin each translate program
                 ProgramBuilderOpts::new(1, 32, 2),
             )
         })?;
     program.set_mvcc_enabled(connection.mvcc_enabled());
-    program.set_ident_rules(schema.ident_rules());
     program.flags.set_reads_stored_values(matches!(
         origin,
         crate::statement::StatementOrigin::InternalHelper
@@ -997,8 +997,12 @@ mod tests {
 
     #[test]
     fn view_expansion_restores_context_after_errors() {
-        let mut program =
-            ProgramBuilder::new(QueryMode::Normal, None, ProgramBuilderOpts::new(0, 0, 0));
+        let mut program = ProgramBuilder::new(
+            QueryMode::Normal,
+            crate::schema::ident::SqliteIdentRules::get(),
+            None,
+            ProgramBuilderOpts::new(0, 0, 0),
+        );
 
         let result = program.with_view_expansion(0, "v", |program| {
             // The same view name in another schema is not a circular reference.

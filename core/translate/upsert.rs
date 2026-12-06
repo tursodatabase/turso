@@ -275,14 +275,15 @@ pub fn resolve_upsert_target(
             let key = idx.bound_key_expr(pos);
             let key_collation = ic.collation.to_string();
             let is_key = |(target, collation): &(&ast::Expr, Option<&str>)| {
-                collation.is_none_or(|c| c.eq_ignore_ascii_case(&key_collation))
-                    && match &key {
-                        Some(key) => exprs_are_equivalent_as_written(target, key),
-                        None => matches!(
-                            target,
-                            ast::Expr::Column { column, .. } if *column == ic.pos_in_table
-                        ),
-                    }
+                collation.is_none_or(|c| {
+                    crate::schema::ident::same(table.ident_rules(), c, &key_collation)
+                }) && match &key {
+                    Some(key) => exprs_are_equivalent_as_written(target, key),
+                    None => matches!(
+                        target,
+                        ast::Expr::Column { column, .. } if *column == ic.pos_in_table
+                    ),
+                }
             };
             if !targets.iter().any(is_key) {
                 continue 'indexes;

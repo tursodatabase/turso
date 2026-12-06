@@ -2169,7 +2169,7 @@ impl Schema {
     {
         let rules = self.ident_rules;
         let objects = self.namespace_mut(NamespaceId::ROOT);
-        let vtab = crate::vtab::VirtualTable::wrap_internal_table(table)?;
+        let vtab = crate::vtab::VirtualTable::wrap_internal_table(table, rules)?;
         let name = vtab.name.clone();
         let lookup_name = normalize_ident(rules, &name);
         objects
@@ -3410,7 +3410,7 @@ impl Schema {
             .by_table()
             .get(&name)?
             .iter()
-            .find(|index| index.name.eq_ignore_ascii_case(index_name))
+            .find(|index| ident::same(self.ident_rules, &index.name, index_name))
     }
 
     /// The index of the namespace named `name`, in any case of ASCII
@@ -5000,7 +5000,7 @@ impl Schema {
                 };
                 for fk in &child.foreign_keys {
                     if fk.parent_namespace != namespace
-                        || !fk.parent_table.eq_ignore_ascii_case(&target)
+                        || !ident::same(self.ident_rules, &fk.parent_table, &target)
                     {
                         continue;
                     }
@@ -5049,7 +5049,7 @@ impl Schema {
         for fk in &child.foreign_keys {
             if let Some(updated_cols) = updated_cols {
                 let is_self_ref = fk.parent_namespace == namespace
-                    && child.name.eq_ignore_ascii_case(fk.parent_table.as_str());
+                    && ident::same(self.ident_rules, &child.name, &fk.parent_table);
                 if !is_self_ref && !fk.child_key_assigned(&child, updated_cols) {
                     continue;
                 }
@@ -5235,7 +5235,8 @@ impl Schema {
                             .zip(parent_cols.iter())
                             .zip(parent_collations.iter())
                             .all(|((ic, pc), collation)| {
-                                ic.name.eq_ignore_ascii_case(pc) && ic.collation == *collation
+                                ident::same(self.ident_rules, &ic.name, pc)
+                                    && ic.collation == *collation
                             })
                 })
                 .cloned();
@@ -5275,7 +5276,7 @@ impl Schema {
                 };
                 bt.foreign_keys.iter().any(|fk| {
                     fk.parent_namespace == namespace
-                        && fk.parent_table.eq_ignore_ascii_case(table_name)
+                        && ident::same(self.ident_rules, &fk.parent_table, table_name)
                 })
             })
         })
@@ -5502,6 +5503,7 @@ impl TryClone for VirtualTable {
             vtab_id: self.vtab_id,
             is_droppable: self.is_droppable,
             innocuous: self.innocuous,
+            ident_rules: self.ident_rules,
         })
     }
 }
@@ -5546,6 +5548,7 @@ impl TryClone for FromClauseSubquery {
             result_columns_start_reg: self.result_columns_start_reg,
             materialized_cursor_id: self.materialized_cursor_id,
             cte: self.cte,
+            rules: self.rules,
         })
     }
 }
@@ -5559,6 +5562,7 @@ impl TryClone for RecursiveCteInput {
             columns: self.columns.try_clone()?,
             column_types: self.column_types.clone(),
             renamed_columns: self.renamed_columns.clone(),
+            rules: self.rules,
         })
     }
 }
@@ -5845,18 +5849,18 @@ impl Table {
         }
     }
 
-    /// The name of the table. For a B-tree table, it is the name as the
-    /// statement that made the table wrote it. Compare it with
-    /// `eq_ignore_ascii_case`.
+    /// The rules that say when two names are the same name in this table.
     pub fn ident_rules(&self) -> &'static dyn IdentRules {
         match self {
             Self::BTree(table) => table.name.rules(),
-            Self::Virtual(_) | Self::FromClauseSubquery(_) | Self::RecursiveCteInput(_) => {
-                SqliteIdentRules::get()
-            }
+            Self::FromClauseSubquery(subquery) => subquery.rules,
+            Self::RecursiveCteInput(input) => input.rules,
+            Self::Virtual(table) => table.ident_rules,
         }
     }
 
+    /// The name of the table. For a B-tree table, it is the name as the
+    /// statement that made the table wrote it.
     pub fn name(&self) -> &str {
         match self {
             Self::BTree(table) => table.name.as_str(),
@@ -6136,7 +6140,7 @@ pub(crate) struct GeneratedColGraph {
 }
 
 impl GeneratedColGraph {
-    fn build(columns: &[Column]) -> Result<Self> {
+    fn build(rules: &dyn IdentRules, columns: &[Column]) -> Result<Self> {
         let n = columns.len();
 
         let mut direct_deps = try_vec![ColumnMask::default(); n]?;
@@ -6151,7 +6155,7 @@ impl GeneratedColGraph {
                 continue;
             };
             let mut direct = BitSet::default();
-            collect_column_dependencies_of_gencol(expr, columns, &mut direct);
+            collect_column_dependencies_of_gencol(rules, expr, columns, &mut direct);
             if direct.get(j) {
                 bail_parse_error!(
                     "generated column \"{}\" cannot reference itself",
@@ -7176,7 +7180,7 @@ impl BTreeTable {
         if let Some(graph) = self.column_dependencies.0.get() {
             return Ok(graph);
         }
-        let graph = GeneratedColGraph::build(&self.columns)?;
+        let graph = GeneratedColGraph::build(self.name.rules(), &self.columns)?;
         // we ignore a concurrent initialization, because OnceLock::get_or_try_init is still nightly-only
         let _ = self.column_dependencies.0.set(graph);
         Ok(self
@@ -7412,6 +7416,8 @@ pub struct FromClauseSubquery {
     /// CTE-specific materialization metadata, when this FROM-subquery is a CTE
     /// reference rather than an inline derived table.
     pub cte: Option<FromClauseSubqueryCteMetadata>,
+    /// The rules that compare the names of the columns.
+    pub(crate) rules: &'static dyn IdentRules,
 }
 
 /// Name data that an outer query can use through a parenthesized join.
@@ -7454,7 +7460,12 @@ pub(crate) enum ParenthesizedJoinColumnSource {
 }
 
 impl ParenthesizedJoinColumnSource {
-    pub(crate) fn matches_table(&self, database_id: Option<usize>, table_name: &str) -> bool {
+    pub(crate) fn matches_table(
+        &self,
+        rules: &dyn IdentRules,
+        database_id: Option<usize>,
+        table_name: &str,
+    ) -> bool {
         match self {
             Self::Using { .. } => false,
             Self::Table {
@@ -7467,12 +7478,12 @@ impl ParenthesizedJoinColumnSource {
                 table_name: saved_table,
             } => {
                 database_id.is_none_or(|database| *saved_database == Some(database))
-                    && saved_table.eq_ignore_ascii_case(table_name)
+                    && ident::same(rules, saved_table, table_name)
             }
         }
     }
 
-    pub(crate) fn matches_column_name(&self, column_name: &str) -> bool {
+    pub(crate) fn matches_column_name(&self, rules: &dyn IdentRules, column_name: &str) -> bool {
         match self {
             Self::Using {
                 column_name: saved_column,
@@ -7480,7 +7491,7 @@ impl ParenthesizedJoinColumnSource {
             | Self::Table {
                 column_name: saved_column,
                 ..
-            } => saved_column.eq_ignore_ascii_case(column_name),
+            } => ident::same(rules, saved_column, column_name),
             Self::RowId { .. } => ROWID_STRS
                 .iter()
                 .any(|name| name.eq_ignore_ascii_case(column_name)),
@@ -7506,6 +7517,8 @@ pub struct RecursiveCteInput {
     pub(crate) column_types: Vec<ExprType>,
     /// The columns whose name is not the name that the query gave them.
     pub(crate) renamed_columns: Vec<RenamedColumn>,
+    /// The rules that compare the names of the columns.
+    pub(crate) rules: &'static dyn IdentRules,
 }
 
 /// A column of a subquery whose name is not the name that the query gave it.
@@ -7591,16 +7604,21 @@ pub fn collect_column_dependencies_of_expr(rules: &dyn IdentRules, expr: &Expr) 
 
 /// Sets in `out` the position in `columns` of each column that `expr`, a
 /// generation expression as written, names.
-fn collect_column_dependencies_of_gencol(expr: &Expr, columns: &[Column], out: &mut BitSet) {
+fn collect_column_dependencies_of_gencol(
+    rules: &dyn IdentRules,
+    expr: &Expr,
+    columns: &[Column],
+    out: &mut BitSet,
+) {
     let _ = walk_expr(expr, &mut |e| {
         match e {
             Expr::Id(name) | Expr::Name(name) => {
-                if let Some(idx) = find_column_index_by_name(columns, name.as_str()) {
+                if let Some(idx) = find_column_index_by_name(rules, columns, name.as_str()) {
                     out.set(idx)?;
                 }
             }
             Expr::Qualified(_, col) | Expr::DoublyQualified(_, _, col) => {
-                if let Some(idx) = find_column_index_by_name(columns, col.as_str()) {
+                if let Some(idx) = find_column_index_by_name(rules, columns, col.as_str()) {
                     out.set(idx)?;
                 }
             }
@@ -7616,11 +7634,15 @@ fn collect_column_dependencies_of_gencol(expr: &Expr, columns: &[Column], out: &
     });
 }
 
-fn find_column_index_by_name(columns: &[Column], col_name: &str) -> Option<usize> {
+fn find_column_index_by_name(
+    rules: &dyn IdentRules,
+    columns: &[Column],
+    col_name: &str,
+) -> Option<usize> {
     columns.iter().enumerate().find_map(|(i, col)| {
         col.name
             .as_ref()
-            .filter(|name| name.eq_ignore_ascii_case(col_name))
+            .filter(|name| ident::same(rules, name, col_name))
             .map(|_| i)
     })
 }
@@ -8062,7 +8084,7 @@ pub fn create_table(
                     }
                 } else if primary_key_columns
                     .iter()
-                    .any(|(col_name, _)| col_name.eq_ignore_ascii_case(&name))
+                    .any(|(col_name, _)| ident::same(rules, col_name, &name))
                 {
                     if generated.is_some() {
                         crate::bail_parse_error!(
@@ -8139,7 +8161,7 @@ pub fn create_table(
         let pk_col = cols.iter().find(|c| {
             c.name
                 .as_deref()
-                .is_some_and(|n| n.eq_ignore_ascii_case(pk_col_name))
+                .is_some_and(|n| ident::same(rules, n, pk_col_name))
         });
 
         if let Some(col) = pk_col {
@@ -8222,7 +8244,7 @@ pub fn create_table(
                             .columns
                             .iter()
                             .zip(unique_sets[j].columns.iter())
-                            .all(|(a, b)| a.name.eq_ignore_ascii_case(&b.name))
+                            .all(|(a, b)| ident::same(rules, &a.name, &b.name))
                     {
                         // SQLite rejects duplicate constraints on the same columns when both
                         // specify ON CONFLICT with different resolve types.
@@ -8505,10 +8527,7 @@ impl ResolvedFkRef {
     /// Whether this foreign key's child table is the same table as its parent.
     pub fn is_self_referencing(&self) -> bool {
         self.child_namespace == self.fk.parent_namespace
-            && self
-                .child_table
-                .name
-                .eq_ignore_ascii_case(self.fk.parent_table.as_str())
+            && self.child_table.name.is(self.fk.parent_table.as_str())
     }
 
     /// Returns if any referenced parent column can change when these column positions are updated.

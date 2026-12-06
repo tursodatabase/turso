@@ -799,9 +799,13 @@ pub fn translate_alter_table(
                         .iter()
                         .filter(|fk| fk.placement == ConstraintPlacement::Table)
                         .find_map(|fk| {
-                            fk.child_columns
-                                .iter()
-                                .find(|c| c.eq_ignore_ascii_case(column_name))
+                            fk.child_columns.iter().find(|c| {
+                                crate::schema::ident::same(
+                                    resolver.schema().ident_rules(),
+                                    c,
+                                    column_name,
+                                )
+                            })
                         })
                     {
                         return Err(LimboError::UndefinedColumn(format!(
@@ -836,9 +840,13 @@ pub fn translate_alter_table(
             // rowid, the name refers to the rowid after the drop. Then a CHECK constraint
             // that uses the name stays valid, and SQLite allows the drop.
             let name_means_rowid_after_drop = btree.has_rowid
-                && ROWID_STRS
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(&col_normalized));
+                && ROWID_STRS.iter().any(|name| {
+                    crate::schema::ident::same(
+                        resolver.schema().ident_rules(),
+                        name,
+                        &col_normalized,
+                    )
+                });
             for check in &btree.check_constraints {
                 if check.column.as_ref().is_some_and(|col| {
                     normalize_ident(resolver.schema().ident_rules(), col) == col_normalized
@@ -1472,7 +1480,9 @@ pub fn translate_alter_table(
                 )));
             };
 
-            if !col_name.eq_ignore_ascii_case(from) && btree.get_column(col_name).is_some() {
+            if !crate::schema::ident::same(resolver.schema().ident_rules(), col_name, from)
+                && btree.get_column(col_name).is_some()
+            {
                 return Err(LimboError::ParseError(format!(
                     "duplicate column name: \"{col_name}\""
                 )));
@@ -2414,7 +2424,12 @@ fn rewrite_index_for_column_rewrite(
     let mut rewritten_index = index.clone();
     for column in &mut rewritten_index.columns {
         if let Some(expr) = &mut column.expr {
-            rename_identifiers(expr.as_mut(), old_column_name, new_column_name);
+            rename_identifiers(
+                rewritten_table.name.rules(),
+                expr.as_mut(),
+                old_column_name,
+                new_column_name,
+            );
             if column.pos_in_table == EXPR_INDEX_SENTINEL {
                 column.name = expr.to_string();
             }
@@ -2433,7 +2448,12 @@ fn rewrite_index_for_column_rewrite(
     }
 
     if let Some(where_clause) = &mut rewritten_index.where_clause {
-        rename_identifiers(where_clause, old_column_name, new_column_name);
+        rename_identifiers(
+            rewritten_table.name.rules(),
+            where_clause,
+            old_column_name,
+            new_column_name,
+        );
     }
 
     Arc::new(rewritten_index)
@@ -2844,19 +2864,23 @@ fn rewrite_trigger_sql_for_table_rename(
     // candidate set by iterating temp schema triggers for renames in
     // main only.
     let qualifier_matches = match tbl_name.namespace.as_ref() {
-        Some(db) => db.as_str().eq_ignore_ascii_case(renamed_db_name),
+        Some(db) => crate::schema::ident::same(dialect.ident_rules(), db.as_str(), renamed_db_name),
         None => true,
     };
-    let new_tbl_name =
-        if qualifier_matches && tbl_name.name.as_str().eq_ignore_ascii_case(old_table_name) {
-            ast::QualifiedName {
-                namespace: tbl_name.namespace,
-                name: ast::Name::exact(new_table_name.to_string()),
-                alias: None,
-            }
-        } else {
-            tbl_name
-        };
+    let new_tbl_name = if qualifier_matches
+        && crate::schema::ident::same(
+            dialect.ident_rules(),
+            tbl_name.name.as_str(),
+            old_table_name,
+        ) {
+        ast::QualifiedName {
+            namespace: tbl_name.namespace,
+            name: ast::Name::exact(new_table_name.to_string()),
+            alias: None,
+        }
+    } else {
+        tbl_name
+    };
 
     if let Some(ref mut when) = when_clause {
         rewrite_check_expr_table_refs(dialect.ident_rules(), when, old_table_name, new_table_name);
@@ -2991,9 +3015,15 @@ fn rewrite_trigger_sql_for_column_rename(
                         let ns_norm = normalize_ident(resolver.schema().ident_rules(), ns.as_str());
                         let col_norm =
                             normalize_ident(resolver.schema().ident_rules(), col.as_str());
-                        if (ns_norm.eq_ignore_ascii_case("new")
-                            || ns_norm.eq_ignore_ascii_case("old"))
-                            && col_norm == *old_col_norm
+                        if (crate::schema::ident::same(
+                            resolver.schema().ident_rules(),
+                            &ns_norm,
+                            "new",
+                        ) || crate::schema::ident::same(
+                            resolver.schema().ident_rules(),
+                            ns_norm,
+                            "old",
+                        )) && col_norm == *old_col_norm
                             && is_renaming_trigger_table
                             && trigger_table.get_column(&col_norm).is_some()
                         {
@@ -3167,7 +3197,12 @@ impl TargetQualifiers {
             );
             match select_table {
                 ast::SelectTable::Table(name, alias, _)
-                    if !is_cte && name.name.as_str().eq_ignore_ascii_case(target_table_name) =>
+                    if !is_cte
+                        && crate::schema::ident::same(
+                            resolver.schema().ident_rules(),
+                            name.name.as_str(),
+                            target_table_name,
+                        ) =>
                 {
                     from_has_target_table = true;
                     let alias = alias.as_ref().map(|alias| {
@@ -3233,10 +3268,9 @@ fn trigger_from_table_has_column(
             .get_view(namespace.id, &table_name_norm)
             .is_some_and(|view| {
                 view.columns.iter().any(|column| {
-                    column
-                        .name
-                        .as_deref()
-                        .is_some_and(|name| name.eq_ignore_ascii_case(col_norm))
+                    column.name.as_deref().is_some_and(|name| {
+                        crate::schema::ident::same(resolver.schema().ident_rules(), name, col_norm)
+                    })
                 })
             })
     })
@@ -3331,7 +3365,11 @@ impl TriggerColumnRename<'_> {
                 if is_renaming_update_table {
                     for set in sets.iter_mut() {
                         for col_name in &mut set.col_names {
-                            if col_name.as_str().eq_ignore_ascii_case(old_col_norm) {
+                            if crate::schema::ident::same(
+                                self.resolver.schema().ident_rules(),
+                                col_name.as_str(),
+                                old_col_norm,
+                            ) {
                                 if let Some(new_col_norm) = mode.rewritten_name() {
                                     *col_name = ast::Name::from_string(new_col_norm);
                                 } else {
@@ -3371,9 +3409,17 @@ impl TriggerColumnRename<'_> {
                 upsert,
                 ..
             } => {
-                if tbl_name.as_str().eq_ignore_ascii_case(target_table_name) {
+                if crate::schema::ident::same(
+                    self.resolver.schema().ident_rules(),
+                    tbl_name.as_str(),
+                    target_table_name,
+                ) {
                     for col_name in col_names.iter_mut() {
-                        if col_name.as_str().eq_ignore_ascii_case(old_col_norm) {
+                        if crate::schema::ident::same(
+                            self.resolver.schema().ident_rules(),
+                            col_name.as_str(),
+                            old_col_norm,
+                        ) {
                             if let Some(new_col_norm) = mode.rewritten_name() {
                                 *col_name = ast::Name::from_string(new_col_norm);
                             } else {
@@ -3429,7 +3475,12 @@ impl TriggerColumnRename<'_> {
                 )?;
                 if insert_targets_renamed_table {
                     if let Some(new_col_norm) = mode.rewritten_name() {
-                        rename_excluded_column_refs(&mut target.expr, old_col_norm, new_col_norm)?;
+                        rename_excluded_column_refs(
+                            self.trigger_table.name.rules(),
+                            &mut target.expr,
+                            old_col_norm,
+                            new_col_norm,
+                        )?;
                     }
                 }
             }
@@ -3442,7 +3493,12 @@ impl TriggerColumnRename<'_> {
                 )?;
                 if insert_targets_renamed_table {
                     if let Some(new_col_norm) = mode.rewritten_name() {
-                        rename_excluded_column_refs(where_clause, old_col_norm, new_col_norm)?;
+                        rename_excluded_column_refs(
+                            self.trigger_table.name.rules(),
+                            where_clause,
+                            old_col_norm,
+                            new_col_norm,
+                        )?;
                     }
                 }
             }
@@ -3452,7 +3508,11 @@ impl TriggerColumnRename<'_> {
             for set in sets {
                 if insert_targets_renamed_table {
                     for col_name in &mut set.col_names {
-                        if col_name.as_str().eq_ignore_ascii_case(old_col_norm) {
+                        if crate::schema::ident::same(
+                            self.resolver.schema().ident_rules(),
+                            col_name.as_str(),
+                            old_col_norm,
+                        ) {
                             if let Some(new_col_norm) = mode.rewritten_name() {
                                 *col_name = ast::Name::from_string(new_col_norm);
                             } else {
@@ -3469,7 +3529,12 @@ impl TriggerColumnRename<'_> {
                 )?;
                 if insert_targets_renamed_table {
                     if let Some(new_col_norm) = mode.rewritten_name() {
-                        rename_excluded_column_refs(&mut set.expr, old_col_norm, new_col_norm)?;
+                        rename_excluded_column_refs(
+                            self.trigger_table.name.rules(),
+                            &mut set.expr,
+                            old_col_norm,
+                            new_col_norm,
+                        )?;
                     }
                 }
             }
@@ -3482,7 +3547,12 @@ impl TriggerColumnRename<'_> {
                 )?;
                 if insert_targets_renamed_table {
                     if let Some(new_col_norm) = mode.rewritten_name() {
-                        rename_excluded_column_refs(expr, old_col_norm, new_col_norm)?;
+                        rename_excluded_column_refs(
+                            self.trigger_table.name.rules(),
+                            expr,
+                            old_col_norm,
+                            new_col_norm,
+                        )?;
                     }
                 }
             }
@@ -3537,6 +3607,7 @@ impl TriggerColumnRename<'_> {
         let body = &select.body;
         for sorted_col in &mut select.order_by {
             if crate::schema::alter_table::is_order_by_alias_ref(
+                self.trigger_table.name.rules(),
                 body,
                 &sorted_col.expr,
                 self.old_col_norm,
@@ -3873,7 +3944,13 @@ impl TriggerColumnRename<'_> {
                 // double-rewrite if the context table and the trigger
                 // table shared a name, because two branches both issued
                 // a rewrite on the same `col` node.
-                if ns_norm.eq_ignore_ascii_case("new") || ns_norm.eq_ignore_ascii_case("old") {
+                if crate::schema::ident::same(self.resolver.schema().ident_rules(), &ns_norm, "new")
+                    || crate::schema::ident::same(
+                        self.resolver.schema().ident_rules(),
+                        &ns_norm,
+                        "old",
+                    )
+                {
                     if is_renaming_trigger_table && trigger_table.get_column(&col_norm).is_some() {
                         if let Some(new_col_norm) = mode.rewritten_name() {
                             *col = ast::Name::from_string(new_col_norm);
@@ -3895,7 +3972,11 @@ impl TriggerColumnRename<'_> {
                         return Err(no_such_column_error(&error_column_ref));
                     }
                 } else if is_renaming_trigger_table
-                    && ns_norm.eq_ignore_ascii_case(trigger_table_name)
+                    && crate::schema::ident::same(
+                        self.resolver.schema().ident_rules(),
+                        &ns_norm,
+                        trigger_table_name,
+                    )
                     && trigger_table.get_column(&col_norm).is_some()
                 {
                     if let Some(new_col_norm) = mode.rewritten_name() {
@@ -3977,6 +4058,7 @@ fn from_clause_tables(from: &Option<ast::FromClause>) -> impl Iterator<Item = &a
 }
 
 fn rename_excluded_column_refs(
+    rules: &dyn crate::schema::ident::IdentRules,
     expr: &mut ast::Expr,
     old_col_norm: &str,
     new_col_norm: &str,
@@ -3984,7 +4066,7 @@ fn rename_excluded_column_refs(
     walk_expr_mut(expr, &mut |e: &mut ast::Expr| -> Result<WalkControl> {
         if let ast::Expr::Qualified(ns, col) | ast::Expr::DoublyQualified(_, ns, col) = e {
             if ns.as_str().eq_ignore_ascii_case("excluded")
-                && col.as_str().eq_ignore_ascii_case(old_col_norm)
+                && crate::schema::ident::same(rules, col.as_str(), old_col_norm)
             {
                 *col = ast::Name::from_string(new_col_norm);
             }
@@ -4574,7 +4656,13 @@ impl DropColumnCheck<'_> {
             ast::Expr::Qualified(ns, col) => {
                 let ns_norm = normalize_ident(self.resolver.schema().ident_rules(), ns.as_str());
                 let col_norm = normalize_ident(self.resolver.schema().ident_rules(), col.as_str());
-                if ns_norm.eq_ignore_ascii_case("new") || ns_norm.eq_ignore_ascii_case("old") {
+                if crate::schema::ident::same(self.resolver.schema().ident_rules(), &ns_norm, "new")
+                    || crate::schema::ident::same(
+                        self.resolver.schema().ident_rules(),
+                        &ns_norm,
+                        "old",
+                    )
+                {
                     // NEW.col / OLD.col — validate against owning table columns
                     if let Some(ref cols) = owning_table_columns {
                         if !cols.contains(&col_norm) {

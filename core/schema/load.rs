@@ -785,9 +785,12 @@ mod tests {
             schema.dialect_schema = Some(Arc::new("loaded before the reload"));
         })
         .unwrap();
-        let mut fresh = crate::schema::builtin::schema_builder(false)
-            .unwrap()
-            .build();
+        let mut fresh = crate::schema::builtin::schema_builder(
+            crate::schema::ident::SqliteIdentRules::get(),
+            false,
+        )
+        .unwrap()
+        .build();
         fresh.schema_version = conn.schema.read().schema_version;
         let seen = Arc::new(Mutex::new(None));
         let mut loader = SchemaLoader::new(

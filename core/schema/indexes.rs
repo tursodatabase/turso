@@ -2,7 +2,7 @@
 
 use crate::alloc::*;
 use crate::ast::ResolveType;
-use crate::schema::ident::IdentRules;
+use crate::schema::ident::{same, IdentRules};
 use crate::schema::Index;
 use crate::util::normalize_ident;
 use crate::{turso_assert, turso_debug_assert};
@@ -47,11 +47,10 @@ impl NamespaceIndexes {
     pub fn by_name(&self, rules: &dyn IdentRules, name: &str) -> Option<&Arc<Index>> {
         let name = normalize_ident(rules, name);
         let table_name = self.table_by_index_name.get(&name)?;
-        let index = self.by_table.get(table_name).and_then(|indexes| {
-            indexes
-                .iter()
-                .find(|index| index.name.eq_ignore_ascii_case(&name))
-        });
+        let index = self
+            .by_table
+            .get(table_name)
+            .and_then(|indexes| indexes.iter().find(|index| same(rules, &index.name, &name)));
         turso_assert!(
             index.is_some(),
             "the index name map names a table that does not have the index",
@@ -117,7 +116,7 @@ impl NamespaceIndexes {
         self.by_table
             .get_mut(table_name)
             .expect("Must have the index")
-            .retain(|other| !other.name.eq_ignore_ascii_case(index_name));
+            .retain(|other| !same(rules, &other.name, index_name));
     }
 
     /// Takes every index of the table with lookup name `table_name` out of

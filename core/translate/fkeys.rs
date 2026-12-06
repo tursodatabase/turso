@@ -652,7 +652,7 @@ pub fn emit_parent_index_key_change_checks(
             fk_ref
                 .parent_unique_index
                 .as_ref()
-                .is_some_and(|idx| idx.name.eq_ignore_ascii_case(index.name.as_str()))
+                .is_some_and(|idx| idx.name.is(index.name.as_str()))
         })
         .collect();
 
@@ -744,10 +744,7 @@ pub fn emit_fk_parent_pk_change_counters(
         //   UPDATE t SET id = 2, pid = 2 WHERE id = 1   -- (1,1) to (2,2): valid
         //   UPDATE t SET id = 2 WHERE id = 1            -- (1,1) to (2,1): violation
         let self_exclude_rowid = (fk_ref.child_namespace == fk_ref.fk.parent_namespace
-            && fk_ref
-                .child_table
-                .name
-                .eq_ignore_ascii_case(parent_table.name.as_str()))
+            && fk_ref.child_table.name.is(parent_table.name.as_str()))
         .then_some(current_rowid_reg);
         emit_fk_parent_key_probe(
             program,
@@ -869,7 +866,11 @@ pub(super) fn child_index_for_fk(
                         .zip(child_cols.iter())
                         .zip(fk_ref.parent_collations.iter())
                         .all(|((ic, cc), collation)| {
-                            ic.name.eq_ignore_ascii_case(cc) && ic.collation == *collation
+                            crate::schema::ident::same(
+                                resolver.schema().ident_rules(),
+                                &ic.name,
+                                cc,
+                            ) && ic.collation == *collation
                         })
             })
             .cloned()
@@ -1474,6 +1475,7 @@ fn emit_fk_action_subprogram(
             || {
                 ProgramBuilder::new_for_subprogram(
                     QueryMode::Normal,
+                    program.ident_rules(),
                     program.capture_data_changes_info().clone(),
                     FK_SUBPROGRAM_OPTS,
                     program.is_mvcc_enabled(),
@@ -1481,7 +1483,6 @@ fn emit_fk_action_subprogram(
                 )
             },
         )?;
-        subprogram_builder.set_ident_rules(program.ident_rules());
         subprogram_builder
             .flags
             .set_writes_stored_values(ctx.new_key_is_stored);
@@ -2173,10 +2174,7 @@ pub fn emit_fk_drop_table_check(
 
     let is_self_ref = |fk_ref: &ResolvedFkRef| {
         fk_ref.child_namespace == namespace.id
-            && fk_ref
-                .child_table
-                .name
-                .eq_ignore_ascii_case(parent_tbl.name.as_str())
+            && fk_ref.child_table.name.is(parent_tbl.name.as_str())
     };
     // Get all FK references to this parent table. SQLite's
     // `sqlite3FkDropTable` deletes the rows in rowid order, so the child rows
@@ -2463,8 +2461,12 @@ mod tests {
 
     #[test]
     fn key_change_check_treats_nulls_as_equal() {
-        let mut program =
-            ProgramBuilder::new(QueryMode::Normal, None, ProgramBuilderOpts::new(0, 4, 2));
+        let mut program = ProgramBuilder::new(
+            QueryMode::Normal,
+            crate::schema::ident::SqliteIdentRules::get(),
+            None,
+            ProgramBuilderOpts::new(0, 4, 2),
+        );
         let skip = program.allocate_label();
         let changed = program.allocate_label();
 

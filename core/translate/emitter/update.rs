@@ -375,14 +375,12 @@ fn open_update_loop<'a>(
                     .indexes_to_update
                     .iter()
                     .zip(&index_cursors)
-                    .find(|(idx, _)| idx.name.eq_ignore_ascii_case(index.name.as_str()))
+                    .find(|(idx, _)| idx.name.is(index.name.as_str()))
                     .map(|(_, (cursor_id, _))| *cursor_id);
 
                 let cursor = if let Some(cursor) = existing_cursor {
                     cursor
-                } else if iteration_index_name
-                    .is_some_and(|name| name.eq_ignore_ascii_case(index.name.as_str()))
-                {
+                } else if iteration_index_name.is_some_and(|name| name.is(index.name.as_str())) {
                     // This index is being used for iteration - reuse that cursor
                     program.resolve_cursor_id(&CursorKey::index(internal_id, index.clone()))
                 } else {
@@ -931,10 +929,13 @@ fn emit_update_column_values<'a>(
                 GeneratedType::NotGenerated | GeneratedType::Stored { .. } => {
                     let column_idx_in_index = column_ctx.index.as_ref().and_then(|(idx, _)| {
                         idx.columns.iter().position(|c| {
-                            table_column
-                                .name
-                                .as_ref()
-                                .is_some_and(|tc_name| c.name.eq_ignore_ascii_case(tc_name))
+                            table_column.name.as_ref().is_some_and(|tc_name| {
+                                crate::schema::ident::same(
+                                    table_references.ident_rules(),
+                                    &c.name,
+                                    tc_name,
+                                )
+                            })
                         })
                     });
 

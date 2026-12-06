@@ -1385,6 +1385,7 @@ fn add_join_group_table(
             result_columns_start_reg: None,
             materialized_cursor_id: None,
             cte: None,
+            rules: resolver.schema().ident_rules(),
         },
     );
     joined_table.has_alias = true;
@@ -1438,13 +1439,15 @@ fn parenthesized_join_output_columns(
         }
 
         let hidden_by_using = |column_name: &str| {
-            source_table
-                .join_info
-                .as_ref()
-                .is_some_and(|join| join.merges_column(column_name))
-                || next_using
-                    .iter()
-                    .any(|name| name.as_str().eq_ignore_ascii_case(column_name))
+            source_table.join_info.as_ref().is_some_and(|join| {
+                join.merges_column(source_table.table.ident_rules(), column_name)
+            }) || next_using.iter().any(|name| {
+                crate::schema::ident::same(
+                    resolver.schema().ident_rules(),
+                    name.as_str(),
+                    column_name,
+                )
+            })
         };
 
         let database_id = matches!(source_table.table, Table::BTree(_) | Table::Virtual(_))
@@ -1536,10 +1539,9 @@ fn parenthesized_join_output_columns(
             .filter(|(_, suffix)| suffix.chars().all(|ch| ch.is_ascii_digit()))
             .map_or(original_name.as_str(), |(base, _)| base);
         while let Some(previous_index) = columns[..column_index].iter().position(|column| {
-            column
-                .name
-                .as_deref()
-                .is_some_and(|name| name.eq_ignore_ascii_case(&column_name))
+            column.name.as_deref().is_some_and(|name| {
+                crate::schema::ident::same(resolver.schema().ident_rules(), name, &column_name)
+            })
         }) {
             // SQLite omits every later collision from `*`. It also hides a
             // repeated merged value from bare-name lookup. An unrelated source
@@ -2280,7 +2282,9 @@ fn plan_join_constraint(
                         .name
                         .as_deref()
                         .zip(right_col.name.as_deref())
-                        .is_some_and(|(l, r)| l.eq_ignore_ascii_case(r))
+                        .is_some_and(|(l, r)| {
+                            crate::schema::ident::same(resolver.schema().ident_rules(), l, r)
+                        })
                     {
                         // SQLite keeps the right column's spelling in the generated USING list.
                         distinct_names.push(ast::Name::exact(
@@ -2329,9 +2333,13 @@ fn plan_join_constraint(
                     // This order decides which error an invalid USING clause reports.
                     let Some((right_col_idx, right_col)) =
                         right_table.columns().iter().enumerate().find(|(_, col)| {
-                            col.name
-                                .as_deref()
-                                .is_some_and(|name| name.eq_ignore_ascii_case(&name_normalized))
+                            col.name.as_deref().is_some_and(|name| {
+                                crate::schema::ident::same(
+                                    resolver.schema().ident_rules(),
+                                    name,
+                                    &name_normalized,
+                                )
+                            })
                         })
                     else {
                         crate::bail_parse_error!(
@@ -2422,6 +2430,7 @@ fn find_left_using_column(
     has_right_or_full_join: bool,
 ) -> Result<Option<ResolvedColumn>> {
     let matches = left_using_column_sources(
+        crate::translate::plan::rules_of_tables(tables),
         tables,
         column_name,
         has_right_or_full_join,
@@ -2430,10 +2439,13 @@ fn find_left_using_column(
             // NATURAL ignores hidden columns. An explicit USING clause can name one.
             table.columns().iter().position(|column| {
                 (!ignore_hidden_columns || !column.hidden())
-                    && column
-                        .name
-                        .as_deref()
-                        .is_some_and(|name| name.eq_ignore_ascii_case(column_name))
+                    && column.name.as_deref().is_some_and(|name| {
+                        crate::schema::ident::same(
+                            crate::translate::plan::rules_of_tables(tables),
+                            name,
+                            column_name,
+                        )
+                    })
             })
         },
     )?;
@@ -2543,7 +2555,9 @@ pub(super) fn expand_star(
                 .collect();
             for (_, col) in table.columns_for_star() {
                 if let Some(col_name) = &col.name {
-                    let in_using = using_cols.iter().any(|u| u.eq_ignore_ascii_case(col_name));
+                    let in_using = using_cols.iter().any(|u| {
+                        crate::schema::ident::same(resolver.schema().ident_rules(), u, col_name)
+                    });
                     let matching_columns = tables
                         .iter()
                         .filter(|other| {
@@ -2575,7 +2589,7 @@ pub(super) fn expand_star(
             if table
                 .join_info
                 .as_ref()
-                .is_some_and(|join| join.merges_column(column_name))
+                .is_some_and(|join| join.merges_column(table.table.ident_rules(), column_name))
             {
                 continue;
             }
@@ -2687,7 +2701,11 @@ pub(crate) fn append_table_star(
                     .enumerate()
                     .filter(|(_, saved_column)| {
                         !saved_column.source.is_rowid()
-                            && saved_column.source.matches_table(None, &normalized_name)
+                            && saved_column.source.matches_table(
+                                table.table.ident_rules(),
+                                None,
+                                &normalized_name,
+                            )
                     })
                     .map(|(column_index, _)| (table_index, column_index)),
             );
@@ -2758,6 +2776,7 @@ fn parenthesized_star_source_match(
     column_name: &str,
 ) -> StarSourceMatch {
     let direct_table = &tables[direct_table_index];
+    let rules = direct_table.table.ident_rules();
     let database_id = matches!(&direct_table.table, Table::BTree(_) | Table::Virtual(_))
         .then_some(direct_table.namespace.database_id);
     let mut first_table_index = None;
@@ -2769,8 +2788,8 @@ fn parenthesized_star_source_match(
             !column.source.is_rowid()
                 && column
                     .source
-                    .matches_table(database_id, &direct_table.identifier)
-                && column.source.matches_column_name(column_name)
+                    .matches_table(rules, database_id, &direct_table.identifier)
+                && column.source.matches_column_name(rules, column_name)
         });
         if !same_source_column {
             continue;
@@ -2781,7 +2800,7 @@ fn parenthesized_star_source_match(
         if !later_join
             .join_info
             .as_ref()
-            .is_some_and(|join| join.merges_column(column_name))
+            .is_some_and(|join| join.merges_column(later_join.table.ident_rules(), column_name))
         {
             return StarSourceMatch::Ambiguous;
         }
@@ -2809,7 +2828,11 @@ fn resolve_star_column(
     let later_joins = tables[table_index + 1..]
         .iter()
         .filter_map(|table| table.join_info.as_ref());
-    if star_column_uses_merged_value(later_joins, column_name) {
+    if star_column_uses_merged_value(
+        tables[table_index].table.ident_rules(),
+        later_joins,
+        column_name,
+    ) {
         // SQLite emits an unqualified name here, so normal USING binding merges its value.
         return Ok(resolve_unqualified_column(tables, column_name)?
             .expect("star expansion found this column"));
@@ -2827,13 +2850,14 @@ fn resolve_star_column(
 /// A later USING clause and a later RIGHT or FULL JOIN are both required.
 /// They can belong to different joins.
 pub fn star_column_uses_merged_value<'a>(
+    rules: &dyn crate::schema::ident::IdentRules,
     later_joins: impl Iterator<Item = &'a JoinInfo>,
     column_name: &str,
 ) -> bool {
     let mut has_later_using = false;
     let mut has_later_right_or_full_join = false;
     for join_info in later_joins {
-        has_later_using |= join_info.merges_column(column_name);
+        has_later_using |= join_info.merges_column(rules, column_name);
         has_later_right_or_full_join |= join_info.keeps_right_rows();
     }
     has_later_using && has_later_right_or_full_join

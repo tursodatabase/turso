@@ -68,7 +68,12 @@ fn run_blob_program(
     let table = conn
         .with_schema_mut(|s| s.get_btree_table(NamespaceId::ROOT, "t").unwrap())
         .unwrap();
-    let mut b = ProgramBuilder::new(QueryMode::Normal, None, ProgramBuilderOpts::new(1, 64, 8));
+    let mut b = ProgramBuilder::new(
+        QueryMode::Normal,
+        turso_core::schema::ident::SqliteIdentRules::get(),
+        None,
+        ProgramBuilderOpts::new(1, 64, 8),
+    );
     b.prologue();
     b.begin_write_operation().unwrap();
     let cursor = b.alloc_cursor_id(CursorType::BTreeTable(table));

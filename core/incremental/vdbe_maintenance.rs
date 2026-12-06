@@ -180,6 +180,7 @@ fn compile_maintenance_plan(
         new_program_builder(connection, StatementAllocationSite::ProgramBuilder, || {
             ProgramBuilder::new_for_subprogram(
                 QueryMode::Normal,
+                schema.ident_rules(),
                 None,
                 ProgramBuilderOpts {
                     num_cursors: 13,

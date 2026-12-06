@@ -997,6 +997,7 @@ pub(crate) fn plan_view(
         new_program_builder(connection, StatementAllocationSite::ProgramBuilder, || {
             ProgramBuilder::new_for_subprogram(
                 QueryMode::Normal,
+                resolver.schema().ident_rules(),
                 None,
                 ProgramBuilderOpts::new(8, 32, 8),
                 connection.mvcc_enabled(),

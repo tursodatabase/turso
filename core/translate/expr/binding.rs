@@ -342,9 +342,9 @@ pub(super) fn resolve_qualified_on_ref(
     normalized_id: &str,
 ) -> Result<Option<QualifiedMatch>> {
     if let Some(col_idx) = table.columns().iter().position(|c| {
-        c.name
-            .as_ref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(normalized_id))
+        c.name.as_ref().is_some_and(|name| {
+            crate::schema::ident::same(table.ident_rules(), name, normalized_id)
+        })
     }) {
         let col = table.columns().get(col_idx).unwrap();
         return Ok(Some(QualifiedMatch::Column {
@@ -1058,7 +1058,11 @@ fn bind_node(
             };
             let normalized_id = normalize_ident(resolver.schema().ident_rules(), id.as_str());
 
-            let alias = find_result_column_by_alias(scope.aliases, &normalized_id);
+            let alias = find_result_column_by_alias(
+                resolver.schema().ident_rules(),
+                scope.aliases,
+                &normalized_id,
+            );
             if alias.is_none() || !scope.aliases_before_columns {
                 let joined_tables = referenced_tables.joined_tables();
                 // First check joined tables
@@ -1368,9 +1372,13 @@ fn bind_node(
 
                 if let Some(table) = table {
                     let col_idx = table.columns().iter().position(|c| {
-                        c.name
-                            .as_ref()
-                            .is_some_and(|name| name.eq_ignore_ascii_case(&normalized_col_name))
+                        c.name.as_ref().is_some_and(|name| {
+                            crate::schema::ident::same(
+                                resolver.schema().ident_rules(),
+                                name,
+                                &normalized_col_name,
+                            )
+                        })
                     });
 
                     if let Some(col_idx) = col_idx {
@@ -1413,9 +1421,13 @@ fn bind_node(
                     .filter(|(tbl_id, _)| !excluded.contains(tbl_id));
                 if let Some((tbl_id, tbl)) = matching_tbl {
                     let col_idx = tbl.columns().iter().position(|c| {
-                        c.name
-                            .as_ref()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(&normalized_col))
+                        c.name.as_ref().is_some_and(|n| {
+                            crate::schema::ident::same(
+                                resolver.schema().ident_rules(),
+                                n,
+                                &normalized_col,
+                            )
+                        })
                     });
                     if let Some(col_idx) = col_idx {
                         let col = &tbl.columns()[col_idx];
@@ -2590,7 +2602,7 @@ fn resolve_unqualified_outer_name<'s>(
     let outer_refs = table_references.outer_query_refs();
     let is_rowid_name = crate::translate::planner::ROWID_STRS
         .iter()
-        .any(|name| name.eq_ignore_ascii_case(column_name));
+        .any(|name| crate::schema::ident::same(table_references.ident_rules(), name, column_name));
     let deepest_table = outer_refs.iter().map(|r| r.scope_depth).max();
     let queries_named = scope.queries_named();
     let mut enclosing_clause = scope.parent;
@@ -2611,6 +2623,7 @@ fn resolve_unqualified_outer_name<'s>(
                 )
             });
         let found = unqualified_column_sources(
+            table_references.ident_rules(),
             &tables,
             column_name,
             |outer_ref| outer_ref.join_info.as_ref(),
@@ -2631,7 +2644,11 @@ fn resolve_unqualified_outer_name<'s>(
             return Ok(Some((column, None)));
         }
         if let Some(clause) = enclosing_clause {
-            if let Some(result_column) = find_result_column_by_alias(clause.aliases, column_name) {
+            if let Some(result_column) = find_result_column_by_alias(
+                table_references.ident_rules(),
+                clause.aliases,
+                column_name,
+            ) {
                 let value =
                     outer_result_column_value(table_references, result_column, column_name)?;
                 return Ok(Some((value, Some((clause, scope_depth + 1)))));
@@ -2703,6 +2720,7 @@ fn outer_result_column_value(
 
 /// The first result column whose alias is `name`.
 fn find_result_column_by_alias<'a>(
+    rules: &dyn crate::schema::ident::IdentRules,
     result_columns: &'a [ResultSetColumn],
     name: &str,
 ) -> Option<&'a ResultSetColumn> {
@@ -2710,7 +2728,7 @@ fn find_result_column_by_alias<'a>(
         result_column
             .alias
             .as_ref()
-            .is_some_and(|alias| alias.eq_ignore_ascii_case(name))
+            .is_some_and(|alias| crate::schema::ident::same(rules, alias, name))
     })
 }
 
@@ -2753,7 +2771,9 @@ pub(in crate::translate) fn lookup_unqualified_column(
         };
     };
     let candidates = join_columns.iter().enumerate().filter(|(_, join_column)| {
-        join_column.source.matches_column_name(column_name)
+        join_column
+            .source
+            .matches_column_name(table.ident_rules(), column_name)
             && if join_column.source.is_rowid() {
                 include_rowid
             } else {
@@ -2810,10 +2830,9 @@ fn resolve_qualified_name(
                 table_found = true;
                 if found.is_some() {
                     let duplicate_is_merged = matches!(column, QualifiedMatch::Column { .. })
-                        && joined_table
-                            .join_info
-                            .as_ref()
-                            .is_some_and(|join| join.merges_column(column_name));
+                        && joined_table.join_info.as_ref().is_some_and(|join| {
+                            join.merges_column(joined_table.table.ident_rules(), column_name)
+                        });
                     if !duplicate_is_merged {
                         return Ok(QualifiedNameMatch::Ambiguous);
                     }
@@ -2910,16 +2929,16 @@ fn qualifier_names_table(
     has_database_qualifier: bool,
 ) -> bool {
     if has_alias || !is_schema_table(table) {
-        return table_reference_name.eq_ignore_ascii_case(table_name);
+        return crate::schema::ident::same(table.ident_rules(), table_reference_name, table_name);
     }
     let main_names = [SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT];
     let temp_names = [TEMP_SCHEMA_TABLE_NAME, TEMP_SCHEMA_TABLE_NAME_ALT];
     let names_main_table = main_names
         .iter()
-        .any(|name| name.eq_ignore_ascii_case(table_name));
+        .any(|name| crate::schema::ident::same(table.ident_rules(), name, table_name));
     let names_temp_table = temp_names
         .iter()
-        .any(|name| name.eq_ignore_ascii_case(table_name));
+        .any(|name| crate::schema::ident::same(table.ident_rules(), name, table_name));
     if table_database_id == crate::TEMP_DB_ID {
         names_temp_table || (has_database_qualifier && names_main_table)
     } else {
@@ -2949,7 +2968,7 @@ fn outer_ref_merges_column(outer_ref: &OuterQueryReference, column_index: usize)
     outer_ref.table.columns()[column_index]
         .name
         .as_deref()
-        .is_some_and(|name| join_info.merges_column(name))
+        .is_some_and(|name| join_info.merges_column(outer_ref.table.ident_rules(), name))
 }
 
 /// Match a qualified name against one table reference.
@@ -2968,11 +2987,18 @@ fn match_qualified_name_in_table(
         let mut table_columns = join_columns
             .iter()
             .enumerate()
-            .filter(|(_, join_column)| join_column.source.matches_table(database_id, table_name))
+            .filter(|(_, join_column)| {
+                join_column
+                    .source
+                    .matches_table(table.ident_rules(), database_id, table_name)
+            })
             .peekable();
         let table_found = table_columns.peek().is_some();
-        let candidates = table_columns
-            .filter(|(_, join_column)| join_column.source.matches_column_name(column_name));
+        let candidates = table_columns.filter(|(_, join_column)| {
+            join_column
+                .source
+                .matches_column_name(table.ident_rules(), column_name)
+        });
         let Ok(column) = pick_parenthesized_join_column(candidates) else {
             return Ok(QualifiedTableMatch::Ambiguous);
         };
@@ -3205,9 +3231,9 @@ pub(super) fn find_custom_type_column<'a>(
         }
         let cols = joined_table.table.columns();
         if let Some(col_idx) = cols.iter().position(|c| {
-            c.name
-                .as_ref()
-                .is_some_and(|n| n.eq_ignore_ascii_case(col_name))
+            c.name.as_ref().is_some_and(|n| {
+                crate::schema::ident::same(resolver.schema().ident_rules(), n, col_name)
+            })
         }) {
             let col = &cols[col_idx];
             let type_def = resolver.schema().get_type_def_unchecked(&col.ty_str);

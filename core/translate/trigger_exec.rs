@@ -423,7 +423,10 @@ fn rewrite_trigger_expr_single_for_subprogram(
                     );
                     return Ok(());
                 }
-                if ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&col)) {
+                if ROWID_STRS
+                    .iter()
+                    .any(|s| crate::schema::ident::same(ctx.table.name.rules(), s, &col))
+                {
                     *e = parameter_from_index(param_alloc.param(row, None), None);
                     return Ok(());
                 }
@@ -508,6 +511,7 @@ fn execute_trigger_commands(
         || {
             ProgramBuilder::new_for_trigger(
                 QueryMode::Normal,
+                program.ident_rules(),
                 program.capture_data_changes_info().clone(),
                 ProgramBuilderOpts::new(1, 32, 2),
                 trigger.clone(),
@@ -516,7 +520,6 @@ fn execute_trigger_commands(
             )
         },
     )?;
-    subprogram_builder.set_ident_rules(program.ident_rules());
     // If we have an override_conflict (e.g. from UPSERT DO UPDATE context),
     // propagate it to the subprogram so that nested trigger firing will also use it.
     if let Some(override_conflict) = ctx.override_conflict {
@@ -648,7 +651,9 @@ pub fn has_relevant_triggers_type_only(
     table: &BTreeTable,
 ) -> bool {
     let mut triggers = schema.get_triggers_for_table(namespace, table.name.as_str());
-    triggers.any(|trigger| trigger_fires_on_event(trigger, &event, updated_column_names))
+    triggers.any(|trigger| {
+        trigger_fires_on_event(table.name.rules(), trigger, &event, updated_column_names)
+    })
 }
 
 /// Check if there are any triggers for a given event (regardless of time).
@@ -662,11 +667,13 @@ pub fn get_relevant_triggers_type_and_time<'a>(
     table: &'a BTreeTable,
 ) -> impl Iterator<Item = Arc<Trigger>> + 'a + Clone {
     let triggers = schema.get_triggers_for_table(namespace, table.name.as_str());
+    let rules = table.name.rules();
 
     // Filter triggers by event
     triggers
         .filter(move |trigger| {
-            trigger_fires_on_event(trigger, &event, updated_column_names) && trigger.time == time
+            trigger_fires_on_event(rules, trigger, &event, updated_column_names)
+                && trigger.time == time
         })
         .cloned()
 }
@@ -674,11 +681,15 @@ pub fn get_relevant_triggers_type_and_time<'a>(
 /// Like SQLite, compares the names as written, so `SET rowid = ...` fires
 /// `UPDATE OF rowid` but not `UPDATE OF oid` or `UPDATE OF <INTEGER PRIMARY KEY column>`.
 /// Unrecognized column names in UPDATE OF therefore never match.
-fn any_trigger_column_updated(trigger_cols: &[ast::Name], updated_cols: &[ast::Name]) -> bool {
+fn any_trigger_column_updated(
+    rules: &dyn crate::schema::ident::IdentRules,
+    trigger_cols: &[ast::Name],
+    updated_cols: &[ast::Name],
+) -> bool {
     trigger_cols.iter().any(|trigger_col| {
-        updated_cols
-            .iter()
-            .any(|set_col| set_col.as_str().eq_ignore_ascii_case(trigger_col.as_str()))
+        updated_cols.iter().any(|set_col| {
+            crate::schema::ident::same(rules, set_col.as_str(), trigger_col.as_str())
+        })
     })
 }
 
@@ -796,7 +807,14 @@ pub fn has_triggers_including_temp(
         // Check temp schema for triggers that target this database.
         let has_temp = resolver.with_schema(crate::TEMP_DB_ID, |s| {
             s.get_triggers_for_table(NamespaceId::ROOT, table.name.as_str())
-                .filter(|trigger| trigger_fires_on_event(trigger, &event, updated_column_names))
+                .filter(|trigger| {
+                    trigger_fires_on_event(
+                        table.name.rules(),
+                        trigger,
+                        &event,
+                        updated_column_names,
+                    )
+                })
                 .any(|trigger| match trigger.target_database_id {
                     Some(target_db) => target_db == database_id,
                     None => s
@@ -814,6 +832,7 @@ pub fn has_triggers_including_temp(
 /// Returns true when `trigger` fires for a statement of kind `event` that
 /// assigns the columns `updated_column_names`.
 fn trigger_fires_on_event(
+    rules: &dyn crate::schema::ident::IdentRules,
     trigger: &Trigger,
     event: &TriggerEvent,
     updated_column_names: Option<&[ast::Name]>,
@@ -827,7 +846,7 @@ fn trigger_fires_on_event(
             // are in the UPDATE SET clause
             let updated_cols =
                 updated_column_names.expect("UPDATE should contain some updated columns");
-            any_trigger_column_updated(trigger_cols, updated_cols)
+            any_trigger_column_updated(rules, trigger_cols, updated_cols)
         }
         _ => false,
     }
@@ -1047,7 +1066,9 @@ fn rewrite_trigger_expr_single_for_when_clause(
         Expr::Id(name) if !allow_non_trigger_qualified => {
             let ident = normalize_ident(ctx.table.name.rules(), name.as_str());
             if table.get_column(&ident).is_some()
-                || ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&ident))
+                || ROWID_STRS
+                    .iter()
+                    .any(|s| crate::schema::ident::same(ctx.table.name.rules(), s, &ident))
             {
                 crate::bail_parse_error!("no such column: {}", ident);
             }
@@ -1085,7 +1106,10 @@ fn rewrite_trigger_expr_single_for_when_clause(
                     };
                     return Ok(());
                 }
-                if ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&col)) {
+                if ROWID_STRS
+                    .iter()
+                    .any(|s| crate::schema::ident::same(ctx.table.name.rules(), s, &col))
+                {
                     *expr = Expr::register(rowid_register);
                     return Ok(());
                 }

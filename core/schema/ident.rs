@@ -13,6 +13,10 @@ pub trait IdentRules: fmt::Debug + Send + Sync + 'static {
     /// when their keys are equal.
     fn key<'a>(&self, text: &'a str) -> Cow<'a, str>;
 
+    /// Whether `a` and `b` are the same name. It agrees with `key` and
+    /// does not allocate.
+    fn same_name(&self, a: &str, b: &str) -> bool;
+
     /// The collation that compares text the way keys compare. Rules that
     /// no built-in collation matches cannot implement it.
     fn collation(&self) -> CollationSeq;
@@ -20,7 +24,13 @@ pub trait IdentRules: fmt::Debug + Send + Sync + 'static {
 
 /// Whether `a` and `b` are the same name under `rules`.
 pub fn same(rules: &dyn IdentRules, a: impl AsRef<str>, b: impl AsRef<str>) -> bool {
-    rules.key(a.as_ref()) == rules.key(b.as_ref())
+    rules.same_name(a.as_ref(), b.as_ref())
+}
+
+impl AsRef<str> for Ident {
+    fn as_ref(&self) -> &str {
+        &self.text
+    }
 }
 
 /// SQLite's rules: names that differ only in ASCII case are the same name.
@@ -46,6 +56,10 @@ impl IdentRules for SqliteIdentRules {
         } else {
             Cow::Borrowed(text)
         }
+    }
+
+    fn same_name(&self, a: &str, b: &str) -> bool {
+        a.eq_ignore_ascii_case(b)
     }
 
     fn collation(&self) -> CollationSeq {
@@ -94,12 +108,7 @@ impl Ident {
 
     /// Whether `name` is this name under the rules of this name.
     pub fn is(&self, name: &str) -> bool {
-        self.rules.key(&self.text) == self.rules.key(name)
-    }
-
-    /// Whether `name` is this name under the rules of this name.
-    pub fn eq_ignore_ascii_case(&self, name: &str) -> bool {
-        self.is(name)
+        self.rules.same_name(&self.text, name)
     }
 }
 
@@ -125,15 +134,15 @@ mod tests {
     fn folds_only_ascii_letters() {
         let name = Ident::internal("ÄbC".to_string());
         assert_eq!(name.key(), "Äbc");
-        assert!(name.eq_ignore_ascii_case("Äbc"));
-        assert!(!name.eq_ignore_ascii_case("äbc"));
+        assert!(name.is("Äbc"));
+        assert!(!name.is("äbc"));
     }
 
     #[test]
     fn compares_without_ascii_case() {
         let name = Ident::internal("mytable".to_string());
-        assert!(name.eq_ignore_ascii_case("MYTABLE"));
-        assert!(!name.eq_ignore_ascii_case("mytable2"));
+        assert!(name.is("MYTABLE"));
+        assert!(!name.is("mytable2"));
     }
 
     #[test]

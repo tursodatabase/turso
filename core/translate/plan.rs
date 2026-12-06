@@ -2,6 +2,7 @@ use crate::ast::{
     self, Expr, FrameBound, FrameClause, FrameMode, ResolveType, SortOrder, SubqueryType,
 };
 use crate::namespace::NamespaceRef;
+use crate::schema::ident::{IdentRules, SqliteIdentRules};
 use crate::{
     alloc::{self, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt},
     function::{AccumulatorFunc, AggFunc},
@@ -1490,10 +1491,14 @@ pub struct JoinInfo {
 }
 
 impl JoinInfo {
-    pub fn merges_column(&self, column_name: &str) -> bool {
+    pub fn merges_column(
+        &self,
+        rules: &dyn crate::schema::ident::IdentRules,
+        column_name: &str,
+    ) -> bool {
         self.using
             .iter()
-            .any(|name| name.as_str().eq_ignore_ascii_case(column_name))
+            .any(|name| crate::schema::ident::same(rules, name.as_str(), column_name))
     }
 
     /// Whether this is an OUTER JOIN (LEFT, RIGHT or FULL).
@@ -1572,13 +1577,17 @@ pub fn resolve_unqualified_column_except(
         }
         lookup_unqualified_column(&table.table, column_name, include_rowid_names)
     };
-    let has_declared_column = crate::translate::planner::ROWID_STRS
+    let has_declared_column = crate::translate::planner::ROWID_STRS.iter().any(|name| {
+        crate::schema::ident::same(
+            crate::translate::plan::rules_of_tables(tables),
+            name,
+            column_name,
+        )
+    }) && tables
         .iter()
-        .any(|name| name.eq_ignore_ascii_case(column_name))
-        && tables
-            .iter()
-            .any(|table| !matches!(lookup(table, false), ColumnLookup::Missing));
+        .any(|table| !matches!(lookup(table, false), ColumnLookup::Missing));
     let found = unqualified_column_sources(
+        rules_of_tables(tables),
         tables,
         column_name,
         |table| table.join_info.as_ref(),
@@ -1636,6 +1645,7 @@ pub enum ColumnLookup {
 ///
 /// Query binding and view metadata both use this, so their results agree.
 pub fn unqualified_column_sources<'a, S>(
+    rules: &dyn crate::schema::ident::IdentRules,
     sources: &'a [S],
     column_name: &str,
     join_info: impl Fn(&'a S) -> Option<&'a JoinInfo>,
@@ -1646,7 +1656,7 @@ pub fn unqualified_column_sources<'a, S>(
     for (source_index, source) in sources.iter().enumerate() {
         let already_found = !found.is_empty() || ambiguous;
         let using_join_type = join_info(source)
-            .filter(|join_info| join_info.merges_column(column_name))
+            .filter(|join_info| join_info.merges_column(rules, column_name))
             .map(|join_info| join_info.join_type);
         if already_found && matches!(using_join_type, Some(JoinType::Inner | JoinType::LeftOuter)) {
             continue;
@@ -1699,6 +1709,7 @@ pub fn unqualified_column_sources<'a, S>(
 ///
 /// The planner and view metadata both use this, so they report the same errors.
 pub fn left_using_column_sources<'a, S>(
+    rules: &dyn crate::schema::ident::IdentRules,
     sources: &'a [S],
     column_name: &str,
     has_right_or_full_join: bool,
@@ -1714,7 +1725,8 @@ pub fn left_using_column_sources<'a, S>(
             break;
         }
         if !found.is_empty()
-            && !join_info(source).is_some_and(|join_info| join_info.merges_column(column_name))
+            && !join_info(source)
+                .is_some_and(|join_info| join_info.merges_column(rules, column_name))
         {
             crate::bail_parse_error!("ambiguous reference to {} in USING()", column_name);
         }
@@ -1951,7 +1963,25 @@ impl Default for TableReferences {
     }
 }
 
+/// The rules of the tables in `tables`, which all belong to one schema. With
+/// no table there is no name to compare, and the rules of SQLite stand in.
+pub fn rules_of_tables(tables: &[JoinedTable]) -> &'static dyn IdentRules {
+    tables
+        .first()
+        .map_or_else(SqliteIdentRules::get, |table| table.table.ident_rules())
+}
+
 impl TableReferences {
+    /// The rules that compare the names of the tables in this scope.
+    pub fn ident_rules(&self) -> &'static dyn IdentRules {
+        self.joined_tables
+            .iter()
+            .map(|table| &table.table)
+            .chain(self.outer_query_refs.iter().map(|table| &table.table))
+            .next()
+            .map_or_else(SqliteIdentRules::get, |table| table.ident_rules())
+    }
+
     /// The maximum number of tables that can be joined together in a query.
     /// SQLite has the same limit (BMS, the number of bits in its table bitmask).
     pub const MAX_JOINED_TABLES: usize = 64;
@@ -3284,7 +3314,10 @@ fn subquery_output_columns(
     let (mut columns, column_types) =
         query_output_columns(plan, explicit_columns, names, resolver)?;
     let names_in_query = output_column_names_in_query(plan, explicit_columns, &columns);
-    make_column_names_unique(columns.iter_mut().filter_map(|column| column.name.as_mut()));
+    make_column_names_unique(
+        resolver.schema().ident_rules(),
+        columns.iter_mut().filter_map(|column| column.name.as_mut()),
+    );
     let renamed_columns = names_in_query
         .into_iter()
         .zip(&columns)
@@ -3365,12 +3398,15 @@ fn naming_select(plan: &Plan) -> (&[ResultSetColumn], &TableReferences) {
 /// ASCII letters, gets the suffix `:N` with the lowest N that gives an
 /// unused name. A `:N` suffix that the name already has is replaced, not
 /// extended.
-pub(crate) fn make_column_names_unique<'a>(names: impl IntoIterator<Item = &'a mut String>) {
+pub(crate) fn make_column_names_unique<'a>(
+    rules: &dyn IdentRules,
+    names: impl IntoIterator<Item = &'a mut String>,
+) {
     let mut used_names: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
     for name in names {
         let base_name = strip_numbered_suffix(name).to_string();
         let mut count = 0;
-        while !used_names.insert(name.to_ascii_lowercase()) {
+        while !used_names.insert(rules.key(name).into_owned()) {
             count += 1;
             *name = format!("{base_name}:{count}");
         }
@@ -3402,7 +3438,7 @@ impl JoinedTable {
     fn matches(&self, namespace: NamespaceRef, table_name: &str) -> bool {
         self.namespace == namespace
             && matches!(self.table, Table::BTree(_) | Table::Virtual(_))
-            && self.table.name().eq_ignore_ascii_case(table_name)
+            && crate::schema::ident::same(self.table.ident_rules(), self.table.name(), table_name)
     }
 
     /// Creates a new TableReference for a subquery from a SelectPlan.
@@ -3427,6 +3463,7 @@ impl JoinedTable {
             result_columns_start_reg: None,
             materialized_cursor_id: None,
             cte: None,
+            rules: resolver.schema().ident_rules(),
         }));
         Ok(Self {
             op: Operation::default_scan_for(&table),
@@ -3489,6 +3526,7 @@ impl JoinedTable {
                 result_columns_start_reg: None,
                 materialized_cursor_id: None,
                 cte,
+                rules: resolver.schema().ident_rules(),
             },
         ))
     }
@@ -3543,6 +3581,7 @@ impl JoinedTable {
             columns,
             column_types,
             renamed_columns,
+            rules: resolver.schema().ident_rules(),
         }));
         Ok(Self {
             op: Operation::default_scan_for(&table),

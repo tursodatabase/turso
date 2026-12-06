@@ -407,9 +407,9 @@ pub fn prepare_delete_plan(
         !has_where_clause && result_columns.is_empty() && !has_delete_triggers && !has_foreign_keys;
     let joined_table = &mut table_references.joined_tables_mut()[0];
     if let Some(ast::Indexed::IndexedBy(name)) = &joined_table.indexed {
-        let names_partial_index = indexes.iter().any(|index| {
-            index.where_clause.is_some() && index.name.eq_ignore_ascii_case(name.as_str())
-        });
+        let names_partial_index = indexes
+            .iter()
+            .any(|index| index.where_clause.is_some() && index.name.is(name.as_str()));
         if sqlite_erases_table_without_scan && names_partial_index {
             joined_table.indexed = None;
         }

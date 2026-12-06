@@ -848,8 +848,8 @@ fn foreign_key_target_problem<'a>(
     use ForeignKeyTargetProblem::*;
     let schema = binder.catalog.schema();
     let parent_table = fk.parent_table.as_str();
-    let references_itself = fk.parent_namespace == namespace.id
-        && fk.parent_table.eq_ignore_ascii_case(table.name.as_str());
+    let references_itself =
+        fk.parent_namespace == namespace.id && fk.parent_table.is(table.name.as_str());
     let existing_parent;
     let parent = if references_itself {
         table
@@ -1159,7 +1159,7 @@ fn derive_ctas_schema(
                 .map_or_else(|| col.expr.to_string(), String::from)
         })
         .collect();
-    crate::translate::plan::make_column_names_unique(&mut names);
+    crate::translate::plan::make_column_names_unique(resolver.schema().ident_rules(), &mut names);
 
     let mut sql_parts = Vec::with_capacity(result_columns.len());
     let mut col_defs = Vec::with_capacity(result_columns.len());
@@ -2794,7 +2794,7 @@ pub(crate) fn find_object_using_sequence(
             && matches!(
                 dropped,
                 DroppedWithSequences::Column { table: dropped_table, column: dropped_column }
-                    if dropped_table == table_name && dropped_column.eq_ignore_ascii_case(column)
+                    if dropped_table == table_name && crate::schema::ident::same(resolver.schema().ident_rules(), dropped_column, column)
             )
     };
     let is_dropped = |database_id: usize, owner_namespace: NamespaceId, owner: &SchemaExprOwner| {
