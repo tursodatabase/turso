@@ -12,6 +12,7 @@ use turso_core::ast::{self, NullsOrder, RefAct, SortOrder};
 use turso_core::schema::type_key::TypeKey;
 use turso_core::schema::{ForeignKeyTargetProblem, RelationKind, TypeDef};
 use turso_core::{
+    array_values_from_any,
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
         ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
@@ -3282,7 +3283,7 @@ enum ConstraintKind {
     Check,
 }
 
-const PG_CONSTRAINT_SQL: &str = "CREATE TABLE pg_constraint (oid INTEGER, conname name, connamespace INTEGER, contype \"char\", condeferrable BOOLEAN, condeferred BOOLEAN, convalidated BOOLEAN, conrelid INTEGER, contypid INTEGER, conindid INTEGER, conparentid INTEGER, confrelid INTEGER, confupdtype \"char\", confdeltype \"char\", confmatchtype \"char\", conislocal BOOLEAN, coninhcount INTEGER, connoinherit BOOLEAN, conkey TEXT, confkey TEXT, conpfeqop TEXT, conppeqop TEXT, conffeqop TEXT, conexclop TEXT, conbin TEXT, tableoid INTEGER HIDDEN) STRICT";
+const PG_CONSTRAINT_SQL: &str = "CREATE TABLE pg_constraint (oid INTEGER, conname name, connamespace INTEGER, contype \"char\", condeferrable BOOLEAN, condeferred BOOLEAN, convalidated BOOLEAN, conrelid INTEGER, contypid INTEGER, conindid INTEGER, conparentid INTEGER, confrelid INTEGER, confupdtype \"char\", confdeltype \"char\", confmatchtype \"char\", conislocal BOOLEAN, coninhcount INTEGER, connoinherit BOOLEAN, conkey SMALLINT[], confkey SMALLINT[], conpfeqop TEXT, conppeqop TEXT, conffeqop TEXT, conexclop TEXT, conbin TEXT, tableoid INTEGER HIDDEN) STRICT";
 
 #[derive(Debug)]
 struct PgConstraintTable;
@@ -3323,17 +3324,10 @@ impl SnapshotRows for PgConstraintTable {
                     .find(|index| index.table_oid == table_oid && index.primary)
                     .expect("rowid primary keys have a catalog index");
                 let conname = index.name.clone();
-                let conkey: String = btree
+                let conkey = btree
                     .primary_key_columns
                     .iter()
-                    .map(|(name, _)| {
-                        btree
-                            .get_column(name)
-                            .map(|(pos, _)| (pos + 1).to_string())
-                            .unwrap_or_else(|| "0".to_string())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                    .map(|(name, _)| btree.get_column(name).map_or(0, |(pos, _)| pos as i64 + 1));
                 let contype: &'static str = ConstraintKind::PrimaryKey.into();
                 rows.push(vec![
                     Value::from_i64(constraint_oid),
@@ -3354,7 +3348,7 @@ impl SnapshotRows for PgConstraintTable {
                     Value::from_i64(1),
                     Value::from_i64(0),
                     Value::from_i64(0),
-                    Value::build_text(conkey),
+                    column_numbers_value(conkey),
                     Value::Null,
                     Value::Null,
                     Value::Null,
@@ -3375,17 +3369,9 @@ impl SnapshotRows for PgConstraintTable {
                 };
                 let col_names: Vec<&str> = us.columns.iter().map(|c| c.name.as_str()).collect();
 
-                // Build conkey: space-separated 1-based attnums
-                let conkey: String = col_names
+                let conkey = col_names
                     .iter()
-                    .map(|name| {
-                        btree
-                            .get_column(name)
-                            .map(|(pos, _)| (pos + 1).to_string())
-                            .unwrap_or_else(|| "0".to_string())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                    .map(|name| btree.get_column(name).map_or(0, |(pos, _)| pos as i64 + 1));
 
                 let positions: Vec<usize> = col_names
                     .iter()
@@ -3433,7 +3419,7 @@ impl SnapshotRows for PgConstraintTable {
                     Value::from_i64(1),              // conislocal
                     Value::from_i64(0),              // coninhcount
                     Value::from_i64(0),              // connoinherit
-                    Value::build_text(conkey),       // conkey
+                    column_numbers_value(conkey),    // conkey
                     Value::Null,                     // confkey
                     Value::Null,                     // conpfeqop
                     Value::Null,                     // conppeqop
@@ -3452,38 +3438,24 @@ impl SnapshotRows for PgConstraintTable {
                     .clone()
                     .unwrap_or_else(|| format!("{table_name}_{child_cols}_fkey"));
 
-                let conkey: String = fk
+                let conkey = fk
                     .child_columns
                     .iter()
-                    .map(|name| {
-                        btree
-                            .get_column(name)
-                            .map(|(pos, _)| (pos + 1).to_string())
-                            .unwrap_or_else(|| "0".to_string())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                    .map(|name| btree.get_column(name).map_or(0, |(pos, _)| pos as i64 + 1));
 
                 let confrelid = tbl_oid_map
                     .get(&(fk.parent_namespace, fk.parent_table.to_ascii_lowercase()))
                     .copied()
                     .unwrap_or(0);
 
-                let confkey: String = fk
-                    .parent_columns
-                    .iter()
-                    .map(|name| {
-                        schema
-                            .get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
-                            .and_then(|parent_bt| {
-                                parent_bt
-                                    .get_column(name)
-                                    .map(|(pos, _)| (pos + 1).to_string())
-                            })
-                            .unwrap_or_else(|| "0".to_string())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let confkey = fk.parent_columns.iter().map(|name| {
+                    schema
+                        .get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
+                        .and_then(|parent_bt| {
+                            parent_bt.get_column(name).map(|(pos, _)| pos as i64 + 1)
+                        })
+                        .unwrap_or(0)
+                });
 
                 let contype: &'static str = ConstraintKind::ForeignKey.into();
                 rows.push(vec![
@@ -3505,8 +3477,8 @@ impl SnapshotRows for PgConstraintTable {
                     Value::from_i64(1),                                // conislocal
                     Value::from_i64(0),                                // coninhcount
                     Value::from_i64(0),                                // connoinherit
-                    Value::build_text(conkey),                         // conkey
-                    Value::build_text(confkey),                        // confkey
+                    column_numbers_value(conkey),                      // conkey
+                    column_numbers_value(confkey),                     // confkey
                     Value::Null,                                       // conpfeqop
                     Value::Null,                                       // conppeqop
                     Value::Null,                                       // conffeqop
@@ -3526,12 +3498,7 @@ impl SnapshotRows for PgConstraintTable {
                 let conkey = chk
                     .column
                     .as_ref()
-                    .and_then(|col_name| {
-                        btree
-                            .get_column(col_name)
-                            .map(|(pos, _)| (pos + 1).to_string())
-                    })
-                    .unwrap_or_default();
+                    .and_then(|col_name| btree.get_column(col_name).map(|(pos, _)| pos as i64 + 1));
 
                 let contype: &'static str = ConstraintKind::Check.into();
                 rows.push(vec![
@@ -3553,11 +3520,7 @@ impl SnapshotRows for PgConstraintTable {
                     Value::from_i64(1),              // conislocal
                     Value::from_i64(0),              // coninhcount
                     Value::from_i64(0),              // connoinherit
-                    if conkey.is_empty() {
-                        Value::Null
-                    } else {
-                        Value::build_text(conkey)
-                    }, // conkey
+                    conkey.map_or(Value::Null, |conkey| column_numbers_value([conkey])), // conkey
                     Value::Null,                     // confkey
                     Value::Null,                     // conpfeqop
                     Value::Null,                     // conppeqop
@@ -3570,6 +3533,11 @@ impl SnapshotRows for PgConstraintTable {
         }
         rows
     }
+}
+
+/// The stored int2[] array of `column_numbers`, as `conkey` and `confkey` hold it.
+fn column_numbers_value(column_numbers: impl IntoIterator<Item = i64>) -> Value {
+    encode_array_value(column_numbers.into_iter().map(Value::from_i64))
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -4271,15 +4239,15 @@ struct ConstraintRow<'a> {
     table_oid: i64,
     index_oid: i64,
     referenced_table_oid: i64,
-    column_numbers: Option<&'a str>,
-    referenced_column_numbers: Option<&'a str>,
+    column_numbers: &'a Value,
+    referenced_column_numbers: &'a Value,
 }
 
-struct IndexRow {
+struct IndexRow<'a> {
     oid: i64,
     table_oid: i64,
     is_unique: bool,
-    column_numbers: Option<String>,
+    column_numbers: &'a Value,
 }
 
 struct ColumnDefaultRow {
@@ -4340,7 +4308,7 @@ impl SnapshotRows for PgDependTable {
         // Match indexes to their owning PK/UNIQUE constraints for internal dependencies.
         // Other indexes have automatic dependencies on their indexed columns.
         for index in indexes.clone() {
-            let columns = catalog_column_numbers(index.column_numbers.as_deref());
+            let columns = catalog_column_numbers(index.column_numbers);
             let constraint = constraints.clone().find(|constraint| {
                 matches!(
                     constraint.kind,
@@ -4390,8 +4358,7 @@ impl SnapshotRows for PgDependTable {
                 if let Some(index) = indexes.clone().find(|index| {
                     index.table_oid == constraint.referenced_table_oid
                         && index.is_unique
-                        && catalog_column_numbers(index.column_numbers.as_deref())
-                            == referenced_columns
+                        && catalog_column_numbers(index.column_numbers) == referenced_columns
                 }) {
                     rows.push(dependency_row(
                         ObjectAddress::whole::<PgConstraintTable>(constraint.oid),
@@ -4629,22 +4596,24 @@ fn view_rules(schema: &Schema) -> Vec<ViewRule<'_>> {
 /// The oids of relations stay below `CONSTRAINT_OID_START`.
 const VIEW_RULE_OID_OFFSET: i64 = 3 << 30;
 
-fn catalog_column_numbers(text: Option<&str>) -> Vec<i64> {
-    match text {
-        None => vec![WHOLE_OBJECT_COLUMN_NUMBER],
-        Some(text) => {
-            let mut columns: Vec<i64> = text
-                .split_ascii_whitespace()
-                .map(|column| column.parse().expect("catalog column numbers are integers"))
-                .collect();
-            if columns.is_empty() {
-                columns.push(WHOLE_OBJECT_COLUMN_NUMBER);
-            }
-            columns.sort_unstable();
-            columns.dedup();
-            columns
-        }
+/// The sorted column numbers that an int2vector or int2[] of a catalog row
+/// lists, or the whole object when it lists none.
+fn catalog_column_numbers(columns: &Value) -> Vec<i64> {
+    let mut columns: Vec<i64> = array_values_from_any(columns)
+        .expect("catalog column lists are arrays or null")
+        .iter()
+        .map(|column| {
+            column
+                .as_int()
+                .expect("catalog column numbers are integers")
+        })
+        .collect();
+    if columns.is_empty() {
+        columns.push(WHOLE_OBJECT_COLUMN_NUMBER);
     }
+    columns.sort_unstable();
+    columns.dedup();
+    columns
 }
 
 fn dependency_row(
@@ -4746,22 +4715,20 @@ impl<'a> ConstraintRow<'a> {
             referenced_table_oid: row[Self::REFERENCED_TABLE_OID_COLUMN]
                 .as_int()
                 .expect("catalog OIDs are integers"),
-            column_numbers: catalog_column_text(&row[Self::COLUMN_NUMBERS_COLUMN]),
-            referenced_column_numbers: catalog_column_text(
-                &row[Self::REFERENCED_COLUMN_NUMBERS_COLUMN],
-            ),
+            column_numbers: &row[Self::COLUMN_NUMBERS_COLUMN],
+            referenced_column_numbers: &row[Self::REFERENCED_COLUMN_NUMBERS_COLUMN],
         }
     }
 }
 
-impl IndexRow {
+impl<'a> IndexRow<'a> {
     // Zero-based positions in PgIndexTable's SQL column order.
     const OID_COLUMN: usize = 0;
     const TABLE_OID_COLUMN: usize = 1;
     const IS_UNIQUE_COLUMN: usize = 4;
     const COLUMN_NUMBERS_COLUMN: usize = 15;
 
-    fn from_row(row: &[Value]) -> Self {
+    fn from_row(row: &'a [Value]) -> Self {
         Self {
             oid: row[Self::OID_COLUMN]
                 .as_int()
@@ -4773,7 +4740,7 @@ impl IndexRow {
                 .as_int()
                 .expect("catalog index uniqueness is an integer")
                 == CATALOG_BOOLEAN_TRUE,
-            column_numbers: catalog_vector_text(&row[Self::COLUMN_NUMBERS_COLUMN]),
+            column_numbers: &row[Self::COLUMN_NUMBERS_COLUMN],
         }
     }
 }
@@ -4796,24 +4763,6 @@ impl ColumnDefaultRow {
                 .as_int()
                 .expect("catalog column numbers are integers"),
         }
-    }
-}
-
-fn catalog_vector_text(value: &Value) -> Option<String> {
-    match value {
-        Value::Null => None,
-        Value::Blob(blob) => Some(
-            crate::pg_type::vector_text(blob).expect("a catalog column list is a stored vector"),
-        ),
-        _ => unreachable!("catalog column lists are vectors or null"),
-    }
-}
-
-fn catalog_column_text(value: &Value) -> Option<&str> {
-    match value {
-        Value::Null => None,
-        Value::Text(text) => Some(text.as_str()),
-        _ => unreachable!("catalog column lists are text or null"),
     }
 }
 
