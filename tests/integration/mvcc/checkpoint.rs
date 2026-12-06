@@ -677,6 +677,110 @@ fn mvcc_passive_checkpoint_busy_under_pinned_reader_no_corruption() {
     );
 }
 
+/// A BEGIN CONCURRENT transaction calls nextval after another connection dropped the
+/// sequence, and a passive checkpoint gave the root page of its backing table to a new table.
+/// The nextval must fail. It must not write its row into the new table.
+#[test]
+fn nextval_after_drop_sequence_does_not_write_into_table_at_reused_root_page() {
+    let db = MvccTestDbNoConn::new_with_random_db_passive();
+    let conn1 = db.connect();
+    let conn2 = db.connect();
+    conn1.execute("CREATE SEQUENCE s").unwrap();
+    conn1
+        .execute("CREATE TABLE st(id INTEGER PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    conn1
+        .execute("INSERT INTO st VALUES (1, nextval('s'))")
+        .unwrap();
+    conn1.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let root_of = |name: &str| {
+        get_rows(
+            &conn1,
+            &format!("SELECT rootpage FROM sqlite_schema WHERE name = '{name}'"),
+        )[0][0]
+            .clone()
+    };
+    let sequence_root = root_of("__turso_internal_seq_s");
+
+    conn2.execute("BEGIN CONCURRENT").unwrap();
+    conn2.execute("INSERT INTO st VALUES (2, 0)").unwrap();
+
+    conn1.execute("DROP SEQUENCE s").unwrap();
+    conn1.execute("CREATE TABLE t(k TEXT PRIMARY KEY)").unwrap();
+    conn1.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    assert_eq!(root_of("t"), sequence_root);
+
+    let err = conn2
+        .execute("INSERT INTO st VALUES (3, nextval('s'))")
+        .expect_err("the sequence was dropped after the transaction began");
+    assert!(matches!(err, LimboError::SchemaConflict), "{err:?}");
+    assert!(
+        conn2.get_auto_commit(),
+        "SchemaConflict must roll back the transaction of conn2"
+    );
+
+    assert_eq!(
+        get_rows(&conn1, "SELECT count(*) FROM t"),
+        vec![vec![Value::from_i64(0)]]
+    );
+    assert_eq!(
+        get_rows(&conn1, "SELECT id FROM st"),
+        vec![vec![Value::from_i64(1)]]
+    );
+    assert_eq!(
+        get_rows(&conn1, "PRAGMA integrity_check"),
+        vec![vec![Value::build_text("ok")]]
+    );
+    // conn2 has no transaction left behind and can write again.
+    conn2.execute("INSERT INTO st VALUES (4, 0)").unwrap();
+    assert_eq!(
+        get_rows(&conn1, "SELECT id FROM st ORDER BY id"),
+        vec![vec![Value::from_i64(1)], vec![Value::from_i64(4)]]
+    );
+}
+
+/// The AUTOINCREMENT rowid of an INSERT comes from the same nextval code. After another
+/// connection dropped the table, its sequence row must not go into the tables that a passive
+/// checkpoint gave the freed root pages to.
+#[test]
+fn autoincrement_insert_after_drop_table_does_not_write_into_table_at_reused_root_page() {
+    let db = MvccTestDbNoConn::new_with_random_db_passive();
+    let conn1 = db.connect();
+    let conn2 = db.connect();
+    conn1
+        .execute("CREATE TABLE a(id INTEGER PRIMARY KEY AUTOINCREMENT, v)")
+        .unwrap();
+    conn1.execute("INSERT INTO a(v) VALUES (1)").unwrap();
+    conn1.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+
+    conn2.execute("BEGIN CONCURRENT").unwrap();
+    conn2.execute("SELECT count(*) FROM a").unwrap();
+
+    conn1.execute("DROP TABLE a").unwrap();
+    conn1.execute("CREATE TABLE t(k TEXT PRIMARY KEY)").unwrap();
+    conn1
+        .execute("CREATE TABLE t2(k TEXT PRIMARY KEY)")
+        .unwrap();
+    conn1.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+
+    let err = conn2
+        .execute("INSERT INTO a(v) VALUES (2)")
+        .expect_err("the table was dropped after the transaction began");
+    assert!(matches!(err, LimboError::SchemaConflict), "{err:?}");
+
+    for table in ["t", "t2"] {
+        assert_eq!(
+            get_rows(&conn1, &format!("SELECT count(*) FROM {table}")),
+            vec![vec![Value::from_i64(0)]],
+            "{table}"
+        );
+    }
+    assert_eq!(
+        get_rows(&conn1, "PRAGMA integrity_check"),
+        vec![vec![Value::build_text("ok")]]
+    );
+}
+
 #[turso_macros::test(encryption)]
 fn test_recovery_checkpoint_then_more_writes() {
     let mut db = MvccTestDbNoConn::new_maybe_encrypted(encrypted);
