@@ -337,8 +337,8 @@ impl PostgreSQLTranslator {
             NodeRef::TruncateStmt(truncate) => self.translate_truncate(truncate)?,
             NodeRef::ViewStmt(view) => self.translate_create_view(view)?,
             NodeRef::CreateTableAsStmt(ctas) => self.translate_create_table_as(ctas)?,
-            NodeRef::CreateEnumStmt(enum_stmt) => translate_create_enum(enum_stmt)?,
-            NodeRef::AlterEnumStmt(alter) => translate_alter_enum(alter)?,
+            NodeRef::CreateEnumStmt(enum_stmt) => self.translate_create_enum(enum_stmt)?,
+            NodeRef::AlterEnumStmt(alter) => self.translate_alter_enum(alter)?,
             NodeRef::CreateDomainStmt(domain) => self.translate_create_domain(domain)?,
             NodeRef::CreateRoleStmt(role) => translate_create_role(role)?,
             NodeRef::CreatePolicyStmt(policy) => self.translate_create_policy(policy)?,
@@ -8022,38 +8022,41 @@ fn role_list(
         .collect()
 }
 
-/// Translate `CREATE TYPE <name> AS ENUM (...)` to a Turso `CREATE TYPE ... AS
-/// ENUM`, which keeps the labels in the order they are given.
-fn translate_create_enum(
-    enum_stmt: &pg_query::protobuf::CreateEnumStmt,
-) -> Result<ast::Stmt, ParseError> {
-    use pg_query::protobuf::node::Node;
+impl PostgreSQLTranslator {
+    /// Translate `CREATE TYPE <name> AS ENUM (...)` to a Turso `CREATE TYPE ... AS
+    /// ENUM`, which keeps the labels in the order they are given.
+    fn translate_create_enum(
+        &self,
+        enum_stmt: &pg_query::protobuf::CreateEnumStmt,
+    ) -> Result<ast::Stmt, ParseError> {
+        use pg_query::protobuf::node::Node;
 
-    let type_name = object_name(&enum_stmt.type_name, is_default_schema, "type")?;
+        let type_name = object_name(&enum_stmt.type_name, is_default_schema, "type")?;
 
-    // check_enum_labels checks the labels once the type's name is known to be
-    // free, as PostgreSQL does.
-    let mut labels = Vec::with_capacity(enum_stmt.vals.len());
-    for val_node in &enum_stmt.vals {
-        let Some(Node::String(s)) = &val_node.node else {
-            return Err(ParseError::internal_error(
-                "ENUM label must be a string literal",
-            ));
-        };
-        labels.push(ast::EnumLabel {
-            label: s.sval.clone(),
-            id: None,
-        });
+        // check_enum_labels checks the labels once the type's name is known to be
+        // free, as PostgreSQL does.
+        let mut labels = Vec::with_capacity(enum_stmt.vals.len());
+        for val_node in &enum_stmt.vals {
+            let Some(Node::String(s)) = &val_node.node else {
+                return Err(ParseError::internal_error(
+                    "ENUM label must be a string literal",
+                ));
+            };
+            labels.push(ast::EnumLabel {
+                label: s.sval.clone(),
+                id: None,
+            });
+        }
+
+        Ok(ast::Stmt::CreateType {
+            if_not_exists: false,
+            type_name,
+            body: ast::CreateTypeBody::Enum {
+                labels,
+                identity: None,
+            },
+        })
     }
-
-    Ok(ast::Stmt::CreateType {
-        if_not_exists: false,
-        type_name,
-        body: ast::CreateTypeBody::Enum {
-            labels,
-            identity: None,
-        },
-    })
 }
 
 /// The reason that `sql`, which is `ALTER TYPE ... ADD VALUE` or `ALTER TYPE
@@ -8091,42 +8094,45 @@ pub fn unsupported_alter_enum(sql: &str, has_position: bool) -> Option<&'static 
     None
 }
 
-/// Translate `ALTER TYPE <name> ADD VALUE ...` and `ALTER TYPE <name> RENAME
-/// VALUE ... TO ...`.
-fn translate_alter_enum(
-    alter: &pg_query::protobuf::AlterEnumStmt,
-) -> Result<ast::Stmt, ParseError> {
-    let type_name = object_name(&alter.type_name, is_default_schema, "type")?;
-    let check_label = |label: &str| {
-        if label.len() > MAX_IDENTIFIER_BYTES {
-            return Err(ParseError::sqlstate(
-                SQLSTATE_INVALID_NAME,
-                format!("invalid enum label \"{label}\""),
-            ));
-        }
-        Ok(())
-    };
-    check_label(&alter.new_val)?;
-    let body = if alter.old_val.is_empty() {
-        let position = if alter.new_val_neighbor.is_empty() {
-            None
-        } else if alter.new_val_is_after {
-            Some(ast::EnumPosition::After(alter.new_val_neighbor.clone()))
-        } else {
-            Some(ast::EnumPosition::Before(alter.new_val_neighbor.clone()))
+impl PostgreSQLTranslator {
+    /// Translate `ALTER TYPE <name> ADD VALUE ...` and `ALTER TYPE <name> RENAME
+    /// VALUE ... TO ...`.
+    fn translate_alter_enum(
+        &self,
+        alter: &pg_query::protobuf::AlterEnumStmt,
+    ) -> Result<ast::Stmt, ParseError> {
+        let type_name = object_name(&alter.type_name, is_default_schema, "type")?;
+        let check_label = |label: &str| {
+            if label.len() > MAX_IDENTIFIER_BYTES {
+                return Err(ParseError::sqlstate(
+                    SQLSTATE_INVALID_NAME,
+                    format!("invalid enum label \"{label}\""),
+                ));
+            }
+            Ok(())
         };
-        ast::AlterTypeBody::AddValue {
-            label: alter.new_val.clone(),
-            if_not_exists: alter.skip_if_new_val_exists,
-            position,
-        }
-    } else {
-        ast::AlterTypeBody::RenameValue {
-            from: alter.old_val.clone(),
-            to: alter.new_val.clone(),
-        }
-    };
-    Ok(ast::Stmt::AlterType { type_name, body })
+        check_label(&alter.new_val)?;
+        let body = if alter.old_val.is_empty() {
+            let position = if alter.new_val_neighbor.is_empty() {
+                None
+            } else if alter.new_val_is_after {
+                Some(ast::EnumPosition::After(alter.new_val_neighbor.clone()))
+            } else {
+                Some(ast::EnumPosition::Before(alter.new_val_neighbor.clone()))
+            };
+            ast::AlterTypeBody::AddValue {
+                label: alter.new_val.clone(),
+                if_not_exists: alter.skip_if_new_val_exists,
+                position,
+            }
+        } else {
+            ast::AlterTypeBody::RenameValue {
+                from: alter.old_val.clone(),
+                to: alter.new_val.clone(),
+            }
+        };
+        Ok(ast::Stmt::AlterType { type_name, body })
+    }
 }
 
 #[allow(clippy::vec_box)]
