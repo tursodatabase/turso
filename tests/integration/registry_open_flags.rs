@@ -91,6 +91,52 @@ fn closing_last_readonly_connection_does_not_checkpoint() {
 }
 
 #[test]
+fn readonly_connection_cannot_checkpoint() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("ro_checkpoint.db");
+    let path = path.to_str().unwrap();
+    let wal_path = format!("{path}-wal");
+    let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+    create_db_with_table(&io, path);
+
+    let db_rw = open(&io, path, OpenFlags::default()).unwrap();
+    let conn_rw = db_rw
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn_rw.execute("PRAGMA wal_autocheckpoint=0").unwrap();
+    conn_rw.execute("INSERT INTO t VALUES (2)").unwrap();
+    let wal_size_after_write = std::fs::metadata(&wal_path).unwrap().len();
+    assert!(wal_size_after_write > 0);
+    let db_file_after_write = std::fs::read(path).unwrap();
+
+    let db_ro = open(&io, path, OpenFlags::ReadOnly).unwrap();
+    let conn_ro = db_ro
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_flags(OpenFlags::ReadOnly))
+        .unwrap();
+    let err = conn_ro
+        .execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        .expect_err("read-only connection checkpointed the database");
+    assert!(matches!(err, LimboError::ReadOnly), "{err:?}");
+    assert_eq!(
+        std::fs::metadata(&wal_path).unwrap().len(),
+        wal_size_after_write,
+        "the refused checkpoint changed the WAL"
+    );
+    assert_eq!(
+        std::fs::read(path).unwrap(),
+        db_file_after_write,
+        "the refused checkpoint wrote the database file"
+    );
+
+    conn_rw.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    assert_eq!(
+        std::fs::metadata(&wal_path).unwrap().len(),
+        0,
+        "the read-write connection lost the ability to checkpoint"
+    );
+}
+
+#[test]
 fn readonly_connection_attaches_databases_readonly() {
     let tmp_dir = tempfile::TempDir::new().unwrap();
     let path = tmp_dir.path().join("main.db");

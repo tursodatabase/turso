@@ -584,6 +584,12 @@ pub fn op_checkpoint(
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
     }
+    // A checkpoint copies WAL frames into the database file (TRUNCATE and
+    // RESTART also reset the WAL), so it is a write. Like SQLite, refuse it on
+    // a read-only connection to the target database.
+    if connection.is_readonly(*database) {
+        return Err(LimboError::ReadOnly.into());
+    }
     if state.explicit_checkpoint_guard.is_none() {
         // No exemption for nested statements: nothing in the engine prepares
         // wal_checkpoint as a nested helper (VACUUM checkpoints through

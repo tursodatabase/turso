@@ -2190,6 +2190,12 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
+        // This API only checkpoints the main database, and a checkpoint is a
+        // write: a read-only connection must not run one (sqlite3_wal_checkpoint
+        // on a read-only handle returns SQLITE_READONLY).
+        if self.is_readonly(crate::MAIN_DB_ID) {
+            return Err(LimboError::ReadOnly);
+        }
         // Checkpointing invalidates this connection's cursors and page cache,
         // which breaks any statement suspended mid-execution, so refuse to run
         // while statements are active — same rule as PRAGMA wal_checkpoint.
