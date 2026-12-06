@@ -385,8 +385,6 @@ pub(crate) struct NamedType {
     /// The name of the type as PostgreSQL writes it in an error, with its
     /// schema when the name was written with one.
     pub(crate) written_name: String,
-    /// The name without its schema.
-    pub(crate) name: String,
     /// The modifiers written after the name, such as 10 and 2 in
     /// `numeric(10, 2)`.
     pub(crate) modifiers: Vec<i64>,
@@ -400,8 +398,8 @@ pub(crate) enum NamedTypeKind {
     /// A type with a row in the pg_type of tursopg, and the typname of the
     /// row.
     BuiltIn { oid: i64, typname: &'static str },
-    /// A type made by CREATE TYPE or CREATE DOMAIN.
-    Custom,
+    /// A type made by CREATE TYPE or CREATE DOMAIN, with its key.
+    Custom { key: String },
     /// The row type of a table, a view or a sequence.
     RowOfRelation,
 }
@@ -443,7 +441,7 @@ pub(crate) fn lookup_type_name(conn: &Arc<Connection>, text: &str) -> Result<Nam
     };
     let takes_modifiers = match kind {
         NamedTypeKind::BuiltIn { oid, .. } => type_modifier_input(oid).is_some(),
-        NamedTypeKind::Custom | NamedTypeKind::RowOfRelation => false,
+        NamedTypeKind::Custom { .. } | NamedTypeKind::RowOfRelation => false,
     };
     if !written.modifiers.is_empty() && !takes_modifiers {
         return Err(sqlstate_error(
@@ -454,7 +452,6 @@ pub(crate) fn lookup_type_name(conn: &Arc<Connection>, text: &str) -> Result<Nam
     }
     Ok(NamedType {
         written_name,
-        name: written.name,
         modifiers: written.modifiers,
         array_dimensions,
         kind,
@@ -576,7 +573,9 @@ fn lookup_type(conn: &Arc<Connection>, written: &WrittenTypeName) -> Option<(Nam
     let kind = match type_in_schemas(conn, schema, &written.name)? {
         TypeInSchema::Registered {
             is_builtin: false, ..
-        } => NamedTypeKind::Custom,
+        } => NamedTypeKind::Custom {
+            key: written.name.clone(),
+        },
         TypeInSchema::Registered {
             is_builtin: true, ..
         } => return None,
