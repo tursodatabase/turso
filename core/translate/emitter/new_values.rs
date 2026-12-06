@@ -91,14 +91,10 @@ pub(crate) fn emit_input_conversion(
         // UPDATE gives the new values their affinity itself, earlier.
         return Ok(());
     }
-    let affinities = table
-        .columns()
-        .iter()
-        .filter(|column| !column.is_virtual_generated())
-        .map(|column| column.affinity());
+    let affinities = table.stored_column_affinities()?;
     if affinities
-        .clone()
-        .all(|affinity| affinity == Affinity::Blob)
+        .iter()
+        .all(|&affinity| affinity == Affinity::Blob)
     {
         return Ok(());
     }
@@ -106,7 +102,10 @@ pub(crate) fn emit_input_conversion(
         program.emit_insn(Insn::Affinity {
             start_reg,
             count,
-            affinities: affinities.map(|affinity| affinity.aff_mask()).collect(),
+            affinities: affinities
+                .iter()
+                .map(|affinity| affinity.aff_mask())
+                .collect(),
         });
     }
     Ok(())

@@ -1613,6 +1613,21 @@ pub fn translate_alter_table(
                         )
                     }
                 };
+            // The rewrite replaces each row of a WITHOUT ROWID table in place,
+            // which only works when the PRIMARY KEY values stay the same. The
+            // table B-tree is sorted by the key, so the key order of its
+            // columns must also stay the same.
+            let old_column = &btree.columns()[column_index];
+            if !btree.has_rowid && old_column.primary_key() {
+                let key_order_changes = replacement_column
+                    .as_ref()
+                    .is_some_and(|column| column.collation() != old_column.collation());
+                if rewrites_physical_layout || key_order_changes {
+                    return Err(LimboError::ParseError(format!(
+                        "cannot ALTER COLUMN \"{from}\": changing the values or the order of a PRIMARY KEY column of a WITHOUT ROWID table is not supported"
+                    )));
+                }
+            }
             let is_making_column_generated = definition
                 .constraints
                 .iter()
@@ -2515,7 +2530,11 @@ fn emit_rewrite_table_rows(
     let non_virtual_column_count = layout.num_non_virtual_cols();
     let root_page = rewritten_table.root_page;
     let table_name = rewritten_table.name.to_ascii_lowercase();
-    let affinity_str = non_virtual_affinity_str(rewritten_table);
+    let affinity_str: String = rewritten_table
+        .stored_column_affinities()?
+        .iter()
+        .map(|affinity| affinity.aff_mask())
+        .collect();
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(original_btree.clone()));
 
     program.emit_insn(Insn::OpenWrite {
@@ -2607,7 +2626,10 @@ fn emit_rewrite_table_rows(
 
         program.emit_insn(Insn::Insert {
             cursor: cursor_id,
-            key_reg: rowid,
+            // A WITHOUT ROWID table takes its key from the record. ALTER TABLE
+            // does not change the PRIMARY KEY values, so the new record
+            // replaces the old one.
+            key_reg: rowid.unwrap_or(record),
             record_reg: record,
             flag: crate::vdbe::insn::InsertFlags(0),
             table_name: table_name.clone(),
@@ -2682,15 +2704,6 @@ fn emit_strict_column_conversion(
         table_reference: BTreeTable::type_check_table_ref(&rewritten_table, resolver.schema()),
     });
     Ok(())
-}
-
-fn non_virtual_affinity_str(table: &BTreeTable) -> String {
-    table
-        .columns()
-        .iter()
-        .filter(|col| !col.is_virtual_generated())
-        .map(|col| col.affinity().aff_mask())
-        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
