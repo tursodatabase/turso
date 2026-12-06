@@ -77,9 +77,9 @@ use turso_core::{
 };
 use turso_sqlite::SqliteDialect;
 
-/// Auto passive checkpoint retries publish when a reader holds the checkpoint lock.
+/// A passive auto checkpoint publishes while another connection holds an open snapshot.
 #[test]
-fn mvcc_passive_auto_checkpoint_retries_publish_while_reader_pinned() {
+fn mvcc_passive_auto_checkpoint_publishes_while_reader_snapshot_open() {
     let db = MvccTestDbNoConn::new_with_random_db_passive();
     let mv_store = db.get_mvcc_store();
     mv_store.set_checkpoint_threshold(0);
@@ -90,40 +90,29 @@ fn mvcc_passive_auto_checkpoint_retries_publish_while_reader_pinned() {
     writer
         .execute("CREATE TABLE t(k TEXT PRIMARY KEY, v TEXT)")
         .unwrap();
-    writer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
 
     reader.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(
+        get_rows(&reader, "SELECT count(*) FROM t"),
+        vec![vec![Value::from_i64(0)]],
+    );
+    assert_eq!(mv_store.debug_gc_snapshot().active_txs, 1);
 
     let durable_before = mv_store.watermarks().durable_txid_max;
-    let writer_thread = writer;
-    let commit_handle = std::thread::spawn(move || {
-        writer_thread.execute("BEGIN CONCURRENT").unwrap();
-        writer_thread
-            .execute("INSERT INTO t VALUES ('hello', 'hello')")
-            .unwrap();
-        writer_thread.execute("COMMIT").unwrap();
-    });
-
-    for _ in 0..10_000 {
-        if mv_store.watermarks().durable_txid_max > durable_before {
-            break;
-        }
-        std::thread::yield_now();
-    }
-    if mv_store.watermarks().durable_txid_max == durable_before {
-        reader.execute("COMMIT").unwrap();
-    }
-    commit_handle.join().unwrap();
-
+    writer
+        .execute("INSERT INTO t VALUES ('hello', 'hello')")
+        .unwrap();
     let durable_after = mv_store.watermarks().durable_txid_max;
     assert!(
         durable_after > durable_before,
-        "auto passive checkpoint should publish durable boundary despite pinned reader (before={durable_before}, after={durable_after})",
+        "passive auto checkpoint must publish while the reader snapshot is open (before={durable_before}, after={durable_after})",
     );
 
-    if reader.get_tx_state() != turso_core::connection::TransactionState::None {
-        reader.execute("COMMIT").unwrap();
-    }
+    assert_eq!(
+        get_rows(&reader, "SELECT count(*) FROM t"),
+        vec![vec![Value::from_i64(0)]],
+    );
+    reader.execute("COMMIT").unwrap();
     assert_eq!(
         get_rows(&db.connect(), "SELECT v FROM t WHERE k = 'hello'"),
         vec![vec![Value::from_text("hello".to_string())]],
