@@ -24,7 +24,7 @@ use crate::WindowsIOCP;
 use crate::{
     alloc, bail_corrupt_error,
     busy::BusyHandler,
-    ext, File,
+    ext,
     incremental::view::TransactionChanges,
     io, io_error, io_yield_one, mvcc,
     progress::ProgressHandler,
@@ -54,9 +54,9 @@ use crate::{
     types::{self, IOCompletions},
     vdbe::metrics::ConnectionMetrics,
     AtomicSyncMode, AtomicTempStore, AtomicTransactionState, Buffer, BufferPool, CipherMode,
-    Completion, CompletionError, Connection, DatabaseStorage, Dialect, EncryptionKey, IOResult,
-    InternalVirtualTable, LimboError, MemoryIO, MvStore, OpenFlags, PageCodec, PageCodecId,
-    PageRef, Pager, PlatformIO, Result, SymbolTable, SyncMode, SyscallIO, TempStore,
+    Completion, CompletionError, Connection, DatabaseStorage, Dialect, EncryptionKey, File,
+    IOResult, InternalVirtualTable, LimboError, MemoryIO, MvStore, OpenFlags, PageCodec,
+    PageCodecId, PageRef, Pager, PlatformIO, Result, SymbolTable, SyncMode, SyscallIO, TempStore,
     TransactionState, VirtualTable, Wal, WalAutoActions, WalFile, WalFileShared, IO,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -2403,9 +2403,7 @@ impl Database {
                     let journal_path = format!("{}-journal", self.path);
                     let mut journal_absent = false;
                     if completion.is_none() {
-                        let open_res =
-                            self.io
-                                .open_file(&journal_path, OpenFlags::ReadOnly, false);
+                        let open_res = self.io.open_file(&journal_path, OpenFlags::ReadOnly, false);
                         let is_not_found = matches!(
                             &open_res,
                             Err(LimboError::CompletionError(CompletionError::IOError(

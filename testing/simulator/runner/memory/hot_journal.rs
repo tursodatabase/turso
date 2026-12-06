@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use turso_core::{
-    ConnectOpts, Connection, Database, DatabaseOpts, IO, LimboError, OpenFlags, SessionRole,
+    ConnectOpts, Connection, Database, DatabaseOpts, LimboError, OpenFlags, SessionRole, IO,
 };
 
 const SQLITE_JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
