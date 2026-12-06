@@ -2729,7 +2729,7 @@ fn drop_schema_commands(
             !matches!(object, SchemaObject::Sequence(sequence) if dropped_with_a_table.contains(sequence))
         })
         .map(|object| DeferredStatement {
-            command: DeferredCommand::Sqlite(object.drop_sql(&name)),
+            command: object.drop_command(&name),
             context: CommandContext::DropSchema {
                 schema: name.clone(),
             },
@@ -2905,7 +2905,7 @@ fn in_drop_order(schema: &Schema, relations: &[Relation], with_dependents: bool)
 /// The statement that drops view `view`, when its namespace has a name.
 fn drop_view_sql(schema: &Schema, view: &Relation) -> Option<String> {
     let schema_name = schema.namespace_name(view.0)?;
-    Some(SchemaObject::View(view.1.clone()).drop_sql(schema_name))
+    Some(drop_relation_sql("VIEW", schema_name, &view.1))
 }
 
 /// `DROP ... CASCADE` drops the views that read what it drops. A statement
@@ -2943,8 +2943,10 @@ fn views_of_other_schemas_that_read(
     let current = conn.current_schema();
     let relations: Vec<Relation> = objects
         .iter()
-        .filter(|object| !matches!(object, SchemaObject::Sequence(_)))
-        .map(|object| (namespace, object.name().to_string()))
+        .filter_map(|object| match object {
+            SchemaObject::View(name) | SchemaObject::Table(name) => Some((namespace, name.clone())),
+            SchemaObject::Sequence(_) => None,
+        })
         .collect();
     in_drop_order(&current, &relations, true)
         .iter()
@@ -3001,28 +3003,30 @@ enum SchemaObject {
 }
 
 impl SchemaObject {
-    /// The statement that drops the object, named with its schema so that
-    /// the search path does not change what it names.
-    fn drop_sql(&self, schema: &str) -> String {
-        let kind = match self {
-            SchemaObject::View(_) => "VIEW",
-            SchemaObject::Table(_) => "TABLE",
-            SchemaObject::Sequence(_) => "SEQUENCE",
-        };
-        format!(
-            "DROP {kind} \"{}\".\"{}\"",
-            schema.replace('"', "\"\""),
-            self.name().replace('"', "\"\"")
-        )
-    }
-
-    fn name(&self) -> &str {
+    /// The command that drops the object.
+    fn drop_command(&self, schema: &str) -> DeferredCommand {
         match self {
-            SchemaObject::View(name) | SchemaObject::Table(name) | SchemaObject::Sequence(name) => {
-                name
+            SchemaObject::View(name) => {
+                DeferredCommand::Sqlite(drop_relation_sql("VIEW", schema, name))
+            }
+            SchemaObject::Table(name) => {
+                DeferredCommand::Sqlite(drop_relation_sql("TABLE", schema, name))
+            }
+            SchemaObject::Sequence(name) => {
+                DeferredCommand::Sqlite(drop_relation_sql("SEQUENCE", schema, name))
             }
         }
     }
+}
+
+/// The statement that drops a relation, named with its schema so that the
+/// search path does not change what it names.
+fn drop_relation_sql(kind: &str, schema: &str, name: &str) -> String {
+    format!(
+        "DROP {kind} \"{}\".\"{}\"",
+        schema.replace('"', "\"\""),
+        name.replace('"', "\"\"")
+    )
 }
 
 /// The objects of schema `schema`, in the order that DROP SCHEMA drops
