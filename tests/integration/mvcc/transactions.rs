@@ -2112,3 +2112,62 @@ fn step_until_done(stmt: &mut turso_core::Statement) -> Result<()> {
         }
     }
 }
+
+/// A commit that did not write the header must not publish its copy of the header. Its copy
+/// is from when it began, so it would undo header values committed after that.
+#[test]
+fn concurrent_commit_keeps_header_values_committed_after_begin() {
+    concurrent_commit_keeps_header_values(false);
+}
+
+/// Like the test above, but the commit pauses in `FinalizeCommit` and its statement is
+/// dropped there. The cleanup of the dropped statement publishes the commit.
+#[test]
+fn abandoned_concurrent_commit_keeps_header_values_committed_after_begin() {
+    concurrent_commit_keeps_header_values(true);
+}
+
+fn concurrent_commit_keeps_header_values(abandon_in_finalize: bool) {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn1 = db.connect();
+    conn1
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn1.execute("PRAGMA user_version = 10").unwrap();
+
+    let conn2 = db.connect();
+    conn2.execute("BEGIN CONCURRENT").unwrap();
+    conn2.execute("INSERT INTO t VALUES (1)").unwrap();
+    conn1.execute("PRAGMA user_version = 3").unwrap();
+    conn1.execute("PRAGMA application_id = 5").unwrap();
+    if abandon_in_finalize {
+        let park = FixedYieldInjector::new([CommitYieldPoint::BeforeGlobalHeaderUpdate.point()]);
+        conn2.set_yield_injector(Some(park.clone()));
+        let mut commit = conn2.prepare("COMMIT").unwrap();
+        while !park.is_empty() {
+            match commit.step().unwrap() {
+                turso_core::StepResult::IO => commit._io().step().unwrap(),
+                turso_core::StepResult::Yield => {}
+                other => panic!("unexpected COMMIT step: {other:?}"),
+            }
+        }
+        drop(commit);
+        conn2.set_yield_injector(None);
+    } else {
+        conn2.execute("COMMIT").unwrap();
+    }
+
+    let conn3 = db.connect();
+    assert_eq!(
+        get_rows(&conn3, "PRAGMA user_version"),
+        vec![vec![turso_core::Value::from_i64(3)]]
+    );
+    assert_eq!(
+        get_rows(&conn3, "PRAGMA application_id"),
+        vec![vec![turso_core::Value::from_i64(5)]]
+    );
+    assert_eq!(
+        get_rows(&conn3, "SELECT id FROM t"),
+        vec![vec![turso_core::Value::from_i64(1)]]
+    );
+}

@@ -2146,12 +2146,20 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         self.state = CheckpointState::CheckpointWal;
         self.lock_states.pager_read_tx = false;
         self.lock_states.pager_write_tx = false;
-        let header = self.staged_checkpoint_header.take().ok_or_else(|| {
+        let mut header = self.staged_checkpoint_header.take().ok_or_else(|| {
             LimboError::InternalError(
                 "checkpoint header was not staged before pager commit".to_string(),
             )
         })?;
-        self.mvstore.global_header.write().replace(header);
+        let mut global_header = self.mvstore.global_header.write();
+        // A passive checkpoint stages its header before the pager commit, and other transactions
+        // can commit between that and this publish. Their values in the current header are newer
+        // than the staged copies, so keep them and take only the pager-maintained fields.
+        if let Some(current) = global_header.as_ref() {
+            copy_transaction_header_fields(&mut header, current);
+        }
+        global_header.replace(header);
+        drop(global_header);
         crate::without_allocation_faults!(self
             .publish_checkpointed_schema_roots()
             .expect(crate::alloc::ALLOC_ERR_MSG));
@@ -3255,13 +3263,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                                 // Keep pager-maintained fields (for example database_size/change_counter)
                                 // intact, and apply only MVCC header mutations that are authored via
                                 // SetCookie/PRAGMA paths.
-                                header.schema_cookie = checkpoint_header.schema_cookie;
-                                header.user_version = checkpoint_header.user_version;
-                                header.application_id = checkpoint_header.application_id;
-                                header.vacuum_mode_largest_root_page =
-                                    checkpoint_header.vacuum_mode_largest_root_page;
-                                header.incremental_vacuum_enabled =
-                                    checkpoint_header.incremental_vacuum_enabled;
+                                copy_transaction_header_fields(header, &checkpoint_header);
                                 *header
                             })
                         })?;
@@ -3538,6 +3540,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             }
         }
     }
+}
+
+/// Copies the header fields that transactions write (with SetCookie and PRAGMAs) from `src` to
+/// `dst`. The other fields belong to the pager.
+fn copy_transaction_header_fields(dst: &mut DatabaseHeader, src: &DatabaseHeader) {
+    dst.schema_cookie = src.schema_cookie;
+    dst.user_version = src.user_version;
+    dst.application_id = src.application_id;
+    dst.vacuum_mode_largest_root_page = src.vacuum_mode_largest_root_page;
+    dst.incremental_vacuum_enabled = src.incremental_vacuum_enabled;
 }
 
 /// Tells whether a row is in the B-tree of the database file.

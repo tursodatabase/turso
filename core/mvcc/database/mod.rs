@@ -3951,11 +3951,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 // older write would regress `global_header.schema_cookie`
                 // below the latest committed value. The same monotonicity
                 // applies in FinalizeCommit below.
-                let prev_hdr_ts = mvcc_store
-                    .last_global_header_ts
-                    .fetch_max(*end_ts, Ordering::AcqRel);
-                if prev_hdr_ts <= *end_ts {
-                    self.header.write().replace(tx_header);
+                // Like `publish_committed_tx`, publish only a header that this transaction wrote.
+                if tx_unlocked.header_dirty.load(Ordering::Acquire) {
+                    let prev_hdr_ts = mvcc_store
+                        .last_global_header_ts
+                        .fetch_max(*end_ts, Ordering::AcqRel);
+                    if prev_hdr_ts <= *end_ts {
+                        self.header.write().replace(tx_header);
+                    }
                 }
                 tracing::trace!("end_commit_logical_log(tx_id={})", self.tx_id);
                 self.state = CommitState::CommitEnd { end_ts: *end_ts };
@@ -7558,10 +7561,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
     }
 
-    /// Raises `last_committed_tx_ts` to `end_ts` and publishes the transaction's
-    /// header as the global header, unless a newer commit already did.
+    /// Raises `last_committed_tx_ts` to `end_ts` and, if the transaction wrote its header,
+    /// publishes that header as the global header, unless a newer commit already did.
     fn publish_committed_tx(&self, tx: &Transaction<A>, end_ts: u64) {
-        let tx_header = *tx.header.read();
+        // The header of a transaction that did not write it is a copy from when the transaction
+        // began. Publishing it would undo header values that later commits wrote.
+        let tx_header = tx
+            .header_dirty
+            .load(Ordering::Acquire)
+            .then(|| *tx.header.read());
         // Hold the header lock across the watermark update and header
         // publish so the guard decision and replacement are serialized.
         let mut global_header = self.global_header.write();
@@ -7573,8 +7581,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let last_committed_ts = self
             .last_committed_tx_ts
             .fetch_max(end_ts, Ordering::AcqRel);
-        if last_committed_ts <= end_ts {
-            global_header.replace(tx_header);
+        if let Some(tx_header) = tx_header {
+            if last_committed_ts <= end_ts {
+                global_header.replace(tx_header);
+            }
         }
     }
 
