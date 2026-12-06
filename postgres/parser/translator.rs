@@ -2180,36 +2180,41 @@ impl PostgreSQLTranslator {
         if let (ObjectType::ObjectType | ObjectType::ObjectDomain, [object]) =
             (remove_type, drop.objects.as_slice())
         {
-            if let Some(Node::TypeName(tn)) = &object.node {
-                if let Some(name) = crate::create_function::builtin_type_name(tn)? {
-                    return Err(if remove_type == ObjectType::ObjectType {
-                        ParseError::sqlstate(
-                            SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
-                            format!(
-                                "cannot drop type {name} because it is required by the database system"
-                            ),
-                        )
-                    } else {
-                        ParseError::sqlstate(
-                            SQLSTATE_WRONG_OBJECT_TYPE,
-                            format!("\"{name}\" is not a domain"),
-                        )
-                    });
-                }
-                if !tn.array_bounds.is_empty() && !drop.missing_ok {
-                    // A built-in type without an array type, such as `void[]`.
-                    // With IF EXISTS PostgreSQL skips it, but the engine would
-                    // drop a custom type named `"void[]"`, so it is refused below.
-                    let element = pg_query::protobuf::TypeName {
-                        array_bounds: Vec::new(),
-                        ..tn.clone()
-                    };
-                    if crate::create_function::builtin_type_name(&element)?.is_some() {
-                        return Err(type_does_not_exist(
-                            &crate::create_function::type_name_text(tn)?,
-                        ));
+            match &object.node {
+                // PostgreSQL refuses a type modifier (42601) before it finds the
+                // type is built in; a name with one is left to the check below.
+                Some(Node::TypeName(tn)) if tn.typmods.is_empty() => {
+                    if let Some(name) = crate::create_function::builtin_type_name(tn)? {
+                        return Err(if remove_type == ObjectType::ObjectType {
+                            ParseError::sqlstate(
+                                SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
+                                format!(
+                                    "cannot drop type {name} because it is required by the database system"
+                                ),
+                            )
+                        } else {
+                            ParseError::sqlstate(
+                                SQLSTATE_WRONG_OBJECT_TYPE,
+                                format!("\"{name}\" is not a domain"),
+                            )
+                        });
+                    }
+                    if !tn.array_bounds.is_empty() && !drop.missing_ok {
+                        // A built-in type without an array type, such as `void[]`.
+                        // With IF EXISTS PostgreSQL skips it; the array check below
+                        // refuses it then, as it does the array of any type.
+                        let element = pg_query::protobuf::TypeName {
+                            array_bounds: Vec::new(),
+                            ..tn.clone()
+                        };
+                        if crate::create_function::builtin_type_name(&element)?.is_some() {
+                            return Err(type_does_not_exist(
+                                &crate::create_function::type_name_text(tn)?,
+                            ));
+                        }
                     }
                 }
+                _ => {}
             }
         }
 
