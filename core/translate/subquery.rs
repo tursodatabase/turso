@@ -315,6 +315,11 @@ pub(crate) fn plan_bound_subqueries<'e>(
     table_references: &mut TableReferences,
     resolver: &Resolver,
 ) -> Result<()> {
+    // Only an expression that reads a subquery of `bound` or `planned` is
+    // changed. Without these subqueries, the walks of `exprs` have no effect.
+    if bound.is_empty() && planned.is_empty() {
+        return Ok(());
+    }
     let exprs: Vec<&mut ast::Expr> = exprs.collect();
     // The subqueries in the subqueries that `exprs` read are planned first, in
     // the order that they were bound, before the subqueries that contain
@@ -2506,9 +2511,12 @@ pub(crate) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Resul
     // evaluates those after the aggregation loop, in the output step). Mark it
     // so the emitter defers it, instead of taking an arbitrary row's NULL
     // during the scan.
-    for rc in plan.result_columns.iter_mut() {
-        if !rc.contains_aggregates && expr_reads_subquery(&rc.expr, &output_phase_subquery_ids) {
-            rc.contains_aggregates = true;
+    if !output_phase_subquery_ids.is_empty() {
+        for rc in plan.result_columns.iter_mut() {
+            if !rc.contains_aggregates && expr_reads_subquery(&rc.expr, &output_phase_subquery_ids)
+            {
+                rc.contains_aggregates = true;
+            }
         }
     }
 

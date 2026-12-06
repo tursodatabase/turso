@@ -629,6 +629,7 @@ pub(super) fn emit_unmatched_row_conditions_and_loop<'a>(
             &plan.table_references,
             cond,
             skip_label,
+            true,
             &t_ctx.resolver,
         )?;
     }

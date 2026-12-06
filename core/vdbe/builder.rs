@@ -1192,8 +1192,11 @@ impl ProgramBuilder {
     pub fn extend(&mut self, opts: &ProgramBuilderOpts) {
         let needed = self.insns.len() + opts.approx_num_insns;
         if needed > self.insns.capacity() {
-            // At least double the capacity, as `Vec::reserve` does.
-            self.move_insns_to_capacity(needed.max(2 * self.insns.capacity()));
+            // At least double the capacity, as `Vec::reserve` does. Round up
+            // to a power of two, as `reserve_insns` does, so that an estimate
+            // that is a little too small often needs no doubling. Each
+            // doubling copies all the instructions.
+            self.move_insns_to_capacity(needed.next_power_of_two().max(2 * self.insns.capacity()));
         }
         self.cursor_ref.reserve(opts.num_cursors);
         self.label_to_resolved_offset

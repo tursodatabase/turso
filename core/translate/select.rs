@@ -901,15 +901,15 @@ fn finish_select_plan(
                     )?;
                     let contains_aggregates =
                         first_aggregate_without_over_clause(&expr, resolver)?.is_some();
-                    let (alias, implicit_column_name, written_name) = match &maybe_alias {
+                    let (alias, implicit_column_name, written_name) = match maybe_alias {
                         Some(ast::As::As(name)) | Some(ast::As::Elided(name)) => {
-                            (Some(name.as_str().to_string()), None, None)
+                            (Some(name.into_string()), None, None)
                         }
                         Some(ast::As::ImplicitColumnName(name)) => {
-                            (None, Some(name.as_str().to_string()), written_name)
+                            (None, Some(name.into_string()), written_name)
                         }
                         Some(ast::As::ReplacedColumnName(name)) => {
-                            (None, None, Some(name.as_str().to_string()))
+                            (None, None, Some(name.into_string()))
                         }
                         None => (None, None, written_name),
                     };
@@ -1340,22 +1340,30 @@ fn finish_select_plan(
     if let Some(error) = order_by_error {
         *codegen_error.borrow_mut() = Some(error);
     }
-    let read = crate::translate::optimizer::collect_subquery_ids_from_exprs(
-        plan.result_columns
-            .iter()
-            .map(|column| &column.expr)
-            .chain(plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()))
-            .chain(plan.aggregates.iter().flat_map(|agg| agg.input_exprs()))
-            .chain(windows.iter().flat_map(|window| {
-                window
-                    .partition_by
-                    .iter()
-                    .chain(window.order_by.iter().map(|(expr, _, _)| expr))
-            })),
-    )?;
-    plan.non_from_clause_subqueries.retain(|subquery| {
-        subquery.origin != SubqueryOrigin::SelectOrderBy || read.get(subquery.internal_id)
-    });
+    // Only an ORDER BY subquery can be removed, so the walk is necessary only
+    // when there is one.
+    if plan
+        .non_from_clause_subqueries
+        .iter()
+        .any(|subquery| subquery.origin == SubqueryOrigin::SelectOrderBy)
+    {
+        let read = crate::translate::optimizer::collect_subquery_ids_from_exprs(
+            plan.result_columns
+                .iter()
+                .map(|column| &column.expr)
+                .chain(plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()))
+                .chain(plan.aggregates.iter().flat_map(|agg| agg.input_exprs()))
+                .chain(windows.iter().flat_map(|window| {
+                    window
+                        .partition_by
+                        .iter()
+                        .chain(window.order_by.iter().map(|(expr, _, _)| expr))
+                })),
+        )?;
+        plan.non_from_clause_subqueries.retain(|subquery| {
+            subquery.origin != SubqueryOrigin::SelectOrderBy || read.get(subquery.internal_id)
+        });
+    }
     let distinct_on_key_count = distinct_on_expr_count.min(plan.order_by.len());
     if distinct_on_key_count > 0 {
         check_distinct_on_can_run_after_the_sort(&plan, distinct_on_key_count, resolver)?;
@@ -2409,11 +2417,39 @@ fn estimate_num_instructions_for_simple_select(select: &SelectPlan) -> usize {
         })
         .sum();
 
-    let group_by_instructions = select.group_by.is_some() as usize * 10;
-    let order_by_instructions = !select.order_by.is_empty() as usize * 10;
+    let group_by_instructions = select
+        .group_by
+        .as_ref()
+        .map_or(0, |group_by| 10 + 3 * group_by.exprs.len());
+    let order_by_instructions = if select.order_by.is_empty() {
+        0
+    } else {
+        10 + 3 * select.order_by.len()
+    };
     let condition_instructions = select.where_clause.len() * 3;
+    // Each result column computes its value, and each aggregate has its
+    // arguments, its step and its final value.
+    let result_column_instructions = 3 * select.result_columns.len();
+    let aggregate_instructions = 5 * select.aggregates.len();
+    // The subqueries outside the FROM clause are coded in the same program.
+    let subquery_instructions: usize = select
+        .non_from_clause_subqueries
+        .iter()
+        .map(|subquery| match &subquery.state {
+            SubqueryState::Unevaluated { plan: Some(plan) } => {
+                10 + estimate_num_instructions_for_plan(plan)
+            }
+            _ => 0,
+        })
+        .sum();
 
-    20 + table_instructions + group_by_instructions + order_by_instructions + condition_instructions
+    20 + table_instructions
+        + group_by_instructions
+        + order_by_instructions
+        + condition_instructions
+        + result_column_instructions
+        + aggregate_instructions
+        + subquery_instructions
 }
 
 /// Estimates jump labels needed to emit a query plan.

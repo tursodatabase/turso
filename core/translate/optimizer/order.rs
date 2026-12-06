@@ -1,7 +1,6 @@
 use crate::ast::{self, SortOrder, TableInternalId};
 use crate::schema::{impl_effective_nulls_order, Column, Table};
 use crate::translate::expr_context::ExprContext;
-use crate::turso_assert_greater_than_or_equal;
 use crate::vdbe::affinity::Affinity;
 use crate::Result;
 use crate::{
@@ -22,6 +21,7 @@ use crate::{
     },
     util::exprs_are_equivalent,
 };
+use crate::{turso_assert_greater_than_or_equal, turso_debug_assert};
 
 use super::{access_method::AccessMethod, cost::index_access_is_unique_point_lookup, join::JoinN};
 
@@ -884,7 +884,15 @@ pub(super) fn btree_access_order_consumed(
     resolver: &Resolver,
 ) -> OrderConsumption {
     let target_columns = &order_target.columns[start_col..];
-    if target_columns.is_empty() {
+    // The access path can supply an order term only when a term of this
+    // table comes first. Each step of the join order search asks this for
+    // each table, and the first term is of another table for most of them.
+    if target_columns
+        .first()
+        .is_none_or(|column| column.table_id != table_ref.internal_id)
+    {
+        // An index with no columns would make a unique prefix of no terms.
+        turso_debug_assert!(index.is_none_or(|index| !index.columns.is_empty()));
         return OrderConsumption::NONE;
     }
 

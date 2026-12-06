@@ -326,6 +326,7 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
                 planner.table_references,
                 cond,
                 skip_to_next,
+                true,
                 &planner.t_ctx.resolver,
             )?;
         }

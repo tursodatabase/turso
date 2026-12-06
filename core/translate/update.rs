@@ -86,6 +86,10 @@ pub fn plan_update(
 
     let opts = ProgramBuilderOpts::new(1, 20, 4);
     program.extend(&opts);
+    // Each index to update adds about fifteen instructions: the delete of
+    // its old key and the insert of its new key. Make room for them at once,
+    // so that the instructions are not copied at each doubling of the Vec.
+    program.reserve_insns(15 * update_plan.indexes_to_update.len());
     Ok(plan)
 }
 
