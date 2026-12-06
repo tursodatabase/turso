@@ -1319,7 +1319,7 @@ impl ProgramBuilder {
     /// [Self::epilogue]), and [Self::constants_in_place_start] keeps them
     /// where they are emitted, so in both a constant is not loaded before
     /// every instruction that would read its register.
-    fn constants_are_reusable(&self) -> bool {
+    pub(crate) fn constants_are_reusable(&self) -> bool {
         !self.flags.is_subprogram() && self.constants_in_place_depth == 0
     }
 
@@ -1873,6 +1873,16 @@ impl ProgramBuilder {
     }
 
     fn emit_constant_insns(&mut self) {
+        // A constant can read a parameter, and SetParam writes a parameter
+        // while the program runs. A moved constant would read the parameter
+        // only once, before the SetParam (see emit_trigger_assignment).
+        turso_assert!(
+            !self
+                .insns
+                .iter()
+                .any(|insn| matches!(insn, Insn::SetParam { .. })),
+            "a program that writes its parameters must not move its constants"
+        );
         // Move compile-time constant instructions to the end of the program,
         // where they are executed once after Init jumps to it.
 
