@@ -2441,6 +2441,11 @@ impl ProgramBuilder {
         self.write_databases.set(crate::MAIN_DB_ID)
     }
 
+    /// Whether the statement has recorded a write to any database.
+    pub fn has_write_database(&self) -> bool {
+        (&self.write_databases).into_iter().next().is_some()
+    }
+
     /// Begin a write operation on a specific database (for attached databases).
     pub fn begin_write_on_database(
         &mut self,

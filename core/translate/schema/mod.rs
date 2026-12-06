@@ -2600,12 +2600,18 @@ pub fn translate_drop_table(
         program.preassign_label_to_next_insn(end_loop_label);
     }
 
-    // Clean up turso_cdc_version entry for the dropped table (if version table exists)
-    if let Some(version_table) = resolver
-        .schema()
-        .get_table(NamespaceId::ROOT, crate::cdc::TURSO_CDC_VERSION_TABLE_NAME)
-        .and_then(|t| t.btree())
-    {
+    // Clean up turso_cdc_version entry for the dropped table (if version table exists).
+    // CDC tables are always in the main database, so a table of another database
+    // has no entry, even when a CDC table has the same name.
+    let version_table = if database_id == crate::MAIN_DB_ID {
+        resolver
+            .schema()
+            .get_table(NamespaceId::ROOT, crate::cdc::TURSO_CDC_VERSION_TABLE_NAME)
+            .and_then(|t| t.btree())
+    } else {
+        None
+    };
+    if let Some(version_table) = version_table {
         let version_index_name = format!(
             "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_1",
             crate::cdc::TURSO_CDC_VERSION_TABLE_NAME

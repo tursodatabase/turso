@@ -424,11 +424,12 @@ fn translate_statement(
     };
 
     if is_write {
-        if is_dml {
-            // DML translators register their actual write database. Keep a
-            // main read transaction to coordinate connection-level autocommit,
-            // without upgrading an unrelated main snapshot for attached-only
-            // writes.
+        if is_dml || program.has_write_database() {
+            // DML translators, and the DDL translators that register a
+            // database, register their actual write database. Keep a main
+            // read transaction to coordinate connection-level autocommit,
+            // without upgrading an unrelated main snapshot for writes to temp
+            // or attached databases.
             program.begin_read_operation()?;
         } else {
             program.begin_write_operation()?;
