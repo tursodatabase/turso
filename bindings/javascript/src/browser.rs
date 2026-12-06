@@ -142,9 +142,9 @@ impl IO for Opfs {
                 },
             }))
         } else if result == -404 {
-            Err(turso_core::LimboError::InternalError(format!(
-                "unexpected path {path}: files must be created in advance for OPFS IO"
-            )))
+            Err(turso_core::LimboError::CompletionError(
+                turso_core::CompletionError::IOError(std::io::ErrorKind::NotFound, "open"),
+            ))
         } else {
             Err(turso_core::LimboError::InternalError(format!(
                 "unexpected file lookup error: {result}"

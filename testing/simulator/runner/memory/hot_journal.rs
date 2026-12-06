@@ -2,9 +2,10 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use turso_core::{
-    ConnectOpts, Connection, Database, DatabaseOpts, IO, LimboError, OpenFlags,
-    SQLITE_JOURNAL_MAGIC, SessionRole,
+    ConnectOpts, Connection, Database, DatabaseOpts, IO, LimboError, OpenFlags, SessionRole,
 };
+
+const SQLITE_JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
 use turso_sqlite::SqliteDialect;
 
 use crate::runner::memory::io::MemorySimIO;
@@ -96,13 +97,13 @@ fn sim_open_refuses_legacy_db_with_hot_rollback_journal() -> Result<()> {
         .downcast_ref::<LimboError>()
         .expect("should be LimboError");
     match limbo_err {
-        LimboError::Corrupt(msg) => {
+        LimboError::CantOpen(msg) => {
             assert!(
                 msg.contains("rollback journal"),
                 "expected error message to mention rollback journal, got: {msg}"
             );
         }
-        other => panic!("expected LimboError::Corrupt, got: {other:?}"),
+        other => panic!("expected LimboError::CantOpen, got: {other:?}"),
     }
 
     Ok(())
@@ -154,13 +155,13 @@ fn sim_open_refuses_wal_db_with_hot_rollback_journal() -> Result<()> {
         .downcast_ref::<LimboError>()
         .expect("should be LimboError");
     match limbo_err {
-        LimboError::Corrupt(msg) => {
+        LimboError::CantOpen(msg) => {
             assert!(
                 msg.contains("rollback journal"),
                 "expected error message to mention rollback journal, got: {msg}"
             );
         }
-        other => panic!("expected LimboError::Corrupt, got: {other:?}"),
+        other => panic!("expected LimboError::CantOpen, got: {other:?}"),
     }
 
     Ok(())
@@ -305,5 +306,33 @@ fn sim_open_in_memory_db_does_not_probe_journal() -> Result<()> {
         }
     }
     assert_eq!(rows, vec![42]);
+    Ok(())
+}
+
+#[test]
+fn sim_open_accepts_zero_byte_db_with_hot_journal() -> Result<()> {
+    let io = make_io(48);
+    let db_path = "sim_zero_byte_hot_journal.db";
+    let journal_path = format!("{db_path}-journal");
+
+    // Create a 0-byte database file alongside a hot journal header.
+    // Matching SQLite's pager.c hasHotJournal (nPage == 0), a 0-byte DB has no
+    // pages to recover and must still open cleanly.
+    {
+        let _db_file = io.open_file(db_path, OpenFlags::Create, false)?;
+        let journal_file = io.open_file(&journal_path, OpenFlags::Create, false)?;
+        let mut journal_payload = SQLITE_JOURNAL_MAGIC.to_vec();
+        journal_payload.extend_from_slice(b"\x00\x00\x00\x01\x12\x34\x56\x78");
+        journal_payload.resize(512, 0);
+
+        let buf = Arc::new(turso_core::Buffer::new(journal_payload));
+        let c = turso_core::Completion::new_write(|_| {});
+        let _c = journal_file.pwrite(0, buf, c)?;
+        io.step()?;
+    }
+
+    let conn = open_conn(io, db_path)?;
+    conn.execute("CREATE TABLE t(x TEXT)")?;
+    conn.execute("INSERT INTO t VALUES ('ok')")?;
     Ok(())
 }
