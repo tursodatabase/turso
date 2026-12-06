@@ -1238,6 +1238,10 @@ pub struct ProgramState {
     /// Each of these steps can wait for I/O (see
     /// `Program::finish_pending_fail`).
     pending_fail_error: Option<LimboError>,
+    /// An error that the statement reports only after the transactions it read from end
+    /// their commits, because the error can come from a row that such a commit undoes
+    /// (see `Program::fail_step`).
+    error_after_commit_dependencies: Option<LimboError>,
     /// True once the Halt opcode has started finishing the statement. The
     /// statement's outcome is decided at that point, so an interrupt request
     /// arriving during Halt's resumable work (staging index-method writes,
@@ -1299,6 +1303,9 @@ pub struct ProgramState {
     /// The connection's MvStore handle, revalidated with one pointer compare
     /// per use instead of a full ArcSwap load (see `ProgramState::mv_store`).
     mv_store_cache: Option<arc_swap::Cache<MvStoreHandle, Option<Arc<MvStore>>>>,
+    /// The shared states of the MVCC transactions of the connection, which the statement
+    /// reads for each row. Looked up once, so that a row costs no transaction lookup.
+    pub(crate) mv_tx_shared: Option<Vec<Arc<crate::mvcc::database::TxSharedState>>>,
     /// Set when `begin_fresh_mvcc_tx` succeeds for the first statement of a
     /// deferred explicit transaction (`Pending { .. }`). Holds (db_index,
     /// concurrent_flag). When the statement fails before returning any rows,
@@ -1414,11 +1421,13 @@ impl ProgramState {
             n_total_change: AtomicI64::new(0),
             explain_state: RwLock::new(ExplainState::default()),
             pending_fail_error: None,
+            error_after_commit_dependencies: None,
             halt_in_progress: false,
             pending_cdc_info: None,
             subprogram_stmt_cache: FxHashMap::default(),
             subprogram_depth: 0,
             mv_store_cache: None,
+            mv_tx_shared: None,
             pending_fresh_tx: None,
         }
     }
@@ -1537,6 +1546,7 @@ impl ProgramState {
         );
         self.io_completions = None;
         self.extension_state = crate::native_ext::ExtensionState::None;
+        self.mv_tx_shared = None;
         self.pc = 0;
 
         if let Some(max_cursors) = max_cursors {
@@ -1640,6 +1650,7 @@ impl ProgramState {
         // reset has exclusive access, so no lock or atomic store is needed.
         self.explain_state.get_mut().clear();
         self.pending_fail_error = None;
+        self.error_after_commit_dependencies = None;
         self.halt_in_progress = false;
         self.pending_cdc_info = None;
         self.subprogram_stmt_cache.clear();
@@ -2865,18 +2876,20 @@ impl Program {
                         None => continue 'io_check,
                     }
                 }
+                if let Some(err) = state.error_after_commit_dependencies.take() {
+                    // Each wait counts as a VM step, as a wait in an instruction does, so
+                    // that an interrupt, a deadline or the progress handler can end it.
+                    if let Some(result) = program.count_vm_step(state, connection, pager) {
+                        return result;
+                    }
+                    match program.fail_step(state, connection, pager, waker, err) {
+                        Some(result) => return result,
+                        None => continue 'io_check,
+                    }
+                }
                 loop {
-                    // This step of the countdown also counts the instruction
-                    // as a VM step (see ProgramState::sync_step_counts).
-                    state.check_countdown = state.check_countdown.wrapping_sub(1);
-                    if state.check_countdown == 0 {
-                        if let Some(result) = program.periodic_checks(state, connection, pager) {
-                            return result;
-                        }
-                        // periodic_checks reloaded the countdown and synced
-                        // the metrics without this instruction, which runs
-                        // now without a countdown step of its own.
-                        state.countdown_synced = state.countdown_synced.wrapping_add(1);
+                    if let Some(result) = program.count_vm_step(state, connection, pager) {
+                        return result;
                     }
 
                     let insn = &insns[state.pc as usize];
@@ -2967,7 +2980,7 @@ impl Program {
                     }
                     Err(boxed_err) => {
                         state.unfinished_dispatches += 1;
-                        program.fail_step(state, connection, pager, *boxed_err)
+                        program.fail_step(state, connection, pager, waker, *boxed_err)
                     }
                     Ok(InsnFunctionStepResult::Step) | Ok(InsnFunctionStepResult::Row) => {
                         unreachable!("the dispatch loop settles steps and rows itself")
@@ -3065,7 +3078,7 @@ impl Program {
                 None
             };
             if let Some(fk_error) = fk_error {
-                return self.fail_step(state, connection, pager, fk_error);
+                return self.fail_step(state, connection, pager, waker, fk_error);
             }
         }
         let prepared = match self.maintain_views_for_kept_changes(state, connection, pager) {
@@ -3111,8 +3124,9 @@ impl Program {
                 Err(commit_error) => {
                     // The same as when the commit of a Halt fails: a busy
                     // commit runs again on the next step, and any other
-                    // error replaces the FAIL error and ends the statement.
-                    let step = self.fail_step(state, connection, pager, *commit_error);
+                    // error replaces the FAIL error and ends the statement,
+                    // also after it waits for commit dependencies.
+                    let step = self.fail_step(state, connection, pager, waker, *commit_error);
                     turso_assert!(step.is_some(), "a commit error is not a FAIL error");
                     if matches!(step, Some(ProgramStep::Busy)) {
                         state.pending_fail_error = Some(fail_error);
@@ -3158,6 +3172,29 @@ impl Program {
         }
         connection.set_cdc_transaction_id(-1);
         Ok(IOResult::Done(()))
+    }
+
+    /// Takes one step of the countdown of the periodic checks. The step also counts the
+    /// instruction at pc as a VM step (see ProgramState::sync_step_counts). Some means
+    /// that a check ends the statement.
+    #[inline(always)]
+    fn count_vm_step(
+        &self,
+        state: &mut ProgramState,
+        connection: &Arc<Connection>,
+        pager: &Arc<Pager>,
+    ) -> Option<ProgramStep> {
+        state.check_countdown = state.check_countdown.wrapping_sub(1);
+        if state.check_countdown == 0 {
+            if let Some(result) = self.periodic_checks(state, connection, pager) {
+                return Some(result);
+            }
+            // periodic_checks reloaded the countdown and synced the metrics
+            // without this instruction, which runs now without a countdown
+            // step of its own.
+            state.countdown_synced = state.countdown_synced.wrapping_add(1);
+        }
+        None
     }
 
     #[inline(never)]
@@ -3293,18 +3330,41 @@ impl Program {
         state: &mut ProgramState,
         connection: &Arc<Connection>,
         pager: &Arc<Pager>,
+        waker: Option<&Waker>,
         err: LimboError,
     ) -> Option<ProgramStep> {
-        match err.into_structured_constraint() {
-            LimboError::Busy => Some(ProgramStep::Busy),
+        let err = match err.into_structured_constraint() {
+            LimboError::Busy => return Some(ProgramStep::Busy),
             LimboError::BusySnapshot
                 if matches!(
                     connection.transaction_state.get(),
                     TransactionState::None | TransactionState::Pending { .. }
                 ) =>
             {
-                Some(ProgramStep::Busy)
+                return Some(ProgramStep::Busy)
             }
+            err => err,
+        };
+        // The error can come from a row of a transaction that has not finished its commit,
+        // and that transaction can still abort. Report the error after it commits, or
+        // report CommitDependencyAborted instead.
+        let err = if err.can_come_from_a_value() {
+            match execute::has_unresolved_commit_dependencies(state, connection) {
+                Ok(true) => {
+                    state.error_after_commit_dependencies = Some(err);
+                    return self.park_on_io(
+                        state,
+                        IOCompletions(crate::io::Completion::new_yield()),
+                        waker,
+                    );
+                }
+                Ok(false) => err,
+                Err(dependency_aborted) => dependency_aborted,
+            }
+        } else {
+            err
+        };
+        match err {
             err if (err.is_constraint_failure()
                 && !err.is_foreign_key_constraint()
                 && self.resolve_type == ResolveType::Fail)

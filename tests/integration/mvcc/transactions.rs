@@ -1811,11 +1811,12 @@ fn test_commit_dependency_aborted_statement_rolls_back_txn() {
     updater_conn
         .execute("INSERT INTO hot VALUES (2, 0)")
         .unwrap();
-    let rows = get_rows(&updater_conn, "SELECT n FROM hot WHERE id = 1");
-    assert_eq!(
-        rows,
-        vec![vec![Value::from_i64(100)]],
-        "the updater should read the Preparing writer's version"
+    let mut select = updater_conn
+        .prepare("SELECT n FROM hot WHERE id = 1")
+        .unwrap();
+    assert!(
+        matches!(select.step().unwrap(), turso_core::StepResult::Yield),
+        "the updater should wait for the Preparing writer before it returns its version"
     );
 
     mvcc_store.rollback_tx(
@@ -1824,6 +1825,8 @@ fn test_commit_dependency_aborted_statement_rolls_back_txn() {
         &writer_conn,
         turso_core::MAIN_DB_ID,
     );
+
+    drop(select);
 
     let result = updater_conn.execute("UPDATE hot SET n = n + 1 WHERE id = 1");
     assert!(
@@ -2111,4 +2114,399 @@ fn step_until_done(stmt: &mut turso_core::Statement) -> Result<()> {
             _ => {}
         }
     }
+}
+
+/// Writer A sets `u = 7` on row 1 and stops in its COMMIT after it becomes Preparing,
+/// before its conflict check. B has already committed row 2 with `u = 7`, so A's check
+/// fails and A aborts. A reader that begins while A is Preparing reads A's row
+/// speculatively. It must not return that row, because A never commits.
+#[test]
+fn reader_does_not_return_rows_of_a_preparing_writer_that_aborts() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn_a = db.connect();
+    let conn_b = db.connect();
+    let reader = db.connect();
+    conn_a
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, u INTEGER UNIQUE)")
+        .unwrap();
+    conn_a.execute("INSERT INTO t VALUES (1, 1)").unwrap();
+
+    conn_a.execute("BEGIN CONCURRENT").unwrap();
+    conn_a.execute("UPDATE t SET u = 7 WHERE id = 1").unwrap();
+    conn_b.execute("INSERT INTO t VALUES (2, 7)").unwrap();
+    conn_a.set_yield_injector(Some(FixedYieldInjector::new([
+        CommitYieldPoint::CommitValidation.point(),
+    ])));
+    let mut commit_a = conn_a.prepare("COMMIT").unwrap();
+    assert!(matches!(
+        commit_a.step().unwrap(),
+        turso_core::StepResult::Yield
+    ));
+
+    reader.execute("BEGIN CONCURRENT").unwrap();
+    let mut select = reader.prepare("SELECT id, u FROM t ORDER BY id").unwrap();
+    let mut rows = vec![];
+    let mut commit_a_result = None;
+    let select_result = loop {
+        match select.step() {
+            Ok(turso_core::StepResult::Row) => {
+                let row = select.row().unwrap();
+                rows.push((
+                    row.get_value(0).as_int().unwrap(),
+                    row.get_value(1).as_int().unwrap(),
+                ));
+            }
+            Ok(turso_core::StepResult::Done) => break Ok(()),
+            Ok(turso_core::StepResult::IO) | Ok(turso_core::StepResult::Yield) => {
+                // The reader waits for A, so let A finish its COMMIT.
+                if commit_a_result.is_none() {
+                    commit_a_result = Some(step_until_done(&mut commit_a));
+                }
+                select._io().step().unwrap();
+            }
+            Ok(other) => panic!("unexpected step result {other:?}"),
+            Err(e) => break Err(e),
+        }
+    };
+    drop(select);
+    let commit_a_result = commit_a_result.unwrap_or_else(|| step_until_done(&mut commit_a));
+    assert!(
+        matches!(commit_a_result, Err(LimboError::WriteWriteConflict)),
+        "A's COMMIT should fail its conflict check, got {commit_a_result:?}"
+    );
+    assert_eq!(
+        rows,
+        vec![],
+        "the reader must not return row (1, 7), which A wrote and never committed"
+    );
+    assert!(
+        matches!(select_result, Err(LimboError::CommitDependencyAborted)),
+        "expected CommitDependencyAborted, got {select_result:?} with rows {rows:?}"
+    );
+}
+
+/// Writer A updates row 1 and stops in its COMMIT after it prepared its log record, so
+/// A is Preparing. Then A's COMMIT statement is dropped, so A aborts. An autocommit
+/// reader that read A's row while A was Preparing must not return it.
+#[test]
+fn reader_does_not_return_rows_of_a_preparing_writer_whose_commit_is_dropped() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn_a = db.connect();
+    let reader = db.connect();
+    conn_a
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    conn_a.execute("INSERT INTO t VALUES (1, 1)").unwrap();
+
+    conn_a.execute("BEGIN CONCURRENT").unwrap();
+    conn_a.execute("UPDATE t SET v = 2 WHERE id = 1").unwrap();
+    conn_a.set_yield_injector(Some(FixedYieldInjector::new([
+        CommitYieldPoint::LogRecordPrepared.point(),
+    ])));
+    let mut commit_a = conn_a.prepare("COMMIT").unwrap();
+    assert!(matches!(
+        commit_a.step().unwrap(),
+        turso_core::StepResult::Yield
+    ));
+
+    let mut select = reader.prepare("SELECT v FROM t WHERE id = 1").unwrap();
+    let first_step = select.step();
+    assert!(
+        matches!(first_step, Ok(turso_core::StepResult::Yield)),
+        "the reader should wait for A before it returns A's row, got {first_step:?}"
+    );
+
+    drop(commit_a);
+    let mut rows = vec![];
+    let select_result = loop {
+        match select.step() {
+            Ok(turso_core::StepResult::Row) => {
+                rows.push(select.row().unwrap().get_value(0).as_int().unwrap());
+            }
+            Ok(turso_core::StepResult::Done) => break Ok(()),
+            Ok(turso_core::StepResult::IO) => select._io().step().unwrap(),
+            Ok(other) => panic!("unexpected step result {other:?}"),
+            Err(e) => break Err(e),
+        }
+    };
+    assert!(
+        rows.is_empty(),
+        "the reader must not return v = 2, which A wrote and never committed, got {rows:?}"
+    );
+    assert!(
+        matches!(select_result, Err(LimboError::CommitDependencyAborted)),
+        "expected CommitDependencyAborted, got {select_result:?}"
+    );
+    drop(select);
+    assert_eq!(
+        get_rows(&reader, "SELECT v FROM t WHERE id = 1"),
+        vec![vec![Value::from_i64(1)]]
+    );
+}
+
+/// Writer A writes a value on which the reader's function fails, and stops in its COMMIT
+/// after it prepared its log record, so A is Preparing. The reader must report the error
+/// only after A ends: the error if A commits, and CommitDependencyAborted if A aborts,
+/// because then the value never existed.
+#[test]
+fn reader_reports_an_error_on_a_value_of_a_preparing_writer_only_after_it_ends() {
+    for (value, query, expected_error) in [
+        (
+            "-9223372036854775808",
+            "SELECT abs(v) FROM t WHERE id = 1",
+            "integer overflow",
+        ),
+        (
+            "'not json'",
+            "SELECT json(v) FROM t WHERE id = 1",
+            "malformed JSON",
+        ),
+        (
+            "'xy'",
+            "SELECT 'a' LIKE 'a' ESCAPE v FROM t WHERE id = 1",
+            "ESCAPE expression must be a single character",
+        ),
+    ] {
+        for writer_commits in [true, false] {
+            let db = MvccTestDbNoConn::new_with_random_db();
+            let conn_a = db.connect();
+            let reader = db.connect();
+            conn_a
+                .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v)")
+                .unwrap();
+            conn_a.execute("INSERT INTO t VALUES (1, 1)").unwrap();
+
+            conn_a.execute("BEGIN CONCURRENT").unwrap();
+            conn_a
+                .execute(format!("UPDATE t SET v = {value} WHERE id = 1"))
+                .unwrap();
+            conn_a.set_yield_injector(Some(FixedYieldInjector::new([
+                CommitYieldPoint::LogRecordPrepared.point(),
+            ])));
+            let mut commit_a = conn_a.prepare("COMMIT").unwrap();
+            assert!(matches!(
+                commit_a.step().unwrap(),
+                turso_core::StepResult::Yield
+            ));
+
+            let mut select = reader.prepare(query).unwrap();
+            // An async caller steps again only when the statement wakes it.
+            let wakes = Arc::new(WakeCounter::default());
+            let first_step = select.step_with_waker(&std::task::Waker::from(wakes.clone()));
+            assert!(
+                matches!(first_step, Ok(turso_core::StepResult::Yield)),
+                "{query} should wait for A before it reports an error, got {first_step:?}"
+            );
+            assert!(
+                wakes.0.load(std::sync::atomic::Ordering::SeqCst) > 0,
+                "{query} waits without a wake of its caller"
+            );
+
+            if writer_commits {
+                step_until_done(&mut commit_a).unwrap();
+            }
+            drop(commit_a);
+            let select_result = step_until_done(&mut select);
+            drop(select);
+            if writer_commits {
+                assert!(
+                    matches!(&select_result, Err(e) if e.to_string().contains(expected_error)),
+                    "{query} after A commits: expected {expected_error}, got {select_result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(select_result, Err(LimboError::CommitDependencyAborted)),
+                    "{query} after A aborts: expected CommitDependencyAborted, got {select_result:?}"
+                );
+                assert_eq!(
+                    get_rows(&reader, "SELECT v FROM t WHERE id = 1"),
+                    vec![vec![Value::from_i64(1)]]
+                );
+            }
+        }
+    }
+}
+
+/// A reader's SELECT waits for writer A, which is Preparing. Then the reader's connection
+/// runs ROLLBACK, so its transaction ends while the SELECT still runs, and A commits. No
+/// transaction then settles the reader's commit dependency, so the SELECT must stop
+/// waiting and end.
+#[test]
+fn statement_of_a_rolled_back_transaction_stops_waiting_for_a_preparing_writer() {
+    // After ROLLBACK, A cannot tell the reader's transaction that it aborted, so the
+    // SELECT must fail and not return A's row.
+    for writer_commits in [true, false] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let conn_a = db.connect();
+        let reader = db.connect();
+        conn_a
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        conn_a.execute("INSERT INTO t VALUES (1, 1)").unwrap();
+
+        conn_a.execute("BEGIN CONCURRENT").unwrap();
+        conn_a.execute("UPDATE t SET v = 2 WHERE id = 1").unwrap();
+        conn_a.set_yield_injector(Some(FixedYieldInjector::new([
+            CommitYieldPoint::LogRecordPrepared.point(),
+        ])));
+        let mut commit_a = conn_a.prepare("COMMIT").unwrap();
+        assert!(matches!(
+            commit_a.step().unwrap(),
+            turso_core::StepResult::Yield
+        ));
+
+        reader.execute("BEGIN CONCURRENT").unwrap();
+        let mut select = reader.prepare("SELECT v FROM t WHERE id = 1").unwrap();
+        assert!(matches!(
+            select.step().unwrap(),
+            turso_core::StepResult::Yield
+        ));
+        reader.execute("ROLLBACK").unwrap();
+        if writer_commits {
+            step_until_done(&mut commit_a).unwrap();
+        }
+        drop(commit_a);
+
+        let mut steps = 0;
+        let mut rows = vec![];
+        let select_result = loop {
+            steps += 1;
+            assert!(steps < 10_000, "the SELECT still waits after {steps} steps");
+            match select.step() {
+                Ok(turso_core::StepResult::Row) => {
+                    rows.push(select.row().unwrap().get_value(0).as_int().unwrap());
+                }
+                Ok(turso_core::StepResult::Done) => break Ok(()),
+                Ok(_) => {}
+                Err(e) => break Err(e),
+            }
+        };
+        assert!(
+            matches!(select_result, Err(LimboError::TxTerminated)),
+            "writer_commits={writer_commits}: expected TxTerminated, got {select_result:?} with rows {rows:?}"
+        );
+        assert!(
+            rows.is_empty(),
+            "writer_commits={writer_commits}: rows {rows:?}"
+        );
+        drop(select);
+        let expected = if writer_commits { 2 } else { 1 };
+        assert_eq!(
+            get_rows(&reader, "SELECT v FROM t WHERE id = 1"),
+            vec![vec![Value::from_i64(expected)]]
+        );
+    }
+}
+
+#[derive(Default)]
+struct WakeCounter(std::sync::atomic::AtomicUsize);
+
+impl std::task::Wake for WakeCounter {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Writer A updates row 1 and stops in its COMMIT after it prepared its log record, so A
+/// is Preparing. A reader reads A's row in an UPDATE, which takes a commit dependency on
+/// A. Then the reader runs BEGIN inside its transaction. That error does not come from a
+/// value that the reader read, so the reader reports it at once and does not wait for A.
+#[test]
+fn error_that_no_value_causes_does_not_wait_for_a_preparing_writer() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn_a = db.connect();
+    let reader = db.connect();
+    conn_a
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    conn_a.execute("INSERT INTO t VALUES (1, 1)").unwrap();
+
+    conn_a.execute("BEGIN CONCURRENT").unwrap();
+    conn_a.execute("UPDATE t SET v = 2 WHERE id = 1").unwrap();
+    conn_a.set_yield_injector(Some(FixedYieldInjector::new([
+        CommitYieldPoint::LogRecordPrepared.point(),
+    ])));
+    let mut commit_a = conn_a.prepare("COMMIT").unwrap();
+    assert!(matches!(
+        commit_a.step().unwrap(),
+        turso_core::StepResult::Yield
+    ));
+
+    reader.execute("BEGIN CONCURRENT").unwrap();
+    reader
+        .execute("UPDATE t SET v = v + 10 WHERE id = 1 AND v = 5")
+        .unwrap();
+    let reader_id = reader.get_mv_tx().map(|(tx_id, _)| tx_id).unwrap();
+    assert_eq!(
+        db.get_mvcc_store()
+            .tx_snapshot(reader_id)
+            .unwrap()
+            .commit_dep_count,
+        1
+    );
+    let mut begin = reader.prepare("BEGIN").unwrap();
+    let result = begin.step();
+    assert!(
+        matches!(result, Err(LimboError::TransactionAlreadyActive)),
+        "BEGIN inside a transaction should fail at once, got {result:?}"
+    );
+    drop(begin);
+    reader.execute("ROLLBACK").unwrap();
+    step_until_done(&mut commit_a).unwrap();
+}
+
+/// Writer A inserts row (5, 7, 9) and stops in its COMMIT after it becomes Preparing,
+/// before its conflict check. B has already committed `u = 7`, so A aborts. A statement
+/// that collides only with A's `v = 9` must not report a UNIQUE error, because A's row
+/// never commits.
+#[test]
+fn statement_does_not_fail_on_a_unique_key_of_a_preparing_writer_that_aborts() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn_a = db.connect();
+    let conn_b = db.connect();
+    let other = db.connect();
+    conn_a
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, v INTEGER UNIQUE)")
+        .unwrap();
+    conn_a.execute("INSERT INTO t VALUES (1, 1, 1)").unwrap();
+
+    conn_a.execute("BEGIN CONCURRENT").unwrap();
+    conn_a.execute("INSERT INTO t VALUES (5, 7, 9)").unwrap();
+    conn_b.execute("INSERT INTO t VALUES (2, 7, NULL)").unwrap();
+    conn_a.set_yield_injector(Some(FixedYieldInjector::new([
+        CommitYieldPoint::CommitValidation.point(),
+    ])));
+    let mut commit_a = conn_a.prepare("COMMIT").unwrap();
+    assert!(matches!(
+        commit_a.step().unwrap(),
+        turso_core::StepResult::Yield
+    ));
+
+    other.execute("BEGIN CONCURRENT").unwrap();
+    let mut insert = other.prepare("INSERT INTO t VALUES (6, 100, 9)").unwrap();
+    let mut commit_a_result = None;
+    let insert_result = loop {
+        match insert.step() {
+            Ok(turso_core::StepResult::Done) => break Ok(()),
+            Ok(turso_core::StepResult::IO) | Ok(turso_core::StepResult::Yield) => {
+                // The statement waits for A, so let A finish its COMMIT.
+                if commit_a_result.is_none() {
+                    commit_a_result = Some(step_until_done(&mut commit_a));
+                }
+                insert._io().step().unwrap();
+            }
+            Ok(other) => panic!("unexpected step result {other:?}"),
+            Err(e) => break Err(e),
+        }
+    };
+    drop(insert);
+    let commit_a_result = commit_a_result.unwrap_or_else(|| step_until_done(&mut commit_a));
+    assert!(
+        matches!(commit_a_result, Err(LimboError::WriteWriteConflict)),
+        "A's COMMIT should fail its conflict check, got {commit_a_result:?}"
+    );
+    assert!(
+        matches!(insert_result, Err(LimboError::CommitDependencyAborted)),
+        "expected CommitDependencyAborted, got {insert_result:?}"
+    );
 }

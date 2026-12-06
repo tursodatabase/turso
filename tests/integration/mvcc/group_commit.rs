@@ -572,7 +572,7 @@ fn dropped_waiter_after_log_tx_still_commits() {
     // Begins after conn_a's commit timestamp and before conn_b's.
     let ddl = db.connect();
     ddl.execute("BEGIN DEFERRED").unwrap();
-    get_rows(&ddl, "SELECT COUNT(*) FROM t");
+    get_rows(&ddl, "SELECT COUNT(*) FROM sqlite_schema");
     assert!(matches!(
         step_until_yield_or_done(&mut commit_b),
         StepResult::Yield

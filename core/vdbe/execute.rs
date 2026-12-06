@@ -3732,10 +3732,13 @@ pub fn op_result_row(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    _connection: &Arc<Connection>,
+    connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(ResultRow { start_reg, count }, insn);
+    if has_unresolved_commit_dependencies(state, connection)? {
+        return Ok(state.suspend_on_io(IOCompletions(Completion::new_yield())));
+    }
     let row = Row {
         values: &state.registers[*start_reg] as *const Register,
         count: *count,
@@ -3867,6 +3870,13 @@ pub fn halt(
     on_error: Option<ResolveType>,
     constraint_info: Option<&ConstraintInfo>,
 ) -> InsnResult {
+    // A query that skipped a row because a transaction in its commit deletes it must not
+    // end before that transaction does: the client would see a result that the commit can
+    // undo. `Program::fail_step` waits in the same way before it reports an error.
+    let ends_query = !program.is_trigger_subprogram() && !program.result_columns.is_empty();
+    if ends_query && has_unresolved_commit_dependencies(state, connection)? {
+        return Ok(state.suspend_on_io(IOCompletions(Completion::new_yield())));
+    }
     state.halt_in_progress = true;
     let mv_store = state.mv_store(connection).cloned();
     let auto_commit = connection.auto_commit.load(Ordering::SeqCst);
@@ -4047,6 +4057,49 @@ pub fn halt(
         }
         Ok(InsnFunctionStepResult::Done)
     }
+}
+
+/// Whether a MVCC transaction of the connection read a version of a transaction that has
+/// not finished its commit. Such a transaction can still abort, so the statement waits
+/// before it gives a row, ends or reports an error.
+#[inline(always)]
+pub(crate) fn has_unresolved_commit_dependencies(
+    state: &mut ProgramState,
+    connection: &Connection,
+) -> Result<bool> {
+    let shared = match &state.mv_tx_shared {
+        Some(shared) => shared,
+        None => mv_tx_shared_states(state, connection),
+    };
+    for shared in shared {
+        if shared.waits_for_commit_dependencies()? {
+            // The statement steps again until the other transaction ends. Shuttle runs another
+            // thread only when this one yields, so tell it that this is a spin loop.
+            #[cfg(shuttle)]
+            crate::thread::spin_loop();
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cold]
+fn mv_tx_shared_states<'a>(
+    state: &'a mut ProgramState,
+    connection: &Connection,
+) -> &'a [Arc<crate::mvcc::database::TxSharedState>] {
+    let mut shared = Vec::new();
+    if let Some(tx_id) = connection.get_mv_tx_id() {
+        if let Some(mv_store) = state.mv_store(connection) {
+            shared.extend(mv_store.tx_shared_state(tx_id).ok());
+        }
+    }
+    connection.for_each_attached_mv_tx(|db, tx_id| {
+        if let Some(mv_store) = connection.mv_store_for_db(db) {
+            shared.extend(mv_store.tx_shared_state(tx_id).ok());
+        }
+    });
+    state.mv_tx_shared.insert(shared)
 }
 
 fn build_constraint_violation_error(
