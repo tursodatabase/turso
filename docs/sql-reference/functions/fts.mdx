@@ -52,7 +52,7 @@ CREATE INDEX idx_tags ON tags USING fts (tag) WITH (tokenizer = 'raw');
 | `whitespace` | Splits on whitespace only | Whitespace-delimited tokens |
 | `ngram` | Generates 2-3 character n-grams from the text | Autocomplete, substring matching |
 
-`ru_stem` uses the `simple` tokenizer, which splits on whitespace and punctuation, then lowercases tokens and applies Tantivy's Russian Snowball stemmer. It does not apply the 40-byte `RemoveLongFilter` used by `en_stem`: Cyrillic letters use two UTF-8 bytes, so that filter would discard many ordinary Russian words. Tantivy drops tokens at its 65,530-byte maximum, and FTS query strings are limited to 16 KiB. Stemming does not perform Unicode normalization or lemmatization.
+`ru_stem` uses the `simple` tokenizer, which splits on whitespace and punctuation, then lowercases tokens and applies Tantivy's Russian Snowball stemmer. It does not apply the 40-byte `RemoveLongFilter` used by `en_stem`: Cyrillic letters use two UTF-8 bytes, so that filter would discard many ordinary Russian words. Tantivy drops tokens longer than 65,530 bytes, and FTS rejects query strings longer than 16 KiB. Stemming does not perform Unicode normalization or lemmatization.
 
 ```sql
 CREATE INDEX articles_ru_fts ON articles USING fts (body)

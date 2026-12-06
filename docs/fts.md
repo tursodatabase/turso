@@ -114,7 +114,7 @@ CREATE INDEX idx_products ON products USING fts (name) WITH (tokenizer = 'ngram'
 | `whitespace` | Split on whitespace only | Space-separated tokens |
 | `ngram` | 2-3 character n-grams | Autocomplete, substring matching |
 
-`ru_stem` uses the `simple` tokenizer, which splits on whitespace and punctuation, then lowercases tokens and applies Tantivy's Russian Snowball stemmer. It does not apply the 40-byte `RemoveLongFilter` used by `en_stem`: Cyrillic letters use two UTF-8 bytes, so that filter would discard many ordinary Russian words. Tantivy drops tokens at its 65,530-byte maximum, and FTS query strings are limited to 16 KiB. Stemming does not perform Unicode normalization or lemmatization.
+`ru_stem` uses the `simple` tokenizer, which splits on whitespace and punctuation, then lowercases tokens and applies Tantivy's Russian Snowball stemmer. It does not apply the 40-byte `RemoveLongFilter` used by `en_stem`: Cyrillic letters use two UTF-8 bytes, so that filter would discard many ordinary Russian words. Tantivy drops tokens longer than 65,530 bytes, and FTS rejects query strings longer than 16 KiB. Stemming does not perform Unicode normalization or lemmatization.
 
 ### Field Weights
 

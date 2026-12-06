@@ -1565,8 +1565,11 @@ fn test_fts_ru_stem_tokenizer_matches_russian_word_forms(tmp_db: TempDatabase) {
 
     conn.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)")
         .unwrap();
-    conn.execute("INSERT INTO notes VALUES (1, 'Красивая машина'), (2, 'Пользуюсь машинами')")
-        .unwrap();
+    conn.execute(
+        "INSERT INTO notes VALUES \
+         (1, 'Красивая машина'), (2, 'Пользуюсь машинами'), (3, 'Гуляю по парку')",
+    )
+    .unwrap();
     conn.execute(
         "CREATE INDEX notes_ru_stem ON notes USING fts (body) WITH (tokenizer = 'ru_stem')",
     )
@@ -1582,8 +1585,14 @@ fn test_fts_ru_stem_tokenizer_matches_russian_word_forms(tmp_db: TempDatabase) {
             .contains_exactly([Cell::from(1), Cell::from(2)]);
     }
 
+    let rows = limbo_exec_rows(
+        &conn,
+        "SELECT id FROM notes WHERE fts_match(body, 'самолёт') ORDER BY id",
+    );
+    assert!(rows.is_empty(), "unrelated Russian terms must not match");
+
     let long_token = "я".repeat(21); // 42 UTF-8 bytes; unlike en_stem, ru_stem has no 40-byte filter.
-    conn.execute(format!("INSERT INTO notes VALUES (3, '{long_token}')"))
+    conn.execute(format!("INSERT INTO notes VALUES (4, '{long_token}')"))
         .unwrap();
     let rows = limbo_exec_rows(
         &conn,
@@ -1592,7 +1601,7 @@ fn test_fts_ru_stem_tokenizer_matches_russian_word_forms(tmp_db: TempDatabase) {
     assert_that!(rows)
         .column(0)
         .single_element()
-        .is_equal_to(Cell::from(3));
+        .is_equal_to(Cell::from(4));
 
     let score_rows = limbo_exec_rows(
         &conn,
@@ -1621,6 +1630,38 @@ fn test_fts_ru_stem_tokenizer_matches_russian_word_forms(tmp_db: TempDatabase) {
         .column(0)
         .single_element()
         .is_equal_to(Cell::from("Красивая машина"));
+
+    let path = tmp_db.path.clone();
+    let io = tmp_db.io.clone();
+    let opts = tmp_db.db_opts;
+    let flags = tmp_db.db_flags;
+    conn.close().unwrap();
+    drop(conn);
+    drop(tmp_db);
+
+    let db = turso_core::Database::open_file_with_flags(
+        io,
+        path.to_str().unwrap(),
+        flags,
+        opts,
+        None,
+        std::sync::Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(
+        limbo_exec_rows(
+            &conn,
+            "SELECT id FROM notes WHERE fts_match(body, 'машиной') ORDER BY id"
+        ),
+        vec![
+            vec![rusqlite::types::Value::Integer(1)],
+            vec![rusqlite::types::Value::Integer(2)],
+        ],
+        "the Russian analyzer must be registered after reopening the database"
+    );
 }
 
 /// A one-character typo in a WITH clause key must be an error, not a
