@@ -1,19 +1,72 @@
 //! How the translator reads the name of a type.
 
-use super::check_array_dimensions;
+use super::{check_array_dimensions, PostgreSQLTranslator};
 use crate::names::{is_default_schema, object_name};
 use crate::ParseError;
 use turso_ast as ast;
 
+/// A type name that the statement wrote, read once.
+pub(super) struct WrittenType {
+    base: String,
+    dimensions: u32,
+}
+
+impl WrittenType {
+    pub(super) fn base(&self) -> &str {
+        &self.base
+    }
+
+    pub(super) fn dimensions(&self) -> u32 {
+        self.dimensions
+    }
+
+    /// The name with a `[]` for each dimension.
+    pub(super) fn sql_name(&self) -> String {
+        format!("{}{}", self.base, "[]".repeat(self.dimensions as usize))
+    }
+}
+
+impl PostgreSQLTranslator {
+    pub(super) fn read_type_name(
+        &self,
+        type_name: &pg_query::protobuf::TypeName,
+    ) -> Result<WrittenType, ParseError> {
+        let dimensions = type_name.array_bounds.len();
+        let base = object_name(&type_name.names, is_default_schema, "type")?;
+        check_type_is_supported(&base, dimensions)?;
+        Ok(WrittenType {
+            base,
+            dimensions: dimensions as u32,
+        })
+    }
+
+    pub(super) fn column_type_name(
+        &self,
+        col_def: &pg_query::protobuf::ColumnDef,
+    ) -> Result<String, ParseError> {
+        let type_name = col_def
+            .type_name
+            .as_ref()
+            .ok_or_else(|| ParseError::internal_error("column missing type"))?;
+        Ok(self.read_type_name(type_name)?.sql_name())
+    }
+}
+
+/// Whether a CAST to `written` may write a type modifier.
+pub(super) fn takes_modifier_in_cast(written: &WrittenType) -> bool {
+    written.dimensions == 0
+        && ["varchar", "bpchar", "numeric"]
+            .iter()
+            .any(|takes| written.base.eq_ignore_ascii_case(takes))
+}
+
 /// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; money to REAL; inet to TEXT; the element type of most arrays), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
-/// Convert a pg_query TypeName to a Turso AST Type for use in CAST expressions.
+/// The Turso type that a CAST to `written` names.
 /// A type that the frontend registers, such as boolean, keeps its name, and
 /// so do other names, so that enums and domains resolve to their custom type.
-pub(super) fn pg_type_name_to_ast_type(
-    type_name: &pg_query::protobuf::TypeName,
-) -> Result<ast::Type, ParseError> {
-    let pg_type = supported_type_name(type_name)?;
-    let is_array = !type_name.array_bounds.is_empty();
+pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, ParseError> {
+    let pg_type = &written.base;
+    let is_array = written.dimensions > 0;
 
     let name = match (pg_type.to_uppercase().as_str(), is_array) {
         // The dialect applies the casts to these types, and tells them apart
@@ -58,60 +111,15 @@ pub(super) fn pg_type_name_to_ast_type(
         ("TEXT" | "XML" | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY", _) => "TEXT",
         ("BYTEA", false) => "bytea",
         ("BYTEA" | "BLOB", _) => "BLOB",
-        _ => &pg_type,
+        _ => pg_type,
     };
 
-    let array_dimensions = type_name.array_bounds.len() as u32;
-    check_array_dimensions(array_dimensions)?;
+    check_array_dimensions(written.dimensions)?;
     Ok(ast::Type {
         name: name.to_string(),
         size: None,
-        array_dimensions,
+        array_dimensions: written.dimensions,
     })
-}
-
-pub(super) fn extract_type_name(
-    col_def: &pg_query::protobuf::ColumnDef,
-) -> Result<String, ParseError> {
-    let type_name = col_def
-        .type_name
-        .as_ref()
-        .ok_or_else(|| ParseError::internal_error("column missing type"))?;
-    extract_type_name_from_typename(type_name)
-}
-
-/// Whether a CAST to this type may write a type modifier: the types whose
-/// COERCE, or whose CAST conversion, takes the length or the digits.
-pub(super) fn takes_modifier_in_cast(type_name: &pg_query::protobuf::TypeName) -> bool {
-    type_name.array_bounds.is_empty()
-        && extract_type_name_from_typename(type_name)
-            .ok()
-            .is_some_and(|name| {
-                ["varchar", "bpchar", "numeric"]
-                    .iter()
-                    .any(|takes| name.eq_ignore_ascii_case(takes))
-            })
-}
-
-pub(super) fn extract_type_name_from_typename(
-    type_name: &pg_query::protobuf::TypeName,
-) -> Result<String, ParseError> {
-    let mut name = supported_type_name(type_name)?;
-    if !type_name.array_bounds.is_empty() {
-        for _ in &type_name.array_bounds {
-            name.push_str("[]");
-        }
-    }
-    Ok(name)
-}
-
-/// The type name without its schema and array bounds, or an error if tursopg
-/// does not support the type. Casts, typed literals, column types and domains
-/// all read their type name here.
-fn supported_type_name(type_name: &pg_query::protobuf::TypeName) -> Result<String, ParseError> {
-    let name = object_name(&type_name.names, is_default_schema, "type")?;
-    check_type_is_supported(&name, type_name.array_bounds.len())?;
-    Ok(name)
 }
 
 /// Refuses the date and time types that tursopg does not support, and arrays

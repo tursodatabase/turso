@@ -29,10 +29,7 @@ use turso_ast as ast;
 use turso_ast::GroupBy;
 
 mod type_names;
-use type_names::{
-    check_type_is_supported, extract_type_name, extract_type_name_from_typename,
-    pg_type_name_to_ast_type, takes_modifier_in_cast,
-};
+use type_names::{cast_target_type, check_type_is_supported, takes_modifier_in_cast};
 
 /// Result of translating a PostgreSQL command, which may include
 /// prerequisite statements (e.g., implicit CREATE SEQUENCE for serial columns).
@@ -782,7 +779,7 @@ impl PostgreSQLTranslator {
 
         reject_column_def_clauses(col_def)?;
         let name = col_def.colname.clone();
-        let pg_type = extract_type_name(col_def)?;
+        let pg_type = self.column_type_name(col_def)?;
         let typmods = extract_integer_typmods(col_def)?;
 
         let is_serial = is_serial_type(&pg_type);
@@ -1607,7 +1604,7 @@ impl PostgreSQLTranslator {
         let col_name = exact_name(&col_def.colname);
         reject_column_def_clauses(col_def)?;
 
-        let pg_type = extract_type_name(col_def)?;
+        let pg_type = self.column_type_name(col_def)?;
         if is_serial_type(&pg_type) {
             let integer_type = match pg_type.to_uppercase().as_str() {
                 "SERIAL2" | "SMALLSERIAL" => "smallint",
@@ -3374,13 +3371,10 @@ impl PostgreSQLTranslator {
                 let type_name = col_def.type_name.as_ref().ok_or_else(|| {
                     ParseError::internal_error(format!("column {} missing type", col_def.colname))
                 })?;
-                let is_json = matches!(
-                    extract_type_name_from_typename(type_name)?
-                        .to_lowercase()
-                        .as_str(),
-                    "json" | "jsonb"
-                );
-                let cast_type = Some(pg_type_name_to_ast_type(type_name)?);
+                let written = self.read_type_name(type_name)?;
+                let is_json = written.dimensions() == 0
+                    && matches!(written.base().to_lowercase().as_str(), "json" | "jsonb");
+                let cast_type = Some(cast_target_type(&written)?);
                 // jsonb_field() finds the field as -> does: of two fields with
                 // the same name, the last one counts, as in PostgreSQL. A JSON
                 // path of SQLite finds the first one. SQLite's operators then
@@ -3795,9 +3789,12 @@ impl PostgreSQLTranslator {
                     .type_name
                     .as_ref()
                     .ok_or_else(|| ParseError::internal_error("TypeCast missing type name"))?;
-                if !pg_type_name.typmods.is_empty() && !takes_modifier_in_cast(pg_type_name) {
+                let written = self.read_type_name(pg_type_name);
+                if !pg_type_name.typmods.is_empty()
+                    && !written.as_ref().is_ok_and(takes_modifier_in_cast)
+                {
                     let error = ParseError::not_supported("a type modifier in a cast");
-                    let written = extract_type_name_from_typename(pg_type_name).ok();
+                    let written = written.ok().map(|written| written.sql_name());
                     let hint = match written.as_deref().map(str::to_ascii_lowercase).as_deref() {
                         Some("varchar") => Some("Use substr(x, 1, n)."),
                         _ => None,
@@ -3811,15 +3808,15 @@ impl PostgreSQLTranslator {
                         None => error,
                     });
                 }
-                if extract_type_name_from_typename(pg_type_name)?.eq_ignore_ascii_case("int8") {
+                let written = written?;
+                if written.sql_name().eq_ignore_ascii_case("int8") {
                     expr = Box::new(int8_cast_operand(arg, *expr));
                 }
-                let mut type_name = pg_type_name_to_ast_type(pg_type_name)?;
+                let mut type_name = cast_target_type(&written)?;
                 let modifiers = type_name_integer_typmods(pg_type_name)?;
-                let params =
-                    map_pg_type(&extract_type_name_from_typename(pg_type_name)?, &modifiers)
-                        .map(|mapping| mapping.type_params)
-                        .unwrap_or_default();
+                let params = map_pg_type(&written.sql_name(), &modifiers)
+                    .map(|mapping| mapping.type_params)
+                    .unwrap_or_default();
                 type_name.size = type_size_of_modifiers(&params);
                 Ok(ast::Expr::Cast {
                     expr,
@@ -6211,7 +6208,7 @@ impl PostgreSQLTranslator {
             .type_name
             .as_ref()
             .ok_or_else(|| ParseError::internal_error("CREATE DOMAIN missing base type"))?;
-        let pg_type = extract_type_name_from_typename(type_name_node)?;
+        let pg_type = self.read_type_name(type_name_node)?.sql_name();
         if !type_name_node.typmods.is_empty() {
             let error =
                 ParseError::not_supported(format!("a type modifier on {pg_type} in CREATE DOMAIN"));
