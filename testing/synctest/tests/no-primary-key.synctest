@@ -1,0 +1,182 @@
+# Tables without a primary key. The client and the server give out rowids on their own,
+# so a row that the client did not push yet and a row that the server got in the meantime
+# can have the same rowid.
+
+# One unpushed insert and one pull: the local row moves to a new rowid.
+test mvcc-one-unpushed-insert {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE n(v TEXT);
+    a init
+    a exec INSERT INTO n VALUES ('local');
+    server exec INSERT INTO n VALUES ('remote');
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT v FROM n ORDER BY v;
+    expect {
+        local
+        remote
+    }
+    a push
+    server exec SELECT v FROM n ORDER BY v;
+    expect {
+        local
+        remote
+    }
+}
+
+# Two unpushed inserts: a pull must leave one copy of each.
+test mvcc-pull-keeps-one-copy-of-two-unpushed-inserts {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE n(v TEXT);
+    a init
+    a exec INSERT INTO n VALUES ('local-a');
+    a exec INSERT INTO n VALUES ('local-b');
+    server exec INSERT INTO n VALUES ('remote');
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT v FROM n ORDER BY v;
+    expect {
+        local-a
+        local-b
+        remote
+    }
+}
+
+# One unpushed insert: a later pull of a change in another table must leave one copy.
+test mvcc-later-pull-keeps-one-copy-of-an-unpushed-insert {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE n(v TEXT);
+    server exec CREATE TABLE other(v TEXT);
+    a init
+    a exec INSERT INTO n VALUES ('local');
+    server exec INSERT INTO n VALUES ('remote');
+    a pull
+    expect {
+        true
+    }
+    server exec INSERT INTO other VALUES ('elsewhere');
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT v FROM n ORDER BY v;
+    expect {
+        local
+        remote
+    }
+}
+
+# An unpushed insert and an update of that row: the server keeps its own row.
+test mvcc-unpushed-insert-then-update-keeps-the-server-row {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE n(v TEXT);
+    a init
+    a exec INSERT INTO n VALUES ('local');
+    a exec UPDATE n SET v = 'local-edited' WHERE v = 'local';
+    server exec INSERT INTO n VALUES ('remote');
+    a pull
+    expect {
+        true
+    }
+    a push
+    server exec SELECT v FROM n ORDER BY v;
+    expect {
+        local-edited
+        remote
+    }
+    a exec SELECT v FROM n ORDER BY v;
+    expect {
+        local-edited
+        remote
+    }
+}
+
+# An unpushed insert and a delete of that row: the server keeps its own row.
+test mvcc-unpushed-insert-then-delete-keeps-the-server-row {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE n(v TEXT);
+    a init
+    a exec INSERT INTO n VALUES ('local');
+    a exec DELETE FROM n WHERE v = 'local';
+    server exec INSERT INTO n VALUES ('remote');
+    a pull
+    expect {
+        true
+    }
+    a push
+    server exec SELECT v FROM n ORDER BY v;
+    expect {
+        remote
+    }
+    a exec SELECT v FROM n ORDER BY v;
+    expect {
+        remote
+    }
+}
+
+# The same cases with a WAL server database (page pulls).
+test wal-pull-keeps-one-copy-of-two-unpushed-inserts {
+    server exec CREATE TABLE n(v TEXT);
+    a init
+    a exec INSERT INTO n VALUES ('local-a');
+    a exec INSERT INTO n VALUES ('local-b');
+    server exec INSERT INTO n VALUES ('remote');
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT v FROM n ORDER BY v;
+    expect {
+        local-a
+        local-b
+        remote
+    }
+}
+
+test wal-unpushed-insert-then-update-keeps-the-server-row {
+    server exec CREATE TABLE n(v TEXT);
+    a init
+    a exec INSERT INTO n VALUES ('local');
+    a exec UPDATE n SET v = 'local-edited' WHERE v = 'local';
+    server exec INSERT INTO n VALUES ('remote');
+    a pull
+    expect {
+        true
+    }
+    a push
+    server exec SELECT v FROM n ORDER BY v;
+    expect {
+        local-edited
+        remote
+    }
+    a exec SELECT v FROM n ORDER BY v;
+    expect {
+        local-edited
+        remote
+    }
+}
+
+test wal-unpushed-insert-then-delete-keeps-the-server-row {
+    server exec CREATE TABLE n(v TEXT);
+    a init
+    a exec INSERT INTO n VALUES ('local');
+    a exec DELETE FROM n WHERE v = 'local';
+    server exec INSERT INTO n VALUES ('remote');
+    a pull
+    expect {
+        true
+    }
+    a push
+    server exec SELECT v FROM n ORDER BY v;
+    expect {
+        remote
+    }
+    a exec SELECT v FROM n ORDER BY v;
+    expect {
+        remote
+    }
+}

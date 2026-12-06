@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::Arc,
+};
 
 use turso_parser::parser::Parser;
 
@@ -7,8 +10,8 @@ use crate::{
     database_tape::{run_stmt_once, DatabaseReplaySessionOpts},
     errors::Error,
     types::{
-        Coro, DatabaseChangeType, DatabaseRowMutation, DatabaseTapeRowChange,
-        DatabaseTapeRowChangeType,
+        Coro, DatabaseChangeType, DatabaseRowMutation, DatabaseTapeOperation,
+        DatabaseTapeRowChange, DatabaseTapeRowChangeType,
     },
     Result,
 };
@@ -1048,6 +1051,174 @@ impl DatabaseReplayGenerator {
         };
         Ok((column_names, pk_column_indices, rowid_alias_pk_column_index))
     }
+
+    /// Whether replays of changes on `table_name` address rows by the implicit
+    /// rowid: only tables without a primary key fall back to rowid addressing.
+    /// A primary key (including a rowid-alias INTEGER PRIMARY KEY) is synced
+    /// with the row's content, so the server can tell such rows apart; a bare
+    /// rowid assigned locally means nothing to it.
+    pub(crate) async fn uses_rowid_identity<Ctx>(
+        &self,
+        coro: &Coro<Ctx>,
+        table_name: &str,
+    ) -> Result<bool> {
+        let (_, pk_column_indices, _) = self.writable_columns(coro, table_name).await?;
+        Ok(pk_column_indices.is_empty())
+    }
+
+    /// Look for the row an unpushed INSERT on a rowid-identity table already has
+    /// locally — left by the original write or by an earlier pull's replay — and
+    /// claim it instead of replaying one more copy.
+    ///
+    /// Rows in `touched_rows` (written by the remote apply of the current pull)
+    /// are never claimed: a same-content remote row is the server's own row, and
+    /// the pushed insert must still add the client's row beside it. Rows already
+    /// claimed by an earlier skipped insert of the same replay are not claimed
+    /// again. Returns the claimed rowid, if any.
+    pub(crate) async fn claim_replayed_rowid<Ctx>(
+        &self,
+        coro: &Coro<Ctx>,
+        change: &DatabaseTapeRowChange,
+        touched_rows: &BTreeSet<(String, i64)>,
+        claimed: &mut HashSet<(String, i64)>,
+    ) -> Result<Option<i64>> {
+        let DatabaseTapeRowChangeType::Insert { after } = &change.change else {
+            return Ok(None);
+        };
+        let table_name = &change.table_name;
+        if table_name == SQLITE_SCHEMA_TABLE {
+            return Ok(None);
+        }
+        let (column_names, pk_column_indices, _) = self.writable_columns(coro, table_name).await?;
+        if !pk_column_indices.is_empty() {
+            return Ok(None);
+        }
+        let rowid_alias = implicit_rowid_alias(table_name, &column_names)?;
+        // The CDC record may have fewer columns than the current schema (e.g.
+        // records captured before ALTER TABLE ADD COLUMN); match on the columns
+        // the record carries.
+        let record_columns = if after.len() < column_names.len() {
+            &column_names[..after.len()]
+        } else {
+            &column_names[..]
+        };
+        let predicate = record_columns
+            .iter()
+            .map(|name| identity_predicate(name))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let mut stmt = self.conn.prepare(format!(
+            "SELECT {} FROM {} WHERE {}",
+            quote_ident(rowid_alias),
+            quote_ident(table_name),
+            predicate
+        ))?;
+        for (i, value) in after.iter().take(record_columns.len()).enumerate() {
+            stmt.bind_at((i + 1).try_into().unwrap(), value.clone())?;
+        }
+        while let Some(row) = run_stmt_once(coro, &mut stmt).await? {
+            let turso_core::Value::Numeric(turso_core::Numeric::Integer(rowid)) = row.get_value(0)
+            else {
+                return Err(Error::DatabaseTapeError(format!(
+                    "unexpected rowid column type for table '{table_name}'"
+                )));
+            };
+            let candidate = (table_name.clone(), *rowid);
+            if touched_rows.contains(&candidate) || claimed.contains(&candidate) {
+                continue;
+            }
+            claimed.insert(candidate);
+            return Ok(Some(*rowid));
+        }
+        Ok(None)
+    }
+}
+
+/// Fold chains of unpushed changes on rowid-identity tables into their net
+/// change.
+///
+/// On a table without a primary key the rowid is the row's only identity, and
+/// the server does not know the rowids the client assigned: a replayed update
+/// or delete is addressed by the client-side rowid and would land on whatever
+/// row holds that rowid after the remote apply. Folding an insert followed by
+/// updates of the same row into the insert's final image (and dropping an
+/// insert that a later delete removes) keeps every replayed statement addressed
+/// to the row the client actually meant.
+///
+/// Commit markers pass through so batch boundaries survive; the relative order
+/// of the kept row changes is preserved.
+pub(crate) async fn coalesce_rowid_identity_chains<Ctx>(
+    coro: &Coro<Ctx>,
+    generator: &DatabaseReplayGenerator,
+    operations: Vec<DatabaseTapeOperation>,
+) -> Result<Vec<DatabaseTapeOperation>> {
+    enum ChainAction {
+        Keep,
+        Fold(usize, crate::alloc::Vec<turso_core::Value>, u64),
+        DropChain(usize),
+    }
+
+    let mut out: Vec<Option<DatabaseTapeOperation>> = Vec::with_capacity(operations.len());
+    let mut pending_inserts: HashMap<(String, i64), usize> = HashMap::new();
+    let mut rowid_identity_by_table: HashMap<String, bool> = HashMap::new();
+
+    for operation in operations {
+        if !matches!(&operation, DatabaseTapeOperation::RowChange(_)) {
+            out.push(Some(operation));
+            continue;
+        }
+        let DatabaseTapeOperation::RowChange(change) = &operation else {
+            unreachable!("row-change check is right above");
+        };
+        if change.table_name == SQLITE_SCHEMA_TABLE {
+            out.push(Some(operation));
+            continue;
+        }
+        let rowid_identity = match rowid_identity_by_table.get(&change.table_name) {
+            Some(&cached) => cached,
+            None => {
+                let cached = generator
+                    .uses_rowid_identity(coro, &change.table_name)
+                    .await?;
+                rowid_identity_by_table.insert(change.table_name.clone(), cached);
+                cached
+            }
+        };
+        if !rowid_identity {
+            out.push(Some(operation));
+            continue;
+        }
+        let key = (change.table_name.clone(), change.id);
+        let action = match &change.change {
+            DatabaseTapeRowChangeType::Insert { .. } => {
+                pending_inserts.insert(key, out.len());
+                ChainAction::Keep
+            }
+            DatabaseTapeRowChangeType::Update { after, .. } => match pending_inserts.get(&key) {
+                Some(&slot) => ChainAction::Fold(slot, after.clone(), change.change_time),
+                None => ChainAction::Keep,
+            },
+            DatabaseTapeRowChangeType::Delete { .. } => match pending_inserts.remove(&key) {
+                Some(slot) => ChainAction::DropChain(slot),
+                None => ChainAction::Keep,
+            },
+        };
+        match action {
+            ChainAction::Keep => out.push(Some(operation)),
+            ChainAction::Fold(slot, after, change_time) => {
+                let entry = out[slot].as_mut().expect("pending insert slot");
+                let DatabaseTapeOperation::RowChange(entry_change) = entry else {
+                    unreachable!("pending insert slot holds a row change");
+                };
+                entry_change.change = DatabaseTapeRowChangeType::Insert { after };
+                entry_change.change_time = change_time;
+            }
+            ChainAction::DropChain(slot) => {
+                out[slot] = None;
+            }
+        }
+    }
+    Ok(out.into_iter().flatten().collect())
 }
 
 /// Matches the columns of the local table with the columns of the remote table
