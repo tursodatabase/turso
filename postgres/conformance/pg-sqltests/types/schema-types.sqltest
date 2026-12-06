@@ -197,6 +197,43 @@ expect error {
     violates check constraint
 }
 
+test a-schema-that-has-a-type-is-not-dropped-without-cascade {
+    CREATE SCHEMA s;
+    CREATE TYPE s.color AS ENUM ('red');
+    DROP SCHEMA s;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop schema "?s"? because other objects depend on it
+}
+
+test dropping-a-schema-with-cascade-drops-its-types-and-not-the-types-of-public {
+    CREATE SCHEMA s;
+    CREATE TYPE public.color AS ENUM ('red', 'green');
+    CREATE TYPE s.color AS ENUM ('blue');
+    CREATE DOMAIN s.positive AS int CHECK (VALUE > 0);
+    CREATE TABLE public.pa (c public.color);
+    INSERT INTO public.pa VALUES ('green');
+    DROP SCHEMA s CASCADE;
+    SELECT count(*) FROM pg_type WHERE typname IN ('color', 'positive');
+    SELECT c FROM public.pa;
+}
+expect {
+    1
+    green
+}
+
+test a-schema-made-again-after-a-drop-has-none-of-the-old-types {
+    CREATE SCHEMA s;
+    CREATE TYPE s.color AS ENUM ('blue');
+    DROP SCHEMA s CASCADE;
+    CREATE SCHEMA s;
+    SELECT count(*) FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = 's' AND t.typname = 'color';
+}
+expect {
+    0
+}
+
 test a-column-added-with-a-type-that-needs-quotes-keeps-the-type {
     CREATE SCHEMA s;
     CREATE TYPE s."my color" AS ENUM ('a', 'b');
@@ -241,6 +278,17 @@ test a-schema-called-main-is-no-schema-for-a-type {
 @sqlstate 3F000
 expect error {
     schema "main" does not exist
+}
+
+test dropping-a-schema-drops-a-domain-before-the-domain-it-is-based-on {
+    CREATE SCHEMA s;
+    CREATE DOMAIN s.a AS int;
+    CREATE DOMAIN s.b AS s.a;
+    DROP SCHEMA s CASCADE;
+    SELECT count(*) FROM pg_type WHERE typname IN ('a', 'b');
+}
+expect {
+    0
 }
 
 test a-view-that-casts-to-a-type-of-a-schema-keeps-the-type {

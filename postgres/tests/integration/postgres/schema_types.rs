@@ -98,6 +98,33 @@ fn a_renamed_table_keeps_the_type_of_a_long_name_after_a_reopen(db: TempDatabase
 }
 
 #[turso_macros::test]
+fn dropping_a_schema_with_cascade_drops_its_types_for_good(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    make_types(&conn);
+    conn.execute("DROP SCHEMA s CASCADE").unwrap();
+
+    drop(conn);
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(
+        texts(
+            &conn,
+            "SELECT count(*)::text FROM pg_type WHERE typname = 'color'"
+        ),
+        ["1"]
+    );
+    conn.execute("CREATE SCHEMA s").unwrap();
+    assert_eq!(
+        texts(
+            &conn,
+            "SELECT count(*)::text FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
+             WHERE n.nspname = 's'"
+        ),
+        ["0"]
+    );
+}
+
+#[turso_macros::test]
 fn a_statement_prepared_again_after_another_connection_changed_the_schema_keeps_its_types(
     db: TempDatabase,
 ) {

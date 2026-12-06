@@ -3,6 +3,7 @@
 
 use super::TypeDef;
 use crate::alloc::{TryClone, TryReserveError};
+use crate::namespace::NamespaceId;
 use crate::sync::Arc;
 use rustc_hash::FxHashMap as HashMap;
 use std::borrow::Borrow;
@@ -45,6 +46,13 @@ impl TypeRegistry {
 
     pub fn builtin_get(&self, key: &str) -> Option<&Arc<TypeDef>> {
         self.builtin.get(key)
+    }
+
+    /// The types that users made in `namespace`.
+    pub fn types_of(&self, namespace: NamespaceId) -> impl Iterator<Item = &Arc<TypeDef>> {
+        self.user
+            .values()
+            .filter(move |type_def| type_def.namespace() == Some(namespace))
     }
 
     pub(crate) fn builtin_values_mut(&mut self) -> impl Iterator<Item = &mut Arc<TypeDef>> {
@@ -110,7 +118,6 @@ impl TryClone for TypeRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::namespace::NamespaceId;
 
     fn type_def(name: &str) -> Arc<TypeDef> {
         Arc::new(TypeDef::from_domain(
@@ -207,6 +214,21 @@ mod tests {
             Some(NamespaceId::new(3))
         );
         assert!(registry.get("color").is_none());
+    }
+
+    #[test]
+    fn types_of_lists_the_types_of_one_namespace() {
+        let mut registry = TypeRegistry::default();
+        for name in ["__turso_ns1_a", "__turso_ns1_b", "__turso_ns2_c"] {
+            registry.insert_user(type_def(name).registry_key(), type_def(name));
+        }
+        registry.insert_builtin("d".to_string(), type_def("d"));
+        let mut names: Vec<_> = registry
+            .types_of(NamespaceId::new(1))
+            .map(|type_def| type_def.display_name().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a", "b"]);
     }
 
     #[test]

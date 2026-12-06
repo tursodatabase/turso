@@ -2497,6 +2497,53 @@ impl Schema {
         self.type_registry.remove(&type_registry_key(type_name));
     }
 
+    /// The types that users made in `namespace`, each before the types that its
+    /// definition names.
+    pub fn user_types_in_drop_order(&self, namespace: NamespaceId) -> Result<Vec<Arc<TypeDef>>> {
+        let mut remaining: Vec<Arc<TypeDef>> = self
+            .type_registry
+            .types_of(namespace)
+            .cloned()
+            .try_collect()?;
+        remaining.sort_by_key(|type_def| type_def.registry_key());
+        let mut ordered = <Vec<_> as TursoVecExt<_>>::with_capacity(remaining.len());
+        while !remaining.is_empty() {
+            let mut free = None;
+            for (index, candidate) in remaining.iter().enumerate() {
+                let mut is_named = false;
+                for other in &remaining {
+                    if !Arc::ptr_eq(other, candidate)
+                        && crate::translate::schema::type_def_uses_type(
+                            other,
+                            &candidate.registry_key(),
+                        )?
+                    {
+                        is_named = true;
+                        break;
+                    }
+                }
+                if !is_named {
+                    free = Some(index);
+                    break;
+                }
+            }
+            let index = free.expect("the definitions of types do not name each other in a cycle");
+            ordered.try_push(remaining.remove(index))?;
+        }
+        Ok(ordered)
+    }
+
+    /// Describes the first column, stored expression or type outside
+    /// `namespace` that uses `type_def`.
+    pub fn first_use_of_type_outside(
+        &self,
+        dialect: &dyn crate::dialect::Dialect,
+        type_def: &TypeDef,
+        namespace: NamespaceId,
+    ) -> Result<Option<String>> {
+        crate::translate::schema::first_use_of_type_outside(self, dialect, type_def, namespace)
+    }
+
     /// Chase the base type chain: domain_a → domain_b → integer
     /// Returns (ultimate_primitive, ordered_chain_of_TypeDefs)
     /// The chain is ordered from child to ancestor.

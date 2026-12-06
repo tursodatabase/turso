@@ -3611,6 +3611,22 @@ fn find_in_any_database(
     Ok(None)
 }
 
+/// Describes the first column, stored expression or type outside `namespace`
+/// that uses `type_def`.
+pub(crate) fn first_use_of_type_outside(
+    schema: &Schema,
+    dialect: &dyn crate::dialect::Dialect,
+    type_def: &TypeDef,
+    namespace: NamespaceId,
+) -> Result<Option<String>> {
+    let registry_key = type_def.registry_key();
+    if let Some(used) = find_type_use(schema, dialect, &registry_key, Some(namespace))? {
+        return Ok(Some(used));
+    }
+    Ok(find_type_using(schema, &registry_key, Some(namespace))?
+        .map(|name| format!("type {}", display_name_of_key(&name))))
+}
+
 /// Describes the first column or stored expression that uses the type, leaving
 /// out the namespace `except`.
 fn find_type_use(
