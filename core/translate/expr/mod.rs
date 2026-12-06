@@ -111,10 +111,10 @@ pub(crate) use custom_type_operators::{
 };
 pub(crate) use custom_types::read_untyped_operand_as;
 pub(crate) use custom_types::{
-    emit_coerce_rowid, emit_constraint_values_output, emit_conversion_with_params,
-    emit_dml_expr_index_value, emit_dml_partial_index_where, emit_encode_for_comparison,
-    emit_output_for_assignment, emit_output_for_other_type, emit_store_value,
-    emit_untyped_operand_store,
+    emit_array_decode_to_text, emit_coerce_rowid, emit_constraint_values_output,
+    emit_conversion_with_params, emit_dml_expr_index_value, emit_dml_partial_index_where,
+    emit_encode_for_comparison, emit_output_for_assignment, emit_output_for_other_type,
+    emit_store_value, emit_untyped_operand_store,
 };
 pub(crate) use custom_types::{runs_custom_type_function, takes_input_of_type};
 pub use emission::{

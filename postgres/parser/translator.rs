@@ -7657,7 +7657,7 @@ fn is_serial_type(pg_type: &str) -> bool {
 /// built-in Turso type exists, otherwise returns the base SQLite type.
 /// For array types (e.g. `INTEGER[]`, `_int4`), returns the base scalar type
 /// with `array_dimensions > 0` so native Turso arrays are used.
-// FIXME(pg-catalog): This maps PostgreSQL type names to Turso or SQLite type names by hand, and lowers types Turso does not have to another type: money to REAL; point, bit and xml to TEXT; oid and the reg types to INTEGER. A pg_type lookup replaces this.
+// FIXME(pg-catalog): This maps PostgreSQL type names to Turso or SQLite type names by hand, and lowers types Turso does not have to another type: money to REAL; the reg types (other than regclass and regtype) to INTEGER. A pg_type lookup replaces this.
 pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
     // Check for array types first
     if pg_type.ends_with("[]") || (pg_type.starts_with('_') && !is_mangled_name(pg_type)) {
@@ -7729,10 +7729,7 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
         "CIDR" => "cidr".into(),
         "MACADDR" => "macaddr".into(),
         "MACADDR8" => "macaddr8".into(),
-        "POINT" | "LINE" | "LSEG" | "BOX" | "PATH" | "POLYGON" | "CIRCLE" => "TEXT".into(),
-        "XML" | "TSVECTOR" | "TSQUERY" => "TEXT".into(),
         "MONEY" => "REAL".into(),
-        "BIT" | "VARBIT" => "TEXT".into(),
         "OID" => "oid".into(),
         "NAME" => "name".into(),
         "REGCLASS" => "regclass".into(),
@@ -14629,7 +14626,7 @@ mod tests {
     fn fail_closed_column_type_modifiers() {
         assert_not_supported("CREATE TABLE t (a timestamp(3))", "a type modifier");
         assert_not_supported("CREATE TABLE t (a time(0))", "a type modifier");
-        assert_not_supported("CREATE TABLE t (a bit(8))", "a type modifier");
+        assert_not_supported("CREATE TABLE t (a interval(2))", "a type modifier");
         assert_not_supported(
             "ALTER TABLE t ADD COLUMN a timestamptz(0)",
             "a type modifier",
@@ -14639,6 +14636,21 @@ mod tests {
             "non-integer type modifier",
         );
         assert_translates("CREATE TABLE t (a varchar(3), b numeric(10, 2), c text, d int[])");
+    }
+
+    #[test]
+    fn fail_closed_unsupported_types() {
+        for ty in [
+            "xml", "tsvector", "tsquery", "varbit", "point", "line", "lseg", "box", "path",
+            "polygon", "circle",
+        ] {
+            assert_not_supported(&format!("CREATE TABLE t (a {ty})"), ty);
+            assert_not_supported(&format!("SELECT ARRAY[1,2]::{ty}"), ty);
+        }
+        assert_not_supported("CREATE TABLE t (a bit)", "bit");
+        assert_not_supported("CREATE TABLE t (a bit(8))", "bit");
+        assert_not_supported("SELECT ARRAY[1,2]::\"bit\"", "bit");
+        assert_not_supported("SELECT ARRAY[1,2]::bit", "a type modifier in a cast");
     }
 
     #[test]

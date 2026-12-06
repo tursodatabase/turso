@@ -44,6 +44,13 @@ pub(crate) fn apply_cast(
             "Cast the integer to smallint, integer or bigint first.",
         ));
     }
+    let as_text;
+    let operand = if cast.source_is_array {
+        as_text = cast_to_text(operand);
+        &as_text
+    } else {
+        operand
+    };
     let operand = match resolution {
         Resolution::Convert if needs_conversion(cast.source, cast.target) => {
             conversion_call(operand, cast.source, cast.target)
@@ -201,8 +208,7 @@ fn numeric_to_domain_base(source: &dyn Fn() -> CastSource, target: &TypeRef) -> 
         Ok(CastRule::Table(source)) => source,
         _ => return None,
     };
-    let base = type_def.base().to_ascii_lowercase();
-    let base = registered_cast_type(&base).or_else(|| named_cast_type(&base, NamePlace::Column))?;
+    let base = domain_base_cast_type(type_def)?;
     (source == Numeric && (base.is_integer() || matches!(base, Float4 | Float8))).then_some(base)
 }
 
@@ -255,6 +261,9 @@ struct TableCast {
     /// Whether `source` is the type that the engine gives an integer that has
     /// no registered type, which is not the type PostgreSQL gives it.
     source_is_a_guess: bool,
+    /// Whether the original source is an array cast to a string type through
+    /// `CAST(operand AS text)`.
+    source_is_array: bool,
 }
 
 /// The cast from the type `source` gives to `target`, written in `context`,
@@ -268,30 +277,58 @@ fn table_cast(
         CastContext::Assignment => NamePlace::Column,
         _ => NamePlace::CastTarget,
     };
-    let target = match cast_rule(target, target_place)? {
-        CastRule::Table(target) => target,
-        // FIXME(pg-catalog): The translator lowers a CAST to numeric without a
-        // modifier to a CAST to REAL, which the engine decides. A cast from
-        // jsonb has its own rules (`from_jsonb`), and a date or a timestamp
-        // has no cast to numeric, so those are the casts of `CASTS` to
-        // numeric. A numeric type that needs no modifier removes this case.
-        CastRule::Engine
+    let target_ty = match cast_rule(target, target_place)? {
+        CastRule::Table(target_ty) => target_ty,
+        CastRule::Engine => {
+            let source = source();
+            if target.array_dimensions == 0 && context != CastContext::Implicit {
+                if let CastSource::Typed(src) = &source {
+                    if src.array_dimensions > 0 {
+                        // FIXME(pg-catalog): PostgreSQL has no pg_cast rows from
+                        // array types (verified against PostgreSQL 17.12). A
+                        // domain over a string type (`text`, `varchar`,
+                        // `bpchar`, `name`) accepts an array through
+                        // `array_out`; any other scalar target (such as `money`,
+                        // `regrole`, or a domain over `int`) fails. Array and
+                        // domain rows in pg_type with a typed expression tree
+                        // replace this branch.
+                        let is_string_domain = matches!(
+                            &target.identity,
+                            TypeIdentity::Registered(type_def)
+                                if type_def.is_domain
+                                    && domain_base_cast_type(type_def)
+                                        .is_some_and(CastType::is_string)
+                        );
+                        if is_string_domain {
+                            return Ok(None);
+                        }
+                        return Err(array_cast_error(src, target, context));
+                    }
+                }
+            }
+            // FIXME(pg-catalog): The translator lowers a CAST to numeric without a
+            // modifier to a CAST to REAL, which the engine decides. A cast from
+            // jsonb has its own rules (`from_jsonb`), and a date or a timestamp
+            // has no cast to numeric, so those are the casts of `CASTS` to
+            // numeric. A numeric type that needs no modifier removes this case.
             if target_place == NamePlace::CastTarget
                 && is_lowered_numeric(target)
-                && (is_jsonb(source()) || is_time_type(source())) =>
-        {
-            Numeric
+                && (is_jsonb(source.clone()) || is_time_type(source.clone()))
+            {
+                Numeric
+            } else if is_numeric(source) && is_engine_named(target, target_place) {
+                return Err(sqlstate_error(
+                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    "a cast from numeric to this type is not supported".to_string(),
+                    None,
+                ));
+            } else {
+                return Ok(None);
+            }
         }
-        CastRule::Engine if is_numeric(source()) && is_engine_named(target, target_place) => {
-            return Err(sqlstate_error(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
-                "a cast from numeric to this type is not supported".to_string(),
-                None,
-            ))
-        }
-        CastRule::Engine => return Ok(None),
     };
     let mut source_is_a_guess = false;
+    let mut source_is_array = false;
     let (source, context) = match source() {
         // A string literal or a parameter takes the input of the target type.
         CastSource::Untyped => (Text, CastContext::Explicit),
@@ -304,10 +341,28 @@ fn table_cast(
                 (cast_type, context)
             }
             CastRule::Engine => {
-                if matches!(target, Int2Vector | OidVector) && source.array_dimensions > 0 {
-                    return Err(array_to_vector_error(&source, target));
+                if source.array_dimensions > 0 {
+                    if context == CastContext::Implicit {
+                        return Ok(None);
+                    }
+                    // FIXME(pg-catalog): PostgreSQL has no pg_cast rows from array
+                    // types (verified against PostgreSQL 17.12); explicit and
+                    // assignment casts from an array to string types
+                    // (`typcategory = 'S'`) go through array_out (`CAST(x AS text)`),
+                    // and casts to other scalar types fail. Array types in pg_type
+                    // with a typed expression tree replace this branch.
+                    if target_ty.is_string() {
+                        if target_ty == Text && context == CastContext::Explicit {
+                            return Ok(None);
+                        }
+                        source_is_array = true;
+                        (Text, context)
+                    } else {
+                        return Err(array_cast_error(&source, target, context));
+                    }
+                } else {
+                    return Ok(None);
                 }
-                return Ok(None);
             }
         },
         // FIXME(pg-catalog): Core cannot name the type of every expression, such as the result of most functions, so such a value is cast by the rules of the engine. `bool_cast` of pg_type/boolean.rs still decides its cast to boolean. A typed expression tree, where every expression has a registered type, removes this case.
@@ -315,21 +370,51 @@ fn table_cast(
     };
     Ok(Some(TableCast {
         source,
-        target,
+        target: target_ty,
         context,
         source_is_a_guess,
+        source_is_array,
     }))
 }
 
-/// PostgreSQL has no cast from an array to int2vector or oidvector.
-fn array_to_vector_error(source: &TypeRef, target: CastType) -> LimboError {
-    let element = crate::catalog::pg_type_oid(source.name())
-        .map_or_else(|| source.name().to_string(), |oid| format_type(oid, None));
-    sqlstate_error(
-        SQLSTATE_CANNOT_COERCE,
-        format!("cannot cast type {element}[] to {}", target.name()),
-        None,
-    )
+/// `CAST(operand AS text)` so the engine decodes an array before a string cast.
+fn cast_to_text(operand: &ast::Expr) -> ast::Expr {
+    ast::Expr::Cast {
+        expr: Box::new(operand.clone()),
+        type_name: Some(ast::Type {
+            name: "text".to_string(),
+            size: None,
+            array_dimensions: 0,
+        }),
+    }
+}
+
+/// PostgreSQL has no cast from an array to a non-string scalar type.
+fn array_cast_error(source: &TypeRef, target: &TypeRef, context: CastContext) -> LimboError {
+    let source_name = format!(
+        "{}{}",
+        type_in_message(source),
+        "[]".repeat(source.array_dimensions as usize)
+    );
+    let target_name = type_in_message(target);
+    match context {
+        CastContext::Assignment => sqlstate_error(
+            SQLSTATE_DATATYPE_MISMATCH,
+            format!("a value of type {source_name} cannot be assigned to type {target_name}"),
+            None,
+        ),
+        _ => sqlstate_error(
+            SQLSTATE_CANNOT_COERCE,
+            format!("cannot cast type {source_name} to {target_name}"),
+            None,
+        ),
+    }
+}
+
+/// The `CastType` of the base type of domain `type_def`, when `CASTS` covers it.
+fn domain_base_cast_type(type_def: &TypeDef) -> Option<CastType> {
+    let base = type_def.base().to_ascii_lowercase();
+    registered_cast_type(&base).or_else(|| named_cast_type(&base, NamePlace::Column))
 }
 
 /// Whether `target` is the REAL that a CAST to numeric without a modifier is
@@ -544,7 +629,7 @@ fn named_cast_type(name: &str, place: NamePlace) -> Option<CastType> {
         ("real", Column | Value) => Float8,
         // A decimal literal, which core types NUMERIC.
         ("numeric", Value) => Numeric,
-        // FIXME(pg-catalog): The translator lowers a CAST to xml, bit, varbit, tsvector and tsquery to a CAST to TEXT, so all of them are cast as text here. Registered types that keep their name in the CAST replace this.
+        // A plain TEXT expression or column type that is not resolved as registered.
         ("text", _) => Text,
         (_, Column | CastTarget | Value) => return None,
     })
