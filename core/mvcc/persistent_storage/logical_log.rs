@@ -2084,7 +2084,7 @@ mod tests {
             btree_resident: false,
             materialized_at: crate::mvcc::database::WalPos::ORIGIN,
         };
-        tx.push_row_version_for_test(&row.id, &version);
+        tx.push_row_version_for_test(&row.id, &version, None);
         let c = log.log_tx(tx).unwrap();
         io.wait_for_completion(c).unwrap();
 
@@ -2657,6 +2657,7 @@ mod tests {
                 btree_resident: false,
                 materialized_at: crate::mvcc::database::WalPos::ORIGIN,
             },
+            None,
         );
         let c = log.log_tx(tx1).unwrap();
         io.wait_for_completion(c).unwrap();
@@ -2676,6 +2677,7 @@ mod tests {
                 btree_resident: false,
                 materialized_at: crate::mvcc::database::WalPos::ORIGIN,
             },
+            None,
         );
         let c = log.log_tx(tx2).unwrap();
         io.wait_for_completion(c).unwrap();
@@ -3001,7 +3003,7 @@ mod tests {
             btree_resident: false,
             materialized_at: crate::mvcc::database::WalPos::ORIGIN,
         };
-        tx.push_row_version_for_test(&row.id, &version);
+        tx.push_row_version_for_test(&row.id, &version, None);
         let c = log.log_tx(tx).unwrap();
         io.wait_for_completion(c).unwrap();
 
@@ -3483,6 +3485,7 @@ mod tests {
                 btree_resident: false,
                 materialized_at: crate::mvcc::database::WalPos::ORIGIN,
             },
+            None,
         );
         let c = log.log_tx(tx).unwrap();
         io.wait_for_completion(c).unwrap();
@@ -3570,6 +3573,7 @@ mod tests {
                             btree_resident,
                             materialized_at: crate::mvcc::database::WalPos::ORIGIN,
                         },
+                        None,
                     );
                     expected.push(ExpectedTableOp::Delete {
                         rowid,
@@ -3591,6 +3595,7 @@ mod tests {
                             btree_resident,
                             materialized_at: crate::mvcc::database::WalPos::ORIGIN,
                         },
+                        None,
                     );
                     expected.push(ExpectedTableOp::Upsert {
                         rowid,
@@ -3636,6 +3641,7 @@ mod tests {
                     btree_resident: false,
                     materialized_at: crate::mvcc::database::WalPos::ORIGIN,
                 },
+                None,
             );
         }
         let c = log.log_tx(large_tx).unwrap();
@@ -4598,69 +4604,164 @@ mod tests {
         }
     }
 
-    /// Writes a log with one transaction for each entry of `txs`. The ops
-    /// are upserts and deletes of table rows and of index keys, with and
-    /// without the flag for a row that is in the B-tree. Some rows are
-    /// longer than 64 KiB.
-    fn write_mixed_prop_log(txs: &[PropTx], encryption: Option<&TestEncryption>) -> Vec<u8> {
+    /// What the generator put in the log for one op: the type of the op,
+    /// the flag for a row that is in the B-tree, and the primary key record
+    /// from the portable extension of the op. The generator makes this
+    /// value from its input and not from the bytes of the log, so it is an
+    /// independent check of the decoder.
+    type OpShape = (&'static str, bool, Vec<u8>);
+
+    fn op_shape(op: &ParsedOp) -> OpShape {
+        match op {
+            ParsedOp::UpsertTable { btree_resident, .. } => {
+                ("upsert table", *btree_resident, vec![])
+            }
+            ParsedOp::DeleteTable {
+                btree_resident,
+                pk_record_bytes,
+                ..
+            } => ("delete table", *btree_resident, pk_record_bytes.to_vec()),
+            ParsedOp::UpsertIndex { btree_resident, .. } => {
+                ("upsert index", *btree_resident, vec![])
+            }
+            ParsedOp::DeleteIndex { btree_resident, .. } => {
+                ("delete index", *btree_resident, vec![])
+            }
+            ParsedOp::UpdateHeader { .. } => ("update header", false, vec![]),
+        }
+    }
+
+    /// Writes a log with one transaction for each entry of `txs`, and
+    /// returns the bytes of the log and the shape of each op of each frame.
+    /// The log has each thing that the format permits in a frame:
+    ///
+    /// - upserts and deletes of table rows and of index keys, with and
+    ///   without the flag for a row that is in the B-tree;
+    /// - rows that are longer than 64 KiB;
+    /// - deletes of table rows with a portable extension, whose length
+    ///   takes one or two bytes;
+    /// - an op that updates the database header;
+    /// - with the `conn_raw_api` feature and not `lml2`, frames with an
+    ///   extension header and an extension block.
+    ///
+    /// `lml2` gives a log with a version 2 header, as older versions wrote.
+    fn write_mixed_prop_log(
+        txs: &[PropTx],
+        encryption: Option<&TestEncryption>,
+        lml2: bool,
+    ) -> (Vec<u8>, Vec<Vec<OpShape>>) {
         use crate::mvcc::database::{PackedTs, TxTimestampOrID};
         let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
         let file = open_test_file(&io, "logical_log_prop_mixed_ops");
-        let mut log = open_prop_log(file.clone(), &io, encryption);
+        let mut log = match lml2 {
+            true => {
+                assert!(
+                    encryption.is_none(),
+                    "the test log of version 2 is not encrypted"
+                );
+                lml2_logical_log(file.clone(), &io)
+            }
+            false => open_prop_log(file.clone(), &io, encryption),
+        };
+        let mut shapes = Vec::new();
         for (tx_index, ops) in txs.iter().enumerate() {
             let commit_ts = 1 + tx_index as u64;
-            let row_versions: Vec<_> = ops
-                .iter()
-                .map(|(rowid, seed)| {
-                    let text_len = match seed % 16 {
-                        0 => 70_000,
-                        1 => 5000 + (*seed as usize % 4000),
-                        _ => *seed as usize % 300,
-                    };
-                    let text = "x".repeat(text_len);
-                    let (row_id, mut row_version) = match rowid.rem_euclid(4) < 2 {
-                        true => make_test_index_row_version((-3).into(), *rowid, &text, commit_ts),
-                        false => make_test_row_version((-2).into(), *rowid, &text, commit_ts),
-                    };
-                    if rowid.rem_euclid(2) == 1 {
-                        // A version with an end is a delete.
-                        row_version.end =
-                            PackedTs::pack(Some(TxTimestampOrID::Timestamp(commit_ts)));
-                    }
-                    row_version.btree_resident = seed % 3 == 0;
-                    (row_id, row_version)
-                })
-                .collect();
-            let tx = crate::mvcc::database::LogRecord::for_test(commit_ts, &row_versions, None);
+            let mut tx = crate::mvcc::database::LogRecord::for_test(commit_ts, &[], None);
+            let mut frame = Vec::new();
+            for (rowid, seed) in ops {
+                let text_len = match seed % 16 {
+                    0 => 70_000,
+                    1 => 5000 + (*seed as usize % 4000),
+                    _ => *seed as usize % 300,
+                };
+                let text = "x".repeat(text_len);
+                let is_index = rowid.rem_euclid(4) < 2;
+                let is_delete = rowid.rem_euclid(2) == 1;
+                let (row_id, mut row_version) = match is_index {
+                    true => make_test_index_row_version((-3).into(), *rowid, &text, commit_ts),
+                    false => make_test_row_version((-2).into(), *rowid, &text, commit_ts),
+                };
+                if is_delete {
+                    // A version with an end is a delete.
+                    row_version.end = PackedTs::pack(Some(TxTimestampOrID::Timestamp(commit_ts)));
+                }
+                row_version.btree_resident = seed % 3 == 0;
+                // The extension has one field: the key of the field (the
+                // field number and wire type 2), the length of the record
+                // as a protobuf varint, and the record.
+                let pk_record = match !is_index && is_delete && seed % 2 == 0 {
+                    true => vec![7u8; 1 + *seed as usize % 400],
+                    false => vec![],
+                };
+                let mut extension = vec![(super::OP_EXT_FIELD_DELETE_PK_RECORD as u8) << 3 | 2];
+                match pk_record.len() {
+                    len @ 0..128 => extension.push(len as u8),
+                    len => extension.extend_from_slice(&[len as u8 | 0x80, (len >> 7) as u8]),
+                }
+                extension.extend_from_slice(&pk_record);
+                let extension = (!pk_record.is_empty()).then_some(extension.as_slice());
+                tx.push_row_version_for_test(&row_id, &row_version, extension);
+                let kind = match (is_index, is_delete) {
+                    (false, false) => "upsert table",
+                    (false, true) => "delete table",
+                    (true, false) => "upsert index",
+                    (true, true) => "delete index",
+                };
+                frame.push((kind, row_version.btree_resident, pk_record));
+            }
+            let first_seed = ops.first().map_or(0, |(_, seed)| *seed);
+            if first_seed % 4 == 0 {
+                tx.set_header_for_test(&DatabaseHeader::default());
+                frame.push(("update header", false, vec![]));
+            }
+            #[cfg(feature = "conn_raw_api")]
+            if !lml2 && first_seed % 5 < 2 {
+                tx.portable_changes = crate::alloc::vec![0x1a, 0x00];
+            }
             let c = log.log_tx(tx).unwrap();
             io.wait_for_completion(c).unwrap();
+            shapes.push(frame);
         }
-        read_file_to_vec(&file)
+        (read_file_to_vec(&file), shapes)
     }
 
     /// What this property checks: the same transactions are written to a
-    /// log that is not encrypted and to an encrypted log. The decoder
-    /// returns the same ops from the two logs, for each chunk size and for
-    /// each way to split the bytes into feeds. The transactions have each
-    /// type of row op.
-    /// Why this matters: the decoder parses the ops of an encrypted frame
-    /// and of a frame that is not encrypted with different code. The two
-    /// parsers must agree, or recovery would depend on the encryption.
+    /// log that is not encrypted and to an encrypted log. From the two
+    /// logs, for each chunk size and for each way to split the bytes into
+    /// feeds, the decoder returns the same ops, and these are the ops that
+    /// the generator wrote. The transactions have each type of op and of
+    /// frame that the format permits. Sometimes the log that is not
+    /// encrypted has a version 2 header.
+    /// Why this matters: recovery must not depend on the encryption, on
+    /// the version of the log or on the sizes of the reads. The other
+    /// properties write only upserts of table rows, so this property is
+    /// the one that reaches the other types of op and the extension parts
+    /// of a frame.
     #[quickcheck]
     fn prop_plain_and_encrypted_logs_decode_to_the_same_ops(
         txs: Vec<PropTx>,
         chunk_size: u8,
         feed_sizes: Vec<u16>,
+        lml2: bool,
     ) {
         let txs = prop_txs(txs);
         let chunk_size = [64, 2 * 1024, 64 * 1024][chunk_size as usize % 3];
         let encryption = (test_enc_ctx(), chunk_size);
         let mut feed_sizes = feed_sizes.into_iter().cycle();
         let mut decode = |encryption: Option<&TestEncryption>| {
-            let log = write_mixed_prop_log(&txs, encryption);
+            // A frame with an extension header is not permitted in a log
+            // of version 2, so the two logs then have no such frame.
+            let (log, shapes) =
+                write_mixed_prop_log(&txs, encryption, lml2 && encryption.is_none());
             let whole = decode_log_without_io(&log, encryption, || usize::MAX);
             assert_eq!(whole.error, None);
             assert_eq!(whole.last_valid_offset, log.len());
+            let decoded_shapes: Vec<Vec<OpShape>> = whole
+                .frames
+                .iter()
+                .map(|frame| frame.iter().map(op_shape).collect())
+                .collect();
+            assert_eq!(decoded_shapes, shapes, "the decoder changed an op");
             let in_pieces = decode_log_without_io(&log, encryption, || {
                 feed_sizes.next().map_or(1, |size| (size as usize).max(1))
             });
@@ -4670,11 +4771,6 @@ mod tests {
         let plain = decode(None);
         let encrypted = decode(Some(&encryption));
         assert_eq!(plain, encrypted);
-        let op_counts = |frames: &[Vec<ParsedOp>]| frames.iter().map(Vec::len).collect::<Vec<_>>();
-        assert_eq!(
-            op_counts(&plain),
-            txs.iter().map(Vec::len).collect::<Vec<_>>()
-        );
     }
 
     /// Checks one generated log. See the two properties below.
@@ -4783,7 +4879,7 @@ mod tests {
             btree_resident: true,
             materialized_at: crate::mvcc::database::WalPos::ORIGIN,
         };
-        tx.push_row_version_for_test(&row.id, &version);
+        tx.push_row_version_for_test(&row.id, &version, None);
         let c = log.log_tx(tx).unwrap();
         io.wait_for_completion(c).unwrap();
 
@@ -4847,7 +4943,7 @@ mod tests {
             btree_resident: false,
             materialized_at: crate::mvcc::database::WalPos::ORIGIN,
         };
-        tx.push_row_version_for_test(&row.id, &version);
+        tx.push_row_version_for_test(&row.id, &version, None);
         let c = log.log_tx(tx).unwrap();
         io.wait_for_completion(c).unwrap();
 
