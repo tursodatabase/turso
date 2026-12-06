@@ -1304,22 +1304,34 @@ impl Value {
 
     #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::Concat)]
     pub fn exec_concat(&self, rhs: &Value) -> Result<Value> {
+        // Two TEXT operands, the usual case, need no conversion.
+        if let (Value::Text(lhs), Value::Text(rhs)) = (self, rhs) {
+            return join_text(lhs.as_str(), rhs.as_str());
+        }
+
         if let (Value::Blob(lhs), Value::Blob(rhs)) = (self, rhs) {
             if lhs.len() + rhs.len() > Self::MAX_BLOB_LENGTH as usize {
                 return Err(LimboError::TooBig);
             }
+            // Fast path: when both BLOBs are valid UTF-8, join directly into TEXT
+            // in a single allocation.
+            if let (Ok(lhs), Ok(rhs)) = (std::str::from_utf8(lhs), std::str::from_utf8(rhs)) {
+                return join_text(lhs, rhs);
+            }
+            // Join raw bytes first so a multi-byte UTF-8 sequence split across the
+            // two BLOBs (e.g. x'E282' || x'AC') is preserved. Return TEXT when the
+            // joined bytes are valid UTF-8, or keep BLOB when they are not (since
+            // Value::Text requires valid UTF-8).
             let mut blob =
                 <crate::ValueBlob as crate::alloc::TursoTryWithCapacityExt>::try_with_capacity_ext(
                     lhs.len() + rhs.len(),
                 )?;
             blob.extend_from_slice(lhs);
             blob.extend_from_slice(rhs);
-            return Ok(Value::Blob(blob));
-        }
-
-        // Two TEXT operands, the usual case, need no conversion.
-        if let (Value::Text(lhs), Value::Text(rhs)) = (self, rhs) {
-            return join_text(lhs.as_str(), rhs.as_str());
+            return Ok(match std::str::from_utf8(&blob) {
+                Ok(text) => Value::build_text(text.to_owned()),
+                Err(_) => Value::Blob(blob),
+            });
         }
 
         let mut lhs_integer = None;
@@ -1333,8 +1345,8 @@ impl Value {
 
     /// The TEXT result of `self || rhs`, written into `dest`, which keeps its
     /// buffer when the buffer is large enough. Returns false, and leaves
-    /// `dest` as it was, when the result is not TEXT: two BLOBs give a BLOB,
-    /// and a NULL operand gives NULL.
+    /// `dest` as it was, when either operand is NULL or when two BLOB operands
+    /// require raw-byte joining (non-UTF-8 or split multi-byte UTF-8).
     #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::Concat)]
     pub fn exec_concat_into(&self, rhs: &Value, dest: &mut Text) -> Result<bool> {
         let mut lhs_integer = None;
@@ -1349,8 +1361,8 @@ impl Value {
     }
 
     /// The operands of `self || rhs` as text, or `None` when the result is
-    /// not TEXT: two BLOBs give a BLOB, and a NULL operand gives NULL. The
-    /// text of an integer operand goes into `lhs_integer` or `rhs_integer`.
+    /// NULL or when two BLOB operands need raw-byte joining in [Self::exec_concat].
+    /// The text of an integer operand goes into `lhs_integer` or `rhs_integer`.
     /// [Self::exec_concat] and [Self::exec_concat_into] get their operands
     /// from this function, so the rules for the operands of `||` are here.
     #[inline(always)]
@@ -1360,8 +1372,11 @@ impl Value {
         lhs_integer: &'a mut Option<IntegerText>,
         rhs_integer: &'a mut Option<IntegerText>,
     ) -> Option<(Cow<'a, str>, Cow<'a, str>)> {
-        if let (Value::Blob(_), Value::Blob(_)) = (self, rhs) {
-            return None;
+        if let (Value::Blob(lhs), Value::Blob(rhs)) = (self, rhs) {
+            return match (std::str::from_utf8(lhs), std::str::from_utf8(rhs)) {
+                (Ok(lhs), Ok(rhs)) => Some((Cow::Borrowed(lhs), Cow::Borrowed(rhs))),
+                _ => None,
+            };
         }
         let lhs = text_of_operand(self, lhs_integer)?;
         let rhs = text_of_operand(rhs, rhs_integer)?;
@@ -2349,11 +2364,29 @@ mod tests {
     }
 
     #[test]
-    fn exec_concat_builds_blob_fallibly() {
-        let lhs = blob(&[1, 2]);
-        let rhs = blob(&[3, 4]);
-
-        assert_eq!(lhs.exec_concat(&rhs).unwrap(), blob(&[1, 2, 3, 4]));
+    fn exec_concat_joins_blobs_as_text_when_utf8_and_preserves_non_utf8_bytes() {
+        assert_eq!(
+            blob(b"ab").exec_concat(&blob(b"cd")).unwrap(),
+            Value::build_text("abcd")
+        );
+        // Multi-byte UTF-8 sequences split across two BLOBs join into valid TEXT.
+        assert_eq!(
+            blob(&[0xE2, 0x82]).exec_concat(&blob(&[0xAC])).unwrap(),
+            Value::build_text("€")
+        );
+        assert_eq!(
+            blob(&[0xC3]).exec_concat(&blob(&[0xA9])).unwrap(),
+            Value::build_text("é")
+        );
+        // Non-UTF-8 byte sequences stay BLOB so raw bytes are not corrupted.
+        assert_eq!(
+            blob(&[0xC3]).exec_concat(&blob(&[0xA9, 0xFF])).unwrap(),
+            blob(&[0xC3, 0xA9, 0xFF])
+        );
+        assert_eq!(
+            blob(&[0xFF]).exec_concat(&blob(&[0xFE])).unwrap(),
+            blob(&[0xFF, 0xFE])
+        );
     }
 
     #[test]
@@ -2429,7 +2462,6 @@ mod tests {
             for rhs in &values {
                 let expected = match (lhs, rhs) {
                     (Value::Null, _) | (_, Value::Null) => Value::Null,
-                    (Value::Blob(l), Value::Blob(r)) => blob(&[&l[..], &r[..]].concat()),
                     _ => Value::build_text(format!("{lhs}{rhs}")),
                 };
                 assert_eq!(
