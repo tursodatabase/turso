@@ -1422,3 +1422,82 @@ fn schema_expression_double_quoted_string_with_dqs_dml_off() {
         assert!(err.to_string().contains("no such column: nope"), "{err}");
     }
 }
+
+fn automatic_index_names(conn: &Arc<turso_core::Connection>) -> std::vec::Vec<String> {
+    let rows: std::vec::Vec<(String,)> = crate::common::ExecRows::exec_rows(
+        conn,
+        "SELECT name FROM sqlite_schema WHERE type = 'index' ORDER BY name",
+    );
+    rows.into_iter().map(|(name,)| name).collect()
+}
+
+/// SQLite makes two automatic indexes for two UNIQUE constraints that differ
+/// only in collation. Turso must open such a file and enforce both.
+#[test]
+fn unique_sets_with_different_collations_load_from_a_sqlite_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("two_unique_sets.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t(a TEXT, UNIQUE(a), UNIQUE(a COLLATE NOCASE));
+             INSERT INTO t VALUES ('A');",
+        )
+        .unwrap();
+    }
+    let db = crate::common::TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    assert_eq!(
+        automatic_index_names(&conn),
+        ["sqlite_autoindex_t_1", "sqlite_autoindex_t_2"]
+    );
+    let rows: std::vec::Vec<(String,)> =
+        crate::common::ExecRows::exec_rows(&conn, "SELECT a FROM t");
+    assert_eq!(rows, [("A".to_string(),)]);
+    let err = conn.execute("INSERT INTO t VALUES ('a')").unwrap_err();
+    assert!(
+        err.to_string().contains("UNIQUE constraint failed: t.a"),
+        "{err}"
+    );
+    let check: std::vec::Vec<(String,)> =
+        crate::common::ExecRows::exec_rows(&conn, "PRAGMA integrity_check");
+    assert_eq!(check, [("ok".to_string(),)]);
+}
+
+/// Older Turso versions made one automatic index for two UNIQUE constraints
+/// that differ only in collation. The file must still open. The second
+/// constraint has no index in it, so it stays unenforced, as before.
+#[test]
+fn unique_sets_merged_by_an_older_turso_still_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old_turso_unique_sets.db");
+    {
+        // Write the rows that an older Turso wrote: the table text has both
+        // constraints, and sqlite_schema has one automatic index.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (a TEXT, UNIQUE (a));
+             INSERT INTO t VALUES ('A');
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema
+             SET sql = 'CREATE TABLE t (a TEXT, UNIQUE (a), UNIQUE (a COLLATE NOCASE))'
+             WHERE name = 't';",
+        )
+        .unwrap();
+    }
+    let db = crate::common::TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    assert_eq!(automatic_index_names(&conn), ["sqlite_autoindex_t_1"]);
+    let err = conn.execute("INSERT INTO t VALUES ('A')").unwrap_err();
+    assert!(
+        err.to_string().contains("UNIQUE constraint failed: t.a"),
+        "{err}"
+    );
+    conn.execute("INSERT INTO t VALUES ('a')").unwrap();
+    let rows: std::vec::Vec<(String,)> =
+        crate::common::ExecRows::exec_rows(&conn, "SELECT a FROM t ORDER BY a");
+    assert_eq!(rows, [("A".to_string(),), ("a".to_string(),)]);
+    let check: std::vec::Vec<(String,)> =
+        crate::common::ExecRows::exec_rows(&conn, "PRAGMA integrity_check");
+    assert_eq!(check, [("ok".to_string(),)]);
+}
