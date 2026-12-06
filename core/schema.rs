@@ -8,7 +8,7 @@ use crate::incremental::view::{
 use crate::index_method::{IndexMethodAttachment, IndexMethodConfiguration};
 use crate::namespace::{demangle_name, mangle_name, NamespaceId};
 use crate::return_if_io;
-use crate::schema::ident::Ident;
+use crate::schema::ident::{Ident, IdentRules, SqliteIdentRules};
 use crate::stats::AnalyzeStats;
 use crate::sync::RwLock;
 use crate::translate::expr::{
@@ -1288,6 +1288,10 @@ pub struct Schema {
     /// dialect of the database says.
     default_namespaces: &'static [(NamespaceId, &'static str)],
 
+    /// The rules that say when two names in the schema are the same name,
+    /// as the dialect of the database says.
+    ident_rules: &'static dyn IdentRules,
+
     /// Whether the names of the namespaces are loaded. They come from the
     /// table that the catalog of the dialect stores them in, which is read
     /// after the schema rows.
@@ -1423,6 +1427,7 @@ impl SchemaBuilder {
                 custom_types_enabled: false,
                 supports_namespaces: false,
                 default_namespaces: &[],
+                ident_rules: SqliteIdentRules::get(),
                 namespace_names_loaded: true,
                 last_table_schema_order: 0,
                 foreign_key_order: ForeignKeyOrder::NewestFirst,
@@ -1436,6 +1441,12 @@ impl SchemaBuilder {
     /// Whether the schema loads the types made by CREATE TYPE.
     pub fn custom_types(mut self, enabled: bool) -> Self {
         self.schema.custom_types_enabled = enabled;
+        self
+    }
+
+    /// The rules that say when two names in the schema are the same name.
+    pub(crate) fn ident_rules(mut self, rules: &'static dyn IdentRules) -> Self {
+        self.schema.ident_rules = rules;
         self
     }
 
@@ -1702,6 +1713,11 @@ impl Schema {
             self.populate_views(dialect, pending)?;
         }
         Ok(())
+    }
+
+    /// The rules that say when two names in the schema are the same name.
+    pub fn ident_rules(&self) -> &'static dyn IdentRules {
+        self.ident_rules
     }
 
     /// Whether the schema rows may hold the objects of namespaces, as the
@@ -5619,6 +5635,7 @@ impl TryClone for Schema {
             analyze_stats: self.analyze_stats.clone(),
             supports_namespaces: self.supports_namespaces,
             default_namespaces: self.default_namespaces,
+            ident_rules: self.ident_rules,
             namespace_names_loaded: self.namespace_names_loaded,
             last_table_schema_order: self.last_table_schema_order,
             foreign_key_order: self.foreign_key_order,
@@ -9839,6 +9856,10 @@ mod tests {
     }
 
     impl crate::dialect::Dialect for StoredViewsDialect {
+        fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
+            crate::schema::ident::SqliteIdentRules::get()
+        }
+
         fn type_of(
             &self,
             expr: &crate::ast::Expr,

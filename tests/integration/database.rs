@@ -1034,6 +1034,10 @@ fn test_errors_on_zero_divisor_dialect() {
 
     struct DivisionRaisesErrorDialect;
     impl Dialect for DivisionRaisesErrorDialect {
+        fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
+            turso_core::schema::ident::SqliteIdentRules::get()
+        }
+
         fn type_of(
             &self,
             expr: &turso_core::ast::Expr,

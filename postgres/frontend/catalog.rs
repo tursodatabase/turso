@@ -517,6 +517,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
+        turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
     fn relation_names_unique_across_kinds(&self) -> bool {
         true
     }

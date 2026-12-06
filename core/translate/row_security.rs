@@ -981,6 +981,10 @@ mod tests {
     });
 
     impl Dialect for RowSecurityInSchemasWithState {
+        fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
+            crate::schema::ident::SqliteIdentRules::get()
+        }
+
         fn type_of(
             &self,
             expr: &crate::ast::Expr,
