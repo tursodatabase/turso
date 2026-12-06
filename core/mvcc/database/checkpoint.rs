@@ -2618,6 +2618,22 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 self.durable_txid_max_new = durable_old.max(self.snapshot_ts);
                 self.maybe_stage_mvcc_metadata_write()?;
 
+                if !passive && self.mode.should_restart_log() {
+                    // Take the WAL locks of the RESTART/TRUNCATE step before
+                    // `on_checkpoint_start`. A reader that holds a read mark, for example
+                    // a connection that reads page 1 while it opens, then makes the
+                    // checkpoint fail with Busy before it changes durable state.
+                    // The guard also blocks new WAL readers until the WAL restart,
+                    // so no read mark can make the restart fail after the hook.
+                    if let Some(wal) = self.pager.wal.as_ref() {
+                        // A read tx of the caller (auto-checkpoint after commit) holds a
+                        // read mark. CommitPagerTxn ends it anyway, so end it here.
+                        if wal.holds_read_lock() {
+                            self.pager.end_read_tx();
+                        }
+                        wal.acquire_checkpoint_guard_before_write()?;
+                    }
+                }
                 self.mvstore.storage.on_checkpoint_start()?;
 
                 if self.write_set.is_empty() && self.index_write_set.is_empty() {
