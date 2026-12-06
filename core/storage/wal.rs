@@ -6268,8 +6268,8 @@ impl WalFileShared {
     /// the process-local lock objects, not to the restored on-disk WAL view, so
     /// replacing the lock objects would make normal `end_read_tx` unlock a
     /// fresh empty lock. Keep lock identity stable and refresh only state
-    /// derived from storage.
-    #[cfg(feature = "conn_raw_api")]
+    /// derived from storage. An open installs the WAL that it recovered in the
+    /// same way.
     pub fn replace_after_external_restore(&mut self, restored: WalFileShared) {
         self.metadata = restored.metadata;
         self.runtime.frame_cache = restored.runtime.frame_cache;

@@ -6,7 +6,7 @@ display_name: "encryption at-rest"
 
 ## Overview
 
-Turso supports transparent at-rest encryption to protect your database files from unauthorized access. Database pages, WAL frames, and MVCC logical logs are encrypted and decrypted with the credentials supplied when opening the database.
+Turso supports transparent at-rest encryption to protect your database files from unauthorized access. Database pages, WAL frames, and MVCC logical logs are encrypted and decrypted with the cipher and key that you give when you open the database, or with `PRAGMA cipher` and `PRAGMA hexkey` when you create it.
 
 ## Supported Ciphers
 
@@ -47,7 +47,30 @@ Example output:
 
 ## Creating an Encrypted Database
 
-Encryption must be selected when the database is opened. Supply both the cipher and key before creating a connection; `PRAGMA cipher = ...` and `PRAGMA hexkey = ...` assignments are rejected, including on empty databases.
+Encryption is an experimental feature that must be explicitly enabled with `--experimental-encryption`.
+
+### Method 1: Using PRAGMAs
+
+Open a new database file:
+
+```bash
+tursodb --experimental-encryption database.db
+```
+
+Then, in the SQL shell, set the cipher and the key before any other statement:
+
+```sql
+PRAGMA cipher = 'aegis256';
+PRAGMA hexkey = '2d7a30108d3eb3e45c90a732041fe54778bdcf707c76749fab7da335d1b39c1d';
+
+-- Now create your tables and insert data
+CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);
+INSERT INTO users VALUES (1, 'Alice');
+```
+
+The PRAGMAs can encrypt only a new, empty database that no other connection uses, and only outside a transaction. They return an error and change nothing on a database that already has pages, on an attached database (`PRAGMA aux.hexkey`), and with MVCC (run `PRAGMA journal_mode = 'mvcc'` after them). After the first of the two PRAGMAs, the shell refuses other statements until you set the second one, so a missing key cannot give a plaintext database. Run `PRAGMA page_size` before the two PRAGMAs if you want a page size other than 4096.
+
+### Method 2: Using URI Parameters
 
 Specify encryption parameters directly in the database URI:
 
@@ -61,7 +84,7 @@ After opening, create tables and insert data normally. Encryption identity, page
 
 ## Opening an Encrypted Database
 
-**Important:** To open an existing encrypted database, you MUST provide the cipher and key as URI parameters:
+To open an existing encrypted database, give the cipher and key as URI parameters:
 
 ```bash
 tursodb --experimental-encryption "file:database.db?cipher=aegis256&hexkey=2d7a30108d3eb3e45c90a732041fe54778bdcf707c76749fab7da335d1b39c1d"
@@ -73,15 +96,29 @@ In a shell that was started with `--experimental-encryption`, `.open` accepts th
 .open "file:database.db?cipher=aegis256&hexkey=2d7a30108d3eb3e45c90a732041fe54778bdcf707c76749fab7da335d1b39c1d"
 ```
 
-Attempting to open an encrypted database without the correct cipher and key will fail.
+Or open the database without a key and set the key in the shell:
+
+```bash
+tursodb --experimental-encryption database.db
+```
+
+```sql
+PRAGMA hexkey = '2d7a30108d3eb3e45c90a732041fe54778bdcf707c76749fab7da335d1b39c1d';
+SELECT * FROM users;
+```
+
+Until you set the key, the connection is locked: every statement except `PRAGMA cipher` and `PRAGMA hexkey` fails with `file is not a database`, and the shell reads and writes nothing. `PRAGMA cipher` shows the cipher of the database. The cipher comes from the database header, so you do not have to set it; if you set it, it must be the cipher of the database. A wrong key returns an error, and the connection stays locked until you set the right key.
 
 ## Troubleshooting
 
-### "Database is encrypted or is not a database"
+### "file is not a database"
 This error occurs when:
-- Opening an encrypted database without providing cipher/key
-- Using the wrong cipher or key
+- A statement runs on a locked connection: the database is encrypted and the connection has no key. Set it with `PRAGMA hexkey`.
+- Opening an encrypted database without `--experimental-encryption`
 - The database file is corrupted
+
+### "Decryption failed for page=1"
+The key, or the cipher in the URI, is wrong.
 
 ### "Invalid hex string"
 - Ensure your key is valid hexadecimal (0-9, a-f)
@@ -99,6 +136,6 @@ ATTACH 'file:aux.db?cipher=aegis256&hexkey=YOUR_HEX_KEY' AS aux;
 
 In-place VACUUM preserves encryption and page layout for the main database. In-place VACUUM of an encrypted attached database is rejected. VACUUM INTO writes a plaintext destination unless its destination URI supplies `cipher` and `hexkey`. Pass `--experimental-encryption` to create an encrypted destination. Without it, only an attached database that was opened with its own `cipher` and `hexkey` can be copied to an encrypted destination. External restore hooks reject built-in encrypted databases. Sync encryption is not supported.
 
-The process-wide database manager authenticates every open independently, and each connection and attachment authenticates page 1 with its own pager. Missing keys, wrong keys, and mismatched ciphers are refused before returning a database or connection. Existing encrypted files retain their format and credentials.
+The process-wide database manager authenticates every open independently, and each connection and attachment authenticates page 1 with its own pager. Wrong keys and mismatched ciphers are refused before returning a database or connection. A missing key gives a locked database or connection, which reads nothing until `PRAGMA hexkey` gives the right key. An `ATTACH` with the right key in its URI can attach a locked database. Existing encrypted files retain their format and credentials.
 
 Callers using raw opens, custom storage, or separate processes must serialize the first initialization of a zero-byte encrypted database.

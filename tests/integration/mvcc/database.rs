@@ -8835,10 +8835,11 @@ fn test_mvcc_late_encryption_setup_keeps_metadata_bootstrapped() {
     assert_eq!(meta[0][1].as_int().unwrap(), 0);
 }
 
-/// Reopening an encrypted MVCC database without any key material must fail before
-/// logical-log recovery, even if there is an outstanding MVCC log tail on disk.
+/// Reopening an encrypted MVCC database without any key material must stop before
+/// logical-log recovery, even if there is an outstanding MVCC log tail on disk: the
+/// database is locked, and the log is not read or changed.
 #[test]
-fn test_mvcc_encrypted_restart_without_key_fails_before_recovery() {
+fn test_mvcc_encrypted_restart_without_key_stops_before_recovery() {
     let hex_key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
     let mut db = MvccTestDbNoConn::new_encrypted(hex_key);
     let log_path = std::path::PathBuf::from(db.path()).with_extension("db-log");
@@ -8858,10 +8859,20 @@ fn test_mvcc_encrypted_restart_without_key_fails_before_recovery() {
     );
 
     db.set_encryption(None);
+    db.restart_result().unwrap();
+    let locked = db.get_db();
+    assert!(locked.is_locked());
     assert!(
-        matches!(db.restart_result(), Err(LimboError::NotADB)),
-        "reopening an encrypted MVCC database without a key must fail during db open, before recovery",
+        locked.get_mv_store().is_none(),
+        "reopening an encrypted MVCC database without a key must stop before recovery",
     );
+    let conn = db.connect();
+    assert!(matches!(
+        conn.execute("SELECT v FROM t"),
+        Err(LimboError::NotADB)
+    ));
+    conn.close().unwrap();
+    assert_eq!(std::fs::read(&log_path).unwrap(), log_bytes);
 }
 
 #[cfg(feature = "conn_raw_api")]
