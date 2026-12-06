@@ -625,6 +625,9 @@ pub fn begin_write_btree_page(
     group: Option<&mut CompletionGroup>,
 ) -> Result<Completion> {
     tracing::trace!("begin_write_btree_page(page={})", page.get().id());
+    // A pager without a verified key of an encrypted database would write
+    // the page without its encryption.
+    pager.check_authenticated()?;
     let page_source = &pager.db_file;
     let page_finish = page.clone();
 
@@ -676,6 +679,8 @@ pub fn write_pages_vectored(
     err: Arc<crate::sync::OnceLock<CompletionError>>,
     group: &mut CompletionGroup,
 ) -> Result<usize> {
+    // See begin_write_btree_page.
+    pager.check_authenticated()?;
     if batch.is_empty() {
         done_flag.store(true, Ordering::Release);
         return Ok(0);

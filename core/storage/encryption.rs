@@ -170,6 +170,21 @@ impl Drop for EncryptionKey {
     }
 }
 
+/// A value that `PRAGMA cipher` or `PRAGMA hexkey` assigns.
+#[derive(Debug, Clone)]
+pub enum EncryptionSetting {
+    Cipher(CipherMode),
+    Key(EncryptionKey),
+}
+
+/// The error for an assignment to `PRAGMA cipher` or `PRAGMA hexkey` that
+/// cannot change the database. `reason` tells which condition failed.
+pub(crate) fn encryption_pragma_refused(reason: &str) -> LimboError {
+    LimboError::InvalidArgument(format!(
+        "encryption must be configured when opening the database; PRAGMA cipher and PRAGMA hexkey can encrypt only a new, empty database ({reason})"
+    ))
+}
+
 macro_rules! define_aegis_cipher {
     ($struct_name:ident, $cipher_type:ty, key128, $nonce_size:literal, $name:literal) => {
         define_aegis_cipher!(@impl $struct_name, $cipher_type, $nonce_size, $name, 16, as_128);
@@ -689,46 +704,25 @@ impl EncryptionContext {
         header
     }
 
-    /// Validates and extracts cipher mode from Turso header
+    /// Checks that `header` is a Turso header that this version writes, with
+    /// the cipher of this context.
     fn validate_turso_header(&self, header: &[u8]) -> Result<()> {
-        if header.len() < TURSO_HEADER_SIZE {
-            return Err(LimboError::InternalError(
-                "Header too short for encrypted Turso db".into(),
-            ));
-        }
-
-        if &header[..TURSO_HEADER_PREFIX.len()] != TURSO_HEADER_PREFIX {
-            return Err(LimboError::InternalError(
-                "Invalid Turso header: prefix mismatch".into(),
-            ));
-        }
-
-        let version = header[VERSION_OFFSET];
-        if version != TURSO_VERSION {
-            return Err(LimboError::InternalError(format!(
-                "Unsupported Turso header version: expected {TURSO_VERSION}, got {version}"
-            )));
-        }
-
-        let cipher_id = header[CIPHER_OFFSET];
-        let header_cipher = CipherMode::from_cipher_id(cipher_id)?;
+        let header_cipher = match cipher_of_turso_header(header) {
+            Some(cipher) => cipher?,
+            None => {
+                return Err(LimboError::InternalError(
+                    "Invalid Turso header: prefix mismatch".into(),
+                ))
+            }
+        };
         if header_cipher != self.cipher_mode {
             return Err(LimboError::InternalError(format!(
                 "Cipher mode mismatch: expected {:?} (ID {}), got {:?} (ID {})",
                 self.cipher_mode,
                 self.cipher_mode.cipher_id(),
                 header_cipher,
-                cipher_id
+                header_cipher.cipher_id()
             )));
-        }
-
-        if header[CIPHER_OFFSET + 1..TURSO_HEADER_SIZE]
-            .iter()
-            .any(|&b| b != 0)
-        {
-            return Err(LimboError::InternalError(
-                "Invalid Turso header: unused bytes must be zero".into(),
-            ));
         }
         Ok(())
     }
@@ -1055,6 +1049,26 @@ impl EncryptionContext {
     }
 }
 
+/// Reads the cipher from the first bytes of a database file without a key.
+/// Returns `None` when the bytes do not start with the Turso prefix, and
+/// `NotADB` when they start with it but are not a header that this version
+/// writes. A Turso header is not authenticated before a key decrypts page 1,
+/// so the caller must not do anything that cannot be undone because of it.
+pub(crate) fn cipher_of_turso_header(header: &[u8]) -> Option<Result<CipherMode>> {
+    if !header.starts_with(TURSO_HEADER_PREFIX) {
+        return None;
+    }
+    let valid = header.len() >= TURSO_HEADER_SIZE
+        && header[VERSION_OFFSET] == TURSO_VERSION
+        && header[CIPHER_OFFSET + 1..TURSO_HEADER_SIZE]
+            .iter()
+            .all(|&byte| byte == 0);
+    if !valid {
+        return Some(Err(LimboError::NotADB));
+    }
+    Some(CipherMode::from_cipher_id(header[CIPHER_OFFSET]).map_err(|_| LimboError::NotADB))
+}
+
 fn generate_secure_nonce<const N: usize>() -> [u8; N] {
     // use OsRng directly to fill bytes, generic over nonce size
     use aes_gcm::aead::rand_core::RngCore;
@@ -1294,6 +1308,31 @@ mod tests {
         let mut wrong_cipher = encrypted;
         wrong_cipher[6] = 99; // invalid cipher ID
         assert!(ctx.decrypt_page(&wrong_cipher, 1).is_err());
+    }
+
+    #[test]
+    fn test_validate_turso_header_refuses_each_bad_field() {
+        let key = EncryptionKey::from_hex_string(&generate_random_hex_key()).unwrap();
+        let ctx = EncryptionContext::new(CipherMode::Aegis256, &key, DEFAULT_ENCRYPTED_PAGE_SIZE)
+            .unwrap();
+        let header = ctx.create_turso_header();
+        ctx.validate_turso_header(&header).unwrap();
+
+        for (field, offset, value) in [
+            ("prefix", 0, b'V'),
+            ("version", VERSION_OFFSET, TURSO_VERSION + 1),
+            (
+                "other cipher",
+                CIPHER_OFFSET,
+                CipherMode::Aegis128L.cipher_id(),
+            ),
+            ("unknown cipher", CIPHER_OFFSET, 99),
+            ("unused byte", TURSO_HEADER_SIZE - 1, 1),
+        ] {
+            let mut changed = header;
+            changed[offset] = value;
+            assert!(ctx.validate_turso_header(&changed).is_err(), "{field}");
+        }
     }
 
     #[test]
