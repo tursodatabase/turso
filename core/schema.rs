@@ -101,7 +101,7 @@ impl Trigger {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         name: String,
         sql: String,
@@ -4590,7 +4590,7 @@ impl Schema {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn handle_schema_row(
         &mut self,
         ty: &str,
@@ -6215,7 +6215,7 @@ impl Drop for ColumnsMut<'_> {
 }
 
 impl BTreeTable {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         root_page: i64,
         name: String,

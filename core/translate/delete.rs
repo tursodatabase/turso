@@ -87,7 +87,7 @@ fn validate_delete(
 
 /// Plans and optimizes a DELETE, up to its emission with
 /// [crate::translate::emitter::emit_program].
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 pub fn plan_delete(
     tbl_name: &QualifiedName,
@@ -275,7 +275,7 @@ fn filter_deleted_rows(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 pub fn prepare_delete_plan(
     program: &mut ProgramBuilder,

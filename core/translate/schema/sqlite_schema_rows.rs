@@ -1529,7 +1529,7 @@ pub(crate) fn emit_open_sqlite_schema_cursor(
 /// `sqlite_schema` is at the first page of every database.
 const SQLITE_SCHEMA_ROOT_PAGE: i64 = 1;
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn emit_schema_entry(
     program: &mut ProgramBuilder,
     resolver: &Resolver,

@@ -149,7 +149,7 @@ pub(crate) fn constraint_may_abort(
 /// Constraint analysis (any_replace, constraint_may_abort) is computed internally
 /// from the table schema and resolver. The caller provides INSERT-specific flags
 /// that come from the emitter's own analysis.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn set_insert_stmt_journal_flags(
     program: &mut ProgramBuilder,
     resolver: &Resolver,

@@ -80,7 +80,7 @@ use update::plan_update;
 
 #[instrument(skip_all, level = Level::DEBUG)]
 #[turso_macros::trace_stack]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn translate(
     schema: &Schema,
     stmt: ast::Stmt,

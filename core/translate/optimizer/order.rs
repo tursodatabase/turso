@@ -871,7 +871,7 @@ impl OrderConsumption {
 /// fixed-column and hidden-rowid-suffix rules. Index columns that an equality
 /// in the seek key fixes are skipped. `constraints` are all the WHERE terms of
 /// the table, see [column_fixed_by_equality].
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn btree_access_order_consumed(
     table_ref: &JoinedTable,
     iter_dir: IterationDirection,
@@ -1036,7 +1036,7 @@ fn temporary_index_order_consumed(
 }
 
 /// Return how many order terms these index columns supply.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn index_columns_order_consumed<'a>(
     table_ref: &JoinedTable,
     iter_dir: IterationDirection,

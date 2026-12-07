@@ -70,7 +70,7 @@ use std::cell::{Cell, RefCell};
 /// have one more frame. The work before and after [parse_from] is in
 /// functions that are not inlined, so that this function adds few values to
 /// the frame of its caller.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(always)]
 pub(super) fn expand_select(
     columns: Vec<ResultColumn>,
@@ -123,7 +123,7 @@ pub(super) fn expand_select(
 
 /// Adds the tables of `from` to `table_references`. `from_scope` is the scope
 /// that the subqueries, views and CTEs of the FROM clause are planned in.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 pub fn parse_from(
     from: Option<FromClause>,
@@ -204,7 +204,7 @@ fn any_right_or_full_join(joins: &[ast::JoinedSelectTable]) -> bool {
 /// Plans the joins that follow the first table of a FROM clause. This function
 /// is not inlined, so that its values are not in the frame of [parse_from]
 /// while the first table is planned.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn parse_joins(
     joins: Vec<ast::JoinedSelectTable>,
@@ -907,7 +907,7 @@ fn set_recursive_input_table(
 /// Makes the plan of a recursive CTE from the plans of its initial and
 /// recursive queries. This function is not inlined, so that its values are not
 /// in the frame of [prepare_recursive_cte_plan] while the queries are planned.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn finish_recursive_cte_plan(
     cte_definition: &CteDefinition,
@@ -1573,7 +1573,7 @@ fn parenthesized_join_result_column(expr: Expr, column_name: &str) -> ResultSetC
 /// function is on the stack one time for each level of nested CTEs and views.
 /// The work for each kind of table is in functions that are not inlined, so
 /// that their values are not in this frame while a CTE or a view is planned.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn parse_table(
     table_references: &mut TableReferences,
     resolver: &Resolver,
@@ -1681,7 +1681,7 @@ fn parse_table(
 /// that are not inlined, so that their values are not in this frame while the
 /// CTE is planned.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn parse_cte_table(
     table_references: &mut TableReferences,
     resolver: &Resolver,
@@ -1776,7 +1776,7 @@ fn add_recursive_input_table(
 
 /// Adds a table or a virtual table of the schema to `table_references`.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn add_schema_table(
     table_references: &mut TableReferences,
     resolver: &Resolver,
@@ -1911,7 +1911,7 @@ fn transform_args_into_where_terms(
 /// which is not inlined, so that its values are not in this frame while the
 /// view is planned.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn parse_view_table(
     table_references: &mut TableReferences,
     resolver: &Resolver,
@@ -1999,7 +1999,7 @@ fn add_view_table(
 /// Adds a materialized view to `table_references` as a table that reads the
 /// storage of the view.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn add_materialized_view_table(
     table_references: &mut TableReferences,
     resolver: &Resolver,
@@ -2139,7 +2139,7 @@ fn unknown_table_error(
 /// two, is on the stack for the joined table of each level of nested queries
 /// in joins. The work after the planning of the joined table is in
 /// [plan_join_constraint].
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(always)]
 fn parse_join(
     join: ast::JoinedSelectTable,

@@ -395,7 +395,7 @@ impl<'a> Resolver<'a> {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         schema: &'a Schema,
         database_schemas: &'a RwLock<HashMap<usize, Arc<Schema>>>,
@@ -1501,7 +1501,7 @@ pub fn emit_cdc_delete(
 /// Writes one CDC row. Each CDC version has its own columns:
 /// - v1: (change_id, change_time, change_type, table_name, id, before, after, updates)
 /// - v2: (change_id, change_time, change_txn_id, change_type, table_name, id, before, after, updates)
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn emit_cdc_insns(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -2165,7 +2165,7 @@ pub(crate) fn emit_columns_and_dependencies(
 
 /// Emit code to load the value of an IndexColumn from the OLD image of the row being updated.
 /// Handling expression indexes and regular columns
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_index_column_value_old_image(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -2270,7 +2270,7 @@ fn generated_column(
 /// Emit code to load the value of an IndexColumn from the NEW image of the row being updated.
 /// Handling expression indexes and regular columns. A virtual column is copied from its
 /// register, because UPDATE computes the virtual columns of the NEW image before the index keys.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_index_column_value_new_image(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -2315,7 +2315,7 @@ fn emit_index_column_value_new_image(
 /// Emit bytecode for evaluating CHECK constraints, each with its expression
 /// bound to the first table of `referenced_tables`.
 /// Assumes the resolver cache is already populated with column-to-register mappings.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_check_constraint_bytecode(
     program: &mut ProgramBuilder,
     check_constraints: &[(&CheckConstraint, ast::Expr)],
@@ -2388,7 +2388,7 @@ fn emit_check_constraint_bytecode(
 /// `stored_columns` gives each column's register, holding the row's stored
 /// value, after ENCODE.
 /// `halt_on_error` is the resolve type carried by the Halt of a failed CHECK.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_check_constraints<'a>(
     program: &mut ProgramBuilder,
     check_constraints: &[CheckConstraint],

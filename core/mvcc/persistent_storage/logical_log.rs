@@ -3535,7 +3535,7 @@ mod tests {
         buf.as_slice().to_vec()
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn append_single_table_op_tx(
         log: &mut LogicalLog,
         io: &Arc<dyn crate::IO>,

@@ -331,7 +331,7 @@ fn index_method_indexes(table: &JoinedTable, resolver: &Resolver) -> Vec<Arc<Ind
 }
 
 /// Try to match an index method pattern against a query's clauses.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn try_match_index_method_pattern(
     pattern: &ast::Select,
     table: &JoinedTable,
@@ -568,7 +568,7 @@ fn sorted_arguments_from_parameters(parameters: &HashMap<i32, ast::Expr>) -> Vec
 /// Collect index method candidates for all tables that have custom index methods.
 /// This function performs pattern matching but does NOT apply the operations,
 /// allowing the DP join ordering algorithm to consider index methods as candidates.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn collect_index_method_candidates(
     table_references: &TableReferences,
     available_indexes: &AvailableIndexes,
@@ -1947,7 +1947,7 @@ fn build_update_write_set_plan(program: &mut ProgramBuilder, plan: &mut UpdatePl
 /// writes a row with `result_columns` to a new scratch table with
 /// `columns` for each row that `where_clause` keeps, with the rowid of
 /// `target` as the key. `skip_null_key` skips a row whose key is NULL.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn write_set_plan(
     program: &mut ProgramBuilder,
     scratch_table_id: TableInternalId,
@@ -2170,7 +2170,7 @@ fn optimize_plan_for_calls(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn optimize_table_access_with_custom_modules(
     result_columns: &mut [ResultSetColumn],
     table_references: &mut TableReferences,
@@ -2725,7 +2725,7 @@ fn keep_index_hint_candidates(
 }
 
 /// Choose table reads and write them into the query plan.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn optimize_table_access(
     schema: &Schema,
     resolver: &Resolver,
@@ -2773,7 +2773,7 @@ fn optimize_table_access(
 }
 
 /// Find the best table reads without writing them into table operations.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn find_table_access_plan(
     schema: &Schema,
     resolver: &Resolver,
@@ -3085,7 +3085,7 @@ fn find_table_access_plan(
 /// SQLite plans this read as a new query over one table. The read uses only
 /// WHERE terms whose source tables are available. It does not use ON terms
 /// because those terms decide which right rows match.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn plan_unmatched_right_rows(
     resolver: &Resolver,
     table_references: &TableReferences,
@@ -4036,7 +4036,7 @@ fn in_seek_source(in_expr: &Expr, affinity: Affinity) -> Result<InSeekSource> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn build_vtab_scan_op(
     where_clause: &mut [WhereTerm],
     table_constraints: &TableConstraints,

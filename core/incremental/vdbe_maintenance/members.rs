@@ -315,7 +315,7 @@ pub(super) fn emit_add_to_member(
 /// `first_column..first_column + count` into registers from `dest`. With a
 /// whole class as the prefix, that is the member the class shows: the
 /// smallest under BINARY. Jump to `none_label` when no member has the prefix.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_first_member(
     program: &mut ProgramBuilder,
     table: &MemberTable,

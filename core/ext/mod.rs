@@ -147,7 +147,7 @@ pub(crate) unsafe extern "C" fn register_scalar_function_with_options(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 unsafe fn add_scalar_function(
     ctx: *mut c_void,
     name: *const c_char,

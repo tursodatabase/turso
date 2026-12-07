@@ -277,7 +277,7 @@ impl ExtFunc {
 impl ExternalFunc {
     /// `return_type` is the kind of value the function returns, when it
     /// declares one, so that the type of a call to it is known.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn new_scalar(
         name: String,
         argc: i32,

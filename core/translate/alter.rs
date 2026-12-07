@@ -2494,7 +2494,7 @@ fn emit_rewrite_table_indexes(
 ///
 /// `converted_column` is checked and encoded for its type the way INSERT does it. If it
 /// has no source column (a column added by ADD COLUMN), its default is stored instead.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_rewrite_table_rows(
     program: &mut ProgramBuilder,
     original_btree: Arc<BTreeTable>,
@@ -2620,7 +2620,7 @@ fn emit_rewrite_table_rows(
 /// against the new type, encode it with the new custom type (if any), and check
 /// the encoded value against the storage type. `value_source` is the source of
 /// the value before the conversion.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_strict_column_conversion(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -2692,7 +2692,7 @@ fn non_virtual_affinity_str(table: &BTreeTable) -> String {
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn translate_rename_virtual_table(
     program: &mut ProgramBuilder,
     vtab: Arc<VirtualTable>,
@@ -2853,7 +2853,7 @@ fn rewrite_trigger_sql_for_table_rename(
 /// Check if a trigger contains qualified references to a specific column in its owning table.
 /// Rewrite trigger SQL to replace old column name with new column name.
 /// This handles old.x, new.x, and unqualified x references.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn rewrite_trigger_sql_for_column_rename(
     dialect: &dyn crate::dialect::Dialect,
     trigger_sql: &str,

@@ -408,7 +408,7 @@ pub fn emit_fk_child_decrement_on_delete(
 /// `fk` in the current child row is not NULL and no parent row matches it.
 /// `fk_ref` is `None` when the parent table does not exist, so no parent row
 /// can match.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn emit_fk_child_decrement_for_key(
     program: &mut ProgramBuilder,
     child_tbl: &BTreeTable,
@@ -535,7 +535,7 @@ pub fn emit_fk_child_decrement_for_key(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn emit_delete_insns<'a>(
     connection: &Arc<Connection>,
@@ -708,7 +708,7 @@ fn emit_delete_insns<'a>(
 /// - `columns_start_reg`: Start register containing column values (already read)
 /// - `skip_iteration_index`: If Some(index), skip deleting from this index (used when iterating over an index)
 /// - `virtual_table_cursor_id`: If Some, use this cursor for virtual table deletion
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_delete_row_common(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
@@ -1141,7 +1141,7 @@ fn emit_deleted_row(
 /// enabled, prepares and fires the foreign key actions and child counter
 /// decrements. `recheck_after_replace_reg`, when provided, is set to 1 after
 /// the delete.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_replace_delete(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,

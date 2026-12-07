@@ -28,7 +28,7 @@ pub trait Property: Send + Sync {
 
     /// Called when an operation finishes execution.
     /// Can perform validation and return an error if invariant is violated.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn finish_op(
         &mut self,
         _step: usize,

@@ -486,7 +486,7 @@ fn boxed_scalar_context(multiplier: i64, counters: Arc<CallbackCounters>) -> usi
     })) as usize
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn register_context_scalar(
     conn: &Connection,
     name: &str,
@@ -649,7 +649,7 @@ fn boxed_aggregate_context(counters: Arc<CallbackCounters>) -> usize {
     Box::into_raw(Box::new(AggregateContext { counters })) as usize
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn register_context_aggregate(
     conn: &Connection,
     name: &str,

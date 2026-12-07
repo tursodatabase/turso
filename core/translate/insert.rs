@@ -193,7 +193,7 @@ pub struct InsertEmitCtx<'a> {
 }
 
 impl<'a> InsertEmitCtx<'a> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn new(
         program: &mut ProgramBuilder,
         resolver: &Resolver,
@@ -248,7 +248,7 @@ impl<'a> InsertEmitCtx<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 pub fn translate_insert(
     resolver: &mut Resolver,
@@ -1704,7 +1704,7 @@ fn emit_rowid_generation(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn resolve_upserts(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
@@ -2239,7 +2239,7 @@ pub(crate) fn column_default_expr(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 fn bind_insert(
     program: &mut ProgramBuilder,
@@ -2367,7 +2367,8 @@ fn bind_insert(
 /// For DefaultValues, we allocate the cursor and extend the empty values vector with either the
 /// default expressions registered for the columns, or NULLs, so they can be translated into
 /// registers later.
-#[allow(clippy::too_many_arguments, clippy::vec_box)]
+#[expect(clippy::too_many_arguments)]
+#[allow(clippy::vec_box)]
 #[turso_macros::trace_stack]
 fn init_source_emission<'a>(
     program: &mut ProgramBuilder,
@@ -3235,7 +3236,7 @@ fn emit_pk_uniqueness_check(
 
 /// Emit bytecode to check index uniqueness constraint.
 /// Handles partial index predicates, ON REPLACE and UPSERT routing.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_index_uniqueness_check(
     program: &mut ProgramBuilder,
     ctx: &mut InsertEmitCtx,
@@ -3306,7 +3307,7 @@ fn emit_index_uniqueness_check(
 }
 
 /// Emit bytecode for unique index conflict detection and handling.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_unique_index_check(
     program: &mut ProgramBuilder,
     ctx: &mut InsertEmitCtx,
@@ -3505,7 +3506,7 @@ fn emit_preflight_constraint_checks(
 /// Translates an INSERT into a virtual table. Each row is passed to the module's
 /// xUpdate through `VUpdate`. As in SQLite, RETURNING is computed before the
 /// row is written, the way a BEFORE trigger sees it.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn translate_virtual_table_insert(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
@@ -3781,7 +3782,7 @@ fn translate_virtual_table_insert(
 /// Builds the table references of an INSERT, which hold only the target table,
 /// and plans the INSERT's RETURNING clause against them: its CTEs, its
 /// subqueries and its result columns.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn plan_insert_returning(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -3856,7 +3857,7 @@ pub(crate) fn plan_returning(
 /// Emits the RETURNING row of an INSERT from the registers that hold the
 /// inserted row: the subqueries of the RETURNING clause that read the row,
 /// then the result columns.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_insert_returning_row(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
@@ -4109,7 +4110,7 @@ struct PreflightCtx<'a, 'b> {
     table_references: &'b mut TableReferences,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn build_constraints_to_check(
     table_name: &str,
     upsert_actions: &[(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)],
@@ -4331,7 +4332,7 @@ fn emit_replace_delete_conflicting_row(
 /// violation. For a single-row insert of an immediate FK, it halts, or, when
 /// `parent_may_come_later`, counts a violation that keeps the error info of
 /// the halt.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn emit_fk_child_insert_checks(
     program: &mut ProgramBuilder,
     child_tbl: &BTreeTable,

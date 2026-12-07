@@ -11,7 +11,7 @@ use crate::vdbe::insn::{Cookie, Insn};
 use crate::{bail_parse_error, Connection, Result};
 
 /// Reconstruct SQL string from CREATE TRIGGER AST
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn create_trigger_to_sql(
     temporary: bool,
     if_not_exists: bool,
@@ -86,7 +86,7 @@ pub(crate) fn create_trigger_to_sql(
 }
 
 /// Translate CREATE TRIGGER statement
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn translate_create_trigger(
     trigger_name: QualifiedName,
     resolver: &Resolver,

@@ -60,7 +60,7 @@ pub(super) enum HashBuildPlan<'a, 'plan> {
 }
 
 impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     /// Capture the immutable inputs needed to decide whether to reuse or build.
     pub(super) const fn new(
         program: &'a mut ProgramBuilder,
@@ -566,7 +566,7 @@ pub(super) struct HashProbeSetupEmitter<'a, 'plan> {
 }
 
 impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(super) const fn new(
         program: &'a mut ProgramBuilder,
         t_ctx: &'a mut TranslateCtx<'plan>,

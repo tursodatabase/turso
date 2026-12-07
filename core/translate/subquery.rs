@@ -719,7 +719,7 @@ fn finish_in_subquery_plan(
 
 /// Binds the names and the subqueries of `exprs`, which are in `clause` of a
 /// statement that is not a SELECT, and plans the subqueries.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn bind_and_plan_subqueries<'a>(
     program: &mut ProgramBuilder,
     planned: &mut Vec<NonFromClauseSubquery>,

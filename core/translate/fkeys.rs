@@ -632,7 +632,7 @@ pub fn emit_rowid_pk_change_check(
 }
 
 /// Handles parent-key updates backed by a UNIQUE index.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn emit_parent_index_key_change_checks(
     program: &mut ProgramBuilder,
     cursor_id: usize,
@@ -724,7 +724,7 @@ pub fn emit_parent_index_key_change_checks(
 }
 
 /// Emits the OLD-key probe and the NEW-key probe of each foreign key.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn emit_fk_parent_pk_change_counters(
     program: &mut ProgramBuilder,
     incoming: &[&ResolvedFkRef],
@@ -786,7 +786,7 @@ enum ParentProbePass {
 /// For RESTRICT on OLD pass: emits immediate HALT
 /// For NO ACTION on OLD pass: increments FK violation counter
 /// On NEW pass: decrements the FK violation counter
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_fk_parent_key_probe(
     program: &mut ProgramBuilder,
     fk_ref: &ResolvedFkRef,
@@ -953,7 +953,7 @@ fn build_parent_key(
 /// `sqlite3FkCheck` runs for the OLD row before it runs for the NEW row. A
 /// decrement in pass 1 can then never cancel a violation that pass 2 counts
 /// for the same row.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn emit_fk_child_update_counters(
     program: &mut ProgramBuilder,
     child_tbl: &BTreeTable,
@@ -1282,7 +1282,7 @@ pub(crate) fn fk_constraint_info(
 /// Raises a violation for each child row that references the parent key.
 /// For RESTRICT: emits immediate HALT
 /// Otherwise: increments FK violation counter (checked at statement/transaction end)
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_fk_delete_parent_existence_check_single(
     program: &mut ProgramBuilder,
     fk_ref: &ResolvedFkRef,
@@ -1365,7 +1365,7 @@ fn emit_fk_delete_parent_existence_check_single(
 /// Each child row that the action updates subtracts one from the counter; any
 /// child row that the action does not update (for example due to affinity
 /// mismatch or a BEFORE trigger calling RAISE(IGNORE)) leaves a violation.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn emit_fk_update_parent_actions(
     program: &mut ProgramBuilder,
     table_btree: &BTreeTable,
@@ -1958,7 +1958,7 @@ impl ForeignKeyActions<PreparedFkDeleteAction> {
 /// This is called after the UPDATE is performed but before AFTER triggers.
 /// `old_values_start` is the register where OLD column values are stored (loaded before Delete+Insert),
 /// in the order that `old_image_layout` gives.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn fire_fk_update_actions(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,

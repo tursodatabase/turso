@@ -334,7 +334,7 @@ pub fn translate_pragma(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn update_pragma(
     pragma: PragmaName,
     resolver: &Resolver,
@@ -853,7 +853,7 @@ fn update_pragma(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn query_pragma(
     pragma: PragmaName,
     resolver: &Resolver,

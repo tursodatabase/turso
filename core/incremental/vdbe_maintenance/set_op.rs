@@ -264,7 +264,7 @@ fn emit_split_view_rowid(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_deduplicating_set_op(
     program: &mut ProgramBuilder,
     node: MaintenanceNode,

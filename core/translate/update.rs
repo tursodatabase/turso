@@ -700,7 +700,7 @@ fn apply_update_policies(
 /// the target. It reads the FROM tables joined with the target, and it writes
 /// each row to a scratch table. Each SET value then reads its column of the
 /// scratch table.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn build_update_from_select(
     program: &mut ProgramBuilder,
     resolver: &Resolver,

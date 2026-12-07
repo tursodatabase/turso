@@ -54,7 +54,7 @@ fn emit_materialized_subquery_result_columns(
 pub struct OpenLoop;
 
 impl OpenLoop {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn emit(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx,
@@ -397,7 +397,7 @@ pub(super) struct TableReadCursors {
 /// The main loop and the unmatched-row pass of a RIGHT or FULL JOIN both use
 /// this, so the two reads of a table emit the same code. A hash join starts
 /// its reads in [HashProbeSetupEmitter] instead.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_table_read_start(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx,
@@ -825,7 +825,7 @@ pub(super) fn emit_right_join_key(
 ///
 /// The main loop and the unmatched-right read must use the argument order
 /// that `best_index` selected.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_virtual_table_scan_start(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,

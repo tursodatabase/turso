@@ -482,7 +482,7 @@ fn estimate_selectivity(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 /// Estimate selectivity for a single WHERE/ON constraint applied to `table_reference`.
 fn estimate_constraint_selectivity(
     schema: &Schema,
@@ -2280,7 +2280,7 @@ fn analyze_binary_term_index_info<'a>(
 /// Summarize a binary term that constrains `table_id` with a value that does
 /// not depend on another table of the query, such as `t.a = 5`. Return `None`
 /// for other terms, such as the join term `t.a = u.b`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn summarize_binary_term_for_index(
     expr: &ast::Expr,
     table_id: TableInternalId,
@@ -2346,7 +2346,7 @@ pub(crate) fn summarize_binary_term_for_index(
 /// This is a shared helper for both OR and AND multi-index analysis.
 /// Returns `Some(AnalyzedTerm)` if the expression is a usable indexed constraint,
 /// `None` otherwise.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn analyze_binary_term_for_index(
     expr: &ast::Expr,
     where_term_idx: usize,
@@ -2481,7 +2481,7 @@ fn term_comparison_affinity(
 }
 
 /// Find the best index for a single constraint.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn find_best_index_for_constraint(
     table_col_pos: Option<usize>,
     operator: ConstraintOperator,
