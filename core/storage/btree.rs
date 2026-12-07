@@ -14429,7 +14429,7 @@ mod tests {
         }
         let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, num_columns);
         let _c = cursor.move_to_root().unwrap();
-        for i in 0..iterations {
+        for (i, expected_text) in huge_texts.iter().enumerate().take(iterations) {
             run_until_done(|| cursor.next(), pager.deref()).unwrap();
             let has_next = cursor.has_record();
             if !has_next {
@@ -14446,7 +14446,10 @@ mod tests {
                         other => panic!("expected Text value, got {other:?}"),
                     }
                 });
-            assert_eq!(text, huge_texts[i], "overflow payload mismatch for row {i}");
+            assert_eq!(
+                &text, expected_text,
+                "overflow payload mismatch for row {i}"
+            );
         }
     }
 
@@ -17079,7 +17082,8 @@ mod tests {
                     let pk_regs = probe.to_pk_registers();
                     let pk_rec = probe.to_pk_record();
                     for seek_op in ALL_SEEK_OPS {
-                        let expected = model_seek_without_rowid(&model, &probe, seek_op);
+                        let expected = model_seek_map(&model, &probe, seek_op)
+                            .map(|(k, v)| (k.clone(), v.clone()));
 
                         let r1 = run_until_done(
                             || cursor.seek(SeekKey::IndexKey(pk_rec.as_record_ref()), seek_op),
@@ -17120,6 +17124,32 @@ mod tests {
         }
 
         pub(super) fn assert_db_integrity(pager: &Arc<Pager>, roots: &[i64]) {
+            let (errors, state, freelist_pages, db_size) = run_integrity_check_raw(pager, roots);
+            assert!(
+                errors.is_empty(),
+                "integrity_check reported errors: {errors:?}"
+            );
+            assert_eq!(
+                state.freelist_count.actual_count, freelist_pages,
+                "freelist count mismatch"
+            );
+            for page_no in 2..=db_size {
+                assert!(
+                    state.page_reference.contains_key(&(page_no as i64)),
+                    "page {page_no} of {db_size} was leaked (referenced by neither tree nor freelist)"
+                );
+            }
+        }
+
+        pub(super) fn run_integrity_check_raw(
+            pager: &Arc<Pager>,
+            roots: &[i64],
+        ) -> (
+            crate::alloc::Vec<IntegrityCheckError>,
+            IntegrityCheckState,
+            usize,
+            usize,
+        ) {
             let (db_size, freelist_pages, freelist_trunk) = pager
                 .io
                 .block(|| {
@@ -17157,21 +17187,15 @@ mod tests {
                 )
                 .unwrap();
             }
+            (errors, state, freelist_pages, db_size)
+        }
 
-            assert!(
-                errors.is_empty(),
-                "integrity_check reported errors: {errors:?}"
-            );
-            assert_eq!(
-                state.freelist_count.actual_count, freelist_pages,
-                "freelist count mismatch"
-            );
-            for page_no in 2..=db_size {
-                assert!(
-                    state.page_reference.contains_key(&(page_no as i64)),
-                    "page {page_no} of {db_size} was leaked (referenced by neither tree nor freelist)"
-                );
+        pub(super) fn load_page(pager: &Pager, page_id: i64) -> PageRef {
+            let (page, _) = pager.io.block(|| pager.read_page(page_id)).unwrap();
+            while page.is_locked() {
+                pager.io.step().unwrap();
             }
+            page
         }
 
         pub(super) fn read_db_and_freelist_counts(pager: &Pager) -> (u32, u32) {
@@ -17185,10 +17209,7 @@ mod tests {
             let mut depth = 1usize;
             let mut page_id = root_page;
             loop {
-                let (page, _) = pager.io.block(|| pager.read_page(page_id)).unwrap();
-                while page.is_locked() {
-                    pager.io.step().unwrap();
-                }
+                let page = load_page(pager, page_id);
                 let contents = page.get_contents();
                 if contents.is_leaf() {
                     return depth;
@@ -17255,7 +17276,7 @@ mod tests {
                 5 => max_local + 1,
                 6 => min_local + (usable - 4),
                 7 => (usable - 4) * 2 + 13,
-                _ => (rng.next_u32() as usize % (max_local.min(180).max(1))) + 1,
+                _ => (rng.next_u32() as usize % max_local.clamp(1, 180)) + 1,
             }
         }
 
@@ -17271,8 +17292,14 @@ mod tests {
             out
         }
 
+        pub(super) fn blob_value(bytes: &[u8]) -> Value {
+            let mut buf = crate::alloc::vec![];
+            buf.extend_from_slice(bytes);
+            Value::Blob(buf)
+        }
+
         pub(super) fn make_blob_record(bytes: &[u8]) -> ImmutableRecord {
-            let regs = [Register::Value(Value::Blob(bytes.to_vec().into()))];
+            let regs = [Register::Value(blob_value(bytes))];
             ImmutableRecord::from_registers(&regs, regs.len()).unwrap()
         }
 
@@ -17541,7 +17568,7 @@ mod tests {
                     }));
                 }
                 if prefix_len >= 3 {
-                    regs.push(Register::Value(Value::Blob(self.c2.clone().into())));
+                    regs.push(Register::Value(blob_value(&self.c2)));
                 }
                 if prefix_len >= 4 && has_rowid {
                     regs.push(Register::Value(Value::from_i64(self.rowid)));
@@ -17841,7 +17868,7 @@ mod tests {
                 let regs = [
                     Register::Value(Value::Text(Text::new(self.k0.clone()))),
                     Register::Value(Value::from_i64(self.k1)),
-                    Register::Value(Value::Blob(val.to_vec().into())),
+                    Register::Value(blob_value(val)),
                 ];
                 ImmutableRecord::from_registers(&regs, regs.len()).unwrap()
             }
@@ -17932,14 +17959,6 @@ mod tests {
             WithoutRowidPk { k0, k1 }
         }
 
-        fn model_seek_without_rowid(
-            model: &BTreeMap<WithoutRowidPk, Vec<u8>>,
-            probe: &WithoutRowidPk,
-            seek_op: SeekOp,
-        ) -> Option<(WithoutRowidPk, Vec<u8>)> {
-            model_seek_map(model, probe, seek_op).map(|(k, v)| (k.clone(), v.clone()))
-        }
-
         fn resolve_without_rowid_seek(
             cursor: &mut BTreeCursor,
             pager: &Pager,
@@ -17993,8 +18012,9 @@ mod tests {
         use test_log::test;
 
         use super::model_property_tests::{
-            assert_db_integrity, empty_btree_with_page_size, make_blob_record, make_pattern_bytes,
-            read_blob_col0, read_db_and_freelist_counts, tree_depth, with_record,
+            assert_db_integrity, blob_value, empty_btree_with_page_size, load_page,
+            make_blob_record, make_pattern_bytes, read_blob_col0, read_db_and_freelist_counts,
+            run_integrity_check_raw, tree_depth, with_record,
         };
         use super::*;
         use crate::storage::pager::CreateBTreeFlags;
@@ -18017,7 +18037,7 @@ mod tests {
             let row1_regs = [
                 Register::Value(Value::from_i64(99)),
                 Register::Value(Value::Text(Text::new("hello-local"))),
-                Register::Value(Value::Blob(expected_blob.clone().into())),
+                Register::Value(blob_value(&expected_blob)),
             ];
             let row1 = ImmutableRecord::from_registers(&row1_regs, row1_regs.len()).unwrap();
             insert_table_row(&mut writer, &pager, 1, &row1);
@@ -18029,7 +18049,7 @@ mod tests {
                 wide_regs.push(Register::Value(Value::from_i64(i % 2)));
             }
             let wide_blob = make_pattern_bytes(2, 2, 120);
-            wide_regs.push(Register::Value(Value::Blob(wide_blob.clone().into())));
+            wide_regs.push(Register::Value(blob_value(&wide_blob)));
             let row2 = ImmutableRecord::from_registers(&wide_regs, wide_regs.len()).unwrap();
             insert_table_row(&mut writer, &pager, 2, &row2);
 
@@ -18334,8 +18354,10 @@ mod tests {
             let mut model: BTreeMap<i64, Vec<u8>> = BTreeMap::new();
 
             // Capture the SQLite magic header prefix on page 1.
-            let header_magic = read_page_bytes(&pager, 1)[..16].to_vec();
-            assert_eq!(&header_magic, b"SQLite format 3\0");
+            assert_eq!(
+                &load_page(&pager, 1).get_contents().as_ptr()[..16],
+                b"SQLite format 3\0"
+            );
 
             // Insert 35 rows of ~100 B each on 512 B pages -> forces balance_root on page 1
             // and multiple sibling splits under page 1.
@@ -18345,7 +18367,10 @@ mod tests {
                 model.insert(rowid, bytes);
             }
             assert!(tree_depth(&pager, 1) >= 2);
-            assert_eq!(&read_page_bytes(&pager, 1)[..16], b"SQLite format 3\0");
+            assert_eq!(
+                &load_page(&pager, 1).get_contents().as_ptr()[..16],
+                b"SQLite format 3\0"
+            );
             assert_db_integrity(&pager, &[1]);
 
             // Delete rows down to 4 rows (~440 B total: fits on a 512 B child leaf,
@@ -18363,7 +18388,10 @@ mod tests {
                 model.remove(&rowid);
             }
             assert_eq!(run_until_done(|| cursor.count(), &pager).unwrap(), 4);
-            assert_eq!(&read_page_bytes(&pager, 1)[..16], b"SQLite format 3\0");
+            assert_eq!(
+                &load_page(&pager, 1).get_contents().as_ptr()[..16],
+                b"SQLite format 3\0"
+            );
             assert_db_integrity(&pager, &[1]);
 
             // Delete rows 2..=4 so the remaining 1 row (~105 B) leaves > 2/3 free space
@@ -18381,7 +18409,10 @@ mod tests {
                 model.remove(&rowid);
             }
             assert_eq!(tree_depth(&pager, 1), 1);
-            assert_eq!(&read_page_bytes(&pager, 1)[..16], b"SQLite format 3\0");
+            assert_eq!(
+                &load_page(&pager, 1).get_contents().as_ptr()[..16],
+                b"SQLite format 3\0"
+            );
             for (&rowid, expected) in &model {
                 assert_eq!(
                     run_until_done(
@@ -18416,7 +18447,7 @@ mod tests {
                 contents.write_u16_no_offset(ptr_off, p1);
                 contents.write_u16_no_offset(ptr_off + 2, p0);
 
-                let errs = run_raw_integrity_check(&pager, &[1, root_page]);
+                let errs = run_integrity_check_raw(&pager, &[1, root_page]).0;
                 assert!(
                     errs.iter()
                         .any(|e| matches!(e, IntegrityCheckError::CellRowidOutOfRange { .. })),
@@ -18436,7 +18467,7 @@ mod tests {
                 let contents = page.get_contents();
                 // Wrong fragmented byte count -> UnexpectedFragmentation.
                 contents.write_fragmented_bytes_count(5);
-                let errs = run_raw_integrity_check(&pager, &[1, root_page]);
+                let errs = run_integrity_check_raw(&pager, &[1, root_page]).0;
                 assert!(
                     errs.iter()
                         .any(|e| matches!(e, IntegrityCheckError::UnexpectedFragmentation { .. })),
@@ -18448,7 +18479,7 @@ mod tests {
                 let ptr_off = contents.cell_pointer_array_offset();
                 let p0 = contents.read_u16_no_offset(ptr_off);
                 contents.write_u16_no_offset(ptr_off + 2, p0);
-                let errs = run_raw_integrity_check(&pager, &[1, root_page]);
+                let errs = run_integrity_check_raw(&pager, &[1, root_page]).0;
                 assert!(
                     errs.iter()
                         .any(|e| matches!(e, IntegrityCheckError::CellOverlap { .. })),
@@ -18475,7 +18506,7 @@ mod tests {
                 contents.write_freeblock(fb1, 8, Some(fb2));
                 contents.write_freeblock(fb2, 8, None);
 
-                let errs = run_raw_integrity_check(&pager, &[1, root_page]);
+                let errs = run_integrity_check_raw(&pager, &[1, root_page]).0;
                 assert!(
                     errs.iter()
                         .any(|e| matches!(e, IntegrityCheckError::FreeBlockOutOfOrder { .. })),
@@ -18498,7 +18529,7 @@ mod tests {
                 let orig_right = root_contents.rightmost_pointer().unwrap().unwrap();
                 // Duplicate child reference: point rightmost to left0.
                 root_contents.write_rightmost_ptr(left0);
-                let errs = run_raw_integrity_check(&pager, &[1, root_page]);
+                let errs = run_integrity_check_raw(&pager, &[1, root_page]).0;
                 assert!(
                     errs.iter().any(|e| matches!(
                         e,
@@ -18524,7 +18555,7 @@ mod tests {
                 let left_page = load_page(&pager, left0 as i64);
                 btree_init_page(&left_page, PageType::TableInterior, 0, pager.usable_space());
                 left_page.get_contents().write_rightmost_ptr(extra_id);
-                let errs = run_raw_integrity_check(&pager, &[1, root_page]);
+                let errs = run_integrity_check_raw(&pager, &[1, root_page]).0;
                 assert!(
                     errs.iter()
                         .any(|e| matches!(e, IntegrityCheckError::LeafDepthMismatch { .. })),
@@ -18552,7 +18583,7 @@ mod tests {
 
                 // Truncate chain early -> got < expected.
                 ov1.get_contents().write_u32_no_offset(0, 0);
-                let errs = run_raw_integrity_check(&pager, &[1, root_page]);
+                let errs = run_integrity_check_raw(&pager, &[1, root_page]).0;
                 assert!(
                     errs.iter().any(|e| matches!(
                         e,
@@ -18577,7 +18608,7 @@ mod tests {
                     }
                     tail_id = next;
                 }
-                let errs = run_raw_integrity_check(&pager, &[1, root_page]);
+                let errs = run_integrity_check_raw(&pager, &[1, root_page]).0;
                 assert!(
                     errs.iter().any(|e| matches!(
                         e,
@@ -18610,7 +18641,7 @@ mod tests {
                 // Out-of-range leaf pointer -> FreelistPointerOutOfRange.
                 let orig_leaf = trunk.get_contents().read_u32_no_offset(8);
                 trunk.get_contents().write_u32_no_offset(8, db_size + 50);
-                let errs = run_raw_integrity_check(&pager, &[1, root_page]);
+                let errs = run_integrity_check_raw(&pager, &[1, root_page]).0;
                 assert!(
                     errs.iter().any(|e| matches!(
                         e,
@@ -18622,7 +18653,7 @@ mod tests {
                 // Impossibly large leaf count on trunk -> FreelistTrunkCorrupt.
                 trunk.get_contents().write_u32_no_offset(8, orig_leaf);
                 trunk.get_contents().write_u32_no_offset(4, 9999);
-                let errs = run_raw_integrity_check(&pager, &[1, root_page]);
+                let errs = run_integrity_check_raw(&pager, &[1, root_page]).0;
                 assert!(
                     errs.iter()
                         .any(|e| matches!(e, IntegrityCheckError::FreelistTrunkCorrupt { .. })),
@@ -18871,62 +18902,6 @@ mod tests {
                 pager,
             )
             .unwrap();
-        }
-
-        fn load_page(pager: &Pager, page_id: i64) -> PageRef {
-            let (page, _) = pager.io.block(|| pager.read_page(page_id)).unwrap();
-            while page.is_locked() {
-                pager.io.step().unwrap();
-            }
-            page
-        }
-
-        fn read_page_bytes(pager: &Pager, page_id: i64) -> Vec<u8> {
-            load_page(pager, page_id).get_contents().as_ptr().to_vec()
-        }
-
-        fn run_raw_integrity_check(
-            pager: &Arc<Pager>,
-            roots: &[i64],
-        ) -> crate::alloc::Vec<IntegrityCheckError> {
-            let (db_size, freelist_pages, freelist_trunk) = pager
-                .io
-                .block(|| {
-                    pager.with_header(|h| {
-                        (
-                            h.database_size.get() as usize,
-                            h.freelist_pages.get() as usize,
-                            h.freelist_trunk_page.get() as i64,
-                        )
-                    })
-                })
-                .unwrap();
-            let mut state = IntegrityCheckState::new(db_size);
-            let mut errors = crate::alloc::vec![];
-
-            if freelist_trunk > 0 {
-                state.set_expected_freelist_count(freelist_pages);
-                state
-                    .start(freelist_trunk, PageCategory::FreeListTrunk, &mut errors)
-                    .unwrap();
-                run_until_done(
-                    || integrity_check(&mut state, &mut errors, pager, None),
-                    pager,
-                )
-                .unwrap();
-            }
-
-            for &root in roots {
-                state
-                    .start(root, PageCategory::Normal, &mut errors)
-                    .unwrap();
-                run_until_done(
-                    || integrity_check(&mut state, &mut errors, pager, None),
-                    pager,
-                )
-                .unwrap();
-            }
-            errors
         }
     }
 }
