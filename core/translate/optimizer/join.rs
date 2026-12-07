@@ -9,7 +9,7 @@ use std::cell::Cell;
 use crate::ast::{Operator, SubqueryType, TableInternalId};
 
 use super::{
-    access_method::{add_where_cost, find_best_access_method_for_join_order, AccessMethod},
+    access_method::{add_where_cost, AccessMethod, AccessMethodSearch},
     constraints::{usable_constraints_for_lhs_mask, TableConstraints},
     cost_params::CostModelParams,
     multi_index::MultiIndexTableWork,
@@ -620,18 +620,18 @@ fn join_lhs_and_rhs(
         join_order.last().unwrap().table_id,
         rhs_table_reference.internal_id
     );
-    let Some(mut best_access_method) = find_best_access_method_for_join_order(
-        rhs_table_reference,
+    let search = AccessMethodSearch {
+        planning_context,
+        rhs_table: rhs_table_reference,
         rhs_constraints,
         lhs_mask,
         join_order,
-        planning_context,
         ready_where,
         input_cardinality,
-        rhs_table_rows,
-        Some(&multi_index_work[rhs_table_number]),
-    )?
-    else {
+        table_rows: rhs_table_rows,
+        multi_index_work: Some(&multi_index_work[rhs_table_number]),
+    };
+    let Some(mut best_access_method) = search.find_best_access_method()? else {
         return Ok(None);
     };
 

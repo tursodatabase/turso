@@ -8,8 +8,6 @@ use crate::ast::{self, SortOrder, TableInternalId};
 use turso_ext::{ConstraintInfo, ConstraintUsage, ResultCode};
 
 use crate::alloc::{TryClone, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
-use crate::schema::Schema;
-use crate::stats::AnalyzeStats;
 use crate::translate::collate::comparison_collation;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{
@@ -49,12 +47,11 @@ use super::{
         estimate_sort_cpu_cost, AnalyzeCtx, Cost, IndexInfo, TableRows,
     },
     join::JoinPlanningContext,
-    multi_index::{MultiIndexBranchParams, MultiIndexSearch, MultiIndexTableWork},
+    multi_index::{MultiIndexBranchParams, MultiIndexTableWork},
     order::{
         btree_access_order_consumed, subquery_intrinsic_order_consumed, ColumnTarget,
         EliminatesSortBy, OrderTarget, OrderTargetPurpose,
     },
-    AvailableIndexes,
 };
 use crate::translate::planner::TableMask;
 
@@ -240,959 +237,910 @@ fn unique_key_order_needs_no_lookup(
     )
 }
 
-#[expect(clippy::too_many_arguments)]
-/// Choose the best ordinary btree lookup candidate for one table under the
-/// current join-order prefix.
-///
-/// The function writes the best candidate into `best_choice` and does not read
-/// the value that it held. A returned candidate is large, and the compiler copies
-/// it several times on its way to the caller. The join order search calls this
-/// function for each table that it tries.
-///
-/// This returns `false` if every forced candidate is unsafe for unmatched-right-row output.
-pub(super) fn choose_best_btree_candidate(
-    rhs_table: &JoinedTable,
-    rhs_constraints: &TableConstraints,
-    lhs_mask: &TableMask,
-    rhs_table_idx: usize,
-    maybe_order_target: Option<&OrderTarget>,
-    schema: &Schema,
-    available_indexes: &AvailableIndexes,
-    analyze_stats: &AnalyzeStats,
-    input_cardinality: f64,
-    table_rows: TableRows,
-    params: &CostModelParams,
-    resolver: &Resolver,
-    best_choice: &mut ChosenBtreeCandidate,
-) -> Result<bool> {
-    let keeps_right_rows = rhs_table
-        .join_info
-        .as_ref()
-        .is_some_and(JoinInfo::keeps_right_rows);
-    // Seed the baseline with a table scan only if a rowid candidate exists
-    // (i.e. no INDEXED BY has removed it). Otherwise start at infinite cost
-    // so the forced index candidate always wins.
-    let has_rowid_candidate = rhs_constraints.candidates.iter().any(|c| c.index.is_none());
-    let mut has_valid_candidate = false;
-    let mut best_cost = if has_rowid_candidate {
-        estimate_cost_for_scan_or_seek(
-            None,
-            &[],
-            &[],
-            input_cardinality,
-            table_rows.rows,
-            false,
-            params,
-            None,
-        )
-    } else {
-        Cost(f64::MAX)
-    };
-    *best_choice = ChosenBtreeCandidate {
-        cost: best_cost,
-        ..ChosenBtreeCandidate::table_scan(table_rows.rows)
-    };
-    // The residual selectivity of the best candidate. Only a tie of costs
-    // reads it, so it is computed when a later candidate has the same cost,
-    // and not when a candidate becomes the best one. `None` means that it is
-    // not computed yet.
-    let mut best_adjusted_output = Some(f64::MAX);
-    let mut best_is_ordered = false;
-
-    // Build a mask for the rhs table itself.
-    let mut rhs_table_mask = TableMask::default();
-    rhs_table_mask.set(rhs_table_idx)?;
-
-    // One buffer holds the refs of each candidate in turn. The best candidate
-    // takes the refs out of it.
-    let mut usable_constraint_refs = SmallVec::new();
-    // Estimate cost for each candidate index (including the rowid index) and
-    // keep the best candidate.
-    for candidate in rhs_constraints.candidates.iter() {
-        usable_constraint_refs.clear();
-        fill_usable_constraints_for_lhs_mask(
-            &rhs_constraints.constraints,
-            &candidate.refs,
-            lhs_mask,
-            rhs_table_idx,
-            &mut usable_constraint_refs,
-        );
-        // The unmatched-row pass reads expressions from the table cursor after
-        // a full index scan ends. An expression-index cursor cannot supply
-        // values to that pass. A constrained seek remains safe because the
-        // expression is calculated from the matching table row.
-        if keeps_right_rows
-            && usable_constraint_refs.is_empty()
-            && candidate
-                .index
-                .as_ref()
-                .is_some_and(|index| index.is_expression_index())
-        {
-            continue;
-        }
-        has_valid_candidate = true;
-
-        let index_info = match candidate.index.as_ref() {
-            Some(index) => Some(IndexInfo {
-                unique: index.unique,
-                covering: rhs_table.index_is_covering(index),
-                column_count: index.columns.len(),
-                rows_per_leaf_page: rows_per_leaf_page_for_index(
-                    index.columns.len(),
-                    rhs_table,
-                    params.rows_per_table_page,
-                ),
-            }),
-            None if usable_constraint_refs.is_empty() => None,
-            None => Some(IndexInfo {
-                unique: true,
-                covering: true,
-                column_count: 1,
-                rows_per_leaf_page: params.rows_per_table_page,
-            }),
-        };
-
-        let (iter_dir, is_index_ordered, order_satisfiability_bonus) =
-            if let Some(order_target) = maybe_order_target {
-                // Reuse the same index-vs-order matching logic as final plan
-                // validation. Candidate scoring only needs to know whether
-                // this specific access path can emit rows ordered after its seek
-                // key.
-                let consumption = |iter_dir| {
-                    btree_access_order_consumed(
-                        rhs_table,
-                        iter_dir,
-                        candidate.index.as_deref(),
-                        &usable_constraint_refs,
-                        &rhs_constraints.constraints,
-                        order_target,
-                        0,
-                        resolver,
-                    )
-                };
-                let forwards = consumption(IterationDirection::Forwards);
-                let backwards = consumption(IterationDirection::Backwards);
-                let all_same_direction =
-                    forwards.satisfies(order_target, rhs_table.internal_id, || {
-                        unique_key_order_needs_no_lookup(
-                            rhs_table,
-                            candidate.index.as_deref(),
-                            order_target,
-                            forwards.consumed,
-                        )
-                    });
-                let all_opposite_direction =
-                    backwards.satisfies(order_target, rhs_table.internal_id, || {
-                        unique_key_order_needs_no_lookup(
-                            rhs_table,
-                            candidate.index.as_deref(),
-                            order_target,
-                            backwards.consumed,
-                        )
-                    });
-
-                let satisfies_order = all_same_direction || all_opposite_direction;
-                if satisfies_order {
-                    let sort_cost_saved = table_rows.sort_cpu_cost;
-                    (
-                        if all_same_direction {
-                            IterationDirection::Forwards
-                        } else {
-                            IterationDirection::Backwards
-                        },
-                        true,
-                        sort_cost_saved,
-                    )
-                } else {
-                    (IterationDirection::Forwards, false, Cost(0.0))
-                }
-            } else {
-                (IterationDirection::Forwards, false, Cost(0.0))
-            };
-
-        if index_info.is_none() && !is_index_ordered {
-            continue;
-        }
-
-        let analyze_ctx = AnalyzeCtx {
-            rhs_table,
-            index: candidate.index.as_ref(),
-            stats: analyze_stats,
-        };
-        // For partial indexes, the index physically contains only the rows whose
-        // values pass the index's WHERE clause. Discount the row count estimate
-        // accordingly so the cost model recognizes the partial index as cheaper
-        // than a full table scan.
-        let (candidate_base_row_count, tree_depth) = match candidate
-            .index
-            .as_ref()
-            .filter(|index| index.where_clause.is_some())
-        {
-            Some(index) => {
-                let selectivity = super::constraints::estimate_partial_index_where_selectivity(
-                    index,
-                    rhs_table,
-                    schema,
-                    available_indexes,
-                    params,
-                )
-                .clamp(1e-6, 1.0);
-                let rows =
-                    RowCountEstimate::AnalyzeStats((*table_rows.rows * selectivity).max(1.0));
-                (
-                    rows,
-                    estimate_btree_depth(*rows, params.rows_per_table_page),
-                )
-            }
-            None => (table_rows.rows, table_rows.btree_depth),
-        };
-        let cost = match index_info {
-            Some(index_info) => estimate_seek_cost(
-                index_info,
-                &rhs_constraints.constraints,
-                &usable_constraint_refs,
-                input_cardinality,
-                candidate_base_row_count,
-                tree_depth,
-                is_index_ordered,
-                params,
-                Some(&analyze_ctx),
-            ),
-            None => estimate_cost_for_scan_or_seek(
-                None,
-                &rhs_constraints.constraints,
-                &usable_constraint_refs,
-                input_cardinality,
-                candidate_base_row_count,
-                is_index_ordered,
-                params,
-                Some(&analyze_ctx),
-            ),
-        };
-
-        // Only apply the order bonus when this candidate satisfies order but
-        // the current best does not. When both satisfy order, switching saves
-        // no additional sort cost.
-        let effective_bonus = if is_index_ordered && !best_is_ordered {
-            order_satisfiability_bonus
-        } else {
-            Cost(0.0)
-        };
-        let adjusted_best = best_cost + effective_bonus;
-        let is_cheaper = cost < adjusted_best;
-        let costs_equal = (cost.0 - adjusted_best.0).abs() < 1e-9;
-        // The adjusted output only breaks a tie of costs. Most candidates cost
-        // more than the best one, and they do not need it.
-        if !is_cheaper && !costs_equal {
-            continue;
-        }
-        best_adjusted_output = if is_cheaper {
-            None
-        } else {
-            // Adjusted output: lower means the loop delivers fewer rows downstream.
-            let adjusted_output =
-                residual_selectivity(rhs_constraints, &usable_constraint_refs, &rhs_table_mask)?;
-            let best_output = match best_adjusted_output {
-                Some(best_output) => best_output,
-                None => residual_selectivity(
-                    rhs_constraints,
-                    &best_choice.constraint_refs,
-                    &rhs_table_mask,
-                )?,
-            };
-            if adjusted_output < best_output - 1e-12 {
-                Some(adjusted_output)
-            } else {
-                best_adjusted_output = Some(best_output);
-                continue;
-            }
-        };
-        best_cost = cost;
-        best_is_ordered = is_index_ordered;
-        *best_choice = ChosenBtreeCandidate {
-            iter_dir,
-            index: candidate.index.clone(),
-            constraint_refs: std::mem::take(&mut usable_constraint_refs),
-            base_row_count: candidate_base_row_count,
-            cost,
-        };
-    }
-
-    // `best_choice` starts as a table scan even when INDEXED BY removed that choice.
-    // Do not use that placeholder if all forced candidates were rejected.
-    Ok(has_valid_candidate)
+/// The inputs of the search for the best access method of one table at one
+/// place in a join order.
+pub(crate) struct AccessMethodSearch<'a, 'p> {
+    pub planning_context: &'a JoinPlanningContext<'p>,
+    /// The table to read. It is the last table of `join_order`.
+    pub rhs_table: &'a JoinedTable,
+    /// The constraints of `rhs_table`. They give positions in the WHERE terms
+    /// of `planning_context`.
+    pub rhs_constraints: &'a TableConstraints,
+    /// The tables joined before `rhs_table`.
+    pub lhs_mask: &'a TableMask,
+    /// The join order up to `rhs_table`.
+    pub join_order: &'a [JoinOrderMember],
+    /// The WHERE terms that can run after `rhs_table` and not before it, each
+    /// with its number of steps.
+    pub ready_where: &'a [(usize, usize)],
+    /// The number of rows that the tables of `lhs_mask` give.
+    pub input_cardinality: f64,
+    pub table_rows: TableRows,
+    /// The parts of the multi-index planning that the join order search keeps
+    /// for `rhs_table`, or `None` to do them again.
+    pub multi_index_work: Option<&'a MultiIndexTableWork<'p>>,
 }
 
-#[expect(clippy::too_many_arguments)]
-/// Evaluate whether an `IN (...)` predicate should replace the ordinary btree
-/// access path with repeated equality seeks.
-///
-/// This is intentionally separate from `choose_best_btree_candidate()`: the
-/// generic btree chooser reasons about a single continuous scan/seek over one
-/// candidate, while `InSeek` emits a two-level loop that materializes the RHS
-/// into an ephemeral cursor and performs one equality seek per RHS value.
-/// Because of that execution shape, only rowid or the first column of an index
-/// can drive `InSeek`, and the comparison collation must match the chosen
-/// index's first-key collation.
-pub(super) fn choose_best_in_seek_candidate(
-    rhs_table: &JoinedTable,
-    rhs_constraints: &TableConstraints,
-    lhs_mask: &TableMask,
-    where_clause: &[WhereTerm],
-    table_references: &TableReferences,
-    input_cardinality: f64,
-    table_rows: TableRows,
-    params: &CostModelParams,
-    best_cost: Cost,
-    read_mode: BranchReadMode,
-) -> Result<Option<ChosenInSeekCandidate>> {
-    let Table::BTree(btree) = &rhs_table.table else {
-        return Err(LimboError::InternalError(
-            "consider_in_seek_access_method called on non-BTree table".into(),
-        ));
-    };
-    if !has_in_seek_constraint(rhs_constraints) {
-        return Ok(None);
-    }
-
-    let base = *table_rows.rows;
-    let tree_depth = table_rows.btree_depth;
-    let mut best_in_seek = None;
-    let mut best_in_seek_cost = best_cost;
-    let may_null_extend = table_references.outer_join_may_null_extend(rhs_table.internal_id);
-
-    for candidate in rhs_constraints.candidates.iter() {
-        let first_col_pos = candidate
-            .index
-            .as_ref()
-            .and_then(|idx| idx.columns.first().map(|c| c.pos_in_table));
-
-        let rowid_only = matches!(read_mode, BranchReadMode::RowIdOnly);
-        // Most candidates have no IN constraint on their first column, so the
-        // index info is made only for the first constraint that can drive
-        // the seek of the candidate.
-        let mut index_info = None;
-        let make_index_info = || match candidate.index.as_ref() {
-            Some(index) => IndexInfo {
-                unique: index.unique,
-                covering: rowid_only || rhs_table.index_is_covering(index),
-                column_count: index.columns.len(),
-                rows_per_leaf_page: rows_per_leaf_page_for_index(
-                    index.columns.len(),
-                    rhs_table,
-                    params.rows_per_table_page,
-                ),
-            },
-            None => IndexInfo {
-                unique: true,
-                covering: false,
-                column_count: 1,
-                rows_per_leaf_page: params.rows_per_table_page,
-            },
-        };
-
-        for constraint in &rhs_constraints.constraints {
-            let ConstraintOperator::In {
-                not,
-                estimated_values,
-            } = constraint.operator
-            else {
-                continue;
-            };
-            if not
-                || !constraint.outer_join_compatible
-                || !lhs_mask.contains_all_set_bits_of(&constraint.lhs_mask)
-            {
-                continue;
-            }
-
-            // If an outer join can null-extend this table, a WHERE-clause IN
-            // term must stay a plain filter so it also runs on the
-            // null-extended rows; driving the seek from it would skip them
-            // (#8753). ON-clause terms only define what a match is, so they
-            // can still drive the seek.
-            let term = &where_clause[constraint.where_clause_pos.0];
-            if may_null_extend
-                && term.origin.join_origin() != Some(JoinOrigin::Outer(rhs_table.internal_id))
-            {
-                continue;
-            }
-
-            let matches = if candidate.index.is_none() {
-                constraint.is_rowid
-            } else {
-                !constraint.is_rowid
-                    && constraint.table_col_pos.is_some()
-                    && constraint.table_col_pos == first_col_pos
-            };
-            if !matches {
-                continue;
-            }
-
-            // The seek compares with the index's collation, and `open_loop`
-            // removes duplicate IN values with it, so it must be the
-            // collation the IN compares with.
-            if let (Some(index), Some(col_pos)) = (&candidate.index, constraint.table_col_pos) {
-                if !constraint.index_column_can_serve(&index.columns[0]) {
-                    continue;
-                }
-                let constrained_column = &rhs_table.table.columns()[col_pos];
-                let idx_aff = constrained_column.comparison_affinity();
-                if !constraint.satisfies_index_affinity(idx_aff) {
-                    continue;
-                }
-            }
-
-            let index_info = *index_info.get_or_insert_with(make_index_info);
-            let rows_per_seek = if (index_info.unique && index_info.column_count == 1)
-                || candidate.index.is_none()
-            {
-                1.0
-            } else {
-                (base * params.sel_eq_indexed).sqrt().max(1.0)
-            };
-            let in_cost = estimate_index_cost(
-                base,
-                tree_depth,
-                index_info,
-                estimated_values * input_cardinality,
-                rows_per_seek,
-                params,
-            );
-            if in_cost >= best_in_seek_cost {
-                continue;
-            }
-
-            let lhs_affinity = if let Some(col_pos) = constraint.table_col_pos {
-                btree.columns()[col_pos].comparison_affinity()
-            } else {
-                Affinity::Integer
-            };
-            let affinity = do_comparison_affinity(lhs_affinity, Affinity::None);
-            best_in_seek_cost = in_cost;
-            best_in_seek = Some(ChosenInSeekCandidate {
-                index: candidate.index.clone(),
-                affinity,
-                constraint_idx: constraint.where_clause_pos.0,
-                cost: in_cost,
-                estimated_rows_per_outer_row: (constraint.selectivity * base).max(1.0),
-            });
-        }
-    }
-
-    Ok(best_in_seek)
-}
-
-#[expect(clippy::too_many_arguments)]
-fn consider_in_seek_access_method(
-    rhs_table: &JoinedTable,
-    rhs_constraints: &TableConstraints,
-    lhs_mask: &TableMask,
-    where_clause: &[WhereTerm],
-    table_references: &TableReferences,
-    input_cardinality: f64,
-    table_rows: TableRows,
-    params: &CostModelParams,
-    best_cost: Cost,
-) -> Result<Option<AccessMethod>> {
-    choose_best_in_seek_candidate(
-        rhs_table,
-        rhs_constraints,
-        lhs_mask,
-        where_clause,
-        table_references,
-        input_cardinality,
-        table_rows,
-        params,
-        best_cost,
-        BranchReadMode::FullRow,
-    )?
-    .map(|chosen| -> Result<AccessMethod> {
-        Ok(AccessMethod {
-            cost: chosen.cost,
-            estimated_rows_per_outer_row: chosen.estimated_rows_per_outer_row,
-            consumed_where_terms: iter::once(chosen.constraint_idx).try_collect()?,
-            params: AccessMethodParams::InSeek {
-                index: chosen.index,
-                affinity: chosen.affinity,
-                where_term_idx: chosen.constraint_idx,
-            },
-        })
-    })
-    .transpose()
-}
-
-/// Return the best [AccessMethod] for a given join order.
-#[expect(clippy::too_many_arguments)]
-pub fn find_best_access_method_for_join_order<'a>(
-    rhs_table: &JoinedTable,
-    rhs_constraints: &TableConstraints,
-    lhs_mask: &TableMask,
-    join_order: &[JoinOrderMember],
-    planning_context: &JoinPlanningContext<'a>,
-    ready_where: &[(usize, usize)],
-    input_cardinality: f64,
-    table_rows: TableRows,
-    multi_index_work: Option<&MultiIndexTableWork<'a>>,
-) -> Result<Option<AccessMethod>> {
-    let JoinPlanningContext {
-        where_clause,
-        available_indexes,
-        table_references,
-        subqueries,
-        schema,
-        analyze_stats,
-        params,
-        ..
-    } = *planning_context;
-    let base_row_count = table_rows.rows;
-    match &rhs_table.table {
-        Table::BTree(_) => find_best_access_method_for_btree(
-            rhs_table,
-            rhs_constraints,
-            lhs_mask,
-            join_order,
-            planning_context.maybe_order_target,
-            planning_context.allow_automatic_index,
-            where_clause,
-            ready_where,
-            available_indexes,
-            table_references,
-            subqueries,
-            schema,
-            analyze_stats,
-            input_cardinality,
-            table_rows,
-            params,
-            planning_context.resolver,
-            multi_index_work,
-        ),
-        Table::Virtual(vtab) => find_best_access_method_for_vtab(
-            rhs_table,
-            vtab,
-            &rhs_constraints.constraints,
-            where_clause,
-            lhs_mask,
-            join_order,
-            input_cardinality,
-            base_row_count,
-            params,
-        ),
-        Table::FromClauseSubquery(subquery) => find_best_access_method_for_subquery(
-            rhs_table,
-            subquery,
-            rhs_constraints,
-            join_order,
+impl AccessMethodSearch<'_, '_> {
+    /// Choose the best ordinary btree lookup candidate for one table under the
+    /// current join-order prefix.
+    ///
+    /// A branch of a multi-index scan passes its own constraints, no order target
+    /// and one input row.
+    ///
+    /// The function writes the best candidate into `best_choice` and does not read
+    /// the value that it held. A returned candidate is large, and the compiler copies
+    /// it several times on its way to the caller. The join order search calls this
+    /// function for each table that it tries.
+    ///
+    /// This returns `false` if every forced candidate is unsafe for unmatched-right-row output.
+    pub(super) fn choose_best_btree_candidate(
+        &self,
+        rhs_constraints: &TableConstraints,
+        rhs_table_idx: usize,
+        maybe_order_target: Option<&OrderTarget>,
+        input_cardinality: f64,
+        best_choice: &mut ChosenBtreeCandidate,
+    ) -> Result<bool> {
+        let Self {
             planning_context,
-            ready_where,
-            input_cardinality,
-            base_row_count,
-            params,
-        ),
-        Table::RecursiveCteInput(_) => Ok(Some(AccessMethod {
-            cost: estimate_cost_for_scan_or_seek(
-                None,
-                &[],
-                &[],
-                input_cardinality,
-                RowCountEstimate::HardcodedFallback(1.0),
-                false,
-                params,
-                None,
-            ),
-            estimated_rows_per_outer_row: 1.0,
-            consumed_where_terms: Default::default(),
-            params: AccessMethodParams::RecursiveCteInput,
-        })),
-    }
-}
-
-#[expect(clippy::too_many_arguments)]
-/// Return the best B-tree access method, or `None` if `INDEXED BY` leaves no valid method.
-fn find_best_access_method_for_btree<'a>(
-    rhs_table: &JoinedTable,
-    rhs_constraints: &TableConstraints,
-    lhs_mask: &TableMask,
-    join_order: &[JoinOrderMember],
-    maybe_order_target: Option<&OrderTarget>,
-    allow_automatic_index: bool,
-    where_clause: &'a [WhereTerm],
-    ready_where: &[(usize, usize)],
-    available_indexes: &AvailableIndexes,
-    table_references: &TableReferences,
-    subqueries: &[NonFromClauseSubquery],
-    schema: &Schema,
-    analyze_stats: &AnalyzeStats,
-    input_cardinality: f64,
-    table_rows: TableRows,
-    params: &CostModelParams,
-    resolver: &Resolver,
-    multi_index_work: Option<&MultiIndexTableWork<'a>>,
-) -> Result<Option<AccessMethod>> {
-    let base_row_count = table_rows.rows;
-    let rhs_table_idx = join_order.last().unwrap().original_idx;
-    let mut best = ChosenBtreeCandidate::table_scan(base_row_count);
-    if !choose_best_btree_candidate(
-        rhs_table,
-        rhs_constraints,
-        lhs_mask,
-        rhs_table_idx,
-        maybe_order_target,
-        schema,
-        available_indexes,
-        analyze_stats,
-        input_cardinality,
-        table_rows,
-        params,
-        resolver,
-        &mut best,
-    )? {
-        return Ok(None);
-    }
-
-    let access_base_row_count = best.base_row_count;
-    let estimated_rows_per_outer_row = if best.constraint_refs.is_empty() {
-        *access_base_row_count
-    } else {
-        let index_info = match best.index.as_ref() {
-            Some(index) => IndexInfo {
-                unique: index.unique,
-                covering: rhs_table.index_is_covering(index),
-                column_count: index.columns.len(),
-                rows_per_leaf_page: rows_per_leaf_page_for_index(
-                    index.columns.len(),
-                    rhs_table,
-                    params.rows_per_table_page,
-                ),
-            },
-            None => IndexInfo {
-                unique: true,
-                covering: true,
-                column_count: 1,
-                rows_per_leaf_page: params.rows_per_table_page,
-            },
-        };
-        let analyze_ctx = AnalyzeCtx {
             rhs_table,
-            index: best.index.as_ref(),
-            stats: analyze_stats,
-        };
-        estimate_rows_per_seek(
-            index_info,
-            &rhs_constraints.constraints,
-            &best.constraint_refs,
-            access_base_row_count,
-            Some(&analyze_ctx),
-        )
-    };
-    let mut consumed_where_terms = consumed_where_terms_from_constraint_refs(
-        &rhs_constraints.constraints,
-        &best.constraint_refs,
-    )?;
-    if let Some(index) = partial_index(best.index.as_ref()) {
-        consume_partial_index_predicate_terms(
-            &mut consumed_where_terms,
-            index,
-            rhs_table,
-            where_clause,
-        )?;
-    }
-    let mut best_access_method = AccessMethod {
-        cost: best.cost,
-        estimated_rows_per_outer_row,
-        consumed_where_terms,
-        params: AccessMethodParams::BTreeTable {
-            iter_dir: best.iter_dir,
-            index: best.index,
-            build_index: false,
-            // For refs that the `SmallVec` keeps inline, `into_vec` moves the
-            // `SmallVec` into an iterator and collects the refs one at a time
-            // into a `Vec` with space for four. A copy of the slice allocates
-            // only space for the refs. Spilled refs already have a heap
-            // buffer, which `into_vec` keeps.
-            constraint_refs: if best.constraint_refs.spilled() {
-                best.constraint_refs.into_vec()
-            } else {
-                best.constraint_refs.to_vec()
-            },
-        },
-    };
-    let mut best_cost_with_filters =
-        cost_with_where_work(&best_access_method, ready_where, input_cardinality, params);
-
-    let keeps_right_rows = rhs_table
-        .join_info
-        .as_ref()
-        .is_some_and(JoinInfo::keeps_right_rows);
-    let uses_full_table_scan = matches!(
-        &best_access_method.params,
-        AccessMethodParams::BTreeTable {
-            index: None,
-            build_index: false,
-            constraint_refs,
-            ..
-        } if constraint_refs.is_empty()
-    );
-    // SQLite does not build this temporary index for the right table of a RIGHT or FULL JOIN.
-    // The unmatched-row pass must scan the preserved source after the main loop.
-    if rhs_table.indexed.is_none()
-        && uses_full_table_scan
-        && !lhs_mask.is_empty()
-        && !keeps_right_rows
-        && allow_automatic_index
-    {
-        let constraint_refs = usable_constraints_for_lhs_mask(
-            &rhs_constraints.constraints,
-            &rhs_constraints.temporary_index_terms,
             lhs_mask,
-            rhs_table_idx,
-        );
-        if !constraint_refs.is_empty() {
-            let column_count = rhs_table
-                .columns()
-                .iter()
-                .enumerate()
-                .filter(|(column_idx, _)| rhs_table.column_is_used(*column_idx))
-                .count();
-            let index_info = IndexInfo {
-                unique: false,
-                column_count,
-                covering: true,
-                rows_per_leaf_page: rows_per_leaf_page_for_index(
-                    column_count,
-                    rhs_table,
-                    params.rows_per_table_page,
-                ),
-            };
-            let rows_per_seek = estimate_rows_per_seek(
-                index_info,
-                &rhs_constraints.constraints,
-                &constraint_refs,
-                base_row_count,
-                None,
-            );
-            let scan_cost = estimate_cost_for_scan_or_seek(
-                None,
-                &[],
-                &[],
-                1.0,
-                base_row_count,
-                false,
-                params,
-                None,
-            );
-            let build_cost = estimate_ephemeral_index_build_cost(*base_row_count, params);
-            let seek_cost = Cost(
-                input_cardinality * params.cpu_cost_per_seek
-                    + input_cardinality * rows_per_seek * params.cpu_cost_per_row,
-            );
-            let cost = scan_cost + build_cost + seek_cost;
-            let temporary_index = AccessMethod {
-                cost,
-                estimated_rows_per_outer_row: rows_per_seek,
-                consumed_where_terms: consumed_where_terms_from_constraint_refs(
-                    &rhs_constraints.constraints,
-                    &constraint_refs,
-                )?,
-                params: AccessMethodParams::BTreeTable {
-                    iter_dir: best.iter_dir,
-                    index: None,
-                    build_index: true,
-                    constraint_refs: Vec::new(),
-                },
-            };
-            replace_if_cheaper(
-                &mut best_access_method,
-                &mut best_cost_with_filters,
-                temporary_index,
-                ready_where,
-                input_cardinality,
-                params,
-            );
-        }
-    }
-
-    // Skip alternative access methods (in-seek, multi-index) when INDEXED BY or NOT INDEXED
-    // is specified — the user explicitly requested a specific index or no index.
-    if rhs_table.indexed.is_none() && rhs_table.btree().is_some_and(|b| b.has_rowid) {
-        if let Some(in_seek_method) = consider_in_seek_access_method(
-            rhs_table,
-            rhs_constraints,
-            lhs_mask,
-            where_clause,
-            table_references,
-            input_cardinality,
             table_rows,
-            params,
-            best_cost_with_filters,
-        )? {
-            let mut in_seek_method = in_seek_method;
-            if let AccessMethodParams::InSeek { index, .. } = &in_seek_method.params {
-                if let Some(index) = partial_index(index.as_ref()) {
-                    consume_partial_index_predicate_terms(
-                        &mut in_seek_method.consumed_where_terms,
-                        index,
-                        rhs_table,
-                        where_clause,
-                    )?;
-                }
-            }
-            replace_if_cheaper(
-                &mut best_access_method,
-                &mut best_cost_with_filters,
-                in_seek_method,
-                ready_where,
-                input_cardinality,
-                params,
-            );
-        }
-
-        // Multi-index scans do not record matched rowids for a RIGHT or FULL JOIN,
-        // so the unmatched-row pass would emit matched right rows again.
-        // They also check each branch's conditions on rows before the loop
-        // checks their row-level security filter.
-        if keeps_right_rows || rhs_table.row_filter.is_some() {
-            return Ok(Some(best_access_method));
-        }
-
-        let multi_index_search = MultiIndexSearch {
-            rhs_table,
-            lhs_mask,
-            where_clause,
-            table_references,
-            available_indexes,
-            subqueries,
+            ..
+        } = *self;
+        let JoinPlanningContext {
             schema,
+            available_indexes,
             analyze_stats,
             params,
             resolver,
-            input_cardinality,
-            table_rows,
-            work: multi_index_work,
+            ..
+        } = *planning_context;
+        let keeps_right_rows = rhs_table
+            .join_info
+            .as_ref()
+            .is_some_and(JoinInfo::keeps_right_rows);
+        // Seed the baseline with a table scan only if a rowid candidate exists
+        // (i.e. no INDEXED BY has removed it). Otherwise start at infinite cost
+        // so the forced index candidate always wins.
+        let has_rowid_candidate = rhs_constraints.candidates.iter().any(|c| c.index.is_none());
+        let mut has_valid_candidate = false;
+        let mut best_cost = if has_rowid_candidate {
+            estimate_cost_for_scan_or_seek(
+                None,
+                &[],
+                &[],
+                input_cardinality,
+                table_rows.rows,
+                false,
+                params,
+                None,
+            )
+        } else {
+            Cost(f64::MAX)
         };
-        if let Some(multi_idx_method) =
-            multi_index_search.consider_multi_index_union(best_cost_with_filters)?
-        {
-            replace_if_cheaper(
-                &mut best_access_method,
-                &mut best_cost_with_filters,
-                multi_idx_method,
-                ready_where,
-                input_cardinality,
-                params,
+        *best_choice = ChosenBtreeCandidate {
+            cost: best_cost,
+            ..ChosenBtreeCandidate::table_scan(table_rows.rows)
+        };
+        // The residual selectivity of the best candidate. Only a tie of costs
+        // reads it, so it is computed when a later candidate has the same cost,
+        // and not when a candidate becomes the best one. `None` means that it is
+        // not computed yet.
+        let mut best_adjusted_output = Some(f64::MAX);
+        let mut best_is_ordered = false;
+
+        // Build a mask for the rhs table itself.
+        let mut rhs_table_mask = TableMask::default();
+        rhs_table_mask.set(rhs_table_idx)?;
+
+        // One buffer holds the refs of each candidate in turn. The best candidate
+        // takes the refs out of it.
+        let mut usable_constraint_refs = SmallVec::new();
+        // Estimate cost for each candidate index (including the rowid index) and
+        // keep the best candidate.
+        for candidate in rhs_constraints.candidates.iter() {
+            usable_constraint_refs.clear();
+            fill_usable_constraints_for_lhs_mask(
+                &rhs_constraints.constraints,
+                &candidate.refs,
+                lhs_mask,
+                rhs_table_idx,
+                &mut usable_constraint_refs,
             );
-        }
-
-        if !has_two_local_constraint_terms(rhs_constraints, where_clause) {
-            return Ok(Some(best_access_method));
-        }
-        if let Some(multi_idx_and_method) =
-            multi_index_search.consider_multi_index_intersection(best_cost_with_filters)?
-        {
-            replace_if_cheaper(
-                &mut best_access_method,
-                &mut best_cost_with_filters,
-                multi_idx_and_method,
-                ready_where,
-                input_cardinality,
-                params,
-            );
-        }
-    }
-
-    Ok(Some(best_access_method))
-}
-
-#[expect(clippy::too_many_arguments)]
-fn find_best_access_method_for_vtab(
-    table: &JoinedTable,
-    vtab: &VirtualTable,
-    constraints: &[Constraint],
-    where_clause: &[WhereTerm],
-    lhs_mask: &TableMask,
-    join_order: &[JoinOrderMember],
-    input_cardinality: f64,
-    base_row_count: RowCountEstimate,
-    params: &CostModelParams,
-) -> Result<Option<AccessMethod>> {
-    debug_assert!(
-        where_clause
-            .iter()
-            .enumerate()
-            .filter(|(_, term)| term.origin.table_function_table() == Some(table.internal_id))
-            .all(|(pos, _)| constraints
-                .iter()
-                .any(|constraint| constraint.where_clause_pos.0 == pos)),
-        "every argument of a table function must be one of its constraints"
-    );
-    if table_function_argument_reads_a_later_table(
-        table,
-        constraints,
-        where_clause,
-        lhs_mask,
-        join_order,
-    ) {
-        return Ok(None);
-    }
-    let vtab_constraints = convert_to_vtab_constraint(constraints, join_order)?;
-
-    // TODO: get proper order_by information to pass to the vtab.
-    // maybe encode more info on t_ctx? we need: [col_idx , is_descending]
-    let best_index_result = vtab.best_index(&vtab_constraints, &[]);
-
-    match best_index_result {
-        Ok(index_info) => {
-            if index_info.constraint_usages.len() != vtab_constraints.len() {
-                return Err(LimboError::ExtensionError(format!(
-                    "Constraint usage count mismatch (expected {}, got {})",
-                    vtab_constraints.len(),
-                    index_info.constraint_usages.len()
-                )));
+            // The unmatched-row pass reads expressions from the table cursor after
+            // a full index scan ends. An expression-index cursor cannot supply
+            // values to that pass. A constrained seek remains safe because the
+            // expression is calculated from the matching table row.
+            if keeps_right_rows
+                && usable_constraint_refs.is_empty()
+                && candidate
+                    .index
+                    .as_ref()
+                    .is_some_and(|index| index.is_expression_index())
+            {
+                continue;
             }
-            let has_row_estimate = index_info.estimated_rows != u32::MAX;
-            let estimated_rows_per_outer_row = if has_row_estimate {
-                f64::from(index_info.estimated_rows)
-            } else {
-                *base_row_count
+            has_valid_candidate = true;
+
+            let index_info = match candidate.index.as_ref() {
+                Some(index) => Some(IndexInfo {
+                    unique: index.unique,
+                    covering: rhs_table.index_is_covering(index),
+                    column_count: index.columns.len(),
+                    rows_per_leaf_page: rows_per_leaf_page_for_index(
+                        index.columns.len(),
+                        rhs_table,
+                        params.rows_per_table_page,
+                    ),
+                }),
+                None if usable_constraint_refs.is_empty() => None,
+                None => Some(IndexInfo {
+                    unique: true,
+                    covering: true,
+                    column_count: 1,
+                    rows_per_leaf_page: params.rows_per_table_page,
+                }),
             };
-            // A row estimate includes each condition passed to the virtual table.
-            // Do not apply the same row cut again in the join planner.
-            let consumed_where_terms = if has_row_estimate {
-                vtab_constraints
-                    .iter()
-                    .zip(&index_info.constraint_usages)
-                    .filter(|(_, usage)| usage.argv_index.is_some())
-                    .map(|(vtab_constraint, _)| {
-                        constraints[vtab_constraint.index].where_clause_pos.0
-                    })
-                    .try_collect()?
-            } else {
-                BitSet::default()
+
+            let (iter_dir, is_index_ordered, order_satisfiability_bonus) =
+                if let Some(order_target) = maybe_order_target {
+                    // Reuse the same index-vs-order matching logic as final plan
+                    // validation. Candidate scoring only needs to know whether
+                    // this specific access path can emit rows ordered after its seek
+                    // key.
+                    let consumption = |iter_dir| {
+                        btree_access_order_consumed(
+                            rhs_table,
+                            iter_dir,
+                            candidate.index.as_deref(),
+                            &usable_constraint_refs,
+                            &rhs_constraints.constraints,
+                            order_target,
+                            0,
+                            resolver,
+                        )
+                    };
+                    let forwards = consumption(IterationDirection::Forwards);
+                    let backwards = consumption(IterationDirection::Backwards);
+                    let all_same_direction =
+                        forwards.satisfies(order_target, rhs_table.internal_id, || {
+                            unique_key_order_needs_no_lookup(
+                                rhs_table,
+                                candidate.index.as_deref(),
+                                order_target,
+                                forwards.consumed,
+                            )
+                        });
+                    let all_opposite_direction =
+                        backwards.satisfies(order_target, rhs_table.internal_id, || {
+                            unique_key_order_needs_no_lookup(
+                                rhs_table,
+                                candidate.index.as_deref(),
+                                order_target,
+                                backwards.consumed,
+                            )
+                        });
+
+                    let satisfies_order = all_same_direction || all_opposite_direction;
+                    if satisfies_order {
+                        let sort_cost_saved = table_rows.sort_cpu_cost;
+                        (
+                            if all_same_direction {
+                                IterationDirection::Forwards
+                            } else {
+                                IterationDirection::Backwards
+                            },
+                            true,
+                            sort_cost_saved,
+                        )
+                    } else {
+                        (IterationDirection::Forwards, false, Cost(0.0))
+                    }
+                } else {
+                    (IterationDirection::Forwards, false, Cost(0.0))
+                };
+
+            if index_info.is_none() && !is_index_ordered {
+                continue;
+            }
+
+            let analyze_ctx = AnalyzeCtx {
+                rhs_table,
+                index: candidate.index.as_ref(),
+                stats: analyze_stats,
             };
-            Ok(Some(AccessMethod {
-                // TODO: Base cost on `IndexInfo::estimated_cost`.
+            // For partial indexes, the index physically contains only the rows whose
+            // values pass the index's WHERE clause. Discount the row count estimate
+            // accordingly so the cost model recognizes the partial index as cheaper
+            // than a full table scan.
+            let (candidate_base_row_count, tree_depth) = match candidate
+                .index
+                .as_ref()
+                .filter(|index| index.where_clause.is_some())
+            {
+                Some(index) => {
+                    let selectivity = super::constraints::estimate_partial_index_where_selectivity(
+                        index,
+                        rhs_table,
+                        schema,
+                        available_indexes,
+                        params,
+                    )
+                    .clamp(1e-6, 1.0);
+                    let rows =
+                        RowCountEstimate::AnalyzeStats((*table_rows.rows * selectivity).max(1.0));
+                    (
+                        rows,
+                        estimate_btree_depth(*rows, params.rows_per_table_page),
+                    )
+                }
+                None => (table_rows.rows, table_rows.btree_depth),
+            };
+            let cost = match index_info {
+                Some(index_info) => estimate_seek_cost(
+                    index_info,
+                    &rhs_constraints.constraints,
+                    &usable_constraint_refs,
+                    input_cardinality,
+                    candidate_base_row_count,
+                    tree_depth,
+                    is_index_ordered,
+                    params,
+                    Some(&analyze_ctx),
+                ),
+                None => estimate_cost_for_scan_or_seek(
+                    None,
+                    &rhs_constraints.constraints,
+                    &usable_constraint_refs,
+                    input_cardinality,
+                    candidate_base_row_count,
+                    is_index_ordered,
+                    params,
+                    Some(&analyze_ctx),
+                ),
+            };
+
+            // Only apply the order bonus when this candidate satisfies order but
+            // the current best does not. When both satisfy order, switching saves
+            // no additional sort cost.
+            let effective_bonus = if is_index_ordered && !best_is_ordered {
+                order_satisfiability_bonus
+            } else {
+                Cost(0.0)
+            };
+            let adjusted_best = best_cost + effective_bonus;
+            let is_cheaper = cost < adjusted_best;
+            let costs_equal = (cost.0 - adjusted_best.0).abs() < 1e-9;
+            // The adjusted output only breaks a tie of costs. Most candidates cost
+            // more than the best one, and they do not need it.
+            if !is_cheaper && !costs_equal {
+                continue;
+            }
+            best_adjusted_output = if is_cheaper {
+                None
+            } else {
+                // Adjusted output: lower means the loop delivers fewer rows downstream.
+                let adjusted_output = residual_selectivity(
+                    rhs_constraints,
+                    &usable_constraint_refs,
+                    &rhs_table_mask,
+                )?;
+                let best_output = match best_adjusted_output {
+                    Some(best_output) => best_output,
+                    None => residual_selectivity(
+                        rhs_constraints,
+                        &best_choice.constraint_refs,
+                        &rhs_table_mask,
+                    )?,
+                };
+                if adjusted_output < best_output - 1e-12 {
+                    Some(adjusted_output)
+                } else {
+                    best_adjusted_output = Some(best_output);
+                    continue;
+                }
+            };
+            best_cost = cost;
+            best_is_ordered = is_index_ordered;
+            *best_choice = ChosenBtreeCandidate {
+                iter_dir,
+                index: candidate.index.clone(),
+                constraint_refs: std::mem::take(&mut usable_constraint_refs),
+                base_row_count: candidate_base_row_count,
+                cost,
+            };
+        }
+
+        // `best_choice` starts as a table scan even when INDEXED BY removed that choice.
+        // Do not use that placeholder if all forced candidates were rejected.
+        Ok(has_valid_candidate)
+    }
+
+    /// Evaluate whether an `IN (...)` predicate should replace the ordinary btree
+    /// access path with repeated equality seeks.
+    ///
+    /// This is intentionally separate from `choose_best_btree_candidate()`: the
+    /// generic btree chooser reasons about a single continuous scan/seek over one
+    /// candidate, while `InSeek` emits a two-level loop that materializes the RHS
+    /// into an ephemeral cursor and performs one equality seek per RHS value.
+    /// Because of that execution shape, only rowid or the first column of an index
+    /// can drive `InSeek`, and the comparison collation must match the chosen
+    /// index's first-key collation.
+    ///
+    /// A branch of a multi-index scan passes its own constraints, its own terms and
+    /// one input row.
+    pub(super) fn choose_best_in_seek_candidate(
+        &self,
+        rhs_constraints: &TableConstraints,
+        where_clause: &[WhereTerm],
+        input_cardinality: f64,
+        best_cost: Cost,
+        read_mode: BranchReadMode,
+    ) -> Result<Option<ChosenInSeekCandidate>> {
+        let Self {
+            planning_context,
+            rhs_table,
+            lhs_mask,
+            table_rows,
+            ..
+        } = *self;
+        let JoinPlanningContext {
+            table_references,
+            params,
+            ..
+        } = *planning_context;
+        let Table::BTree(btree) = &rhs_table.table else {
+            return Err(LimboError::InternalError(
+                "consider_in_seek_access_method called on non-BTree table".into(),
+            ));
+        };
+        if !has_in_seek_constraint(rhs_constraints) {
+            return Ok(None);
+        }
+
+        let base = *table_rows.rows;
+        let tree_depth = table_rows.btree_depth;
+        let mut best_in_seek = None;
+        let mut best_in_seek_cost = best_cost;
+        let may_null_extend = table_references.outer_join_may_null_extend(rhs_table.internal_id);
+
+        for candidate in rhs_constraints.candidates.iter() {
+            let first_col_pos = candidate
+                .index
+                .as_ref()
+                .and_then(|idx| idx.columns.first().map(|c| c.pos_in_table));
+
+            let rowid_only = matches!(read_mode, BranchReadMode::RowIdOnly);
+            // Most candidates have no IN constraint on their first column, so the
+            // index info is made only for the first constraint that can drive
+            // the seek of the candidate.
+            let mut index_info = None;
+            let make_index_info = || match candidate.index.as_ref() {
+                Some(index) => IndexInfo {
+                    unique: index.unique,
+                    covering: rowid_only || rhs_table.index_is_covering(index),
+                    column_count: index.columns.len(),
+                    rows_per_leaf_page: rows_per_leaf_page_for_index(
+                        index.columns.len(),
+                        rhs_table,
+                        params.rows_per_table_page,
+                    ),
+                },
+                None => IndexInfo {
+                    unique: true,
+                    covering: false,
+                    column_count: 1,
+                    rows_per_leaf_page: params.rows_per_table_page,
+                },
+            };
+
+            for constraint in &rhs_constraints.constraints {
+                let ConstraintOperator::In {
+                    not,
+                    estimated_values,
+                } = constraint.operator
+                else {
+                    continue;
+                };
+                if not
+                    || !constraint.outer_join_compatible
+                    || !lhs_mask.contains_all_set_bits_of(&constraint.lhs_mask)
+                {
+                    continue;
+                }
+
+                // If an outer join can null-extend this table, a WHERE-clause IN
+                // term must stay a plain filter so it also runs on the
+                // null-extended rows; driving the seek from it would skip them
+                // (#8753). ON-clause terms only define what a match is, so they
+                // can still drive the seek.
+                let term = &where_clause[constraint.where_clause_pos.0];
+                if may_null_extend
+                    && term.origin.join_origin() != Some(JoinOrigin::Outer(rhs_table.internal_id))
+                {
+                    continue;
+                }
+
+                let matches = if candidate.index.is_none() {
+                    constraint.is_rowid
+                } else {
+                    !constraint.is_rowid
+                        && constraint.table_col_pos.is_some()
+                        && constraint.table_col_pos == first_col_pos
+                };
+                if !matches {
+                    continue;
+                }
+
+                // The seek compares with the index's collation, and `open_loop`
+                // removes duplicate IN values with it, so it must be the
+                // collation the IN compares with.
+                if let (Some(index), Some(col_pos)) = (&candidate.index, constraint.table_col_pos) {
+                    if !constraint.index_column_can_serve(&index.columns[0]) {
+                        continue;
+                    }
+                    let constrained_column = &rhs_table.table.columns()[col_pos];
+                    let idx_aff = constrained_column.comparison_affinity();
+                    if !constraint.satisfies_index_affinity(idx_aff) {
+                        continue;
+                    }
+                }
+
+                let index_info = *index_info.get_or_insert_with(make_index_info);
+                let rows_per_seek = if (index_info.unique && index_info.column_count == 1)
+                    || candidate.index.is_none()
+                {
+                    1.0
+                } else {
+                    (base * params.sel_eq_indexed).sqrt().max(1.0)
+                };
+                let in_cost = estimate_index_cost(
+                    base,
+                    tree_depth,
+                    index_info,
+                    estimated_values * input_cardinality,
+                    rows_per_seek,
+                    params,
+                );
+                if in_cost >= best_in_seek_cost {
+                    continue;
+                }
+
+                let lhs_affinity = if let Some(col_pos) = constraint.table_col_pos {
+                    btree.columns()[col_pos].comparison_affinity()
+                } else {
+                    Affinity::Integer
+                };
+                let affinity = do_comparison_affinity(lhs_affinity, Affinity::None);
+                best_in_seek_cost = in_cost;
+                best_in_seek = Some(ChosenInSeekCandidate {
+                    index: candidate.index.clone(),
+                    affinity,
+                    constraint_idx: constraint.where_clause_pos.0,
+                    cost: in_cost,
+                    estimated_rows_per_outer_row: (constraint.selectivity * base).max(1.0),
+                });
+            }
+        }
+
+        Ok(best_in_seek)
+    }
+
+    fn consider_in_seek_access_method(&self, best_cost: Cost) -> Result<Option<AccessMethod>> {
+        self.choose_best_in_seek_candidate(
+            self.rhs_constraints,
+            self.planning_context.where_clause,
+            self.input_cardinality,
+            best_cost,
+            BranchReadMode::FullRow,
+        )?
+        .map(|chosen| -> Result<AccessMethod> {
+            Ok(AccessMethod {
+                cost: chosen.cost,
+                estimated_rows_per_outer_row: chosen.estimated_rows_per_outer_row,
+                consumed_where_terms: iter::once(chosen.constraint_idx).try_collect()?,
+                params: AccessMethodParams::InSeek {
+                    index: chosen.index,
+                    affinity: chosen.affinity,
+                    where_term_idx: chosen.constraint_idx,
+                },
+            })
+        })
+        .transpose()
+    }
+
+    /// Return the best [AccessMethod] for a given join order.
+    pub fn find_best_access_method(&self) -> Result<Option<AccessMethod>> {
+        match &self.rhs_table.table {
+            Table::BTree(_) => self.find_best_access_method_for_btree(),
+            Table::Virtual(vtab) => self.find_best_access_method_for_vtab(vtab),
+            Table::FromClauseSubquery(subquery) => {
+                self.find_best_access_method_for_subquery(subquery)
+            }
+            Table::RecursiveCteInput(_) => Ok(Some(AccessMethod {
                 cost: estimate_cost_for_scan_or_seek(
                     None,
                     &[],
                     &[],
-                    input_cardinality,
+                    self.input_cardinality,
+                    RowCountEstimate::HardcodedFallback(1.0),
+                    false,
+                    self.planning_context.params,
+                    None,
+                ),
+                estimated_rows_per_outer_row: 1.0,
+                consumed_where_terms: Default::default(),
+                params: AccessMethodParams::RecursiveCteInput,
+            })),
+        }
+    }
+
+    /// Return the best B-tree access method, or `None` if `INDEXED BY` leaves no valid method.
+    fn find_best_access_method_for_btree(&self) -> Result<Option<AccessMethod>> {
+        let Self {
+            planning_context,
+            rhs_table,
+            rhs_constraints,
+            lhs_mask,
+            join_order,
+            ready_where,
+            input_cardinality,
+            table_rows,
+            ..
+        } = *self;
+        let JoinPlanningContext {
+            maybe_order_target,
+            allow_automatic_index,
+            where_clause,
+            analyze_stats,
+            params,
+            ..
+        } = *planning_context;
+        let base_row_count = table_rows.rows;
+        let rhs_table_idx = join_order.last().unwrap().original_idx;
+        let mut best = ChosenBtreeCandidate::table_scan(base_row_count);
+        if !self.choose_best_btree_candidate(
+            rhs_constraints,
+            rhs_table_idx,
+            maybe_order_target,
+            input_cardinality,
+            &mut best,
+        )? {
+            return Ok(None);
+        }
+
+        let access_base_row_count = best.base_row_count;
+        let estimated_rows_per_outer_row = if best.constraint_refs.is_empty() {
+            *access_base_row_count
+        } else {
+            let index_info = match best.index.as_ref() {
+                Some(index) => IndexInfo {
+                    unique: index.unique,
+                    covering: rhs_table.index_is_covering(index),
+                    column_count: index.columns.len(),
+                    rows_per_leaf_page: rows_per_leaf_page_for_index(
+                        index.columns.len(),
+                        rhs_table,
+                        params.rows_per_table_page,
+                    ),
+                },
+                None => IndexInfo {
+                    unique: true,
+                    covering: true,
+                    column_count: 1,
+                    rows_per_leaf_page: params.rows_per_table_page,
+                },
+            };
+            let analyze_ctx = AnalyzeCtx {
+                rhs_table,
+                index: best.index.as_ref(),
+                stats: analyze_stats,
+            };
+            estimate_rows_per_seek(
+                index_info,
+                &rhs_constraints.constraints,
+                &best.constraint_refs,
+                access_base_row_count,
+                Some(&analyze_ctx),
+            )
+        };
+        let mut consumed_where_terms = consumed_where_terms_from_constraint_refs(
+            &rhs_constraints.constraints,
+            &best.constraint_refs,
+        )?;
+        if let Some(index) = partial_index(best.index.as_ref()) {
+            consume_partial_index_predicate_terms(
+                &mut consumed_where_terms,
+                index,
+                rhs_table,
+                where_clause,
+            )?;
+        }
+        let mut best_access_method = AccessMethod {
+            cost: best.cost,
+            estimated_rows_per_outer_row,
+            consumed_where_terms,
+            params: AccessMethodParams::BTreeTable {
+                iter_dir: best.iter_dir,
+                index: best.index,
+                build_index: false,
+                // For refs that the `SmallVec` keeps inline, `into_vec` moves the
+                // `SmallVec` into an iterator and collects the refs one at a time
+                // into a `Vec` with space for four. A copy of the slice allocates
+                // only space for the refs. Spilled refs already have a heap
+                // buffer, which `into_vec` keeps.
+                constraint_refs: if best.constraint_refs.spilled() {
+                    best.constraint_refs.into_vec()
+                } else {
+                    best.constraint_refs.to_vec()
+                },
+            },
+        };
+        let mut best_cost_with_filters =
+            cost_with_where_work(&best_access_method, ready_where, input_cardinality, params);
+
+        let keeps_right_rows = rhs_table
+            .join_info
+            .as_ref()
+            .is_some_and(JoinInfo::keeps_right_rows);
+        let uses_full_table_scan = matches!(
+            &best_access_method.params,
+            AccessMethodParams::BTreeTable {
+                index: None,
+                build_index: false,
+                constraint_refs,
+                ..
+            } if constraint_refs.is_empty()
+        );
+        // SQLite does not build this temporary index for the right table of a RIGHT or FULL JOIN.
+        // The unmatched-row pass must scan the preserved source after the main loop.
+        if rhs_table.indexed.is_none()
+            && uses_full_table_scan
+            && !lhs_mask.is_empty()
+            && !keeps_right_rows
+            && allow_automatic_index
+        {
+            let constraint_refs = usable_constraints_for_lhs_mask(
+                &rhs_constraints.constraints,
+                &rhs_constraints.temporary_index_terms,
+                lhs_mask,
+                rhs_table_idx,
+            );
+            if !constraint_refs.is_empty() {
+                let column_count = rhs_table
+                    .columns()
+                    .iter()
+                    .enumerate()
+                    .filter(|(column_idx, _)| rhs_table.column_is_used(*column_idx))
+                    .count();
+                let index_info = IndexInfo {
+                    unique: false,
+                    column_count,
+                    covering: true,
+                    rows_per_leaf_page: rows_per_leaf_page_for_index(
+                        column_count,
+                        rhs_table,
+                        params.rows_per_table_page,
+                    ),
+                };
+                let rows_per_seek = estimate_rows_per_seek(
+                    index_info,
+                    &rhs_constraints.constraints,
+                    &constraint_refs,
+                    base_row_count,
+                    None,
+                );
+                let scan_cost = estimate_cost_for_scan_or_seek(
+                    None,
+                    &[],
+                    &[],
+                    1.0,
                     base_row_count,
                     false,
                     params,
                     None,
-                ),
-                estimated_rows_per_outer_row,
-                consumed_where_terms,
-                params: AccessMethodParams::VirtualTable(Box::new(VirtualTableAccess {
-                    idx_num: index_info.idx_num,
-                    idx_str: index_info.idx_str,
-                    constraints: vtab_constraints,
-                    constraint_usages: index_info.constraint_usages,
-                })),
-            }))
+                );
+                let build_cost = estimate_ephemeral_index_build_cost(*base_row_count, params);
+                let seek_cost = Cost(
+                    input_cardinality * params.cpu_cost_per_seek
+                        + input_cardinality * rows_per_seek * params.cpu_cost_per_row,
+                );
+                let cost = scan_cost + build_cost + seek_cost;
+                let temporary_index = AccessMethod {
+                    cost,
+                    estimated_rows_per_outer_row: rows_per_seek,
+                    consumed_where_terms: consumed_where_terms_from_constraint_refs(
+                        &rhs_constraints.constraints,
+                        &constraint_refs,
+                    )?,
+                    params: AccessMethodParams::BTreeTable {
+                        iter_dir: best.iter_dir,
+                        index: None,
+                        build_index: true,
+                        constraint_refs: Vec::new(),
+                    },
+                };
+                replace_if_cheaper(
+                    &mut best_access_method,
+                    &mut best_cost_with_filters,
+                    temporary_index,
+                    ready_where,
+                    input_cardinality,
+                    params,
+                );
+            }
         }
-        Err(ResultCode::ConstraintViolation) => Ok(None),
-        Err(e) => Err(LimboError::from(e)),
+
+        // Skip alternative access methods (in-seek, multi-index) when INDEXED BY or NOT INDEXED
+        // is specified — the user explicitly requested a specific index or no index.
+        if rhs_table.indexed.is_none() && rhs_table.btree().is_some_and(|b| b.has_rowid) {
+            if let Some(in_seek_method) =
+                self.consider_in_seek_access_method(best_cost_with_filters)?
+            {
+                let mut in_seek_method = in_seek_method;
+                if let AccessMethodParams::InSeek { index, .. } = &in_seek_method.params {
+                    if let Some(index) = partial_index(index.as_ref()) {
+                        consume_partial_index_predicate_terms(
+                            &mut in_seek_method.consumed_where_terms,
+                            index,
+                            rhs_table,
+                            where_clause,
+                        )?;
+                    }
+                }
+                replace_if_cheaper(
+                    &mut best_access_method,
+                    &mut best_cost_with_filters,
+                    in_seek_method,
+                    ready_where,
+                    input_cardinality,
+                    params,
+                );
+            }
+
+            // Multi-index scans do not record matched rowids for a RIGHT or FULL JOIN,
+            // so the unmatched-row pass would emit matched right rows again.
+            // They also check each branch's conditions on rows before the loop
+            // checks their row-level security filter.
+            if keeps_right_rows || rhs_table.row_filter.is_some() {
+                return Ok(Some(best_access_method));
+            }
+
+            if let Some(multi_idx_method) =
+                self.consider_multi_index_union(best_cost_with_filters)?
+            {
+                replace_if_cheaper(
+                    &mut best_access_method,
+                    &mut best_cost_with_filters,
+                    multi_idx_method,
+                    ready_where,
+                    input_cardinality,
+                    params,
+                );
+            }
+
+            if !has_two_local_constraint_terms(rhs_constraints, where_clause) {
+                return Ok(Some(best_access_method));
+            }
+            if let Some(multi_idx_and_method) =
+                self.consider_multi_index_intersection(best_cost_with_filters)?
+            {
+                replace_if_cheaper(
+                    &mut best_access_method,
+                    &mut best_cost_with_filters,
+                    multi_idx_and_method,
+                    ready_where,
+                    input_cardinality,
+                    params,
+                );
+            }
+        }
+
+        Ok(Some(best_access_method))
+    }
+
+    fn find_best_access_method_for_vtab(
+        &self,
+        vtab: &VirtualTable,
+    ) -> Result<Option<AccessMethod>> {
+        let Self {
+            planning_context,
+            rhs_table: table,
+            rhs_constraints,
+            lhs_mask,
+            join_order,
+            input_cardinality,
+            table_rows,
+            ..
+        } = *self;
+        let JoinPlanningContext {
+            where_clause,
+            params,
+            ..
+        } = *planning_context;
+        let constraints = rhs_constraints.constraints.as_slice();
+        let base_row_count = table_rows.rows;
+        debug_assert!(
+            where_clause
+                .iter()
+                .enumerate()
+                .filter(|(_, term)| term.origin.table_function_table() == Some(table.internal_id))
+                .all(|(pos, _)| constraints
+                    .iter()
+                    .any(|constraint| constraint.where_clause_pos.0 == pos)),
+            "every argument of a table function must be one of its constraints"
+        );
+        if table_function_argument_reads_a_later_table(
+            table,
+            constraints,
+            where_clause,
+            lhs_mask,
+            join_order,
+        ) {
+            return Ok(None);
+        }
+        let vtab_constraints = convert_to_vtab_constraint(constraints, join_order)?;
+
+        // TODO: get proper order_by information to pass to the vtab.
+        // maybe encode more info on t_ctx? we need: [col_idx , is_descending]
+        let best_index_result = vtab.best_index(&vtab_constraints, &[]);
+
+        match best_index_result {
+            Ok(index_info) => {
+                if index_info.constraint_usages.len() != vtab_constraints.len() {
+                    return Err(LimboError::ExtensionError(format!(
+                        "Constraint usage count mismatch (expected {}, got {})",
+                        vtab_constraints.len(),
+                        index_info.constraint_usages.len()
+                    )));
+                }
+                let has_row_estimate = index_info.estimated_rows != u32::MAX;
+                let estimated_rows_per_outer_row = if has_row_estimate {
+                    f64::from(index_info.estimated_rows)
+                } else {
+                    *base_row_count
+                };
+                // A row estimate includes each condition passed to the virtual table.
+                // Do not apply the same row cut again in the join planner.
+                let consumed_where_terms = if has_row_estimate {
+                    vtab_constraints
+                        .iter()
+                        .zip(&index_info.constraint_usages)
+                        .filter(|(_, usage)| usage.argv_index.is_some())
+                        .map(|(vtab_constraint, _)| {
+                            constraints[vtab_constraint.index].where_clause_pos.0
+                        })
+                        .try_collect()?
+                } else {
+                    BitSet::default()
+                };
+                Ok(Some(AccessMethod {
+                    // TODO: Base cost on `IndexInfo::estimated_cost`.
+                    cost: estimate_cost_for_scan_or_seek(
+                        None,
+                        &[],
+                        &[],
+                        input_cardinality,
+                        base_row_count,
+                        false,
+                        params,
+                        None,
+                    ),
+                    estimated_rows_per_outer_row,
+                    consumed_where_terms,
+                    params: AccessMethodParams::VirtualTable(Box::new(VirtualTableAccess {
+                        idx_num: index_info.idx_num,
+                        idx_str: index_info.idx_str,
+                        constraints: vtab_constraints,
+                        constraint_usages: index_info.constraint_usages,
+                    })),
+                }))
+            }
+            Err(ResultCode::ConstraintViolation) => Ok(None),
+            Err(e) => Err(LimboError::from(e)),
+        }
     }
 }
 
@@ -1946,302 +1894,317 @@ fn intrinsic_subquery_scan_direction(
     matches_backwards.then_some(IterationDirection::Backwards)
 }
 
-/// Find the best access method for a FROM clause subquery.
-///
-/// Uncorrelated FROM-subqueries can either stay as coroutine scans or be treated
-/// like a table-backed row source with a synthesized ephemeral probe index. When
-/// the latter is worthwhile, we materialize the subquery into an EphemeralTable
-/// and later build the probe index lazily in the main-loop open phase.
-#[expect(clippy::too_many_arguments)]
-fn find_best_access_method_for_subquery(
-    rhs_table: &JoinedTable,
-    subquery: &FromClauseSubquery,
-    rhs_constraints: &TableConstraints,
-    join_order: &[JoinOrderMember],
-    planning_context: &JoinPlanningContext<'_>,
-    ready_where: &[(usize, usize)],
-    input_cardinality: f64,
-    base_row_count: RowCountEstimate,
-    params: &CostModelParams,
-) -> Result<Option<AccessMethod>> {
-    use super::constraints::ConstraintRef;
-    let maybe_order_target = planning_context.maybe_order_target;
+impl AccessMethodSearch<'_, '_> {
+    /// Find the best access method for a FROM clause subquery.
+    ///
+    /// Uncorrelated FROM-subqueries can either stay as coroutine scans or be treated
+    /// like a table-backed row source with a synthesized ephemeral probe index. When
+    /// the latter is worthwhile, we materialize the subquery into an EphemeralTable
+    /// and later build the probe index lazily in the main-loop open phase.
+    fn find_best_access_method_for_subquery(
+        &self,
+        subquery: &FromClauseSubquery,
+    ) -> Result<Option<AccessMethod>> {
+        use super::constraints::ConstraintRef;
+        let Self {
+            planning_context,
+            rhs_table,
+            rhs_constraints,
+            join_order,
+            ready_where,
+            input_cardinality,
+            table_rows,
+            ..
+        } = *self;
+        let maybe_order_target = planning_context.maybe_order_target;
+        let params = planning_context.params;
+        let base_row_count = table_rows.rows;
 
-    let coroutine_scan_cost = estimate_cost_for_scan_or_seek(
-        None,
-        &[],
-        &[],
-        input_cardinality,
-        base_row_count,
-        false,
-        params,
-        None,
-    );
-    let subquery_cost = subquery.plan.estimated_cost().unwrap_or(0.0);
-    let coroutine_reexecution_overhead =
-        Cost((input_cardinality - 1.0).max(0.0) * *base_row_count * params.cpu_cost_per_seek);
-    let coroutine_cost = coroutine_scan_cost
-        + coroutine_reexecution_overhead
-        + Cost(input_cardinality * subquery_cost);
-    let table_materialization_required = subquery.requires_table_materialization();
-    let can_direct_materialize_index = subquery.supports_direct_index_materialization();
-    let scan_cost = if table_materialization_required {
-        // Explicit MATERIALIZED hints and shared CTEs already produce a table-backed
-        // row source. Scanning them behaves like rescanning cached rows, not rerunning
-        // a coroutine body for each outer probe.
-        coroutine_scan_cost + Cost(subquery_cost)
-    } else {
-        // The generic scan model treats repeated probes like cached rescans of a
-        // row source. A coroutine-backed subquery is slightly more expensive: each
-        // extra outer row reruns the subquery program instead of probing a
-        // materialized result. Charge that extra work explicitly here.
-        coroutine_cost
-    };
-
-    // Plans with outer-scope dependencies cannot be materialized once -
-    // they must re-execute for each outer row. Use coroutine for these.
-    // This check must come first because correlated CTEs should NOT share materialized data.
-    if plan_has_outer_scope_dependency(&subquery.plan) {
-        return Ok(Some(AccessMethod {
-            // Correlated subqueries always rerun for each outer row, even if the
-            // enclosing CTE/subquery might otherwise be shareable.
-            cost: coroutine_cost,
-            estimated_rows_per_outer_row: *base_row_count,
-            consumed_where_terms: Default::default(),
-            params: AccessMethodParams::Subquery {
-                iter_dir: IterationDirection::Forwards,
-            },
-        }));
-    }
-
-    // SQLite does not build an automatic index on the right side of a
-    // RIGHT JOIN or FULL JOIN. The unmatched-row pass must scan that source.
-    if !planning_context.allow_automatic_index
-        || rhs_table
-            .join_info
-            .as_ref()
-            .is_some_and(JoinInfo::keeps_right_rows)
-    {
-        return Ok(Some(AccessMethod {
-            cost: scan_cost,
-            estimated_rows_per_outer_row: *base_row_count,
-            consumed_where_terms: Default::default(),
-            params: AccessMethodParams::Subquery {
-                iter_dir: IterationDirection::Forwards,
-            },
-        }));
-    }
-
-    // Build synthetic index columns from the constraints this materialized
-    // subquery could probe. Because the index is ephemeral, we can order its
-    // key columns to fit the chosen seek shape: equality columns first, then
-    // range-only columns, then the remaining payload columns.
-    let usable: Vec<(usize, &Constraint)> = rhs_constraints
-        .constraints
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| {
-            matches!(
-                c.operator.as_ast_operator(),
-                Some(
-                    ast::Operator::Equals
-                        | ast::Operator::Greater
-                        | ast::Operator::GreaterEquals
-                        | ast::Operator::Less
-                        | ast::Operator::LessEquals
-                )
-            ) && c.can_drive_index_seek(&subquery.columns)
-        })
-        .collect();
-
-    // For extremum (MIN/MAX) targets we can reuse the subquery's intrinsic
-    // order as a plain scan when every usable constraint is on the extremum
-    // column itself. Once other key columns participate, the direct table
-    // scan no longer has a simple "walk from one end" shape.
-    let extremum_constraints_compatible = maybe_order_target.is_some_and(|ot| ot.is_extremum())
-        && match maybe_order_target
-            .and_then(|ot| ot.columns.first())
-            .map(|c| &c.target)
-        {
-            Some(ColumnTarget::Column(pos)) => {
-                usable.iter().all(|(_, c)| c.table_col_pos == Some(*pos))
-            }
-            _ => false,
+        let coroutine_scan_cost = estimate_cost_for_scan_or_seek(
+            None,
+            &[],
+            &[],
+            input_cardinality,
+            base_row_count,
+            false,
+            params,
+            None,
+        );
+        let subquery_cost = subquery.plan.estimated_cost().unwrap_or(0.0);
+        let coroutine_reexecution_overhead =
+            Cost((input_cardinality - 1.0).max(0.0) * *base_row_count * params.cpu_cost_per_seek);
+        let coroutine_cost = coroutine_scan_cost
+            + coroutine_reexecution_overhead
+            + Cost(input_cardinality * subquery_cost);
+        let table_materialization_required = subquery.requires_table_materialization();
+        let can_direct_materialize_index = subquery.supports_direct_index_materialization();
+        let scan_cost = if table_materialization_required {
+            // Explicit MATERIALIZED hints and shared CTEs already produce a table-backed
+            // row source. Scanning them behaves like rescanning cached rows, not rerunning
+            // a coroutine body for each outer probe.
+            coroutine_scan_cost + Cost(subquery_cost)
+        } else {
+            // The generic scan model treats repeated probes like cached rescans of a
+            // row source. A coroutine-backed subquery is slightly more expensive: each
+            // extra outer row reruns the subquery program instead of probing a
+            // materialized result. Charge that extra work explicitly here.
+            coroutine_cost
         };
 
-    // Try to reuse the subquery's intrinsic row order (from its ORDER BY or
-    // finalized inner scan) to satisfy the outer order target directly.
-    // For non-extremum targets this only applies when there are no seek
-    // constraints — with constraints, we fall through to the materialized
-    // index path which has its own order-satisfaction logic.
-    if extremum_constraints_compatible || usable.is_empty() {
-        if let Some(iter_dir) = intrinsic_subquery_scan_direction(
-            rhs_table,
-            subquery,
-            maybe_order_target,
-            table_materialization_required,
-            planning_context.resolver,
-        ) {
+        // Plans with outer-scope dependencies cannot be materialized once -
+        // they must re-execute for each outer row. Use coroutine for these.
+        // This check must come first because correlated CTEs should NOT share materialized data.
+        if plan_has_outer_scope_dependency(&subquery.plan) {
+            return Ok(Some(AccessMethod {
+                // Correlated subqueries always rerun for each outer row, even if the
+                // enclosing CTE/subquery might otherwise be shareable.
+                cost: coroutine_cost,
+                estimated_rows_per_outer_row: *base_row_count,
+                consumed_where_terms: Default::default(),
+                params: AccessMethodParams::Subquery {
+                    iter_dir: IterationDirection::Forwards,
+                },
+            }));
+        }
+
+        // SQLite does not build an automatic index on the right side of a
+        // RIGHT JOIN or FULL JOIN. The unmatched-row pass must scan that source.
+        if !planning_context.allow_automatic_index
+            || rhs_table
+                .join_info
+                .as_ref()
+                .is_some_and(JoinInfo::keeps_right_rows)
+        {
             return Ok(Some(AccessMethod {
                 cost: scan_cost,
                 estimated_rows_per_outer_row: *base_row_count,
                 consumed_where_terms: Default::default(),
-                params: AccessMethodParams::Subquery { iter_dir },
+                params: AccessMethodParams::Subquery {
+                    iter_dir: IterationDirection::Forwards,
+                },
             }));
         }
-    }
 
-    if usable.is_empty() {
-        return Ok(Some(AccessMethod {
-            cost: scan_cost,
-            estimated_rows_per_outer_row: *base_row_count,
-            consumed_where_terms: Default::default(),
-            params: AccessMethodParams::Subquery {
-                iter_dir: IterationDirection::Forwards,
-            },
-        }));
-    }
+        // Build synthetic index columns from the constraints this materialized
+        // subquery could probe. Because the index is ephemeral, we can order its
+        // key columns to fit the chosen seek shape: equality columns first, then
+        // range-only columns, then the remaining payload columns.
+        let usable: Vec<(usize, &Constraint)> = rhs_constraints
+            .constraints
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                matches!(
+                    c.operator.as_ast_operator(),
+                    Some(
+                        ast::Operator::Equals
+                            | ast::Operator::Greater
+                            | ast::Operator::GreaterEquals
+                            | ast::Operator::Less
+                            | ast::Operator::LessEquals
+                    )
+                ) && c.can_drive_index_seek(&subquery.columns)
+            })
+            .collect();
 
-    let usable_constraints: Vec<&Constraint> = usable.iter().map(|(_, c)| *c).collect();
-    let key_col_positions = ordered_ephemeral_key_columns(&usable_constraints);
-    if key_col_positions.is_empty() {
-        return Ok(Some(AccessMethod {
-            cost: scan_cost,
-            estimated_rows_per_outer_row: *base_row_count,
-            consumed_where_terms: Default::default(),
-            params: AccessMethodParams::Subquery {
-                iter_dir: IterationDirection::Forwards,
-            },
-        }));
-    }
+        // For extremum (MIN/MAX) targets we can reuse the subquery's intrinsic
+        // order as a plain scan when every usable constraint is on the extremum
+        // column itself. Once other key columns participate, the direct table
+        // scan no longer has a simple "walk from one end" shape.
+        let extremum_constraints_compatible = maybe_order_target.is_some_and(|ot| ot.is_extremum())
+            && match maybe_order_target
+                .and_then(|ot| ot.columns.first())
+                .map(|c| &c.target)
+            {
+                Some(ColumnTarget::Column(pos)) => {
+                    usable.iter().all(|(_, c)| c.table_col_pos == Some(*pos))
+                }
+                _ => false,
+            };
 
-    let key_col_pos_to_index_pos: HashMap<usize, usize> = key_col_positions
-        .iter()
-        .enumerate()
-        .map(|(index_col_pos, table_col_pos)| (*table_col_pos, index_col_pos))
-        .collect();
-
-    // Map each usable constraint to a ConstraintRef
-    let mut temp_constraint_refs: Vec<ConstraintRef> = usable
-        .iter()
-        .map(|(orig_idx, c)| {
-            let table_col_pos = c.table_col_pos.expect("table_col_pos was Some above");
-            let index_col_pos = *key_col_pos_to_index_pos
-                .get(&table_col_pos)
-                .expect("table_col_pos must exist in key_col_positions");
-            ConstraintRef {
-                constraint_vec_pos: *orig_idx,
-                index_col_pos,
-                sort_order: SortOrder::Asc,
-                nulls_order: ast::NullsOrder::First,
+        // Try to reuse the subquery's intrinsic row order (from its ORDER BY or
+        // finalized inner scan) to satisfy the outer order target directly.
+        // For non-extremum targets this only applies when there are no seek
+        // constraints — with constraints, we fall through to the materialized
+        // index path which has its own order-satisfaction logic.
+        if extremum_constraints_compatible || usable.is_empty() {
+            if let Some(iter_dir) = intrinsic_subquery_scan_direction(
+                rhs_table,
+                subquery,
+                maybe_order_target,
+                table_materialization_required,
+                planning_context.resolver,
+            ) {
+                return Ok(Some(AccessMethod {
+                    cost: scan_cost,
+                    estimated_rows_per_outer_row: *base_row_count,
+                    consumed_where_terms: Default::default(),
+                    params: AccessMethodParams::Subquery { iter_dir },
+                }));
             }
-        })
-        .collect();
+        }
 
-    temp_constraint_refs.sort_by_key(|x| x.index_col_pos);
+        if usable.is_empty() {
+            return Ok(Some(AccessMethod {
+                cost: scan_cost,
+                estimated_rows_per_outer_row: *base_row_count,
+                consumed_where_terms: Default::default(),
+                params: AccessMethodParams::Subquery {
+                    iter_dir: IterationDirection::Forwards,
+                },
+            }));
+        }
 
-    // Filter to only constraints that can be used given the current join order
-    let usable_constraint_refs = usable_constraints_for_join_order(
-        &rhs_constraints.constraints,
-        &temp_constraint_refs,
-        join_order,
-    )?;
+        let usable_constraints: Vec<&Constraint> = usable.iter().map(|(_, c)| *c).collect();
+        let key_col_positions = ordered_ephemeral_key_columns(&usable_constraints);
+        if key_col_positions.is_empty() {
+            return Ok(Some(AccessMethod {
+                cost: scan_cost,
+                estimated_rows_per_outer_row: *base_row_count,
+                consumed_where_terms: Default::default(),
+                params: AccessMethodParams::Subquery {
+                    iter_dir: IterationDirection::Forwards,
+                },
+            }));
+        }
 
-    let has_search_constraints = !usable_constraint_refs.is_empty();
-    if !has_search_constraints {
-        tracing::trace!(
-            table = rhs_table.table.name(),
-            cost = ?scan_cost,
-            "using coroutine subquery access because no usable seek constraints remain"
+        let key_col_pos_to_index_pos: HashMap<usize, usize> = key_col_positions
+            .iter()
+            .enumerate()
+            .map(|(index_col_pos, table_col_pos)| (*table_col_pos, index_col_pos))
+            .collect();
+
+        // Map each usable constraint to a ConstraintRef
+        let mut temp_constraint_refs: Vec<ConstraintRef> = usable
+            .iter()
+            .map(|(orig_idx, c)| {
+                let table_col_pos = c.table_col_pos.expect("table_col_pos was Some above");
+                let index_col_pos = *key_col_pos_to_index_pos
+                    .get(&table_col_pos)
+                    .expect("table_col_pos must exist in key_col_positions");
+                ConstraintRef {
+                    constraint_vec_pos: *orig_idx,
+                    index_col_pos,
+                    sort_order: SortOrder::Asc,
+                    nulls_order: ast::NullsOrder::First,
+                }
+            })
+            .collect();
+
+        temp_constraint_refs.sort_by_key(|x| x.index_col_pos);
+
+        // Filter to only constraints that can be used given the current join order
+        let usable_constraint_refs = usable_constraints_for_join_order(
+            &rhs_constraints.constraints,
+            &temp_constraint_refs,
+            join_order,
+        )?;
+
+        let has_search_constraints = !usable_constraint_refs.is_empty();
+        if !has_search_constraints {
+            tracing::trace!(
+                table = rhs_table.table.name(),
+                cost = ?scan_cost,
+                "using coroutine subquery access because no usable seek constraints remain"
+            );
+            return Ok(Some(AccessMethod {
+                cost: scan_cost,
+                estimated_rows_per_outer_row: *base_row_count,
+                consumed_where_terms: Default::default(),
+                params: AccessMethodParams::Subquery {
+                    iter_dir: IterationDirection::Forwards,
+                },
+            }));
+        }
+
+        let ephemeral_index =
+            materialized_subquery_ephemeral_index(rhs_table, subquery, &key_col_positions)?;
+        let (iter_dir, _is_index_ordered, order_satisfiability_bonus) =
+            materialized_subquery_order_properties(
+                rhs_table,
+                &ephemeral_index,
+                &usable_constraint_refs,
+                &rhs_constraints.constraints,
+                maybe_order_target,
+                planning_context.resolver,
+                base_row_count,
+                params,
+            );
+
+        let estimated_rows_per_outer_row =
+            if grouped_subquery_lookup_is_unique(subquery, &usable_constraint_refs) {
+                1.0
+            } else {
+                estimate_rows_per_seek(
+                    IndexInfo {
+                        unique: false,
+                        column_count: key_col_positions.len(),
+                        covering: true,
+                        rows_per_leaf_page: params.rows_per_table_page,
+                    },
+                    &rhs_constraints.constraints,
+                    &usable_constraint_refs,
+                    base_row_count,
+                    None,
+                )
+            };
+        let one_pass_scan_cost = estimate_cost_for_scan_or_seek(
+            None,
+            &[],
+            &[],
+            1.0,
+            base_row_count,
+            false,
+            params,
+            None,
         );
-        return Ok(Some(AccessMethod {
+        let append_build_cost = estimate_ephemeral_index_build_cost(*base_row_count, params);
+        let seek_setup_cost = if table_materialization_required || can_direct_materialize_index {
+            // Both table-backed materialization and direct-index materialization avoid
+            // the extra "scan table into probe index" pass. They differ in storage,
+            // not in setup work.
+            one_pass_scan_cost + append_build_cost
+        } else {
+            // Compound SELECTs and other table-backed materializations need two passes:
+            // first produce the ephemeral table, then scan it once to build the probe
+            // index used by SEARCH.
+            one_pass_scan_cost + one_pass_scan_cost + append_build_cost
+        };
+        let seek_cost = Cost(
+            input_cardinality * params.cpu_cost_per_seek
+                + input_cardinality * estimated_rows_per_outer_row * params.cpu_cost_per_row,
+        );
+        let total_cost = Cost(subquery_cost) + seek_setup_cost + seek_cost;
+        let scan_method = AccessMethod {
             cost: scan_cost,
             estimated_rows_per_outer_row: *base_row_count,
             consumed_where_terms: Default::default(),
             params: AccessMethodParams::Subquery {
                 iter_dir: IterationDirection::Forwards,
             },
-        }));
-    }
-
-    let ephemeral_index =
-        materialized_subquery_ephemeral_index(rhs_table, subquery, &key_col_positions)?;
-    let (iter_dir, _is_index_ordered, order_satisfiability_bonus) =
-        materialized_subquery_order_properties(
-            rhs_table,
-            &ephemeral_index,
-            &usable_constraint_refs,
-            &rhs_constraints.constraints,
-            maybe_order_target,
-            planning_context.resolver,
-            base_row_count,
-            params,
-        );
-
-    let estimated_rows_per_outer_row =
-        if grouped_subquery_lookup_is_unique(subquery, &usable_constraint_refs) {
-            1.0
-        } else {
-            estimate_rows_per_seek(
-                IndexInfo {
-                    unique: false,
-                    column_count: key_col_positions.len(),
-                    covering: true,
-                    rows_per_leaf_page: params.rows_per_table_page,
-                },
+        };
+        let index_method = AccessMethod {
+            cost: total_cost,
+            estimated_rows_per_outer_row,
+            consumed_where_terms: consumed_where_terms_from_constraint_refs(
                 &rhs_constraints.constraints,
                 &usable_constraint_refs,
-                base_row_count,
-                None,
-            )
+            )?,
+            params: AccessMethodParams::MaterializedSubquery {
+                index: ephemeral_index,
+                constraint_refs: usable_constraint_refs,
+                iter_dir,
+            },
         };
-    let one_pass_scan_cost =
-        estimate_cost_for_scan_or_seek(None, &[], &[], 1.0, base_row_count, false, params, None);
-    let append_build_cost = estimate_ephemeral_index_build_cost(*base_row_count, params);
-    let seek_setup_cost = if table_materialization_required || can_direct_materialize_index {
-        // Both table-backed materialization and direct-index materialization avoid
-        // the extra "scan table into probe index" pass. They differ in storage,
-        // not in setup work.
-        one_pass_scan_cost + append_build_cost
-    } else {
-        // Compound SELECTs and other table-backed materializations need two passes:
-        // first produce the ephemeral table, then scan it once to build the probe
-        // index used by SEARCH.
-        one_pass_scan_cost + one_pass_scan_cost + append_build_cost
-    };
-    let seek_cost = Cost(
-        input_cardinality * params.cpu_cost_per_seek
-            + input_cardinality * estimated_rows_per_outer_row * params.cpu_cost_per_row,
-    );
-    let total_cost = Cost(subquery_cost) + seek_setup_cost + seek_cost;
-    let scan_method = AccessMethod {
-        cost: scan_cost,
-        estimated_rows_per_outer_row: *base_row_count,
-        consumed_where_terms: Default::default(),
-        params: AccessMethodParams::Subquery {
-            iter_dir: IterationDirection::Forwards,
-        },
-    };
-    let index_method = AccessMethod {
-        cost: total_cost,
-        estimated_rows_per_outer_row,
-        consumed_where_terms: consumed_where_terms_from_constraint_refs(
-            &rhs_constraints.constraints,
-            &usable_constraint_refs,
-        )?,
-        params: AccessMethodParams::MaterializedSubquery {
-            index: ephemeral_index,
-            constraint_refs: usable_constraint_refs,
-            iter_dir,
-        },
-    };
-    let scan_cost = cost_with_where_work(&scan_method, ready_where, input_cardinality, params);
-    let index_cost = cost_with_where_work(&index_method, ready_where, input_cardinality, params);
+        let scan_cost = cost_with_where_work(&scan_method, ready_where, input_cardinality, params);
+        let index_cost =
+            cost_with_where_work(&index_method, ready_where, input_cardinality, params);
 
-    if index_cost >= scan_cost + order_satisfiability_bonus {
-        Ok(Some(scan_method))
-    } else {
-        Ok(Some(index_method))
+        if index_cost >= scan_cost + order_satisfiability_bonus {
+            Ok(Some(scan_method))
+        } else {
+            Ok(Some(index_method))
+        }
     }
 }
 
