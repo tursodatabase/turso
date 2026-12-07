@@ -815,6 +815,31 @@ fn update_cdc_records_set_column() {
     );
 }
 
+/// Before the BEFORE INSERT triggers, INSERT computes the generated columns
+/// in the form that a read of the row gives, as UPDATE does, so a trigger
+/// reads a generated column of a custom type after its ENCODE. The test needs
+/// a type whose ENCODE changes the value, and only a test dialect can make
+/// one, so this is not a sqltest.
+#[test]
+fn insert_trigger_reads_encoded_generated_columns() {
+    let db = TempDatabase::builder()
+        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
+        .build();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER,
+           g shout AS ('v' || b) STORED, h shout AS ('w' || b)) STRICT;
+         CREATE TABLE log(g, h);
+         CREATE TRIGGER tr BEFORE INSERT ON t BEGIN
+           INSERT INTO log VALUES (NEW.g, NEW.h);
+         END;
+         INSERT INTO t(a, b) VALUES (1, 1);",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT g, h FROM log"), ["'V1'|'W1'"]);
+    assert_eq!(rows(&conn, "SELECT a, b, g, h FROM t"), ["1|1|'V1'|'W1'"]);
+}
+
 /// The statement ENCODEs the value that a trigger sets in a column of a
 /// custom type. When the trigger does not set the column, the register keeps
 /// the stored value, which ENCODE keeps as it is. The trigger of tursopg
