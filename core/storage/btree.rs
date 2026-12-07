@@ -11387,7 +11387,7 @@ fn shift_pointers_left(page: &mut PageContent, cell_idx: usize) {
 
 #[cfg(test)]
 mod tests {
-    use rand::{rng, Rng};
+    use rand::Rng;
     use rand_chacha::{
         rand_core::{RngCore, SeedableRng},
         ChaCha8Rng,
@@ -11416,7 +11416,7 @@ mod tests {
     use crate::{
         storage::{
             btree::{compute_free_space, fill_cell_payload, payload_overflow_threshold_max},
-            sqlite3_ondisk::{BTreeCell, PageContent, PageType, TableLeafCell},
+            sqlite3_ondisk::{BTreeCell, PageType, TableLeafCell},
         },
         types::Value,
         Page, Pager,
@@ -11601,14 +11601,6 @@ mod tests {
         let _ = assert_overflow_cell_buffers;
     }
 
-    fn ensure_cell(page: &mut PageContent, cell_idx: usize, payload: &[u8]) {
-        let cell = page.cell_get_raw_region(cell_idx, 4096).unwrap();
-        tracing::trace!("cell idx={} start={} len={}", cell_idx, cell.0, cell.1);
-        let buf = &page.as_ptr()[cell.0..cell.0 + cell.1];
-        assert_eq!(buf.len(), payload.len());
-        assert_eq!(buf, payload);
-    }
-
     fn add_record(
         id: usize,
         pos: usize,
@@ -11670,29 +11662,6 @@ mod tests {
     }
 
     #[test]
-    fn test_insert_cell() {
-        let pager = pager_of_new_database();
-        let page = get_page(2);
-
-        let header_size = 8;
-        let regs = &[Register::Value(Value::from_i64(1))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let payload = add_record(1, 0, page.clone(), record, &pager);
-        let page_contents = page.get_contents();
-        assert_eq!(page_contents.cell_count(), 1);
-        let free = compute_free_space(page_contents, 4096).unwrap();
-        assert_eq!(free, 4096 - payload.len() - 2 - header_size);
-
-        let cell_idx = 0;
-        ensure_cell(page_contents, cell_idx, &payload);
-    }
-
-    struct Cell {
-        pos: usize,
-        payload: crate::alloc::Vec<u8>,
-    }
-
-    #[test]
     #[should_panic(expected = "page still has overflow cells")]
     fn btree_init_page_rejects_page_with_overflow_cells() {
         let page = get_page(2);
@@ -11703,40 +11672,6 @@ mod tests {
         assert_eq!(page_contents.overflow_cells.len(), 1);
 
         btree_init_page(&page, PageType::TableLeaf, 0, 4096);
-    }
-
-    #[test]
-    fn test_drop_1() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
-        let header_size = 8;
-
-        let mut total_size = 0;
-        let mut cells = Vec::new();
-        let usable_space = 4096;
-        for i in 0..3 {
-            let regs = &[Register::Value(Value::from_i64(i as i64))];
-            let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-            let payload = add_record(i, i, page.clone(), record, &pager);
-            assert_eq!(page_contents.cell_count(), i + 1);
-            let free = compute_free_space(page_contents, usable_space).unwrap();
-            total_size += payload.len() + 2;
-            assert_eq!(free, 4096 - total_size - header_size);
-            cells.push(Cell { pos: i, payload });
-        }
-
-        for (i, cell) in cells.iter().enumerate() {
-            ensure_cell(page_contents, i, &cell.payload);
-        }
-        cells.remove(1);
-        drop_cell(page_contents, 1, usable_space).unwrap();
-
-        for (i, cell) in cells.iter().enumerate() {
-            ensure_cell(page_contents, i, &cell.payload);
-        }
     }
 
     fn validate_btree(pager: Arc<Pager>, page_idx: i64) -> (usize, bool) {
@@ -12894,50 +12829,6 @@ mod tests {
     }
 
     #[test]
-    pub fn test_drop_odd() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
-        let header_size = 8;
-
-        let mut total_size = 0;
-        let mut cells = Vec::new();
-        let usable_space = 4096;
-        let total_cells = 10;
-        for i in 0..total_cells {
-            let regs = &[Register::Value(Value::from_i64(i as i64))];
-            let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-            let payload = add_record(i, i, page.clone(), record, &pager);
-            assert_eq!(page_contents.cell_count(), i + 1);
-            let free = compute_free_space(page_contents, usable_space).unwrap();
-            total_size += payload.len() + 2;
-            assert_eq!(free, 4096 - total_size - header_size);
-            cells.push(Cell { pos: i, payload });
-        }
-
-        let mut removed = 0;
-        let mut new_cells = Vec::new();
-        for cell in cells {
-            if cell.pos % 2 == 1 {
-                drop_cell(page_contents, cell.pos - removed, usable_space).unwrap();
-                removed += 1;
-            } else {
-                new_cells.push(cell);
-            }
-        }
-        let cells = new_cells;
-        for (i, cell) in cells.iter().enumerate() {
-            ensure_cell(page_contents, i, &cell.payload);
-        }
-
-        for (i, cell) in cells.iter().enumerate() {
-            ensure_cell(page_contents, i, &cell.payload);
-        }
-    }
-
-    #[test]
     fn leaf_delete_balancing_prediction_matches_underflow_after_drop() {
         let pager = pager_of_new_database();
         let usable_space = 4096;
@@ -13032,7 +12923,7 @@ mod tests {
 
     #[test]
     pub fn btree_insert_fuzz_run_overflow() {
-        btree_insert_fuzz_run(64, 32, |rng| (rng.next_u32() % 32 * 1024) as usize);
+        btree_insert_fuzz_run(64, 32, |rng| (rng.next_u32() % (32 * 1024)) as usize);
     }
 
     #[test]
@@ -13061,7 +12952,8 @@ mod tests {
     #[test]
     pub fn btree_index_reinsert_after_tryadvance_never_duplicates() {
         use crate::storage::pager::CreateBTreeFlags;
-        let (mut rng, seed) = rng_from_time_or_env();
+        let seed = 0x7341_1001u64;
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
         tracing::info!("seed: {seed}");
         for attempt in 0..8 {
             let (pager, _) = empty_btree_after_first_write_tx();
@@ -13255,7 +13147,7 @@ mod tests {
     #[test]
     #[ignore]
     pub fn fuzz_long_btree_insert_fuzz_run_overflow() {
-        btree_insert_fuzz_run(2, 5_000, |rng| (rng.next_u32() % 32 * 1024) as usize);
+        btree_insert_fuzz_run(2, 5_000, |rng| (rng.next_u32() % (32 * 1024)) as usize);
     }
 
     /// Commits the write transaction of `pager`, ends its read transaction, and checkpoints
@@ -13431,12 +13323,12 @@ mod tests {
         overflow_contents.write_u32_no_offset(0, 0);
         overflow_contents.as_ptr()[4..].fill(b'Z');
 
-        let local_payload: &'static [u8] = Box::leak(vec![b'Y'; 32].into_boxed_slice());
-        let payload_size = local_payload.len() as u64 + ((cursor.usable_space() - 4) as u64 * 2);
+        const LOCAL_PAYLOAD: &[u8] = &[b'Y'; 32];
+        let payload_size = LOCAL_PAYLOAD.len() as u64 + ((cursor.usable_space() - 4) as u64 * 2);
         let cursor_pager = cursor.pager.clone();
 
         let err = run_until_done(
-            || cursor.process_overflow_read(local_payload, 2, payload_size),
+            || cursor.process_overflow_read(LOCAL_PAYLOAD, 2, payload_size),
             &cursor_pager,
         )
         .expect_err("inconsistent overflow chain should fail with Corrupt");
@@ -13802,7 +13694,7 @@ mod tests {
         assert_btree_empty(&mut cursor2, pager.deref())?;
 
         // Insert using cursor2
-        insert_record(&mut cursor1, &pager, 1, Value::from_i64(123))?;
+        insert_record(&mut cursor2, &pager, 1, Value::from_i64(123))?;
 
         if let (_, false) = validate_btree(pager.clone(), root_page) {
             panic!("Invalid B-tree after insertion");
@@ -13990,187 +13882,17 @@ mod tests {
     }
 
     #[test]
-    pub fn test_defragment() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
-        let header_size = 8;
-
-        let mut total_size = 0;
-        let mut cells = Vec::new();
-        let usable_space = 4096;
-        for i in 0..3 {
-            let regs = &[Register::Value(Value::from_i64(i as i64))];
-            let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-            let payload = add_record(i, i, page.clone(), record, &pager);
-            assert_eq!(page_contents.cell_count(), i + 1);
-            let free = compute_free_space(page_contents, usable_space).unwrap();
-            total_size += payload.len() + 2;
-            assert_eq!(free, 4096 - total_size - header_size);
-            cells.push(Cell { pos: i, payload });
-        }
-
-        for (i, cell) in cells.iter().enumerate() {
-            ensure_cell(page_contents, i, &cell.payload);
-        }
-        cells.remove(1);
-        drop_cell(page_contents, 1, usable_space).unwrap();
-
-        for (i, cell) in cells.iter().enumerate() {
-            ensure_cell(page_contents, i, &cell.payload);
-        }
-
-        defragment_page(page_contents, usable_space, 4).unwrap();
-
-        for (i, cell) in cells.iter().enumerate() {
-            ensure_cell(page_contents, i, &cell.payload);
-        }
-    }
-
-    #[test]
-    pub fn test_drop_odd_with_defragment() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
-        let header_size = 8;
-
-        let mut total_size = 0;
-        let mut cells = Vec::new();
-        let usable_space = 4096;
-        let total_cells = 10;
-        for i in 0..total_cells {
-            let regs = &[Register::Value(Value::from_i64(i as i64))];
-            let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-            let payload = add_record(i, i, page.clone(), record, &pager);
-            assert_eq!(page_contents.cell_count(), i + 1);
-            let free = compute_free_space(page_contents, usable_space).unwrap();
-            total_size += payload.len() + 2;
-            assert_eq!(free, 4096 - total_size - header_size);
-            cells.push(Cell { pos: i, payload });
-        }
-
-        let mut removed = 0;
-        let mut new_cells = Vec::new();
-        for cell in cells {
-            if cell.pos % 2 == 1 {
-                drop_cell(page_contents, cell.pos - removed, usable_space).unwrap();
-                removed += 1;
-            } else {
-                new_cells.push(cell);
-            }
-        }
-        let cells = new_cells;
-        for (i, cell) in cells.iter().enumerate() {
-            ensure_cell(page_contents, i, &cell.payload);
-        }
-
-        defragment_page(page_contents, usable_space, 4).unwrap();
-
-        for (i, cell) in cells.iter().enumerate() {
-            ensure_cell(page_contents, i, &cell.payload);
-        }
-    }
-
-    #[test]
-    pub fn test_fuzz_drop_defragment_insert() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
-        let header_size = 8;
-
-        let mut total_size = 0;
-        let mut cells = Vec::new();
-        let usable_space = 4096;
-        let mut i = 100000;
-        let seed = rng().random();
-        tracing::info!("seed {}", seed);
-        let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        while i > 0 {
-            i -= 1;
-            match rng.next_u64() % 4 {
-                0 => {
-                    // allow appends with extra place to insert
-                    let cell_idx = rng.next_u64() as usize % (page_contents.cell_count() + 1);
-                    let free = compute_free_space(page_contents, usable_space).unwrap();
-                    let regs = &[Register::Value(Value::from_i64(i as i64))];
-                    let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-                    let mut payload: crate::alloc::Vec<u8> = crate::alloc::vec![];
-                    let mut fill_cell_payload_state = FillCellPayloadState::Start;
-                    run_until_done(
-                        || {
-                            fill_cell_payload(
-                                &PinGuard::new(page.clone()),
-                                Some(i as i64),
-                                &mut payload,
-                                cell_idx,
-                                &record,
-                                4096,
-                                &pager,
-                                &mut fill_cell_payload_state,
-                            )
-                        },
-                        &pager,
-                    )
-                    .unwrap();
-                    if (free as usize) < payload.len() + 2 {
-                        // do not try to insert overflow pages because they require balancing
-                        continue;
-                    }
-                    insert_into_cell(page_contents, &payload, cell_idx, 4096).unwrap();
-                    assert!(page_contents.overflow_cells.is_empty());
-                    total_size += payload.len() + 2;
-                    cells.insert(cell_idx, Cell { pos: i, payload });
-                }
-                1 => {
-                    if page_contents.cell_count() == 0 {
-                        continue;
-                    }
-                    let cell_idx = rng.next_u64() as usize % page_contents.cell_count();
-                    let (_, len) = page_contents
-                        .cell_get_raw_region(cell_idx, usable_space)
-                        .unwrap();
-                    drop_cell(page_contents, cell_idx, usable_space).unwrap();
-                    total_size -= len + 2;
-                    cells.remove(cell_idx);
-                }
-                2 => {
-                    defragment_page(page_contents, usable_space, 4).unwrap();
-                }
-                3 => {
-                    // check cells
-                    for (i, cell) in cells.iter().enumerate() {
-                        ensure_cell(page_contents, i, &cell.payload);
-                    }
-                    assert_eq!(page_contents.cell_count(), cells.len());
-                }
-                _ => unreachable!(),
-            }
-            let free = compute_free_space(page_contents, usable_space).unwrap();
-            assert_eq!(free, 4096 - total_size - header_size);
-        }
-    }
-
-    #[test]
     pub fn test_fuzz_drop_defragment_insert_issue_1085() {
         // This test is used to demonstrate that issue at https://github.com/tursodatabase/turso/issues/1085
         // is FIXED.
         let pager = pager_of_new_database();
-
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
         let header_size = 8;
-
-        let mut total_size = 0;
         let usable_space = 4096;
-        let mut i = 1000;
         for seed in [15292777653676891381, 9261043168681395159] {
+            let page = get_page(2);
+            let page_contents = page.get_contents();
+            let mut total_size = 0;
+            let mut i = 1000;
             tracing::info!("seed {}", seed);
             let mut rng = ChaCha8Rng::seed_from_u64(seed);
             while i > 0 {
@@ -14200,7 +13922,7 @@ mod tests {
                             &pager,
                         )
                         .unwrap();
-                        if (free as usize) < payload.len() - 2 {
+                        if free < payload.len() + 2 {
                             // do not try to insert overflow pages because they require balancing
                             continue;
                         }
@@ -14228,22 +13950,6 @@ mod tests {
                 assert_eq!(free, 4096 - total_size - header_size);
             }
         }
-    }
-
-    #[test]
-    pub fn test_free_space() {
-        let pager = pager_of_new_database();
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
-        let header_size = 8;
-        let usable_space = 4096;
-
-        let regs = &[Register::Value(Value::from_i64(0))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let payload = add_record(0, 0, page.clone(), record, &pager);
-        let free = compute_free_space(page_contents, usable_space).unwrap();
-        assert_eq!(free, 4096 - payload.len() - 2 - header_size);
     }
 
     /// A cell smaller than MINIMUM_CELL_SIZE still takes MINIMUM_CELL_SIZE
@@ -14334,239 +14040,6 @@ mod tests {
     }
 
     #[test]
-    pub fn test_defragment_1() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
-        let usable_space = 4096;
-
-        let regs = &[Register::Value(Value::from_i64(0))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let payload = add_record(0, 0, page.clone(), record, &pager);
-
-        assert_eq!(page_contents.cell_count(), 1);
-        defragment_page(page_contents, usable_space, 4).unwrap();
-        assert_eq!(page_contents.cell_count(), 1);
-        let (start, len) = page_contents.cell_get_raw_region(0, usable_space).unwrap();
-        let buf = page_contents.as_ptr();
-        assert_eq!(&payload, &buf[start..start + len]);
-    }
-
-    #[test]
-    pub fn test_insert_drop_insert() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
-        let usable_space = 4096;
-
-        let regs = &[
-            Register::Value(Value::from_i64(0)),
-            Register::Value(Value::Text(Text::new("aaaaaaaa"))),
-        ];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(0, 0, page.clone(), record, &pager);
-
-        assert_eq!(page_contents.cell_count(), 1);
-        drop_cell(page_contents, 0, usable_space).unwrap();
-        assert_eq!(page_contents.cell_count(), 0);
-
-        let regs = &[Register::Value(Value::from_i64(0))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let payload = add_record(0, 0, page.clone(), record, &pager);
-        assert_eq!(page_contents.cell_count(), 1);
-
-        let (start, len) = page_contents.cell_get_raw_region(0, usable_space).unwrap();
-        let buf = page_contents.as_ptr();
-        assert_eq!(&payload, &buf[start..start + len]);
-    }
-
-    #[test]
-    pub fn test_insert_drop_insert_multiple() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
-        let usable_space = 4096;
-
-        let regs = &[
-            Register::Value(Value::from_i64(0)),
-            Register::Value(Value::Text(Text::new("aaaaaaaa"))),
-        ];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(0, 0, page.clone(), record, &pager);
-
-        for _ in 0..100 {
-            assert_eq!(page_contents.cell_count(), 1);
-            drop_cell(page_contents, 0, usable_space).unwrap();
-            assert_eq!(page_contents.cell_count(), 0);
-
-            let regs = &[Register::Value(Value::from_i64(0))];
-            let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-            let payload = add_record(0, 0, page.clone(), record, &pager);
-            assert_eq!(page_contents.cell_count(), 1);
-
-            let (start, len) = page_contents.cell_get_raw_region(0, usable_space).unwrap();
-            let buf = page_contents.as_ptr();
-            assert_eq!(&payload, &buf[start..start + len]);
-        }
-    }
-
-    #[test]
-    pub fn test_drop_a_few_insert() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
-        let usable_space = 4096;
-
-        let regs = &[Register::Value(Value::from_i64(0))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let payload = add_record(0, 0, page.clone(), record, &pager);
-        let regs = &[Register::Value(Value::from_i64(1))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(1, 1, page.clone(), record, &pager);
-        let regs = &[Register::Value(Value::from_i64(2))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(2, 2, page.clone(), record, &pager);
-
-        drop_cell(page_contents, 1, usable_space).unwrap();
-        drop_cell(page_contents, 1, usable_space).unwrap();
-
-        ensure_cell(page_contents, 0, &payload);
-    }
-
-    #[test]
-    pub fn test_fuzz_victim_1() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
-        let usable_space = 4096;
-
-        let regs = &[Register::Value(Value::from_i64(0))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(0, 0, page.clone(), record, &pager);
-
-        let regs = &[Register::Value(Value::from_i64(0))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(0, 0, page.clone(), record, &pager);
-        drop_cell(page_contents, 0, usable_space).unwrap();
-
-        defragment_page(page_contents, usable_space, 4).unwrap();
-
-        let regs = &[Register::Value(Value::from_i64(0))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(0, 1, page.clone(), record, &pager);
-
-        drop_cell(page_contents, 0, usable_space).unwrap();
-
-        let regs = &[Register::Value(Value::from_i64(0))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(0, 1, page.clone(), record, &pager);
-    }
-
-    #[test]
-    pub fn test_fuzz_victim_2() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-        let usable_space = 4096;
-        let insert = |pos, page| {
-            let regs = &[Register::Value(Value::from_i64(0))];
-            let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-            let _ = add_record(0, pos, page, record, &pager);
-        };
-        let drop = |pos, page| {
-            drop_cell(page, pos, usable_space).unwrap();
-        };
-        let defragment = |page| {
-            defragment_page(page, usable_space, 4).unwrap();
-        };
-
-        defragment(page.get_contents());
-        defragment(page.get_contents());
-        insert(0, page.clone());
-        drop(0, page.get_contents());
-        insert(0, page.clone());
-        drop(0, page.get_contents());
-        insert(0, page.clone());
-        defragment(page.get_contents());
-        defragment(page.get_contents());
-        drop(0, page.get_contents());
-        defragment(page.get_contents());
-        insert(0, page.clone());
-        drop(0, page.get_contents());
-        insert(0, page.clone());
-        insert(1, page.clone());
-        insert(1, page.clone());
-        insert(0, page.clone());
-        drop(3, page.get_contents());
-        drop(2, page.get_contents());
-        compute_free_space(page.get_contents(), usable_space).unwrap();
-    }
-
-    #[test]
-    pub fn test_fuzz_victim_3() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-        let usable_space = 4096;
-        let insert = |pos, page| {
-            let regs = &[Register::Value(Value::from_i64(0))];
-            let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-            let _ = add_record(0, pos, page, record, &pager);
-        };
-        let drop = |pos, page| {
-            drop_cell(page, pos, usable_space).unwrap();
-        };
-        let defragment = |page| {
-            defragment_page(page, usable_space, 4).unwrap();
-        };
-        let regs = &[Register::Value(Value::from_i64(0))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let mut payload: crate::alloc::Vec<u8> = crate::alloc::vec![];
-        let mut fill_cell_payload_state = FillCellPayloadState::Start;
-        run_until_done(
-            || {
-                fill_cell_payload(
-                    &PinGuard::new(page.clone()),
-                    Some(0),
-                    &mut payload,
-                    0,
-                    &record,
-                    4096,
-                    &pager,
-                    &mut fill_cell_payload_state,
-                )
-            },
-            &pager,
-        )
-        .unwrap();
-
-        insert(0, page.clone());
-        defragment(page.get_contents());
-        insert(0, page.clone());
-        defragment(page.get_contents());
-        insert(0, page.clone());
-        drop(2, page.get_contents());
-        drop(0, page.get_contents());
-        let free = compute_free_space(page.get_contents(), usable_space).unwrap();
-        let total_size = payload.len() + 2;
-        assert_eq!(
-            free,
-            usable_space - page.get_contents().header_size() - total_size
-        );
-        dbg!(free);
-    }
-
-    #[test]
     pub fn btree_insert_sequential() {
         let (pager, root_page) = empty_btree();
         let mut keys = Vec::new();
@@ -14606,42 +14079,6 @@ mod tests {
             let exists = run_until_done(|| cursor.exists(&key), pager.deref()).unwrap();
             assert!(exists, "key not found {key}");
         }
-    }
-
-    #[test]
-    pub fn test_big_payload_compute_free() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-        let usable_space = 4096;
-        let regs = &[Register::Value(Value::Blob(crate::alloc::vec![0; 3600]))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let mut payload: crate::alloc::Vec<u8> = crate::alloc::vec![];
-        let mut fill_cell_payload_state = FillCellPayloadState::Start;
-        run_until_done(
-            || {
-                fill_cell_payload(
-                    &PinGuard::new(page.clone()),
-                    Some(0),
-                    &mut payload,
-                    0,
-                    &record,
-                    4096,
-                    &pager,
-                    &mut fill_cell_payload_state,
-                )
-            },
-            &pager,
-        )
-        .unwrap();
-        insert_into_cell(page.get_contents(), &payload, 0, 4096).unwrap();
-        let free = compute_free_space(page.get_contents(), usable_space).unwrap();
-        let total_size = payload.len() + 2;
-        assert_eq!(
-            free,
-            usable_space - page.get_contents().header_size() - total_size
-        );
-        dbg!(free);
     }
 
     /// Does what NewRowid followed by an Insert without a seek do on one
@@ -14717,22 +14154,9 @@ mod tests {
         assert!(!cursor.has_record());
     }
 
-    #[test]
-    fn new_rowid_after_delete_appends_after_last_row() {
-        let (pager, root_page, mut cursor) = three_rows_with_middle_deleted();
-        let new_rowid = append_with_new_rowid(&mut cursor, &pager);
-        assert_eq!(new_rowid, 4);
-        assert_eq!(scan_rowids(&pager, root_page), vec![1, 3, 4]);
-        let found = run_until_done(
-            || cursor.seek(SeekKey::TableRowId(4), SeekOp::GE { eq_only: true }),
-            pager.deref(),
-        )
-        .unwrap();
-        assert_eq!(found, SeekResult::Found);
-    }
-
-    /// Same as above over more tree shapes: one leaf or many, deleting the
-    /// first, middle, or last row, or every row one by one.
+    /// After a delete, NewRowid followed by Insert must append after the last
+    /// row over any tree shape: one leaf or many, deleting the first, middle,
+    /// or last row, or every row one by one.
     #[test]
     fn new_rowid_after_delete_appends_after_last_row_in_any_tree_shape() {
         for n in [1i64, 2, 3, 10, 200] {
@@ -14937,6 +14361,8 @@ mod tests {
             }
         }
 
+        model_property_tests::assert_db_integrity(&pager, &[1, root_page]);
+
         // Verify that records with key < 500 and key > 3500 still exist in the BTree.
         for i in 1..=10000 {
             if (500..=3500).contains(&i) {
@@ -15003,7 +14429,7 @@ mod tests {
         }
         let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, num_columns);
         let _c = cursor.move_to_root().unwrap();
-        for i in 0..iterations {
+        for (i, expected_text) in huge_texts.iter().enumerate().take(iterations) {
             run_until_done(|| cursor.next(), pager.deref()).unwrap();
             let has_next = cursor.has_record();
             if !has_next {
@@ -15013,6 +14439,17 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(rowid, i as i64, "got!=expected");
+            let text =
+                model_property_tests::with_record(&mut cursor, pager.deref(), |rec| {
+                    match rec.get_value(0).unwrap() {
+                        ValueRef::Text(t) => t.as_str().to_string(),
+                        other => panic!("expected Text value, got {other:?}"),
+                    }
+                });
+            assert_eq!(
+                &text, expected_text,
+                "overflow payload mismatch for row {i}"
+            );
         }
     }
 
@@ -15112,111 +14549,6 @@ mod tests {
 
     fn run_until_done<T>(action: impl FnMut() -> IOResultOr<T>, pager: &Pager) -> Result<T> {
         pager.io.block(action)
-    }
-
-    #[test]
-    fn test_free_array() {
-        let (mut rng, seed) = rng_from_time_or_env();
-        tracing::info!("seed={}", seed);
-
-        const ITERATIONS: usize = 10000;
-        for _ in 0..ITERATIONS {
-            let mut cell_array = CellArray {
-                cell_payloads: crate::alloc::vec![],
-                cell_count_per_page_cumulative: [0; MAX_NEW_SIBLING_PAGES_AFTER_BALANCE],
-            };
-            let mut cells_cloned = Vec::new();
-            let (pager, _) = empty_btree();
-            let page_type = PageType::TableLeaf;
-            let page = run_until_done(|| pager.allocate_page(), &pager).unwrap();
-            btree_init_page(&page, page_type, 0, pager.usable_space());
-
-            let mut size = (rng.next_u64() % 100) as u16;
-            let mut i = 0;
-            // add a bunch of cells
-            while compute_free_space(page.get_contents(), pager.usable_space()).unwrap()
-                >= size as usize + 10
-            {
-                insert_cell(i, size, page.clone(), pager.clone());
-                i += 1;
-                size = (rng.next_u64() % 1024) as u16;
-            }
-
-            // Create cell array with references to cells inserted
-            let contents = page.get_contents();
-            for cell_idx in 0..contents.cell_count() {
-                let buf = contents.as_ptr();
-                let (start, len) = contents
-                    .cell_get_raw_region(cell_idx, pager.usable_space())
-                    .unwrap();
-                cell_array
-                    .cell_payloads
-                    .push(to_static_buf(&mut buf[start..start + len]));
-                cells_cloned.push(buf[start..start + len].to_vec());
-            }
-
-            debug_validate_cells!(contents, pager.usable_space());
-
-            // now free a prefix or suffix of cells added
-            let cells_before_free = contents.cell_count();
-            let size = rng.next_u64() as usize % cells_before_free;
-            let prefix = rng.next_u64() % 2 == 0;
-            let start = if prefix {
-                0
-            } else {
-                contents.cell_count() - size
-            };
-            let removed =
-                page_free_array(contents, start, size, &cell_array, pager.usable_space()).unwrap();
-            // shift if needed
-            if prefix {
-                shift_cells_left(contents, cells_before_free, removed);
-            }
-
-            assert_eq!(removed, size);
-            assert_eq!(contents.cell_count(), cells_before_free - size);
-            #[cfg(debug_assertions)]
-            debug_validate_cells_core(contents, pager.usable_space());
-            // check cells are correct
-            let mut cell_idx_cloned = if prefix { size } else { 0 };
-            for cell_idx in 0..contents.cell_count() {
-                let buf = contents.as_ptr();
-                let (start, len) = contents
-                    .cell_get_raw_region(cell_idx, pager.usable_space())
-                    .unwrap();
-                let cell_in_page = &buf[start..start + len];
-                let cell_in_array = &cells_cloned[cell_idx_cloned];
-                assert_eq!(cell_in_page, cell_in_array);
-                cell_idx_cloned += 1;
-            }
-        }
-    }
-
-    fn insert_cell(cell_idx: u64, size: u16, page: PageRef, pager: Arc<Pager>) {
-        let mut payload: crate::alloc::Vec<u8> = crate::alloc::vec![];
-        let regs = &[Register::Value(Value::Blob(
-            crate::alloc::vec![0; size as usize],
-        ))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let mut fill_cell_payload_state = FillCellPayloadState::Start;
-        let contents = page.get_contents();
-        run_until_done(
-            || {
-                fill_cell_payload(
-                    &PinGuard::new(page.clone()),
-                    Some(cell_idx as i64),
-                    &mut payload,
-                    cell_idx as usize,
-                    &record,
-                    pager.usable_space(),
-                    &pager,
-                    &mut fill_cell_payload_state,
-                )
-            },
-            &pager,
-        )
-        .unwrap();
-        insert_into_cell(contents, &payload, cell_idx as usize, pager.usable_space()).unwrap();
     }
 
     /// Direct red-first coverage for the pager-level cursor registry and
@@ -15918,14 +15250,33 @@ mod tests {
         use std::collections::HashSet;
 
         use quickcheck::{quickcheck, TestResult};
+        use rand_chacha::{
+            rand_core::{RngCore, SeedableRng},
+            ChaCha8Rng,
+        };
+        use test_log::test;
 
         use crate::storage::btree::{
-            compute_free_space, defragment_page, drop_cell, insert_into_cell,
+            allocate_cell_space, btree_init_page, compute_free_space, defragment_page, drop_cell,
+            edit_page, fill_cell_payload, find_free_slot, free_cell_range, insert_into_cell,
+            overflow_pages_expected_for_cell, payload_overflow_threshold_max,
+            payload_overflow_threshold_min, to_static_buf, CellArray, FillCellPayloadState,
+            PayloadLimits, PinGuard, MAX_NEW_SIBLING_PAGES_AFTER_BALANCE, MINIMUM_CELL_SIZE,
         };
-        use crate::storage::sqlite3_ondisk::{write_varint, PageContent, CELL_PTR_SIZE_BYTES};
-        use crate::PageRef;
+        use crate::storage::sqlite3_ondisk::{
+            write_varint, DatabaseHeader, PageContent, PageType, CELL_PTR_SIZE_BYTES,
+        };
+        use crate::util::IOExt;
+        use crate::{
+            io::Buffer,
+            storage::page_cache::PageCache,
+            types::{ImmutableRecord, Value},
+            vdbe::Register,
+            Page, PageRef,
+        };
+        use std::sync::Arc;
 
-        use super::get_page;
+        use super::{empty_pager, get_page, run_until_done};
 
         const PAGE_SIZE: usize = 4096;
         const MIN_INSERTED_CELLS: usize = 6;
@@ -16091,7 +15442,7 @@ mod tests {
         /// [payload_size varint][rowid varint][record(header + blob data)].
         ///
         /// The body is synthetic but stable, so byte-level equality checks are deterministic.
-        fn make_table_leaf_cell(rowid: u64, data_size: usize) -> Vec<u8> {
+        pub(super) fn make_table_leaf_cell(rowid: u64, data_size: usize) -> Vec<u8> {
             let mut cell = Vec::new();
             let serial_type = (data_size as u64) * 2 + 12;
 
@@ -16465,6 +15816,512 @@ mod tests {
                 TestResult::passed()
             }
         }
+
+        quickcheck! {
+            // Invariant: when a page has 2 non-adjacent freeblocks (exercising
+            // `defragment_page_fast`'s two-freeblock shift path), fast defrag
+            // and full defrag produce identical logical cells and free space.
+            fn prop_defragment_fast_two_freeblocks_matches_full(
+                raw_sizes: Vec<u8>,
+                insert_hints: Vec<u8>,
+                drop_a: u8,
+                drop_b: u8
+            ) -> TestResult {
+                let cell_sizes = normalize_sizes(&raw_sizes);
+                if cell_sizes.len() < 8 {
+                    return TestResult::discard();
+                }
+
+                let page_fast = get_page(2);
+                let mut outcome = fill_page_with_model(&page_fast, &cell_sizes, &insert_hints);
+                if outcome.expected.len() < 8 {
+                    return TestResult::discard();
+                }
+
+                // Clone the exact raw page bytes so both pages start with identical
+                // physical cell placement before dropping two cells.
+                let page_full = get_page(3);
+                page_full
+                    .get_contents()
+                    .as_ptr()
+                    .copy_from_slice(page_fast.get_contents().as_ptr());
+
+                let fast_contents = page_fast.get_contents();
+                let full_contents = page_full.get_contents();
+
+                let idx1 = drop_a as usize % outcome.expected.len();
+                outcome.expected.remove(idx1);
+                drop_cell(fast_contents, idx1, PAGE_SIZE).unwrap();
+                drop_cell(full_contents, idx1, PAGE_SIZE).unwrap();
+
+                let idx2 = drop_b as usize % outcome.expected.len();
+                outcome.expected.remove(idx2);
+                drop_cell(fast_contents, idx2, PAGE_SIZE).unwrap();
+                drop_cell(full_contents, idx2, PAGE_SIZE).unwrap();
+
+                // Require 2 distinct freeblocks so `defragment_page_fast` actually
+                // exercises its two-freeblock branch.
+                let fb1 = fast_contents.first_freeblock();
+                if fb1 == 0 {
+                    return TestResult::discard();
+                }
+                let (fb2, _) = fast_contents.read_freeblock(fb1);
+                if fb2 == 0 {
+                    return TestResult::discard();
+                }
+
+                defragment_page(fast_contents, PAGE_SIZE, 4).unwrap();
+                defragment_page(full_contents, PAGE_SIZE, -1).unwrap();
+
+                strict_validate_page(fast_contents, PAGE_SIZE, Some(&outcome.expected));
+                strict_validate_page(full_contents, PAGE_SIZE, Some(&outcome.expected));
+                assert_eq!(
+                    compute_free_space(fast_contents, PAGE_SIZE).unwrap(),
+                    compute_free_space(full_contents, PAGE_SIZE).unwrap()
+                );
+                assert_eq!(fast_contents.first_freeblock(), 0);
+                TestResult::passed()
+            }
+        }
+
+        /// Page-layout property across non-default configurations: Page 1 (`offset = 100`),
+        /// 512 B and 4096 B pages, reserved tail bytes, and all four B-tree page types
+        /// (`TableLeaf`, `TableInterior`, `IndexLeaf`, `IndexInterior`).
+        #[test]
+        fn multi_config_page_layout_invariants() {
+            let configs: &[(usize, PageType, usize, usize)] = &[
+                (1, PageType::TableLeaf, 4096, 4096),
+                (1, PageType::TableInterior, 4096, 4096 - 32),
+                (2, PageType::TableLeaf, 512, 512 - 32),
+                (2, PageType::TableInterior, 512, 512),
+                (2, PageType::IndexLeaf, 512, 512 - 16),
+                (2, PageType::IndexInterior, 1024, 1024 - 32),
+            ];
+            let mut rng = ChaCha8Rng::seed_from_u64(0x5A17_0001);
+            for &(page_id, page_type, page_size, usable_space) in configs {
+                let offset = if page_id == 1 {
+                    DatabaseHeader::SIZE
+                } else {
+                    0
+                };
+                let page = make_custom_page(page_id, page_type, page_size, offset, usable_space);
+                let contents = page.get_contents();
+                let mut expected: Vec<Vec<u8>> = Vec::new();
+                let mut next_key = 1u64;
+
+                for _ in 0..160 {
+                    match rng.next_u32() % 5 {
+                        0 | 1 => {
+                            let body_len = (rng.next_u32() as usize % 36) + 1;
+                            let cell = make_cell_for_page_type(page_type, next_key, body_len);
+                            next_key += 1;
+                            let free = compute_free_space(contents, usable_space).unwrap();
+                            let needed = cell.len().max(MINIMUM_CELL_SIZE) + CELL_PTR_SIZE_BYTES;
+                            if needed > free {
+                                continue;
+                            }
+                            let idx = if expected.is_empty() {
+                                0
+                            } else {
+                                rng.next_u32() as usize % (expected.len() + 1)
+                            };
+                            insert_into_cell(contents, &cell, idx, usable_space).unwrap();
+                            expected.insert(idx, cell);
+                        }
+                        2 | 3 if !expected.is_empty() => {
+                            let idx = rng.next_u32() as usize % expected.len();
+                            drop_cell(contents, idx, usable_space).unwrap();
+                            expected.remove(idx);
+                        }
+                        _ => {
+                            let max_frag = if rng.next_u32() % 2 == 0 { 4 } else { -1 };
+                            defragment_page(contents, usable_space, max_frag).unwrap();
+                        }
+                    }
+                    strict_validate_page(contents, usable_space, Some(&expected));
+                }
+            }
+        }
+
+        /// Direct model test for `edit_page`, `page_free_array`, and `page_insert_array`
+        /// across prefix/suffix trims, prepends/appends, >10 freed cells flushing the
+        /// coalesce buffer, and interleaved `overflow_cells`.
+        #[test]
+        fn edit_page_matches_slice_model() {
+            let mut rng = ChaCha8Rng::seed_from_u64(0xED17_9A6E);
+            for case in 0..64 {
+                let page = get_page(2);
+                let contents = page.get_contents();
+                let usable_space = PAGE_SIZE;
+
+                let prefix_len = (rng.next_u32() % 14) as usize;
+                let suffix_len = (rng.next_u32() % 14) as usize;
+                let old_count = 14 + (rng.next_u32() % 18) as usize;
+                let total_len = prefix_len + old_count + suffix_len;
+
+                let owned_cells: Vec<Vec<u8>> = (0..total_len)
+                    .map(|i| {
+                        let data_len = 8 + (rng.next_u32() as usize % 40);
+                        make_table_leaf_cell((case * 1000 + i) as u64, data_len)
+                    })
+                    .collect();
+
+                // Populate `page` with `owned_cells[prefix_len .. prefix_len + old_count]`.
+                // Insert regular cells first, then append 1-2 trailing `overflow_cells`
+                // (preserving `insert_into_cell`'s sequential-overflow invariant).
+                let start_old = prefix_len;
+                let overflow_count = if case % 3 == 0 {
+                    2
+                } else if case % 3 == 1 {
+                    1
+                } else {
+                    0
+                };
+                let on_page_count = old_count - overflow_count;
+                for rel in 0..on_page_count {
+                    insert_into_cell(contents, &owned_cells[start_old + rel], rel, usable_space)
+                        .unwrap();
+                }
+                for rel in on_page_count..old_count {
+                    let mut ov = crate::alloc::vec![];
+                    ov.extend_from_slice(&owned_cells[start_old + rel]);
+                    contents
+                        .overflow_cells
+                        .push(crate::storage::sqlite3_ondisk::OverflowCell {
+                            index: rel,
+                            payload: std::pin::Pin::new(ov),
+                        });
+                }
+                assert_eq!(
+                    contents.cell_count() + contents.overflow_cells.len(),
+                    old_count
+                );
+
+                // Pick an overlapping new window `[start_new, start_new + count_new)`
+                // (matching `balance_non_root`'s contract) covering prefix trim, suffix trim,
+                // prepend, append, and >10 freed cells to flush `page_free_array`'s buffer.
+                let end_old = start_old + old_count;
+                let start_new = rng.next_u32() as usize % end_old;
+                let min_end = (start_old + 1).max(start_new + 1);
+                let end_new = min_end + (rng.next_u32() as usize % (total_len - min_end + 1));
+                let mut count_new = end_new - start_new;
+                while count_new > 1
+                    && owned_cells[start_new..start_new + count_new]
+                        .iter()
+                        .map(|c| c.len().max(MINIMUM_CELL_SIZE) + CELL_PTR_SIZE_BYTES)
+                        .sum::<usize>()
+                        > usable_space - contents.header_size()
+                {
+                    count_new -= 1;
+                }
+                if start_new + count_new <= start_old {
+                    continue;
+                }
+
+                // Build `cell_array` just like `balance_non_root`: prefix/suffix entries
+                // point to external buffers, on-page cells point into `page`'s buffer,
+                // and overflow cells point into `overflow_cells`.
+                let mut cell_array = CellArray {
+                    cell_payloads: crate::alloc::vec![],
+                    cell_count_per_page_cumulative: [0; MAX_NEW_SIBLING_PAGES_AFTER_BALANCE],
+                };
+                let mut external_storage = owned_cells.clone();
+                for cell in &mut external_storage[..start_old] {
+                    cell_array
+                        .cell_payloads
+                        .push(to_static_buf(cell.as_mut_slice()));
+                }
+                for rel in 0..on_page_count {
+                    let (off, len) = contents.cell_get_raw_region(rel, usable_space).unwrap();
+                    let buf = contents.as_ptr();
+                    cell_array
+                        .cell_payloads
+                        .push(to_static_buf(&mut buf[off..off + len]));
+                }
+                for ov in &mut contents.overflow_cells {
+                    let slice: &mut [u8] = ov.payload.as_mut().get_mut();
+                    cell_array.cell_payloads.push(to_static_buf(slice));
+                }
+                for cell in &mut external_storage[end_old..] {
+                    cell_array
+                        .cell_payloads
+                        .push(to_static_buf(cell.as_mut_slice()));
+                }
+
+                edit_page(
+                    contents,
+                    start_old,
+                    start_new,
+                    count_new,
+                    &cell_array,
+                    usable_space,
+                )
+                .unwrap();
+                contents.overflow_cells.clear();
+
+                let expected = &owned_cells[start_new..start_new + count_new];
+                strict_validate_page(contents, usable_space, Some(expected));
+            }
+        }
+
+        /// Verifies the SQLite 60-byte fragmentation threshold in `find_free_slot` /
+        /// `allocate_cell_space` (57 vs 58 fragmented bytes) and triple-coalescing
+        /// in `free_cell_range` when fragments border both sides of a freed cell.
+        #[test]
+        fn freeblock_fragmentation_limit_and_triple_coalesce() {
+            // Part 1: fragmentation threshold at 57 vs 58 bytes.
+            let page = get_page(2);
+            let contents = page.get_contents();
+            // Create a 16-byte freeblock at offset 3000 with content area at 2000.
+            contents.write_cell_content_area(2000);
+            contents.write_first_freeblock(3000);
+            contents.write_freeblock(3000, 16, None);
+            contents.write_fragmented_bytes_count(58);
+            // At 58 fragmented bytes, `find_free_slot` refuses to leave even a 0-byte or
+            // 3-byte fragment because `58 + 3 > 60`.
+            assert_eq!(find_free_slot(contents, PAGE_SIZE, 13).unwrap(), None);
+
+            contents.write_fragmented_bytes_count(57);
+            // At 57 fragmented bytes, a 13-byte allocation from a 16-byte block leaves a
+            // 3-byte fragment (57 + 3 == 60), which is allowed.
+            assert_eq!(find_free_slot(contents, PAGE_SIZE, 13).unwrap(), Some(3000));
+            assert_eq!(contents.num_frag_free_bytes(), 60);
+            assert_eq!(contents.first_freeblock(), 0);
+
+            // Part 2: triple-coalesce in `free_cell_range` with 2-byte fragment on the left
+            // and 3-byte fragment on the right:
+            //   [3000..3010 prev_fb] [3010..3012 2B frag] [3012..3022 freed] [3022..3025 3B frag] [3025..3040 next_fb]
+            let page2 = get_page(3);
+            let c2 = page2.get_contents();
+            c2.write_cell_content_area(2500);
+            c2.write_first_freeblock(3000);
+            c2.write_freeblock(3000, 10, Some(3025));
+            c2.write_freeblock(3025, 15, None);
+            c2.write_fragmented_bytes_count(5);
+
+            free_cell_range(c2, 3012, 10, PAGE_SIZE).unwrap();
+            assert_eq!(c2.first_freeblock(), 3000);
+            assert_eq!(c2.read_freeblock(3000), (0, 40));
+            assert_eq!(c2.num_frag_free_bytes(), 0);
+
+            // Part 3: allocate_cell_space falls back to defrag when unallocated space < 2 bytes
+            // even though a freeblock exists.
+            let page3 = get_page(4);
+            let c3 = page3.get_contents();
+            let cell = make_table_leaf_cell(1, 20);
+            let mut expected = Vec::new();
+            while compute_free_space(c3, PAGE_SIZE).unwrap() >= cell.len() + CELL_PTR_SIZE_BYTES {
+                let c = make_table_leaf_cell(expected.len() as u64 + 1, 20);
+                insert_into_cell(c3, &c, expected.len(), PAGE_SIZE).unwrap();
+                expected.push(c);
+            }
+            // Drop a middle cell to create a freeblock while unallocated gap stays tiny.
+            drop_cell(c3, 2, PAGE_SIZE).unwrap();
+            expected.remove(2);
+            let free_space = compute_free_space(c3, PAGE_SIZE).unwrap();
+            let allocated = allocate_cell_space(c3, 20, PAGE_SIZE, free_space).unwrap() as usize;
+            assert!(allocated >= c3.cell_content_area() as usize);
+            assert!(allocated + 20 <= PAGE_SIZE);
+        }
+
+        /// Verifies `PayloadLimits`, `payload_overflow_threshold_max/min`,
+        /// `overflow_pages_expected_for_cell`, and `fill_cell_payload` at exact
+        /// overflow boundaries across page sizes, reserved tail bytes, and
+        /// `TableLeaf`, `IndexLeaf`, and `IndexInterior` page types.
+        #[test]
+        fn payload_limits_and_fill_cell_payload_boundaries() {
+            for (page_size, reserved) in [(512u32, 0u8), (512, 32), (1024, 0), (4096, 32)] {
+                let pager = empty_pager(page_size, PageCache::default());
+                run_until_done(|| pager.allocate_page1(), &pager).unwrap();
+                if reserved > 0 {
+                    pager.set_reserved_space(reserved);
+                }
+                let usable = page_size as usize - reserved as usize;
+                let limits = PayloadLimits::new(usable);
+                let ov_data = usable - 4;
+
+                for page_type in [
+                    PageType::TableLeaf,
+                    PageType::IndexLeaf,
+                    PageType::IndexInterior,
+                ] {
+                    let max_local = payload_overflow_threshold_max(page_type, usable);
+                    let min_local = payload_overflow_threshold_min(page_type, usable);
+                    assert_eq!(limits.max_local(page_type), max_local);
+                    assert_eq!(limits.min_local, min_local);
+
+                    let page = make_custom_page(2, page_type, page_size as usize, 0, usable);
+                    if page_type == PageType::IndexInterior {
+                        // `fill_cell_payload` on an `IndexInterior` page copies the left-child
+                        // pointer from the existing cell being overwritten at `cell_idx`.
+                        let mut seed_cell = make_cell_for_page_type(page_type, 1, 8);
+                        seed_cell[0..4].copy_from_slice(&77u32.to_be_bytes());
+                        insert_into_cell(page.get_contents(), &seed_cell, 0, usable).unwrap();
+                    }
+                    let boundary_blob_lens = [
+                        0usize,
+                        1,
+                        max_local.saturating_sub(12),
+                        max_local.saturating_sub(4),
+                        max_local,
+                        max_local + 1,
+                        min_local + ov_data - 1,
+                        min_local + ov_data,
+                        min_local + ov_data + 1,
+                        ov_data * 2 + 7,
+                    ];
+
+                    for &blob_len in &boundary_blob_lens {
+                        let regs = [Register::Value(Value::Blob(
+                            crate::alloc::vec![0x5A; blob_len],
+                        ))];
+                        let record = ImmutableRecord::from_registers(&regs, regs.len()).unwrap();
+                        let total_payload = record.get_payload().len();
+                        let mut cell_payload = crate::alloc::vec![];
+                        let mut state = FillCellPayloadState::Start;
+                        let left_child = if page_type == PageType::IndexInterior {
+                            Some(77i64)
+                        } else {
+                            None
+                        };
+                        let rowid = if page_type == PageType::TableLeaf {
+                            Some(42i64)
+                        } else {
+                            None
+                        };
+                        run_until_done(
+                            || {
+                                fill_cell_payload(
+                                    &PinGuard::new(page.clone()),
+                                    rowid.or(left_child),
+                                    &mut cell_payload,
+                                    0,
+                                    &record,
+                                    usable,
+                                    &pager,
+                                    &mut state,
+                                )
+                            },
+                            &pager,
+                        )
+                        .unwrap();
+
+                        let mut offset = 0usize;
+                        if page_type == PageType::IndexInterior {
+                            assert_eq!(
+                                u32::from_be_bytes(cell_payload[0..4].try_into().unwrap()),
+                                77,
+                                "IndexInterior cell must preserve left child pointer"
+                            );
+                            offset = 4;
+                        }
+                        let (parsed_size, n) =
+                            crate::storage::sqlite3_ondisk::read_varint(&cell_payload[offset..])
+                                .unwrap();
+                        assert_eq!(parsed_size as usize, total_payload);
+                        offset += n;
+                        if page_type == PageType::TableLeaf {
+                            let (parsed_rowid, m) = crate::storage::sqlite3_ondisk::read_varint(
+                                &cell_payload[offset..],
+                            )
+                            .unwrap();
+                            assert_eq!(parsed_rowid, 42);
+                            offset += m;
+                        }
+
+                        if total_payload <= max_local {
+                            assert_eq!(&cell_payload[offset..], record.get_payload());
+                        } else {
+                            let local_len = cell_payload.len() - offset - 4;
+                            assert!(local_len >= min_local && local_len <= max_local);
+                            let expected_ov = overflow_pages_expected_for_cell(
+                                total_payload as u64,
+                                local_len,
+                                usable,
+                            );
+                            assert!(expected_ov >= 1);
+
+                            // Reconstruct full payload from local + overflow chain and check trailing zeros.
+                            let mut reconstructed =
+                                cell_payload[offset..offset + local_len].to_vec();
+                            let mut next = u32::from_be_bytes(
+                                cell_payload[cell_payload.len() - 4..].try_into().unwrap(),
+                            );
+                            let mut actual_ov = 0usize;
+                            while next != 0 {
+                                let (ov_page, _) =
+                                    pager.io.block(|| pager.read_page(next as i64)).unwrap();
+                                while ov_page.is_locked() {
+                                    pager.io.step().unwrap();
+                                }
+                                let raw = ov_page.get_contents().as_ptr();
+                                next = u32::from_be_bytes(raw[0..4].try_into().unwrap());
+                                let remaining = total_payload - reconstructed.len();
+                                let take = remaining.min(ov_data);
+                                reconstructed.extend_from_slice(&raw[4..4 + take]);
+                                // Trailing bytes after payload through page end (including reserved bytes) must be zero.
+                                assert!(
+                                    raw[4 + take..page_size as usize].iter().all(|&b| b == 0),
+                                    "non-zero trailing/reserved bytes on overflow page"
+                                );
+                                actual_ov += 1;
+                            }
+                            assert_eq!(actual_ov, expected_ov);
+                            assert_eq!(reconstructed.as_slice(), record.get_payload());
+                        }
+                    }
+                }
+            }
+        }
+
+        #[allow(clippy::arc_with_non_send_sync)]
+        fn make_custom_page(
+            id: usize,
+            page_type: PageType,
+            page_size: usize,
+            offset: usize,
+            usable_space: usize,
+        ) -> PageRef {
+            let page = Arc::new(Page::new(id as i64));
+            page.get()
+                .set_buffer(Arc::new(Buffer::new_temporary(page_size)));
+            page.set_loaded();
+            btree_init_page(&page, page_type, offset, usable_space);
+            page
+        }
+
+        fn make_cell_for_page_type(page_type: PageType, key: u64, data_size: usize) -> Vec<u8> {
+            match page_type {
+                PageType::TableLeaf => make_table_leaf_cell(key, data_size),
+                PageType::TableInterior => {
+                    let mut cell = Vec::new();
+                    cell.extend_from_slice(&((key as u32) + 2).to_be_bytes());
+                    let mut buf = [0u8; 9];
+                    let n = write_varint(&mut buf, key);
+                    cell.extend_from_slice(&buf[..n]);
+                    cell
+                }
+                PageType::IndexLeaf | PageType::IndexInterior => {
+                    let mut cell = Vec::new();
+                    if page_type == PageType::IndexInterior {
+                        cell.extend_from_slice(&((key as u32) + 2).to_be_bytes());
+                    }
+                    let serial_type = (data_size as u64) * 2 + 12;
+                    let mut serial_buf = [0u8; 9];
+                    let serial_len = write_varint(&mut serial_buf, serial_type);
+                    let mut hdr_buf = [0u8; 9];
+                    let hdr_len = write_varint(&mut hdr_buf, (1 + serial_len) as u64);
+                    let payload_size = (hdr_len + serial_len + data_size) as u64;
+                    let mut ps_buf = [0u8; 9];
+                    let ps_len = write_varint(&mut ps_buf, payload_size);
+                    cell.extend_from_slice(&ps_buf[..ps_len]);
+                    cell.extend_from_slice(&hdr_buf[..hdr_len]);
+                    cell.extend_from_slice(&serial_buf[..serial_len]);
+                    cell.extend(vec![0xCD; data_size]);
+                    cell
+                }
+            }
+        }
     }
 
     /// Corruption-handling properties.
@@ -16475,38 +16332,12 @@ mod tests {
         use quickcheck::quickcheck;
 
         use crate::storage::btree::{compute_free_space, defragment_page, insert_into_cell};
-        use crate::storage::sqlite3_ondisk::write_varint;
+        use crate::LimboError;
 
         use super::get_page;
+        use super::property_tests::make_table_leaf_cell;
 
         const PAGE_SIZE: usize = 4096;
-
-        fn make_table_leaf_cell(rowid: u64, data_size: usize) -> Vec<u8> {
-            let mut cell = Vec::new();
-            let serial_type = (data_size as u64) * 2 + 12;
-
-            let mut header_buf = [0u8; 9];
-            let mut serial_buf = [0u8; 9];
-            let serial_len = write_varint(&mut serial_buf, serial_type);
-            let header_size = 1 + serial_len;
-            let header_size_len = write_varint(&mut header_buf, header_size as u64);
-
-            let mut record = Vec::new();
-            record.extend_from_slice(&header_buf[..header_size_len]);
-            record.extend_from_slice(&serial_buf[..serial_len]);
-            record.extend(vec![0xCC; data_size]);
-
-            let payload_size = record.len() as u64;
-            let mut payload_size_buf = [0u8; 9];
-            let payload_size_len = write_varint(&mut payload_size_buf, payload_size);
-            cell.extend_from_slice(&payload_size_buf[..payload_size_len]);
-
-            let mut rowid_buf = [0u8; 9];
-            let rowid_len = write_varint(&mut rowid_buf, rowid);
-            cell.extend_from_slice(&rowid_buf[..rowid_len]);
-            cell.extend_from_slice(&record);
-            cell
-        }
 
         quickcheck! {
             // Desired invariant: malformed freeblock pointer values should return Corrupt errors.
@@ -16515,7 +16346,7 @@ mod tests {
                 let contents = page.get_contents();
                 let bad_ptr = ((seed as usize % (PAGE_SIZE - 1)) + 1) as u16; // 1..=4095, always < initial cell_content_area (4096)
                 contents.write_first_freeblock(bad_ptr);
-                compute_free_space(contents, PAGE_SIZE).is_err()
+                matches!(compute_free_space(contents, PAGE_SIZE), Err(LimboError::Corrupt(_)))
             }
         }
 
@@ -16534,26 +16365,46 @@ mod tests {
                 let next = (base + 1) as u16; // intentionally invalid relative to size constraints
                 contents.write_first_freeblock(cur);
                 contents.write_freeblock(cur, 8, Some(next));
-                compute_free_space(contents, PAGE_SIZE).is_err()
+                matches!(compute_free_space(contents, PAGE_SIZE), Err(LimboError::Corrupt(_)))
             }
         }
 
         quickcheck! {
-            // Desired invariant: malformed freeblock metadata should return Corrupt errors.
-            fn prop_defragment_returns_err_on_malformed_freeblock_chain(seed: u8) -> bool {
+            // Desired invariant: malformed freeblock chains (backwards next pointer or
+            // overlapping next pointer) return Corrupt from defragment_page.
+            fn prop_defragment_returns_err_on_malformed_freeblock_chain(
+                cell_seed: u8,
+                offset_seed: u16,
+                overlap_next: bool
+            ) -> bool {
                 let page = get_page(2);
                 let contents = page.get_contents();
 
                 // Ensure page is non-empty so defragmentation doesn't early-return.
-                let cell = make_table_leaf_cell(1, (seed as usize % 24) + 1);
+                let cell = make_table_leaf_cell(1, (cell_seed as usize % 24) + 1);
                 if insert_into_cell(contents, &cell, 0, PAGE_SIZE).is_err() {
                     return true;
                 }
 
-                // Construct malformed chain: first freeblock points "backwards".
-                contents.write_first_freeblock(100);
-                contents.write_freeblock(100, 8, Some(90));
-                defragment_page(contents, PAGE_SIZE, 4).is_err()
+                // Place a malformed freeblock chain safely below the live cell.
+                let cell_area = contents.cell_content_area() as usize;
+                let max_base = cell_area.saturating_sub(32);
+                if max_base <= 64 {
+                    return true;
+                }
+                let base = 64 + (offset_seed as usize % (max_base - 64));
+                let cur = base as u16;
+                let bad_next = if overlap_next {
+                    (base + 4) as u16 // overlaps [cur, cur + 8) with 0 next pointer at cur + 4
+                } else {
+                    (base - 8) as u16 // points backwards
+                };
+                contents.write_first_freeblock(cur);
+                contents.write_freeblock(cur, 8, Some(bad_next));
+                // Ensure `bad_next` terminates the 2-block chain (buffer cache may hold stale bytes)
+                // so `defragment_page` enters `defragment_page_fast`.
+                contents.write_u16_no_offset(bad_next as usize, 0);
+                matches!(defragment_page(contents, PAGE_SIZE, 4), Err(LimboError::Corrupt(_)))
             }
         }
     }
@@ -16614,5 +16465,2443 @@ mod tests {
             run_until_done(|| cursor.next(), pager.deref()).unwrap();
         }
         assert_eq!(rowids, (1..=65).collect::<Vec<i64>>());
+    }
+
+    /// Seeded state-machine and differential property tests driven through
+    /// `BTreeCursor` / `CursorTrait` against in-memory `BTreeMap` oracles.
+    mod model_property_tests {
+        use std::cmp::Ordering;
+        use std::collections::BTreeMap;
+
+        use test_log::test;
+        use turso_ast::SortOrder;
+
+        use super::*;
+        use crate::schema::{BTreeCharacteristics, BTreeTable, ColDef, Column, Type};
+        use crate::storage::pager::CreateBTreeFlags;
+        use crate::translate::collate::{CollationSeq, TextCollation};
+
+        const ALL_SEEK_OPS: [SeekOp; 6] = [
+            SeekOp::GT,
+            SeekOp::GE { eq_only: false },
+            SeekOp::GE { eq_only: true },
+            SeekOp::LT,
+            SeekOp::LE { eq_only: false },
+            SeekOp::LE { eq_only: true },
+        ];
+
+        /// Stateful model test for table B-trees across 512 B and 4096 B pages:
+        /// exercises inserts, overwrites (in-place, grow, shrink, local/overflow
+        /// transitions), deletes (merges and root collapse), all 6 `SeekOp`s,
+        /// `exists`, `count`, forward/backward scans, direction reversals,
+        /// `clear_btree`, and full `integrity_check` with freelist conservation.
+        #[test]
+        fn table_btree_model_operations_and_integrity() {
+            for page_size in [512u32, 4096u32] {
+                for seed in [1u64, 2, 3, 4] {
+                    run_table_model_case(page_size, seed);
+                }
+            }
+        }
+
+        /// Differential test proving the loaded-leaf seek shortcut
+        /// (`try_start_seek_on_current_table_leaf`) matches a fresh root-descent
+        /// cursor on every `SeekOp`, including leaf boundaries, deletes, splits,
+        /// and `TryAdvance` follow-up steps.
+        #[test]
+        fn table_loaded_leaf_seek_shortcut_matches_root_seek() {
+            for page_size in [512u32, 4096u32] {
+                for seed in [11u64, 12] {
+                    run_loaded_leaf_seek_parity_case(page_size, seed);
+                }
+            }
+        }
+
+        /// Stateful model test for index B-trees with mixed `ASC`/`DESC`,
+        /// `COLLATE NOCASE`, `NULL`s, duplicates, and overflowing keys across
+        /// 512 B and 4096 B pages: exercises inserts, deletes (including interior
+        /// dividers), all 6 `SeekOp`s, `seek_unpacked` parity, prefix seeks,
+        /// forward/backward/zig-zag iteration, `count`, `rowid`, `clear_btree`,
+        /// and full `integrity_check`.
+        #[test]
+        fn index_btree_model_operations_and_integrity() {
+            for (page_size, has_rowid) in [(512u32, true), (512u32, false), (4096u32, true)] {
+                for seed in [21u64, 22] {
+                    run_index_model_case(page_size, has_rowid, seed);
+                }
+            }
+        }
+
+        /// Stateful model test for `WITHOUT ROWID` tables constructed via
+        /// `BTreeCursor::new_without_rowid_table_boxed`: exercises composite
+        /// `(TEXT COLLATE NOCASE ASC, INTEGER DESC)` primary keys, overwrites
+        /// on leaf and interior cells, deletes, all 6 `SeekOp`s, `seek_unpacked`,
+        /// forward/backward scans, `count`, and full `integrity_check`.
+        #[test]
+        fn without_rowid_table_model_operations_and_integrity() {
+            for seed in [31u64, 32] {
+                run_without_rowid_model_case(512, seed);
+            }
+        }
+
+        fn run_table_model_case(page_size: u32, seed: u64) {
+            let (pager, root_page) =
+                empty_btree_with_page_size(page_size, CreateBTreeFlags::new_table());
+            let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 2);
+            let mut model: BTreeMap<i64, Vec<u8>> = BTreeMap::new();
+            let mut rng = ChaCha8Rng::seed_from_u64(seed ^ ((page_size as u64) << 32));
+            let usable = pager.usable_space();
+            let max_local = payload_overflow_threshold_max(PageType::TableLeaf, usable);
+            let min_local = payload_overflow_threshold_min(PageType::TableLeaf, usable);
+
+            let mut max_depth = 1usize;
+            // Seed enough medium rows so 512 B reaches depth >= 3 and 4096 B reaches depth >= 2
+            // before random overwrites, deletes, merges, and root collapse run.
+            let (seed_count, seed_size) = if page_size == 512 {
+                (100i64, 260)
+            } else {
+                (24i64, 400)
+            };
+            for i in 0..seed_count {
+                let rowid = i * 7 - 200;
+                let bytes = make_pattern_bytes(rowid, 999, seed_size);
+                let record = make_blob_record(&bytes);
+                run_until_done(
+                    || cursor.seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true }),
+                    &pager,
+                )
+                .unwrap();
+                run_until_done(
+                    || cursor.insert(&BTreeKey::new_table_rowid(rowid, Some(&record))),
+                    &pager,
+                )
+                .unwrap();
+                model.insert(rowid, bytes);
+            }
+            max_depth = max_depth.max(tree_depth(&pager, root_page));
+
+            let total_ops = if page_size == 512 { 220 } else { 140 };
+            for step in 0..total_ops {
+                let op = rng.next_u32() % 100;
+                if op < 48 {
+                    // Insert new key or overwrite existing key.
+                    let rowid = if !model.is_empty() && rng.next_u32() % 3 == 0 {
+                        pick_map_key(&model, &mut rng)
+                    } else {
+                        pick_table_rowid(&mut rng)
+                    };
+                    let size = pick_payload_size(
+                        &mut rng,
+                        usable,
+                        max_local,
+                        min_local,
+                        model.get(&rowid).map(Vec::len),
+                    );
+                    let bytes = make_pattern_bytes(rowid, step as u32, size);
+                    let record = make_blob_record(&bytes);
+                    run_until_done(
+                        || cursor.seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true }),
+                        &pager,
+                    )
+                    .unwrap();
+                    run_until_done(
+                        || cursor.insert(&BTreeKey::new_table_rowid(rowid, Some(&record))),
+                        &pager,
+                    )
+                    .unwrap();
+                    model.insert(rowid, bytes);
+                } else if op < 86 && !model.is_empty() {
+                    // Delete one key (occasionally delete a contiguous batch to force merges).
+                    let batch = if rng.next_u32() % 12 == 0 { 8 } else { 1 };
+                    for _ in 0..batch {
+                        if model.is_empty() {
+                            break;
+                        }
+                        let rowid = pick_map_key(&model, &mut rng);
+                        let res = run_until_done(
+                            || {
+                                cursor
+                                    .seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true })
+                            },
+                            &pager,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            res,
+                            SeekResult::Found,
+                            "seed={seed} page_size={page_size} step={step}: missing key {rowid}"
+                        );
+                        run_until_done(|| cursor.delete(), &pager).unwrap();
+                        model.remove(&rowid);
+                    }
+                } else if op < 95 {
+                    // Verify all 6 SeekOps on a target key near existing keys or edges.
+                    let target = pick_table_probe_rowid(&model, &mut rng);
+                    for seek_op in ALL_SEEK_OPS {
+                        assert_table_seek_matches_model(
+                            &mut cursor,
+                            &pager,
+                            &model,
+                            target,
+                            seek_op,
+                            &format!("seed={seed} page_size={page_size} step={step}"),
+                        );
+                    }
+                    let exists =
+                        run_until_done(|| cursor.exists(&Value::from_i64(target)), &pager).unwrap();
+                    assert_eq!(exists, model.contains_key(&target));
+                } else {
+                    // Direction reversal probe starting from a random key.
+                    let target = pick_table_probe_rowid(&model, &mut rng);
+                    assert_table_zigzag_matches_model(&mut cursor, &pager, &model, target);
+                }
+
+                if step % 45 == 44 {
+                    max_depth = max_depth.max(tree_depth(&pager, root_page));
+                    assert_table_full_scans_and_count(&mut cursor, &pager, &model);
+                    assert_db_integrity(&pager, &[1, root_page]);
+                }
+            }
+
+            max_depth = max_depth.max(tree_depth(&pager, root_page));
+            if page_size == 512 {
+                assert!(
+                    max_depth >= 3,
+                    "512 B table workload should reach depth >= 3 (got {max_depth})"
+                );
+            } else {
+                assert!(
+                    max_depth >= 2,
+                    "4096 B table workload should reach depth >= 2 (got {max_depth})"
+                );
+            }
+            assert_table_full_scans_and_count(&mut cursor, &pager, &model);
+            assert_db_integrity(&pager, &[1, root_page]);
+
+            if seed % 2 == 0 {
+                // Drain via delete to exercise merges and balance-shallower root collapse.
+                let mut remaining: Vec<i64> = model.keys().copied().collect();
+                while let Some(rowid) = remaining.pop() {
+                    let res = run_until_done(
+                        || cursor.seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true }),
+                        &pager,
+                    )
+                    .unwrap();
+                    assert_eq!(res, SeekResult::Found);
+                    run_until_done(|| cursor.delete(), &pager).unwrap();
+                    model.remove(&rowid);
+                }
+                assert_eq!(
+                    tree_depth(&pager, root_page),
+                    1,
+                    "draining all rows must collapse root back to a single leaf"
+                );
+                assert_table_full_scans_and_count(&mut cursor, &pager, &model);
+                assert_db_integrity(&pager, &[1, root_page]);
+                let (db_size, freelist_pages) = read_db_and_freelist_counts(&pager);
+                assert_eq!(
+                    freelist_pages,
+                    db_size - 2,
+                    "draining all rows must return every non-root page to the freelist"
+                );
+            } else {
+                // Clear via clear_btree and verify removed count + complete freelist recovery.
+                let expected_removed = model.len() as u64;
+                let removed = run_until_done(|| cursor.clear_btree(), &pager).unwrap();
+                assert_eq!(removed, expected_removed);
+                model.clear();
+                assert_table_full_scans_and_count(&mut cursor, &pager, &model);
+                assert_db_integrity(&pager, &[1, root_page]);
+                let (db_size, freelist_pages) = read_db_and_freelist_counts(&pager);
+                assert_eq!(
+                    freelist_pages,
+                    db_size - 2,
+                    "clear_btree must return every non-root and overflow page to the freelist"
+                );
+            }
+        }
+
+        fn run_loaded_leaf_seek_parity_case(page_size: u32, seed: u64) {
+            let (pager, root_page) =
+                empty_btree_with_page_size(page_size, CreateBTreeFlags::new_table());
+            let mut positioned = BTreeCursor::new_table(pager.clone(), root_page, 1);
+            let mut rng = ChaCha8Rng::seed_from_u64(seed ^ ((page_size as u64) << 32));
+            let mut keys = Vec::new();
+
+            let count = if page_size == 512 { 140 } else { 180 };
+            for i in 0..count {
+                let rowid = (i as i64) * 3 - 60;
+                let payload_len = if page_size == 512 { 24 } else { 96 };
+                let record = make_blob_record(&make_pattern_bytes(rowid, 0, payload_len));
+                run_until_done(
+                    || positioned.seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true }),
+                    &pager,
+                )
+                .unwrap();
+                run_until_done(
+                    || positioned.insert(&BTreeKey::new_table_rowid(rowid, Some(&record))),
+                    &pager,
+                )
+                .unwrap();
+                keys.push(rowid);
+            }
+
+            // Delete a few interior keys to create uneven gaps across leaves.
+            for idx in [0usize, 1, 25, 26, 27, 70, keys.len() - 1] {
+                if idx < keys.len() {
+                    let rowid = keys[idx];
+                    run_until_done(
+                        || {
+                            positioned
+                                .seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true })
+                        },
+                        &pager,
+                    )
+                    .unwrap();
+                    run_until_done(|| positioned.delete(), &pager).unwrap();
+                }
+            }
+
+            // Probe random targets reusing `positioned` against a fresh cursor each time.
+            let min_k = keys[0] - 5;
+            let max_k = keys[keys.len() - 1] + 5;
+            for step in 0..250 {
+                // Occasionally jump to an existing key first so the next seek starts on a loaded leaf.
+                if step % 3 == 0 {
+                    let anchor = keys[rng.next_u32() as usize % keys.len()];
+                    run_until_done(
+                        || {
+                            positioned
+                                .seek(SeekKey::TableRowId(anchor), SeekOp::GE { eq_only: true })
+                        },
+                        &pager,
+                    )
+                    .unwrap();
+                }
+                let target = if step % 5 == 0 {
+                    let base = keys[rng.next_u32() as usize % keys.len()];
+                    base + (rng.next_u32() % 5) as i64 - 2
+                } else {
+                    min_k + (rng.next_u64() % (max_k - min_k + 1) as u64) as i64
+                };
+                let seek_op = ALL_SEEK_OPS[rng.next_u32() as usize % ALL_SEEK_OPS.len()];
+
+                let mut fresh = BTreeCursor::new_table(pager.clone(), root_page, 1);
+                let res_pos = run_until_done(
+                    || positioned.seek(SeekKey::TableRowId(target), seek_op),
+                    &pager,
+                )
+                .unwrap();
+                let res_fresh =
+                    run_until_done(|| fresh.seek(SeekKey::TableRowId(target), seek_op), &pager)
+                        .unwrap();
+                assert_eq!(
+                    res_pos, res_fresh,
+                    "seed={seed} page_size={page_size} step={step} target={target} op={seek_op:?}"
+                );
+
+                let row_pos = resolve_table_seek_rowid(&mut positioned, &pager, res_pos, seek_op);
+                let row_fresh = resolve_table_seek_rowid(&mut fresh, &pager, res_fresh, seek_op);
+                assert_eq!(
+                    row_pos, row_fresh,
+                    "resolved rowid mismatch: seed={seed} page_size={page_size} step={step} target={target} op={seek_op:?}"
+                );
+            }
+        }
+
+        fn run_index_model_case(page_size: u32, has_rowid: bool, seed: u64) {
+            let (pager, root_page) =
+                empty_btree_with_page_size(page_size, CreateBTreeFlags::new_index());
+            let index_def = make_rich_index_def(root_page, has_rowid);
+            let num_cols = index_def.columns.len() + usize::from(has_rowid);
+            let mut cursor =
+                BTreeCursor::new_index(pager.clone(), root_page, &index_def, num_cols).unwrap();
+            let mut model: BTreeMap<IndexTestKey, ()> = BTreeMap::new();
+            let mut rng = ChaCha8Rng::seed_from_u64(
+                seed ^ ((page_size as u64) << 24) ^ ((has_rowid as u64) << 16),
+            );
+            let usable = pager.usable_space();
+            let max_local = payload_overflow_threshold_max(PageType::IndexLeaf, usable);
+
+            let mut max_depth = 1usize;
+            if page_size == 512 {
+                // Seed enough ~75 B keys to guarantee a 3-level index tree so
+                // interior-divider seeks, backward scans, deletes, and merges run.
+                for i in 0..70i64 {
+                    let key = IndexTestKey {
+                        c0: Some(format!("seed{:02}", i % 10)),
+                        c1: Some(i),
+                        c2: make_pattern_bytes(i, 777, 75),
+                        rowid: if has_rowid { 50_000 + i } else { 0 },
+                    };
+                    let record = key.to_record(has_rowid);
+                    run_until_done(
+                        || {
+                            cursor.seek(
+                                SeekKey::IndexKey(record.as_record_ref()),
+                                SeekOp::GE { eq_only: true },
+                            )
+                        },
+                        &pager,
+                    )
+                    .unwrap();
+                    run_until_done(
+                        || cursor.insert(&BTreeKey::new_index_key(record.as_record_ref())),
+                        &pager,
+                    )
+                    .unwrap();
+                    model.insert(key, ());
+                }
+                max_depth = max_depth.max(tree_depth(&pager, root_page));
+            }
+
+            let total_ops = if page_size == 512 { 220 } else { 130 };
+            for step in 0..total_ops {
+                let op = rng.next_u32() % 100;
+                if op < 55 {
+                    let key =
+                        make_random_index_key(&mut rng, has_rowid, max_local, usable, step as i64);
+                    if model.contains_key(&key) {
+                        continue;
+                    }
+                    let record = key.to_record(has_rowid);
+                    let res = run_until_done(
+                        || {
+                            cursor.seek(
+                                SeekKey::IndexKey(record.as_record_ref()),
+                                SeekOp::GE { eq_only: true },
+                            )
+                        },
+                        &pager,
+                    )
+                    .unwrap();
+                    assert_eq!(res, SeekResult::NotFound);
+                    run_until_done(
+                        || cursor.insert(&BTreeKey::new_index_key(record.as_record_ref())),
+                        &pager,
+                    )
+                    .unwrap();
+                    model.insert(key, ());
+                } else if op < 80 && !model.is_empty() {
+                    let batch = if rng.next_u32() % 10 == 0 { 6 } else { 1 };
+                    for _ in 0..batch {
+                        if model.is_empty() {
+                            break;
+                        }
+                        let key = pick_map_key(&model, &mut rng);
+                        let record = key.to_record(has_rowid);
+                        let res = run_until_done(
+                            || {
+                                cursor.seek(
+                                    SeekKey::IndexKey(record.as_record_ref()),
+                                    SeekOp::GE { eq_only: true },
+                                )
+                            },
+                            &pager,
+                        )
+                        .unwrap();
+                        let landed = resolve_index_seek_key(
+                            &mut cursor,
+                            &pager,
+                            res,
+                            SeekOp::GE { eq_only: true },
+                            has_rowid,
+                        );
+                        assert_eq!(landed.as_ref(), Some(&key));
+                        run_until_done(|| cursor.delete(), &pager).unwrap();
+                        model.remove(&key);
+                    }
+                } else {
+                    // Test full-key seeks and prefix seeks with both seek() and seek_unpacked().
+                    let probe = if !model.is_empty() && rng.next_u32() % 2 == 0 {
+                        pick_map_key(&model, &mut rng)
+                    } else {
+                        make_random_index_key(
+                            &mut rng,
+                            has_rowid,
+                            max_local,
+                            usable,
+                            step as i64 + 10_000,
+                        )
+                    };
+                    let prefix_len = match rng.next_u32() % 3 {
+                        0 => 1,
+                        1 => 2,
+                        _ => num_cols,
+                    };
+                    let prefix_regs = probe.to_prefix_registers(prefix_len, has_rowid);
+                    let prefix_rec =
+                        ImmutableRecord::from_registers(&prefix_regs, prefix_regs.len()).unwrap();
+
+                    for seek_op in ALL_SEEK_OPS {
+                        let expected = model_seek_index(&model, &probe, prefix_len, seek_op);
+
+                        let res_packed = run_until_done(
+                            || cursor.seek(SeekKey::IndexKey(prefix_rec.as_record_ref()), seek_op),
+                            &pager,
+                        )
+                        .unwrap();
+                        let got_packed = resolve_index_seek_key(
+                            &mut cursor,
+                            &pager,
+                            res_packed,
+                            seek_op,
+                            has_rowid,
+                        );
+                        assert_eq!(
+                            got_packed, expected,
+                            "packed seek mismatch: seed={seed} page_size={page_size} step={step} prefix_len={prefix_len} op={seek_op:?}"
+                        );
+
+                        let res_unpacked =
+                            run_until_done(|| cursor.seek_unpacked(&prefix_regs, seek_op), &pager)
+                                .unwrap();
+                        let got_unpacked = resolve_index_seek_key(
+                            &mut cursor,
+                            &pager,
+                            res_unpacked,
+                            seek_op,
+                            has_rowid,
+                        );
+                        assert_eq!(
+                            got_unpacked, expected,
+                            "unpacked seek mismatch: seed={seed} page_size={page_size} step={step} prefix_len={prefix_len} op={seek_op:?}"
+                        );
+                    }
+                }
+
+                if step % 45 == 44 {
+                    max_depth = max_depth.max(tree_depth(&pager, root_page));
+                    assert_index_scans_zigzag_and_count(&mut cursor, &pager, &model, has_rowid);
+                    assert_db_integrity(&pager, &[1, root_page]);
+                }
+            }
+
+            max_depth = max_depth.max(tree_depth(&pager, root_page));
+            if page_size == 512 {
+                assert!(
+                    max_depth >= 3,
+                    "512 B index workload should reach depth >= 3 (got {max_depth})"
+                );
+            }
+            assert_index_scans_zigzag_and_count(&mut cursor, &pager, &model, has_rowid);
+            assert_db_integrity(&pager, &[1, root_page]);
+
+            let expected_removed = model.len() as u64;
+            let removed = run_until_done(|| cursor.clear_btree(), &pager).unwrap();
+            assert_eq!(removed, expected_removed);
+            model.clear();
+            assert_index_scans_zigzag_and_count(&mut cursor, &pager, &model, has_rowid);
+            assert_db_integrity(&pager, &[1, root_page]);
+            let (db_size, freelist_pages) = read_db_and_freelist_counts(&pager);
+            assert_eq!(
+                freelist_pages,
+                db_size - 2,
+                "clear_btree on index must return every non-root and overflow page to freelist"
+            );
+        }
+
+        fn run_without_rowid_model_case(page_size: u32, seed: u64) {
+            let (pager, root_page) =
+                empty_btree_with_page_size(page_size, CreateBTreeFlags::new_index());
+            let table = make_without_rowid_table(root_page);
+            let mut cursor =
+                BTreeCursor::new_without_rowid_table_boxed(pager.clone(), root_page, &table, 3);
+            assert!(!cursor.has_rowid());
+
+            let mut model: BTreeMap<WithoutRowidPk, Vec<u8>> = BTreeMap::new();
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            let usable = pager.usable_space();
+            let max_local = payload_overflow_threshold_max(PageType::IndexLeaf, usable);
+            let min_local = payload_overflow_threshold_min(PageType::IndexLeaf, usable);
+
+            for step in 0..180 {
+                let op = rng.next_u32() % 100;
+                if op < 55 {
+                    let pk = if !model.is_empty() && rng.next_u32() % 3 == 0 {
+                        pick_map_key(&model, &mut rng)
+                    } else {
+                        make_random_without_rowid_pk(&mut rng)
+                    };
+                    let size = pick_payload_size(
+                        &mut rng,
+                        usable,
+                        max_local,
+                        min_local,
+                        model.get(&pk).map(Vec::len),
+                    );
+                    let val = make_pattern_bytes(pk.k1, step as u32, size);
+                    let row_rec = pk.to_row_record(&val);
+                    let pk_rec = pk.to_pk_record();
+                    let res = run_until_done(
+                        || {
+                            cursor.seek(
+                                SeekKey::IndexKey(pk_rec.as_record_ref()),
+                                SeekOp::GE { eq_only: true },
+                            )
+                        },
+                        &pager,
+                    )
+                    .unwrap();
+                    if matches!(res, SeekResult::TryAdvance) {
+                        // Matching key lives on an interior divider; advance onto it before overwrite.
+                        run_until_done(|| cursor.next(), &pager).unwrap();
+                    }
+                    run_until_done(
+                        || cursor.insert(&BTreeKey::new_index_key(row_rec.as_record_ref())),
+                        &pager,
+                    )
+                    .unwrap();
+                    model.insert(pk, val);
+                } else if op < 80 && !model.is_empty() {
+                    let pk = pick_map_key(&model, &mut rng);
+                    let pk_rec = pk.to_pk_record();
+                    let res = run_until_done(
+                        || {
+                            cursor.seek(
+                                SeekKey::IndexKey(pk_rec.as_record_ref()),
+                                SeekOp::GE { eq_only: true },
+                            )
+                        },
+                        &pager,
+                    )
+                    .unwrap();
+                    if matches!(res, SeekResult::TryAdvance) {
+                        run_until_done(|| cursor.next(), &pager).unwrap();
+                    } else {
+                        assert_eq!(res, SeekResult::Found);
+                    }
+                    run_until_done(|| cursor.delete(), &pager).unwrap();
+                    model.remove(&pk);
+                } else {
+                    let probe = if !model.is_empty() && rng.next_u32() % 2 == 0 {
+                        pick_map_key(&model, &mut rng)
+                    } else {
+                        make_random_without_rowid_pk(&mut rng)
+                    };
+                    let pk_regs = probe.to_pk_registers();
+                    let pk_rec = probe.to_pk_record();
+                    for seek_op in ALL_SEEK_OPS {
+                        let expected = model_seek_map(&model, &probe, seek_op)
+                            .map(|(k, v)| (k.clone(), v.clone()));
+
+                        let r1 = run_until_done(
+                            || cursor.seek(SeekKey::IndexKey(pk_rec.as_record_ref()), seek_op),
+                            &pager,
+                        )
+                        .unwrap();
+                        let got1 = resolve_without_rowid_seek(&mut cursor, &pager, r1, seek_op);
+                        assert_eq!(got1, expected, "seed={seed} step={step} op={seek_op:?}");
+
+                        let r2 = run_until_done(|| cursor.seek_unpacked(&pk_regs, seek_op), &pager)
+                            .unwrap();
+                        let got2 = resolve_without_rowid_seek(&mut cursor, &pager, r2, seek_op);
+                        assert_eq!(
+                            got2, expected,
+                            "unpacked mismatch: seed={seed} step={step} op={seek_op:?}"
+                        );
+                    }
+                }
+
+                if step % 45 == 44 {
+                    assert_without_rowid_scans_and_count(&mut cursor, &pager, &model);
+                    assert_db_integrity(&pager, &[1, root_page]);
+                }
+            }
+
+            assert_without_rowid_scans_and_count(&mut cursor, &pager, &model);
+            assert_db_integrity(&pager, &[1, root_page]);
+        }
+
+        pub(super) fn empty_btree_with_page_size(
+            page_size: u32,
+            flags: CreateBTreeFlags,
+        ) -> (Arc<Pager>, i64) {
+            let pager = empty_pager(page_size, PageCache::default());
+            run_until_done(|| pager.allocate_page1(), &pager).unwrap();
+            let root = run_until_done(|| pager.btree_create(&flags), &pager).unwrap() as i64;
+            (pager, root)
+        }
+
+        pub(super) fn assert_db_integrity(pager: &Arc<Pager>, roots: &[i64]) {
+            let (errors, state, freelist_pages, db_size) = run_integrity_check_raw(pager, roots);
+            assert!(
+                errors.is_empty(),
+                "integrity_check reported errors: {errors:?}"
+            );
+            assert_eq!(
+                state.freelist_count.actual_count, freelist_pages,
+                "freelist count mismatch"
+            );
+            for page_no in 2..=db_size {
+                assert!(
+                    state.page_reference.contains_key(&(page_no as i64)),
+                    "page {page_no} of {db_size} was leaked (referenced by neither tree nor freelist)"
+                );
+            }
+        }
+
+        pub(super) fn run_integrity_check_raw(
+            pager: &Arc<Pager>,
+            roots: &[i64],
+        ) -> (
+            crate::alloc::Vec<IntegrityCheckError>,
+            IntegrityCheckState,
+            usize,
+            usize,
+        ) {
+            let (db_size, freelist_pages, freelist_trunk) = pager
+                .io
+                .block(|| {
+                    pager.with_header(|h| {
+                        (
+                            h.database_size.get() as usize,
+                            h.freelist_pages.get() as usize,
+                            h.freelist_trunk_page.get() as i64,
+                        )
+                    })
+                })
+                .unwrap();
+            let mut state = IntegrityCheckState::new(db_size);
+            let mut errors = crate::alloc::vec![];
+
+            if freelist_trunk > 0 {
+                state.set_expected_freelist_count(freelist_pages);
+                state
+                    .start(freelist_trunk, PageCategory::FreeListTrunk, &mut errors)
+                    .unwrap();
+                run_until_done(
+                    || integrity_check(&mut state, &mut errors, pager, None),
+                    pager,
+                )
+                .unwrap();
+            }
+
+            for &root in roots {
+                state
+                    .start(root, PageCategory::Normal, &mut errors)
+                    .unwrap();
+                run_until_done(
+                    || integrity_check(&mut state, &mut errors, pager, None),
+                    pager,
+                )
+                .unwrap();
+            }
+            (errors, state, freelist_pages, db_size)
+        }
+
+        pub(super) fn load_page(pager: &Pager, page_id: i64) -> PageRef {
+            let (page, _) = pager.io.block(|| pager.read_page(page_id)).unwrap();
+            while page.is_locked() {
+                pager.io.step().unwrap();
+            }
+            page
+        }
+
+        pub(super) fn read_db_and_freelist_counts(pager: &Pager) -> (u32, u32) {
+            pager
+                .io
+                .block(|| pager.with_header(|h| (h.database_size.get(), h.freelist_pages.get())))
+                .unwrap()
+        }
+
+        pub(super) fn tree_depth(pager: &Pager, root_page: i64) -> usize {
+            let mut depth = 1usize;
+            let mut page_id = root_page;
+            loop {
+                let page = load_page(pager, page_id);
+                let contents = page.get_contents();
+                if contents.is_leaf() {
+                    return depth;
+                }
+                depth += 1;
+                page_id = if contents.cell_count() > 0 {
+                    contents.cell_interior_read_left_child_page(0).unwrap() as i64
+                } else {
+                    contents.rightmost_pointer().unwrap().unwrap() as i64
+                };
+            }
+        }
+
+        fn pick_map_key<K: Clone, V>(map: &BTreeMap<K, V>, rng: &mut ChaCha8Rng) -> K {
+            let idx = rng.next_u32() as usize % map.len();
+            map.keys().nth(idx).unwrap().clone()
+        }
+
+        fn pick_table_rowid(rng: &mut ChaCha8Rng) -> i64 {
+            match rng.next_u32() % 5 {
+                0 => -((rng.next_u32() % 500) as i64) - 1,
+                1 => (rng.next_u32() % 200) as i64,
+                2 => ((rng.next_u32() % 200) as i64) << 18,
+                3 => ((rng.next_u32() % 200) as i64) << 36,
+                _ => (rng.next_u32() % 64) as i64 - 32,
+            }
+        }
+
+        fn pick_table_probe_rowid(model: &BTreeMap<i64, Vec<u8>>, rng: &mut ChaCha8Rng) -> i64 {
+            if model.is_empty() {
+                return pick_table_rowid(rng);
+            }
+            match rng.next_u32() % 6 {
+                0 => *model.keys().next().unwrap() - 1,
+                1 => *model.keys().next_back().unwrap() + 1,
+                2 => pick_map_key(model, rng),
+                3 => pick_map_key(model, rng).saturating_sub(1),
+                4 => pick_map_key(model, rng).saturating_add(1),
+                _ => pick_table_rowid(rng),
+            }
+        }
+
+        fn pick_payload_size(
+            rng: &mut ChaCha8Rng,
+            usable: usize,
+            max_local: usize,
+            min_local: usize,
+            existing_len: Option<usize>,
+        ) -> usize {
+            if let Some(prev) = existing_len {
+                match rng.next_u32() % 4 {
+                    0 => return prev,                          // Same-size in-place overwrite path.
+                    1 => return (rng.next_u32() % 4) as usize, // Shrink to tiny local.
+                    2 => return max_local + 32,                // Grow to overflow.
+                    _ => {}
+                }
+            }
+            match rng.next_u32() % 10 {
+                0 => 0,
+                1 => (rng.next_u32() % 4) as usize,
+                2 => max_local.saturating_sub(8),
+                3 => max_local.saturating_sub(1),
+                4 => max_local,
+                5 => max_local + 1,
+                6 => min_local + (usable - 4),
+                7 => (usable - 4) * 2 + 13,
+                _ => (rng.next_u32() as usize % max_local.clamp(1, 180)) + 1,
+            }
+        }
+
+        pub(super) fn make_pattern_bytes(key: i64, gen: u32, len: usize) -> Vec<u8> {
+            let mut out = Vec::with_capacity(len);
+            let mut x = (key as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(gen as u64);
+            for _ in 0..len {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                out.push((x >> 56) as u8);
+            }
+            out
+        }
+
+        pub(super) fn blob_value(bytes: &[u8]) -> Value {
+            let mut buf = crate::alloc::vec![];
+            buf.extend_from_slice(bytes);
+            Value::Blob(buf)
+        }
+
+        pub(super) fn make_blob_record(bytes: &[u8]) -> ImmutableRecord {
+            let regs = [Register::Value(blob_value(bytes))];
+            ImmutableRecord::from_registers(&regs, regs.len()).unwrap()
+        }
+
+        pub(super) fn with_record<T>(
+            cursor: &mut BTreeCursor,
+            pager: &Pager,
+            f: impl FnOnce(&ImmutableRecord) -> T,
+        ) -> T {
+            loop {
+                match cursor.record().unwrap() {
+                    IOResult::Done(rec) => {
+                        return f(rec.expect("positioned cursor must have record"));
+                    }
+                    IOResult::IO(io) => io.wait(&*pager.io).unwrap(),
+                }
+            }
+        }
+
+        pub(super) fn read_blob_col0(cursor: &mut BTreeCursor, pager: &Pager) -> Vec<u8> {
+            with_record(cursor, pager, |rec| match rec.get_value(0).unwrap() {
+                ValueRef::Blob(b) => b.to_vec(),
+                other => panic!("expected Blob in col 0, got {other:?}"),
+            })
+        }
+
+        fn resolve_seek<T>(
+            cursor: &mut BTreeCursor,
+            pager: &Pager,
+            res: SeekResult,
+            seek_op: SeekOp,
+            read_current: impl FnOnce(&mut BTreeCursor, &Pager) -> T,
+        ) -> Option<T> {
+            match res {
+                SeekResult::Found => {
+                    assert!(cursor.has_record());
+                    Some(read_current(cursor, pager))
+                }
+                SeekResult::NotFound => None,
+                SeekResult::TryAdvance => {
+                    match seek_op.iteration_direction() {
+                        IterationDirection::Forwards => {
+                            run_until_done(|| cursor.next(), pager).unwrap();
+                        }
+                        IterationDirection::Backwards => {
+                            run_until_done(|| cursor.prev(), pager).unwrap();
+                        }
+                    }
+                    cursor.has_record().then(|| read_current(cursor, pager))
+                }
+            }
+        }
+
+        fn resolve_table_seek_rowid(
+            cursor: &mut BTreeCursor,
+            pager: &Pager,
+            res: SeekResult,
+            seek_op: SeekOp,
+        ) -> Option<i64> {
+            resolve_seek(cursor, pager, res, seek_op, |c, p| {
+                run_until_done(|| c.rowid(), p).unwrap().unwrap()
+            })
+        }
+
+        fn model_seek_map<'a, K: Ord, V>(
+            model: &'a BTreeMap<K, V>,
+            target: &K,
+            seek_op: SeekOp,
+        ) -> Option<(&'a K, &'a V)> {
+            match seek_op {
+                SeekOp::GE { eq_only: true } | SeekOp::LE { eq_only: true } => {
+                    model.get_key_value(target)
+                }
+                SeekOp::GE { eq_only: false } => model.range(target..).next(),
+                SeekOp::GT => model
+                    .range((
+                        std::ops::Bound::Excluded(target),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .next(),
+                SeekOp::LE { eq_only: false } => model.range(..=target).next_back(),
+                SeekOp::LT => model.range(..target).next_back(),
+            }
+        }
+
+        fn assert_table_seek_matches_model(
+            cursor: &mut BTreeCursor,
+            pager: &Pager,
+            model: &BTreeMap<i64, Vec<u8>>,
+            target: i64,
+            seek_op: SeekOp,
+            ctx: &str,
+        ) {
+            let expected = model_seek_map(model, &target, seek_op);
+            let res = run_until_done(|| cursor.seek(SeekKey::TableRowId(target), seek_op), pager)
+                .unwrap();
+            let got_rowid = resolve_table_seek_rowid(cursor, pager, res, seek_op);
+            assert_eq!(
+                got_rowid,
+                expected.map(|(&k, _)| k),
+                "{ctx} target={target} op={seek_op:?} res={res:?}"
+            );
+            if let Some((_, expected_bytes)) = expected {
+                assert_eq!(&read_blob_col0(cursor, pager), expected_bytes);
+            }
+        }
+
+        fn assert_table_zigzag_matches_model(
+            cursor: &mut BTreeCursor,
+            pager: &Pager,
+            model: &BTreeMap<i64, Vec<u8>>,
+            target: i64,
+        ) {
+            let keys: Vec<i64> = model.keys().copied().collect();
+            let res = run_until_done(
+                || cursor.seek(SeekKey::TableRowId(target), SeekOp::GE { eq_only: false }),
+                pager,
+            )
+            .unwrap();
+            let Some(start_rowid) =
+                resolve_table_seek_rowid(cursor, pager, res, SeekOp::GE { eq_only: false })
+            else {
+                return;
+            };
+            let mut idx = keys.binary_search(&start_rowid).unwrap();
+            // Step forward up to 3, then back up to 6, then forward up to 4.
+            for dir in [1isize, 1, 1, -1, -1, -1, -1, -1, -1, 1, 1, 1, 1] {
+                if dir > 0 {
+                    run_until_done(|| cursor.next(), pager).unwrap();
+                    if idx + 1 < keys.len() {
+                        idx += 1;
+                        assert!(cursor.has_record());
+                        assert_eq!(
+                            run_until_done(|| cursor.rowid(), pager).unwrap(),
+                            Some(keys[idx])
+                        );
+                    } else {
+                        assert!(!cursor.has_record());
+                        break;
+                    }
+                } else {
+                    run_until_done(|| cursor.prev(), pager).unwrap();
+                    if idx > 0 {
+                        idx -= 1;
+                        assert!(cursor.has_record());
+                        assert_eq!(
+                            run_until_done(|| cursor.rowid(), pager).unwrap(),
+                            Some(keys[idx])
+                        );
+                    } else {
+                        assert!(!cursor.has_record());
+                        break;
+                    }
+                }
+            }
+        }
+
+        fn assert_table_full_scans_and_count(
+            cursor: &mut BTreeCursor,
+            pager: &Pager,
+            model: &BTreeMap<i64, Vec<u8>>,
+        ) {
+            let count = run_until_done(|| cursor.count(), pager).unwrap();
+            assert_eq!(count, model.len());
+
+            // Forward scan using rewind() + next_row().
+            let mut fwd = Vec::with_capacity(model.len());
+            run_until_done(|| cursor.rewind(), pager).unwrap();
+            while cursor.has_record() {
+                let rowid = run_until_done(|| cursor.rowid(), pager).unwrap().unwrap();
+                let bytes = read_blob_col0(cursor, pager);
+                fwd.push((rowid, bytes));
+                loop {
+                    match cursor.next_row() {
+                        CursorStep::Row | CursorStep::Empty => break,
+                        CursorStep::IO(io) => io.wait(&*pager.io).unwrap(),
+                        CursorStep::Error(e) => panic!("next_row failed: {e:?}"),
+                    }
+                }
+            }
+            let expected_fwd: Vec<(i64, Vec<u8>)> =
+                model.iter().map(|(&k, v)| (k, v.clone())).collect();
+            assert_eq!(fwd, expected_fwd, "forward scan mismatch");
+
+            // Backward scan using last() + prev_row().
+            let mut bwd = Vec::with_capacity(model.len());
+            run_until_done(|| cursor.last(), pager).unwrap();
+            while cursor.has_record() {
+                let rowid = run_until_done(|| cursor.rowid(), pager).unwrap().unwrap();
+                let bytes = read_blob_col0(cursor, pager);
+                bwd.push((rowid, bytes));
+                loop {
+                    match cursor.prev_row() {
+                        CursorStep::Row | CursorStep::Empty => break,
+                        CursorStep::IO(io) => io.wait(&*pager.io).unwrap(),
+                        CursorStep::Error(e) => panic!("prev_row failed: {e:?}"),
+                    }
+                }
+            }
+            let expected_bwd: Vec<(i64, Vec<u8>)> =
+                model.iter().rev().map(|(&k, v)| (k, v.clone())).collect();
+            assert_eq!(bwd, expected_bwd, "backward scan mismatch");
+        }
+
+        #[derive(Clone, Debug)]
+        struct IndexTestKey {
+            /// col0: TEXT COLLATE NOCASE ASC (nullable)
+            c0: Option<String>,
+            /// col1: INTEGER DESC (nullable)
+            c1: Option<i64>,
+            /// col2: BLOB ASC (can overflow)
+            c2: Vec<u8>,
+            /// trailing rowid ASC (included only when `has_rowid == true`)
+            rowid: i64,
+        }
+
+        impl IndexTestKey {
+            fn cmp_cols(&self, other: &Self, cols: usize) -> Ordering {
+                if cols >= 1 {
+                    let ord = match (&self.c0, &other.c0) {
+                        (None, None) => Ordering::Equal,
+                        (None, Some(_)) => Ordering::Less,
+                        (Some(_), None) => Ordering::Greater,
+                        (Some(a), Some(b)) => cmp_nocase(a, b),
+                    };
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                if cols >= 2 {
+                    // DESC: NULL sorts largest in SQLite DESC order (NULL < non-null in ASC, reversed for DESC).
+                    let asc = match (&self.c1, &other.c1) {
+                        (None, None) => Ordering::Equal,
+                        (None, Some(_)) => Ordering::Less,
+                        (Some(_), None) => Ordering::Greater,
+                        (Some(a), Some(b)) => a.cmp(b),
+                    };
+                    let ord = asc.reverse();
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                if cols >= 3 {
+                    let ord = self.c2.cmp(&other.c2);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                if cols >= 4 {
+                    return self.rowid.cmp(&other.rowid);
+                }
+                Ordering::Equal
+            }
+
+            fn to_prefix_registers(&self, prefix_len: usize, has_rowid: bool) -> Vec<Register> {
+                let mut regs = Vec::with_capacity(prefix_len);
+                if prefix_len >= 1 {
+                    regs.push(Register::Value(match &self.c0 {
+                        None => Value::Null,
+                        Some(s) => Value::Text(Text::new(s.clone())),
+                    }));
+                }
+                if prefix_len >= 2 {
+                    regs.push(Register::Value(match self.c1 {
+                        None => Value::Null,
+                        Some(i) => Value::from_i64(i),
+                    }));
+                }
+                if prefix_len >= 3 {
+                    regs.push(Register::Value(blob_value(&self.c2)));
+                }
+                if prefix_len >= 4 && has_rowid {
+                    regs.push(Register::Value(Value::from_i64(self.rowid)));
+                }
+                regs
+            }
+
+            fn to_record(&self, has_rowid: bool) -> ImmutableRecord {
+                let cols = if has_rowid { 4 } else { 3 };
+                let regs = self.to_prefix_registers(cols, has_rowid);
+                ImmutableRecord::from_registers(&regs, regs.len()).unwrap()
+            }
+
+            fn from_record(rec: &ImmutableRecord, has_rowid: bool) -> Self {
+                let c0 = match rec.get_value(0).unwrap() {
+                    ValueRef::Null => None,
+                    ValueRef::Text(t) => Some(t.as_str().to_string()),
+                    other => panic!("unexpected col0 {other:?}"),
+                };
+                let c1 = match rec.get_value(1).unwrap() {
+                    ValueRef::Null => None,
+                    ValueRef::Numeric(Numeric::Integer(i)) => Some(i),
+                    other => panic!("unexpected col1 {other:?}"),
+                };
+                let c2 = match rec.get_value(2).unwrap() {
+                    ValueRef::Blob(b) => b.to_vec(),
+                    other => panic!("unexpected col2 {other:?}"),
+                };
+                let rowid = if has_rowid {
+                    match rec.get_value(3).unwrap() {
+                        ValueRef::Numeric(Numeric::Integer(i)) => i,
+                        other => panic!("unexpected rowid col {other:?}"),
+                    }
+                } else {
+                    0
+                };
+                Self { c0, c1, c2, rowid }
+            }
+        }
+
+        impl PartialEq for IndexTestKey {
+            fn eq(&self, other: &Self) -> bool {
+                self.cmp(other) == Ordering::Equal
+            }
+        }
+
+        impl Eq for IndexTestKey {}
+
+        impl PartialOrd for IndexTestKey {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        impl Ord for IndexTestKey {
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.cmp_cols(other, 4)
+            }
+        }
+
+        fn cmp_nocase(a: &str, b: &str) -> Ordering {
+            for (ca, cb) in a.bytes().zip(b.bytes()) {
+                let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            a.len().cmp(&b.len())
+        }
+
+        fn make_rich_index_def(root_page: i64, has_rowid: bool) -> Index {
+            let mut c0 = IndexColumn::new("c0", 0, CollationSeq::Text(TextCollation::NoCase));
+            c0.order = SortOrder::Asc;
+            let mut c1 = IndexColumn::new("c1", 1, CollationSeq::Text(TextCollation::Binary));
+            c1.order = SortOrder::Desc;
+            let mut c2 = IndexColumn::new("c2", 2, CollationSeq::Text(TextCollation::Binary));
+            c2.order = SortOrder::Asc;
+            Index {
+                name: Ident::new("rich_idx".to_string()),
+                where_clause: None,
+                prefilter: None,
+                columns: vec![c0, c1, c2],
+                table_name: "t".to_string(),
+                root_page,
+                unique: false,
+                ephemeral: false,
+                has_rowid,
+                index_method: None,
+                on_conflict: None,
+                constraint_name: None,
+                bound: None,
+            }
+        }
+
+        fn make_random_index_key(
+            rng: &mut ChaCha8Rng,
+            has_rowid: bool,
+            max_local: usize,
+            usable: usize,
+            rowid_seed: i64,
+        ) -> IndexTestKey {
+            const WORDS: [&str; 6] = ["Alpha", "alpha", "BETA", "gamma", "Delta", "epsilon"];
+            let c0 = if rng.next_u32() % 6 == 0 {
+                None
+            } else {
+                Some(WORDS[rng.next_u32() as usize % WORDS.len()].to_string())
+            };
+            let c1 = if rng.next_u32() % 6 == 0 {
+                None
+            } else {
+                Some((rng.next_u32() % 9) as i64 - 4)
+            };
+            let blob_len = match rng.next_u32() % 8 {
+                0 => 0,
+                1 => (rng.next_u32() % 3) as usize,
+                2 => max_local + 12, // Overflowing index key.
+                3 => usable + 19,    // Multi-page overflowing index key.
+                _ => (rng.next_u32() % 28) as usize + 1,
+            };
+            let c2 = make_pattern_bytes(rowid_seed, rng.next_u32() % 5, blob_len);
+            let rowid = if has_rowid { rowid_seed } else { 0 };
+            IndexTestKey { c0, c1, c2, rowid }
+        }
+
+        fn model_seek_index(
+            model: &BTreeMap<IndexTestKey, ()>,
+            probe: &IndexTestKey,
+            prefix_len: usize,
+            seek_op: SeekOp,
+        ) -> Option<IndexTestKey> {
+            match seek_op {
+                SeekOp::GE { eq_only: true } => model
+                    .keys()
+                    .find(|k| k.cmp_cols(probe, prefix_len) == Ordering::Equal)
+                    .cloned(),
+                SeekOp::LE { eq_only: true } => model
+                    .keys()
+                    .rev()
+                    .find(|k| k.cmp_cols(probe, prefix_len) == Ordering::Equal)
+                    .cloned(),
+                SeekOp::GE { eq_only: false } => model
+                    .keys()
+                    .find(|k| k.cmp_cols(probe, prefix_len).is_ge())
+                    .cloned(),
+                SeekOp::GT => model
+                    .keys()
+                    .find(|k| k.cmp_cols(probe, prefix_len).is_gt())
+                    .cloned(),
+                SeekOp::LE { eq_only: false } => model
+                    .keys()
+                    .rev()
+                    .find(|k| k.cmp_cols(probe, prefix_len).is_le())
+                    .cloned(),
+                SeekOp::LT => model
+                    .keys()
+                    .rev()
+                    .find(|k| k.cmp_cols(probe, prefix_len).is_lt())
+                    .cloned(),
+            }
+        }
+
+        fn resolve_index_seek_key(
+            cursor: &mut BTreeCursor,
+            pager: &Pager,
+            res: SeekResult,
+            seek_op: SeekOp,
+            has_rowid: bool,
+        ) -> Option<IndexTestKey> {
+            resolve_seek(cursor, pager, res, seek_op, |c, p| {
+                with_record(c, p, |rec| IndexTestKey::from_record(rec, has_rowid))
+            })
+        }
+
+        fn assert_index_scans_zigzag_and_count(
+            cursor: &mut BTreeCursor,
+            pager: &Pager,
+            model: &BTreeMap<IndexTestKey, ()>,
+            has_rowid: bool,
+        ) {
+            assert_eq!(
+                run_until_done(|| cursor.count(), pager).unwrap(),
+                model.len()
+            );
+
+            let expected: Vec<IndexTestKey> = model.keys().cloned().collect();
+
+            // Forward scan.
+            let mut fwd = Vec::with_capacity(expected.len());
+            run_until_done(|| cursor.rewind(), pager).unwrap();
+            while cursor.has_record() {
+                let key = with_record(cursor, pager, |rec| {
+                    IndexTestKey::from_record(rec, has_rowid)
+                });
+                if has_rowid {
+                    assert_eq!(
+                        run_until_done(|| cursor.rowid(), pager).unwrap(),
+                        Some(key.rowid)
+                    );
+                }
+                fwd.push(key);
+                run_until_done(|| cursor.next(), pager).unwrap();
+            }
+            assert_eq!(fwd, expected, "index forward scan mismatch");
+
+            // Backward scan (exercises IndexInterior divider visits in get_prev_record).
+            let mut bwd = Vec::with_capacity(expected.len());
+            run_until_done(|| cursor.last(), pager).unwrap();
+            while cursor.has_record() {
+                bwd.push(with_record(cursor, pager, |rec| {
+                    IndexTestKey::from_record(rec, has_rowid)
+                }));
+                run_until_done(|| cursor.prev(), pager).unwrap();
+            }
+            let expected_rev: Vec<IndexTestKey> = expected.iter().rev().cloned().collect();
+            assert_eq!(bwd, expected_rev, "index backward scan mismatch");
+
+            // Zig-zag reversal across interior boundaries starting from the midpoint.
+            if expected.len() >= 4 {
+                let mid = expected.len() / 2;
+                let probe_rec = expected[mid].to_record(has_rowid);
+                let res = run_until_done(
+                    || {
+                        cursor.seek(
+                            SeekKey::IndexKey(probe_rec.as_record_ref()),
+                            SeekOp::GE { eq_only: true },
+                        )
+                    },
+                    pager,
+                )
+                .unwrap();
+                let landed = resolve_index_seek_key(
+                    cursor,
+                    pager,
+                    res,
+                    SeekOp::GE { eq_only: true },
+                    has_rowid,
+                );
+                assert_eq!(landed.as_ref(), Some(&expected[mid]));
+
+                let mut idx = mid;
+                // Forward seek followed by forward steps and a backward reversal
+                // exercises `came_from_left_child_of_current_cell` across interior dividers.
+                for dir in [1isize, 1, 1, -1, -1, -1, -1, -1] {
+                    if dir > 0 {
+                        run_until_done(|| cursor.next(), pager).unwrap();
+                        if idx + 1 < expected.len() {
+                            idx += 1;
+                            assert_eq!(
+                                with_record(cursor, pager, |rec| {
+                                    IndexTestKey::from_record(rec, has_rowid)
+                                }),
+                                expected[idx]
+                            );
+                        } else {
+                            assert!(!cursor.has_record());
+                            break;
+                        }
+                    } else {
+                        run_until_done(|| cursor.prev(), pager).unwrap();
+                        if idx > 0 {
+                            idx -= 1;
+                            assert_eq!(
+                                with_record(cursor, pager, |rec| {
+                                    IndexTestKey::from_record(rec, has_rowid)
+                                }),
+                                expected[idx]
+                            );
+                        } else {
+                            assert!(!cursor.has_record());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        struct WithoutRowidPk {
+            k0: String,
+            k1: i64,
+        }
+
+        impl WithoutRowidPk {
+            fn to_pk_registers(&self) -> Vec<Register> {
+                vec![
+                    Register::Value(Value::Text(Text::new(self.k0.clone()))),
+                    Register::Value(Value::from_i64(self.k1)),
+                ]
+            }
+
+            fn to_pk_record(&self) -> ImmutableRecord {
+                let regs = self.to_pk_registers();
+                ImmutableRecord::from_registers(&regs, regs.len()).unwrap()
+            }
+
+            fn to_row_record(&self, val: &[u8]) -> ImmutableRecord {
+                let regs = [
+                    Register::Value(Value::Text(Text::new(self.k0.clone()))),
+                    Register::Value(Value::from_i64(self.k1)),
+                    Register::Value(blob_value(val)),
+                ];
+                ImmutableRecord::from_registers(&regs, regs.len()).unwrap()
+            }
+
+            fn from_record(rec: &ImmutableRecord) -> (Self, Vec<u8>) {
+                let k0 = match rec.get_value(0).unwrap() {
+                    ValueRef::Text(t) => t.as_str().to_string(),
+                    other => panic!("unexpected k0 {other:?}"),
+                };
+                let k1 = match rec.get_value(1).unwrap() {
+                    ValueRef::Numeric(Numeric::Integer(i)) => i,
+                    other => panic!("unexpected k1 {other:?}"),
+                };
+                let val = match rec.get_value(2).unwrap() {
+                    ValueRef::Blob(b) => b.to_vec(),
+                    other => panic!("unexpected val {other:?}"),
+                };
+                (Self { k0, k1 }, val)
+            }
+        }
+
+        impl PartialEq for WithoutRowidPk {
+            fn eq(&self, other: &Self) -> bool {
+                self.cmp(other) == Ordering::Equal
+            }
+        }
+
+        impl Eq for WithoutRowidPk {}
+
+        impl PartialOrd for WithoutRowidPk {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        impl Ord for WithoutRowidPk {
+            fn cmp(&self, other: &Self) -> Ordering {
+                cmp_nocase(&self.k0, &other.k0).then_with(|| other.k1.cmp(&self.k1))
+            }
+        }
+
+        fn make_without_rowid_table(root_page: i64) -> BTreeTable {
+            let columns = vec![
+                Column::new(
+                    Some("k0".to_string()),
+                    "TEXT".to_string(),
+                    None,
+                    None,
+                    Type::Text,
+                    Some(TextCollation::NoCase),
+                    ColDef::default(),
+                ),
+                Column::new_default_integer(Some("k1".to_string()), "INTEGER".to_string(), None),
+                Column::new(
+                    Some("val".to_string()),
+                    "BLOB".to_string(),
+                    None,
+                    None,
+                    Type::Blob,
+                    None,
+                    ColDef::default(),
+                ),
+            ];
+            BTreeTable::new(
+                root_page,
+                "wr".to_string(),
+                vec![
+                    ("k0".to_string(), SortOrder::Asc),
+                    ("k1".to_string(), SortOrder::Desc),
+                ],
+                columns,
+                BTreeCharacteristics::empty(),
+                vec![],
+                vec![],
+                vec![],
+                None,
+            )
+        }
+
+        fn make_random_without_rowid_pk(rng: &mut ChaCha8Rng) -> WithoutRowidPk {
+            const PREFIXES: [&str; 8] = ["aa", "AA", "bb", "CC", "dd", "ee", "FF", "gg"];
+            let k0 = format!(
+                "{}{}",
+                PREFIXES[rng.next_u32() as usize % PREFIXES.len()],
+                rng.next_u32() % 5
+            );
+            let k1 = (rng.next_u32() % 20) as i64 - 10;
+            WithoutRowidPk { k0, k1 }
+        }
+
+        fn resolve_without_rowid_seek(
+            cursor: &mut BTreeCursor,
+            pager: &Pager,
+            res: SeekResult,
+            seek_op: SeekOp,
+        ) -> Option<(WithoutRowidPk, Vec<u8>)> {
+            resolve_seek(cursor, pager, res, seek_op, |c, p| {
+                with_record(c, p, WithoutRowidPk::from_record)
+            })
+        }
+
+        fn assert_without_rowid_scans_and_count(
+            cursor: &mut BTreeCursor,
+            pager: &Pager,
+            model: &BTreeMap<WithoutRowidPk, Vec<u8>>,
+        ) {
+            assert_eq!(
+                run_until_done(|| cursor.count(), pager).unwrap(),
+                model.len()
+            );
+            let expected: Vec<(WithoutRowidPk, Vec<u8>)> =
+                model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+
+            let mut fwd = Vec::with_capacity(expected.len());
+            run_until_done(|| cursor.rewind(), pager).unwrap();
+            while cursor.has_record() {
+                fwd.push(with_record(cursor, pager, WithoutRowidPk::from_record));
+                run_until_done(|| cursor.next(), pager).unwrap();
+            }
+            assert_eq!(fwd, expected);
+
+            let mut bwd = Vec::with_capacity(expected.len());
+            run_until_done(|| cursor.last(), pager).unwrap();
+            while cursor.has_record() {
+                bwd.push(with_record(cursor, pager, WithoutRowidPk::from_record));
+                run_until_done(|| cursor.prev(), pager).unwrap();
+            }
+            let expected_rev: Vec<_> = expected.into_iter().rev().collect();
+            assert_eq!(bwd, expected_rev);
+        }
+    }
+
+    /// Targeted behavioral and reentrancy tests covering cursor subsystems
+    /// previously untested in `btree::tests`: incremental blob I/O, partial
+    /// payload reads, randomized multi-cursor peer interleaving, Page 1
+    /// balancing/collapse, `integrity_check` corruption detection, and
+    /// deterministic spill-yield resume paths.
+    mod rigor_gap_tests {
+        use std::collections::BTreeMap;
+
+        use test_log::test;
+
+        use super::model_property_tests::{
+            assert_db_integrity, blob_value, empty_btree_with_page_size, load_page,
+            make_blob_record, make_pattern_bytes, read_blob_col0, read_db_and_freelist_counts,
+            run_integrity_check_raw, tree_depth, with_record,
+        };
+        use super::*;
+        use crate::storage::pager::CreateBTreeFlags;
+
+        /// Covers `blob_column_len`, `blob_read_column`, `blob_write_column`,
+        /// `payload_fetch`, `record_columns`, `read_payload`, `take_kept_values`,
+        /// spilled record headers on 512 B pages, OOB/`usize::MAX` bounds,
+        /// non-TEXT/BLOB rejection, peer-split survival, and expiry on writes.
+        #[test]
+        fn blob_io_local_overflow_boundaries_and_expiry() {
+            let (pager, root_page) = empty_btree_with_page_size(512, CreateBTreeFlags::new_table());
+            let mut writer = Box::new(BTreeCursor::new_table(pager.clone(), root_page, 3));
+            let mut reader = Box::new(BTreeCursor::new_table(pager.clone(), root_page, 3));
+            (*writer).register_with_pager();
+            (*reader).register_with_pager();
+
+            // Row 1: col0 = INTEGER (non-blob), col1 = local TEXT, col2 = 1600 B BLOB
+            // (spans local + 3 overflow pages on 512 B page size).
+            let mut expected_blob = make_pattern_bytes(1, 1, 1600);
+            let row1_regs = [
+                Register::Value(Value::from_i64(99)),
+                Register::Value(Value::Text(Text::new("hello-local"))),
+                Register::Value(blob_value(&expected_blob)),
+            ];
+            let row1 = ImmutableRecord::from_registers(&row1_regs, row1_regs.len()).unwrap();
+            insert_table_row(&mut writer, &pager, 1, &row1);
+
+            // Row 2: 520 small integer columns + trailing BLOB so the record header itself
+            // exceeds `local.len()` on a 512 B page (spilled header path).
+            let mut wide_regs = Vec::with_capacity(521);
+            for i in 0..520i64 {
+                wide_regs.push(Register::Value(Value::from_i64(i % 2)));
+            }
+            let wide_blob = make_pattern_bytes(2, 2, 120);
+            wide_regs.push(Register::Value(blob_value(&wide_blob)));
+            let row2 = ImmutableRecord::from_registers(&wide_regs, wide_regs.len()).unwrap();
+            insert_table_row(&mut writer, &pager, 2, &row2);
+
+            // Seek reader onto row 1 and verify column types, lengths, partial payload reads,
+            // and straddling blob reads/writes.
+            assert_eq!(
+                run_until_done(
+                    || reader.seek(SeekKey::TableRowId(1), SeekOp::GE { eq_only: true }),
+                    &pager,
+                )
+                .unwrap(),
+                SeekResult::Found
+            );
+
+            // Non-TEXT/BLOB column must be rejected.
+            assert!(run_until_done(|| reader.blob_column_len(0), &pager).is_err());
+            assert_eq!(
+                run_until_done(|| reader.blob_column_len(1), &pager).unwrap(),
+                "hello-local".len()
+            );
+            assert_eq!(
+                run_until_done(|| reader.blob_column_len(2), &pager).unwrap(),
+                expected_blob.len()
+            );
+
+            // `payload_fetch`, `record_columns`, `read_payload`, and `take_kept_values`.
+            let (local_len, total_size) = loop {
+                match reader.payload_fetch().unwrap() {
+                    IOResult::Done(Some((local, size))) => break (local.len(), size),
+                    IOResult::Done(None) => panic!("expected payload"),
+                    IOResult::IO(io) => io.wait(&*pager.io).unwrap(),
+                }
+            };
+            assert!(local_len < total_size);
+            let col_count = loop {
+                match reader.record_columns().unwrap() {
+                    IOResult::Done((cols, _)) => break cols.count(),
+                    IOResult::IO(io) => io.wait(&*pager.io).unwrap(),
+                }
+            };
+            assert_eq!(col_count, 3);
+            let slice_bytes = loop {
+                match reader.read_payload(KeptRead::Values, 200, 600).unwrap() {
+                    IOResult::Done(b) => break b.to_vec(),
+                    IOResult::IO(io) => io.wait(&*pager.io).unwrap(),
+                }
+            };
+            assert_eq!(slice_bytes, row1.get_payload()[200..800]);
+            let taken = reader.take_kept_values(crate::alloc::vec![]);
+            assert_eq!(&taken[..], &slice_bytes[..]);
+
+            // Zero-length read/write at exact EOF must succeed; OOB and usize::MAX must fail.
+            let mut out = crate::alloc::vec![];
+            run_until_done(|| reader.blob_read_column(2, 1600, 0, &mut out), &pager).unwrap();
+            assert!(out.is_empty());
+            run_until_done(|| reader.blob_write_column(2, 1600, &[]), &pager).unwrap();
+            assert!(
+                run_until_done(|| reader.blob_read_column(2, 1600, 1, &mut out), &pager).is_err()
+            );
+            assert!(run_until_done(
+                || reader.blob_read_column(2, usize::MAX, 1, &mut out),
+                &pager
+            )
+            .is_err());
+            assert!(
+                run_until_done(|| reader.blob_write_column(2, usize::MAX, &[1]), &pager).is_err()
+            );
+
+            // Write across local -> overflow0 -> overflow1 -> overflow2 boundaries.
+            let patch_local_ov = make_pattern_bytes(77, 1, 600);
+            run_until_done(|| reader.blob_write_column(2, 100, &patch_local_ov), &pager).unwrap();
+            expected_blob[100..700].copy_from_slice(&patch_local_ov);
+
+            let patch_tail = make_pattern_bytes(88, 2, 520);
+            run_until_done(|| reader.blob_write_column(2, 1080, &patch_tail), &pager).unwrap();
+            expected_blob[1080..1600].copy_from_slice(&patch_tail);
+
+            // Read back full blob via incremental blob API and via `record()`.
+            run_until_done(|| reader.blob_read_column(2, 0, 1600, &mut out), &pager).unwrap();
+            assert_eq!(&out[..], expected_blob.as_slice());
+
+            // Peer splits the table by inserting many OTHER rows: reader's blob handle
+            // on row 1 must survive and restore cleanly.
+            for rowid in 10..=40i64 {
+                let rec = make_blob_record(&make_pattern_bytes(rowid, 3, 200));
+                insert_table_row(&mut writer, &pager, rowid, &rec);
+            }
+            let mut slice_out = crate::alloc::vec![];
+            run_until_done(
+                || reader.blob_read_column(2, 500, 300, &mut slice_out),
+                &pager,
+            )
+            .unwrap();
+            assert_eq!(&slice_out[..], &expected_blob[500..800]);
+
+            // Writing an UNRELATED row does not expire row 1; writing row 1 itself expires it.
+            reader.note_external_row_write(Some(10));
+            run_until_done(|| reader.blob_read_column(2, 0, 16, &mut slice_out), &pager).unwrap();
+            assert_eq!(&slice_out[..], &expected_blob[..16]);
+
+            reader.note_external_row_write(Some(1));
+            assert!(matches!(
+                run_until_done(|| reader.blob_read_column(2, 0, 16, &mut slice_out), &pager),
+                Err(LimboError::BlobHandleExpired)
+            ));
+
+            // Row 2: spilled record header read + `note_external_row_write(None)` expiry.
+            let mut wide_cursor = BTreeCursor::new_table(pager.clone(), root_page, 521);
+            assert_eq!(
+                run_until_done(
+                    || wide_cursor.seek(SeekKey::TableRowId(2), SeekOp::GE { eq_only: true }),
+                    &pager,
+                )
+                .unwrap(),
+                SeekResult::Found
+            );
+            assert_eq!(
+                run_until_done(|| wide_cursor.blob_column_len(520), &pager).unwrap(),
+                wide_blob.len()
+            );
+            run_until_done(
+                || wide_cursor.blob_read_column(520, 0, wide_blob.len(), &mut slice_out),
+                &pager,
+            )
+            .unwrap();
+            assert_eq!(&slice_out[..], wide_blob.as_slice());
+
+            wide_cursor.note_external_row_write(None);
+            assert!(matches!(
+                run_until_done(|| wide_cursor.blob_column_len(520), &pager),
+                Err(LimboError::BlobHandleExpired)
+            ));
+
+            assert_db_integrity(&pager, &[1, root_page]);
+        }
+
+        /// Randomized multi-cursor peer interleaving on a 512 B table B-tree:
+        /// interleaves writer inserts/overwrites/deletes (triggering splits, merges,
+        /// and overflows) with two registered reader cursors doing seeks, forward
+        /// scans, backward scans, and payload reads.
+        #[test]
+        fn peer_cursors_randomized_interleaving() {
+            for seed in [41u64, 42] {
+                let (pager, root_page) =
+                    empty_btree_with_page_size(512, CreateBTreeFlags::new_table());
+                let mut writer = Box::new(BTreeCursor::new_table(pager.clone(), root_page, 1));
+                let mut r1 = Box::new(BTreeCursor::new_table(pager.clone(), root_page, 1));
+                let mut r2 = Box::new(BTreeCursor::new_table(pager.clone(), root_page, 1));
+                (*writer).register_with_pager();
+                (*r1).register_with_pager();
+                (*r2).register_with_pager();
+
+                let mut model: BTreeMap<i64, Vec<u8>> = BTreeMap::new();
+                let mut rng = ChaCha8Rng::seed_from_u64(seed);
+
+                // Seed initial multi-page table.
+                for i in 1..=30i64 {
+                    let rowid = i * 4;
+                    let bytes = make_pattern_bytes(rowid, 0, 140);
+                    insert_table_row(&mut writer, &pager, rowid, &make_blob_record(&bytes));
+                    model.insert(rowid, bytes);
+                }
+
+                // Track the logical rowid each reader is positioned on (None = unpositioned/EOF).
+                let mut r1_pos: Option<i64> = None;
+                let mut r2_pos: Option<i64> = None;
+
+                for step in 0..160 {
+                    match rng.next_u32() % 5 {
+                        0 => {
+                            // Writer inserts or overwrites a row, possibly splitting pages.
+                            let rowid = (rng.next_u32() % 160) as i64;
+                            let len = if step % 7 == 0 { 620 } else { 110 };
+                            let bytes = make_pattern_bytes(rowid, step as u32 + 1, len);
+                            insert_table_row(&mut writer, &pager, rowid, &make_blob_record(&bytes));
+                            model.insert(rowid, bytes);
+                        }
+                        1 if !model.is_empty() => {
+                            // Writer deletes a row (may be a peer's own row!).
+                            let idx = rng.next_u32() as usize % model.len();
+                            let rowid = *model.keys().nth(idx).unwrap();
+                            assert_eq!(
+                                run_until_done(
+                                    || {
+                                        writer.seek(
+                                            SeekKey::TableRowId(rowid),
+                                            SeekOp::GE { eq_only: true },
+                                        )
+                                    },
+                                    &pager,
+                                )
+                                .unwrap(),
+                                SeekResult::Found
+                            );
+                            run_until_done(|| writer.delete(), &pager).unwrap();
+                            model.remove(&rowid);
+                            if r1_pos == Some(rowid) {
+                                // Deleting a peer's own row moves it to the gap before the
+                                // next greater row (`skip_advance = true`), so we check the
+                                // next step separately below.
+                                r1_pos = None;
+                            }
+                            if r2_pos == Some(rowid) {
+                                r2_pos = None;
+                            }
+                        }
+                        2 => {
+                            // Verify r1 stayed on its surviving row (if any), then advance it.
+                            if let Some(expected_rowid) = r1_pos {
+                                assert_eq!(
+                                    run_until_done(|| r1.rowid(), &pager).unwrap(),
+                                    Some(expected_rowid),
+                                    "seed={seed} step={step}: r1 lost rowid {expected_rowid}"
+                                );
+                                assert_eq!(
+                                    &read_blob_col0(&mut r1, &pager),
+                                    &model[&expected_rowid]
+                                );
+                                run_until_done(|| r1.next(), &pager).unwrap();
+                                let next_expected = model
+                                    .range((
+                                        std::ops::Bound::Excluded(expected_rowid),
+                                        std::ops::Bound::Unbounded,
+                                    ))
+                                    .next()
+                                    .map(|(&k, _)| k);
+                                let got = if r1.has_record() {
+                                    run_until_done(|| r1.rowid(), &pager).unwrap()
+                                } else {
+                                    None
+                                };
+                                assert_eq!(got, next_expected, "seed={seed} step={step}: r1 next");
+                                r1_pos = got;
+                            } else {
+                                run_until_done(|| r1.rewind(), &pager).unwrap();
+                                r1_pos = if r1.has_record() {
+                                    run_until_done(|| r1.rowid(), &pager).unwrap()
+                                } else {
+                                    None
+                                };
+                                assert_eq!(r1_pos, model.keys().next().copied());
+                            }
+                        }
+                        3 => {
+                            // Verify r2 stayed on its surviving row, then step backwards.
+                            if let Some(expected_rowid) = r2_pos {
+                                assert_eq!(
+                                    run_until_done(|| r2.rowid(), &pager).unwrap(),
+                                    Some(expected_rowid),
+                                    "seed={seed} step={step}: r2 lost rowid {expected_rowid}"
+                                );
+                                assert_eq!(
+                                    &read_blob_col0(&mut r2, &pager),
+                                    &model[&expected_rowid]
+                                );
+                                run_until_done(|| r2.prev(), &pager).unwrap();
+                                let prev_expected =
+                                    model.range(..expected_rowid).next_back().map(|(&k, _)| k);
+                                let got = if r2.has_record() {
+                                    run_until_done(|| r2.rowid(), &pager).unwrap()
+                                } else {
+                                    None
+                                };
+                                assert_eq!(got, prev_expected, "seed={seed} step={step}: r2 prev");
+                                r2_pos = got;
+                            } else {
+                                run_until_done(|| r2.last(), &pager).unwrap();
+                                r2_pos = if r2.has_record() {
+                                    run_until_done(|| r2.rowid(), &pager).unwrap()
+                                } else {
+                                    None
+                                };
+                                assert_eq!(r2_pos, model.keys().next_back().copied());
+                            }
+                        }
+                        _ => {
+                            // Check peer count cache invalidation matches model size.
+                            assert_eq!(run_until_done(|| r1.count(), &pager).unwrap(), model.len());
+                            r1_pos = None;
+                        }
+                    }
+                }
+
+                // Clear through writer and verify both peers see an empty tree.
+                run_until_done(|| writer.clear_btree(), &pager).unwrap();
+                assert_eq!(run_until_done(|| r1.count(), &pager).unwrap(), 0);
+                assert_eq!(run_until_done(|| r2.count(), &pager).unwrap(), 0);
+                assert_db_integrity(&pager, &[1, root_page]);
+            }
+        }
+
+        /// Exercises a table B-tree rooted directly on Page 1 (`offset == 100`):
+        /// grows across root split (`balance_root`) and sibling split with
+        /// `parent == page 1` (bypassing `balance_quick`), then deletes rows down
+        /// to trigger `balance-shallower` both when the single child cannot fit
+        /// with the 100-byte header and when it collapses back to depth 1.
+        #[test]
+        fn page1_root_split_and_collapse() {
+            let pager = empty_pager(512, PageCache::default());
+            run_until_done(|| pager.allocate_page1(), &pager).unwrap();
+            let mut cursor = BTreeCursor::new_table(pager.clone(), 1, 1);
+            let mut model: BTreeMap<i64, Vec<u8>> = BTreeMap::new();
+
+            // Capture the SQLite magic header prefix on page 1.
+            assert_eq!(
+                &load_page(&pager, 1).get_contents().as_ptr()[..16],
+                b"SQLite format 3\0"
+            );
+
+            // Insert 35 rows of ~100 B each on 512 B pages -> forces balance_root on page 1
+            // and multiple sibling splits under page 1.
+            for rowid in 1..=35i64 {
+                let bytes = make_pattern_bytes(rowid, 5, 100);
+                insert_table_row(&mut cursor, &pager, rowid, &make_blob_record(&bytes));
+                model.insert(rowid, bytes);
+            }
+            assert!(tree_depth(&pager, 1) >= 2);
+            assert_eq!(
+                &load_page(&pager, 1).get_contents().as_ptr()[..16],
+                b"SQLite format 3\0"
+            );
+            assert_db_integrity(&pager, &[1]);
+
+            // Delete rows down to 4 rows (~440 B total: fits on a 512 B child leaf,
+            // CANNOT fit on page 1 with 100-byte DB header!) -> checks non-collapse path.
+            for rowid in 5..=35i64 {
+                assert_eq!(
+                    run_until_done(
+                        || cursor.seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true }),
+                        &pager,
+                    )
+                    .unwrap(),
+                    SeekResult::Found
+                );
+                run_until_done(|| cursor.delete(), &pager).unwrap();
+                model.remove(&rowid);
+            }
+            assert_eq!(run_until_done(|| cursor.count(), &pager).unwrap(), 4);
+            assert_eq!(
+                &load_page(&pager, 1).get_contents().as_ptr()[..16],
+                b"SQLite format 3\0"
+            );
+            assert_db_integrity(&pager, &[1]);
+
+            // Delete rows 2..=4 so the remaining 1 row (~105 B) leaves > 2/3 free space
+            // on the child leaf, triggering `balance-shallower` and collapsing page 1 to depth 1.
+            for rowid in 2..=4i64 {
+                assert_eq!(
+                    run_until_done(
+                        || cursor.seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true }),
+                        &pager,
+                    )
+                    .unwrap(),
+                    SeekResult::Found
+                );
+                run_until_done(|| cursor.delete(), &pager).unwrap();
+                model.remove(&rowid);
+            }
+            assert_eq!(tree_depth(&pager, 1), 1);
+            assert_eq!(
+                &load_page(&pager, 1).get_contents().as_ptr()[..16],
+                b"SQLite format 3\0"
+            );
+            for (&rowid, expected) in &model {
+                assert_eq!(
+                    run_until_done(
+                        || cursor.seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true }),
+                        &pager,
+                    )
+                    .unwrap(),
+                    SeekResult::Found
+                );
+                assert_eq!(&read_blob_col0(&mut cursor, &pager), expected);
+            }
+            assert_db_integrity(&pager, &[1]);
+        }
+
+        /// Direct unit coverage for `integrity_check` verifying it detects structural,
+        /// ordering, depth, overflow, fragmentation, and freelist corruptions.
+        #[test]
+        fn integrity_check_detects_structural_and_freelist_corruptions() {
+            // 1. CellRowidOutOfRange (swapped adjacent leaf cell pointers).
+            {
+                let (pager, root_page) =
+                    empty_btree_with_page_size(512, CreateBTreeFlags::new_table());
+                let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+                insert_table_row(&mut cursor, &pager, 10, &make_blob_record(b"aaa"));
+                insert_table_row(&mut cursor, &pager, 20, &make_blob_record(b"bbb"));
+
+                let page = load_page(&pager, root_page);
+                let contents = page.get_contents();
+                let ptr_off = contents.cell_pointer_array_offset();
+                let p0 = contents.read_u16_no_offset(ptr_off);
+                let p1 = contents.read_u16_no_offset(ptr_off + 2);
+                contents.write_u16_no_offset(ptr_off, p1);
+                contents.write_u16_no_offset(ptr_off + 2, p0);
+
+                let errs = run_integrity_check_raw(&pager, &[1, root_page]).0;
+                assert!(
+                    errs.iter()
+                        .any(|e| matches!(e, IntegrityCheckError::CellRowidOutOfRange { .. })),
+                    "expected CellRowidOutOfRange, got {errs:?}"
+                );
+            }
+
+            // 2. CellOverlap + UnexpectedFragmentation.
+            {
+                let (pager, root_page) =
+                    empty_btree_with_page_size(512, CreateBTreeFlags::new_table());
+                let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+                insert_table_row(&mut cursor, &pager, 1, &make_blob_record(b"aaaaaa"));
+                insert_table_row(&mut cursor, &pager, 2, &make_blob_record(b"bbbbbb"));
+
+                let page = load_page(&pager, root_page);
+                let contents = page.get_contents();
+                // Wrong fragmented byte count -> UnexpectedFragmentation.
+                contents.write_fragmented_bytes_count(5);
+                let errs = run_integrity_check_raw(&pager, &[1, root_page]).0;
+                assert!(
+                    errs.iter()
+                        .any(|e| matches!(e, IntegrityCheckError::UnexpectedFragmentation { .. })),
+                    "expected UnexpectedFragmentation, got {errs:?}"
+                );
+
+                // Point cell 1 onto the same byte offset as cell 0 -> CellOverlap.
+                contents.write_fragmented_bytes_count(0);
+                let ptr_off = contents.cell_pointer_array_offset();
+                let p0 = contents.read_u16_no_offset(ptr_off);
+                contents.write_u16_no_offset(ptr_off + 2, p0);
+                let errs = run_integrity_check_raw(&pager, &[1, root_page]).0;
+                assert!(
+                    errs.iter()
+                        .any(|e| matches!(e, IntegrityCheckError::CellOverlap { .. })),
+                    "expected CellOverlap, got {errs:?}"
+                );
+            }
+
+            // 3. FreeBlockOutOfOrder (next pointer <= pc + size + 3).
+            {
+                let (pager, root_page) =
+                    empty_btree_with_page_size(512, CreateBTreeFlags::new_table());
+                let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+                for rowid in 1..=6i64 {
+                    insert_table_row(&mut cursor, &pager, rowid, &make_blob_record(&[0xAA; 20]));
+                }
+                let page = load_page(&pager, root_page);
+                let contents = page.get_contents();
+                let start = contents.cell_content_area();
+                // Forge two freeblocks whose gap is 2 bytes (<= 3, violates SQLite invariant).
+                let fb1 = start.saturating_sub(20) as u16;
+                let fb2 = fb1 + 10; // size=8 -> fb1 + size + 3 = fb1 + 11 > fb2
+                contents.write_cell_content_area(fb1 as usize);
+                contents.write_first_freeblock(fb1);
+                contents.write_freeblock(fb1, 8, Some(fb2));
+                contents.write_freeblock(fb2, 8, None);
+
+                let errs = run_integrity_check_raw(&pager, &[1, root_page]).0;
+                assert!(
+                    errs.iter()
+                        .any(|e| matches!(e, IntegrityCheckError::FreeBlockOutOfOrder { .. })),
+                    "expected FreeBlockOutOfOrder, got {errs:?}"
+                );
+            }
+
+            // 4. PageReferencedMultipleTimes + LeafDepthMismatch.
+            {
+                let (pager, root_page) =
+                    empty_btree_with_page_size(512, CreateBTreeFlags::new_table());
+                let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+                for rowid in 1..=20i64 {
+                    insert_table_row(&mut cursor, &pager, rowid, &make_blob_record(&[0xBB; 80]));
+                }
+                assert!(tree_depth(&pager, root_page) >= 2);
+                let root = load_page(&pager, root_page);
+                let root_contents = root.get_contents();
+                let left0 = root_contents.cell_interior_read_left_child_page(0).unwrap();
+                let orig_right = root_contents.rightmost_pointer().unwrap().unwrap();
+                // Duplicate child reference: point rightmost to left0.
+                root_contents.write_rightmost_ptr(left0);
+                let errs = run_integrity_check_raw(&pager, &[1, root_page]).0;
+                assert!(
+                    errs.iter().any(|e| matches!(
+                        e,
+                        IntegrityCheckError::PageReferencedMultipleTimes { .. }
+                    )),
+                    "expected PageReferencedMultipleTimes, got {errs:?}"
+                );
+
+                // Restore rightmost and forge a LeafDepthMismatch by turning left0 into an
+                // interior page pointing to a new non-empty leaf (one level deeper than right sibling).
+                root_contents.write_rightmost_ptr(orig_right);
+                let extra_leaf = run_until_done(|| pager.allocate_page(), &pager).unwrap();
+                btree_init_page(&extra_leaf, PageType::TableLeaf, 0, pager.usable_space());
+                let seed_cell = [0x02, 0x01, 0x01, 0x00];
+                insert_into_cell(
+                    extra_leaf.get_contents(),
+                    &seed_cell,
+                    0,
+                    pager.usable_space(),
+                )
+                .unwrap();
+                let extra_id = extra_leaf.get().id() as u32;
+                let left_page = load_page(&pager, left0 as i64);
+                btree_init_page(&left_page, PageType::TableInterior, 0, pager.usable_space());
+                left_page.get_contents().write_rightmost_ptr(extra_id);
+                let errs = run_integrity_check_raw(&pager, &[1, root_page]).0;
+                assert!(
+                    errs.iter()
+                        .any(|e| matches!(e, IntegrityCheckError::LeafDepthMismatch { .. })),
+                    "expected LeafDepthMismatch, got {errs:?}"
+                );
+            }
+
+            // 5. OverflowListLengthMismatch (both truncated chain and over-long chain).
+            {
+                let (pager, root_page) =
+                    empty_btree_with_page_size(512, CreateBTreeFlags::new_table());
+                let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+                insert_table_row(&mut cursor, &pager, 1, &make_blob_record(&[0xCC; 1200]));
+
+                let leaf = load_page(&pager, root_page);
+                let first_ov = leaf
+                    .get_contents()
+                    .cell_get(0, pager.usable_space())
+                    .unwrap()
+                    .first_overflow_page()
+                    .unwrap();
+                let ov1 = load_page(&pager, first_ov as i64);
+                let orig_next = ov1.get_contents().read_u32_no_offset(0);
+                assert_ne!(orig_next, 0);
+
+                // Truncate chain early -> got < expected.
+                ov1.get_contents().write_u32_no_offset(0, 0);
+                let errs = run_integrity_check_raw(&pager, &[1, root_page]).0;
+                assert!(
+                    errs.iter().any(|e| matches!(
+                        e,
+                        IntegrityCheckError::OverflowListLengthMismatch { got, expected, .. }
+                            if *got < *expected
+                    )),
+                    "expected truncated OverflowListLengthMismatch, got {errs:?}"
+                );
+
+                // Restore chain and append an extra overflow page at the tail -> got > expected.
+                ov1.get_contents().write_u32_no_offset(0, orig_next);
+                let mut tail_id = orig_next;
+                loop {
+                    let p = load_page(&pager, tail_id as i64);
+                    let next = p.get_contents().read_u32_no_offset(0);
+                    if next == 0 {
+                        let extra = run_until_done(|| pager.allocate_page(), &pager).unwrap();
+                        extra.get_contents().write_u32_no_offset(0, 0);
+                        p.get_contents()
+                            .write_u32_no_offset(0, extra.get().id() as u32);
+                        break;
+                    }
+                    tail_id = next;
+                }
+                let errs = run_integrity_check_raw(&pager, &[1, root_page]).0;
+                assert!(
+                    errs.iter().any(|e| matches!(
+                        e,
+                        IntegrityCheckError::OverflowListLengthMismatch { got, expected, .. }
+                            if *got > *expected
+                    )),
+                    "expected over-long OverflowListLengthMismatch, got {errs:?}"
+                );
+            }
+
+            // 6. FreelistTrunkCorrupt and FreelistPointerOutOfRange.
+            {
+                let (pager, root_page) =
+                    empty_btree_with_page_size(512, CreateBTreeFlags::new_table());
+                let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+                insert_table_row(&mut cursor, &pager, 1, &make_blob_record(&[0xDD; 1200]));
+                run_until_done(|| cursor.clear_btree(), &pager).unwrap();
+
+                let (db_size, trunk_id) = pager
+                    .io
+                    .block(|| {
+                        pager.with_header(|h| {
+                            (h.database_size.get(), h.freelist_trunk_page.get() as i64)
+                        })
+                    })
+                    .unwrap();
+                assert!(trunk_id > 0);
+                let trunk = load_page(&pager, trunk_id);
+
+                // Out-of-range leaf pointer -> FreelistPointerOutOfRange.
+                let orig_leaf = trunk.get_contents().read_u32_no_offset(8);
+                trunk.get_contents().write_u32_no_offset(8, db_size + 50);
+                let errs = run_integrity_check_raw(&pager, &[1, root_page]).0;
+                assert!(
+                    errs.iter().any(|e| matches!(
+                        e,
+                        IntegrityCheckError::FreelistPointerOutOfRange { .. }
+                    )),
+                    "expected FreelistPointerOutOfRange, got {errs:?}"
+                );
+
+                // Impossibly large leaf count on trunk -> FreelistTrunkCorrupt.
+                trunk.get_contents().write_u32_no_offset(8, orig_leaf);
+                trunk.get_contents().write_u32_no_offset(4, 9999);
+                let errs = run_integrity_check_raw(&pager, &[1, root_page]).0;
+                assert!(
+                    errs.iter()
+                        .any(|e| matches!(e, IntegrityCheckError::FreelistTrunkCorrupt { .. })),
+                    "expected FreelistTrunkCorrupt, got {errs:?}"
+                );
+            }
+        }
+
+        /// Deterministic spill-yield reentrancy coverage using
+        /// `pager.arm_spill_yield_on_read`: proves that `get_next_record` (left &
+        /// rightmost descent), `get_prev_record` (left & rightmost descent), `count`
+        /// mid-descent, `free_overflow_pages`, `clear_btree` on a multi-level index
+        /// with overflow pages, `balance_non_root`, and `blob_read_column` /
+        /// `blob_write_column` all resume cleanly without corrupting state.
+        #[test]
+        fn btree_operations_survive_spill_yields() {
+            // 1. Multi-level table: forward/backward iteration & count survive spill yields
+            //    on both left-child and rightmost-child descents.
+            {
+                let (pager, root_page) =
+                    empty_btree_with_page_size(512, CreateBTreeFlags::new_table());
+                let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+                let expected: Vec<i64> = (1..=45).collect();
+                for &rowid in &expected {
+                    insert_table_row(
+                        &mut cursor,
+                        &pager,
+                        rowid,
+                        &make_blob_record(&make_pattern_bytes(rowid, 1, 90)),
+                    );
+                }
+                let root = load_page(&pager, root_page);
+                let left_child = root
+                    .get_contents()
+                    .cell_interior_read_left_child_page(0)
+                    .unwrap() as i64;
+                let right_child = root.get_contents().rightmost_pointer().unwrap().unwrap() as i64;
+
+                // Forward scan yielding on left_child, then on right_child.
+                for yield_target in [left_child, right_child] {
+                    pager.arm_spill_yield_on_read(yield_target, 0);
+                    let mut got = Vec::new();
+                    run_until_done(|| cursor.rewind(), &pager).unwrap();
+                    while cursor.has_record() {
+                        got.push(run_until_done(|| cursor.rowid(), &pager).unwrap().unwrap());
+                        run_until_done(|| cursor.next(), &pager).unwrap();
+                    }
+                    assert_eq!(got, expected);
+                }
+
+                // Backward scan yielding on right_child, then on left_child.
+                let expected_rev: Vec<i64> = expected.iter().rev().copied().collect();
+                for yield_target in [right_child, left_child] {
+                    pager.arm_spill_yield_on_read(yield_target, 0);
+                    let mut got = Vec::new();
+                    run_until_done(|| cursor.last(), &pager).unwrap();
+                    while cursor.has_record() {
+                        got.push(run_until_done(|| cursor.rowid(), &pager).unwrap().unwrap());
+                        run_until_done(|| cursor.prev(), &pager).unwrap();
+                    }
+                    assert_eq!(got, expected_rev);
+                }
+
+                // `count()` yielding mid-descent on both left_child and right_child.
+                for yield_target in [left_child, right_child] {
+                    cursor.invalidate_count_cache();
+                    pager.arm_spill_yield_on_read(yield_target, 0);
+                    assert_eq!(
+                        run_until_done(|| cursor.count(), &pager).unwrap(),
+                        expected.len()
+                    );
+                }
+            }
+
+            // 2. Overflowing blob read/write & `free_overflow_pages` survive spill yields.
+            {
+                let (pager, root_page) =
+                    empty_btree_with_page_size(512, CreateBTreeFlags::new_table());
+                let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+                let mut data = make_pattern_bytes(9, 1, 1500);
+                insert_table_row(&mut cursor, &pager, 1, &make_blob_record(&data));
+
+                let leaf = load_page(&pager, root_page);
+                let ov1 = leaf
+                    .get_contents()
+                    .cell_get(0, pager.usable_space())
+                    .unwrap()
+                    .first_overflow_page()
+                    .unwrap() as i64;
+                let ov2 = load_page(&pager, ov1).get_contents().read_u32_no_offset(0) as i64;
+                assert!(ov2 >= 2);
+
+                assert_eq!(
+                    run_until_done(
+                        || cursor.seek(SeekKey::TableRowId(1), SeekOp::GE { eq_only: true }),
+                        &pager,
+                    )
+                    .unwrap(),
+                    SeekResult::Found
+                );
+
+                // Blob read yielding on ov2.
+                pager.arm_spill_yield_on_read(ov2, 0);
+                let mut out = crate::alloc::vec![];
+                run_until_done(
+                    || cursor.blob_read_column(0, 0, data.len(), &mut out),
+                    &pager,
+                )
+                .unwrap();
+                assert_eq!(&out[..], data.as_slice());
+
+                // Blob write yielding on ov2 (invalidate cache so ov2 must be re-read).
+                cursor.invalidate_record();
+                pager.arm_spill_yield_on_read(ov2, 0);
+                let patch = make_pattern_bytes(9, 2, 700);
+                run_until_done(|| cursor.blob_write_column(0, 400, &patch), &pager).unwrap();
+                data[400..1100].copy_from_slice(&patch);
+                run_until_done(
+                    || cursor.blob_read_column(0, 0, data.len(), &mut out),
+                    &pager,
+                )
+                .unwrap();
+                assert_eq!(&out[..], data.as_slice());
+
+                // Delete row (exercises `free_overflow_pages` yielding on ov2).
+                pager.arm_spill_yield_on_read(ov2, 0);
+                run_until_done(|| cursor.delete(), &pager).unwrap();
+                assert_db_integrity(&pager, &[1, root_page]);
+            }
+
+            // 3. Multi-level index `clear_btree` with overflow pages on interior & leaf cells
+            //    survives spill yields on child descent and overflow page freeing.
+            {
+                let (pager, root_page) =
+                    empty_btree_with_page_size(512, CreateBTreeFlags::new_index());
+                let index_def = Index {
+                    name: Ident::new("ov_idx".to_string()),
+                    where_clause: None,
+                    prefilter: None,
+                    columns: IndexColumn::new_many(["k".to_string()]),
+                    table_name: "t".to_string(),
+                    root_page,
+                    unique: false,
+                    ephemeral: false,
+                    has_rowid: false,
+                    index_method: None,
+                    on_conflict: None,
+                    constraint_name: None,
+                    bound: None,
+                };
+                let mut cursor =
+                    BTreeCursor::new_index(pager.clone(), root_page, &index_def, 1).unwrap();
+                let count = 24usize;
+                for i in 0..count {
+                    // 700 B key forces overflow chains on both leaf and promoted interior cells.
+                    let mut key = make_pattern_bytes(i as i64, 3, 700);
+                    key[0] = i as u8;
+                    let rec = make_blob_record(&key);
+                    run_until_done(
+                        || {
+                            cursor.seek(
+                                SeekKey::IndexKey(rec.as_record_ref()),
+                                SeekOp::GE { eq_only: true },
+                            )
+                        },
+                        &pager,
+                    )
+                    .unwrap();
+                    run_until_done(
+                        || cursor.insert(&BTreeKey::new_index_key(rec.as_record_ref())),
+                        &pager,
+                    )
+                    .unwrap();
+                }
+                assert!(tree_depth(&pager, root_page) >= 2);
+                let root = load_page(&pager, root_page);
+                let left_child = root
+                    .get_contents()
+                    .cell_interior_read_left_child_page(0)
+                    .unwrap() as i64;
+
+                pager.arm_spill_yield_on_read(left_child, 0);
+                let removed = run_until_done(|| cursor.clear_btree(), &pager).unwrap();
+                assert_eq!(removed, count as u64);
+                let (db_size, freelist_pages) = read_db_and_freelist_counts(&pager);
+                assert_eq!(freelist_pages, db_size - 2);
+                assert_db_integrity(&pager, &[1, root_page]);
+            }
+
+            // 4. `balance_non_root` survives spill yield when loading sibling pages.
+            {
+                let (pager, root_page) =
+                    empty_btree_with_page_size(512, CreateBTreeFlags::new_table());
+                let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+                for rowid in 1..=25i64 {
+                    insert_table_row(
+                        &mut cursor,
+                        &pager,
+                        rowid * 2,
+                        &make_blob_record(&make_pattern_bytes(rowid, 4, 90)),
+                    );
+                }
+                let root = load_page(&pager, root_page);
+                let sibling_page = root
+                    .get_contents()
+                    .cell_interior_read_left_child_page(0)
+                    .unwrap() as i64;
+                // Arm a spill yield on sibling_page and insert into the adjacent leaf to
+                // trigger `NonRootPickSiblings` reading `sibling_page`.
+                pager.arm_spill_yield_on_read(sibling_page, 0);
+                for rowid in [1i64, 3, 5, 7, 9, 11, 13] {
+                    insert_table_row(
+                        &mut cursor,
+                        &pager,
+                        rowid,
+                        &make_blob_record(&make_pattern_bytes(rowid, 5, 180)),
+                    );
+                }
+                assert_db_integrity(&pager, &[1, root_page]);
+                assert_eq!(run_until_done(|| cursor.count(), &pager).unwrap(), 25 + 7);
+                // Verify every row is readable.
+                run_until_done(|| cursor.rewind(), &pager).unwrap();
+                let mut seen = 0usize;
+                while cursor.has_record() {
+                    let _ = with_record(&mut cursor, &pager, |r| r.get_payload().len());
+                    seen += 1;
+                    run_until_done(|| cursor.next(), &pager).unwrap();
+                }
+                assert_eq!(seen, 32);
+            }
+        }
+
+        fn insert_table_row(
+            cursor: &mut BTreeCursor,
+            pager: &Pager,
+            rowid: i64,
+            record: &ImmutableRecord,
+        ) {
+            run_until_done(
+                || cursor.seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true }),
+                pager,
+            )
+            .unwrap();
+            run_until_done(
+                || cursor.insert(&BTreeKey::new_table_rowid(rowid, Some(record))),
+                pager,
+            )
+            .unwrap();
+        }
     }
 }
