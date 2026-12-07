@@ -2679,7 +2679,11 @@ fn emit_strict_column_conversion(
         start_reg,
         count: layout.num_non_virtual_cols(),
         check_generated: false,
-        table_reference: BTreeTable::type_check_table_ref(&rewritten_table, resolver.schema()),
+        table_reference: BTreeTable::type_check_table_ref(
+            &rewritten_table,
+            resolver.schema(),
+            None,
+        ),
     });
     Ok(())
 }

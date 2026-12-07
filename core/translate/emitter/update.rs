@@ -1862,6 +1862,7 @@ fn emit_update_insns<'a>(
                 table_reference: BTreeTable::type_check_table_ref(
                     &btree_table,
                     t_ctx.resolver.schema(),
+                    None,
                 ),
             });
 

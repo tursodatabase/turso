@@ -975,7 +975,7 @@ pub fn emit_upsert(
                 start_reg: new_start,
                 count: bt.columns().len(),
                 check_generated: true,
-                table_reference: BTreeTable::type_check_table_ref(&bt, resolver.schema()),
+                table_reference: BTreeTable::type_check_table_ref(&bt, resolver.schema(), None),
             });
 
             if computes_generated_columns_after_encode {

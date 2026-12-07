@@ -6264,7 +6264,14 @@ impl BTreeTable {
     /// their `ty_str` replaced with the base type name.
     /// This ensures TypeCheck validates the encoded value against the
     /// correct base type (e.g., BLOB) rather than accepting any STRICT type via the wildcard arm.
-    pub fn type_check_table_ref(table: &Arc<BTreeTable>, schema: &Schema) -> Arc<BTreeTable> {
+    /// `only_columns`, when given, limits the check to these columns: the
+    /// other columns get ANY. As in [Self::input_type_check_table_ref], this
+    /// applies only to a table with custom types.
+    pub fn type_check_table_ref(
+        table: &Arc<BTreeTable>,
+        schema: &Schema,
+        only_columns: Option<&ColumnMask>,
+    ) -> Arc<BTreeTable> {
         let has_custom = table
             .columns
             .iter()
@@ -6273,8 +6280,11 @@ impl BTreeTable {
             return Arc::clone(table);
         }
         let mut modified = (**table).clone();
-        for col in &mut modified.columns {
-            if col.is_array() {
+        for (i, col) in modified.columns.iter_mut().enumerate() {
+            if only_columns.is_some_and(|only| !only.get(i)) {
+                col.ty_str = "ANY".to_string();
+                col.override_affinity(Affinity::Blob);
+            } else if col.is_array() {
                 // Arrays are stored as record-format blobs.
                 col.ty_str = "BLOB".to_string();
                 col.override_affinity(Affinity::Blob);

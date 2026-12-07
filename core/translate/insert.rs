@@ -786,7 +786,7 @@ pub fn translate_insert(
     let maybe_type_check_table = ctx
         .table
         .is_strict
-        .then(|| BTreeTable::type_check_table_ref(ctx.table, resolver.schema()));
+        .then(|| BTreeTable::type_check_table_ref(ctx.table, resolver.schema(), None));
     let has_custom_type = |column: &Column| {
         resolver
             .schema()
@@ -1244,6 +1244,9 @@ fn emit_row_for_before_triggers(
         })
         .collect();
     if insertion.has_generated_columns() {
+        // emit_stored_values made the given values stored values, so the
+        // generated columns are computed in the stored form too, as in UPDATE
+        // and ON CONFLICT DO UPDATE.
         let dml_ctx = DmlColumnContext::from_column_reg_mapping(
             insertion
                 .col_mappings
@@ -1251,7 +1254,7 @@ fn emit_row_for_before_triggers(
                 .map(|mapping| mapping.column)
                 .zip(new_registers.iter().copied()),
             None,
-            DmlRowForm::UserFacing,
+            DmlRowForm::Stored,
         );
         compute_generated_columns(
             program,

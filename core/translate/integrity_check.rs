@@ -346,7 +346,7 @@ fn translate_integrity_check_for_schema(
             value: 1,
         });
 
-        let type_check_table = BTreeTable::type_check_table_ref(btree_table, schema);
+        let type_check_table = BTreeTable::type_check_table_ref(btree_table, schema, None);
         // check for NOT NULL columns, plus all non-IPK columns in strict tables
         let checked_columns = btree_table
             .columns()
