@@ -5149,7 +5149,7 @@ impl BTreeCursor {
     }
 
     #[cfg(debug_assertions)]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn post_balance_non_root_validation(
         parent_page: &PageRef,
         balance_info: &BalanceInfo,
@@ -10956,7 +10956,7 @@ pub enum CopyDataState {
 /// If the record is too large to fit in the cell, it will spill onto overflow pages.
 /// This function needs a separate [FillCellPayloadState] because allocating overflow pages
 /// may require I/O.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn fill_cell_payload(
     page: &PageRef,
     int_key: Option<i64>,

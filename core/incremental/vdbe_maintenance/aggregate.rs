@@ -33,7 +33,7 @@ use crate::vdbe::insn::{
 };
 use crate::{LimboError, Result};
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_group_aggregate(
     program: &mut ProgramBuilder,
     node: MaintenanceNode,
@@ -92,7 +92,7 @@ pub(super) fn emit_group_aggregate(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_group_aggregate_rows(
     program: &mut ProgramBuilder,
     node: MaintenanceNode,

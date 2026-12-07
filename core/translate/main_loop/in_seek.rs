@@ -6,7 +6,7 @@ use crate::schema::ident::Ident;
 /// The outer loop reads one value from the `IN` list. The inner loop reads all
 /// table or index rows that match that value.
 /// The main loop and the unmatched-right read use this bytecode shape.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_in_seek_start(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,

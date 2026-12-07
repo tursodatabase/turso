@@ -192,7 +192,6 @@ pub struct Sorter {
 }
 
 impl Sorter {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         order: &[SortOrder],
         collations: Vec<CollationSeq>,

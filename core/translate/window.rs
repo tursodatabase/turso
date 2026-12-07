@@ -2654,7 +2654,7 @@ fn emit_range_cmp(
 /// Descending order subtracts the offset and flips `op` instead.
 /// Non-numeric values skip the arithmetic, and an explicit NULLS
 /// FIRST/LAST is handled first. Mirrors SQLite's `windowCodeRangeTest`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_window_range_test(
     program: &mut ProgramBuilder,
     plan: &SelectPlan,

@@ -240,7 +240,7 @@ fn unique_key_order_needs_no_lookup(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 /// Choose the best ordinary btree lookup candidate for one table under the
 /// current join-order prefix.
 ///
@@ -618,7 +618,7 @@ fn consume_partial_index_predicate_terms(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 /// Evaluate whether an `IN (...)` predicate should replace the ordinary btree
 /// access path with repeated equality seeks.
 ///
@@ -786,7 +786,7 @@ pub(super) fn has_in_seek_constraint(constraints: &TableConstraints) -> bool {
         .any(|c| matches!(c.operator, ConstraintOperator::In { not: false, .. }))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn consider_in_seek_access_method(
     rhs_table: &JoinedTable,
     rhs_constraints: &TableConstraints,
@@ -873,7 +873,7 @@ fn replace_if_cheaper(
 }
 
 /// Return the best [AccessMethod] for a given join order.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn find_best_access_method_for_join_order<'a>(
     rhs_table: &JoinedTable,
     rhs_constraints: &TableConstraints,
@@ -954,7 +954,7 @@ pub fn find_best_access_method_for_join_order<'a>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 /// Return the best B-tree access method, or `None` if `INDEXED BY` leaves no valid method.
 fn find_best_access_method_for_btree<'a>(
     rhs_table: &JoinedTable,
@@ -1293,7 +1293,7 @@ fn table_function_argument_reads_a_later_table(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn find_best_access_method_for_vtab(
     table: &JoinedTable,
     vtab: &VirtualTable,
@@ -1541,7 +1541,7 @@ pub fn estimate_hash_join_cost(
 }
 
 /// Try to create a hash join access method for joining two tables.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn try_hash_join_access_method(
     build_table: &JoinedTable,
     probe_table: &JoinedTable,
@@ -2348,7 +2348,7 @@ fn materialized_subquery_ephemeral_index(
 ///
 /// The returned bonus is the estimated sorter work avoided by getting rows in
 /// the right order directly from the temporary index.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn materialized_subquery_order_properties(
     rhs_table: &JoinedTable,
     index: &Arc<Index>,

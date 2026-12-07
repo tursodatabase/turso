@@ -1241,7 +1241,7 @@ impl TursoConnection {
             .materialized_view_chosen_value_collations(view_name)?)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn register_external_scalar_function(
         &self,
         name: String,
@@ -1274,7 +1274,7 @@ impl TursoConnection {
         result_code_to_result(result, "register external scalar function")
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn register_external_aggregate_function(
         &self,
         name: String,

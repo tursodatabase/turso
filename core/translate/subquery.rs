@@ -306,7 +306,6 @@ pub fn plan_subqueries_from_select_plan(
 /// read them, and moves them from `bound` to `planned`. Each
 /// [ast::Expr::SubqueryResult] gets the registers or the cursor of its
 /// subquery.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_bound_subqueries<'e>(
     program: &mut ProgramBuilder,
     exprs: impl Iterator<Item = &'e mut ast::Expr>,
@@ -720,7 +719,7 @@ fn finish_in_subquery_plan(
 
 /// Binds the names and the subqueries of `exprs`, which are in `clause` of a
 /// statement that is not a SELECT, and plans the subqueries.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn bind_and_plan_subqueries<'a>(
     program: &mut ProgramBuilder,
     planned: &mut Vec<NonFromClauseSubquery>,
@@ -1321,7 +1320,6 @@ fn from_clause_visit_order(
 /// is in functions that are not inlined, so that their values are not in this
 /// frame while the subquery is emitted.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn emit_from_clause_table(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx,

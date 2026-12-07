@@ -103,7 +103,7 @@ fn constraint_output_multipliers(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn constraint_output_multipliers_for(
     rhs_constraints: &TableConstraints,
     lhs_mask: &TableMask,
@@ -165,7 +165,7 @@ fn constraint_output_multipliers_for(
 }
 
 /// Return the row count after one table and its ready filters.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn rows_after_join(
     input_cardinality: f64,
     method: &AccessMethod,
@@ -265,7 +265,7 @@ fn rows_after_join(
 }
 
 /// Count calls to each subquery when all of its outer tables have been read.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn count_subquery_calls_after_join(
     subqueries: &[NonFromClauseSubquery],
     joined_tables: &[JoinedTable],
@@ -342,7 +342,7 @@ pub(super) struct CorrelatedSubqueryEstimate {
 }
 
 /// Count subquery calls for the chosen join plan.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn count_subquery_calls_for_plan(
     plan: &JoinN,
     access_methods: &[AccessMethod],
@@ -1397,7 +1397,7 @@ pub struct BestJoinOrderResult {
 
 /// Compute the best way to join a given set of tables.
 /// Returns the best [JoinN] if one exists, otherwise returns None.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn compute_best_join_order<'a>(
     joined_tables: &[JoinedTable],

@@ -460,7 +460,7 @@ fn stored_index_of_namespace(
 /// `clear_existing_root` so the existing b-tree is emptied only after all replacement
 /// records have been collected and sorted. Statement journaling is therefore required
 /// around REINDEX callers so any later refill error restores the original index b-tree.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_refill_index(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -1275,7 +1275,7 @@ fn resolve_index_column<'a>(
     Some((pos, column_name, column))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_index_column_value_from_cursor(
     program: &mut ProgramBuilder,
     resolver: &Resolver,

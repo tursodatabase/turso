@@ -3414,7 +3414,7 @@ pub async fn checkpoint_wal_file<Ctx>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub async fn bootstrap_db_file<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     io: &Arc<dyn turso_core::IO>,

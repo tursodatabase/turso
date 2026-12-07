@@ -341,7 +341,7 @@ pub(crate) fn bind_select_plan(
 ///
 /// Accepting the arms directly lets recursive CTE planning divide a stored
 /// SELECT without allocating temporary compound-arm vectors.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 pub(crate) fn bind_select_plan_from_arms(
     first_arm: ast::OneSelect,
@@ -444,7 +444,7 @@ fn prepare_first_compound_arm(
 ///
 /// This function is not inlined, so that the values of the compound plan are
 /// not in the stack frame of [bind_select_plan_from_arms].
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn prepare_compound_select_plan(
     first: Box<SelectPlan>,
@@ -500,7 +500,7 @@ fn push_compound_arm(
 
 /// Makes the plan of a compound SELECT from its planned arms. Then plans its
 /// LIMIT, OFFSET and ORDER BY.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn finish_compound_select_plan(
     mut left: Vec<(SelectPlan, ast::CompoundOperator)>,
@@ -553,7 +553,7 @@ fn finish_compound_select_plan(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 fn prepare_one_select_plan(
     select: ast::OneSelect,
@@ -638,7 +638,7 @@ struct SelectHead {
 /// nested FROM subqueries. This function is not inlined, so that its values
 /// are not in that frame while the nested subqueries are planned. The head is
 /// in a [Box] for the same reason.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn prepare_select_head(
     columns: Vec<ResultColumn>,
@@ -1556,7 +1556,8 @@ fn keep_only_window_calls(
 
 /// Plans a VALUES clause. This function is not inlined, so that its large
 /// values are not in the stack frame of [prepare_one_select_plan].
-#[allow(clippy::too_many_arguments, clippy::vec_box)]
+#[expect(clippy::too_many_arguments)]
+#[allow(clippy::vec_box)]
 #[inline(never)]
 fn prepare_values_plan(
     mut values: Vec<Vec<Box<ast::Expr>>>,

@@ -917,7 +917,7 @@ fn compound_collations(
 /// Emits bytecode for sorting compound select results and outputting them.
 /// Reads from the collection index, inserts into a Sorter with ORDER BY keys,
 /// then reads sorted rows and emits to the real destination with LIMIT/OFFSET.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_compound_order_by(
     program: &mut ProgramBuilder,
     order_by: &[CompoundOrderByKey],

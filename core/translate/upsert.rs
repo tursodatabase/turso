@@ -161,7 +161,7 @@ pub enum ResolvedUpsertTarget {
 /// like the other names of the INSERT, so they see the table by `alias` when
 /// the INSERT has one. The keys and the WHERE of each index are bound to the
 /// same table, so that the bound expressions can be compared.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn resolve_upsert_target(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
@@ -321,7 +321,7 @@ pub struct BoundDoUpdate {
 /// against `insert_tables`. SQLite codes the RETURNING clause again at each
 /// place that writes a row (trigger.c codeReturningTrigger, which
 /// sqlite3Update calls for each DO UPDATE arm), with new cursors each time.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn bind_do_update(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -458,7 +458,7 @@ pub fn bind_do_update(
 /// Semantics reference: https://sqlite.org/lang_upsert.html
 /// Column references in the DO UPDATE expressions refer to the original
 /// (unchanged) row. To refer to would-be inserted values, use `excluded.x`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn emit_upsert(
     program: &mut ProgramBuilder,
     table: &Table,
@@ -1865,7 +1865,7 @@ fn eval_partial_pred_for_row_image(
     Ok(Some(r))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_upsert_expr_index_value(
     program: &mut ProgramBuilder,
     resolver: &Resolver,

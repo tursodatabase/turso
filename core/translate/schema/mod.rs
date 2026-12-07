@@ -1268,7 +1268,7 @@ fn check_ctas_column_types(
 /// Emit bytecode to populate a newly-created CTAS table from the SELECT.
 /// Uses a coroutine to run the SELECT and insert each result row.
 /// Takes an already-prepared plan (from `derive_ctas_schema`) to avoid double planning.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_ctas_insert(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -1399,7 +1399,7 @@ fn emit_ctas_insert(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn translate_create_table(
     tbl_name: ast::QualifiedName,
     resolver: &Resolver,
@@ -3271,7 +3271,7 @@ fn emit_type_sql(
     built.ok_or_else(|| LimboError::InternalError("a type has no text".to_string()))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn translate_create_domain(
     domain_name: &str,
     base_type: &str,

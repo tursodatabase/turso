@@ -1126,7 +1126,6 @@ fn texts_keep_their_values(
 /// texts compared by their bytes or two numbers compared by their numeric
 /// order: NULLs, affinity conversions, text collations and array comparison.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn op_comparison_slow(
     state: &mut ProgramState,
     lhs: usize,
@@ -3856,7 +3855,7 @@ pub fn op_prev(
     Ok(InsnFunctionStepResult::Step)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn halt(
     program: &Program,
     state: &mut ProgramState,
@@ -6927,7 +6926,7 @@ pub enum RecordSource {
 /// - `cursor_id`: the cursor id
 /// - `is_index`: true if the cursor is an index, false if it is a table
 /// - `op`: the [SeekOp] to perform
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn seek_internal(
     program: &Program,
     state: &mut ProgramState,
@@ -18689,7 +18688,7 @@ pub fn op_hash_next_unmatched(
 
 /// Shared logic for HashScanUnmatched/HashNextUnmatched: find the next unmatched
 /// entry, loading spilled partitions as needed.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn advance_unmatched_scan(
     hash_table: &mut HashTable,
     registers: &mut super::registers::Registers,

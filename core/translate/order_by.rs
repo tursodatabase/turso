@@ -75,7 +75,7 @@ pub struct EmitOrderBy;
 
 impl EmitOrderBy {
     /// Initialize resources needed for ORDER BY processing
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn init(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx,

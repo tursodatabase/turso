@@ -236,7 +236,7 @@ fn emit_join_input_identity(
 /// are evaluated, the signed weight product lands in `w_reg`, and `sink`
 /// emits the per-match work with all cursors positioned (its slice maps
 /// table positions to cursor ids).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_join_phase(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
@@ -1164,7 +1164,7 @@ pub(super) fn emit_semi_or_anti_join(
 /// Emit the subroutine that adds one change to a row's sums in the scratch
 /// table: `(row_reg, present_change_reg, matches_change_reg)` in, sums
 /// `(present change, matches change, own delta seen)` stored under `row_reg`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_add_change_subroutine(
     program: &mut ProgramBuilder,
     label: crate::vdbe::BranchOffset,

@@ -23,7 +23,6 @@ use crate::{LimboError, Result};
 /// can compose binding-rowid tuples without losing provenance. A terminal
 /// arrangement publishes its own rowid to satisfy the materialized-view sink's
 /// one-rowid contract.
-#[allow(clippy::too_many_arguments)]
 fn emit_output_arrangement(
     program: &mut ProgramBuilder,
     view_name: &str,

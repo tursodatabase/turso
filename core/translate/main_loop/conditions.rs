@@ -90,7 +90,7 @@ pub(super) fn place_terms(
 ///
 /// A RIGHT JOIN can move a WHERE condition past the subquery's first possible
 /// loop. The subquery must move with the condition so its input cursors are valid.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_correlated_subqueries(
     program: &mut ProgramBuilder,
     resolver: &Resolver<'_>,
@@ -164,7 +164,7 @@ enum SubqueryRefFilter {
 }
 
 /// `placements` are the [place_terms] of `predicates`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_conditions(
     program: &mut ProgramBuilder,
     t_ctx: &TranslateCtx<'_>,
@@ -410,7 +410,7 @@ pub(super) struct LoopConditionEmitter<'a, 'ctx> {
 }
 
 impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(super) const fn new(
         program: &'a mut ProgramBuilder,
         t_ctx: &'a TranslateCtx<'ctx>,

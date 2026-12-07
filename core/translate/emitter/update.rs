@@ -651,7 +651,7 @@ struct CdcUpdateRegisters {
 ///   otherwise halt with `SQLITE_CONSTRAINT_NOTNULL`.
 /// - everything else (ABORT/ROLLBACK/FAIL, or the default): halt with
 ///   `SQLITE_CONSTRAINT_NOTNULL`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_notnull_constraint_check(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
@@ -751,7 +751,7 @@ fn update_trigger_context(
 ///
 /// Returns whether an unchanged column was read from the table cursor. That read
 /// happens for every row, so it finishes any pending DeferredSeek.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_update_column_values<'a>(
     program: &mut ProgramBuilder,
     table_references: &mut TableReferences,
@@ -1061,7 +1061,7 @@ pub(crate) fn set_value_sources<'e>(
 }
 
 #[instrument(skip_all, level = Level::DEBUG)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 /// Emits the instructions for the UPDATE loop.
 ///
 /// `temp_cursor_id` is the cursor id of the prebuilt write set, when UPDATE is using one.
@@ -2281,7 +2281,7 @@ fn emit_update_insns<'a>(
 /// This function is not inlined, so that its values are not in the stack frame
 /// of [emit_update_insns], which is on the recursive path of nested programs
 /// (see [crate::translate::translate_inner]).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn emit_update_index_and_fk_checks(
     connection: &Arc<Connection>,
@@ -2866,7 +2866,7 @@ fn emit_update_index_and_fk_checks(
 
 /// Delete the row that holds the new rowid, if it is not the row under update,
 /// then seek back to the row under update.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_rowid_replace<'a>(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,

@@ -71,7 +71,7 @@ mod rename_column_view {
     }
 
     /// `namespace` is the namespace of the view, where its names resolve.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn rewrite_view_sql_for_column_rename(
         dialect: &dyn crate::dialect::Dialect,
         view_sql: &str,

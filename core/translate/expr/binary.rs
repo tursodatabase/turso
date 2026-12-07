@@ -1,7 +1,7 @@
 use super::*;
 use std::borrow::Cow;
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn binary_expr_shared(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
@@ -49,7 +49,7 @@ pub(super) fn binary_expr_shared(
 /// never inlined, to keep their stack slots out of the frame of
 /// [binary_expr_shared()], which is on the stack at every level of a chain
 /// like `a + b + c`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn emit_row_valued_binary_expr(
     program: &mut ProgramBuilder,
@@ -119,7 +119,7 @@ fn contiguous_operands(program: &mut ProgramBuilder, lhs: usize, rhs: usize) -> 
     regs
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_binary_expr_scalar(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
@@ -204,7 +204,7 @@ pub(super) fn emit_binary_expr_scalar(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_binary_expr_row_valued(
     program: &mut ProgramBuilder,
     op: &ast::Operator,
@@ -534,7 +534,7 @@ pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_binary_insn(
     program: &mut ProgramBuilder,
     op: &ast::Operator,
@@ -719,7 +719,7 @@ pub(super) fn emit_binary_insn(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_binary_condition_insn(
     program: &mut ProgramBuilder,
     op: &ast::Operator,

@@ -25,7 +25,7 @@ pub fn init_distinct(
 /// join order).
 pub struct InitLoop;
 impl InitLoop {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn emit<'a>(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx<'a>,

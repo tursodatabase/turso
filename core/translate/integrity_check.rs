@@ -161,7 +161,7 @@ fn emit_row_missing_from_index_error(
     emit_integrity_result_row(program, registers);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn translate_integrity_check_for_schema(
     schema: &Schema,
     connection_schema: &Schema,

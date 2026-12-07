@@ -52,7 +52,6 @@ pub(super) fn materialize_node_output(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn materialize_delta_source(
     program: &mut ProgramBuilder,
     view_name: &str,
