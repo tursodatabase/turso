@@ -148,7 +148,8 @@ frontend registers them in `postgres/frontend/pg_type/vector.rs`.
 | What | Where |
 | -- | -- |
 | Stored form | `core/vdbe/array_value.rs` |
-| Text form, element access, functions | `core/vdbe/array.rs` |
+| Text form | `core/types/array_text.rs` |
+| Element access, functions | `core/vdbe/array.rs` |
 | `ArrayEncode`, `ArrayDecode` and the other instructions | `core/vdbe/execute.rs`, `core/vdbe/insn.rs` |
 | Translation of `ARRAY[]`, subscripts and element loops | `core/translate/expr/arrays.rs` |
 | Ordering and hashing | `core/type_ordering.rs` |

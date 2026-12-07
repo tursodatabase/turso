@@ -14,8 +14,8 @@ use crate::numeric::decimal::{
     numeric_check_stored, numeric_compare, numeric_compare_operands, numeric_hash,
 };
 use crate::numeric::Numeric;
+use crate::types::array_text::{parse_text_array_of_texts_value, parse_text_array_value};
 use crate::types::AsValueRef;
-use crate::vdbe::array::{parse_text_array_of_texts_value, parse_text_array_value};
 use crate::vdbe::array_value::ArrayValue;
 use crate::{Value, ValueRef};
 

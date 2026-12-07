@@ -169,5 +169,6 @@ array with the lower bound 0, with a frame. See [DESIGN.md](DESIGN.md).
 | What | Where |
 | -- | -- |
 | Reading and writing the format | `core/vdbe/array_value.rs`: `ArrayValue`, `ArrayView`, `encode_array` |
-| Text form, element access and the array functions | `core/vdbe/array.rs` |
+| Text form | `core/types/array_text.rs` |
+| Element access and the array functions | `core/vdbe/array.rs` |
 | The instructions | `core/vdbe/execute.rs`, `core/vdbe/insn.rs` |

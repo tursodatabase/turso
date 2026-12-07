@@ -142,11 +142,12 @@ impl OpenedBTree {
     }
 }
 
+use crate::types::array_text::{parse_text_array_value, serialize_array_from_blob};
+
 use super::{
     array::{
         compute_array_length, compute_array_lower_bound, exec_array_append, exec_array_cat,
-        exec_array_prepend, make_array_from_registers, parse_text_array_value,
-        serialize_array_from_blob,
+        exec_array_prepend, make_array_from_registers,
     },
     array_value::{
         encode_array, is_framed, position_of, ArrayValue, ArrayView, DEFAULT_LOWER_BOUND,
