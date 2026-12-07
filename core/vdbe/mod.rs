@@ -1582,7 +1582,7 @@ impl ProgramState {
         self.index_method_finalize_subprogram_keys = None;
         self.index_method_finalize_subprogram = 0;
         self.index_methods_finalized = false;
-        self.registers.clear(..);
+        self.registers.clear_keeping_buffers();
         self.last_compare = None;
         self.deferred_seeks.iter_mut().for_each(|s| *s = None);
         self.ended_coroutine.clear();
