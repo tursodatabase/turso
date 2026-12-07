@@ -727,6 +727,13 @@ pub unsafe extern "C" fn sqlite3_open_v2(
     };
 
     let use_shared_memory = use_memory && cache_shared;
+    // The registry can hand back a database that another caller opened
+    // read-write, so the connection carries the requested mode itself.
+    let connect_flags = if use_memory {
+        turso_core::OpenFlags::default()
+    } else {
+        file_open_flags
+    };
 
     let (io, db) = if use_shared_memory {
         match turso_core::Database::open_shared_memory(&effective_filename, Arc::new(SqliteDialect))
@@ -774,7 +781,7 @@ pub unsafe extern "C" fn sqlite3_open_v2(
         }
     };
 
-    match db.connect(ConnectOpts::new(SessionRole::Superuser)) {
+    match db.connect(ConnectOpts::new(SessionRole::Superuser).with_flags(connect_flags)) {
         Ok(conn) => {
             let stored_filename = if use_memory || temp_path.is_some() {
                 CString::new("".to_string()).unwrap()
@@ -4581,5 +4588,45 @@ mod tests {
 
         conn.execute("DETACH ro").unwrap();
         assert_eq!(database_readonly(&conn, "ro"), -1);
+    }
+
+    #[test]
+    fn test_open_v2_readonly_while_open_read_write_cannot_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = CString::new(dir.path().join("shared.db").to_str().unwrap()).unwrap();
+        unsafe {
+            let mut rw = ptr::null_mut();
+            assert_eq!(
+                sqlite3_open_v2(
+                    path.as_ptr(),
+                    &mut rw,
+                    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                    ptr::null()
+                ),
+                SQLITE_OK
+            );
+            let exec = |db, sql: &CStr| {
+                sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut())
+            };
+            assert_eq!(
+                exec(rw, c"CREATE TABLE t(x); INSERT INTO t VALUES (1)"),
+                SQLITE_OK
+            );
+
+            // The first handle is still open, so the registry hands the same
+            // database to the read-only open.
+            let mut ro = ptr::null_mut();
+            assert_eq!(
+                sqlite3_open_v2(path.as_ptr(), &mut ro, SQLITE_OPEN_READONLY, ptr::null()),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_db_readonly(ro, c"main".as_ptr()), 1);
+            assert_eq!(sqlite3_db_readonly(rw, c"main".as_ptr()), 0);
+            assert_eq!(exec(ro, c"INSERT INTO t VALUES (2)"), SQLITE_READONLY);
+            assert_eq!(exec(rw, c"INSERT INTO t VALUES (3)"), SQLITE_OK);
+
+            assert_eq!(sqlite3_close(ro), SQLITE_OK);
+            assert_eq!(sqlite3_close(rw), SQLITE_OK);
+        }
     }
 }

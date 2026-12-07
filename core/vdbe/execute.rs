@@ -66,9 +66,7 @@ use crate::vector::{
 };
 use crate::{
     connection::Row,
-    get_cursor, info, is_attached_db,
-    storage::wal::CheckpointResult,
-    turso_assert,
+    get_cursor, info, is_attached_db, turso_assert,
     types::{AggContext, Cursor, SeekKey, SeekOp, SumAggState, Value, ValueType},
     util::{cast_real_to_integer, checked_cast_text_to_numeric},
     vdbe::{
@@ -550,6 +548,23 @@ pub fn op_checkpoint(
         state.registers.set_int(dest + 2, -1);
     }
 
+    fn set_checkpoint_result(
+        state: &mut ProgramState,
+        dest: usize,
+        wal_max_frame: u64,
+        wal_total_backfilled: u64,
+    ) {
+        // https://sqlite.org/pragma.html#pragma_wal_checkpoint
+        // 1st col: 1 (checkpoint SQLITE_BUSY) or 0 (not busy).
+        state.registers.set_int(dest, 0);
+        // 2nd col: number of frames in the WAL, or pages written to the WAL.
+        state.registers.set_int(dest + 1, wal_max_frame as i64);
+        // 3rd col: number of frames moved to the database file.
+        state
+            .registers
+            .set_int(dest + 2, wal_total_backfilled as i64);
+    }
+
     load_insn!(
         Checkpoint {
             database,
@@ -577,6 +592,19 @@ pub fn op_checkpoint(
     }
     if !pager.has_wal() {
         set_not_in_wal_result(state, *dest);
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
+    // A read-only connection runs the checkpoint only when it has nothing to
+    // copy: SQLite returns the normal row for an empty or fully backfilled
+    // WAL, and the counts say so.
+    if let Some(result) = connection.checkpoint_without_writing(*database)? {
+        set_checkpoint_result(
+            state,
+            *dest,
+            result.wal_max_frame,
+            result.wal_total_backfilled,
+        );
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
     }
@@ -621,11 +649,7 @@ pub fn op_checkpoint(
             *database,
             *checkpoint_mode,
         );
-        let CheckpointResult {
-            wal_max_frame,
-            wal_total_backfilled,
-            ..
-        } = loop {
+        let result = loop {
             match ckpt_sm.step(&()) {
                 Ok(TransitionResult::Continue) => {}
                 Ok(TransitionResult::Done(result)) => break result,
@@ -638,15 +662,12 @@ pub fn op_checkpoint(
                 Err(err) => return Err(err.into()),
             }
         };
-        // https://sqlite.org/pragma.html#pragma_wal_checkpoint
-        // 1st col: 1 (checkpoint SQLITE_BUSY) or 0 (not busy).
-        state.registers.set_int(*dest, 0);
-        // 2nd col: # modified pages written to wal file
-        state.registers.set_int(*dest + 1, wal_max_frame as i64);
-        // 3rd col: # pages moved to db after checkpoint
-        state
-            .registers
-            .set_int(*dest + 2, wal_total_backfilled as i64);
+        set_checkpoint_result(
+            state,
+            *dest,
+            result.wal_max_frame,
+            result.wal_total_backfilled,
+        );
 
         state.explicit_checkpoint_guard = None;
         state.pc += 1;
@@ -654,20 +675,13 @@ pub fn op_checkpoint(
     }
     let step_result = pager.checkpoint(*checkpoint_mode, sync_mode, true);
     match step_result {
-        Ok(IOResult::Done(CheckpointResult {
-            wal_max_frame,
-            wal_total_backfilled,
-            ..
-        })) => {
-            // https://sqlite.org/pragma.html#pragma_wal_checkpoint
-            // 1st col: 1 (checkpoint SQLITE_BUSY) or 0 (not busy).
-            state.registers.set_int(*dest, 0);
-            // 2nd col: # modified pages written to wal file
-            state.registers.set_int(*dest + 1, wal_max_frame as i64);
-            // 3rd col: # pages moved to db after checkpoint
-            state
-                .registers
-                .set_int(*dest + 2, wal_total_backfilled as i64);
+        Ok(IOResult::Done(result)) => {
+            set_checkpoint_result(
+                state,
+                *dest,
+                result.wal_max_frame,
+                result.wal_total_backfilled,
+            );
 
             state.explicit_checkpoint_guard = None;
             state.pc += 1;
@@ -4746,6 +4760,11 @@ pub fn op_transaction_inner(
     // `write_databases` count for same-connection writer blocking and
     // active-writer cleanup.
     let statement_writes_db = program.write_databases.get(*db);
+    // BEGIN IMMEDIATE and BEGIN EXCLUSIVE emit a write Transaction for every
+    // open database, but they are not write statements. On a read-only
+    // database SQLite accepts them and fails at the first write, so open a
+    // deferred transaction there unless this statement writes the database.
+    let write = write && (!connection.is_readonly(*db) || statement_writes_db);
     if *db == crate::TEMP_DB_ID {
         // BEGIN IMMEDIATE / EXCLUSIVE / CONCURRENT emit a write Transaction for
         // temp without touching it. Like SQLite (OP_Transaction is a no-op when

@@ -1094,10 +1094,10 @@ impl TursoDatabase {
             ));
         };
 
+        let connect_opts =
+            ConnectOpts::new(SessionRole::Superuser).with_flags(self.config.open_flags);
         let connection = if let Some(page_codec) = &self.config.page_codec {
-            db.connect(
-                ConnectOpts::new(SessionRole::Superuser).with_page_codec(page_codec.clone()),
-            )?
+            db.connect(connect_opts.with_page_codec(page_codec.clone()))?
         } else {
             // Parse encryption key if configured - needed at connect time
             // which sets up encryption context before reading pages.
@@ -1106,9 +1106,7 @@ impl TursoDatabase {
             } else {
                 None
             };
-            db.connect(
-                ConnectOpts::new(SessionRole::Superuser).with_encryption_key(encryption_key),
-            )?
+            db.connect(connect_opts.with_encryption_key(encryption_key))?
         };
 
         Ok(TursoConnection::new(&self.config, connection))

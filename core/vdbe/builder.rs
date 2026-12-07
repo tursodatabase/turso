@@ -2443,6 +2443,19 @@ impl ProgramBuilder {
         self.write_databases.set(crate::MAIN_DB_ID)
     }
 
+    /// Mark the statement as a write statement without naming a database.
+    /// The caller has already registered the databases it writes with
+    /// [`Self::begin_write_on_database`], so main is not marked here. A later
+    /// `begin_write_operation` still marks main, whatever the call order.
+    pub fn begin_write_statement(&mut self) {
+        self.txn_mode = TransactionMode::Write;
+    }
+
+    /// Whether some database is already registered as written.
+    pub fn writes_any_database(&self) -> bool {
+        !self.write_databases.is_empty()
+    }
+
     /// Begin a write operation on a specific database (for attached databases).
     pub fn begin_write_on_database(
         &mut self,

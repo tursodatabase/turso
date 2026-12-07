@@ -485,6 +485,10 @@ pub struct Connection {
     /// never cleared, so the statement paths that visit the non-main pagers
     /// can skip the catalog locks while no such pager can exist.
     pub(super) has_non_main_pagers: AtomicBool,
+    /// The caller asked for a read-only connection. This is separate from
+    /// `Database::is_readonly`, which says the shared file handle cannot be
+    /// written.
+    pub(super) readonly: bool,
     pub(super) query_only: AtomicBool,
     /// True while a READ ONLY transaction is active. Cleared when the
     /// transaction ends (COMMIT, ROLLBACK, or any implicit rollback).
@@ -1602,12 +1606,14 @@ impl Connection {
                 dialect,
             )?;
             let conn = db.connect(
-                ConnectOpts::new(SessionRole::Superuser).with_encryption_key(
-                    encryption_opts
-                        .as_ref()
-                        .map(|opts| EncryptionKey::from_hex_string(&opts.hexkey))
-                        .transpose()?,
-                ),
+                ConnectOpts::new(SessionRole::Superuser)
+                    .with_flags(flags)
+                    .with_encryption_key(
+                        encryption_opts
+                            .as_ref()
+                            .map(|opts| EncryptionKey::from_hex_string(&opts.hexkey))
+                            .transpose()?,
+                    ),
             )?;
             return Ok((io, conn));
         }
@@ -1629,10 +1635,20 @@ impl Connection {
             .as_deref()
             .map(EncryptionKey::from_hex_string)
             .transpose()?;
-        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(key))?;
+        let conn = db.connect(
+            ConnectOpts::new(SessionRole::Superuser)
+                .with_flags(flags)
+                .with_encryption_key(key),
+        )?;
         Ok((io, conn))
     }
 
+    /// Open the database file named by an ATTACH URI. The third element of the
+    /// result says whether this connection asked for the file to be read-only:
+    /// either the URI said `mode=ro`, or the main database of this connection
+    /// is read-only. The database returned may still be a cached read-write
+    /// `Database` when another caller opened it first, so the caller has to
+    /// keep the requested mode for this connection.
     #[cfg(feature = "fs")]
     pub(crate) fn from_uri_attached(
         uri: &str,
@@ -1641,12 +1657,13 @@ impl Connection {
         io: Arc<dyn IO>,
         dialect: Arc<dyn crate::Dialect>,
         page_size: PageSize,
-    ) -> Result<(Arc<Database>, Option<EncryptionKey>)> {
+    ) -> Result<(Arc<Database>, Option<EncryptionKey>, bool)> {
         let opts = OpenOptions::parse(uri)?;
         let mut flags = opts.get_flags()?;
         if main_db_flags.contains(OpenFlags::ReadOnly) {
             flags |= OpenFlags::ReadOnly;
         }
+        let readonly = flags.contains(OpenFlags::ReadOnly);
         let encryption_opts = opts.encryption_opts()?;
         let encryption_key = encryption_opts
             .as_ref()
@@ -1668,7 +1685,7 @@ impl Connection {
             std::fs::set_permissions(&opts.path, perms.permissions())
                 .map_err(|e| io_error(e, "set_permissions"))?;
         }
-        Ok((db, encryption_key))
+        Ok((db, encryption_key, readonly))
     }
 
     pub fn set_foreign_keys_enabled(&self, enable: bool) {
@@ -2174,11 +2191,37 @@ impl Connection {
         pager.io.block(|| pager.cacheflush())
     }
 
+    /// The checkpoint result for a read-only connection that has nothing to
+    /// copy, or `None` when the caller may run the checkpoint itself.
+    ///
+    /// A checkpoint writes only when WAL frames must be copied into the
+    /// database file, or when TRUNCATE or RESTART resets the log. With an
+    /// empty or fully backfilled WAL a read-only connection reports the same
+    /// counts without writing; otherwise it is refused, and MVCC checkpoints
+    /// (which always write) are refused too.
+    pub(crate) fn checkpoint_without_writing(&self, db: usize) -> Result<Option<CheckpointResult>> {
+        if !self.is_readonly(db) {
+            return Ok(None);
+        }
+        let pager = self.get_pager_from_database_index(&db)?;
+        let (max_frame, backfilled) = pager.wal.as_ref().map_or((0, 0), |wal| {
+            (wal.get_max_frame_in_wal(), wal.backfill_frame())
+        });
+        if self.mv_store_for_db(db).is_some() || max_frame > backfilled {
+            return Err(LimboError::ReadOnly);
+        }
+        Ok(Some(CheckpointResult::new(max_frame, backfilled, 0)))
+    }
+
     pub fn checkpoint(self: &Arc<Self>, mode: CheckpointMode) -> Result<CheckpointResult> {
         use crate::mvcc::database::CheckpointStateMachine;
         use crate::state_machine::{StateTransition, TransitionResult};
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
+        }
+        // This API only checkpoints the main database.
+        if let Some(result) = self.checkpoint_without_writing(crate::MAIN_DB_ID)? {
+            return Ok(result);
         }
         // Checkpointing invalidates this connection's cursors and page cache,
         // which breaks any statement suspended mid-execution, so refuse to run
@@ -2282,7 +2325,7 @@ impl Connection {
                 && (!self.mvcc_enabled() || wal.get_max_frame_in_wal() > wal.backfill_frame())
         });
         if self.db.n_connections.fetch_sub(1, Ordering::SeqCst).eq(&1)
-            && !self.db.is_readonly()
+            && !self.is_readonly(crate::MAIN_DB_ID)
             && !is_memory_db
             && should_checkpoint_on_close
         {
@@ -2631,18 +2674,18 @@ impl Connection {
     /// Check if a specific attached database is read only or not, by its index
     pub fn is_readonly(&self, index: usize) -> bool {
         match index {
-            crate::MAIN_DB_ID => self.db.is_readonly(),
+            crate::MAIN_DB_ID => self.readonly || self.db.is_readonly(),
             crate::TEMP_DB_ID => self
                 .temp
                 .database
                 .read()
                 .as_ref()
                 .is_some_and(|temp_db| temp_db.db.is_readonly()),
-            _ => {
-                let db = self.attached_databases.read().get_database_by_index(index);
-                db.expect("Should never have called this without being sure the database exists")
-                    .is_readonly()
-            }
+            _ => self
+                .attached_databases
+                .read()
+                .is_readonly(index)
+                .expect("Should never have called this without being sure the database exists"),
         }
     }
 

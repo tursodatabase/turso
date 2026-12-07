@@ -130,6 +130,24 @@ test('readonly-db', () => {
     }
 })
 
+test('readonly-db-while-read-write-open', () => {
+    const path = `test-${randomUUID()}.db`;
+    try {
+        const rw = new Database(path);
+        rw.exec("CREATE TABLE t(x)");
+        rw.exec("INSERT INTO t VALUES (1)");
+        const ro = new Database(path, { readonly: true });
+        expect(() => ro.exec("INSERT INTO t VALUES (2)")).toThrowError(/attempt to write a readonly database/g);
+        rw.exec("INSERT INTO t VALUES (3)");
+        expect(ro.prepare("SELECT * FROM t ORDER BY x").all()).toEqual([{ x: 1 }, { x: 3 }]);
+        ro.close();
+        rw.close();
+    } finally {
+        unlinkSync(path);
+        unlinkSync(`${path}-wal`);
+    }
+})
+
 test('file-must-exist', () => {
     const path = `test-${randomUUID()}.db`;
     let error: any;

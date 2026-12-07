@@ -621,19 +621,29 @@ enum StatsRefresh {
 #[derive(Clone)]
 pub struct ConnectOpts {
     role: SessionRole,
+    flags: OpenFlags,
     encryption_key: Option<EncryptionKey>,
     page_codec: Option<Arc<dyn PageCodec>>,
 }
 
 impl ConnectOpts {
-    /// Creates settings for a connection that runs as `role`, without
-    /// encryption and without an external page codec.
+    /// Creates settings for a read-write connection that runs as `role`,
+    /// without encryption and without an external page codec.
     pub fn new(role: SessionRole) -> Self {
         Self {
             role,
+            flags: OpenFlags::default(),
             encryption_key: None,
             page_codec: None,
         }
+    }
+
+    /// Sets the access mode of this connection. Only `OpenFlags::ReadOnly` is
+    /// used: a read-only connection cannot write, even if another caller
+    /// opened the shared `Database` read-write.
+    pub fn with_flags(mut self, flags: OpenFlags) -> Self {
+        self.flags = flags;
+        self
     }
 
     /// Sets the key used to open an encrypted database. Use this when the key
@@ -650,6 +660,15 @@ impl ConnectOpts {
         self.page_codec = Some(page_codec);
         self
     }
+}
+
+/// How a new connection starts: the settings that come from the caller
+/// rather than from the pager. `readonly` is the caller's requested access
+/// mode, separate from `Database::is_readonly`.
+pub(crate) struct ConnectionSettings {
+    pub(crate) role: RoleId,
+    pub(crate) is_mvcc_bootstrap_connection: bool,
+    pub(crate) readonly: bool,
 }
 
 /// Resumable state for [`Database::connect_async`]. Create one per
@@ -1780,6 +1799,7 @@ impl Database {
                     let conn = db._connect(
                         ConnectOpts {
                             role: SessionRole::Superuser,
+                            flags: OpenFlags::default(),
                             encryption_key: state.encryption_key.clone(),
                             page_codec: options.page_codec.clone(),
                         },
@@ -1909,6 +1929,7 @@ impl Database {
                             state.mvcc_bootstrap_conn = Some(db._connect(
                                 ConnectOpts {
                                     role: SessionRole::Superuser,
+                                    flags: OpenFlags::default(),
                                     encryption_key: state.encryption_key.clone(),
                                     page_codec: options.page_codec.clone(),
                                 },
@@ -2872,6 +2893,7 @@ impl Database {
         pager: Option<Arc<Pager>>,
         stats: StatsRefresh,
     ) -> Result<Arc<Connection>> {
+        let readonly = opts.flags.contains(OpenFlags::ReadOnly);
         let ConnectOpts {
             encryption_key,
             page_codec,
@@ -2908,8 +2930,11 @@ impl Database {
             .get();
         let role = self.resolve_session_role(&opts.role)?;
         let conn = self.new_connection(
-            role,
-            is_mvcc_bootstrap_connection,
+            ConnectionSettings {
+                role,
+                is_mvcc_bootstrap_connection,
+                readonly,
+            },
             pager,
             encryption_key,
             default_cache_size,
@@ -2947,8 +2972,11 @@ impl Database {
         default_cache_size: i32,
     ) -> Result<Arc<Connection>> {
         let conn = self.new_connection(
-            RoleId::SUPERUSER,
-            is_mvcc_bootstrap_connection,
+            ConnectionSettings {
+                role: RoleId::SUPERUSER,
+                is_mvcc_bootstrap_connection,
+                readonly: false,
+            },
             pager,
             encryption_key,
             default_cache_size,
@@ -2962,13 +2990,17 @@ impl Database {
     /// ANALYZE stats refresh is the caller's job, blocking or not.
     fn new_connection(
         self: &Arc<Database>,
-        role: RoleId,
-        is_mvcc_bootstrap_connection: bool,
+        settings: ConnectionSettings,
         pager: Arc<Pager>,
         encryption_key: Option<EncryptionKey>,
         default_cache_size: i32,
         context: ConnectionContext,
     ) -> Result<Arc<Connection>> {
+        let ConnectionSettings {
+            role,
+            is_mvcc_bootstrap_connection,
+            readonly,
+        } = settings;
         if !pager.shares_database_state(&self.pager_state) {
             return Err(LimboError::InvalidArgument(
                 "connection pager belongs to another database".into(),
@@ -3012,6 +3044,7 @@ impl Database {
             qualifiers: crate::Qualifiers::default(),
             search_path: RwLock::new(None),
             has_non_main_pagers: AtomicBool::new(false),
+            readonly,
             query_only: AtomicBool::new(false),
             tx_read_only: AtomicBool::new(false),
             vdbe_trace: AtomicBool::new(false),
@@ -4177,6 +4210,11 @@ pub(crate) struct AttachedDatabase {
     pub(crate) db: Arc<Database>,
     pub(crate) pager: Arc<Pager>,
     pub(crate) sync_mode: SyncMode,
+    /// This connection attached the file read-only, either because the
+    /// connection itself is read-only or because the ATTACH URI said
+    /// `mode=ro`. This is separate from `db.is_readonly()`, which is a
+    /// property of the shared file handle and of the caller that opened it.
+    pub(crate) readonly: bool,
 }
 
 /// The databases of a connection other than main and temp, by database id.
@@ -4204,7 +4242,14 @@ impl DatabaseCatalog {
         self.index_to_data.get(idx).map(|entry| entry.pager.clone())
     }
 
-    pub(crate) fn insert(&mut self, db: Arc<Database>, pager: Arc<Pager>) -> usize {
+    /// Whether this connection can write the attached database at `index`.
+    pub(crate) fn is_readonly(&self, index: usize) -> Option<bool> {
+        self.index_to_data
+            .get(&index)
+            .map(|entry| entry.readonly || entry.db.is_readonly())
+    }
+
+    pub(crate) fn insert(&mut self, db: Arc<Database>, pager: Arc<Pager>, readonly: bool) -> usize {
         let idx = self.allocate_index();
         self.index_to_data.insert(
             idx,
@@ -4212,6 +4257,7 @@ impl DatabaseCatalog {
                 db,
                 pager,
                 sync_mode: SyncMode::Full,
+                readonly,
             },
         );
         idx
@@ -4316,8 +4362,11 @@ mod database_tests {
             assert!(!pager.is_authenticated());
             assert!(db
                 .new_connection(
-                    crate::security::roles::RoleId::SUPERUSER,
-                    false,
+                    super::ConnectionSettings {
+                        role: crate::security::roles::RoleId::SUPERUSER,
+                        is_mvcc_bootstrap_connection: false,
+                        readonly: false,
+                    },
                     Arc::new(pager),
                     key.clone(),
                     0,
@@ -4331,8 +4380,11 @@ mod database_tests {
                 assert!(pager.is_authenticated());
                 assert!(db
                     .new_connection(
-                        crate::security::roles::RoleId::SUPERUSER,
-                        false,
+                        super::ConnectionSettings {
+                            role: crate::security::roles::RoleId::SUPERUSER,
+                            is_mvcc_bootstrap_connection: false,
+                            readonly: false,
+                        },
                         Arc::new(pager),
                         key,
                         0,

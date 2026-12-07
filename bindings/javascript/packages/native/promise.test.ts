@@ -160,6 +160,24 @@ test('readonly-db', async () => {
     }
 })
 
+test('readonly-db-while-read-write-open', async () => {
+    const path = `test-${randomUUID()}.db`;
+    try {
+        const rw = await connect(path);
+        await rw.exec("CREATE TABLE t(x)");
+        await rw.exec("INSERT INTO t VALUES (1)");
+        const ro = await connect(path, { readonly: true });
+        await expect(async () => await ro.exec("INSERT INTO t VALUES (2)")).rejects.toThrowError(/attempt to write a readonly database/g);
+        await rw.exec("INSERT INTO t VALUES (3)");
+        expect(await (await ro.prepare("SELECT * FROM t ORDER BY x")).all()).toEqual([{ x: 1 }, { x: 3 }]);
+        ro.close();
+        rw.close();
+    } finally {
+        unlinkSync(path);
+        unlinkSync(`${path}-wal`);
+    }
+})
+
 test('file-must-exist', async () => {
     const path = `test-${randomUUID()}.db`;
     const error = await connect(path, { fileMustExist: true }).then(() => undefined, (e) => e);
