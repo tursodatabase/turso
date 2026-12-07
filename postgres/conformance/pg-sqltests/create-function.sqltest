@@ -2751,6 +2751,85 @@ expect error {
 expect @tursopg {
 }
 
+# How a stored expression that calls a function is printed
+
+test policy-condition-names-the-schema-of-a-function-that-the-search-path-hides {
+    CREATE FUNCTION me() RETURNS text LANGUAGE sql STABLE AS $$ SELECT 'alice' $$;
+    CREATE TABLE d (owner text, v int);
+    CREATE POLICY p ON d USING (owner = me());
+    SET search_path = '';
+    SELECT pg_get_expr(polqual, polrelid) FROM pg_catalog.pg_policy;
+}
+expect {
+    (owner = public.me())
+}
+
+test policy-condition-in-pg-policies-names-the-schema-of-a-hidden-function {
+    CREATE FUNCTION me() RETURNS text LANGUAGE sql STABLE AS $$ SELECT 'alice' $$;
+    CREATE TABLE d (owner text, v int);
+    CREATE POLICY p ON d USING (owner = me()) WITH CHECK (owner = me());
+    CREATE SCHEMA other;
+    CREATE FUNCTION other.me() RETURNS text LANGUAGE sql STABLE AS $$ SELECT 'bob' $$;
+    SET search_path = other, public;
+    SELECT qual, with_check FROM pg_policies;
+}
+expect {
+    (owner = public.me())|(owner = public.me())
+}
+
+test check-constraint-is-printed-with-the-function-that-it-calls {
+    CREATE FUNCTION dep(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 1';
+    CREATE SCHEMA s;
+    CREATE FUNCTION s.f(a int) RETURNS int LANGUAGE sql AS 'SELECT a';
+    CREATE TABLE d (w int CHECK (dep(w) > 0), x int CHECK (s.f(x) > 0));
+    SELECT pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = (SELECT oid FROM pg_class WHERE relname = 'd') ORDER BY conname;
+}
+expect {
+    CHECK ((dep(w) > 0))
+    CHECK ((s.f(x) > 0))
+}
+
+test default-is-printed-with-the-function-that-it-calls {
+    CREATE FUNCTION me() RETURNS text LANGUAGE sql STABLE AS $$ SELECT 'alice' $$;
+    CREATE FUNCTION dep(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 1';
+    CREATE TABLE d (owner text DEFAULT me(), v int DEFAULT dep(1), t text DEFAULT upper(me()));
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef ORDER BY adnum;
+}
+expect {
+    me()
+    dep(1)
+    upper(me())
+}
+
+test default-names-the-schema-of-a-function-that-the-search-path-hides {
+    CREATE FUNCTION me() RETURNS text LANGUAGE sql STABLE AS $$ SELECT 'alice' $$;
+    CREATE FUNCTION dep(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 1';
+    CREATE TABLE d (owner text DEFAULT me(), v int DEFAULT dep(1));
+    SET search_path = '';
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_catalog.pg_attrdef ORDER BY adnum;
+}
+expect {
+    public.me()
+    public.dep(1)
+}
+
+# tursopg does not print the cast of an argument to the type of its
+# parameter, and shows the condition as it stores it.
+@compat-gap "function:pg_get_constraintdef"
+test check-constraint-with-an-argument-of-another-type-than-the-parameter {
+    CREATE FUNCTION big(a bigint) RETURNS bigint LANGUAGE sql AS 'SELECT a';
+    CREATE TABLE d (w int CHECK (big(w) > 0));
+    SELECT pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = (SELECT oid FROM pg_class WHERE relname = 'd');
+}
+expect {
+    CHECK ((big((w)::bigint) > 0))
+}
+expect @tursopg {
+    CHECK (public.big(w) > 0)
+}
+
 # A statement that reads a column
 
 # Each row stores a column whose default is not a constant, so a statement

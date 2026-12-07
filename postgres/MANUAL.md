@@ -183,8 +183,12 @@ Conditions are printed this way when they use columns of type `boolean`,
 `smallint`, `integer`, `bigint`, `numeric(p, s)`, `text` or `varchar`,
 constants, comparisons, arithmetic, `AND`, `OR`, `NOT`, `IS [NOT] NULL`,
 `IN` with a list of constants, `BETWEEN`, `LIKE`, role keywords such as
-`current_user`, `lower`, `upper`, `length`, `abs`, `COALESCE` and
-`(SELECT ...)` without `FROM`; other conditions, such as ones with other
+`current_user`, `lower`, `upper`, `length`, `abs`, `COALESCE`,
+`(SELECT ...)` without `FROM`, and calls of functions made with
+`CREATE FUNCTION`. Such a call is printed with the schema of the function
+when the search path does not find the function without it, as in
+PostgreSQL, and only when each argument has the type of its parameter. Other
+conditions, such as ones with other
 functions, casts or `CASE`, are shown as `CREATE POLICY` wrote them, which
 PostgreSQL reads back but prints differently. `pg_policies` shows the same
 policies by schema, table and role names, with their conditions printed the
