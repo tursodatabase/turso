@@ -22,7 +22,9 @@
     "@emnapi/runtime": "1.8.1",
     "@emnapi/wasi-threads": "1.1.0",
     "@napi-rs/cli": "3.1.5",
-    "esbuild": "0.28.2"
+    "esbuild": "0.28.2",
+    "node-gyp@npm:latest": "patch:node-gyp@npm%3A13.0.1#~/.yarn/patches/node-gyp-npm-13.0.1-b64b93933d.patch",
+    "tar": "^8.0.2"
   },
   "version": "0.9.0-pre.8"
 }
