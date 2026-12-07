@@ -218,12 +218,10 @@ pub use turso_macros::{
     turso_assert_sometimes_less_than, turso_assert_sometimes_less_than_or_equal,
     turso_assert_unreachable, turso_debug_assert, turso_soft_unreachable,
 };
+pub use types::array_text::{array_text, parse_text_array_of_texts, text_array_literal};
 pub use types::{IOResult, Value, ValueBlob, ValueRef};
 pub use util::{database_path_from_uri, IOExt};
-pub use vdbe::array::{
-    array_contains_all, array_text, array_values_from_any, parse_text_array_of_texts,
-    text_array_literal,
-};
+pub use vdbe::array::{array_contains_all, array_values_from_any};
 pub use vdbe::array_value::ArrayValue;
 pub use vdbe::builder::{CursorType, ProgramBuilder};
 pub use vdbe::insn::{
