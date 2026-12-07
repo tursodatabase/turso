@@ -543,10 +543,21 @@ impl<O: ScalarReturn + 'static> ScalarCall for PgScalarFunction<O> {
     }
 }
 
+/// A `timestamp` value in its stored form, the microseconds since 2000-01-01.
+pub(crate) struct Timestamp(pub(crate) i64);
+
+impl ScalarReturn for Timestamp {
+    const TYPE: Option<ReturnType> = Some(ReturnType::Custom("timestamp"));
+
+    fn into_value(self) -> Value {
+        Value::from_i64(self.0)
+    }
+}
+
 /// A `timestamptz` value in its stored form, the microseconds since
 /// 2000-01-01. Returning one gives the function the type `timestamptz`, so
 /// `now() + 1` is an error as in PostgreSQL.
-struct Timestamptz(i64);
+pub(crate) struct Timestamptz(pub(crate) i64);
 
 impl ScalarReturn for Timestamptz {
     const TYPE: Option<ReturnType> = Some(ReturnType::Custom("timestamptz"));

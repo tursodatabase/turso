@@ -60,7 +60,7 @@ const BIT_DOY: u32 = 1 << 15;
 const BIT_DOW: u32 = 1 << 16;
 const BIT_ADBC: u32 = 1 << 18;
 const BIT_DTZMOD: u32 = 1 << 28;
-const DATE_MASK: u32 = BIT_YEAR | BIT_MONTH | BIT_DAY;
+pub(super) const DATE_MASK: u32 = BIT_YEAR | BIT_MONTH | BIT_DAY;
 const TIME_MASK: u32 = BIT_HOUR | BIT_MINUTE | BIT_SECOND | BIT_MILLISECOND | BIT_MICROSECOND;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1015,7 +1015,7 @@ fn decode_date(text: &str, mut fmask: u32, parts: &mut Parts) -> Parsed<u32> {
     Ok(tmask)
 }
 
-fn validate_date(
+pub(super) fn validate_date(
     fmask: u32,
     is_julian: bool,
     is2digits: bool,

@@ -367,7 +367,7 @@ date`, `interval + timestamp`, `interval + timestamptz`, and `timestamp - timest
 which give an interval. An untyped literal next to
 one of these is read as PostgreSQL resolves it: `timestamp + '1 day'` reads an interval and
 `timestamp - '1 day'` fails with 22007. `sum`, `avg`, `justify_days`, `justify_hours`, `justify_interval`, `make_interval` without
-named arguments and `age` work. A time casts to an interval implicitly, so the operators of interval, `sum` and `avg` take a time too. Gaps: an interval type
+named arguments, `make_timestamp`, `make_timestamptz` and `age` work. A time casts to an interval implicitly, so the operators of interval, `sum` and `avg` take a time too. Gaps: `make_timestamptz` with a time zone argument fails with 0A000, and a bare `NULL` as an argument of `make_timestamp` fails with 42P18; an interval type
 modifier (`interval(3)`, `interval day to second`) and an interval array fail with 0A000;
 `sum` and `avg` of an interval fail with 0A000 as window functions; `extract`, `date_part` and `to_char` of an
 interval are not supported; `generate_series` with an argument written as an interval or a time fails with 0A000, and a column

@@ -551,24 +551,70 @@ expect {
     finite
 }
 
-@compat-gap "function:make_timestamptz"
 test make-timestamptz {
     SELECT make_timestamptz(2026, 8, 19, 13, 45, 56.5);
 }
 expect {
     2026-08-19 13:45:56.5+00
 }
-@sqlstate 42883
-expect @tursopg error {}
 
-@compat-gap "function:make_timestamp"
 test make-timestamp-fractional-seconds {
     SELECT make_timestamp(2026, 8, 19, 13, 45, 56.5);
 }
 expect {
     2026-08-19 13:45:56.5
 }
-@sqlstate XX000
+
+@compat-gap "function:make_timestamp"
+test make-timestamp-bare-null-argument {
+    SELECT make_timestamp(2026, NULL, 1, 0, 0, 0) IS NULL;
+}
+expect {
+    t
+}
+@sqlstate 42P18
+expect @tursopg error {}
+
+@compat-gap "function:make_timestamptz"
+test make-timestamptz-with-a-time-zone-in-a-check {
+    CREATE TABLE t (y int, CHECK (make_timestamptz(y, 1, 1, 0, 0, 0, 'UTC') > timestamptz '2000-01-01+00'));
+    INSERT INTO t VALUES (2026);
+    SELECT y FROM t;
+}
+expect {
+    2026
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:make_timestamptz"
+test make-timestamptz-with-a-time-zone {
+    SELECT make_timestamptz(2026, 1, 1, 0, 0, 0, 'UTC');
+}
+expect {
+    2026-01-01 00:00:00+00
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:make_timestamptz"
+test make-timestamptz-in-an-index {
+    CREATE TABLE t (y int);
+    CREATE INDEX i ON t (make_timestamptz(y, 1, 1, 0, 0, 0));
+}
+@sqlstate 42P17
+expect error {}
+@sqlstate 42601
+expect @tursopg error {}
+
+@compat-gap "function:make_timestamptz"
+test make-timestamptz-in-an-index-predicate {
+    CREATE TABLE t (y int);
+    CREATE INDEX i ON t (y) WHERE make_timestamptz(y, 1, 1, 0, 0, 0) > timestamptz '2020-01-01+00';
+}
+@sqlstate 42P17
+expect error {}
+@sqlstate 42601
 expect @tursopg error {}
 
 @compat-gap "function:generate_series"
