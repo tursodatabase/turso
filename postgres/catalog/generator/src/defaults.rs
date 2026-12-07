@@ -10,6 +10,11 @@
 //! writes them, separated by `, `, in the order of the arguments that have
 //! a default. PostgreSQL stores each expression after it coerced it to the
 //! type of its argument.
+//!
+//! The rows of `initdb.bki` have the defaults as PostgreSQL stored them,
+//! which is an expression tree. This module replaces the tree with the
+//! expressions of the file, and checks that the number of defaults is the
+//! same.
 
 use crate::bki::{Catalog, Token};
 
@@ -54,6 +59,9 @@ pub(crate) fn apply(catalogs: &mut [Catalog], system_functions: &str) -> Result<
         column("proargdefaults")?,
     );
 
+    // The name and the argument types of each function that got its
+    // defaults.
+    let mut done: Vec<(String, String)> = Vec::new();
     for signature in signatures(system_functions)? {
         let wanted: Vec<String> = signature
             .input_types
@@ -61,6 +69,11 @@ pub(crate) fn apply(catalogs: &mut [Catalog], system_functions: &str) -> Result<
             .map(|type_name| type_oid(&type_oids, type_name).map(|oid| oid.to_string()))
             .collect::<Result<_, _>>()?;
         let wanted = wanted.join(" ");
+        let function = (signature.name.clone(), wanted.clone());
+        if done.contains(&function) {
+            return Err(format!("{} has defaults already", signature.name));
+        }
+        done.push(function);
         let mut rows = proc
             .rows
             .iter_mut()
@@ -79,11 +92,34 @@ pub(crate) fn apply(catalogs: &mut [Catalog], system_functions: &str) -> Result<
                 signature.input_types.join(", ")
             ));
         }
-        if row[defaults] != Token::Bare("_null_".to_string()) {
-            return Err(format!("{} has defaults already", signature.name));
+        let new_count = signature.defaults.len().to_string();
+        let new_defaults = Token::Quoted(signature.defaults.join(", "));
+        // A row of `postgres.bki` has no defaults. A row of `initdb.bki`
+        // has those that PostgreSQL stored, as an expression tree, and
+        // their number is the number of the defaults of the file.
+        if !row[defaults].is_null() && row[count].text() != new_count {
+            return Err(format!(
+                "{} has {} defaults in pg_proc and {new_count} in the file",
+                signature.name,
+                row[count].text()
+            ));
         }
-        row[count] = Token::Bare(signature.defaults.len().to_string());
-        row[defaults] = Token::Quoted(signature.defaults.join(", "));
+        row[count] = Token::Bare(new_count);
+        row[defaults] = new_defaults;
+    }
+    // A function that `initdb` gives defaults in another file would keep
+    // them as an expression tree.
+    for row in &proc.rows {
+        let function = (
+            row[name].text().to_string(),
+            row[argtypes].text().to_string(),
+        );
+        if !row[defaults].is_null() && !done.contains(&function) {
+            return Err(format!(
+                "{} has defaults in pg_proc and none in the file",
+                function.0
+            ));
+        }
     }
     Ok(())
 }
@@ -264,6 +300,20 @@ mod tests {
             .into_iter()
             .map(|s| (s.name, s.input_types, s.defaults))
             .collect()
+    }
+
+    #[test]
+    fn a_function_with_defaults_that_the_file_does_not_give_stops_the_generation() {
+        let bki = "create pg_type 1247\n (\n oid = oid ,\n typname = name\n )\n\
+                   open pg_type\ninsert ( 23 int4 )\nclose pg_type\n\
+                   create pg_proc 1255\n (\n oid = oid ,\n proname = name ,\n \
+                   pronargdefaults = int2 ,\n proargtypes = oidvector ,\n \
+                   proargdefaults = pg_node_tree\n )\n\
+                   open pg_proc\ninsert ( 1 f 0 23 _null_ )\n\
+                   insert ( 2 g 1 23 '({CONST})' )\nclose pg_proc\n";
+        let mut catalogs = crate::bki::parse(bki).unwrap();
+        let error = apply(&mut catalogs, "").err().unwrap();
+        assert_eq!(error, "g has defaults in pg_proc and none in the file");
     }
 
     #[test]

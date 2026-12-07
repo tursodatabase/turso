@@ -1,9 +1,23 @@
 # PostgreSQL's built-in catalog rows
 
-`postgres.bki` holds every built-in row of every PostgreSQL system catalog:
-the types, functions, operators, casts and operator classes that exist in a
-new database. `turso_pg_catalog_gen`, in `../generator`, reads it and writes
+`postgres.bki` and `initdb.bki` hold every built-in row of every PostgreSQL
+system catalog: the types, functions, operators, casts, operator classes,
+catalogs and system views that exist in a new database.
+`turso_pg_catalog_gen`, in `../generator`, reads them and writes
 `../src/generated.rs`, which has Rust tables with the same rows.
+
+- `postgres.bki` has the columns and the indexes of each catalog, and the
+  rows that the bootstrap of `initdb` inserts. The generator takes the
+  columns and the indexes from it.
+- `initdb.bki` has the rows of each catalog after `initdb` has finished. The
+  generator takes the rows from it.
+
+The two differ because `initdb` runs SQL after the bootstrap. That SQL makes
+the rows of `pg_class` and `pg_attribute` for most catalogs, creates the
+system views, `information_schema` and PL/pgSQL, grants privileges, adds
+comments and imports the collations of the operating system and of ICU. An
+object that this SQL creates gets its oid from a counter, so no file of the
+PostgreSQL source tree has that oid.
 
 ## Provenance
 
@@ -30,17 +44,43 @@ which `postgres.bki` leaves out, and the generator sets `pronargdefaults` and
 and running PostgreSQL's own `genbki.pl` on them. The result is copied here
 verbatim. Do not edit it.
 
+`initdb.bki` is not a file of PostgreSQL either. `../update.sh` runs `initdb`
+of the release in a container of the `postgres` Docker image, and
+`../initdb-rows.sql` writes the rows of each catalog of the new cluster in
+the `insert` syntax of `postgres.bki`. `VERSION` has the digest of the image.
+Do not edit the file.
+
+Some rows depend on the image and not only on the release:
+
+- The cluster has the encoding UTF8 and the locale `en_US.utf8`, which the
+  rows of `pg_database` show.
+- `pg_collation` has the collations of the operating system and of the ICU
+  library of the image, with their versions.
+- The oids of the objects that `initdb` creates after it imports the
+  collations depend on the number of collations. `information_schema` is
+  one of them.
+
+Some columns hold expression trees of PostgreSQL as text, such as
+`prosqlbody` of `pg_proc`, `adbin` of `pg_attrdef`, `conbin` of
+`pg_constraint`, `indexprs` of `pg_index` and `typdefaultbin` of `pg_type`.
+Nothing reads them, and code that shows these columns to a user must not
+show the trees as if they were SQL.
+
+Two runs with the same image give the same file. The file leaves out
+`pg_statistic` and `pg_rewrite`. The generator says why in `ROWS_LEFT_OUT`.
+
 ## Updating to another release
 
 ```bash
 postgres/catalog/update.sh REL_18_4
 ```
 
-This replaces `postgres.bki`, `system_functions.sql` and `VERSION`, and generates
-`src/generated.rs` again. The generator stops with an error when the new
-file has a column type or a quoting form that it does not know.
+This replaces `postgres.bki`, `system_functions.sql`, `initdb.bki` and
+`VERSION`, and generates `src/generated.rs` again. It needs Docker for
+`initdb.bki`. The generator stops with an error when a new file has a column
+type or a quoting form that it does not know.
 
-To generate `src/generated.rs` again without a new `postgres.bki`, after a
+To generate `src/generated.rs` again without new upstream files, after a
 change to the generator:
 
 ```bash

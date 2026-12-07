@@ -28,16 +28,17 @@
 //! types and the value of each type.
 //!
 //! The tables are generated from `upstream/postgres.bki`, which
-//! PostgreSQL's own build script produced, so the rows and their oids are
-//! PostgreSQL's. `upstream/README.md` says where the file comes from and
-//! how to update it. A test fails when `src/generated.rs` is not what the
-//! generator writes from that file.
+//! PostgreSQL's own build script produced, and from `upstream/initdb.bki`,
+//! which has the rows of a cluster that PostgreSQL's `initdb` made, so the
+//! rows and their oids are PostgreSQL's. `upstream/README.md` says where
+//! the files come from and how to update them. A test fails when
+//! `src/generated.rs` is not what the generator writes from those files.
 //!
 //! These rows say what PostgreSQL has, not what Turso implements: `pg_proc`
 //! lists every built-in function of PostgreSQL.
 //!
-//! `PG_CLASS`, `PG_ATTRIBUTE` and `PG_DATABASE` are empty although
-//! PostgreSQL has rows in them. The documentation of each says why.
+//! `PG_STATISTIC` and `PG_REWRITE` are empty although PostgreSQL has rows
+//! in them. The documentation of each says why.
 
 /// The identifier of a row of a system catalog.
 pub type Oid = u32;
@@ -66,6 +67,7 @@ mod tests {
         let expected = turso_pg_catalog_gen::generate(
             include_str!("../upstream/postgres.bki"),
             include_str!("../upstream/system_functions.sql"),
+            include_str!("../upstream/initdb.bki"),
         )
         .unwrap();
         assert!(
@@ -204,6 +206,7 @@ mod tests {
         let expected = turso_pg_catalog_gen::builtin_values(
             include_str!("../upstream/postgres.bki"),
             include_str!("../upstream/system_functions.sql"),
+            include_str!("../upstream/initdb.bki"),
         )
         .unwrap();
         assert_eq!(expected.len(), BUILTIN_CATALOGS.len());
@@ -401,10 +404,27 @@ mod tests {
 
     #[test]
     fn a_catalog_whose_rows_are_left_out_is_empty() {
-        assert!(PG_CLASS.is_empty());
-        assert!(PG_ATTRIBUTE.is_empty());
-        assert!(PG_DATABASE.is_empty());
-        assert_eq!(PgClass::by_oid(1259), None);
+        assert!(PG_STATISTIC.is_empty());
+        assert!(PG_REWRITE.is_empty());
+    }
+
+    #[test]
+    fn the_rows_are_those_of_a_database_that_initdb_made() {
+        // The bootstrap has rows for only four catalogs in pg_class.
+        // `initdb` makes the rows of the other catalogs, of their indexes
+        // and of the system views.
+        assert_eq!(PgClass::by_oid(1259).unwrap().relname, "pg_class");
+        assert_eq!(PgClass::by_oid(2615).unwrap().relname, "pg_namespace");
+        assert!(PG_ATTRIBUTE
+            .iter()
+            .any(|column| column.attrelid == 2615 && column.attname == "nspname"));
+        // `initdb` grants the privileges on public and creates
+        // information_schema after the bootstrap.
+        assert!(PgNamespace::by_oid(2200).unwrap().nspacl.is_some());
+        assert!(PG_NAMESPACE
+            .iter()
+            .any(|schema| schema.nspname == "information_schema"));
+        assert_eq!(PG_DATABASE.len(), 3);
     }
 
     #[test]

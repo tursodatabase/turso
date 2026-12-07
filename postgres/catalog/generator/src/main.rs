@@ -1,10 +1,10 @@
-//! Writes `postgres/catalog/src/generated.rs` from
-//! `postgres/catalog/upstream/postgres.bki`.
+//! Writes `postgres/catalog/src/generated.rs` from the files of
+//! `postgres/catalog/upstream`.
 //!
 //!     cargo run -p turso_pg_catalog_gen
 //!
-//! The paths can be given as arguments: `postgres.bki`, the output, and
-//! `system_functions.sql`.
+//! The paths can be given as arguments: `postgres.bki`, the output,
+//! `system_functions.sql` and `initdb.bki`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -26,6 +26,11 @@ fn main() -> ExitCode {
         .map(PathBuf::from)
         .unwrap_or_else(|| catalog_dir.join("upstream/system_functions.sql"));
 
+    let initdb_input = args
+        .next()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| catalog_dir.join("upstream/initdb.bki"));
+
     let bki = match std::fs::read_to_string(&input) {
         Ok(bki) => bki,
         Err(error) => {
@@ -40,10 +45,17 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let code = match turso_pg_catalog_gen::generate(&bki, &system_functions) {
+    let initdb = match std::fs::read_to_string(&initdb_input) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("error: cannot read {}: {error}", initdb_input.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = match turso_pg_catalog_gen::generate(&bki, &system_functions, &initdb) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("error: {}: {error}", input.display());
+            eprintln!("error: {error}");
             return ExitCode::FAILURE;
         }
     };
