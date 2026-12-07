@@ -1,5 +1,6 @@
 mod join;
 mod resolve;
+mod walk;
 
 pub use join::{JoinInfo, JoinType};
 pub use resolve::{
@@ -7,3 +8,4 @@ pub use resolve::{
     unqualified_column_sources, ColumnLookup, NameError, NameSource, ResolvedColumn,
     UnqualifiedColumnSources, ROWID_STRS,
 };
+pub use walk::{walk_expr, walk_expr_mut, WalkControl};
