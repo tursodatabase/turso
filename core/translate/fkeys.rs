@@ -793,8 +793,6 @@ fn emit_fk_parent_key_probe(
     resolver: &Resolver,
 ) -> Result<()> {
     let is_deferred = resolver.fk_is_deferred(&fk_ref.fk);
-    let is_restrict = resolver.fk_action_is_restrict(fk_ref.fk.on_update);
-    let fails_at_once = is_restrict && resolver.catalog.dialect.checks_restrict_before_actions();
     let skip_probe = matches!(pass, ParentProbePass::New).then(|| {
         // A NEW key can only repair a violation that is already counted, so
         // skip the scan of the child rows when there is none, like SQLite's
@@ -817,23 +815,16 @@ fn emit_fk_parent_key_probe(
         |p| match pass {
             // OLD key referenced by a child: removing/changing this parent key
             // creates a violation unless a later row or statement repairs it.
-            ParentProbePass::Old => {
-                if is_restrict && !fails_at_once {
-                    // Checked at the end of the statement or transaction. The
-                    // RESTRICT key is also checked at its turn, in
-                    // `fire_fk_update_actions`.
-                    emit_fk_violation(p, is_deferred, None)
-                } else {
-                    emit_fk_referenced_parent_violation(
-                        p,
-                        resolver,
-                        fk_ref,
-                        parent_table,
-                        (parent_key_start..parent_key_start + fk_ref.parent_cols.len()).collect(),
-                        fk_ref.fk.on_update,
-                    )
-                }
-            }
+            // A RESTRICT key that does not fail at once is also checked at its
+            // turn, in `fire_fk_update_actions`.
+            ParentProbePass::Old => emit_fk_referenced_parent_violation(
+                p,
+                resolver,
+                fk_ref,
+                parent_table,
+                (parent_key_start..parent_key_start + fk_ref.parent_cols.len()).collect(),
+                fk_ref.fk.on_update,
+            ),
 
             // NEW key referenced by a child: this parent key repairs a
             // violation that an earlier row or statement counted. The
@@ -1056,9 +1047,7 @@ pub fn emit_fk_child_update_counters(
         // counted here and `fire_fk_update_actions` checks RESTRICT at its
         // turn, after any earlier action on the same row.
         let emit_references_own_old_key = |p: &mut ProgramBuilder| -> Result<()> {
-            if resolver.fk_action_is_restrict(fk_ref.fk.on_update)
-                && resolver.catalog.dialect.checks_restrict_before_actions()
-            {
+            if restrict_fails_at_once(resolver, fk_ref.fk.on_update) {
                 let new_child_key_regs = fk_ref
                     .child_pos
                     .iter()
@@ -1942,9 +1931,6 @@ fn emit_fk_delete_parent_existence_check_single(
     database_id: usize,
     resolver: &Resolver,
 ) -> Result<()> {
-    let is_restrict = resolver.fk_action_is_restrict(fk_ref.fk.on_delete);
-    let fails_at_once = is_restrict && resolver.catalog.dialect.checks_restrict_before_actions();
-
     emit_scan_fk_children(
         program,
         fk_ref,
@@ -1954,29 +1940,24 @@ fn emit_fk_delete_parent_existence_check_single(
         database_id,
         resolver,
         |p| {
-            if is_restrict && !fails_at_once {
-                // Counted like the other keys. The RESTRICT key is also
-                // checked at its turn, in `fire_prepared_fk_delete_actions`.
-                emit_fk_violation(p, resolver.fk_is_deferred(&fk_ref.fk), None)
-            } else {
-                emit_fk_referenced_parent_violation(
-                    p,
-                    resolver,
-                    fk_ref,
-                    parent_table,
-                    (parent_key_start..parent_key_start + fk_ref.parent_cols.len()).collect(),
-                    fk_ref.fk.on_delete,
-                )
-            }
+            emit_fk_referenced_parent_violation(
+                p,
+                resolver,
+                fk_ref,
+                parent_table,
+                (parent_key_start..parent_key_start + fk_ref.parent_cols.len()).collect(),
+                fk_ref.fk.on_delete,
+            )
         },
     )
 }
 
 /// Reports that a DELETE or UPDATE removes the parent key in
 /// `parent_key_regs`, in the order of `fk_ref.parent_cols`, while a row of
-/// `fk_ref`'s child table still references it. Under `action`, RESTRICT
-/// fails at once; otherwise the violation is counted, and a later row of the
-/// statement, or a later statement for a deferred key, can repair it.
+/// `fk_ref`'s child table still references it. `action` is the action of the
+/// key for that statement. A key that [restrict_fails_at_once] fails the
+/// statement here. Otherwise the violation is counted, and a later step of
+/// the statement, or a later statement for a deferred key, can repair it.
 fn emit_fk_referenced_parent_violation(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -1985,10 +1966,9 @@ fn emit_fk_referenced_parent_violation(
     parent_key_regs: Vec<usize>,
     action: RefAct,
 ) -> Result<()> {
-    let restrict = resolver.fk_action_is_restrict(action);
-    let deferred = resolver.fk_is_deferred(&fk_ref.fk);
+    let fails_at_once = restrict_fails_at_once(resolver, action);
 
-    if deferred && !restrict {
+    if !fails_at_once && resolver.fk_is_deferred(&fk_ref.fk) {
         // COMMIT reports a deferred violation without the key.
         return emit_fk_violation(program, true, None);
     }
@@ -2004,16 +1984,26 @@ fn emit_fk_referenced_parent_violation(
         foreign_key: Some(crate::ForeignKeyViolation::ReferencedParent {
             child_table: fk_ref.child_table.name.as_str().to_string(),
             child_columns: fk_ref.fk.child_columns.to_vec(),
-            restrict,
+            restrict: fails_at_once,
         }),
     };
     emit_constraint_values_output(program, resolver, parent_table, &mut info)?;
 
-    if restrict {
+    if fails_at_once {
         emit_fk_restrict_halt(program, Some(Box::new(info)))
     } else {
         emit_fk_violation(program, false, Some(Box::new(info)))
     }
+}
+
+/// Whether a foreign key with `action` fails a statement at once when the
+/// statement removes a parent key that a child row references. This holds for
+/// a RESTRICT key of a dialect that checks RESTRICT before the actions of the
+/// other keys. For another dialect the child row is counted, and the RESTRICT
+/// key is checked at its turn (see [restrict_is_checked_at_its_turn]).
+fn restrict_fails_at_once(resolver: &Resolver, action: RefAct) -> bool {
+    resolver.fk_action_is_restrict(action)
+        && resolver.catalog.dialect.checks_restrict_before_actions()
 }
 
 /// Whether any foreign key in `affected_parent_fks` needs

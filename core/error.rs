@@ -63,9 +63,9 @@ pub enum ForeignKeyViolation {
     ReferencedParent {
         child_table: String,
         child_columns: Vec<String>,
-        /// Whether the action of the foreign key is RESTRICT, which fails at
-        /// once, rather than NO ACTION, which fails at the end of the
-        /// statement.
+        /// Whether a RESTRICT key failed the statement at once. Otherwise
+        /// the violation was counted, and it failed the statement at its
+        /// end.
         restrict: bool,
     },
 }
