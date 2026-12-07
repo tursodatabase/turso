@@ -15,7 +15,6 @@ use crate::{AUTOINC_TABLE_NAME, PersistedSequenceState, SequenceParams};
 pub trait Property: Send + Sync {
     /// Called when an operation starts execution.
     /// Default implementation does nothing.
-    #[allow(clippy::too_many_arguments)]
     fn init_op(
         &mut self,
         _step: usize,

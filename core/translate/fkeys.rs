@@ -609,7 +609,6 @@ pub fn emit_fk_restrict_halt(
 }
 
 /// Handles rowid and `INTEGER PRIMARY KEY` parent-key updates.
-#[allow(clippy::too_many_arguments)]
 pub fn emit_rowid_pk_change_check(
     program: &mut ProgramBuilder,
     incoming: &[&ResolvedFkRef],

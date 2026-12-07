@@ -352,7 +352,6 @@ fn emit_if_table_has_rows(
 
 /// Validate NOT NULL and CHECK constraints for a new or altered column by
 /// scanning each existing row, computing virtual generated columns as needed.
-#[allow(clippy::too_many_arguments)]
 fn emit_column_constraints_validation(
     program: &mut ProgramBuilder,
     table: &BTreeTable,

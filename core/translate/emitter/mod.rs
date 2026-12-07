@@ -1417,7 +1417,6 @@ pub fn emit_cdc_full_record(
     Ok(Some(columns_reg))
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Allocate the rowid for a CDC row into `dest_reg`. The CDC table's `change_id`
 /// column is `INTEGER PRIMARY KEY`, so the rowid IS the change id.
 ///

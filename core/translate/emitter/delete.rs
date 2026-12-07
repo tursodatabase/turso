@@ -377,7 +377,6 @@ fn emit_clear_btree_delete(
     Ok(true)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn emit_fk_child_decrement_on_delete(
     program: &mut ProgramBuilder,
     child_tbl: &BTreeTable,

@@ -1126,7 +1126,6 @@ fn texts_keep_their_values(
 /// texts compared by their bytes or two numbers compared by their numeric
 /// order: NULLs, affinity conversions, text collations and array comparison.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn op_comparison_slow(
     state: &mut ProgramState,
     lhs: usize,

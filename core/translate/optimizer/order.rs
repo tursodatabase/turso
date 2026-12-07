@@ -238,7 +238,6 @@ pub fn compute_order_target(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn plan_groups_equal_keys(
     plan: &JoinN,
     access_methods_arena: &[AccessMethod],
