@@ -4094,6 +4094,7 @@ impl Schema {
             let cols = incremental_view.column_schema.flat_columns()?;
             let logical_to_physical_map =
                 BTreeTable::build_logical_to_physical_map(self.ident_rules, &cols, &[], true);
+            let has_generated_columns = cols.iter().any(Column::is_generated);
             let table = Arc::new(Table::BTree(Arc::new(BTreeTable {
                 name: Ident::with_rules(view_name.clone(), self.ident_rules),
                 root_page: main_root,
@@ -4109,6 +4110,7 @@ impl Schema {
                 primary_key_constraint_name: None,
                 unique_sets: vec![],
                 has_virtual_columns: false,
+                has_generated_columns,
                 logical_to_physical_map,
                 schema_order: None,
                 column_dependencies: Default::default(),
@@ -4415,6 +4417,12 @@ impl Schema {
                             })
                             .try_collect::<Result<_>>()??;
                         bound_checks.push((id, name.clone(), checks));
+                    }
+                    // Most tables have no generated column. The flag skips
+                    // them without a read of their columns, which are in
+                    // other cache lines than the table.
+                    if !btree.has_generated_columns() {
+                        continue;
                     }
                     let generated = btree
                         .columns()
@@ -5532,6 +5540,7 @@ impl TryClone for BTreeTable {
             rowid_alias_conflict_clause: self.rowid_alias_conflict_clause,
             primary_key_constraint_name: self.primary_key_constraint_name.clone(),
             has_virtual_columns: self.has_virtual_columns,
+            has_generated_columns: self.has_generated_columns,
             logical_to_physical_map: self.logical_to_physical_map.try_clone()?,
             schema_order: self.schema_order,
             column_dependencies: Default::default(),
@@ -6253,6 +6262,10 @@ pub struct BTreeTable {
     pub rowid_alias_conflict_clause: Option<ResolveType>,
     pub primary_key_constraint_name: Option<String>,
     pub has_virtual_columns: bool,
+    /// True when a column of the table is generated, VIRTUAL or STORED. It is
+    /// kept with `has_virtual_columns`, so that a walk over all the tables of a
+    /// schema can skip a table without reading its columns.
+    has_generated_columns: bool,
     pub logical_to_physical_map: Vec<usize>,
     /// The place of the table among the tables of its database, in the order
     /// of their rows in `sqlite_schema`, which is the order in which the
@@ -6285,6 +6298,7 @@ impl Drop for ColumnsMut<'_> {
         self.table.column_dependencies.0 = OnceLock::new();
         self.table.has_virtual_columns =
             self.table.columns.iter().any(|c| c.is_virtual_generated());
+        self.table.has_generated_columns = self.table.columns.iter().any(Column::is_generated);
         self.table.logical_to_physical_map = BTreeTable::build_logical_to_physical_map(
             self.table.name.rules(),
             &self.table.columns,
@@ -6309,6 +6323,7 @@ impl BTreeTable {
         rowid_alias_conflict_clause: Option<ResolveType>,
     ) -> Self {
         let has_virtual_columns = columns.iter().any(|c| c.is_virtual_generated());
+        let has_generated_columns = columns.iter().any(Column::is_generated);
         let has_rowid = characteristics.contains(BTreeCharacteristics::HAS_ROWID);
         let logical_to_physical_map =
             Self::build_logical_to_physical_map(rules, &columns, &primary_key_columns, has_rowid);
@@ -6346,6 +6361,7 @@ impl BTreeTable {
             rowid_alias_conflict_clause,
             primary_key_constraint_name,
             has_virtual_columns,
+            has_generated_columns,
             logical_to_physical_map,
             schema_order: None,
             column_dependencies: Default::default(),
@@ -6667,8 +6683,9 @@ impl BTreeTable {
         self.has_virtual_columns
     }
 
+    #[turso_macros::spec(ensures: |out| *out == self.columns.iter().any(Column::is_generated))]
     pub fn has_generated_columns(&self) -> bool {
-        self.columns.iter().any(|c| c.is_generated())
+        self.has_generated_columns
     }
 
     /// Build a `ColumnLayout` for this table's register mapping.
@@ -8164,6 +8181,7 @@ pub fn create_table(
         rowid_alias_conflict_clause,
         primary_key_constraint_name,
         has_virtual_columns: false,
+        has_generated_columns: false,
         logical_to_physical_map: vec![],
         schema_order: None,
         column_dependencies: Default::default(),
@@ -9307,6 +9325,7 @@ pub fn sqlite_schema_table() -> Result<BTreeTable> {
         primary_key_constraint_name: None,
         unique_sets: try_vec![]?,
         has_virtual_columns: false,
+        has_generated_columns: false,
         logical_to_physical_map,
         schema_order: None,
         column_dependencies: Default::default(),
@@ -10191,6 +10210,7 @@ mod tests {
             rowid_alias_conflict_clause: None,
             primary_key_constraint_name: None,
             has_virtual_columns: false,
+            has_generated_columns: false,
             logical_to_physical_map,
             schema_order: None,
             column_dependencies: Default::default(),
