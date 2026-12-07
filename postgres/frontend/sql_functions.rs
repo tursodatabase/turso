@@ -23,6 +23,7 @@ use turso_core::security::roles::RoleId;
 use turso_core::{
     walk_expr_mut, Connection, Dialect, FunctionScope, LimboError, WalkControl, MAIN_DB_ID,
 };
+use turso_pg_parser::quote_identifier;
 use turso_pg_parser::sqlstate::{
     SQLSTATE_AMBIGUOUS_FUNCTION, SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
     SQLSTATE_DUPLICATE_FUNCTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
@@ -117,6 +118,62 @@ pub(crate) fn stored_call_name(
     };
     let schema_name = function.schema_name(scope.schema)?;
     Ok(Some(qualified_function_name(schema_name, function_name)))
+}
+
+/// A call of a function that a user defined, as PostgreSQL prints it in a
+/// stored expression.
+pub(crate) struct PrintedCall {
+    /// The name of the function, with its schema when a call without the
+    /// schema would not find the function.
+    pub(crate) name: String,
+    /// The types of the parameters, as CREATE FUNCTION wrote them.
+    pub(crate) parameter_types: Vec<String>,
+    pub(crate) return_type: String,
+}
+
+/// How PostgreSQL prints a call with `argument_count` arguments of `name`,
+/// the name that a stored expression has for a function that a user
+/// defined, which [`stored_call_name`] wrote with the schema. None when
+/// `name` is not such a name. PostgreSQL's generate_function_name leaves the
+/// schema out when the search path finds the function without it.
+pub(crate) fn printed_call(
+    conn: &Connection,
+    name: &str,
+    argument_count: usize,
+) -> Option<PrintedCall> {
+    let (schema_name, function_name) = split_function_name(name);
+    let schema_name = schema_name?;
+    let namespace = schema_namespace(schema_name, conn.qualifier(schema_name)).ok()?;
+    let schema = conn.current_schema();
+    let functions = &schema_state::schema_state(&schema)?.functions;
+    let function = functions.get(namespace, function_name, argument_count)?;
+    let definition = function.definition().ok()?;
+    let visible = search_namespaces(
+        conn.search_order()
+            .into_iter()
+            .map(|qualifier| qualifier.target),
+    )
+    .into_iter()
+    .find_map(|namespace| functions.get(namespace, function_name, argument_count))
+    .is_some_and(|found| found.oid == function.oid);
+    let name = if visible {
+        quote_identifier(function_name)
+    } else {
+        format!(
+            "{}.{}",
+            quote_identifier(schema_name),
+            quote_identifier(function_name)
+        )
+    };
+    Some(PrintedCall {
+        name,
+        parameter_types: definition
+            .parameters
+            .iter()
+            .map(|parameter| parameter.type_name.clone())
+            .collect(),
+        return_type: definition.return_type.clone(),
+    })
 }
 
 /// The function that a call of `name`, as the translated statement names
