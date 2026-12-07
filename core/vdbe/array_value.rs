@@ -4,12 +4,19 @@ use crate::{LimboError, Result};
 
 pub const DEFAULT_LOWER_BOUND: i32 = 1;
 
+/// The most dimensions an array has, as in PostgreSQL.
+pub const MAX_DIMENSIONS: u32 = 6;
+
 const FRAME_MARK: u64 = 1 << 63;
 const FRAME_LEN: usize = 9;
+const FRAME_DIMENSIONS_SHIFT: u32 = 32;
+const FRAME_DIMENSIONS_MASK: u64 = 0xff;
 
-/// An array: its elements and the subscript of its first element.
+/// An array: the number of its dimensions, the subscript of its first element, and its elements.
+/// Each element of an array with more than one dimension is an array of one dimension less.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArrayValue {
+    pub dimensions: u32,
     pub lower_bound: i32,
     pub elements: Vec<Value>,
 }
@@ -17,6 +24,7 @@ pub struct ArrayValue {
 impl ArrayValue {
     pub fn new(elements: Vec<Value>) -> Self {
         Self {
+            dimensions: 1,
             lower_bound: DEFAULT_LOWER_BOUND,
             elements,
         }
@@ -29,21 +37,37 @@ impl ArrayValue {
             elements.push(element?.to_owned()?);
         }
         Ok(Self {
+            dimensions: view.dimensions(),
             lower_bound: view.lower_bound(),
             elements,
         })
     }
 
     pub fn encode(&self) -> Result<Value> {
-        encode_array(self.lower_bound, &self.elements)
+        encode_array_of(self.dimensions, self.lower_bound, &self.elements)
     }
 }
 
-/// Stores `elements` as an array whose first element has subscript `lower_bound`.
+/// Stores `elements` as an array of one dimension whose first element has subscript `lower_bound`.
 pub fn encode_array<'a>(
     lower_bound: i32,
     elements: impl IntoIterator<Item = impl AsValueRef + 'a> + Clone,
 ) -> Result<Value> {
+    encode_array_of(1, lower_bound, elements)
+}
+
+/// Stores `elements` as an array of `dimensions` dimensions whose first element has subscript
+/// `lower_bound`.
+pub fn encode_array_of<'a>(
+    dimensions: u32,
+    lower_bound: i32,
+    elements: impl IntoIterator<Item = impl AsValueRef + 'a> + Clone,
+) -> Result<Value> {
+    if dimensions == 0 || dimensions > MAX_DIMENSIONS {
+        return Err(LimboError::InternalError(format!(
+            "an array has between 1 and {MAX_DIMENSIONS} dimensions, not {dimensions}"
+        )));
+    }
     let is_empty = elements.clone().into_iter().next().is_none();
     if lower_bound > DEFAULT_LOWER_BOUND && !is_empty {
         let length = elements.clone().into_iter().count() as i64;
@@ -55,11 +79,14 @@ pub fn encode_array<'a>(
         }
     }
     let payload = ImmutableRecord::build(elements, RecordBuf::alloc())?.into_payload();
-    if lower_bound == DEFAULT_LOWER_BOUND || is_empty {
+    if (lower_bound == DEFAULT_LOWER_BOUND && dimensions == 1) || is_empty {
         return Ok(Value::Blob(payload));
     }
     let mut framed = Vec::with_capacity(FRAME_LEN + payload.len());
-    write_varint_to_vec(FRAME_MARK | u64::from(lower_bound as u32), &mut framed);
+    let frame = FRAME_MARK
+        | (u64::from(dimensions - 1) << FRAME_DIMENSIONS_SHIFT)
+        | u64::from(lower_bound as u32);
+    write_varint_to_vec(frame, &mut framed);
     framed.extend_from_slice(&payload);
     Ok(Value::from_slice(&framed)?)
 }
@@ -74,7 +101,7 @@ fn check_header_size(header_size: u64, record_len: usize) -> Result<()> {
     Ok(())
 }
 
-/// Whether `blob` has a frame, which a blob with the default lower bound does not.
+/// Whether `blob` has a frame, which a blob of one dimension with the default lower bound does not.
 pub fn is_framed(blob: &[u8]) -> bool {
     read_varint(blob).is_ok_and(|(first, _)| first >= FRAME_MARK)
 }
@@ -82,6 +109,7 @@ pub fn is_framed(blob: &[u8]) -> bool {
 /// A stored array, read in place.
 #[derive(Clone)]
 pub struct ArrayView<'a> {
+    dimensions: u32,
     lower_bound: i32,
     elements: ValueIterator<'a>,
 }
@@ -92,25 +120,37 @@ impl<'a> ArrayView<'a> {
         if first < FRAME_MARK {
             check_header_size(first, blob.len())?;
             return Ok(Self {
+                dimensions: 1,
                 lower_bound: DEFAULT_LOWER_BOUND,
                 elements: ValueIterator::new(blob)?,
             });
         }
-        if first_len != FRAME_LEN || first & !(FRAME_MARK | u64::from(u32::MAX)) != 0 {
-            return Err(LimboError::Corrupt("array has a bad lower bound".into()));
+        let dimensions = ((first >> FRAME_DIMENSIONS_SHIFT) & FRAME_DIMENSIONS_MASK) as u32 + 1;
+        let stray = first
+            & !(FRAME_MARK
+                | (FRAME_DIMENSIONS_MASK << FRAME_DIMENSIONS_SHIFT)
+                | u64::from(u32::MAX));
+        if first_len != FRAME_LEN || stray != 0 || dimensions > MAX_DIMENSIONS {
+            return Err(LimboError::Corrupt("array has a bad frame".into()));
         }
         let record = &blob[FRAME_LEN..];
         check_header_size(read_varint(record)?.0, record.len())?;
         let elements = ValueIterator::new(record)?;
-        let lower_bound = if elements.clone().next().is_none() {
+        let is_empty = elements.clone().next().is_none();
+        let lower_bound = if is_empty {
             DEFAULT_LOWER_BOUND
         } else {
             first as u32 as i32
         };
         Ok(Self {
+            dimensions: if is_empty { 1 } else { dimensions },
             lower_bound,
             elements,
         })
+    }
+
+    pub fn dimensions(&self) -> u32 {
+        self.dimensions
     }
 
     pub fn lower_bound(&self) -> i32 {
@@ -148,6 +188,7 @@ mod tests {
 
     fn bounded(lower_bound: i32, elements: Vec<Value>) -> ArrayValue {
         ArrayValue {
+            dimensions: 1,
             lower_bound,
             elements,
         }
@@ -294,6 +335,76 @@ mod tests {
         assert_eq!(view.lower_bound(), 0);
         assert_eq!(view.elements().count(), 2);
         assert_eq!(view.elements().count(), 2);
+    }
+
+    fn with_dimensions(dimensions: u32, lower_bound: i32, elements: Vec<Value>) -> ArrayValue {
+        ArrayValue {
+            dimensions,
+            lower_bound,
+            elements,
+        }
+    }
+
+    #[test]
+    fn array_round_trips_with_its_dimensions() {
+        for dimensions in 1..=MAX_DIMENSIONS {
+            for lower_bound in [1, 0, -4] {
+                let array = with_dimensions(
+                    dimensions,
+                    lower_bound,
+                    vec![Value::from_i64(1), Value::Null],
+                );
+                assert_eq!(ArrayValue::decode(&encoded(&array)).unwrap(), array);
+            }
+        }
+    }
+
+    #[test]
+    fn array_of_more_than_one_dimension_has_a_frame_also_with_the_default_lower_bound() {
+        let plain = encoded(&int_array(&[1, 2]));
+        let framed = encoded(&with_dimensions(
+            2,
+            DEFAULT_LOWER_BOUND,
+            vec![Value::from_i64(1), Value::from_i64(2)],
+        ));
+        assert_eq!(framed.len(), plain.len() + FRAME_LEN);
+        assert_eq!(framed[FRAME_LEN..], plain[..]);
+        assert!(is_framed(&framed));
+        assert_eq!(ArrayView::parse(&framed).unwrap().dimensions(), 2);
+    }
+
+    #[test]
+    fn plain_record_has_one_dimension() {
+        let blob = encoded(&int_array(&[9]));
+        assert_eq!(ArrayView::parse(&blob).unwrap().dimensions(), 1);
+    }
+
+    #[test]
+    fn empty_array_has_one_dimension() {
+        let decoded = ArrayValue::decode(&encoded(&with_dimensions(3, 5, vec![]))).unwrap();
+        assert_eq!(decoded, int_array(&[]));
+    }
+
+    #[test]
+    fn array_with_too_many_dimensions_is_refused() {
+        let array = with_dimensions(MAX_DIMENSIONS + 1, 1, vec![Value::from_i64(1)]);
+        assert!(matches!(array.encode(), Err(LimboError::InternalError(_))));
+        let none = with_dimensions(0, 1, vec![Value::from_i64(1)]);
+        assert!(matches!(none.encode(), Err(LimboError::InternalError(_))));
+    }
+
+    #[test]
+    fn frame_with_too_many_dimensions_is_corrupt() {
+        let mut blob = Vec::new();
+        write_varint_to_vec(
+            FRAME_MARK | (u64::from(MAX_DIMENSIONS) << FRAME_DIMENSIONS_SHIFT) | 1,
+            &mut blob,
+        );
+        blob.extend_from_slice(&encoded(&int_array(&[1])));
+        assert!(matches!(
+            ArrayView::parse(&blob),
+            Err(LimboError::Corrupt(_))
+        ));
     }
 
     #[test]
