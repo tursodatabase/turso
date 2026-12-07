@@ -92,6 +92,11 @@ pub fn translate(
     origin: crate::statement::StatementOrigin,
 ) -> Result<Program> {
     tracing::trace!("querying {}", input);
+    if matches!(origin, crate::statement::StatementOrigin::Root)
+        && !pragma::is_encryption_pragma(&stmt)
+    {
+        connection.check_encryption_setup_complete()?;
+    }
     let change_cnt_on = matches!(
         stmt,
         ast::Stmt::Delete { .. } | ast::Stmt::Insert { .. } | ast::Stmt::Update { .. }
