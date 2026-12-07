@@ -1,0 +1,94 @@
+# Two clients create the same table with another type of a regular column, and client b pulls
+# before it pushes. The pull replays the local CREATE TABLE of b after the remote changes. It must
+# keep the remote column definition, because the remote table exists first.
+test wal-local-create-table-keeps-remote-column-definition {
+    server exec CREATE TABLE z(x INTEGER);
+    a init
+    b init
+    a exec CREATE TABLE t (id TEXT PRIMARY KEY, v INTEGER);
+    a exec INSERT INTO t VALUES ('r1', 5);
+    a push
+    b exec CREATE TABLE t (id TEXT PRIMARY KEY, v TEXT);
+    b pull
+    expect {
+        true
+    }
+    b push
+    b exec SELECT sql FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id TEXT PRIMARY KEY, v INTEGER)
+    }
+    b exec SELECT typeof(v) FROM t;
+    expect {
+        integer
+    }
+}
+
+test mvcc-local-create-table-keeps-remote-column-definition {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE z(x INTEGER);
+    a init
+    b init
+    a exec CREATE TABLE t (id TEXT PRIMARY KEY, v INTEGER);
+    a exec INSERT INTO t VALUES ('r1', 5);
+    a push
+    b exec CREATE TABLE t (id TEXT PRIMARY KEY, v TEXT);
+    b pull
+    expect {
+        true
+    }
+    b push
+    b exec SELECT sql FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id TEXT PRIMARY KEY, v INTEGER)
+    }
+    b exec SELECT typeof(v) FROM t;
+    expect {
+        integer
+    }
+}
+
+# The local CREATE TABLE of b has NOT NULL, and the remote table has a NULL value in that column.
+# The pull must not fail.
+test wal-local-create-table-not-null-against-remote-null {
+    server exec CREATE TABLE z(x INTEGER);
+    a init
+    b init
+    a exec CREATE TABLE t (id TEXT PRIMARY KEY, v TEXT);
+    a exec INSERT INTO t VALUES ('r1', NULL);
+    a push
+    b exec CREATE TABLE t (id TEXT PRIMARY KEY, v TEXT NOT NULL);
+    b pull
+    expect {
+        true
+    }
+    b exec SELECT sql FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id TEXT PRIMARY KEY, v TEXT)
+    }
+}
+
+# The server adds NOT NULL with ALTER COLUMN, and b has a local row with NULL in that column that
+# it did not push. The refresh cannot change the local column. The pull must not fail and must
+# give b the other remote changes.
+test mvcc-alter-column-not-null-against-local-null {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id TEXT PRIMARY KEY, v TEXT);
+    server exec CREATE TABLE z(x INTEGER);
+    b init
+    b exec INSERT INTO t VALUES ('r1', NULL);
+    server exec ALTER TABLE t ALTER COLUMN v TO v TEXT NOT NULL;
+    server exec INSERT INTO z VALUES (1);
+    b pull
+    expect {
+        true
+    }
+    b exec SELECT x FROM z;
+    expect {
+        1
+    }
+    b exec SELECT id, v IS NULL FROM t;
+    expect {
+        r1|1
+    }
+}

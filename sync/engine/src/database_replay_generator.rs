@@ -718,12 +718,21 @@ impl DatabaseReplayGenerator {
     }
 
     /// Execute a DDL statement idempotently: CREATE TABLE for an existing table
-    /// drops the generated columns that it removes or changes, changes the
-    /// regular columns to the remote definition if core can, and adds the
+    /// drops the generated columns that it removes or changes, and adds the
     /// columns that are missing, named schema objects are skipped when already
     /// present, and `ALTER TABLE ADD COLUMN` only adds missing columns. Falls
     /// back to direct execution for other DDL.
-    pub async fn execute_ddl_idempotent<Ctx>(&self, coro: &Coro<Ctx>, ddl: &str) -> Result<()> {
+    ///
+    /// With `alter_columns`, CREATE TABLE also changes the existing regular
+    /// columns to its definitions, if core can. Use it only for a CREATE TABLE
+    /// from the remote: a local CREATE TABLE must not change the columns of a
+    /// table that the remote has.
+    pub async fn execute_ddl_idempotent<Ctx>(
+        &self,
+        coro: &Coro<Ctx>,
+        ddl: &str,
+        alter_columns: bool,
+    ) -> Result<()> {
         let mut parser = Parser::new(ddl.as_bytes());
         let Some(Ok(turso_core::ast::Cmd::Stmt(mut stmt))) = parser.next() else {
             self.execute_ddl(ddl)?;
@@ -780,7 +789,8 @@ impl DatabaseReplayGenerator {
                         // A changed generated column was dropped above and is added
                         // again from the remote definition, so this changes only
                         // regular columns.
-                        if is_generated(local_column)
+                        if !alter_columns
+                            || is_generated(local_column)
                             || is_generated(remote_column)
                             || local_column.to_string() == remote_column.to_string()
                         {
@@ -790,7 +800,7 @@ impl DatabaseReplayGenerator {
                             "ALTER TABLE {tbl_name} ALTER COLUMN {} TO {remote_column}",
                             local_column.col_name
                         );
-                        self.execute_ddl_if_it_compiles(&alter_column)?;
+                        self.execute_ddl_if_core_accepts(&alter_column)?;
                     }
                     // add the missing remote columns
                     for column in remote_columns {
@@ -976,10 +986,11 @@ impl DatabaseReplayGenerator {
         })
     }
 
-    /// Executes the DDL, or skips it if core refuses to compile it. Core refuses an ALTER
-    /// COLUMN of a PRIMARY KEY, UNIQUE or indexed (in MVCC) column at compile time, before
-    /// it changes the database.
-    fn execute_ddl_if_it_compiles(&self, ddl: &str) -> Result<()> {
+    /// Executes the DDL, or skips it if core refuses it. Core refuses an ALTER COLUMN of a
+    /// PRIMARY KEY, UNIQUE or indexed (in MVCC) column at compile time. It refuses an ALTER
+    /// COLUMN at run time if a row breaks the new definition, for example a NULL value for
+    /// NOT NULL. Other errors, for example I/O errors, are returned.
+    fn execute_ddl_if_core_accepts(&self, ddl: &str) -> Result<()> {
         let mut statement = match self.conn.prepare(ddl) {
             Ok(statement) => statement,
             Err(
@@ -995,9 +1006,20 @@ impl DatabaseReplayGenerator {
                 )))
             }
         };
-        statement.run_ignore_rows().map_err(|error| {
-            Error::DatabaseTapeError(format!("failed to execute DDL `{ddl}`: {error}"))
-        })
+        match statement.run_ignore_rows() {
+            Ok(()) => Ok(()),
+            Err(
+                error @ (turso_core::LimboError::SqlError(_)
+                | turso_core::LimboError::Constraint(_)
+                | turso_core::LimboError::ConstraintViolation(_)),
+            ) => {
+                tracing::warn!("skip DDL `{ddl}` that core refuses for the rows: {error}");
+                Ok(())
+            }
+            Err(error) => Err(Error::DatabaseTapeError(format!(
+                "failed to execute DDL `{ddl}`: {error}"
+            ))),
+        }
     }
 
     async fn schema_object_exists<Ctx>(
