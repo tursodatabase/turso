@@ -95,15 +95,12 @@ expect error {
 # refuses the text of one, and it prints each inner array as the bytes of
 # its record. The texts below are joined from parts, because the test files
 # read two braces in a row as a macro.
-@compat-gap "type:_int4"
 test two-dimensional-array-text-input {
     SELECT array_length(('{' || '{1,2},{3,4}' || '}')::int[][], 1);
 }
 expect {
     2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test two-dimensional-boolean-array-text-output {
     SELECT ARRAY[ARRAY[true,false],ARRAY[false,true]];

@@ -3,7 +3,9 @@ use std::fmt::Write;
 use crate::dialect::Dialect;
 use crate::numeric::Numeric;
 use crate::types::{TextOutput, Value};
-use crate::vdbe::array_value::{inner_array, ArrayValue, ArrayView, DEFAULT_LOWER_BOUND};
+use crate::vdbe::array_value::{
+    inner_array, ArrayValue, ArrayView, DEFAULT_LOWER_BOUND, MAX_DIMENSIONS,
+};
 use crate::Result;
 
 /// Parse a text array literal in PG format `{1, hello, NULL}` into a Vec<Value>.
@@ -37,143 +39,196 @@ enum UnquotedElements {
 }
 
 fn parse_text_array_as(text: &str, unquoted: UnquotedElements) -> Option<ArrayValue> {
-    let (bounds, body) = split_bounds(text.trim())?;
-    if !(body.starts_with('{') && body.ends_with('}')) {
+    let (bounds, body) = split_bounds(crate::util::trim_ascii_whitespace(text))?;
+    let mut chars = body.char_indices().peekable();
+    let (elements, dimensions) = parse_level(&mut chars, unquoted, &bounds, 0)?;
+    if chars.any(|(_, c)| !is_array_space(c)) {
         return None;
     }
-    let elements = parse_pg_text_array(body, unquoted)?;
-    let Some((lower_bound, upper_bound)) = bounds else {
-        return Some(ArrayValue::new(elements));
-    };
-    let length = i64::from(upper_bound) - i64::from(lower_bound) + 1;
-    if upper_bound < lower_bound || upper_bound == i32::MAX || length != elements.len() as i64 {
+    if !bounds.is_empty() && bounds.len() != dimensions as usize {
         return None;
     }
     Some(ArrayValue {
-        dimensions: 1,
-        lower_bound,
+        dimensions,
+        lower_bound: bounds
+            .first()
+            .map_or(DEFAULT_LOWER_BOUND, |(lower, _)| *lower),
         elements,
     })
 }
 
-/// Splits the bounds of `[0:1]={1,2}` from its braces, where `[2]` stands for `[1:2]`.
-fn split_bounds(text: &str) -> Option<(Option<(i32, i32)>, &str)> {
-    let Some(rest) = text.strip_prefix('[') else {
-        return Some((None, text));
-    };
-    let (range, body) = rest.split_once(']')?;
-    let (lower, upper) = match range.split_once(':') {
-        Some((lower, upper)) => (lower.parse().ok()?, upper.parse().ok()?),
-        None => (DEFAULT_LOWER_BOUND, range.parse().ok()?),
-    };
-    let body = body.trim_start().strip_prefix('=')?.trim_start();
-    Some((Some((lower, upper)), body))
+/// Whether `c` is white space to `array_in`, which skips only ASCII white space.
+fn is_array_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{0b}' | '\u{0c}')
 }
 
-/// Parse a PG-style text array like `{1, hello, NULL, 3.14}` into a Vec<Value>.
-/// Unquoted `NULL` (case-insensitive) → Value::Null.
-/// Quoted strings use `"..."` with `\"` and `\\` escapes.
-/// Unquoted tokens are read as `unquoted` says.
-fn parse_pg_text_array(text: &str, unquoted: UnquotedElements) -> Option<Vec<Value>> {
-    let inner = text[1..text.len() - 1].trim();
-    if inner.is_empty() {
-        return Some(Vec::new());
+/// Splits the bounds of `[0:1][1:2]={{1,2}}` from its braces, where `[2]` stands for `[1:2]`.
+fn split_bounds(text: &str) -> Option<(Vec<(i32, i32)>, &str)> {
+    let mut bounds = Vec::new();
+    let mut rest = text;
+    while let Some(after) = rest.strip_prefix('[') {
+        let (range, after) = after.split_once(']')?;
+        let (lower, upper) = match range.split_once(':') {
+            Some((lower, upper)) => (lower.parse().ok()?, upper.parse().ok()?),
+            None => (DEFAULT_LOWER_BOUND, range.parse().ok()?),
+        };
+        if upper < lower || upper == i32::MAX || bounds.len() == MAX_DIMENSIONS as usize {
+            return None;
+        }
+        bounds.push((lower, upper));
+        rest = after;
     }
-    let bytes = inner.as_bytes();
-    let mut pos = 0;
+    if bounds.is_empty() {
+        return Some((bounds, text));
+    }
+    let body = rest.trim_start_matches(is_array_space).strip_prefix('=')?;
+    Some((bounds, body.trim_start_matches(is_array_space)))
+}
+
+type Chars<'a> = std::iter::Peekable<std::str::CharIndices<'a>>;
+
+/// Reads one `{...}` as `array_in` does, after the cursor has reached its `{`. `bounds` are the
+/// bounds that the text gives, and `depth` the dimension that is read. A sub-array becomes a nested
+/// array blob, and all sub-arrays of a level have the same shape. Returns the elements and the
+/// number of dimensions, or None for a malformed literal.
+fn parse_level(
+    chars: &mut Chars<'_>,
+    unquoted: UnquotedElements,
+    bounds: &[(i32, i32)],
+    depth: usize,
+) -> Option<(Vec<Value>, u32)> {
+    skip_whitespace(chars);
+    if chars.next()?.1 != '{' || depth >= MAX_DIMENSIONS as usize {
+        return None;
+    }
     let mut elements = Vec::new();
-
+    let mut dimensions = 1;
+    let mut sub_dimensions = 0;
+    let mut shape: Option<usize> = None;
+    let mut empty_sub_arrays = 0;
+    skip_whitespace(chars);
+    if chars.next_if(|(_, c)| *c == '}').is_some() {
+        return bounds.get(depth).is_none().then_some((elements, 1));
+    }
     loop {
-        // Skip whitespace
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
+        skip_whitespace(chars);
+        let is_sub_array = chars.peek()?.1 == '{';
+        if !elements.is_empty() && is_sub_array != (sub_dimensions > 0) {
+            return None;
         }
-        if pos >= bytes.len() {
-            break;
-        }
-
-        if bytes[pos] == b'"' {
-            // Quoted string
-            pos += 1;
-            let mut s = String::new();
-            loop {
-                if pos >= bytes.len() {
+        if is_sub_array {
+            let (sub, nested) = parse_level(chars, unquoted, bounds, depth + 1)?;
+            if shape.is_some_and(|first| first != sub.len()) {
+                return None;
+            }
+            shape = Some(sub.len());
+            if sub.is_empty() {
+                empty_sub_arrays += 1;
+            } else {
+                if elements.is_empty() {
+                    sub_dimensions = nested;
+                } else if sub_dimensions != nested {
                     return None;
                 }
-                match bytes[pos] {
-                    b'\\' => {
-                        pos += 1;
-                        if pos >= bytes.len() {
-                            return None;
-                        }
-                        match bytes[pos] {
-                            b'n' => s.push('\n'),
-                            b't' => s.push('\t'),
-                            b'r' => s.push('\r'),
-                            other => s.push(other as char),
-                        }
+                dimensions = nested + 1;
+                let lower_bound = bounds
+                    .get(depth + 1)
+                    .map_or(DEFAULT_LOWER_BOUND, |(lower, _)| *lower);
+                elements.push(
+                    ArrayValue {
+                        dimensions: nested,
+                        lower_bound,
+                        elements: sub,
                     }
-                    b'"' => {
-                        pos += 1;
-                        break;
-                    }
-                    _ => {
-                        let remaining = &inner[pos..];
-                        let ch = remaining.chars().next().unwrap_or('\u{FFFD}');
-                        s.push(ch);
-                        pos += ch.len_utf8();
-                        continue;
-                    }
-                }
-                pos += 1;
+                    .encode()
+                    .ok()?,
+                );
             }
-            elements.push(Value::build_text(s));
         } else {
-            // Unquoted token: read until comma, whitespace, or end
-            let start = pos;
-            while pos < bytes.len() && bytes[pos] != b',' && !bytes[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
-            let token = &inner[start..pos];
-            if token.eq_ignore_ascii_case("null") {
-                elements.push(Value::Null);
-            } else if unquoted == UnquotedElements::Texts {
-                elements.push(Value::build_text(token.to_string()));
-            } else if let Ok(i) = token.parse::<i64>() {
-                elements.push(Value::from_i64(i));
-            } else if let Ok(f) = token.parse::<f64>() {
-                if !f.is_finite() {
-                    return None; // reject Infinity and NaN
-                }
-                elements.push(Value::from_f64(f));
-            } else {
-                elements.push(Value::build_text(token.to_string()));
-            }
+            elements.push(parse_element(chars, unquoted)?);
         }
-
-        // Skip whitespace
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
+        skip_whitespace(chars);
+        match chars.next()?.1 {
+            ',' => {}
+            '}' => break,
+            _ => return None,
         }
-        if pos >= bytes.len() {
-            break;
-        }
-        if bytes[pos] == b',' {
-            pos += 1;
-            // Reject trailing commas: after consuming ',' there must be another element
-            let mut peek = pos;
-            while peek < bytes.len() && bytes[peek].is_ascii_whitespace() {
-                peek += 1;
-            }
-            if peek >= bytes.len() {
-                return None; // trailing comma
-            }
-        } else if pos < bytes.len() {
+    }
+    if empty_sub_arrays > 0 {
+        return bounds.is_empty().then_some((Vec::new(), 1));
+    }
+    if let Some((lower, upper)) = bounds.get(depth) {
+        if i64::from(*upper) - i64::from(*lower) + 1 != elements.len() as i64 {
             return None;
         }
     }
+    Some((elements, dimensions))
+}
 
-    Some(elements)
+/// Reads one element: white space, then either a quoted text or an unquoted one, then white space.
+/// A quote must cover the whole element, as in `array_in`.
+fn parse_element(chars: &mut Chars<'_>, unquoted: UnquotedElements) -> Option<Value> {
+    skip_whitespace(chars);
+    if chars.next_if(|(_, c)| *c == '"').is_some() {
+        let mut element = String::new();
+        loop {
+            match chars.next()?.1 {
+                '"' => break,
+                '\\' => element.push(chars.next()?.1),
+                c => element.push(c),
+            }
+        }
+        skip_whitespace(chars);
+        return matches!(chars.peek()?.1, ',' | '}').then(|| Value::build_text(element));
+    }
+    let mut element = String::new();
+    let mut escaped = false;
+    let mut kept = 0;
+    loop {
+        let &(_, c) = chars.peek()?;
+        match c {
+            '"' | '{' => return None,
+            ',' | '}' => break,
+            '\\' => {
+                chars.next();
+                element.push(chars.next()?.1);
+                escaped = true;
+                kept = element.len();
+            }
+            _ => {
+                chars.next();
+                element.push(c);
+                if !is_array_space(c) {
+                    kept = element.len();
+                }
+            }
+        }
+    }
+    element.truncate(kept);
+    if element.is_empty() {
+        return None;
+    }
+    if escaped {
+        return Some(Value::build_text(element));
+    }
+    if element.eq_ignore_ascii_case("null") {
+        return Some(Value::Null);
+    }
+    if unquoted == UnquotedElements::Texts {
+        return Some(Value::build_text(element));
+    }
+    if let Ok(i) = element.parse::<i64>() {
+        return Some(Value::from_i64(i));
+    }
+    match element.parse::<f64>() {
+        Ok(f) if f.is_finite() => Some(Value::from_f64(f)),
+        Ok(_) => None,
+        Err(_) => Some(Value::build_text(element)),
+    }
+}
+
+fn skip_whitespace(chars: &mut Chars<'_>) {
+    while chars.next_if(|(_, c)| is_array_space(*c)).is_some() {}
 }
 
 /// Serialize a record-format array blob to PostgreSQL text representation.
@@ -317,33 +372,20 @@ fn write_pg_text_element(result: &mut String, s: &str) {
     let needs_quoting = s.is_empty()
         || s.eq_ignore_ascii_case("null")
         || s.contains(|c: char| {
-            c == ','
-                || c == '{'
-                || c == '}'
-                || c == '"'
-                || c == '\\'
-                || c.is_whitespace()
-                || c.is_control()
+            matches!(c, ',' | '{' | '}' | '"' | '\\' | '\u{0b}') || c.is_ascii_whitespace()
         });
-    if needs_quoting {
-        result.push('"');
-        for ch in s.chars() {
-            match ch {
-                '"' => result.push_str("\\\""),
-                '\\' => result.push_str("\\\\"),
-                '\n' => result.push_str("\\n"),
-                '\r' => result.push_str("\\r"),
-                '\t' => result.push_str("\\t"),
-                c if c.is_control() => {
-                    let _ = write!(result, "\\u{:04x}", c as u32);
-                }
-                c => result.push(c),
-            }
-        }
-        result.push('"');
-    } else {
+    if !needs_quoting {
         result.push_str(s);
+        return;
     }
+    result.push('"');
+    for ch in s.chars() {
+        if matches!(ch, '"' | '\\') {
+            result.push('\\');
+        }
+        result.push(ch);
+    }
+    result.push('"');
 }
 
 #[cfg(test)]
@@ -359,6 +401,131 @@ mod tests {
         assert_eq!(result[0], Value::build_text("café"));
         assert_eq!(result[1], Value::build_text("naïve"));
         assert_eq!(result[2], Value::build_text("über"));
+    }
+
+    #[test]
+    fn test_parse_text_array_follows_array_in() {
+        let texts = |input: &str| parse_text_array_of_texts(input);
+        assert_eq!(
+            texts(r#"{a b, "c d" ,e\{f}"#).unwrap(),
+            vec![
+                Value::build_text("a b"),
+                Value::build_text("c d"),
+                Value::build_text("e{f")
+            ]
+        );
+        assert_eq!(
+            texts(r#"{"a\nb"}"#).unwrap(),
+            vec![Value::build_text("anb")]
+        );
+        assert_eq!(
+            texts("{\u{a0}a\u{a0}, b\u{3000}}").unwrap(),
+            vec![
+                Value::build_text("\u{a0}a\u{a0}"),
+                Value::build_text("b\u{3000}")
+            ]
+        );
+        assert_eq!(texts(r#"{"NULL",NULL}"#).unwrap()[1], Value::Null);
+        assert_eq!(texts(r#"{"NULL"}"#).unwrap()[0], Value::build_text("NULL"));
+        for malformed in [
+            "{a}}",
+            "{a,{b}}",
+            "{a{b}",
+            "{a,}",
+            "{,a}",
+            "{a,,b}",
+            "{\"a}",
+            "{{1,2},{3}}",
+            "{{1},2}",
+            "{{},{1}}",
+            "{{1},{}}",
+            "[1:1]={{}}",
+            "{a} x",
+            "{a}\u{a0}",
+            r#"{a"b c"d}"#,
+            r#"{"a"b}"#,
+            r#"{"a" "b"}"#,
+            r#"{a"b"}"#,
+        ] {
+            assert!(texts(malformed).is_none(), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn parse_gives_the_number_of_dimensions_and_the_bounds_of_each() {
+        let flat = parse_text_array_value("{1,2}").unwrap();
+        assert_eq!(flat.dimensions, 1);
+        let nested = parse_text_array_value("[1:2][0:1]={{1,2},{3,4}}").unwrap();
+        assert_eq!((nested.dimensions, nested.lower_bound), (2, 1));
+        let Value::Blob(first) = &nested.elements[0] else {
+            panic!("a sub-array is a blob");
+        };
+        let first = ArrayValue::decode(first).unwrap();
+        assert_eq!((first.dimensions, first.lower_bound), (1, 0));
+        let deep = parse_text_array_value("{{{1},{2}},{{3},{4}}}").unwrap();
+        assert_eq!(deep.dimensions, 3);
+    }
+
+    #[test]
+    fn serialize_writes_the_bounds_of_every_dimension() {
+        for text in [
+            "{{1,2},{3,4}}",
+            "[1:2][0:1]={{1,2},{3,4}}",
+            "[0:1][1:1]={{1},{2}}",
+            "{{{1},{2}},{{3},{4}}}",
+        ] {
+            let Some(Value::Blob(blob)) = parse_text_array_value(text).map(|a| a.encode().unwrap())
+            else {
+                panic!("{text}");
+            };
+            let written = serialize_array_from_blob(
+                &blob,
+                &crate::dialect::cannot_parse::DialectThatCannotParse,
+                None,
+            )
+            .unwrap();
+            assert_eq!(written, text);
+        }
+    }
+
+    #[test]
+    fn parse_reads_an_array_of_empty_arrays_as_empty() {
+        for text in ["{{}}", "{{},{}}", "{ { } , { } }"] {
+            let array = parse_text_array_value(text).unwrap();
+            assert_eq!((array.dimensions, array.elements.len()), (1, 0), "{text}");
+        }
+    }
+
+    #[test]
+    fn test_parse_text_array_nested_gives_sub_arrays() {
+        let nested = parse_text_array("{{1,2},{3,4}}").unwrap();
+        assert_eq!(nested.len(), 2);
+        let first = ArrayValue::decode(match &nested[0] {
+            Value::Blob(blob) => blob,
+            other => panic!("{other:?}"),
+        })
+        .unwrap();
+        assert_eq!(first.elements, vec![Value::from_i64(1), Value::from_i64(2)]);
+    }
+
+    #[test]
+    fn test_text_array_literal_round_trips_through_the_parser() {
+        let elements = [
+            "a\nb",
+            "tab\t",
+            "q\"uote",
+            "back\\slash",
+            "",
+            "NULL",
+            "{x}",
+            "é ü",
+            "\u{1}",
+        ];
+        let literal = text_array_literal(elements);
+        let parsed = parse_text_array_of_texts(&literal).unwrap();
+        let expected: Vec<Value> = elements.iter().map(|e| Value::build_text(*e)).collect();
+        assert_eq!(parsed, expected, "{literal}");
+        assert_eq!(text_array_literal(["a\nb"]), "{\"a\nb\"}");
     }
 
     #[test]
@@ -455,7 +622,10 @@ mod tests {
             "[2]={1}",
             "[0]={}",
             "[]={}",
-            "[1:2][0:1]={{1,2},{3,4}}",
+            "[1:2]={{1,2},{3,4}}",
+            "[1:2][0:1][1:1]={{1,2},{3,4}}",
+            "[1:2][0:2]={{1,2},{3,4}}",
+            "[1:3][0:1]={{1,2},{3,4}}",
         ] {
             assert!(parse_text_array_value(text).is_none(), "{text}");
         }

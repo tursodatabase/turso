@@ -486,7 +486,6 @@ expect {
 expect @tursopg error {}
 
 # C-45: text[] output of an element with a newline
-@compat-gap "type:_text"
 test text-output-of-an-element-with-a-newline {
     CREATE TABLE t (v text[]);
     INSERT INTO t VALUES ('{"a
@@ -496,9 +495,6 @@ b"}');
 expect {
     {"a
     b"}|t
-}
-expect @tursopg {
-    {"a\nb"}|t
 }
 
 # json_object(key, value) with two arguments is a SQLite function. PostgreSQL

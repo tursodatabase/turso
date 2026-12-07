@@ -107,3 +107,19 @@ test text-that-is-not-an-array-is-malformed {
 }
 @sqlstate 22P02
 expect error {}
+
+test an-array-of-empty-arrays-is-empty {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{}}');
+    SELECT cardinality(a), a IS NULL FROM t;
+}
+expect {
+    0|f
+}
+
+test an-array-of-an-empty-and-a-full-array-is-malformed {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{},{1}}');
+}
+@sqlstate 22P02
+expect error {}

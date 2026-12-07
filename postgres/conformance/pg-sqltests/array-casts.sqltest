@@ -1,0 +1,48 @@
+@database :memory:
+
+test nested-array-literal-cast-to-an-int-array {
+    SELECT ((chr(123) || chr(123) || '1,2' || chr(125) || ',' || chr(123) || '3,4' || chr(125) || chr(125))::int[])::text;
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test a-partly-quoted-element-is-malformed {
+    SELECT ('{"a"b}')::int[];
+}
+@sqlstate 22P02
+expect error {}
+
+test an-element-keeps-a-non-ascii-space {
+    CREATE TABLE t (a text[]);
+    INSERT INTO t VALUES (E'{"a\u00a0"}');
+    SELECT length(a[1]) FROM t;
+}
+expect {
+    2
+}
+
+test text-after-the-closing-brace-is-malformed {
+    CREATE TABLE t (a text[]);
+    INSERT INTO t VALUES (E'{a}\u00a0');
+}
+@sqlstate 22P02
+expect error {}
+
+test an-array-literal-of-two-dimensions-is-stored-and-printed {
+    CREATE TABLE t (a int[][]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{1,2},{3,4}}');
+    SELECT a FROM t;
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test an-array-literal-with-the-bounds-of-two-dimensions-is-printed-with-them {
+    CREATE TABLE t (a int[][]);
+    INSERT INTO t VALUES ('[1:2][0:1]={{repeat:1:{}}{1,2},{3,4}}');
+    SELECT a FROM t;
+}
+expect {
+    [1:2][0:1]={{repeat:1:{}}{1,2},{3,4}}
+}
