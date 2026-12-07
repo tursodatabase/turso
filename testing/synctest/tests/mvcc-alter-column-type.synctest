@@ -33,3 +33,50 @@ test mvcc-alter-column-type-then-drop-gencol-input {
         r1|10|
     }
 }
+
+# Two clients create the same table with another type of the PRIMARY KEY column. Core cannot
+# change the type of a PRIMARY KEY column, so the pull keeps the local type and does not fail.
+test mvcc-create-table-conflict-on-primary-key-type {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE z(x INTEGER);
+    a init
+    b init
+    a exec CREATE TABLE t (id TEXT PRIMARY KEY, v TEXT);
+    a push
+    b exec CREATE TABLE t (id VARCHAR PRIMARY KEY, v TEXT);
+    b push
+    b pull
+    b exec SELECT sql FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id VARCHAR PRIMARY KEY, v TEXT)
+    }
+    server exec INSERT INTO z VALUES (1);
+    b pull
+    b exec SELECT x FROM z;
+    expect {
+        1
+    }
+}
+
+# The server changes only the constraints of a column with ALTER COLUMN. The pull must change
+# the local column too, so that a local INSERT uses the new DEFAULT.
+test mvcc-alter-column-not-null-default {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id TEXT PRIMARY KEY, v INTEGER);
+    a init
+    server exec ALTER TABLE t ALTER COLUMN v TO v INTEGER NOT NULL DEFAULT 5;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT sql FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id TEXT PRIMARY KEY, v INTEGER NOT NULL DEFAULT 5)
+    }
+    a exec INSERT INTO t (id) VALUES ('x');
+    a push
+    server exec SELECT id, v FROM t;
+    expect {
+        x|5
+    }
+}

@@ -719,7 +719,7 @@ impl DatabaseReplayGenerator {
 
     /// Execute a DDL statement idempotently: CREATE TABLE for an existing table
     /// drops the generated columns that it removes or changes, changes the
-    /// declared type of the regular columns to the remote type, and adds the
+    /// regular columns to the remote definition if core can, and adds the
     /// columns that are missing, named schema objects are skipped when already
     /// present, and `ALTER TABLE ADD COLUMN` only adds missing columns. Falls
     /// back to direct execution for other DDL.
@@ -767,7 +767,7 @@ impl DatabaseReplayGenerator {
                         changed_columns,
                         remote_columns,
                     )?;
-                    // give the regular columns the declared type of the remote column
+                    // give the regular columns the definition of the remote column
                     for local_column in &local_columns {
                         let Some(remote_column) = remote_columns.iter().find(|column| {
                             column
@@ -782,7 +782,7 @@ impl DatabaseReplayGenerator {
                         // regular columns.
                         if is_generated(local_column)
                             || is_generated(remote_column)
-                            || same_type(local_column, remote_column)
+                            || local_column.to_string() == remote_column.to_string()
                         {
                             continue;
                         }
@@ -790,7 +790,7 @@ impl DatabaseReplayGenerator {
                             "ALTER TABLE {tbl_name} ALTER COLUMN {} TO {remote_column}",
                             local_column.col_name
                         );
-                        self.execute_ddl(&alter_column)?;
+                        self.execute_ddl_if_it_compiles(&alter_column)?;
                     }
                     // add the missing remote columns
                     for column in remote_columns {
@@ -981,6 +981,30 @@ impl DatabaseReplayGenerator {
 
     fn execute_ddl(&self, ddl: &str) -> Result<()> {
         self.conn.execute(ddl).map_err(|error| {
+            Error::DatabaseTapeError(format!("failed to execute DDL `{ddl}`: {error}"))
+        })
+    }
+
+    /// Executes the DDL, or skips it if core refuses to compile it. Core refuses an ALTER
+    /// COLUMN of a PRIMARY KEY, UNIQUE or indexed (in MVCC) column at compile time, before
+    /// it changes the database.
+    fn execute_ddl_if_it_compiles(&self, ddl: &str) -> Result<()> {
+        let mut statement = match self.conn.prepare(ddl) {
+            Ok(statement) => statement,
+            Err(
+                error @ (turso_core::LimboError::ParseError(_)
+                | turso_core::LimboError::LexerError(_)),
+            ) => {
+                tracing::warn!("skip DDL `{ddl}` that core refuses: {error}");
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(Error::DatabaseTapeError(format!(
+                    "failed to prepare DDL `{ddl}`: {error}"
+                )))
+            }
+        };
+        statement.run_ignore_rows().map_err(|error| {
             Error::DatabaseTapeError(format!("failed to execute DDL `{ddl}`: {error}"))
         })
     }
