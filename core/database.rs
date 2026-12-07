@@ -410,6 +410,11 @@ fn new_header_read_completion(buf: Arc<Buffer>) -> Completion {
 pub enum OpenDbAsyncPhase {
     #[default]
     Init,
+    /// Reads the header of an existing database that is opened without a key
+    /// while the encryption feature is on. The header of an encrypted
+    /// database stops the open here: the database is locked, and the other
+    /// phases run when a key unlocks it.
+    CheckingEncryption,
     /// Drives `Database::header_validation` (header validation + WAL recovery)
     /// as a sub state machine so WAL recovery on open does not block.
     ValidatingHeader,
@@ -517,6 +522,8 @@ impl Default for HeaderAuthenticationState {
 
 pub(crate) struct AuthenticatedHeader {
     database: Arc<SharedPagerState>,
+    /// The database encryption that the header was authenticated for.
+    cipher: CipherMode,
     page_size: PageSize,
     reserved_space: Option<u8>,
     io_ctx: IOContext,
@@ -532,6 +539,7 @@ impl AuthenticatedHeader {
                 "authenticated header belongs to another database".into(),
             ));
         }
+        database.check_authenticated_cipher(self.cipher)?;
         Ok((self.page_size, self.reserved_space, self.io_ctx))
     }
 }
@@ -663,6 +671,8 @@ pub struct ConnectAsyncState {
     /// The in-flight `sqlite_stat1` scan.
     refresh: RefreshAnalyzeStatsState,
     opts: Option<ConnectOpts>,
+    /// The unlock of a locked database by a connection with a key.
+    unlock: UnlockState,
     init: InitState,
     database: Option<Arc<Database>>,
 }
@@ -686,13 +696,18 @@ pub struct OpenDbAsyncState {
     pager: Option<Arc<Pager>>,
     encryption_key: Option<EncryptionKey>,
     make_from_btree_state: schema::MakeFromBtreeState,
-    /// Schema lock held during LoadingSchema phase to ensure atomicity across IO yields
-    schema_guard: Option<sync::ArcMutexGuard<Arc<Schema>>>,
+    /// The schema that the ReadingHeader and LoadingSchema phases load.
+    loading_schema: Option<LoadingSchema>,
+    /// An open with a key that found a locked database in the registry, and
+    /// unlocks it before it returns it.
+    registry_unlock: Option<RegistryUnlock>,
     /// Registry key for insertion (computed once at start)
     pub(crate) registry_key: Option<DatabaseKey>,
     /// The database being built, held across the ValidatingHeader phase yields
     /// before it is wrapped in an `Arc`.
     building_db: Option<Database>,
+    /// The header read of `CheckingEncryption`, held across its yield.
+    encryption_header: DbHeaderReadState,
     requested_page_size: Option<PageSize>,
     /// Sub state machine for `header_validation`, driven in ValidatingHeader.
     header_validation_state: HeaderValidationState,
@@ -725,9 +740,11 @@ impl OpenDbAsyncState {
             conn: None,
             encryption_key: None,
             make_from_btree_state: schema::MakeFromBtreeState::new(),
-            schema_guard: None,
+            loading_schema: None,
+            registry_unlock: None,
             registry_key: None,
             building_db: None,
+            encryption_header: DbHeaderReadState::default(),
             requested_page_size: None,
             header_validation_state: HeaderValidationState::default(),
             mvcc_bootstrap_conn: None,
@@ -752,7 +769,8 @@ impl Drop for OpenDbAsyncState {
 
 impl OpenDbAsyncState {
     fn clear_open_resources(&mut self) {
-        self.schema_guard = None;
+        self.loading_schema = None;
+        self.registry_unlock = None;
         self.make_from_btree_state = schema::MakeFromBtreeState::new();
         self.mvcc_convert_stmt = None;
         self.mvcc_bootstrap_state = mvcc::database::BootstrapState::default();
@@ -762,11 +780,159 @@ impl OpenDbAsyncState {
         self.pager = None;
         self.db = None;
         self.building_db = None;
+        self.encryption_header = DbHeaderReadState::default();
+        self.encryption_key = None;
         if let HeaderValidationState::Start { init, .. } = &mut self.header_validation_state {
             init.cancel();
         }
         self.header_validation_state = HeaderValidationState::default();
     }
+
+    /// The state of the open steps that unlock `db`, a database that an open
+    /// without a key left locked. `key` decrypted page 1 of `db`.
+    fn for_unlock(db: Arc<Database>, key: EncryptionKey) -> Self {
+        let mut state = Self::new();
+        state.phase = OpenDbAsyncPhase::ValidatingHeader;
+        state.db = Some(db);
+        state.encryption_key = Some(key);
+        state
+    }
+}
+
+/// The schema that the open steps load, from the ReadingHeader phase to the
+/// end of the LoadingSchema phase.
+enum LoadingSchema {
+    /// An open holds the schema lock across I/O, so that the schema version
+    /// and `make_from_btree` are atomic.
+    Locked(sync::ArcMutexGuard<Arc<Schema>>),
+    /// Other connections of the database exist while an unlock runs, so it
+    /// does not hold the schema lock across I/O: it loads a copy and
+    /// installs it at the end of the LoadingSchema phase.
+    Copied(Arc<Schema>),
+}
+
+impl LoadingSchema {
+    fn make_mut(&mut self) -> Result<&mut Schema> {
+        let schema: &mut Arc<Schema> = match self {
+            Self::Locked(guard) => guard,
+            Self::Copied(schema) => schema,
+        };
+        Ok(Schema::try_make_mut(schema)?)
+    }
+}
+
+/// An open with a key that found a locked database in the registry.
+struct RegistryUnlock {
+    db: Arc<Database>,
+    key: EncryptionKey,
+    unlock: UnlockState,
+}
+
+/// Resumable state of [`Database::unlock_nonblock`].
+#[derive(Default)]
+pub(crate) struct UnlockState {
+    step: UnlockStep,
+}
+
+/// What [`Database::unlock_nonblock`] does while another caller runs the
+/// open steps of the database.
+#[derive(Clone, Copy)]
+pub(crate) enum OtherUnlock {
+    /// Waits until the other caller ends, as an open waits for another open
+    /// of the same path. Opens and connects use it.
+    Wait,
+    /// Returns `LimboError::Busy`, as a statement does when another
+    /// connection holds a lock. The other caller can be a statement that the
+    /// host keeps and does not step, and a statement that waits for it never
+    /// ends.
+    Busy,
+}
+
+#[derive(Default)]
+enum UnlockStep {
+    /// Checks that the database is locked and that the key fits the cipher.
+    #[default]
+    Start,
+    /// Checks the key against page 1, before anything changes.
+    VerifyKey(HeaderAuthenticationState),
+    /// Takes the right to run the open steps that the locked open did not
+    /// run. While another caller runs them, it waits or returns busy (see
+    /// [OtherUnlock]).
+    Claim,
+    /// Runs those steps. `open` comes before `claim`, so that a drop
+    /// releases the connections and the pager of the steps before the claim
+    /// undoes what they changed.
+    RunOpenSteps {
+        open: Box<OpenDbAsyncState>,
+        claim: UnlockClaim,
+    },
+}
+
+/// The right of one caller to run the open steps of a locked database.
+/// Dropping it before [`UnlockClaim::finish`] undoes what the steps changed
+/// in memory and makes the database locked again, so that a retry can run
+/// them. Changes on disk stay: the steps make only the changes that an open
+/// with the key makes, after the key decrypted page 1.
+struct UnlockClaim {
+    db: Arc<Database>,
+    /// The schema of the database before the steps ran.
+    schema: Arc<Schema>,
+    finished: bool,
+}
+
+impl UnlockClaim {
+    /// Marks the database open. The claim then undoes nothing when it drops.
+    fn finish(&mut self) {
+        let mut lock = self.db.open_lock.lock();
+        turso_assert!(
+            matches!(*lock, OpenLock::Unlocking { .. }),
+            "only the claim of an unlock opens a locked database"
+        );
+        *lock = OpenLock::Open;
+        self.finished = true;
+    }
+}
+
+impl Drop for UnlockClaim {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        // The pagers of the steps are gone, so no pager uses the WAL state
+        // or the MVCC store that the steps installed.
+        self.db.mv_store.store(None);
+        self.db.install_shared_wal(WalFileShared::new_noop());
+        self.db.forced_read_only.store(false, Ordering::Release);
+        self.db.replace_schema(self.schema.clone());
+        let mut lock = self.db.open_lock.lock();
+        let OpenLock::Unlocking { page_size } = *lock else {
+            unreachable!("an unlock claim is released one time");
+        };
+        *lock = OpenLock::Locked { page_size };
+    }
+}
+
+/// The result of [`Database::claim_unlock`].
+enum UnlockClaimResult {
+    /// The database is open: no step is left.
+    Open,
+    /// Another caller runs the steps now.
+    Busy,
+    Claimed(UnlockClaim),
+}
+
+/// How far the open of a database went. An open without a key stops after
+/// it reads the header of an encrypted database: no key can check that
+/// header yet. The open runs its other steps when a key unlocks the database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenLock {
+    /// The open ran all its steps.
+    Open,
+    /// The open stopped at the header of an encrypted database.
+    /// `page_size` comes from that header, which is not authenticated.
+    Locked { page_size: PageSize },
+    /// A connection runs the steps that the open did not run.
+    Unlocking { page_size: PageSize },
 }
 
 /// Per-path entry in the database registry.
@@ -854,7 +1020,14 @@ pub struct Database<
     pub(crate) shared_wal: Arc<RwLock<WalFileShared>>,
     #[cfg(host_shared_wal)]
     shared_wal_coordination: OnceLock<Arc<MappedSharedWalCoordination>>,
-    pub(crate) open_flags: OpenFlags,
+    /// The flags that the caller gave to the open. Read the flags of the
+    /// database with [Database::open_flags], which adds `forced_read_only`.
+    open_flags: OpenFlags,
+    /// True when the open found a database that uses autovacuum while the
+    /// autovacuum feature is off. Such a database is opened read-only. An
+    /// atomic, so that the open steps can run on a database that other
+    /// threads can already use.
+    forced_read_only: AtomicBool,
     // Use parking lot RwLock here and not `crate::sync::RwLock` because it relies on `data_ptr` and that is experimental
     // in std.
     pub builtin_syms: parking_lot::RwLock<SymbolTable>,
@@ -864,6 +1037,9 @@ pub struct Database<
     /// shared per database.
     dialect: Arc<dyn Dialect>,
     pub(crate) opts: DatabaseOpts,
+    /// The number of open connections that are not locked. The close of the
+    /// last one checkpoints the WAL. A locked connection cannot checkpoint,
+    /// so it does not count until it gets its key.
     pub(crate) n_connections: AtomicUsize,
     /// Process-unique id minted at construction. Unlike the `Arc`'s heap
     /// address, this can never repeat within a process, so detach/reattach
@@ -871,6 +1047,10 @@ pub struct Database<
     pub(crate) incarnation: u64,
 
     pager_state: Arc<SharedPagerState>,
+    /// How far the open went. An open without the key of an encrypted
+    /// database stops early, and the database is locked: its connections
+    /// read and write nothing before a key unlocks it.
+    open_lock: Mutex<OpenLock>,
     /// Key of this database's entry in `DATABASE_MANAGER`, set once the
     /// database is registered. `Drop` uses it to remove the entry.
     registry_key: OnceLock<DatabaseKey>,
@@ -887,7 +1067,7 @@ impl fmt::Debug for Database {
         let mut debug_struct = f.debug_struct("Database");
         debug_struct
             .field("path", &self.path)
-            .field("open_flags", &self.open_flags);
+            .field("open_flags", &self.open_flags());
 
         // Database state information
         let db_state_value = if self.initialized() {
@@ -1034,6 +1214,7 @@ impl Database {
             dialect,
             io: io.clone(),
             open_flags: flags,
+            forced_read_only: AtomicBool::new(false),
             opts,
             buffer_pool: BufferPool::begin_init(io, arena_size),
             n_connections: AtomicUsize::new(0),
@@ -1055,6 +1236,7 @@ impl Database {
                 encryption_cipher_mode.unwrap_or(CipherMode::None),
                 encryption.as_ref().map(|(_, key)| key),
             )?),
+            open_lock: Mutex::new(OpenLock::Open),
             registry_key: OnceLock::new(),
 
             page_codec_id: options.page_codec.as_deref().map(PageCodec::codec_id),
@@ -1288,13 +1470,7 @@ impl Database {
     /// Returns the cached Database if found, with encryption validation.
     /// This avoids opening a file (and acquiring a file lock) when the
     /// database is already open in this process.
-    fn lookup_in_registry(
-        path: &str,
-        encryption_opts: &Option<EncryptionOpts>,
-        dialect: &dyn Dialect,
-        page_codec: Option<&dyn PageCodec>,
-        requested_page_size: Option<PageSize>,
-    ) -> Result<Option<Arc<Database>>> {
+    fn lookup_in_registry(path: &str, options: &OpenOptions) -> Result<Option<Arc<Database>>> {
         if is_memory_like(path) {
             return Ok(None);
         }
@@ -1313,18 +1489,30 @@ impl Database {
         };
         drop(registry);
 
-        db.validate_encryption_options(encryption_opts.as_ref())?;
-        db.validate_page_codec(page_codec)?;
+        let unlock_key = db.validate_encryption_options(options)?;
+        db.validate_page_codec(options.page_codec.as_deref())?;
 
-        Self::check_registry_dialect(&db, dialect)?;
-        db.validate_requested_page_size(requested_page_size)?;
+        Self::check_registry_dialect(&db, options.dialect.as_ref())?;
+        if let Some(key) = unlock_key {
+            let mut unlock = UnlockState::default();
+            db.io
+                .block(|| db.unlock_nonblock(&mut unlock, &key, OtherUnlock::Wait))?;
+        }
+        db.validate_requested_page_size(options.page_size)?;
 
         Ok(Some(db))
     }
 
-    fn validate_encryption_options(&self, options: Option<&EncryptionOpts>) -> Result<()> {
-        match options {
-            Some(options) => {
+    /// Checks the encryption options of an open that found this database in
+    /// the registry. Only an open that turns on the encryption feature gets an
+    /// encrypted database without a key, and its connections are locked until
+    /// they give the key.
+    ///
+    /// Returns the key of the options when the database is locked: the open
+    /// must unlock the database with it (see [`Database::unlock_nonblock`]).
+    fn validate_encryption_options(&self, options: &OpenOptions) -> Result<Option<EncryptionKey>> {
+        match options.encryption.as_ref() {
+            Some(encryption) => {
                 if self.page_codec_id.is_some() {
                     return Err(LimboError::InvalidArgument(
                         "built-in encryption cannot be combined with an external page codec"
@@ -1345,22 +1533,27 @@ impl Database {
                         "encryption is an opt in feature".to_string(),
                     ));
                 }
-                let cipher = CipherMode::try_from(options.cipher.as_str())?;
-                let key = EncryptionKey::from_hex_string(&options.hexkey)?;
+                let cipher = CipherMode::try_from(encryption.cipher.as_str())?;
+                let key = EncryptionKey::from_hex_string(&encryption.hexkey)?;
                 if current != cipher {
                     return Err(LimboError::InvalidArgument(
                         "encryption cipher does not match the database".into(),
                     ));
                 }
+                if self.is_locked() {
+                    return Ok(Some(key));
+                }
                 self.pager_state.verify_encryption_key(&key)?;
-                Ok(())
+                Ok(None)
             }
-            None if self.pager_state.encryption_cipher() != CipherMode::None => {
+            None if self.pager_state.encryption_cipher() != CipherMode::None
+                && !options.db_opts.enable_encryption =>
+            {
                 Err(LimboError::InvalidArgument(
                     "encrypted database requires an encryption key".to_string(),
                 ))
             }
-            None => Ok(()),
+            None => Ok(None),
         }
     }
 
@@ -1421,13 +1614,7 @@ impl Database {
         // Check the registry before opening the file to avoid acquiring a file
         // lock that would conflict with an already-open Database in this process.
         if use_registry {
-            if let Some(db) = Self::lookup_in_registry(
-                path,
-                &options.encryption,
-                options.dialect.as_ref(),
-                options.page_codec.as_deref(),
-                options.page_size,
-            )? {
+            if let Some(db) = Self::lookup_in_registry(path, options)? {
                 if options.durable_storage.is_some() && db.durable_storage.is_none() {
                     return Err(LimboError::InvalidArgument(
                         "database already open without custom durable storage; \
@@ -1568,6 +1755,10 @@ impl Database {
         #[cfg(not(feature = "fs"))]
         let flags = options.flags;
 
+        if state.registry_unlock.is_some() {
+            return Self::continue_registry_unlock(state, &io, options);
+        }
+
         // turso-sync-engine creates 2 databases with different names in the same IO if MemoryIO is used
         // in this case we need to bypass registry (as this is MemoryIO DB) but also preserve original distinction in names (e.g. :memory:-draft and :memory:-synced)
         // so, we bypass registry for all in memory dbs (i.e. db paths which starts with ":memory:")
@@ -1585,9 +1776,17 @@ impl Database {
                             drop(registry);
                             tracing::debug!("took database {path:?} from the registry");
 
-                            db.validate_encryption_options(options.encryption.as_ref())?;
+                            let unlock_key = db.validate_encryption_options(options)?;
                             db.validate_page_codec(options.page_codec.as_deref())?;
                             Self::check_registry_dialect(&db, options.dialect.as_ref())?;
+                            if let Some(key) = unlock_key {
+                                state.registry_unlock = Some(RegistryUnlock {
+                                    db,
+                                    key,
+                                    unlock: UnlockState::default(),
+                                });
+                                return Self::continue_registry_unlock(state, &io, options);
+                            }
                             db.validate_requested_page_size(options.page_size)?;
                             return Ok(IOResult::Done(db));
                         }
@@ -1638,6 +1837,48 @@ impl Database {
             Ok(IOResult::IO(_)) => {}
         }
         result
+    }
+
+    /// Drives the unlock of a locked database that a keyed open found in the
+    /// registry, and returns the database when it is open.
+    ///
+    /// The I/O of the unlock goes through the IO of the database, which the
+    /// open that registered it gave. When `io`, the IO of this open, is
+    /// another object, the caller waits on `io` and does not run that I/O.
+    /// So the unlock then waits on the IO of the database here, as
+    /// `lookup_in_registry` does.
+    fn continue_registry_unlock(
+        state: &mut OpenDbAsyncState,
+        io: &Arc<dyn IO>,
+        options: &OpenOptions,
+    ) -> IOResultOr<Arc<Database>> {
+        let RegistryUnlock { db, key, unlock } = state
+            .registry_unlock
+            .as_mut()
+            .expect("an unlock is in progress");
+        let result = if Arc::ptr_eq(io, &db.io) {
+            db.unlock_nonblock(unlock, key, OtherUnlock::Wait)
+        } else {
+            db.io
+                .block(|| db.unlock_nonblock(unlock, key, OtherUnlock::Wait))
+                .map(IOResult::Done)
+                .map_err(Box::new)
+        };
+        match result {
+            Ok(IOResult::IO(completion)) => Ok(IOResult::IO(completion)),
+            Ok(IOResult::Done(())) => {
+                let unlock = state
+                    .registry_unlock
+                    .take()
+                    .expect("an unlock is in progress");
+                unlock.db.validate_requested_page_size(options.page_size)?;
+                Ok(IOResult::Done(unlock.db))
+            }
+            Err(err) => {
+                state.registry_unlock = None;
+                Err(err)
+            }
+        }
     }
 
     /// Synchronous [`Database::do_open_async`] that drives the IO loop.
@@ -1737,31 +1978,85 @@ impl Database {
                     // machine in the ValidatingHeader phase so it can yield
                     // through IO instead of blocking. Stash the owned db and
                     // the parsed key for that phase.
+                    // Without a key, an existing database can be encrypted. Read
+                    // its header before any step that needs the key.
+                    let may_be_locked = encryption_key.is_none()
+                        && options.page_codec.is_none()
+                        && options.db_opts.enable_encryption
+                        && db.initialized();
                     state.building_db = Some(db);
                     state.encryption_key = encryption_key;
                     state.header_validation_state = HeaderValidationState::default();
-                    state.phase = OpenDbAsyncPhase::ValidatingHeader;
+                    state.phase = if may_be_locked {
+                        state.encryption_header = DbHeaderReadState::default();
+                        OpenDbAsyncPhase::CheckingEncryption
+                    } else {
+                        OpenDbAsyncPhase::ValidatingHeader
+                    };
+                }
+
+                OpenDbAsyncPhase::CheckingEncryption => {
+                    let db = state
+                        .building_db
+                        .as_ref()
+                        .expect("building_db must be set in Init phase");
+                    let header = return_if_io!(db.read_db_header_buf(&mut state.encryption_header));
+                    if !db.lock_if_encrypted(&header)? {
+                        state.phase = OpenDbAsyncPhase::ValidatingHeader;
+                        continue;
+                    }
+                    let db = state
+                        .building_db
+                        .take()
+                        .expect("building_db must be set in Init phase");
+                    db.validate_requested_page_size(state.requested_page_size)?;
+                    state.phase = OpenDbAsyncPhase::Done;
+                    state.clear_open_resources();
+                    return Ok(IOResult::Done(Arc::new(db)));
+                }
+
+                _ => return Self::run_open_steps(state, options.page_codec.as_ref()),
+            }
+        }
+    }
+
+    /// Runs the open from `ValidatingHeader` to the end. An open runs it on
+    /// the database that it builds. An unlock runs it on a database that an
+    /// open without a key left locked (see [`OpenDbAsyncState::for_unlock`]).
+    fn run_open_steps(
+        state: &mut OpenDbAsyncState,
+        page_codec: Option<&Arc<dyn PageCodec>>,
+    ) -> IOResultOr<Arc<Database>> {
+        loop {
+            tracing::debug!("run_open_steps: state.phase={:?}", state.phase);
+            match &state.phase {
+                OpenDbAsyncPhase::Init | OpenDbAsyncPhase::CheckingEncryption => {
+                    unreachable!("the open steps start at ValidatingHeader")
                 }
 
                 OpenDbAsyncPhase::ValidatingHeader => {
-                    let db = state
-                        .building_db
-                        .as_mut()
-                        .expect("building_db must be set in Init phase");
+                    // An unlock validates the locked database, which is in an
+                    // `Arc` already.
+                    let db: &Database = match (&state.building_db, &state.db) {
+                        (Some(db), _) => db,
+                        (None, Some(db)) => db,
+                        (None, None) => unreachable!("an open has a database to validate"),
+                    };
                     let mut hv_state = std::mem::take(&mut state.header_validation_state);
                     let result = db.header_validation(
                         &mut hv_state,
                         state.encryption_key.as_ref(),
-                        options.page_codec.as_ref(),
+                        page_codec,
                     );
                     state.header_validation_state = hv_state;
                     let pager = return_if_io!(result);
                     db.validate_requested_page_size(state.requested_page_size)?;
 
-                    let db = state
-                        .building_db
-                        .take()
-                        .expect("building_db must be set in Init phase");
+                    let unlocking = state.building_db.is_none();
+                    let db = match state.building_db.take() {
+                        Some(db) => Arc::new(db),
+                        None => state.db.take().expect("an unlock runs on a database"),
+                    };
 
                     #[cfg(debug_assertions)]
                     {
@@ -1773,15 +2068,13 @@ impl Database {
                             "Either WAL or MVStore must be enabled"
                         );
                     }
-                    // Wrap db in Arc before connecting
-                    let db = Arc::new(db);
 
                     // Check: https://github.com/tursodatabase/turso/pull/1761#discussion_r2154013123
                     let conn = db._connect(
                         ConnectOpts {
                             role: SessionRole::Superuser,
                             encryption_key: state.encryption_key.clone(),
-                            page_codec: options.page_codec.clone(),
+                            page_codec: page_codec.cloned(),
                         },
                         ConnectionContext::default(),
                         false,
@@ -1789,14 +2082,17 @@ impl Database {
                         StatsRefresh::Blocking,
                     )?;
 
-                    // Acquire schema lock and hold it through ReadingHeader and LoadingSchema phases
-                    // to ensure schema_version and make_from_btree are atomic
-                    let guard = db.schema.lock_arc();
+                    state.loading_schema = Some(if unlocking {
+                        LoadingSchema::Copied(db.schema.lock().clone())
+                    } else {
+                        // Acquire schema lock and hold it through ReadingHeader and LoadingSchema phases
+                        // to ensure schema_version and make_from_btree are atomic
+                        LoadingSchema::Locked(db.schema.lock_arc())
+                    });
 
                     state.db = Some(db);
                     state.pager = Some(pager);
                     state.conn = Some(conn);
-                    state.schema_guard = Some(guard);
 
                     state.phase = OpenDbAsyncPhase::ReadingHeader;
                 }
@@ -1808,17 +2104,17 @@ impl Database {
                         .expect("pager must be initialized in Init phase");
                     let header_schema_cookie =
                         return_if_io!(pager.with_header(|header| header.schema_cookie.get()));
-                    let guard = state
-                        .schema_guard
-                        .as_mut()
-                        .expect("schema_guard must be acquired in Init phase");
                     // We logically exclusively own schema via the Opening sentinel in the
                     // registry which prevents concurrent opens of the same path.
                     // At this point we already created a connection which cloned the schema
                     // internally, so we can't use get_mut here.
                     //
                     // it's not ideal but correctness is OK - before prepare connection call maybe_update_schema and in case of divergence update schema ref from the db + we always check connection cookie in the VDBE program itself
-                    let schema = Schema::try_make_mut(guard)?;
+                    let schema = state
+                        .loading_schema
+                        .as_mut()
+                        .expect("the schema to load must be set in Init phase")
+                        .make_mut()?;
                     schema.schema_version = header_schema_cookie;
 
                     state.phase = OpenDbAsyncPhase::LoadingSchema;
@@ -1835,16 +2131,16 @@ impl Database {
                         .expect("conn must be initialized in Init phase");
                     let syms = conn.syms.read();
 
-                    let guard = state
-                        .schema_guard
-                        .as_mut()
-                        .expect("schema_guard must be acquired in Init phase");
                     // while we logically exclusively own schema as we hold DATABASE_MANAGER lock in the top level `open_async` function
                     // at the moment we already created connection which cloned the schema internally
                     // so, we can't use get_mut here for now
                     //
                     // it's not ideal but correctness is OK - before prepare connection call maybe_update_schema and in case of divergence update schema ref from the db + we always check connection cookie in the VDBE program itself
-                    let schema = Schema::try_make_mut(guard)?;
+                    let schema = state
+                        .loading_schema
+                        .as_mut()
+                        .expect("the schema to load must be set in Init phase")
+                        .make_mut()?;
 
                     let dialect = conn.dialect();
                     let result = schema.make_from_btree(
@@ -1858,8 +2154,16 @@ impl Database {
                     match result {
                         Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
                         Ok(IOResult::Done(())) => {
-                            // Release the schema lock
-                            state.schema_guard = None;
+                            // Release the schema lock, or install the schema
+                            // that an unlock loaded.
+                            if let Some(LoadingSchema::Copied(schema)) = state.loading_schema.take()
+                            {
+                                state
+                                    .db
+                                    .as_ref()
+                                    .expect("db must be initialized in Init phase")
+                                    .replace_schema(schema);
+                            }
                         }
                         Err(e) => return Err(e),
                     }
@@ -1888,7 +2192,7 @@ impl Database {
                     if state.mvcc_convert_stmt.is_some()
                         || (db.opts.enable_mvcc
                             && db.get_mv_store().is_none()
-                            && !db.open_flags.contains(OpenFlags::ReadOnly))
+                            && !db.open_flags().contains(OpenFlags::ReadOnly))
                     {
                         if state.mvcc_convert_stmt.is_none() {
                             let conn = state
@@ -1910,7 +2214,7 @@ impl Database {
                                 ConnectOpts {
                                     role: SessionRole::Superuser,
                                     encryption_key: state.encryption_key.clone(),
-                                    page_codec: options.page_codec.clone(),
+                                    page_codec: page_codec.cloned(),
                                 },
                                 ConnectionContext::default(),
                                 true,
@@ -1952,12 +2256,16 @@ impl Database {
                     db.replace_schema(loader.into_schema());
 
                     state.phase = OpenDbAsyncPhase::Done;
-                    return Ok(IOResult::Done(
-                        state
-                            .db
-                            .take()
-                            .expect("db must be initialized in Init phase"),
-                    ));
+                    let db = state
+                        .db
+                        .take()
+                        .expect("db must be initialized in Init phase");
+                    // A caller can keep the state after the open, as the SDK
+                    // kit does. Release the connection, pager and key of the
+                    // open now, like a blocking open that drops its state, so
+                    // the caller does not keep a hidden connection open.
+                    state.clear_open_resources();
+                    return Ok(IOResult::Done(db));
                 }
 
                 OpenDbAsyncPhase::Done => {
@@ -1967,11 +2275,192 @@ impl Database {
         }
     }
 
+    /// Makes an open without a key stop at the header of an encrypted
+    /// database: records the cipher of the header, makes the database
+    /// locked, and returns true. Returns false for any other header, which
+    /// the next steps of the open judge.
+    ///
+    /// No key authenticated the header yet, so the database keeps nothing
+    /// that depends on it except the cipher and the page size, which a key
+    /// checks when it decrypts page 1.
+    fn lock_if_encrypted(&self, header: &DbHeaderRead) -> Result<bool> {
+        let Some(cipher) = crate::storage::encryption::cipher_of_turso_header(header.bytes())
+        else {
+            return Ok(false);
+        };
+        let cipher = cipher?;
+        let (reserved_space, page_size) = Self::plain_header_page_info(header, true)?;
+        if reserved_space as usize != cipher.metadata_size()
+            || !page_size.has_valid_reserved_space(reserved_space)
+        {
+            return Err(LimboError::NotADB);
+        }
+        // The open of another process can start between this open and the
+        // unlock, which would join the multiprocess WAL only then.
+        if self.opts.enable_multiprocess_wal {
+            return Err(LimboError::InvalidArgument(
+                "an encrypted database with experimental multiprocess WAL must be opened with its encryption key".into(),
+            ));
+        }
+        // A custom DurableStorage encrypts the MVCC log with its own key.
+        if self.durable_storage.is_some() {
+            return Err(LimboError::InvalidArgument(
+                "an encrypted database with a custom DurableStorage must be opened with its encryption key".into(),
+            ));
+        }
+        self.pager_state.set_locked_cipher(cipher);
+        *self.open_lock.lock() = OpenLock::Locked { page_size };
+        Ok(true)
+    }
+
+    /// Returns true while the database waits for a key, because it was
+    /// opened without the key of its encryption. Its connections read and
+    /// write nothing in that state.
+    pub fn is_locked(&self) -> bool {
+        !matches!(*self.open_lock.lock(), OpenLock::Open)
+    }
+
+    /// The page size in the header of a locked database. No key
+    /// authenticated it yet. `None` when the database is not locked.
+    pub(crate) fn locked_page_size(&self) -> Option<PageSize> {
+        match *self.open_lock.lock() {
+            OpenLock::Open => None,
+            OpenLock::Locked { page_size } | OpenLock::Unlocking { page_size } => Some(page_size),
+        }
+    }
+
+    /// Unlocks a database that an open without a key left locked, with
+    /// `key`. Returns when the database is open. When it is not locked, it
+    /// only checks the key against the sample of the database, if the
+    /// database has one. A wrong key returns the error of a keyed open with
+    /// that key, and nothing changes.
+    ///
+    /// The key is checked first: against the sample of a key that page 1
+    /// verified before, or against page 1. Then one caller runs the open
+    /// steps that the locked open did not run: the header checks, WAL
+    /// recovery, the MVCC store and its log, the schema, and the load steps of
+    /// the dialect. While it runs them, another caller waits or gets
+    /// `LimboError::Busy`, as `other` says. If a step fails, the database is
+    /// locked again, and a later call can retry.
+    pub(crate) fn unlock_nonblock(
+        self: &Arc<Self>,
+        st: &mut UnlockState,
+        key: &EncryptionKey,
+        other: OtherUnlock,
+    ) -> IOResultOr<()> {
+        let result = self.unlock_step(st, key, other);
+        if result.is_err() {
+            // This drops a claim, which undoes the steps that ran.
+            *st = UnlockState::default();
+        }
+        result
+    }
+
+    fn unlock_step(
+        self: &Arc<Self>,
+        st: &mut UnlockState,
+        key: &EncryptionKey,
+        other: OtherUnlock,
+    ) -> IOResultOr<()> {
+        loop {
+            match &mut st.step {
+                UnlockStep::Start => {
+                    if !self.is_locked() {
+                        // Another caller can unlock the database after this
+                        // caller found it locked, for example a keyed open
+                        // that found it in the registry and returns the
+                        // database without a connection. That unlock left a
+                        // sample, so the key is checked here without I/O. A
+                        // database without a sample was never locked: a
+                        // connection checks its key against page 1.
+                        if self.pager_state.has_verifier() {
+                            self.pager_state.verify_encryption_key(key)?;
+                        }
+                        return Ok(IOResult::Done(()));
+                    }
+                    self.encryption_cipher().check_key_size(key)?;
+                    st.step = UnlockStep::VerifyKey(HeaderAuthenticationState::default());
+                }
+                UnlockStep::VerifyKey(header_st) => {
+                    if self.pager_state.has_verifier() {
+                        self.pager_state.verify_encryption_key(key)?;
+                    } else {
+                        // A key that decrypts page 1 leaves a sample, so later
+                        // keys are checked without I/O.
+                        return_if_io!(self.read_authenticated_header(
+                            header_st,
+                            Some(key),
+                            None,
+                            true
+                        ));
+                    }
+                    st.step = UnlockStep::Claim;
+                }
+                UnlockStep::Claim => match self.claim_unlock() {
+                    UnlockClaimResult::Open => {
+                        st.step = UnlockStep::Start;
+                        return Ok(IOResult::Done(()));
+                    }
+                    UnlockClaimResult::Busy => match other {
+                        // Another caller runs the steps; retry when it ends.
+                        OtherUnlock::Wait => {
+                            io_yield_one!(Completion::new_yield());
+                        }
+                        OtherUnlock::Busy => return Err(LimboError::Busy.into()),
+                    },
+                    UnlockClaimResult::Claimed(claim) => {
+                        st.step = UnlockStep::RunOpenSteps {
+                            open: Box::new(OpenDbAsyncState::for_unlock(self.clone(), key.clone())),
+                            claim,
+                        };
+                    }
+                },
+                UnlockStep::RunOpenSteps { open, claim } => {
+                    return_if_io!(Self::run_open_steps(open, None));
+                    claim.finish();
+                    st.step = UnlockStep::Start;
+                    return Ok(IOResult::Done(()));
+                }
+            }
+        }
+    }
+
+    /// Takes the right to run the open steps of a locked database. The
+    /// lock is held only to change the state, never across I/O.
+    fn claim_unlock(self: &Arc<Self>) -> UnlockClaimResult {
+        #[cfg(all(test, shuttle))]
+        crate::sync::encryption_schedule_point(true);
+        let found = {
+            let mut lock = self.open_lock.lock();
+            let found = *lock;
+            if let OpenLock::Locked { page_size } = found {
+                *lock = OpenLock::Unlocking { page_size };
+            }
+            found
+        };
+        #[cfg(all(test, shuttle))]
+        {
+            crate::thread::yield_now();
+            crate::sync::encryption_schedule_point(false);
+        }
+        match found {
+            OpenLock::Open => UnlockClaimResult::Open,
+            OpenLock::Unlocking { .. } => UnlockClaimResult::Busy,
+            OpenLock::Locked { .. } => UnlockClaimResult::Claimed(UnlockClaim {
+                db: self.clone(),
+                schema: self.schema.lock().clone(),
+                finished: false,
+            }),
+        }
+    }
+
     fn validate_requested_page_size(&self, requested: Option<PageSize>) -> Result<()> {
         if let Some(requested) = requested {
+            // A locked database has only the page size of its header.
             let actual = self
                 .pager_state
                 .page_size()
+                .or_else(|| self.locked_page_size())
                 .expect("opened database page size must be initialized");
             if requested != actual {
                 return Err(LimboError::InvalidArgument(format!(
@@ -2138,7 +2627,7 @@ impl Database {
     /// make progress on runtimes (e.g. WASM) that cannot pump `io.step`
     /// synchronously.
     fn header_validation(
-        &mut self,
+        &self,
         st: &mut HeaderValidationState,
         encryption_key: Option<&EncryptionKey>,
         page_codec: Option<&Arc<dyn PageCodec>>,
@@ -2146,14 +2635,14 @@ impl Database {
         loop {
             match st {
                 HeaderValidationState::Start { init } => {
-                    // `_init` does not modify `open_flags` (the autovacuum
+                    // `_init` does not change the open flags (the autovacuum
                     // override happens later in `Validate`), so capturing
                     // `is_readonly` across the `_init` yields is stable.
                     let pager =
                         return_if_io!(self._init_nonblock(init, encryption_key, page_codec));
                     let log_exists =
                         journal_mode::logical_log_exists(std::path::Path::new(&self.path));
-                    let is_readonly = self.open_flags.contains(OpenFlags::ReadOnly);
+                    let is_readonly = self.open_flags().contains(OpenFlags::ReadOnly);
                     turso_assert!(pager.wal.is_none(), "Pager should have no WAL yet");
                     *st = HeaderValidationState::Validate {
                         pager: Box::new(pager),
@@ -2180,7 +2669,7 @@ impl Database {
                         tracing::warn!(
                             "Database has autovacuum enabled but --experimental-autovacuum flag is not set. Opening in readonly mode."
                         );
-                        self.open_flags |= OpenFlags::ReadOnly;
+                        self.forced_read_only.store(true, Ordering::Release);
                     }
 
                     let header: HeaderRefMut = return_if_io!(HeaderRefMut::from_pager(pager));
@@ -2409,7 +2898,7 @@ impl Database {
                                 *driver = Some(WalFileShared::open_shared_if_exists_begin(
                                     &self.io,
                                     &self.wal_path,
-                                    self.open_flags,
+                                    self.open_flags(),
                                 )?);
                             }
                             return_if_io!(driver.as_mut().expect("driver initialized above").poll())
@@ -2420,7 +2909,7 @@ impl Database {
                             // synchronously here, so the blocking shims are
                             // fine. (Driver field is unused on host.)
                             let _ = &driver;
-                            let flags = self.open_flags;
+                            let flags = self.open_flags();
                             let shared_authority = self.open_shared_wal_coordination_for_open()?;
                             if let Some(authority) = shared_authority.as_ref() {
                                 WalFileShared::open_shared_from_authority_if_exists(
@@ -2469,7 +2958,7 @@ impl Database {
                             self.wal_path,
                             self.path
                         );
-                        if self.open_flags.contains(OpenFlags::ReadOnly) {
+                        if self.open_flags().contains(OpenFlags::ReadOnly) {
                             // A read-only open must not delete files, so just
                             // detach the WAL. This is the same state a
                             // read-only open reaches when there is no WAL file
@@ -2492,7 +2981,7 @@ impl Database {
                         unreachable!("state is OpenWal");
                     };
 
-                    self.shared_wal = shared_wal;
+                    self.install_shared_wal(shared_wal);
                     let last_checksum_and_max_frame =
                         self.shared_wal.read().last_checksum_and_max_frame();
                     let wal =
@@ -2511,7 +3000,7 @@ impl Database {
                         let mv_store = journal_mode::open_mv_store(
                             self.io.clone(),
                             &canonical_path,
-                            self.open_flags,
+                            self.open_flags(),
                             self.durable_storage.clone(),
                             enc_ctx,
                             self.allocators.mv_store.clone(),
@@ -2524,6 +3013,19 @@ impl Database {
                 }
             }
         }
+    }
+
+    /// Makes the state in `shared_wal` the WAL state of the database. The
+    /// pagers keep the `Arc` of `self.shared_wal`, so the state moves into it.
+    /// The locks of `self.shared_wal` stay: the open steps run while no pager
+    /// holds them, and an external restore replaces the state below its
+    /// connections.
+    fn install_shared_wal(&self, shared_wal: Arc<RwLock<WalFileShared>>) {
+        // Completed recovery callbacks may retain the Arc; leave them an empty state.
+        let state = std::mem::replace(&mut *shared_wal.write(), WalFileShared::new_noop_state());
+        self.shared_wal
+            .write()
+            .replace_after_external_restore(state);
     }
 
     pub fn get_database_canonical_path(&self) -> String {
@@ -2563,7 +3065,7 @@ impl Database {
         }
         let encryption_context =
             self.validate_external_restore_encryption(encryption_key.as_ref())?;
-        let flags = self.open_flags;
+        let flags = self.open_flags();
         #[cfg(host_shared_wal)]
         let shared_authority = self.open_shared_wal_coordination_for_open()?;
         #[cfg(not(host_shared_wal))]
@@ -2598,7 +3100,7 @@ impl Database {
             let mv_store = journal_mode::open_mv_store(
                 self.io.clone(),
                 &self.path,
-                self.open_flags,
+                self.open_flags(),
                 self.durable_storage.clone(),
                 encryption_context.clone(),
                 self.allocators.mv_store.clone(),
@@ -2616,15 +3118,7 @@ impl Database {
         } else {
             None
         };
-        // Completed recovery callbacks may retain the Arc; leave them an empty state.
-        let restored = std::mem::replace(
-            &mut *new_shared_wal.write(),
-            WalFileShared::new_noop_state(),
-        );
-        self.shared_wal
-            .write()
-            .replace_after_external_restore(restored);
-        drop(new_shared_wal);
+        self.install_shared_wal(new_shared_wal);
         self.mv_store.store(new_mv_store.clone());
         if let Some(mv_store) = new_mv_store {
             let mvcc_bootstrap_conn = self._connect(
@@ -2707,6 +3201,11 @@ impl Database {
         &self,
         key: Option<&EncryptionKey>,
     ) -> Result<Option<EncryptionContext>> {
+        // No key checked the header of a locked database yet, and its WAL is
+        // not open: a restore would replace state that the open did not load.
+        if self.is_locked() {
+            return Err(LimboError::NotADB);
+        }
         let cipher = self.encryption_cipher();
         if cipher == CipherMode::None {
             if key.is_some() {
@@ -2830,6 +3329,31 @@ impl Database {
                         .opts
                         .as_ref()
                         .expect("initial connect options are set");
+                    if self.connects_locked(opts.encryption_key.as_ref(), opts.page_codec.as_ref())
+                    {
+                        // A locked connection reads nothing, so it has no
+                        // stats to load.
+                        let opts = state.opts.take().expect("initial connect options are set");
+                        let conn = self._connect(
+                            opts,
+                            ConnectionContext::default(),
+                            false,
+                            None,
+                            StatsRefresh::Deferred,
+                        )?;
+                        *state = ConnectAsyncState::default();
+                        return Ok(IOResult::Done(conn));
+                    }
+                    if let Some(key) = opts.encryption_key.as_ref().filter(|_| self.is_locked()) {
+                        // A connection with a key unlocks a database that an
+                        // open without a key left locked. `_init_nonblock`
+                        // checks the key of a database that is open.
+                        return_if_io!(self.unlock_nonblock(
+                            &mut state.unlock,
+                            key,
+                            OtherUnlock::Wait
+                        ));
+                    }
                     let pager = return_if_io!(self._init_nonblock(
                         &mut state.init,
                         opts.encryption_key.as_ref(),
@@ -2893,6 +3417,17 @@ impl Database {
         let pager = if let Some(pager) = pager {
             pager
         } else {
+            if self.connects_locked(encryption_key.as_ref(), page_codec.as_ref()) {
+                return self.connect_locked(&opts.role, context);
+            }
+            if let Some(key) = encryption_key.as_ref().filter(|_| self.is_locked()) {
+                // A connection with a key unlocks a database that an open
+                // without a key left locked. `_init` checks the key of a
+                // database that is open.
+                let mut unlock = UnlockState::default();
+                self.io
+                    .block(|| self.unlock_nonblock(&mut unlock, key, OtherUnlock::Wait))?;
+            }
             // Pass encryption key to _init so it can set up encryption context
             // before reading page 1. This is required for reopening encrypted databases.
             Arc::new(self._init(encryption_key.as_ref(), page_codec.clone())?)
@@ -2934,6 +3469,60 @@ impl Database {
                 "role \"{name}\" does not exist"
             ))),
         }
+    }
+
+    /// Returns true when a connection with `encryption_key` and `page_codec`
+    /// is locked: it has no key for this encrypted database.
+    fn connects_locked(
+        &self,
+        encryption_key: Option<&EncryptionKey>,
+        page_codec: Option<&Arc<dyn PageCodec>>,
+    ) -> bool {
+        encryption_key.is_none()
+            && page_codec.is_none()
+            && self.encryption_cipher() != CipherMode::None
+    }
+
+    /// Creates a connection without a key to this encrypted database. The
+    /// connection is locked: it refuses every statement except
+    /// `PRAGMA cipher` and `PRAGMA hexkey`, and its pager refuses all I/O.
+    /// It does not see the schema that another connection loaded.
+    fn connect_locked(
+        self: &Arc<Database>,
+        role: &SessionRole,
+        context: ConnectionContext,
+    ) -> Result<Arc<Connection>> {
+        // The roles are stored in the encrypted database.
+        if !matches!(role, SessionRole::Superuser) {
+            return Err(LimboError::InvalidArgument(
+                "a connection without the encryption key of the database cannot use a named role"
+                    .into(),
+            ));
+        }
+        let pager = Pager::new(
+            self.db_file.clone(),
+            None,
+            self.io.clone(),
+            PageCache::default(),
+            self.buffer_pool.clone(),
+            self.pager_state.clone(),
+        )?;
+        pager.enable_encryption(self.opts.enable_encryption);
+        turso_assert!(
+            !pager.is_authenticated(),
+            "a pager without a key cannot read an encrypted database"
+        );
+        let schema = Arc::new(self.new_schema()?);
+        self.build_connection(
+            RoleId::SUPERUSER,
+            false,
+            Arc::new(pager),
+            None,
+            storage::sqlite3_ondisk::CacheSize::DEFAULT,
+            context,
+            schema,
+            true,
+        )
     }
 
     /// Create a connection and run the blocking connect-time stats refresh.
@@ -2979,12 +3568,40 @@ impl Database {
                 "connection pager has not completed authentication".into(),
             ));
         }
+        let schema = self.schema.lock().clone();
+        self.build_connection(
+            role,
+            is_mvcc_bootstrap_connection,
+            pager,
+            encryption_key,
+            default_cache_size,
+            context,
+            schema,
+            false,
+        )
+    }
+
+    /// Builds the `Connection` object for [Self::new_connection] and
+    /// [Self::connect_locked]. `locked` is true for a connection without the
+    /// key of an encrypted database.
+    #[allow(clippy::too_many_arguments)]
+    fn build_connection(
+        self: &Arc<Database>,
+        role: RoleId,
+        is_mvcc_bootstrap_connection: bool,
+        pager: Arc<Pager>,
+        encryption_key: Option<EncryptionKey>,
+        default_cache_size: i32,
+        context: ConnectionContext,
+        schema: Arc<Schema>,
+        locked: bool,
+    ) -> Result<Arc<Connection>> {
         let conn = Arc::new(Connection {
             db: self.clone(),
             context: context.value,
             hooks: context.hooks,
             pager: ArcSwap::new(pager),
-            schema: RwLock::new(self.schema.lock().clone()),
+            schema: RwLock::new(schema),
             database_schemas: RwLock::new(HashMap::default()),
             auto_commit: AtomicBool::new(true),
             explicit_transaction_start: RwLock::new(None),
@@ -3037,7 +3654,11 @@ impl Database {
             nestedness: AtomicI32::new(0),
             compiling_triggers: crate::connection::TriggerStack::new("compilation"),
             executing_triggers: crate::connection::TriggerStack::new("execution"),
-            encryption_key,
+            encryption_key: encryption_key.map_or_else(OnceLock::new, OnceLock::from),
+            pending_encryption: Mutex::new(None),
+            encryption_setup_pending: AtomicBool::new(false),
+            encryption_pragmas_disabled: AtomicBool::new(false),
+            locked: AtomicBool::new(locked),
             sync_mode: AtomicSyncMode::new(SyncMode::Full),
             temp_store: AtomicTempStore::new(TempStore::Default),
             data_sync_retry: AtomicBool::new(false),
@@ -3080,8 +3701,11 @@ impl Database {
             current_role: RwLock::new(role),
             sequence_currvals: RwLock::new(HashMap::default()),
         });
-        self.n_connections
-            .fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
+        // A locked connection counts when it gets its key.
+        if !locked {
+            self.n_connections
+                .fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
+        }
         let builtin_syms = self.builtin_syms.read();
         // add built-in extensions symbols to the connection to prevent having to load each time
         conn.syms.write().extend(&builtin_syms);
@@ -3089,7 +3713,17 @@ impl Database {
     }
 
     pub fn is_readonly(&self) -> bool {
-        self.open_flags.contains(OpenFlags::ReadOnly)
+        self.open_flags().contains(OpenFlags::ReadOnly)
+    }
+
+    /// The flags of the open, with `ReadOnly` when the open found an
+    /// autovacuum database while the autovacuum feature is off.
+    pub(crate) fn open_flags(&self) -> OpenFlags {
+        if self.forced_read_only.load(Ordering::Acquire) {
+            self.open_flags | OpenFlags::ReadOnly
+        } else {
+            self.open_flags
+        }
     }
 
     /// Non-blocking read of the 512-byte database file header (page 1's
@@ -3434,7 +4068,7 @@ impl Database {
         }
 
         let path = storage::wal::coordination_path_for_wal_path(&self.wal_path);
-        let authority = if self.open_flags.contains(OpenFlags::ReadOnly) {
+        let authority = if self.open_flags().contains(OpenFlags::ReadOnly) {
             let Some(authority) = MappedSharedWalCoordination::open_existing(
                 &self.io,
                 std::path::Path::new(&path),
@@ -3642,6 +4276,13 @@ impl Database {
     }
 
     fn init_pager(&self, header: AuthenticatedHeader) -> Result<Pager> {
+        // The WAL of a locked database is not open yet, so a pager would read
+        // old pages and write past the WAL. Only the steps that unlock the
+        // database build a pager before it is open.
+        turso_assert!(
+            !matches!(*self.open_lock.lock(), OpenLock::Locked { .. }),
+            "a locked database gives no pager before a key unlocks it"
+        );
         let shared_wal = self.shared_wal.read();
         let wal_enabled = shared_wal.metadata.enabled.load(Ordering::SeqCst);
         let last_checksum_and_max_frame = shared_wal.last_checksum_and_max_frame();
@@ -3703,8 +4344,12 @@ impl Database {
             match st {
                 HeaderAuthenticationState::ReadHeader(hdr_st) => {
                     if let Some(key) = encryption_key {
-                        if let Some(page_size) =
-                            self.pager_state.page_size().filter(|_| use_cached_header)
+                        // Without a sample, no key was verified yet, and only
+                        // page 1 can verify this one.
+                        if let Some(page_size) = self
+                            .pager_state
+                            .page_size()
+                            .filter(|_| use_cached_header && self.pager_state.has_verifier())
                         {
                             // The key check needs no I/O, so a wrong key fails before any read.
                             let mut context = self.pager_state.verify_encryption_key(key)?;
@@ -3723,6 +4368,7 @@ impl Database {
                             io_ctx.set_encryption(context);
                             return Ok(IOResult::Done(AuthenticatedHeader {
                                 database: self.pager_state.clone(),
+                                cipher,
                                 page_size,
                                 reserved_space: Some(cipher.metadata_size() as u8),
                                 io_ctx,
@@ -3843,6 +4489,7 @@ impl Database {
                     }
                     return Ok(IOResult::Done(AuthenticatedHeader {
                         database: self.pager_state.clone(),
+                        cipher,
                         page_size,
                         reserved_space,
                         io_ctx,
@@ -3867,8 +4514,15 @@ impl Database {
                     let header = bytemuck::from_bytes::<DatabaseHeader>(
                         &buf.as_slice()[..DatabaseHeader::SIZE],
                     );
+                    // The key decrypted page 1, so it is the key of the
+                    // database. A database that was opened without a key keeps
+                    // a sample now, to check later keys without I/O.
+                    if let Some(key) = encryption_key {
+                        database.set_verifier_from_page_1_key(key)?;
+                    }
                     return Ok(IOResult::Done(AuthenticatedHeader {
                         database,
+                        cipher,
                         page_size: header.page_size,
                         reserved_space: Some(header.reserved_space),
                         io_ctx,
@@ -4059,6 +4713,14 @@ impl Database {
     }
 
     /// The schema that new connections start with.
+    ///
+    /// The lock of an encrypted database does not apply to this method. A
+    /// caller without the key, for example one with a locked connection (see
+    /// [crate::Connection::is_locked]), gets the schema after another
+    /// connection unlocks the database. The lock keeps a caller without the
+    /// key from reading the files, not from reading the memory of the
+    /// process. While the database is locked, the schema has none of the
+    /// tables of the database file.
     pub fn clone_schema(&self) -> Arc<Schema> {
         let schema = self.schema.lock();
         schema.clone()
@@ -4082,6 +4744,17 @@ impl Database {
         }
     }
 
+    /// The MVCC store of the database, or `None` when the database does not
+    /// use MVCC.
+    ///
+    /// The lock of an encrypted database does not apply to this method. A
+    /// caller without the key, for example one with a locked connection (see
+    /// [crate::Connection::is_locked]), gets the store and its rows after
+    /// another connection unlocks the database. The lock keeps a caller
+    /// without the key from reading the files, not from reading the memory
+    /// of the process. While the database is locked, it has no store.
+    /// [crate::Connection::mv_store] does not give the store to a locked
+    /// connection.
     pub fn get_mv_store(&self) -> impl Deref<Target = Option<Arc<MvStore>>> {
         self.mv_store.load()
     }
@@ -4265,7 +4938,7 @@ impl DatabaseCatalog {
 }
 
 #[cfg(test)]
-mod database_tests {
+pub(crate) mod database_tests {
     use std::sync::Arc;
 
     use super::{is_memory_like, Database, DatabaseKey, InitState, DATABASE_MANAGER};
@@ -4343,6 +5016,81 @@ mod database_tests {
         }
     }
 
+    /// A pager of an encrypted database that has no verified key must not
+    /// read encrypted pages as plaintext or write plaintext pages into the
+    /// file. Each entry point that does I/O refuses it.
+    #[test]
+    fn pager_without_a_verified_key_refuses_io() {
+        use crate::storage::wal::CheckpointMode;
+        use crate::{LimboError, WalAutoActions};
+
+        let io: Arc<dyn IO> = Arc::new(crate::MemoryIO::new());
+        let key = EncryptionKey::new_256([1; 32]);
+        let db = Database::open(
+            io.clone(),
+            ":memory:refused-io",
+            OpenOptions::new(Arc::new(DialectThatCannotParse))
+                .db_opts(DatabaseOpts::new().with_encryption(true))
+                .encryption(EncryptionOpts {
+                    cipher: "aegis256".into(),
+                    hexkey: "01".repeat(32),
+                }),
+        )
+        .unwrap();
+        let owner = db
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(Some(key)))
+            .unwrap();
+        let owner_pager = owner.get_pager();
+        crate::util::IOExt::block(io.as_ref(), || owner_pager.maybe_allocate_page1()).unwrap();
+        let page_1 = crate::storage::pager::default_page1(Some(&crate::CipherMode::Aegis256));
+
+        let pager = crate::Pager::new(
+            db.db_file.clone(),
+            None,
+            io.clone(),
+            crate::storage::page_cache::PageCache::default(),
+            db.buffer_pool.clone(),
+            db.pager_state.clone(),
+        )
+        .unwrap();
+        assert!(!pager.is_authenticated());
+        let refused = |error: &LimboError| matches!(error, LimboError::NotADB);
+        let refused_io =
+            |result: crate::types::IOResultOr<()>| matches!(result, Err(error) if refused(&error));
+        assert!(matches!(pager.begin_read_tx(), Err(error) if refused(&error)));
+        assert!(refused_io(pager.begin_write_tx(WalAutoActions::empty())));
+        assert!(refused_io(pager.maybe_allocate_page1()));
+        assert!(refused_io(
+            pager.allocate_page1().map(|_| IOResult::Done(()))
+        ));
+        assert!(refused_io(pager.read_page(2).map(|_| IOResult::Done(()))));
+        assert!(matches!(
+            pager.read_page_no_cache(1, None, false, None),
+            Err(error) if refused(&error)
+        ));
+        assert!(refused_io(pager.cacheflush().map(|_| IOResult::Done(()))));
+        assert!(refused_io(
+            pager
+                .checkpoint(
+                    CheckpointMode::Passive {
+                        upper_bound_inclusive: None
+                    },
+                    crate::SyncMode::Full,
+                    false
+                )
+                .map(|_| IOResult::Done(()))
+        ));
+        assert!(matches!(
+            pager.checkpoint_shutdown(WalAutoActions::all_enabled(), crate::SyncMode::Full),
+            Err(error) if refused(&error)
+        ));
+        assert!(matches!(pager.wal_state(), Err(error) if refused(&error)));
+        assert!(matches!(
+            crate::storage::sqlite3_ondisk::begin_write_btree_page(&pager, &page_1, None),
+            Err(error) if refused(&error)
+        ));
+    }
+
     #[test]
     fn authenticated_header_is_bound_to_its_database() {
         let io: Arc<dyn IO> = Arc::new(crate::MemoryIO::new());
@@ -4378,6 +5126,60 @@ mod database_tests {
             assert_eq!(target.pager_state.page_size(), original_size);
             assert_eq!(target.encryption_cipher(), original_cipher);
         }
+    }
+
+    /// PRAGMA cipher and PRAGMA hexkey can make a new database encrypted
+    /// while another connection is opening. A header authenticated for the
+    /// plaintext database before that change must not give a pager.
+    #[test]
+    fn plaintext_header_is_refused_after_the_database_becomes_encrypted() {
+        let io: Arc<dyn IO> = Arc::new(crate::MemoryIO::new());
+        let db = Database::open(
+            io.clone(),
+            ":memory:header-before-encryption",
+            OpenOptions::new(Arc::new(DialectThatCannotParse))
+                .db_opts(DatabaseOpts::new().with_encryption(true)),
+        )
+        .unwrap();
+        let mut state = super::HeaderAuthenticationState::default();
+        let header = crate::util::IOExt::block(io.as_ref(), || {
+            db.read_authenticated_header(&mut state, None, None, true)
+        })
+        .unwrap();
+
+        let key = EncryptionKey::new_256([1; 32]);
+        db.pager_state
+            .encrypt_for_test(crate::CipherMode::Aegis256, &key);
+
+        let error = db.init_pager(header).err().unwrap();
+        assert!(error.to_string().contains("encryption changed"), "{error}");
+        assert!(db._init(None, None).is_err());
+        assert!(db._init(Some(&key), None).is_ok());
+    }
+
+    /// A caller that keeps its open state after the open, as the SDK kit
+    /// does, must not keep a connection or a pager of the database.
+    #[test]
+    fn completed_async_open_keeps_no_connection() {
+        let io: Arc<dyn IO> = Arc::new(crate::MemoryIO::new());
+        let path = ":memory:kept-open-state";
+        let file = io.open_file(path, OpenFlags::Create, true).unwrap();
+        let options = OpenOptions::new(Arc::new(DialectThatCannotParse))
+            .storage(Arc::new(DatabaseFile::new(file)))
+            .flags(OpenFlags::Create);
+        let mut state = OpenDbAsyncState::new();
+        let db = loop {
+            match Database::open_async(&mut state, io.clone(), path, &options).unwrap() {
+                IOResult::Done(db) => break db,
+                IOResult::IO(completion) => completion.wait(&*io).unwrap(),
+            }
+        };
+        assert_eq!(
+            db.n_connections.load(crate::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(Arc::strong_count(&db.pager_state), 1);
+        drop(state);
     }
 
     #[cfg(feature = "fs")]
@@ -4535,5 +5337,78 @@ mod database_tests {
                 IOResult::IO(completion) => completion.wait(&*io).unwrap(),
             }
         }
+    }
+
+    /// A keyed open that finds a locked database unlocks it with its key.
+    /// When another caller unlocks the database first, the unlock of the
+    /// open finds the database open, and must still check the key, against
+    /// the sample that the other unlock left. A wrong key must not get the
+    /// database.
+    #[test]
+    fn unlock_of_an_open_database_checks_the_key() {
+        use crate::util::IOExt;
+        let db = locked_database();
+        let unlock = |byte: u8| {
+            let key = EncryptionKey::new_256([byte; 32]);
+            let mut state = super::UnlockState::default();
+            db.io
+                .block(|| db.unlock_nonblock(&mut state, &key, super::OtherUnlock::Wait))
+        };
+        assert!(unlock(2).is_err());
+        assert!(db.is_locked());
+        unlock(1).unwrap();
+        assert!(!db.is_locked());
+        let error = unlock(2).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                crate::LimboError::CompletionError(crate::CompletionError::DecryptionError {
+                    page_idx: 1
+                })
+            ),
+            "{error}"
+        );
+        unlock(1).unwrap();
+    }
+
+    /// An encrypted database whose page 1 has user version 7, opened again
+    /// without its key `[1; 32]`.
+    pub(crate) fn locked_database() -> Arc<Database> {
+        use crate::util::IOExt;
+        let io: Arc<dyn IO> = Arc::new(crate::MemoryIO::new());
+        let options = || {
+            OpenOptions::new(Arc::new(DialectThatCannotParse))
+                .db_opts(DatabaseOpts::new().with_encryption(true))
+        };
+        {
+            let db = Database::open(
+                io.clone(),
+                ":memory:",
+                options().encryption(EncryptionOpts {
+                    cipher: "aegis256".into(),
+                    hexkey: "01".repeat(32),
+                }),
+            )
+            .unwrap();
+            let owner = db
+                .connect(
+                    ConnectOpts::new(SessionRole::Superuser)
+                        .with_encryption_key(Some(EncryptionKey::new_256([1; 32]))),
+                )
+                .unwrap();
+            let pager = owner.get_pager();
+            io.block(|| pager.maybe_allocate_page1()).unwrap();
+            io.block(|| pager.with_header_mut(|header| header.user_version = 7.into()))
+                .unwrap();
+            // Page 1 is in the cache, so the read does no I/O.
+            let (page_1, _) = io.block(|| pager.read_page(1)).unwrap();
+            let completion =
+                crate::storage::sqlite3_ondisk::begin_write_btree_page(&pager, &page_1, None)
+                    .unwrap();
+            io.wait_for_completion(completion).unwrap();
+        }
+        let db = Database::open(io, ":memory:", options()).unwrap();
+        assert!(db.is_locked());
+        db
     }
 }
