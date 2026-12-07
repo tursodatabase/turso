@@ -35,6 +35,7 @@ members = [
     "postgres/client",
     "postgres/frontend",
     "postgres/parser",
+    "postgres/typing",
     "postgres/regress",
     "postgres/scanner",
     "postgres/dump-fuzzer",
