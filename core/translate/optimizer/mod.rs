@@ -35,9 +35,7 @@ use crate::{
         },
         insert::ROWID_COLUMN,
         optimizer::{
-            access_method::{
-                find_best_access_method_for_join_order, AccessMethod, AccessMethodParams,
-            },
+            access_method::{AccessMethod, AccessMethodParams, AccessMethodSearch},
             constraints::{
                 ConstraintUseCandidate, RangeConstraintRef, SeekRangeConstraint, TableConstraints,
             },
@@ -2993,6 +2991,13 @@ fn find_table_access_plan(
         cost_limit,
         allow_automatic_index: resolver.automatic_index,
         resolver,
+        schema,
+        analyze_stats: &schema.analyze_stats,
+        available_indexes,
+        table_references,
+        subqueries,
+        where_clause,
+        params,
     };
 
     let Some(best_join_order_result) = compute_best_join_order_with_context(
@@ -3002,14 +3007,7 @@ fn find_table_access_plan(
         &constraints_per_table,
         &base_table_rows,
         &mut access_methods_arena,
-        where_clause,
-        subqueries,
         &index_method_candidates,
-        params,
-        &schema.analyze_stats,
-        available_indexes,
-        table_references,
-        schema,
     )?
     else {
         return Ok(None);
@@ -3214,33 +3212,33 @@ fn plan_unmatched_right_rows(
         let base_row_count = base_table_rows[table_index];
         // This read runs once. It does not set the final result order, and no
         // other query form supplies a cost limit for this read.
-        let Some(access_method) = find_best_access_method_for_join_order(
-            unmatched_table,
-            &constraints_for_unmatched_rows,
-            &left_tables,
-            &join_prefix,
-            JoinPlanningContext {
+        let search = AccessMethodSearch {
+            planning_context: &JoinPlanningContext {
                 maybe_order_target: None,
                 cost_limit: None,
                 // In SQLite, `WHERE_RIGHT_JOIN` mode disables automatic indexes.
                 allow_automatic_index: false,
                 resolver,
+                schema,
+                analyze_stats: &schema.analyze_stats,
+                available_indexes,
+                table_references: &tables_for_unmatched_rows,
+                subqueries,
+                where_clause: &where_clause_for_unmatched_rows,
+                params,
             },
-            &where_clause_for_unmatched_rows,
+            rhs_table: unmatched_table,
+            rhs_constraints: &constraints_for_unmatched_rows,
+            lhs_mask: &left_tables,
+            join_order: &join_prefix,
             // The result subroutine evaluates all WHERE terms after matching.
-            &[],
-            available_indexes,
-            &tables_for_unmatched_rows,
-            subqueries,
-            schema,
-            &schema.analyze_stats,
-            1.0,
-            TableRows::new(base_row_count, params),
-            params,
+            ready_where: &[],
+            input_cardinality: 1.0,
+            table_rows: TableRows::new(base_row_count, params),
             // This read is planned once, so there is no work to share.
-            None,
-        )?
-        else {
+            multi_index_work: None,
+        };
+        let Some(access_method) = search.find_best_access_method()? else {
             // The rowid candidate, or the INDEXED BY candidate, can always scan the table.
             return Err(LimboError::InternalError(
                 "the unmatched-row read found no access method".to_string(),

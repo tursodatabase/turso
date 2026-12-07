@@ -9,7 +9,7 @@ use std::cell::Cell;
 use crate::ast::{Operator, SubqueryType, TableInternalId};
 
 use super::{
-    access_method::{add_where_cost, find_best_access_method_for_join_order, AccessMethod},
+    access_method::{add_where_cost, AccessMethod, AccessMethodSearch},
     constraints::{usable_constraints_for_lhs_mask, TableConstraints},
     cost_params::CostModelParams,
     multi_index::MultiIndexTableWork,
@@ -46,10 +46,9 @@ use crate::{
 };
 
 #[derive(Clone, Copy)]
-/// Small bag of planner context that needs to flow through join enumeration.
-///
-/// Keeping this as a struct avoids threading more ad-hoc parameters through the
-/// join planner as we add order-aware access path choices.
+/// The inputs of the planning of the table reads of one statement. They are
+/// the same for each table and for each join order, so the join order search
+/// and the access method search read them from here.
 pub(crate) struct JoinPlanningContext<'a> {
     pub maybe_order_target: Option<&'a OrderTarget>,
     /// Stop growing a join plan after it costs more than another query form.
@@ -57,22 +56,15 @@ pub(crate) struct JoinPlanningContext<'a> {
     /// Whether this table read may build an automatic index.
     pub allow_automatic_index: bool,
     pub resolver: &'a Resolver<'a>,
-}
-
-impl<'a> JoinPlanningContext<'a> {
-    /// Convenience constructor used by the default planner entrypoints and tests.
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn default_with_order_target(
-        maybe_order_target: Option<&'a OrderTarget>,
-        resolver: &'a Resolver<'a>,
-    ) -> Self {
-        Self {
-            maybe_order_target,
-            cost_limit: None,
-            allow_automatic_index: resolver.automatic_index,
-            resolver,
-        }
-    }
+    pub schema: &'a Schema,
+    pub analyze_stats: &'a AnalyzeStats,
+    pub available_indexes: &'a AvailableIndexes,
+    pub table_references: &'a TableReferences,
+    pub subqueries: &'a [NonFromClauseSubquery],
+    /// The WHERE terms. The constraints of a table give positions in these
+    /// terms.
+    pub where_clause: &'a [WhereTerm],
+    pub params: &'a CostModelParams,
 }
 
 // Upper bound on rowids to materialize for a hash build input.
@@ -533,7 +525,7 @@ impl JoinN {
 /// The inputs of one join order search. The search does not change them, so
 /// the search functions read them from here.
 #[derive(Clone, Copy)]
-struct JoinSearch<'a, 'p, 'w> {
+struct JoinSearch<'a, 'p> {
     joined_tables: &'a [JoinedTable],
     initial_input_cardinality: f64,
     planning_context: JoinPlanningContext<'p>,
@@ -543,16 +535,9 @@ struct JoinSearch<'a, 'p, 'w> {
     /// The costs of each table that depend only on its row count, in the
     /// order of `base_table_rows`.
     table_rows: &'a [TableRows],
-    where_clause: &'w [WhereTerm],
-    multi_index_work: &'a [MultiIndexTableWork<'w>],
+    multi_index_work: &'a [MultiIndexTableWork<'p>],
     where_terms: &'a WhereTermsInfo,
-    subqueries: &'a [NonFromClauseSubquery],
     index_method_candidates: &'a [IndexMethodCandidate],
-    params: &'a CostModelParams,
-    analyze_stats: &'a AnalyzeStats,
-    available_indexes: &'a AvailableIndexes,
-    table_references: &'a TableReferences,
-    schema: &'a Schema,
 }
 
 /// The inputs of a join of the tables of `lhs_mask` with a right table that do
@@ -594,21 +579,21 @@ fn join_lhs_and_rhs(
     let JoinSearch {
         joined_tables,
         initial_input_cardinality,
-        planning_context,
+        ref planning_context,
         constraints: all_constraints,
         base_table_rows,
         table_rows,
-        where_clause,
         multi_index_work,
         where_terms,
-        subqueries,
         index_method_candidates,
-        params,
-        analyze_stats,
-        available_indexes,
-        table_references,
-        schema,
     } = *search;
+    let JoinPlanningContext {
+        table_references,
+        subqueries,
+        where_clause,
+        params,
+        ..
+    } = *planning_context;
     let JoinStep {
         lhs_mask,
         ready_where,
@@ -635,25 +620,18 @@ fn join_lhs_and_rhs(
         join_order.last().unwrap().table_id,
         rhs_table_reference.internal_id
     );
-    let Some(mut best_access_method) = find_best_access_method_for_join_order(
-        rhs_table_reference,
+    let search = AccessMethodSearch {
+        planning_context,
+        rhs_table: rhs_table_reference,
         rhs_constraints,
         lhs_mask,
         join_order,
-        planning_context,
-        where_clause,
         ready_where,
-        available_indexes,
-        table_references,
-        subqueries,
-        schema,
-        analyze_stats,
         input_cardinality,
-        rhs_table_rows,
-        params,
-        Some(&multi_index_work[rhs_table_number]),
-    )?
-    else {
+        table_rows: rhs_table_rows,
+        multi_index_work: Some(&multi_index_work[rhs_table_number]),
+    };
+    let Some(mut best_access_method) = search.find_best_access_method()? else {
         return Ok(None);
     };
 
@@ -1419,25 +1397,30 @@ pub fn compute_best_join_order<'a>(
     compute_best_join_order_with_context(
         joined_tables,
         initial_input_cardinality,
-        JoinPlanningContext::default_with_order_target(maybe_order_target, resolver),
+        JoinPlanningContext {
+            maybe_order_target,
+            cost_limit: None,
+            allow_automatic_index: resolver.automatic_index,
+            resolver,
+            schema,
+            analyze_stats,
+            available_indexes,
+            table_references,
+            subqueries,
+            where_clause,
+            params,
+        },
         constraints,
         base_table_rows,
         access_methods_arena,
-        where_clause,
-        subqueries,
         index_method_candidates,
-        params,
-        analyze_stats,
-        available_indexes,
-        table_references,
-        schema,
     )
 }
 
-/// Enumerate join orders while carrying a small amount of planner context that
-/// influences access-path scoring, such as an order target for sort elimination
-/// or simple MIN/MAX planning.
-#[expect(clippy::too_many_arguments)]
+/// Enumerate join orders and return the best plan. `planning_context` holds the
+/// inputs of the statement, and the choices that change the cost of a table
+/// read, such as an order target for sort elimination or simple MIN/MAX
+/// planning.
 pub(crate) fn compute_best_join_order_with_context<'a>(
     joined_tables: &[JoinedTable],
     initial_input_cardinality: f64,
@@ -1445,14 +1428,7 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
     constraints: &'a [TableConstraints],
     base_table_rows: &[RowCountEstimate],
     access_methods_arena: &'a mut Vec<AccessMethod>,
-    where_clause: &mut [WhereTerm],
-    subqueries: &[NonFromClauseSubquery],
     index_method_candidates: &[IndexMethodCandidate],
-    params: &CostModelParams,
-    analyze_stats: &AnalyzeStats,
-    available_indexes: &AvailableIndexes,
-    table_references: &TableReferences,
-    schema: &Schema,
 ) -> Result<Option<BestJoinOrderResult>> {
     // Skip work if we have no tables to consider.
     if joined_tables.is_empty() {
@@ -1460,10 +1436,17 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
     }
 
     let num_tables = joined_tables.len();
+    let JoinPlanningContext {
+        table_references,
+        subqueries,
+        where_clause,
+        params,
+        resolver,
+        ..
+    } = planning_context;
 
     // The search does not change the WHERE terms, so the multi-index planning
     // work that depends only on a table and the terms is done once per table.
-    let where_clause: &[WhereTerm] = where_clause;
     let multi_index_work: Vec<MultiIndexTableWork> = joined_tables
         .iter()
         .map(|_| MultiIndexTableWork::default())
@@ -1477,7 +1460,7 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
         where_clause,
         table_references,
         subqueries,
-        planning_context.resolver,
+        resolver,
         num_tables,
     )?;
     let table_rows: Vec<TableRows> = base_table_rows
@@ -1491,16 +1474,9 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
         constraints,
         base_table_rows,
         table_rows: &table_rows,
-        where_clause,
         multi_index_work: &multi_index_work,
         where_terms: &where_terms,
-        subqueries,
         index_method_candidates,
-        params,
-        analyze_stats,
-        available_indexes,
-        table_references,
-        schema,
     };
     if num_tables > GREEDY_JOIN_THRESHOLD {
         return compute_greedy_join_order(&search, access_methods_arena);
@@ -1924,8 +1900,12 @@ fn compute_greedy_join_order(
         constraints,
         base_table_rows,
         where_terms,
-        params,
-        analyze_stats,
+        planning_context:
+            JoinPlanningContext {
+                params,
+                analyze_stats,
+                ..
+            },
         ..
     } = *search;
     let num_tables = joined_tables.len();
