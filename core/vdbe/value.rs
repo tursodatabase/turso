@@ -1127,6 +1127,8 @@ impl Value {
         #[allow(unused_unsafe)]
         let result = match function {
             MathFunc::Acos => unsafe { cmath::acos(f) },
+            // libm::acosh does not check its domain: it returns a finite number for some x <= -2^12.
+            MathFunc::Acosh if f < 1.0 => f64::NAN,
             MathFunc::Acosh => libm::acosh(f),
             MathFunc::Asin => unsafe { cmath::asin(f) },
             MathFunc::Asinh => libm::asinh(f),
