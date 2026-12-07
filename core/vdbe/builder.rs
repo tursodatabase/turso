@@ -2451,22 +2451,20 @@ impl ProgramBuilder {
     /// Tries to mirror: <https://github.com/sqlite/sqlite/blob/e77e589a35862f6ac9c4141cfd1beb2844b84c61/src/build.c#L5379>
     pub fn begin_write_operation(&mut self) -> Result<(), alloc::TryReserveError> {
         self.txn_mode = TransactionMode::Write;
-        // A translator that writes another database registers it first with
-        // `begin_write_on_database` (temp or an attached database). Do not add
-        // main then: those statements do not write main, and a read-only
-        // connection must still run them.
-        if self.write_databases.is_empty() {
-            self.write_databases.set(crate::MAIN_DB_ID)?;
-        }
-        Ok(())
+        self.write_databases.set(crate::MAIN_DB_ID)
     }
 
-    /// Mark the statement as writing main, in addition to any database a
-    /// translator already registered. Trigger bodies and CDC rows write main
-    /// while the statement itself targets another database.
-    pub fn begin_main_write_operation(&mut self) -> Result<(), alloc::TryReserveError> {
+    /// Mark the statement as a write statement without naming a database.
+    /// The caller has already registered the databases it writes with
+    /// [`Self::begin_write_on_database`], so main is not marked here. A later
+    /// `begin_write_operation` still marks main, whatever the call order.
+    pub fn begin_write_statement(&mut self) {
         self.txn_mode = TransactionMode::Write;
-        self.write_databases.set(crate::MAIN_DB_ID)
+    }
+
+    /// Whether some database is already registered as written.
+    pub fn writes_any_database(&self) -> bool {
+        !self.write_databases.is_empty()
     }
 
     /// Begin a write operation on a specific database (for attached databases).

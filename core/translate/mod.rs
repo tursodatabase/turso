@@ -421,7 +421,10 @@ fn translate_statement(
             // without upgrading an unrelated main snapshot for attached-only
             // writes.
             program.begin_read_operation()?;
-        } else {
+        } else if !program.writes_any_database() {
+            // DDL translators register the database they write (which may be
+            // temp or an attached database). Only fall back to main when none
+            // did.
             program.begin_write_operation()?;
         }
     }

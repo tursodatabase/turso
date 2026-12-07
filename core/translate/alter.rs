@@ -645,7 +645,7 @@ pub fn translate_alter_table(
     let database_id = namespace.database_id;
     let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
     program.begin_write_on_database(database_id, schema_cookie)?;
-    program.begin_write_operation()?;
+    program.begin_write_statement();
     let table_name = qualified_name.name.as_str();
     let mangled_table_name = resolver.mangle_name(namespace, &normalize_ident(table_name));
     let schema_version = resolver.with_schema(database_id, |s| s.schema_version);

@@ -317,6 +317,55 @@ fn readonly_connection_allows_temp_writes_and_deferred_begin() {
 }
 
 #[test]
+fn temp_trigger_writing_main_persists_and_readonly_refuses() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("temp_trigger.db");
+    let path = path.to_str().unwrap();
+    let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+
+    {
+        let db = open(&io, path, OpenFlags::default()).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("CREATE TABLE m(x)").unwrap();
+        conn.execute("CREATE TEMP TABLE t(x)").unwrap();
+        conn.execute(
+            "CREATE TEMP TRIGGER tr AFTER INSERT ON temp.t BEGIN              INSERT INTO m VALUES (NEW.x); END",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO t VALUES (1)").unwrap();
+        conn.execute("INSERT INTO t VALUES (2)").unwrap();
+    }
+
+    // The rows the TEMP trigger wrote to main must be durable.
+    let db = open(&io, path, OpenFlags::default()).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(
+        limbo_exec_rows(&conn, "SELECT x FROM m ORDER BY x"),
+        vec![vec![Value::Integer(1)], vec![Value::Integer(2)]]
+    );
+
+    // A read-only connection can create the TEMP trigger but not run the
+    // main write it performs.
+    let conn_ro = db
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_flags(OpenFlags::ReadOnly))
+        .unwrap();
+    conn_ro.execute("CREATE TEMP TABLE t(x)").unwrap();
+    conn_ro
+        .execute(
+            "CREATE TEMP TRIGGER tr AFTER INSERT ON temp.t BEGIN              INSERT INTO m VALUES (NEW.x); END",
+        )
+        .unwrap();
+    let err = conn_ro
+        .execute("INSERT INTO t VALUES (3)")
+        .expect_err("read-only connection wrote to main through a TEMP trigger");
+    assert!(matches!(err, LimboError::ReadOnly), "{err:?}");
+}
+
+#[test]
 fn readonly_connection_attaches_databases_readonly() {
     let tmp_dir = tempfile::TempDir::new().unwrap();
     let path = tmp_dir.path().join("main.db");
