@@ -75,18 +75,7 @@ fn coerce_to_modifier(
     if target.array_dimensions > 0 {
         return operand;
     }
-    let Some(function) = modifier_coercion_function(ty) else {
-        return operand;
-    };
-    let Some(modifiers) = target
-        .modifiers
-        .iter()
-        .map(crate::catalog::type_parameter_value)
-        .collect::<Option<Vec<_>>>()
-    else {
-        return operand;
-    };
-    let Some(typmod) = crate::pg_type::type_modifier(ty.oid(), &modifiers) else {
+    let Some((function, typmod)) = modifier_typmod(ty, target) else {
         return operand;
     };
     let number = |value: i64| ast::Expr::Literal(ast::Literal::Numeric(value.to_string()));
@@ -106,6 +95,19 @@ fn coerce_to_modifier(
         },
         schema_expr: Default::default(),
     }
+}
+
+/// The function that coerces to the type `ty`, and the type modifier that
+/// `target` writes for it, when `ty` has such a function.
+fn modifier_typmod(ty: CastType, target: &TypeRef) -> Option<(&'static crate::procs::Proc, i64)> {
+    let function = modifier_coercion_function(ty)?;
+    let modifiers = target
+        .modifiers
+        .iter()
+        .map(crate::catalog::type_parameter_value)
+        .collect::<Option<Vec<_>>>()?;
+    let typmod = crate::pg_type::type_modifier(ty.oid(), &modifiers)?;
+    Some((function, typmod))
 }
 
 /// Fails for a cast of a typed value from or to an enum type, unless it is a cast to the same enum
@@ -144,8 +146,17 @@ fn check_enum_cast(
     if allowed {
         return Ok(());
     }
-    let (source, target) = (type_in_message(&source), type_in_message(target));
-    Err(match context {
+    Err(cannot_cast(
+        type_in_message(&source),
+        type_in_message(target),
+        context,
+    ))
+}
+
+/// The error of a cast that PostgreSQL has no cast for, written with the
+/// names of the two types.
+fn cannot_cast(source: String, target: String, context: CastContext) -> LimboError {
+    match context {
         CastContext::Assignment => sqlstate_error(
             SQLSTATE_DATATYPE_MISMATCH,
             format!("a value of type {source} cannot be assigned to type {target}"),
@@ -156,7 +167,7 @@ fn check_enum_cast(
             format!("cannot cast type {source} to {target}"),
             None,
         ),
-    })
+    }
 }
 
 /// The enum type that `ty` is, when it is one and not an array of one.
@@ -235,16 +246,23 @@ pub(crate) fn check_column_default(
     let type_oid = |name: &str| {
         crate::catalog::pg_type_oid(name).expect("a type with casts has a pg_type oid")
     };
-    Err(LimboError::Dialect(Box::new(DialectError {
+    Err(default_type_mismatch(
+        column_name,
+        &format_type(type_oid(column_type.name()), None),
+        &format_type(type_oid(cast.source.name()), None),
+    ))
+}
+
+/// The error for a DEFAULT whose type cannot be assigned to the column.
+fn default_type_mismatch(column_name: &str, column_type: &str, default_type: &str) -> LimboError {
+    LimboError::Dialect(Box::new(DialectError {
         code: SQLSTATE_DATATYPE_MISMATCH,
         message: format!(
-            "column \"{column_name}\" is of type {} but default expression is of type {}",
-            format_type(type_oid(column_type.name()), None),
-            format_type(type_oid(cast.source.name()), None),
+            "column \"{column_name}\" is of type {column_type} but default expression is of type {default_type}"
         ),
         detail: None,
         hint: Some("You will need to rewrite or cast the expression.".to_string()),
-    })))
+    }))
 }
 
 /// A cast between two types of `CASTS`, in the context it is resolved in.
@@ -382,8 +400,12 @@ fn is_jsonb(source: CastSource) -> bool {
 }
 
 fn conversion_call(operand: &ast::Expr, source: CastType, target: CastType) -> ast::Expr {
+    conversion_call_by_name(operand, source.name(), target.name())
+}
+
+fn conversion_call_by_name(operand: &ast::Expr, source: &str, target: &str) -> ast::Expr {
     let name = |name: &str| ast::Expr::Literal(ast::Literal::String(format!("'{name}'")));
-    let args = [operand.clone(), name(source.name()), name(target.name())]
+    let args = [operand.clone(), name(source), name(target)]
         .into_iter()
         .map(Box::new)
         .collect();
