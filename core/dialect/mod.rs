@@ -1137,14 +1137,16 @@ impl EngineType {
 }
 
 /// Where a cast is written, from the narrowest to the widest.
+/// Equivalent to PG's `CoercionContext`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CastContext {
+    /// `COERCION_IMPLICIT`: coercion in context of expression
     Implicit,
+    /// `COERCION_ASSIGNMENT`: coercion in context of assignment
     Assignment,
-    /// An assignment in a procedural language, such as `NEW.column := value`
-    /// in a PL/pgSQL trigger. PostgreSQL converts the value with the
-    /// assignment cast when one exists, and else through text.
+    /// `COERCION_PLPGSQL`: if no assignment cast, use IO cast
     ProceduralAssignment,
+    /// `COERCION_EXPLICIT`: explicit cast operation
     Explicit,
 }
 
