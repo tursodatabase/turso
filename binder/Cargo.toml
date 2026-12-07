@@ -1,0 +1,20 @@
+[package]
+name = "turso_binder"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Name resolution of the Turso SQL abstract syntax tree, independent of the engine"
+
+[lints]
+workspace = true
+
+[lib]
+name = "turso_binder"
+path = "lib.rs"
+
+[dependencies]
+smallvec = "1.15.1"
+thiserror = { workspace = true }
+turso_ast = { workspace = true }

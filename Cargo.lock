@@ -7254,6 +7254,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "turso_binder"
+version = "0.9.0-pre.8"
+dependencies = [
+ "smallvec",
+ "thiserror 2.0.16",
+ "turso_ast",
+]
+
+[[package]]
 name = "turso_cli"
 version = "0.9.0-pre.8"
 dependencies = [
@@ -7376,6 +7385,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "turso_ast",
+ "turso_binder",
  "turso_ext",
  "turso_macros",
  "twox-hash",
@@ -7579,6 +7589,18 @@ dependencies = [
  "turso_pg_catalog",
  "twox-hash",
  "zerocopy",
+]
+
+[[package]]
+name = "turso_pg_typing"
+version = "0.9.0-pre.8"
+dependencies = [
+ "pg_query",
+ "turso_ast",
+ "turso_binder",
+ "turso_pg_catalog",
+ "turso_pg_client",
+ "turso_pg_parser",
 ]
 
 [[package]]

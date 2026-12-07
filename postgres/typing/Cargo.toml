@@ -1,0 +1,21 @@
+[package]
+name = "turso_pg_typing"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "PostgreSQL typing of the Turso AST: the types a statement's expressions have"
+
+[lints]
+workspace = true
+
+[dependencies]
+turso_ast = { workspace = true }
+turso_binder = { workspace = true }
+turso_pg_catalog = { workspace = true }
+turso_pg_parser = { workspace = true }
+
+[dev-dependencies]
+pg_query = { workspace = true }
+turso_pg_client = { workspace = true }
