@@ -480,8 +480,14 @@ pub(crate) enum DbHeaderReadState {
 pub(crate) enum InitState {
     /// Verifies credentials and reads page 1 on cold opens to authenticate its layout.
     AuthenticateHeader(HeaderAuthenticationState),
+    /// Pager built; waiting for the MVCC blocking checkpoint gate before taking a WAL read mark.
+    AcquireReadTx { pager: Box<Pager> },
     /// Pager built and read-tx open; reading page 1 for the autovacuum mode.
-    ReadPage1 { pager: Box<Pager> },
+    /// The MVCC checkpoint gate is released after the read-tx ends.
+    ReadPage1 {
+        pager: Box<Pager>,
+        _checkpoint_guard: Option<crate::mvcc::database::CheckpointReadGuard>,
+    },
 }
 
 impl Default for InitState {
@@ -1995,13 +2001,41 @@ impl Database {
         page_codec: Option<Arc<dyn PageCodec>>,
     ) -> Result<Pager> {
         let mut st = InitState::default();
-        let result = self
-            .io
-            .block(|| self._init_nonblock(&mut st, encryption_key, page_codec.as_ref()));
-        if result.is_err() {
-            st.cancel();
+        let mut gate_retries = 0u32;
+        loop {
+            match self._init_nonblock(&mut st, encryption_key, page_codec.as_ref()) {
+                Ok(IOResult::Done(pager)) => return Ok(pager),
+                Ok(IOResult::IO(io)) => {
+                    if matches!(st, InitState::AcquireReadTx { .. }) && io.is_explicit_yield() {
+                        // Mirror `WalFile::begin_read_tx` progressive backoff (~10s total
+                        // across 100 retries) so a blocking connect waits for an in-flight
+                        // MVCC checkpoint on another thread instead of failing after a few
+                        // milliseconds, while still staying bounded if no other thread can
+                        // release the gate.
+                        gate_retries += 1;
+                        if gate_retries > 100 {
+                            st.cancel();
+                            return Err(LimboError::Busy);
+                        }
+                        if gate_retries > 5 {
+                            if gate_retries < 10 {
+                                self.io.yield_now();
+                            } else {
+                                let delay_us =
+                                    ((gate_retries - 9) * (gate_retries - 9) * 39) as u64;
+                                self.io.sleep(std::time::Duration::from_micros(delay_us));
+                            }
+                        }
+                    } else {
+                        io.wait(self.io.as_ref())?;
+                    }
+                }
+                Err(err) => {
+                    st.cancel();
+                    return Err(*err);
+                }
+            }
         }
-        result
     }
 
     /// Necessary Pager initialization, so that we are prepared to read from
@@ -2024,6 +2058,28 @@ impl Database {
                         true
                     ));
                     let pager = self.init_pager(header)?;
+                    *st = InitState::AcquireReadTx {
+                        pager: Box::new(pager),
+                    };
+                }
+                InitState::AcquireReadTx { pager } => {
+                    // Follow the same lock order as `begin_fresh_mvcc_tx`:
+                    // MVCC blocking checkpoint gate -> pager WAL read mark.
+                    // Without the gate, a blocking MVCC checkpoint can pass
+                    // `AcquireLock`, call `on_checkpoint_start`, write WAL
+                    // frames, and then fail with `Busy` in `CheckpointWal`
+                    // because this connection holds WAL read mark 0.
+                    let checkpoint_guard = match self.get_mv_store().as_ref() {
+                        Some(mv_store) if pager.has_wal() => {
+                            match mv_store.try_acquire_checkpoint_read_guard() {
+                                Some(guard) => Some(guard),
+                                None => {
+                                    io_yield_one!(Completion::new_yield());
+                                }
+                            }
+                        }
+                        _ => None,
+                    };
 
                     // Start a read transaction before reading page 1 to prevent a concurrent
                     // checkpoint from truncating the WAL underneath bootstrap. Under heavy
@@ -2045,11 +2101,15 @@ impl Database {
                         }
                     }
 
+                    let InitState::AcquireReadTx { pager } = std::mem::take(st) else {
+                        unreachable!("state is AcquireReadTx");
+                    };
                     *st = InitState::ReadPage1 {
-                        pager: Box::new(pager),
+                        pager,
+                        _checkpoint_guard: checkpoint_guard,
                     };
                 }
-                InitState::ReadPage1 { pager } => {
+                InitState::ReadPage1 { pager, .. } => {
                     // Read page 1 within the read transaction to determine the
                     // autovacuum mode. The read tx stays open across an IO
                     // yield here (re-entry resumes the read); we only end it
@@ -2096,7 +2156,7 @@ impl Database {
                                 Ok(())
                             };
                             if let Err(err) = validate_codec_header() {
-                                pager.end_read_tx();
+                                st.cancel();
                                 return Err(err.into());
                             }
                             if header.vacuum_mode_largest_root_page.get() > 0 {
@@ -2111,7 +2171,7 @@ impl Database {
                         }
                         Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
                         Err(err) => {
-                            pager.end_read_tx();
+                            st.cancel();
                             return Err(err);
                         }
                     };

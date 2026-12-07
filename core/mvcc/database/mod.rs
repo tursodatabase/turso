@@ -107,6 +107,19 @@ impl CheckpointReadLockState {
     }
 }
 
+/// Owned read guard on `MvStore::blocking_checkpoint_lock` for callers (such as
+/// incremental GC and connection pager initialization) that must prevent a
+/// blocking MVCC checkpoint from running until dropped.
+pub(crate) struct CheckpointReadGuard {
+    lock: Arc<TursoRwLock>,
+}
+
+impl Drop for CheckpointReadGuard {
+    fn drop(&mut self) {
+        self.lock.unlock();
+    }
+}
+
 /// Convert a sequence backing-table row into the exclusive upper bound used by
 /// sync scans. This is intentionally tailored to ascending non-CYCLE sequences,
 /// which is the shape used by AUTOINCREMENT CDC ids.
@@ -6646,6 +6659,21 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         Ok(CheckpointReadLockState::Held)
     }
 
+    /// Try to acquire an owned read guard on `blocking_checkpoint_lock`.
+    ///
+    /// Always acquires the lock (even when `experimental_mvcc_passive_checkpoint`
+    /// is enabled) because an explicit `TRUNCATE` checkpoint still takes
+    /// `blocking_checkpoint_lock` in write mode.
+    pub(crate) fn try_acquire_checkpoint_read_guard(&self) -> Option<CheckpointReadGuard> {
+        if self.blocking_checkpoint_lock.read() {
+            Some(CheckpointReadGuard {
+                lock: self.blocking_checkpoint_lock.clone(),
+            })
+        } else {
+            None
+        }
+    }
+
     /// Release a checkpoint gate acquired by
     /// `try_acquire_checkpoint_read_guard_for_fresh_mvcc_begin` before MVCC
     /// has adopted it.
@@ -8485,16 +8513,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         // drain bit instead, so skip the lifetime-style pin here.
         let _ckpt_guard = if self.experimental_mvcc_passive_checkpoint {
             None
-        } else if self.blocking_checkpoint_lock.read() {
-            struct CheckpointReadGuard<'a>(&'a TursoRwLock);
-            impl Drop for CheckpointReadGuard<'_> {
-                fn drop(&mut self) {
-                    self.0.unlock();
-                }
-            }
-            Some(CheckpointReadGuard(&self.blocking_checkpoint_lock))
         } else {
-            return 0;
+            let Some(guard) = self.try_acquire_checkpoint_read_guard() else {
+                return 0;
+            };
+            Some(guard)
         };
 
         // Single-flight: only one inline GC pass runs at a time across all

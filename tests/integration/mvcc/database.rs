@@ -14357,3 +14357,422 @@ fn statements_of_a_connection_wait_for_the_auto_checkpoint_of_its_commit() {
         }
     }
 }
+
+struct ObserveCheckpointStorage {
+    inner: turso_core::mvcc::persistent_storage::Storage,
+    start_calls: std::sync::atomic::AtomicUsize,
+    in_checkpoint: AtomicBool,
+    end_error_after_start: std::sync::atomic::AtomicUsize,
+    on_start_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl std::fmt::Debug for ObserveCheckpointStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObserveCheckpointStorage").finish()
+    }
+}
+
+impl turso_core::mvcc::persistent_storage::DurableStorage for ObserveCheckpointStorage {
+    fn serialize_row_version(
+        &self,
+        log_record: &mut LogRecord,
+        row_id: &RowID,
+        row_version: &RowVersion,
+        portable_extension: Option<&[u8]>,
+    ) -> turso_core::Result<()> {
+        self.inner
+            .serialize_row_version(log_record, row_id, row_version, portable_extension)
+    }
+    fn serialize_database_header(
+        &self,
+        log_record: &mut LogRecord,
+        header: &DatabaseHeader,
+    ) -> turso_core::Result<()> {
+        self.inner.serialize_database_header(log_record, header)
+    }
+    fn log_tx(
+        &self,
+        m: LogRecord,
+        c: turso_core::mvcc::persistent_storage::logical_log::OnSerializationComplete<'_>,
+    ) -> turso_core::Result<(turso_core::Completion, u64)> {
+        self.inner.log_tx(m, c)
+    }
+    fn upgrade_header_for_log_tx(
+        &self,
+        m: &LogRecord,
+    ) -> turso_core::Result<Option<turso_core::Completion>> {
+        self.inner.upgrade_header_for_log_tx(m)
+    }
+    fn sync(&self, t: turso_core::io::FileSyncType) -> turso_core::Result<turso_core::Completion> {
+        self.inner.sync(t)
+    }
+    fn update_header(&self) -> turso_core::Result<turso_core::Completion> {
+        self.inner.update_header()
+    }
+    fn truncate(
+        &self,
+        checkpointed_through_ts: u64,
+    ) -> turso_core::Result<(
+        turso_core::Completion,
+        turso_core::mvcc::persistent_storage::LogicalLogTruncateOutcome,
+    )> {
+        self.inner.truncate(checkpointed_through_ts)
+    }
+    fn finish_truncate(&self) {
+        self.inner.finish_truncate()
+    }
+    fn reset_to_fresh_header(&self) -> turso_core::Result<turso_core::Completion> {
+        self.inner.reset_to_fresh_header()
+    }
+    fn get_logical_log_file(&self) -> Arc<dyn turso_core::File> {
+        self.inner.get_logical_log_file()
+    }
+    fn logical_log_offset(&self) -> u64 {
+        self.inner.logical_log_offset()
+    }
+    fn should_checkpoint(&self) -> bool {
+        self.inner.should_checkpoint()
+    }
+    fn set_checkpoint_threshold(&self, t: i64) {
+        self.inner.set_checkpoint_threshold(t)
+    }
+    fn checkpoint_threshold(&self) -> i64 {
+        self.inner.checkpoint_threshold()
+    }
+    fn advance_logical_log_offset_after_success(&self, b: u64) -> turso_core::Result<()> {
+        self.inner.advance_logical_log_offset_after_success(b)
+    }
+    fn discard_pending_log_write(&self) -> turso_core::Result<()> {
+        self.inner.discard_pending_log_write()
+    }
+    fn restore_logical_log_state_after_recovery(&self, o: u64, c: u32) {
+        self.inner.restore_logical_log_state_after_recovery(o, c)
+    }
+    fn set_header(&self, h: turso_core::mvcc::persistent_storage::logical_log::LogHeader) {
+        self.inner.set_header(h)
+    }
+    fn on_checkpoint_start(&self) -> turso_core::Result<()> {
+        self.start_calls.fetch_add(1, Ordering::AcqRel);
+        self.in_checkpoint.store(true, Ordering::Release);
+        let res = self.inner.on_checkpoint_start();
+        if let Some(hook) = self.on_start_hook.lock().take() {
+            hook();
+        }
+        res
+    }
+    fn on_checkpoint_end(
+        &self,
+        r: turso_core::Result<&turso_core::CheckpointResult>,
+    ) -> turso_core::Result<()> {
+        let was_started = self.in_checkpoint.swap(false, Ordering::AcqRel);
+        if was_started && r.is_err() {
+            self.end_error_after_start.fetch_add(1, Ordering::AcqRel);
+        }
+        self.inner.on_checkpoint_end(r)
+    }
+    fn encryption_ctx(&self) -> Option<turso_core::EncryptionContext> {
+        self.inner.encryption_ctx()
+    }
+}
+
+/// Regression test for #12648: a new connection opening its pager read mark
+/// must acquire the MVCC blocking checkpoint gate first so an in-flight
+/// blocking checkpoint never fails with Busy after `on_checkpoint_start`.
+#[test]
+fn test_connect_async_takes_checkpoint_gate_before_wal_read_mark() {
+    use std::sync::atomic::AtomicUsize;
+    use turso_core::mvcc::persistent_storage::{DurableStorage, Storage};
+    use turso_core::{ConnectAsyncState, IOResult, OpenFlags, OpenOptions};
+
+    let inner = Arc::new(turso_core::MemoryIO::new());
+    let io = Arc::new(crate::queued_io::QueuedIo::new_with_io(inner));
+    let log_file = io
+        .open_file(":gate:-log", OpenFlags::default(), false)
+        .unwrap();
+    let observe = Arc::new(ObserveCheckpointStorage {
+        inner: Storage::new(log_file, io.clone(), None),
+        start_calls: AtomicUsize::new(0),
+        in_checkpoint: AtomicBool::new(false),
+        end_error_after_start: AtomicUsize::new(0),
+        on_start_hook: Mutex::new(None),
+    });
+
+    let opts = OpenOptions::new(Arc::new(turso_sqlite::SqliteDialect))
+        .db_opts(DatabaseOpts::new().with_mvcc(true))
+        .durable_storage(observe.clone() as Arc<dyn DurableStorage>);
+    let db = Database::open(io.clone(), ":gate:", opts).unwrap();
+    let owner = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    owner
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    owner.execute("CREATE TABLE t(v TEXT)").unwrap();
+    owner.execute("INSERT INTO t VALUES ('a')").unwrap();
+    owner.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    owner.execute("INSERT INTO t VALUES ('b')").unwrap();
+
+    // 1. While connect_async is paused reading page 1, a blocking checkpoint may
+    //    return Busy in AcquireLock, but must never fail after on_checkpoint_start.
+    let mut state = ConnectAsyncState::new();
+    let mut saw_busy = false;
+    let new_conn = loop {
+        match db
+            .connect_async(ConnectOpts::new(SessionRole::Superuser), &mut state)
+            .unwrap()
+        {
+            IOResult::Done(conn) => break conn,
+            IOResult::IO(pending) => {
+                let starts_before = observe.start_calls.load(Ordering::Acquire);
+                let result = owner
+                    .prepare("PRAGMA wal_checkpoint(TRUNCATE)")
+                    .unwrap()
+                    .run_collect_rows();
+                if matches!(result, Err(LimboError::Busy)) {
+                    saw_busy = true;
+                    assert_eq!(
+                        observe.start_calls.load(Ordering::Acquire),
+                        starts_before,
+                        "checkpoint must fail in AcquireLock before on_checkpoint_start"
+                    );
+                } else {
+                    result.unwrap();
+                }
+                pending.wait(io.as_ref()).unwrap();
+            }
+        }
+    };
+    assert!(saw_busy, "expected at least one Busy during page-1 read");
+    assert_eq!(
+        observe.end_error_after_start.load(Ordering::Acquire),
+        0,
+        "on_checkpoint_end must never receive an error after on_checkpoint_start"
+    );
+    assert_eq!(
+        get_rows(&new_conn, "SELECT v FROM t ORDER BY v"),
+        vec![vec![Value::from_text("a")], vec![Value::from_text("b")]]
+    );
+
+    // 2. Dropping ConnectAsyncState while it holds the checkpoint gate + WAL read mark
+    //    releases both so a subsequent blocking checkpoint succeeds.
+    owner.execute("INSERT INTO t VALUES ('c')").unwrap();
+    {
+        let mut abandoned = ConnectAsyncState::new();
+        let mut paused_holding_gate = false;
+        while let IOResult::IO(pending) = db
+            .connect_async(ConnectOpts::new(SessionRole::Superuser), &mut abandoned)
+            .unwrap()
+        {
+            let ckpt_res = owner
+                .prepare("PRAGMA wal_checkpoint(TRUNCATE)")
+                .unwrap()
+                .run_collect_rows();
+            if matches!(ckpt_res, Err(LimboError::Busy)) {
+                paused_holding_gate = true;
+                drop(pending);
+                break;
+            }
+            ckpt_res.unwrap();
+            pending.wait(io.as_ref()).unwrap();
+        }
+        assert!(
+            paused_holding_gate,
+            "expected to pause while ConnectAsyncState held the checkpoint gate"
+        );
+    }
+    owner.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    assert_eq!(observe.end_error_after_start.load(Ordering::Acquire), 0);
+
+    // 3. Reverse direction: while a blocking checkpoint is inside
+    //    `on_checkpoint_start` (holding `blocking_checkpoint_lock` in write mode,
+    //    before `CheckpointWal`), `connect_async` yields without taking WAL read
+    //    mark 0. Once the checkpoint completes, `connect_async` succeeds cleanly.
+    owner.execute("INSERT INTO t VALUES ('d')").unwrap();
+    let waiting_state = Arc::new(Mutex::new(ConnectAsyncState::new()));
+    {
+        let db_hook = db.clone();
+        let io_hook = io.clone();
+        let state_hook = waiting_state.clone();
+        *observe.on_start_hook.lock() = Some(Box::new(move || {
+            let mut st = state_hook.lock();
+            for _ in 0..3 {
+                match db_hook
+                    .connect_async(ConnectOpts::new(SessionRole::Superuser), &mut st)
+                    .unwrap()
+                {
+                    IOResult::IO(pending) => pending.wait(io_hook.as_ref()).unwrap(),
+                    IOResult::Done(_) => {
+                        panic!(
+                            "connect_async must not complete while blocking checkpoint holds gate"
+                        )
+                    }
+                }
+            }
+        }));
+    }
+
+    // The checkpoint must finish cleanly because neither connect took WAL read mark 0.
+    owner.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    assert!(
+        observe.on_start_hook.lock().is_none(),
+        "on_checkpoint_start hook must have fired"
+    );
+    assert_eq!(observe.end_error_after_start.load(Ordering::Acquire), 0);
+
+    // Now waiting_state completes and sees all rows including 'd'.
+    let mut waiting_state = waiting_state.lock();
+    let resumed_conn = loop {
+        match db
+            .connect_async(ConnectOpts::new(SessionRole::Superuser), &mut waiting_state)
+            .unwrap()
+        {
+            IOResult::Done(conn) => break conn,
+            IOResult::IO(pending) => pending.wait(io.as_ref()).unwrap(),
+        }
+    };
+    assert_eq!(
+        get_rows(&resumed_conn, "SELECT v FROM t ORDER BY v"),
+        vec![
+            vec![Value::from_text("a")],
+            vec![Value::from_text("b")],
+            vec![Value::from_text("c")],
+            vec![Value::from_text("d")],
+        ]
+    );
+}
+
+/// Regression test for #13280 review finding: blocking `Database::connect` on
+/// another thread must wait out an in-flight blocking MVCC checkpoint (both
+/// slow explicit TRUNCATE checkpoints and automatic checkpoints) instead of
+/// failing with `Busy` after a few milliseconds.
+#[test]
+fn test_connect_blocking_waits_for_mvcc_checkpoint() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    use turso_core::mvcc::persistent_storage::{DurableStorage, Storage};
+    use turso_core::{OpenFlags, OpenOptions};
+
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("blocking_connect_ckpt.db");
+    let db_path_str = db_path.to_str().unwrap().to_string();
+    let log_path_str = format!("{db_path_str}-log");
+
+    let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    let log_file = io
+        .open_file(&log_path_str, OpenFlags::Create, false)
+        .unwrap();
+    let observe = Arc::new(ObserveCheckpointStorage {
+        inner: Storage::new(log_file, io.clone(), None),
+        start_calls: AtomicUsize::new(0),
+        in_checkpoint: AtomicBool::new(false),
+        end_error_after_start: AtomicUsize::new(0),
+        on_start_hook: Mutex::new(None),
+    });
+
+    let opts = OpenOptions::new(Arc::new(turso_sqlite::SqliteDialect))
+        .db_opts(DatabaseOpts::new().with_mvcc(true))
+        .durable_storage(observe.clone() as Arc<dyn DurableStorage>);
+    let db = Database::open(io.clone(), &db_path_str, opts).unwrap();
+    let owner = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    owner.execute("CREATE TABLE t(v TEXT)").unwrap();
+    owner.execute("INSERT INTO t VALUES ('seed')").unwrap();
+    owner.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+
+    // 1. Slow (~200 ms) blocking TRUNCATE checkpoint on thread A while thread B
+    //    calls blocking `db.connect()`. Thread B must wait until the checkpoint
+    //    finishes and succeed, and the checkpoint must never fail after start.
+    owner
+        .execute("INSERT INTO t VALUES ('during_slow_ckpt')")
+        .unwrap();
+    let (started_tx, started_rx) = mpsc::channel();
+    *observe.on_start_hook.lock() = Some(Box::new(move || {
+        started_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+    }));
+
+    let db_connect = db.clone();
+    let connector = std::thread::spawn(move || {
+        started_rx.recv().unwrap();
+        let t0 = Instant::now();
+        let conn = db_connect
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .expect("blocking connect during 200 ms MVCC checkpoint must wait and succeed");
+        (conn, t0.elapsed())
+    });
+
+    owner.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let (conn, waited) = connector.join().unwrap();
+    assert!(
+        waited >= Duration::from_millis(150),
+        "blocking connect should wait for the 200 ms checkpoint, waited only {waited:?}"
+    );
+    assert_eq!(
+        observe.end_error_after_start.load(Ordering::Acquire),
+        0,
+        "checkpoint must not fail after on_checkpoint_start"
+    );
+    assert_eq!(
+        get_rows(&conn, "SELECT v FROM t ORDER BY v"),
+        vec![
+            vec![Value::from_text("during_slow_ckpt")],
+            vec![Value::from_text("seed")],
+        ]
+    );
+    drop(conn);
+
+    // 2. Concurrent auto-checkpoint + explicit TRUNCATE churn on PlatformIO:
+    //    every blocking `db.connect()` on another thread must succeed with 0 errors.
+    owner
+        .execute("PRAGMA mvcc_checkpoint_threshold = 65536")
+        .unwrap();
+    let starts_before = observe.start_calls.load(Ordering::Acquire);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_reader = stop.clone();
+    let db_reader = db.clone();
+    let reader = std::thread::spawn(move || {
+        let mut ok_count = 0usize;
+        let mut errs = Vec::new();
+        while !stop_reader.load(Ordering::Acquire) || ok_count < 50 {
+            match db_reader.connect(ConnectOpts::new(SessionRole::Superuser)) {
+                Ok(_conn) => ok_count += 1,
+                Err(err) => errs.push(err.to_string()),
+            }
+        }
+        (ok_count, errs)
+    });
+
+    let payload = "x".repeat(2000);
+    for batch in 0..20 {
+        for _ in 0..20 {
+            owner
+                .execute(format!("INSERT INTO t VALUES ('{payload}')"))
+                .unwrap();
+        }
+        if batch % 5 == 4 {
+            let _ = owner
+                .prepare("PRAGMA wal_checkpoint(TRUNCATE)")
+                .unwrap()
+                .run_collect_rows();
+        }
+    }
+    stop.store(true, Ordering::Release);
+    let (ok_count, errs) = reader.join().unwrap();
+    assert!(
+        observe.start_calls.load(Ordering::Acquire) > starts_before + 4,
+        "expected automatic checkpoints to trigger in addition to explicit TRUNCATEs"
+    );
+    assert!(
+        errs.is_empty(),
+        "expected 0 errors from concurrent blocking connect(), got {} errors (ok={ok_count}): {:?}",
+        errs.len(),
+        &errs[..errs.len().min(5)]
+    );
+    assert_eq!(
+        observe.end_error_after_start.load(Ordering::Acquire),
+        0,
+        "checkpoint must not fail after on_checkpoint_start under concurrent blocking connects"
+    );
+}
