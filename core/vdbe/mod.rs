@@ -1459,6 +1459,20 @@ impl ProgramState {
         matches!(self.execution_state, ProgramExecutionState::Interrupting)
     }
 
+    /// Binds a copy of `text`, written into the parameter's own buffer when it has one.
+    pub fn bind_text_copy(&mut self, index: NonZero<usize>, text: &str) -> Result<()> {
+        let i = index.get() - 1;
+        if let Some(Value::Text(existing)) = self.parameters.get_mut(i) {
+            if let std::borrow::Cow::Owned(buf) = &mut existing.value {
+                buf.clear();
+                buf.push_str(text);
+                existing.subtype = crate::types::TextSubtype::Text;
+                return Ok(());
+            }
+        }
+        self.bind_at(index, Value::from_text(text.to_owned()))
+    }
+
     pub fn bind_at(&mut self, index: NonZero<usize>, mut value: Value) -> Result<()> {
         self.registers.nan_policy().normalize(&mut value);
         let i = index.get() - 1;

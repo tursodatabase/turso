@@ -1607,6 +1607,11 @@ impl Statement {
         self.program.parameters.index(name)
     }
 
+    /// Binds a copy of `text`, reusing the parameter's buffer when it has one.
+    pub fn bind_text_copy(&mut self, index: NonZero<usize>, text: &str) -> Result<()> {
+        self.state.bind_text_copy(index, text)
+    }
+
     pub fn bind_at(&mut self, index: NonZero<usize>, value: Value) -> Result<()> {
         self.state.bind_at(index, value)?;
         Ok(())

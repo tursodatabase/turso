@@ -2061,29 +2061,30 @@ pub unsafe extern "C" fn sqlite3_bind_text(
         .map(|f| f as *const ffi::c_void)
         .unwrap_or(static_ptr);
 
-    let str_value = if len < 0 {
+    // Checked in place: the text is copied only where it has to be (TRANSIENT).
+    let str_value: &str = if len < 0 {
         match CStr::from_ptr(text).to_str() {
-            Ok(s) => s.to_owned(),
+            Ok(s) => s,
             Err(_) => return SQLITE_ERROR,
         }
     } else {
         let slice = std::slice::from_raw_parts(text.cast::<u8>(), len as usize);
         match std::str::from_utf8(slice) {
-            Ok(s) => s.to_owned(),
+            Ok(s) => s,
             Err(_) => return SQLITE_ERROR,
         }
     };
 
     if ptr_val == transient_ptr {
-        let val = Value::from_text(str_value);
-        let result = stmt_ref.stmt.bind_at(index, val);
+        let result = stmt_ref.stmt.bind_text_copy(index, str_value);
         let rc = sqlite3_bind_result(stmt_ref, result);
         if rc != SQLITE_OK {
             return rc;
         }
     } else if ptr_val == static_ptr {
         let slice = std::slice::from_raw_parts(text.cast::<u8>(), str_value.len());
-        let val = Value::from_text(std::str::from_utf8(slice).unwrap());
+        // SAFETY: `str_value` above is these same bytes, checked as UTF-8.
+        let val = Value::from_text(std::str::from_utf8_unchecked(slice));
         let result = stmt_ref.stmt.bind_at(index, val);
         let rc = sqlite3_bind_result(stmt_ref, result);
         if rc != SQLITE_OK {
@@ -2091,7 +2092,8 @@ pub unsafe extern "C" fn sqlite3_bind_text(
         }
     } else {
         let slice = std::slice::from_raw_parts(text.cast::<u8>(), str_value.len());
-        let val = Value::from_text(std::str::from_utf8(slice).unwrap());
+        // SAFETY: `str_value` above is these same bytes, checked as UTF-8.
+        let val = Value::from_text(std::str::from_utf8_unchecked(slice));
         let result = stmt_ref.stmt.bind_at(index, val);
         let rc = sqlite3_bind_result(stmt_ref, result);
         if rc != SQLITE_OK {
