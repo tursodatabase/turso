@@ -200,3 +200,43 @@ expect {
     1|0n
     2|0n
 }
+
+# A subquery in the result list of an aggregate without rows runs once, like in
+# SQLite. The query reads NULL for the columns of the outer table, so each test
+# also checks that no value of the row that the WHERE clause skipped leaks in.
+
+@setup single-row
+@skip-if sqlite "uses the Turso test-only counter"
+test zero-rows-correlated-result-subquery-runs-once {
+    SELECT count(*), (SELECT test_nondet_counter() * 0 + coalesce(t.c, 7)) FROM t WHERE a < -999;
+    SELECT test_nondet_counter();
+}
+expect {
+    0|7
+    1
+}
+
+@setup single-row
+@skip-if sqlite "uses the Turso test-only counter"
+test zero-rows-two-correlated-result-subqueries-run-once-each {
+    SELECT count(*),
+           (SELECT test_nondet_counter() * 0 + coalesce(t.c, 7)),
+           (SELECT test_nondet_counter() * 0 + coalesce(length(t.b), 8))
+    FROM t WHERE a < -999;
+    SELECT test_nondet_counter();
+}
+expect {
+    0|7|8
+    2
+}
+
+@setup single-row
+@skip-if sqlite "uses the Turso test-only counter"
+test zero-rows-result-subquery-over-outer-aggregate-runs-once {
+    SELECT count(*), (SELECT test_nondet_counter() * 0 + coalesce(sum(t.c), 0) + coalesce(t.c, 7)) FROM t WHERE a < -999;
+    SELECT test_nondet_counter();
+}
+expect {
+    0|7
+    1
+}

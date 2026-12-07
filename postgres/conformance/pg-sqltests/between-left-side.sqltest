@@ -1,0 +1,54 @@
+@database :memory:
+
+# A BETWEEN whose left side holds a subquery or a volatile call must keep working
+# when its bounds have other types than the left side. The two comparisons can
+# need different casts of the left side, as in `date >= timestamp AND date <= date`.
+
+test between-subquery-left-side-with-bounds-of-other-types {
+    CREATE TABLE t (id int);
+    INSERT INTO t VALUES (1);
+    SELECT id FROM t WHERE (SELECT '2024-01-01'::date) BETWEEN '2024-01-01'::timestamp AND '2024-12-31'::date;
+    SELECT id FROM t WHERE (SELECT '2024-01-01'::date) NOT BETWEEN '2025-01-01'::timestamp AND '2025-12-31'::date;
+}
+expect {
+    1
+    1
+}
+
+test between-row-with-volatile-left-side-and-bounds-of-other-types {
+    CREATE TABLE t (id int);
+    INSERT INTO t VALUES (1);
+    SELECT id FROM t WHERE (random() * 0, '2024-01-01'::date) BETWEEN (0.0, '2024-01-01'::timestamp) AND (1.0, '2024-12-31'::timestamp);
+}
+expect {
+    1
+}
+
+# A literal bound is read as an oidvector. An oidvector is ordered by its length
+# first, so `1 1` is above `9`. Row 4 shows that the BETWEEN uses this order.
+test between-subquery-left-side-with-literal-bounds-of-a-custom-operator {
+    CREATE TABLE t (id int, v oidvector);
+    INSERT INTO t VALUES (1, '10'), (2, '1'), (3, '1 3'), (4, '1 1');
+    SELECT id FROM t WHERE (SELECT t.v) BETWEEN '9' AND '1 2' ORDER BY id;
+    SELECT id FROM t WHERE (SELECT t.v) NOT BETWEEN '9' AND '1 2' ORDER BY id;
+}
+expect {
+    1
+    4
+    2
+    3
+}
+
+# A BETWEEN in a result column keeps the left side in one register. Each
+# comparison still reads a literal left side as the type of its bound.
+test between-literal-left-side-in-result-column-takes-the-type-of-the-bounds {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE t (id int, d1 date, d2 date, m1 mood, m2 mood, v1 oidvector, v2 oidvector);
+    INSERT INTO t VALUES (1, '2024-01-01', '2024-12-31', 'sad', 'ok', '1', '1 1'), (2, '2025-01-01', '2025-12-31', 'ok', 'happy', '10', '1 3'), (3, '2024-01-01', '2024-12-31', 'happy', 'happy', '1', '1 1');
+    SELECT id, '2024-06-01' BETWEEN d1 AND d2, 'ok' BETWEEN m1 AND m2, '9' BETWEEN v1 AND v2 FROM t ORDER BY id;
+}
+expect {
+    1|t|t|t
+    2|f|t|f
+    3|t|f|t
+}

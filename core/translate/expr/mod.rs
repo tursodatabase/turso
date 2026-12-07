@@ -99,7 +99,10 @@ pub(crate) use affinity::{
 pub(crate) use arrays::{emit_array_leaf_loop, emit_custom_type_encode_columns, ArrayInput};
 pub(crate) use binary::{row_value_component_expr, row_value_len};
 pub use binding::{bind_and_rewrite_expr, bind_names_and_subqueries, BindScope};
-pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
+pub(super) use binding::{
+    find_result_column_by_alias, find_unqualified_column, for_each_outer_read,
+    lookup_unqualified_column,
+};
 pub(crate) use columns::{emit_encoded_default, DefaultTarget};
 pub use columns::{emit_stored_column, emit_table_column};
 pub use condition::translate_condition_expr;
@@ -124,6 +127,7 @@ pub(crate) use emission::{
     emit_returning_results, emit_returning_scan_back, restore_returning_row_image_in_cache,
     seed_returning_row_image_in_cache,
 };
+pub(super) use metadata::build_between_terms;
 pub use metadata::ConditionMetadata;
 pub(crate) use translator::is_sqlite_cast_to;
 pub use translator::{
@@ -138,7 +142,7 @@ pub use vectors::expr_vector_size;
 pub(crate) use walk::expression_can_fail_on_input;
 pub use walk::{
     expr_contains_function_that_changes_within_statement,
-    expr_contains_nondeterministic_scalar_function, expr_references_any_subquery,
-    expr_references_outer_query, expr_references_subquery_id, walk_expr, walk_expr_mut,
-    walk_expr_mut_post, WalkControl,
+    expr_contains_nondeterministic_scalar_function, expr_contains_subquery,
+    expr_references_any_subquery, expr_references_outer_query, expr_references_subquery_id,
+    walk_expr, walk_expr_mut, walk_expr_mut_post, WalkControl,
 };

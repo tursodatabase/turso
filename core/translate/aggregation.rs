@@ -159,8 +159,9 @@ pub fn emit_ungrouped_aggregation<'a>(
         }
         // A result column subquery that runs inside the loop last ran for a
         // row that never reached the aggregate. Run it again so that it reads
-        // the NULL row too.
-        for subquery in output_subqueries.iter() {
+        // the NULL row too. The plan still holds the states from the loop,
+        // before output_subqueries ran against the saved row.
+        for subquery in &plan.non_from_clause_subqueries {
             if let SubqueryState::Evaluated {
                 evaluated_at: EvalAt::Loop(_),
                 subroutine: Some(subroutine),

@@ -93,6 +93,10 @@ pub struct BindScope<'a> {
     /// init.busy is set. A call of an unknown function is then not an error
     /// here. It fails when a statement translates the call.
     pub(crate) stored_schema: bool,
+    /// The clause is a copy bound only to inspect what its names stand for.
+    /// Binding it adds nothing to a query, so a subquery that an alias names
+    /// keeps the id it has. See [BindScope::detached].
+    pub(crate) inspect_only: bool,
 
     // Outputs.
     /// The lists of the query that the clause belongs to. Binding the clause
@@ -225,6 +229,67 @@ pub(crate) struct SubqueryOuterReads {
     /// The nearest query that computes an aggregate call in them, and the
     /// name of that call.
     aggregate_owner: Option<(usize, String)>,
+}
+
+impl<'a> BindScope<'a> {
+    /// A copy of this scope for binding a copy of an expression only to
+    /// inspect it. The copy sees the same names, but binding with it writes
+    /// to none of the outputs: not the lists of the query, not the held
+    /// error, not the reads of an enclosing query. It has no parent, so the
+    /// caller links the copies of the chain again.
+    ///
+    /// The pattern lists every field on purpose. A field that is added later
+    /// does not compile until someone decides how an inspecting bind treats
+    /// it.
+    pub(crate) fn detached(&self) -> BindScope<'a> {
+        let BindScope {
+            aliases,
+            aliases_before_columns,
+            hidden_tables,
+            pseudo_tables,
+            parent: _,
+            lateral,
+            hides_enclosing_queries,
+            ctes,
+            clause,
+            allows_aggregates,
+            computes_aggregates: _,
+            allows_windows: _,
+            never_evaluated,
+            nested_from_clause,
+            self_reference,
+            stored_schema,
+            inspect_only: _,
+            query: _,
+            held_error: _,
+            outer_reads: _,
+            subquery_reads_aggregate: _,
+        } = *self;
+        BindScope {
+            aliases,
+            aliases_before_columns,
+            hidden_tables,
+            pseudo_tables,
+            parent: None,
+            lateral,
+            hides_enclosing_queries,
+            ctes,
+            clause,
+            allows_aggregates,
+            // An aggregate or a window call has no list to join without a query.
+            computes_aggregates: false,
+            allows_windows: false,
+            never_evaluated,
+            nested_from_clause,
+            self_reference,
+            stored_schema,
+            inspect_only: true,
+            query: None,
+            held_error: None,
+            outer_reads: None,
+            subquery_reads_aggregate: None,
+        }
+    }
 }
 
 impl BindScope<'_> {
@@ -2121,6 +2186,11 @@ fn copy_subqueries_of_alias_value(
     resolver: &Resolver<'_>,
     planning: &mut Option<(&mut ProgramBuilder, &Arc<crate::Connection>)>,
 ) -> Result<()> {
+    if scope.inspect_only {
+        // A copy that is bound only to inspect an alias can read the subquery
+        // ids that the alias has.
+        return Ok(());
+    }
     walk_expr_mut(value, &mut |expr: &mut Expr| -> Result<WalkControl> {
         let Expr::SubqueryResult { subquery_id, .. } = expr else {
             return Ok(WalkControl::Continue);
@@ -2695,7 +2765,7 @@ fn outer_result_column_value(
 }
 
 /// The first result column whose alias is `name`.
-fn find_result_column_by_alias<'a>(
+pub(in crate::translate) fn find_result_column_by_alias<'a>(
     result_columns: &'a [ResultSetColumn],
     name: &str,
 ) -> Option<&'a ResultSetColumn> {

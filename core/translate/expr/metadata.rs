@@ -29,70 +29,189 @@ pub(super) fn translate_between_expr(
     between_expr: &ast::Expr,
     target_register: usize,
     resolver: &Resolver,
+    emit_mode: BinaryEmitMode,
 ) -> Result<usize> {
-    let mut between_expr = between_expr.clone();
     let ast::Expr::Between {
-        ref mut lhs,
+        lhs,
         not,
-        ref mut start,
-        ref mut end,
+        start,
+        end,
     } = between_expr
     else {
         unreachable!("translate_between_expr expects Expr::Between");
     };
-
-    let lhs_len = expr_vector_size(lhs)?;
-    let lhs_reg = program.alloc_registers(lhs_len);
-    translate_row_value(program, referenced_tables, lhs, lhs_len, lhs_reg, resolver)?;
-
-    let mut between_resolver = resolver.fork_with_expr_cache();
-    between_resolver.enable_expr_to_reg_cache();
-    for idx in 0..lhs_len {
-        let component = row_value_component_expr(lhs, idx)?.into_owned();
-        between_resolver.cache_expr_reg(std::borrow::Cow::Owned(component), lhs_reg + idx);
+    let (lower_expr, upper_expr, combine_op) =
+        build_between_terms(*lhs.clone(), *not, *start.clone(), *end.clone());
+    expr_vector_size(between_expr)?;
+    let lhs_arity = expr_vector_size(lhs)?;
+    if lhs_arity > 1
+        && !expr_contains_subquery(lhs)
+        && !expr_contains_nondeterministic_scalar_function(lhs, resolver)?
+    {
+        let expr = ast::Expr::Binary(Box::new(lower_expr), combine_op, Box::new(upper_expr));
+        match emit_mode {
+            BinaryEmitMode::Value => {
+                translate_expr(program, referenced_tables, &expr, target_register, resolver)?;
+            }
+            BinaryEmitMode::Condition(metadata) => {
+                translate_condition_expr(
+                    program,
+                    referenced_tables.expect("conditions require table references"),
+                    &expr,
+                    metadata,
+                    resolver,
+                )?;
+            }
+        }
+        return Ok(target_register);
     }
 
-    let (lower_expr, upper_expr, combine_op) = build_between_terms(
-        std::mem::take(lhs),
-        not,
-        std::mem::take(start),
-        std::mem::take(end),
-    );
-    let lower_reg = program.alloc_register();
-    translate_expr(
+    let lhs_reg = program.alloc_registers(lhs_arity);
+    translate_row_value(
         program,
         referenced_tables,
-        &lower_expr,
-        lower_reg,
-        &between_resolver,
+        lhs,
+        lhs_arity,
+        lhs_reg,
+        resolver,
     )?;
-    let upper_reg = program.alloc_register();
-    translate_expr(
-        program,
-        referenced_tables,
-        &upper_expr,
-        upper_reg,
-        &between_resolver,
-    )?;
+    let next_comparison = program.allocate_label();
+    let mut result_regs = [0; 2];
+    for (index, expr) in [&lower_expr, &upper_expr].into_iter().enumerate() {
+        let is_lower = index == 0;
+        let mode = match emit_mode {
+            BinaryEmitMode::Condition(metadata) if is_lower => BinaryEmitMode::Condition(if *not {
+                ConditionMetadata {
+                    jump_if_condition_is_true: true,
+                    jump_target_when_false: next_comparison,
+                    jump_target_when_null: next_comparison,
+                    ..metadata
+                }
+            } else {
+                ConditionMetadata {
+                    jump_if_condition_is_true: false,
+                    jump_target_when_true: next_comparison,
+                    ..metadata
+                }
+            }),
+            mode => mode,
+        };
+        // A constant in the upper bound can fail. It must stay behind the branch.
+        let span = (!is_lower && matches!(mode, BinaryEmitMode::Condition(_)))
+            .then(|| program.constants_in_place_start());
+        result_regs[index] = program.alloc_register();
+        let result = emit_between_comparison(
+            program,
+            referenced_tables,
+            expr,
+            lhs_reg,
+            lhs_arity,
+            result_regs[index],
+            resolver,
+            mode,
+        );
+        if let Some(span) = span {
+            program.constant_spans_invalidate_after(span);
+        }
+        result?;
+        if is_lower {
+            program.preassign_label_to_next_insn(next_comparison);
+        }
+    }
 
-    program.emit_insn(match combine_op {
-        ast::Operator::And => Insn::And {
-            lhs: lower_reg,
-            rhs: upper_reg,
-            dest: target_register,
-        },
-        ast::Operator::Or => Insn::Or {
-            lhs: lower_reg,
-            rhs: upper_reg,
-            dest: target_register,
-        },
-        _ => unreachable!("BETWEEN combine operator must be AND/OR"),
-    });
+    if matches!(emit_mode, BinaryEmitMode::Value) {
+        let [lower_reg, upper_reg] = result_regs;
+        program.emit_insn(match combine_op {
+            ast::Operator::And => Insn::And {
+                lhs: lower_reg,
+                rhs: upper_reg,
+                dest: target_register,
+            },
+            ast::Operator::Or => Insn::Or {
+                lhs: lower_reg,
+                rhs: upper_reg,
+                dest: target_register,
+            },
+            _ => unreachable!("BETWEEN combine operator must be AND/OR"),
+        });
+    }
 
     Ok(target_register)
 }
 
-pub(super) fn build_between_terms(
+/// Emits one comparison from the saved left operand. The two bounds can
+/// require different types or affinities for that operand.
+#[allow(clippy::too_many_arguments)]
+fn emit_between_comparison(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    expr: &ast::Expr,
+    lhs_reg: usize,
+    arity: usize,
+    result_reg: usize,
+    resolver: &Resolver,
+    mode: BinaryEmitMode,
+) -> Result<()> {
+    let ast::Expr::Binary(lhs, op, bound) = expr else {
+        unreachable!("BETWEEN terms must be comparisons");
+    };
+    let bound_reg = program.alloc_registers(arity);
+    let lhs_reg = translate_in_lhs_for_element(
+        program,
+        referenced_tables,
+        lhs,
+        lhs_reg,
+        arity,
+        bound,
+        resolver,
+    )?;
+    translate_compared_operand(program, referenced_tables, bound, lhs, bound_reg, resolver)?;
+    if arity == 1 {
+        return match mode {
+            BinaryEmitMode::Value => emit_binary_insn(
+                program,
+                op,
+                lhs_reg,
+                bound_reg,
+                result_reg,
+                lhs,
+                bound,
+                referenced_tables,
+                resolver,
+            ),
+            BinaryEmitMode::Condition(metadata) => emit_binary_condition_insn(
+                program,
+                op,
+                lhs_reg,
+                bound_reg,
+                result_reg,
+                lhs,
+                bound,
+                referenced_tables,
+                metadata,
+                resolver,
+            ),
+        };
+    }
+    emit_binary_expr_row_valued(
+        program,
+        op,
+        lhs_reg,
+        bound_reg,
+        arity,
+        result_reg,
+        lhs,
+        bound,
+        referenced_tables,
+        resolver,
+    )?;
+    if let BinaryEmitMode::Condition(metadata) = mode {
+        emit_cond_jump(program, metadata, result_reg);
+    }
+    Ok(())
+}
+
+pub(in crate::translate) fn build_between_terms(
     lhs: ast::Expr,
     not: bool,
     start: ast::Expr,
