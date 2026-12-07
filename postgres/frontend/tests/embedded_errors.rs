@@ -706,6 +706,75 @@ fn foreign_key_restrict_applies_only_to_its_own_action() {
 }
 
 #[test]
+fn foreign_key_violation_of_several_rows_reports_the_first_row() {
+    let (_io, conn) = pg_connection_with_fk();
+    for sql in [
+        "CREATE TABLE parent (id INT PRIMARY KEY)",
+        "CREATE TABLE child (pid INT REFERENCES parent(id))",
+        "INSERT INTO parent VALUES (1), (2), (3)",
+        "INSERT INTO child VALUES (1), (3)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for (sql, detail) in [
+        (
+            "DELETE FROM parent",
+            "Key (id)=(1) is still referenced from table \"child\".",
+        ),
+        (
+            "INSERT INTO child VALUES (98), (99)",
+            "Key (pid)=(98) is not present in table \"parent\".",
+        ),
+    ] {
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "23503", "{sql}");
+        assert_eq!(
+            constraint_violation(&e).detail.as_deref(),
+            Some(detail),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn foreign_key_violation_does_not_name_a_key_that_a_later_row_repaired() {
+    let cases: [(&[&str], &str, &str); 2] = [
+        (
+            &["CREATE TABLE t (id INT PRIMARY KEY, pid INT REFERENCES t(id))"],
+            // Row 3 adds key 12, which row 2 references. Key 99 stays missing.
+            "INSERT INTO t VALUES (10, 99), (11, 12), (12, NULL)",
+            "Key (pid)=(12)",
+        ),
+        (
+            &[
+                "CREATE TABLE parent (id INT PRIMARY KEY)",
+                "CREATE TABLE child (pid INT REFERENCES parent(id))",
+                "INSERT INTO parent VALUES (1), (2), (3)",
+                "INSERT INTO child VALUES (1), (2)",
+            ],
+            // Row 3 puts back key 2, which row 2 removed. Key 1 stays removed.
+            "UPDATE parent SET id = CASE id WHEN 1 THEN 11 WHEN 2 THEN 12 ELSE 2 END",
+            "Key (id)=(2)",
+        ),
+    ];
+    for (setup, sql, repaired_key) in cases {
+        let (_io, conn) = pg_connection_with_fk();
+        for statement in setup {
+            conn.execute(*statement).unwrap();
+        }
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "23503", "{sql}");
+        assert!(
+            !e.detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with(repaired_key)),
+            "{sql}: {:?}",
+            e.detail
+        );
+    }
+}
+
+#[test]
 fn foreign_key_restrict_reports_a_row_that_references_its_own_old_key() {
     let (_io, conn) = pg_connection_with_fk();
     conn.execute(

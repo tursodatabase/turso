@@ -18202,19 +18202,26 @@ pub fn op_fk_counter(
         insn
     );
     if !*deferred {
+        let open_before = state.get_fk_immediate_violations_during_stmt();
         state.increment_fk_immediate_violations_during_stmt(*increment_value);
-        if state.get_fk_immediate_violations_during_stmt() == 0 {
+
+        if *increment_value < 0 {
+            // The counter is a total, so a decrement may repair the violation
+            // whose info is kept. Report no key rather than one that a later
+            // row added.
             state.fk_immediate_violation = None;
-        } else if *increment_value > 0 {
-            if let Some(info) = constraint_info.as_deref() {
-                state.fk_immediate_violation = Some(build_constraint_violation_error(
+        } else if *increment_value > 0 && open_before == 0 {
+            // With no decrement since, the violation that took the count off
+            // zero is the first one still open, which PostgreSQL reports.
+            state.fk_immediate_violation = constraint_info.as_deref().map(|info| {
+                build_constraint_violation_error(
                     program,
                     state,
                     Some(info),
                     SQLITE_CONSTRAINT_FOREIGNKEY,
                     "FOREIGN KEY constraint failed",
-                ));
-            }
+                )
+            });
         }
     } else {
         // Transaction-level counter: add/subtract for deferred FKs.
