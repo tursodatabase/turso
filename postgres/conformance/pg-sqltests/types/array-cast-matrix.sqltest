@@ -449,6 +449,15 @@ expect {
     {1,2}
 }
 
+test int2a-explicit-varchar3-arr {
+    CREATE TABLE s (a smallint[]);
+    INSERT INTO s VALUES ('{1,2}');
+    SELECT ((a)::varchar(3)[])::text FROM s;
+}
+expect {
+    {1,2}
+}
+
 test int2a-assign-varchar3-arr {
     CREATE TABLE s (a smallint[]);
     INSERT INTO s VALUES ('{1,2}');
@@ -980,6 +989,15 @@ test int4a-assign-varchar-arr {
     CREATE TABLE d (x varchar[]);
     INSERT INTO d SELECT a FROM s;
     SELECT x::text FROM d;
+}
+expect {
+    {1,2}
+}
+
+test int4a-explicit-varchar3-arr {
+    CREATE TABLE s (a int[]);
+    INSERT INTO s VALUES ('{1,2}');
+    SELECT ((a)::varchar(3)[])::text FROM s;
 }
 expect {
     {1,2}
@@ -1523,6 +1541,15 @@ expect {
     {}
 }
 
+test int4a-empty-explicit-varchar3-arr {
+    CREATE TABLE s (a int[]);
+    INSERT INTO s VALUES ('{}');
+    SELECT ((a)::varchar(3)[])::text FROM s;
+}
+expect {
+    {}
+}
+
 test int4a-empty-assign-varchar3-arr {
     CREATE TABLE s (a int[]);
     INSERT INTO s VALUES ('{}');
@@ -2056,6 +2083,15 @@ test int4a-null-assign-varchar-arr {
     CREATE TABLE d (x varchar[]);
     INSERT INTO d SELECT a FROM s;
     SELECT x::text FROM d;
+}
+expect {
+    
+}
+
+test int4a-null-explicit-varchar3-arr {
+    CREATE TABLE s (a int[]);
+    INSERT INTO s VALUES (NULL);
+    SELECT ((a)::varchar(3)[])::text FROM s;
 }
 expect {
     
@@ -2598,6 +2634,15 @@ expect {
     {1,NULL}
 }
 
+test int4a-nullelem-explicit-varchar3-arr {
+    CREATE TABLE s (a int[]);
+    INSERT INTO s VALUES ('{1,NULL}');
+    SELECT ((a)::varchar(3)[])::text FROM s;
+}
+expect {
+    {1,NULL}
+}
+
 test int4a-nullelem-assign-varchar3-arr {
     CREATE TABLE s (a int[]);
     INSERT INTO s VALUES ('{1,NULL}');
@@ -3130,6 +3175,15 @@ test int4a-bound-assign-varchar-arr {
     CREATE TABLE d (x varchar[]);
     INSERT INTO d SELECT a FROM s;
     SELECT x::text FROM d;
+}
+expect {
+    [0:1]={1,2}
+}
+
+test int4a-bound-explicit-varchar3-arr {
+    CREATE TABLE s (a int[]);
+    INSERT INTO s VALUES ('[0:1]={1,2}');
+    SELECT ((a)::varchar(3)[])::text FROM s;
 }
 expect {
     [0:1]={1,2}
@@ -3668,6 +3722,15 @@ expect {
     {1,3000000000}
 }
 
+test int8a-explicit-varchar3-arr {
+    CREATE TABLE s (a bigint[]);
+    INSERT INTO s VALUES ('{1,3000000000}');
+    SELECT ((a)::varchar(3)[])::text FROM s;
+}
+expect {
+    {1,300}
+}
+
 test int8a-assign-varchar3-arr {
     CREATE TABLE s (a bigint[]);
     INSERT INTO s VALUES ('{1,3000000000}');
@@ -4203,6 +4266,15 @@ expect {
     {1.5,2}
 }
 
+test f8a-explicit-varchar3-arr {
+    CREATE TABLE s (a float8[]);
+    INSERT INTO s VALUES ('{1.5,2}');
+    SELECT ((a)::varchar(3)[])::text FROM s;
+}
+expect {
+    {1.5,2}
+}
+
 test f8a-assign-varchar3-arr {
     CREATE TABLE s (a float8[]);
     INSERT INTO s VALUES ('{1.5,2}');
@@ -4733,6 +4805,15 @@ expect {
     {a,"b c"}
 }
 
+test texta-explicit-varchar3-arr {
+    CREATE TABLE s (a text[]);
+    INSERT INTO s VALUES ('{a,"b c"}');
+    SELECT ((a)::varchar(3)[])::text FROM s;
+}
+expect {
+    {a,"b c"}
+}
+
 test texta-assign-varchar3-arr {
     CREATE TABLE s (a text[]);
     INSERT INTO s VALUES ('{a,"b c"}');
@@ -5256,6 +5337,15 @@ test texta-nullelem-assign-varchar-arr {
     CREATE TABLE d (x varchar[]);
     INSERT INTO d SELECT a FROM s;
     SELECT x::text FROM d;
+}
+expect {
+    {a,NULL}
+}
+
+test texta-nullelem-explicit-varchar3-arr {
+    CREATE TABLE s (a text[]);
+    INSERT INTO s VALUES ('{a,NULL}');
+    SELECT ((a)::varchar(3)[])::text FROM s;
 }
 expect {
     {a,NULL}
@@ -5791,6 +5881,15 @@ expect {
     {true,false}
 }
 
+test boola-explicit-varchar3-arr {
+    CREATE TABLE s (a boolean[]);
+    INSERT INTO s VALUES ('{t,f}');
+    SELECT ((a)::varchar(3)[])::text FROM s;
+}
+expect {
+    {tru,fal}
+}
+
 test boola-assign-varchar3-arr {
     CREATE TABLE s (a boolean[]);
     INSERT INTO s VALUES ('{t,f}');
@@ -6320,6 +6419,15 @@ expect {
     {a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}
 }
 
+test uuida-explicit-varchar3-arr {
+    CREATE TABLE s (a uuid[]);
+    INSERT INTO s VALUES ('{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}');
+    SELECT ((a)::varchar(3)[])::text FROM s;
+}
+expect {
+    {a0e}
+}
+
 test uuida-assign-varchar3-arr {
     CREATE TABLE s (a uuid[]);
     INSERT INTO s VALUES ('{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}');
@@ -6847,6 +6955,15 @@ test vca-assign-varchar-arr {
 }
 expect {
     {ab,cdef}
+}
+
+test vca-explicit-varchar3-arr {
+    CREATE TABLE s (a varchar(5)[]);
+    INSERT INTO s VALUES ('{ab,cdef}');
+    SELECT ((a)::varchar(3)[])::text FROM s;
+}
+expect {
+    {ab,cde}
 }
 
 test vca-assign-varchar3-arr {
@@ -7422,6 +7539,16 @@ expect {
     {a,b}
 }
 
+test enuma-explicit-varchar3-arr {
+    CREATE TYPE mood AS ENUM ('a', 'b');
+    CREATE TABLE s (a mood[]);
+    INSERT INTO s VALUES ('{a,b}');
+    SELECT ((a)::varchar(3)[])::text FROM s;
+}
+expect {
+    {a,b}
+}
+
 test enuma-assign-varchar3-arr {
     CREATE TYPE mood AS ENUM ('a', 'b');
     CREATE TABLE s (a mood[]);
@@ -7673,6 +7800,13 @@ expect {
     {1,2}
 }
 
+test lit-int4-explicit-varchar3-arr {
+    SELECT ((ARRAY[1,2])::varchar(3)[])::text;
+}
+expect {
+    {1,2}
+}
+
 test lit-int4-explicit-boolean-arr {
     SELECT (ARRAY[1,2])::boolean[];
 }
@@ -7848,6 +7982,13 @@ expect {
 
 test lit-text-explicit-varchar-arr {
     SELECT (ARRAY['a','b'])::varchar[];
+}
+expect {
+    {a,b}
+}
+
+test lit-text-explicit-varchar3-arr {
+    SELECT ((ARRAY['a','b'])::varchar(3)[])::text;
 }
 expect {
     {a,b}
@@ -8031,6 +8172,13 @@ expect {
 
 test lit-num-text-explicit-varchar-arr {
     SELECT (ARRAY['1','2'])::varchar[];
+}
+expect {
+    {1,2}
+}
+
+test lit-num-text-explicit-varchar3-arr {
+    SELECT ((ARRAY['1','2'])::varchar(3)[])::text;
 }
 expect {
     {1,2}
@@ -8230,6 +8378,14 @@ expect {
 test lit-enum-explicit-varchar-arr {
     CREATE TYPE mood AS ENUM ('a', 'b');
     SELECT (ARRAY['a','b']::mood[])::varchar[];
+}
+expect {
+    {a,b}
+}
+
+test lit-enum-explicit-varchar3-arr {
+    CREATE TYPE mood AS ENUM ('a', 'b');
+    SELECT ((ARRAY['a','b']::mood[])::varchar(3)[])::text;
 }
 expect {
     {a,b}
@@ -8625,6 +8781,29 @@ expect {
     {1,2}
 }
 
+test string-literal-cast-to-varchar3-array-truncates {
+    SELECT ('{abcdef,gh}'::varchar(3)[])::text;
+}
+expect {
+    {abc,gh}
+}
+
+test text-cast-to-varchar3-array-truncates {
+    SELECT ('{abcdef,gh}'::text::varchar(3)[])::text;
+}
+expect {
+    {abc,gh}
+}
+
+test text-column-cast-to-varchar3-array-truncates {
+    CREATE TABLE s (a text);
+    INSERT INTO s VALUES ('{abcdef}');
+    SELECT (a::varchar(3)[])::text FROM s;
+}
+expect {
+    {abc}
+}
+
 test string-literal-cast-to-int-array-bad-element {
     SELECT '{x}'::int[];
 }
@@ -8640,15 +8819,12 @@ expect {
     3
 }
 
-@compat-gap "cast:_text -> _varchar"
 test array-cast-to-more-dimensions-than-written {
     SELECT (ARRAY['abcdef']::varchar(3)[][])::text;
 }
 expect {
     {abc}
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test create-table-int-array-default-is-int {
     CREATE TABLE t (y int[] DEFAULT 5);
@@ -8770,6 +8946,13 @@ test array-cast-uuid-array-to-text {
 }
 expect {
     {a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}
+}
+
+test array-cast-varchar-array-truncates-explicit {
+    SELECT (ARRAY['abcdef']::text[]::varchar(3)[])::text;
+}
+expect {
+    {abc}
 }
 
 test array-cast-empty-array {

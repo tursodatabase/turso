@@ -45,15 +45,44 @@ expect {
     {1,2}
 }
 
-@compat-gap "cast:nested array literal -> varchar(n)[]"
 test nested-array-literal-cast-to-a-varchar-array {
     SELECT '{{repeat:1:{}}{ab,cd},{ef,gh}}'::varchar(1)[];
 }
 expect {
     {{repeat:1:{}}{a,c},{e,g}}
 }
-@sqlstate 0A000
-expect @tursopg error {}
+
+test braces-inside-a-quoted-element-are-not-nesting {
+    SELECT length(('{"=' || chr(123) || chr(123) || '"}')::varchar(5)[]::text);
+}
+expect {
+    7
+}
+
+test malformed-literal-cast-to-a-varchar-array {
+    SELECT 'abc'::varchar(5)[];
+}
+@sqlstate 22P02
+expect error {}
+
+test brace-in-an-unquoted-element-is-malformed {
+    SELECT (chr(123) || 'a,' || chr(123) || 'b' || chr(125) || chr(125))::varchar(5)[];
+}
+@sqlstate 22P02
+expect error {}
+
+test stray-closing-brace-is-malformed {
+    SELECT (chr(123) || 'a' || chr(125) || chr(125))::varchar(3)[];
+}
+@sqlstate 22P02
+expect error {}
+
+test backslash-escapes-a-brace-in-an-element {
+    SELECT length((chr(123) || 'a' || chr(92) || chr(123) || 'b' || chr(125))::varchar(5)[]::text);
+}
+expect {
+    7
+}
 
 test newline-in-an-element-survives-a-cast-to-text-and-back {
     SELECT (ARRAY[E'a\nb']::text::text[])[1] = E'a\nb';
