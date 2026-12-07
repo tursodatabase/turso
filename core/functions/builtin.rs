@@ -486,37 +486,7 @@ pub fn call_builtin_scalar(
             _ => Value::Null,
         }),
         ScalarFunc::LastInsertRowid => Ok(Value::from_i64(connection.last_insert_rowid())),
-        ScalarFunc::Like => {
-            let pattern_value = args[0].get_value();
-            let match_value = args[1].get_value();
-            if matches!(pattern_value, Value::Null) || matches!(match_value, Value::Null) {
-                return Ok(Value::Null);
-            }
-            let mut escape_char = None;
-            if args.len() == 3 {
-                let escape_value = args[2].get_value();
-                if matches!(escape_value, Value::Null) {
-                    return Ok(Value::Null);
-                }
-                // Like SQLite, count the characters before the first NUL only.
-                let escape_bytes = like_operand_bytes(escape_value)?;
-                let mut chars = SqliteUtf8Chars::new(sqlite_bytes_prefix(&escape_bytes));
-                let c = chars.next();
-                if c.is_none() || chars.next().is_some() {
-                    return Err(LimboError::SqlError(
-                        "ESCAPE expression must be a single character".to_string(),
-                    ));
-                }
-                escape_char = c;
-            }
-            let matches = match (pattern_value, match_value) {
-                (Value::Text(pattern), Value::Text(text)) => {
-                    Value::exec_like(pattern.as_str(), text.as_str(), text_escape(escape_char))?
-                }
-                _ => exec_like_converted(pattern_value, match_value, escape_char)?,
-            };
-            Ok(Value::from_i64(matches as i64))
-        }
+        ScalarFunc::Like => eval_like(args),
         ScalarFunc::NextVal => Err(LimboError::InternalError(
             "ScalarFunc::NextVal handler should be unreachable under \
              the disk-only sequence design"
@@ -1233,6 +1203,44 @@ pub(crate) fn exec_numeric_fit(
     })
 }
 
+fn eval_like(args: &[Register]) -> crate::Result<Value> {
+    let escape = (args.len() == 3).then(|| args[2].get_value());
+    eval_like_values(args[0].get_value(), args[1].get_value(), escape)
+}
+
+fn eval_like_values(
+    pattern_value: &Value,
+    match_value: &Value,
+    escape_value: Option<&Value>,
+) -> crate::Result<Value> {
+    let mut escape_char = None;
+    if let Some(escape_value) = escape_value {
+        if matches!(escape_value, Value::Null) {
+            return Ok(Value::Null);
+        }
+        // Like SQLite, count the characters before the first NUL only.
+        let escape_bytes = like_operand_bytes(escape_value)?;
+        let mut chars = SqliteUtf8Chars::new(sqlite_bytes_prefix(&escape_bytes));
+        let c = chars.next();
+        if c.is_none() || chars.next().is_some() {
+            return Err(LimboError::SqlError(
+                "ESCAPE expression must be a single character".to_string(),
+            ));
+        }
+        escape_char = c;
+    }
+    if matches!(pattern_value, Value::Null) || matches!(match_value, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let matches = match (pattern_value, match_value) {
+        (Value::Text(pattern), Value::Text(text)) => {
+            Value::exec_like(pattern.as_str(), text.as_str(), text_escape(escape_char))?
+        }
+        _ => exec_like_converted(pattern_value, match_value, escape_char)?,
+    };
+    Ok(Value::from_i64(matches as i64))
+}
+
 /// LIKE with an operand that is not TEXT: both are converted to TEXT first.
 #[inline(never)]
 fn exec_like_converted(
@@ -1329,6 +1337,41 @@ mod tests {
         assert_eq!(
             SQLITE_VERSION_NUMBER,
             major * 1_000_000 + minor * 1_000 + patch
+        );
+    }
+
+    #[test]
+    fn like_validates_escape_even_with_null_operand() {
+        let null = Value::Null;
+        let pat = Value::from_text("a");
+        let bad_escape = Value::from_text("xy");
+        let empty_escape = Value::from_text("");
+        let valid_escape = Value::from_text("x");
+
+        for (p, m, esc) in [
+            (&pat, &null, &bad_escape),
+            (&null, &pat, &bad_escape),
+            (&pat, &null, &empty_escape),
+        ] {
+            let err = eval_like_values(p, m, Some(esc)).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("ESCAPE expression must be a single character"),
+                "unexpected error: {err}"
+            );
+        }
+
+        assert_eq!(
+            eval_like_values(&pat, &pat, Some(&null)).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            eval_like_values(&pat, &null, Some(&null)).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            eval_like_values(&pat, &null, Some(&valid_escape)).unwrap(),
+            Value::Null
         );
     }
 }
