@@ -1936,7 +1936,6 @@ impl Connection {
                     })
             })
         })??;
-        pager.set_schema_cookie(None);
         self.reparse_schema()?;
         Ok(())
     }

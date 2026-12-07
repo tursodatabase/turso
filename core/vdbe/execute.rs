@@ -15872,11 +15872,7 @@ pub fn op_set_cookie(
         };
         Ok(())
     })? {
-        IOResult::Done(result) => {
-            result?;
-            // the header changed: the next get_schema_cookie reads it again
-            pager.set_schema_cookie(None);
-        }
+        IOResult::Done(result) => result?,
         IOResult::IO(io) => return Ok(state.suspend_on_io(io)),
     }
 
