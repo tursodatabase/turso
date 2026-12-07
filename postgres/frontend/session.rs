@@ -2744,15 +2744,18 @@ fn create_schema_commands(
     stmt: &PgCreateSchemaStmt,
 ) -> Result<Vec<DeferredStatement>> {
     let name = stmt.name.clone();
-    if conn.qualifier(&name).is_some() {
+    let already_exists = || {
         if stmt.if_not_exists {
             return Ok(Vec::new());
         }
-        return Err(sqlstate_error(
+        Err(sqlstate_error(
             SQLSTATE_DUPLICATE_SCHEMA,
             format!("schema \"{name}\" already exists"),
             None,
-        ));
+        ))
+    };
+    if conn.qualifier(&name).is_some() {
+        return already_exists();
     }
     if name.starts_with("pg_") {
         return Err(sqlstate_error(
@@ -2761,6 +2764,11 @@ fn create_schema_commands(
                 "unacceptable schema name \"{name}\": the prefix \"pg_\" is reserved for system schemas"
             ), None,
         ));
+    }
+    // A built-in schema that is not a namespace of core, which is
+    // `information_schema`: the connection has no qualifier for it.
+    if catalog::namespace_exists(conn, &name) {
+        return already_exists();
     }
 
     if !stmt.elements.is_empty() && !conn.get_auto_commit() {
@@ -2791,11 +2799,32 @@ fn drop_schema_commands(
     stmt: &PgDropSchemaStmt,
 ) -> Result<Vec<DeferredStatement>> {
     let name = stmt.name.clone();
+    // These schemas are rows of `pg_namespace` and not namespaces of core.
+    if let Some((oid, _)) = crate::catalog::builtin_schemas().find(|(_, builtin)| *builtin == name)
+    {
+        if turso_pg_catalog::is_pinned_object(
+            <turso_pg_catalog::PgNamespace as turso_pg_catalog::CatalogTable>::OID,
+            oid,
+        ) {
+            return Err(sqlstate_error(
+                SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
+                format!("cannot drop schema {name} because it is required by the database system"),
+                None,
+            ));
+        }
+        // PostgreSQL drops information_schema with its views.
+        return Err(not_supported(format!("DROP SCHEMA {name}")));
+    }
     if !schema_exists(conn, &name) {
         if stmt.if_exists {
             return Ok(Vec::new());
         }
         return Err(undefined_schema(&name));
+    }
+    // `public` is a built-in row of pg_namespace, and only stored rows can
+    // be deleted. PostgreSQL drops it like any other schema.
+    if name == "public" {
+        return Err(not_supported("DROP SCHEMA public"));
     }
 
     let objects = schema_objects(conn, &name)?;
@@ -3417,6 +3446,7 @@ mod tests {
             };
             assert_eq!(
                 *rows.row().unwrap().get_value(0),
+                // pg_catalog, pg_toast, information_schema, public and app.
                 turso_core::Value::from_i64(5),
                 "{view}"
             );
@@ -3500,7 +3530,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_public_schema_stays_dropped_for_later_connections() {
+    fn drop_schema_public_is_refused_and_drops_nothing() {
         let db = open_database_with_io(
             Arc::new(MemoryIO::new()),
             ":memory:",
@@ -3510,17 +3540,14 @@ mod tests {
         .unwrap();
         let conn = PgConnection::connect(&db).unwrap();
         conn.execute("CREATE TABLE t (x int)").unwrap();
-        conn.execute("DROP SCHEMA public CASCADE").unwrap();
+        for sql in ["DROP SCHEMA public", "DROP SCHEMA public CASCADE"] {
+            let error = conn.execute(sql).unwrap_err();
+            assert_eq!(error.sqlstate, "0A000", "{sql}");
+        }
 
         let later = PgConnection::connect(&db).unwrap();
-        assert!(later.inner().qualifier("public").is_none());
-        let error = later
-            .execute("CREATE TABLE t (x int)")
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("no schema has been selected"), "{error}");
-        later.execute("CREATE SCHEMA public").unwrap();
-        later.execute("CREATE TABLE t (x int)").unwrap();
+        assert!(later.inner().qualifier("public").is_some());
+        later.execute("INSERT INTO t VALUES (1)").unwrap();
     }
 
     #[test]

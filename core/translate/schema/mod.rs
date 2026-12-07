@@ -2060,6 +2060,17 @@ pub fn translate_drop_schema(
     let Some(id) = resolver.with_schema(MAIN_DB_ID, |s| s.namespace_named(&normalized_name)) else {
         bail_parse_error!("no such schema: {normalized_name}");
     };
+    // The catalog stores no row for a default namespace, so the namespace
+    // would be back when the schema is loaded again.
+    if resolver
+        .catalog
+        .dialect
+        .default_namespaces()
+        .iter()
+        .any(|(default, _)| *default == id)
+    {
+        bail_parse_error!("cannot drop schema {normalized_name}: every database has it");
+    }
     let schema_version = program.begin_write_on_database(MAIN_DB_ID, resolver)?;
 
     let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);

@@ -620,7 +620,7 @@ fn public_class_row(
     vec![
         Value::from_i64(class.oid),               // oid
         Value::build_text(class.relname.clone()), // relname
-        Value::from_i64(crate::catalog::namespace_oid(schema, class.relnamespace)),
+        Value::from_i64(crate::namespaces::namespace_oid(class.relnamespace)),
         Value::from_i64(0), // reltype
         Value::from_i64(0), // reloftype
         Value::from_i64(role_oid(class.relowner)),

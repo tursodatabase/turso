@@ -55,7 +55,7 @@ use turso_ext::{
 };
 use turso_pg_catalog::{
     is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgDescription, PgEnum,
-    PgInitPrivs, RowObject, RowSink,
+    PgInitPrivs, PgNamespace, RowObject, RowSink,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -78,8 +78,11 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 3]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 4]> = LazyLock::new(|| {
     [
+        // CREATE SCHEMA and DROP SCHEMA write it, and the schema loader
+        // reads it.
+        Catalog::of::<PgNamespace>(),
         // COMMENT ON and the statements that drop an object with a comment
         // write it.
         Catalog::of::<PgDescription>(),

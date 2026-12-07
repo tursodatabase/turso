@@ -1390,20 +1390,6 @@ pub struct NamespaceSchema {
     sequences: HashMap<String, Arc<Sequence>>,
 }
 
-impl NamespaceSchema {
-    /// Whether any object is stored under the namespace.
-    fn has_objects(&self) -> bool {
-        !self.tables.is_empty()
-            || !self.views.is_empty()
-            || !self.incremental_views.is_empty()
-            || !self.triggers.is_empty()
-            || !self.indexes.by_table().is_empty()
-            || !self.sequences.is_empty()
-            || !self.incompatible_views.is_empty()
-            || !self.broken_views.is_empty()
-    }
-}
-
 impl Default for Schema {
     fn default() -> Self {
         Self::new()
@@ -1675,20 +1661,6 @@ impl Schema {
         demangle_name(self.supports_namespaces, mangled)
     }
 
-    /// The id for the next namespace: one more than the largest id
-    /// that a namespace or any object stored under a namespace has,
-    /// so that an id whose objects are still stored is not given out again.
-    pub fn next_namespace_id(&self) -> NamespaceId {
-        let largest = self
-            .namespaces
-            .iter()
-            .filter(|(_, objects)| objects.name.is_some() || objects.has_objects())
-            .map(|(id, _)| id.as_u32())
-            .max()
-            .unwrap_or(0);
-        NamespaceId::new(largest + 1)
-    }
-
     /// Makes sure namespace `id` exists before an object stored under it is
     /// added, since the schema rows of a namespace's objects are read
     /// before the names of the namespaces.
@@ -1696,25 +1668,22 @@ impl Schema {
         self.namespaces.entry(id).or_default();
     }
 
-    /// Records the names of the namespaces from the `(id, name)` rows that
-    /// the catalog of the dialect stores, and builds the materialized views
-    /// that waited for them. `rows` is None for a database whose catalog
-    /// stores no namespaces: it has the default namespaces. A schema that
+    /// Records the names of the default namespaces and of the namespaces
+    /// of the `(id, name)` rows that the catalog of the dialect stores, and
+    /// builds the materialized views that waited for them. A schema that
     /// does not support namespaces has none.
     pub fn load_namespace_names(
         &mut self,
         dialect: &dyn crate::dialect::Dialect,
-        rows: Option<&[(i64, String)]>,
+        rows: &[(i64, String)],
     ) -> Result<()> {
         if !self.supports_namespaces {
             return Ok(());
         }
-        if rows.is_none() {
-            for (id, name) in self.default_namespaces {
-                self.name_namespace(*id, name);
-            }
+        for (id, name) in self.default_namespaces {
+            self.name_namespace(*id, name);
         }
-        for (id, name) in rows.unwrap_or_default() {
+        for (id, name) in rows {
             let id = u32::try_from(*id)
                 .ok()
                 .filter(|id| *id != 0)
