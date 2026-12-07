@@ -8,12 +8,13 @@ use crate::namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
 use crate::security::roles::RoleId;
 use crate::state_machine::StateMachine;
 use crate::statement::StatementOrigin;
+use crate::storage::encryption::{encryption_pragma_refused, EncryptionSetting};
 use crate::storage::{checksum::CHECKSUM_REQUIRED_RESERVED_BYTES, pager::SavepointResult};
 use crate::sync::{
     atomic::{
         AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering,
     },
-    Arc, Mutex, RwLock,
+    Arc, Mutex, OnceLock, RwLock,
 };
 use crate::types::IOResult;
 #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
@@ -411,6 +412,34 @@ impl TriggerStack {
     }
 }
 
+/// Resumable state of `PRAGMA hexkey = ...` on a locked connection. See
+/// [Connection::unlock_nonblock].
+#[derive(Default)]
+pub(crate) struct UnlockConnectionState {
+    database: crate::database::UnlockState,
+    step: UnlockConnectionStep,
+}
+
+#[derive(Default)]
+enum UnlockConnectionStep {
+    /// Unlocks the database when it is still locked.
+    #[default]
+    Database,
+    /// Builds a pager with the key, which the sample of the database checks.
+    Pager(crate::database::InitState),
+    /// Reads the default cache size from page 1, as a new connection does,
+    /// and then unlocks the connection.
+    CacheSize(Box<Pager>),
+}
+
+impl Drop for UnlockConnectionState {
+    fn drop(&mut self) {
+        if let UnlockConnectionStep::Pager(init) = &mut self.step {
+            init.cancel();
+        }
+    }
+}
+
 /// Database connection handle.
 ///
 /// If you add a setting that affects SQL compilation or execution, call
@@ -559,7 +588,21 @@ pub struct Connection {
     /// Stack of currently executing triggers to prevent recursive trigger execution
     /// Only prevents the same trigger from firing again, allowing different triggers on the same table to fire
     pub executing_triggers: TriggerStack,
-    pub(crate) encryption_key: Option<EncryptionKey>,
+    /// The key of the main database. It is set when the connection is
+    /// created, or one time by `PRAGMA cipher` and `PRAGMA hexkey`.
+    pub(crate) encryption_key: OnceLock<EncryptionKey>,
+    /// The value that `PRAGMA cipher` or `PRAGMA hexkey` accepted while the
+    /// other value is not known yet.
+    pub(super) pending_encryption: Mutex<Option<EncryptionSetting>>,
+    /// True while `pending_encryption` holds a value. Lets each statement
+    /// check for an incomplete encryption setup without taking the lock.
+    pub(super) encryption_setup_pending: AtomicBool,
+    /// True when the connection refuses `PRAGMA cipher = ...` and
+    /// `PRAGMA hexkey = ...`. See [Connection::disable_encryption_pragmas].
+    pub(super) encryption_pragmas_disabled: AtomicBool,
+    /// True while the connection has no key for its encrypted database. See
+    /// [Connection::is_locked].
+    pub(super) locked: AtomicBool,
     pub(super) sync_mode: AtomicSyncMode,
     pub(super) temp_store: AtomicTempStore,
     pub(super) data_sync_retry: AtomicBool,
@@ -719,10 +762,13 @@ impl Drop for Connection {
                 }
             });
 
-            // if connection wasn't properly closed, decrement the connection counter
-            self.db
-                .n_connections
-                .fetch_sub(1, crate::sync::atomic::Ordering::SeqCst);
+            // A connection that was not closed is still in `n_connections`,
+            // unless it is locked (see `Database::n_connections`).
+            if !self.is_locked() {
+                self.db
+                    .n_connections
+                    .fetch_sub(1, crate::sync::atomic::Ordering::SeqCst);
+            }
         }
     }
 }
@@ -1285,6 +1331,11 @@ impl Connection {
     /// This function must be called outside of any transaction because internally it will start transaction session by itself.
     /// In multi-process mode, this is the only way to discover schema changes made by other processes.
     pub fn maybe_reparse_schema(self: &Arc<Connection>) -> Result<()> {
+        // A locked connection has no schema to keep current, and it must not
+        // read the schema of the database.
+        if self.is_locked() {
+            return Ok(());
+        }
         let pager = self.pager.load().clone();
 
         // maybe_reparse_schema must be called outside any explicit transaction
@@ -1368,6 +1419,7 @@ impl Connection {
     }
 
     fn force_reparse_schema_inner(self: &Arc<Connection>, publish: bool) -> Result<()> {
+        self.check_unlocked()?;
         if self.get_tx_state() != TransactionState::None {
             return Err(LimboError::Busy);
         }
@@ -1761,7 +1813,9 @@ impl Connection {
     }
 
     pub fn maybe_update_schema(&self) {
-        if self.schema_reparse_in_progress() {
+        // A locked connection must not see the schema that another
+        // connection loaded.
+        if self.schema_reparse_in_progress() || self.is_locked() {
             return;
         }
         // Inside a transaction the schema cannot change under the
@@ -1854,6 +1908,10 @@ impl Connection {
     }
 
     pub(crate) fn refresh_schema_for_reprepare(self: &Arc<Self>) -> Result<()> {
+        // See maybe_update_schema.
+        if self.is_locked() {
+            return Ok(());
+        }
         let in_snapshot_without_ddl = matches!(
             self.get_tx_state(),
             TransactionState::Read
@@ -1902,6 +1960,7 @@ impl Connection {
     /// Read schema version at current transaction
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn read_schema_version(&self) -> Result<u32> {
+        self.check_unlocked()?;
         let pager = self.pager.load();
         pager
             .io
@@ -1915,6 +1974,7 @@ impl Connection {
     /// Write transaction must be opened in advance - otherwise method will panic
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn write_schema_version(self: &Arc<Connection>, version: u32) -> Result<()> {
+        self.check_unlocked()?;
         let TransactionState::Write { .. } = self.get_tx_state() else {
             return Err(LimboError::InternalError(
                 "write_schema_version must be called from within Write transaction".to_string(),
@@ -1995,6 +2055,7 @@ impl Connection {
         page_idx: u32,
         frame_watermark: Option<u64>,
     ) -> Result<Option<(Arc<Page>, Completion)>> {
+        self.check_unlocked()?;
         let pager = self.pager.load();
         let (page_ref, c) =
             match pager.read_page_no_cache(page_idx as i64, frame_watermark, true, None) {
@@ -2030,11 +2091,13 @@ impl Connection {
     /// (so, if concurrent connection wrote something to the WAL - this method will not see this change)
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn wal_changed_pages_after(&self, frame_watermark: u64) -> Result<Vec<u32>> {
+        self.check_unlocked()?;
         self.pager.load().wal_changed_pages_after(frame_watermark)
     }
 
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn wal_state(&self) -> Result<WalState> {
+        self.check_unlocked()?;
         self.pager.load().wal_state()
     }
 
@@ -2043,6 +2106,7 @@ impl Connection {
         use crate::storage::sqlite3_ondisk::parse_wal_frame_header;
         use crate::Buffer;
 
+        self.check_unlocked()?;
         let buffer = Arc::new(Buffer::new_temporary(frame.len()));
         let pager = self.pager.load();
         let started_read_tx = !pager.holds_read_lock();
@@ -2069,12 +2133,16 @@ impl Connection {
     /// If attempt to write frame at the position `frame_no` will create gap in the WAL - method will return error
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn wal_insert_frame(&self, frame_no: u64, frame: &[u8]) -> Result<WalFrameInfo> {
+        self.check_unlocked()?;
         self.pager.load().wal_insert_frame(frame_no, frame)
     }
 
     /// Start WAL session by initiating read+write transaction for this connection
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn wal_insert_begin(&self) -> Result<()> {
+        // WAL frames are written without SQL, so this API needs its own checks.
+        self.check_unlocked()?;
+        self.check_encryption_setup_complete()?;
         let pager = self.pager.load();
         pager.begin_read_tx()?;
         // Sync-engine drives WAL maintenance explicitly: any auto-restart of
@@ -2103,6 +2171,7 @@ impl Connection {
     pub fn wal_insert_end(self: &Arc<Connection>, force_commit: bool) -> Result<()> {
         use crate::{return_if_io, types::IOResult};
 
+        self.check_unlocked()?;
         {
             let pager = self.pager.load();
 
@@ -2170,6 +2239,7 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
+        self.check_unlocked()?;
         let pager = self.pager.load();
         pager.io.block(|| pager.cacheflush())
     }
@@ -2180,6 +2250,7 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
+        self.check_unlocked()?;
         // Checkpointing invalidates this connection's cursors and page cache,
         // which breaks any statement suspended mid-execution, so refuse to run
         // while statements are active — same rule as PRAGMA wal_checkpoint.
@@ -2246,6 +2317,13 @@ impl Connection {
             ));
         }
         self.closed.store(true, Ordering::SeqCst);
+        if self.is_locked() {
+            // A locked connection read and wrote nothing, so it has nothing
+            // to roll back. It does not checkpoint either: its pager has no
+            // key, and checkpoint pages are encrypted. It is not in
+            // `n_connections` (see `Database::n_connections`).
+            return Ok(());
+        }
         let pager = self.pager.load();
 
         match self.get_tx_state() {
@@ -2323,6 +2401,11 @@ impl Connection {
     /// Publish the connection's current schema snapshot to the shared database
     /// cache after a successful commit so other live connections can refresh.
     pub fn publish_schema_if_newer(&self) {
+        // The schema of a locked connection is empty, not the schema of the
+        // database.
+        if self.is_locked() {
+            return;
+        }
         let schema = self.schema.read().clone();
         self.db.update_schema_if_newer(schema);
     }
@@ -2335,6 +2418,7 @@ impl Connection {
     /// monotonically, otherwise new connections can re-adopt stale metadata.
     #[cfg(feature = "conn_raw_api")]
     pub fn publish_schema_after_external_restore(&self) -> Result<()> {
+        self.check_unlocked()?;
         if self.get_tx_state() != TransactionState::None {
             return Err(LimboError::Busy);
         }
@@ -2422,6 +2506,7 @@ impl Connection {
     /// raw WAL-insert session open.
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn commit_main_mvcc_tx_for_wal_session(self: &Arc<Self>) -> Result<()> {
+        self.check_unlocked()?;
         let mv_store_handle = self.mv_store();
         let Some(mv_store) = mv_store_handle.as_ref() else {
             return Ok(());
@@ -2442,7 +2527,8 @@ impl Connection {
 
     #[cfg(feature = "conn_raw_api")]
     pub fn reload_wal_after_external_restore(&self) -> Result<()> {
-        let encryption_key = self.encryption_key.clone();
+        self.check_unlocked()?;
+        let encryption_key = self.encryption_key.get().cloned();
         self.db
             .reload_wal_after_external_restore_with_encryption_key(encryption_key)
     }
@@ -2515,6 +2601,7 @@ impl Connection {
 
     #[cfg(feature = "simulator")]
     pub fn checkpoint_for_testing(&self, mode: CheckpointMode) -> Result<CheckpointResult> {
+        self.check_unlocked()?;
         let pager = self.pager.load();
         pager
             .io
@@ -2526,6 +2613,7 @@ impl Connection {
         &self,
         upper_bound_inclusive: u64,
     ) -> Result<()> {
+        self.check_unlocked()?;
         let pager = self.pager.load();
         let proof_nbackfills =
             pager.run_checkpoint_until_post_sync_gap_for_testing(CheckpointMode::Passive {
@@ -2601,6 +2689,15 @@ impl Connection {
         self.cdc_transaction_id.store(id, Ordering::SeqCst);
     }
     pub fn get_page_size(&self) -> PageSize {
+        // A locked connection to a locked database knows only the page size
+        // of the header, which no key authenticated yet.
+        if let Some(page_size) = self
+            .is_locked()
+            .then(|| self.db.locked_page_size())
+            .flatten()
+        {
+            return page_size;
+        }
         self.pager.load().get_page_size_unchecked()
     }
 
@@ -2654,6 +2751,7 @@ impl Connection {
     /// or at the next VACUUM command that is run on the same database connection while not in WAL mode.
     /// `VACUUM INTO` uses it for the output database even in WAL mode.
     pub fn reset_page_size(&self, database_id: usize, size: u32) -> Result<()> {
+        self.check_unlocked()?;
         if self
             .get_pager_from_database_index(&database_id)?
             .encryption_cipher()
@@ -2794,6 +2892,11 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
+        // A locked connection has no schema yet. It takes the schema of the
+        // database when a key unlocks it.
+        if self.is_locked() {
+            return Ok(());
+        }
         // Collect row data from the Statement first, then drop the Statement
         // before taking the schema write lock. This prevents a deadlock in MVCC
         // mode where Statement::drop -> abort -> rollback_tx -> schema.read()
@@ -2907,17 +3010,28 @@ impl Connection {
         self.db.dialect_ref()
     }
 
+    /// Registers `table` in the schema of the database, as
+    /// [Database::register_internal_vtab] does, and copies that schema into
+    /// this connection. A locked connection refuses this with "file is not a
+    /// database", because the schema shows the tables of the database after
+    /// another connection unlocks it (see [Connection::is_locked]).
     pub fn register_internal_vtab<T>(&self, table: T) -> Result<String>
     where
         T: crate::vtab::InternalVirtualTable + 'static,
     {
+        self.check_unlocked()?;
         let name = self.db.register_internal_vtab(table)?;
         *self.schema.write() = self.db.clone_schema();
         self.bump_prepare_context_generation();
         Ok(name)
     }
 
+    /// Registers `table` in the schema of the database, as
+    /// [Database::register_virtual_table] does, and copies that schema into
+    /// this connection. A locked connection refuses this, as
+    /// [Connection::register_internal_vtab] does.
     pub fn register_virtual_table(&self, table: Arc<crate::VirtualTable>) -> Result<String> {
+        self.check_unlocked()?;
         let name = self.db.register_virtual_table(table)?;
         *self.schema.write() = self.db.clone_schema();
         self.bump_prepare_context_generation();
@@ -2984,7 +3098,8 @@ impl Connection {
         }
 
         // Never use MV store for bootstrapping - we read state directly from sqlite_schema in the DB file.
-        if !self.is_mvcc_bootstrap_connection() {
+        // A locked connection must not see the rows that another connection loaded.
+        if !self.is_mvcc_bootstrap_connection() && !self.is_locked() {
             either::Left(self.db.get_mv_store())
         } else {
             either::Right(TransparentWrapper(None))
@@ -4454,16 +4569,336 @@ impl Connection {
         Arc::as_ptr(&self.db) as usize
     }
 
+    /// Always returns an error. Give the key in [ConnectOpts] and the cipher
+    /// in the open options, or use `PRAGMA cipher` and `PRAGMA hexkey` on a
+    /// new, empty database.
     pub fn set_encryption_key(&self, _key: EncryptionKey) -> Result<()> {
         Err(LimboError::InvalidArgument(
             "encryption must be configured when opening the database".into(),
         ))
     }
 
+    /// Always returns an error. See [Connection::set_encryption_key].
     pub fn set_encryption_cipher(&self, _cipher_mode: CipherMode) -> Result<()> {
         Err(LimboError::InvalidArgument(
             "encryption must be configured when opening the database".into(),
         ))
+    }
+
+    /// Returns true while the connection has no key for its encrypted
+    /// database. A connection without a key to an encrypted database starts
+    /// locked. It refuses every statement except `PRAGMA cipher` and
+    /// `PRAGMA hexkey` with "file is not a database", and so do the methods
+    /// that read or write the database. Its pager refuses all I/O.
+    pub fn is_locked(&self) -> bool {
+        self.locked.load(Ordering::Acquire)
+    }
+
+    /// Refuses an operation that reads or writes the database while the
+    /// connection is locked. See [Connection::is_locked].
+    pub(crate) fn check_unlocked(&self) -> Result<()> {
+        if self.is_locked() {
+            return Err(LimboError::NotADB);
+        }
+        Ok(())
+    }
+
+    /// Makes the connection refuse `PRAGMA cipher = ...` and
+    /// `PRAGMA hexkey = ...`. A server that runs the SQL of its clients on a
+    /// shared connection calls it, so that a client cannot encrypt the
+    /// database with a key that the server does not have.
+    pub fn disable_encryption_pragmas(&self) {
+        self.encryption_pragmas_disabled
+            .store(true, Ordering::Release);
+    }
+
+    /// Checks an assignment to `PRAGMA cipher` or `PRAGMA hexkey` when it is
+    /// prepared, so that a refused assignment fails before it runs.
+    /// [Connection::set_encryption_pragma] checks again when it runs.
+    pub(crate) fn check_encryption_pragma(&self, database_id: usize) -> Result<()> {
+        if database_id != MAIN_DB_ID {
+            return Err(encryption_pragma_refused(
+                "an attached database takes its key from the ATTACH URI",
+            ));
+        }
+        if self.db.encryption_cipher() != CipherMode::None {
+            return self.check_encryption_pragmas_enabled();
+        }
+        self.check_new_database_encryption(false)
+    }
+
+    /// Runs `PRAGMA cipher = ...` or `PRAGMA hexkey = ...` on the main
+    /// database.
+    ///
+    /// On a plaintext database, the values can make a new, empty database
+    /// encrypted (see [Connection::set_encryption_pragma]). On an encrypted
+    /// database, `PRAGMA cipher` must name its cipher, and `PRAGMA hexkey`
+    /// unlocks a locked connection (see [Connection::unlock_nonblock]). On a
+    /// connection that has its key, the same key changes nothing, and
+    /// another key is an error. `st` keeps an unlock across its I/O.
+    ///
+    /// Returns true when the PRAGMA unlocked the connection. The statement
+    /// then loads the ANALYZE stats after it is done.
+    pub(crate) fn run_encryption_pragma(
+        self: &Arc<Self>,
+        setting: &EncryptionSetting,
+        st: &mut Option<Box<UnlockConnectionState>>,
+    ) -> crate::types::IOResultOr<bool> {
+        if self.db.encryption_cipher() == CipherMode::None {
+            self.set_encryption_pragma(setting.clone())?;
+            return Ok(IOResult::Done(false));
+        }
+        if st.is_none() {
+            self.check_encryption_pragmas_enabled()?;
+            self.check_encryption_setting(setting)?;
+        }
+        // A cipher, and the key of a connection that has its key, need only
+        // the checks.
+        let EncryptionSetting::Key(key) = setting else {
+            return Ok(IOResult::Done(false));
+        };
+        if !self.is_locked() {
+            return Ok(IOResult::Done(false));
+        }
+        // The unlock gives the connection another pager.
+        if st.is_none() && self.n_active_root_statements.load(Ordering::SeqCst) > 1 {
+            return Err(LimboError::InvalidArgument(
+                "PRAGMA hexkey cannot unlock the connection while another statement runs".into(),
+            )
+            .into());
+        }
+        let st = st.get_or_insert_with(Default::default);
+        crate::return_if_io!(self.unlock_nonblock(key, st));
+        Ok(IOResult::Done(true))
+    }
+
+    /// Checks the value of `PRAGMA cipher = ...` or `PRAGMA hexkey = ...` on
+    /// an encrypted database. The statement checks it when it is prepared, so
+    /// that a value that it would refuse fails before it runs, and again when
+    /// it runs. Only a key for a locked connection needs I/O to be checked:
+    /// the unlock checks it.
+    pub(crate) fn check_encryption_setting(&self, setting: &EncryptionSetting) -> Result<()> {
+        let cipher = self.db.encryption_cipher();
+        if cipher == CipherMode::None {
+            return Ok(());
+        }
+        match setting {
+            EncryptionSetting::Cipher(other) => self.check_database_cipher(*other),
+            EncryptionSetting::Key(key) if self.is_locked() => cipher.check_key_size(key),
+            EncryptionSetting::Key(key) => self.check_connection_key(key),
+        }
+    }
+
+    /// Checks that `cipher` is the cipher of the encrypted database. A locked
+    /// connection takes the cipher from the header, so `PRAGMA cipher` is not
+    /// needed there, but a cipher that it names must match.
+    fn check_database_cipher(&self, cipher: CipherMode) -> Result<()> {
+        if cipher == self.db.encryption_cipher() {
+            return Ok(());
+        }
+        if self.is_locked() {
+            return Err(LimboError::InvalidArgument(
+                "encryption cipher does not match the database".into(),
+            ));
+        }
+        Err(encryption_pragma_refused(
+            "the database is already encrypted with another cipher",
+        ))
+    }
+
+    /// Checks that `key` is the key of a connection that has its key. The
+    /// key of a connection does not change.
+    fn check_connection_key(&self, key: &EncryptionKey) -> Result<()> {
+        match self.encryption_key.get() {
+            Some(current) if current.as_slice() == key.as_slice() => Ok(()),
+            _ => Err(encryption_pragma_refused(
+                "the database is already encrypted with another key",
+            )),
+        }
+    }
+
+    /// Unlocks a locked connection with `key`: unlocks the database when it
+    /// is still locked, checks the key, and gives the connection a pager with
+    /// the key and the schema of the database. A wrong key returns the error
+    /// of a keyed open with that key, and the connection stays locked. While
+    /// another caller unlocks the database, it returns `LimboError::Busy`, so
+    /// that the statement does not wait for a statement that the host keeps
+    /// and does not step.
+    fn unlock_nonblock(
+        self: &Arc<Self>,
+        key: &EncryptionKey,
+        st: &mut UnlockConnectionState,
+    ) -> crate::types::IOResultOr<()> {
+        loop {
+            match &mut st.step {
+                UnlockConnectionStep::Database => {
+                    // The next step checks the key of a database that is open.
+                    if self.db.is_locked() {
+                        crate::return_if_io!(self.db.unlock_nonblock(
+                            &mut st.database,
+                            key,
+                            crate::database::OtherUnlock::Busy
+                        ));
+                    }
+                    st.step = UnlockConnectionStep::Pager(crate::database::InitState::default());
+                }
+                UnlockConnectionStep::Pager(init) => {
+                    // A key that unlocked the database left a sample, so this
+                    // checks the key without I/O, and then reads page 1.
+                    let pager = crate::return_if_io!(self.db._init_nonblock(init, Some(key), None));
+                    st.step = UnlockConnectionStep::CacheSize(Box::new(pager));
+                }
+                UnlockConnectionStep::CacheSize(pager) => {
+                    // As in `Database::_connect`, a failed read keeps the default.
+                    let cache_size =
+                        match pager.with_header(|header| header.default_page_cache_size) {
+                            Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
+                            Ok(IOResult::Done(cache_size)) => cache_size.get(),
+                            Err(_) => crate::storage::sqlite3_ondisk::CacheSize::DEFAULT,
+                        };
+                    let UnlockConnectionStep::CacheSize(pager) = std::mem::take(&mut st.step)
+                    else {
+                        unreachable!("step is CacheSize");
+                    };
+                    self.install_key(*pager, key.clone(), cache_size);
+                    // The ANALYZE stats are loaded after the statement is
+                    // done (see `ProgramState::unlocked_connection`).
+                    return Ok(IOResult::Done(()));
+                }
+            }
+        }
+    }
+
+    /// Gives a locked connection its key, a pager with the key, and the
+    /// schema of the database, and unlocks it.
+    fn install_key(&self, pager: Pager, key: EncryptionKey, cache_size: i32) {
+        turso_assert!(
+            pager.is_authenticated(),
+            "an unlocked connection has a pager with its key"
+        );
+        let stored = self.encryption_key.set(key);
+        turso_assert!(stored.is_ok(), "a locked connection has no key");
+        self.pager.store(Arc::new(pager));
+        self.cache_size.store(cache_size, Ordering::SeqCst);
+        *self.schema.write() = self.db.clone_schema();
+        // Statements prepared while the connection was locked must be
+        // prepared again, for the pager with the key.
+        self.bump_prepare_context_generation();
+        // A connection with its key counts (see `Database::n_connections`).
+        self.db.n_connections.fetch_add(1, Ordering::SeqCst);
+        self.locked.store(false, Ordering::Release);
+    }
+
+    /// Runs `PRAGMA cipher = ...` or `PRAGMA hexkey = ...` on the main
+    /// database. The value waits until the other value is known. Then the
+    /// new, empty database becomes encrypted and the connection gets the key.
+    ///
+    /// While only one value is known, the connection refuses other statements
+    /// (see [Connection::check_encryption_setup_complete]), so it cannot write
+    /// a plaintext database that the user wanted encrypted. A refused value
+    /// changes nothing: a value that was accepted before stays.
+    pub(crate) fn set_encryption_pragma(&self, setting: EncryptionSetting) -> Result<()> {
+        self.check_new_database_encryption(true)?;
+        if let EncryptionSetting::Cipher(cipher) = setting {
+            // Check the page size now, not when the key comes: the setup
+            // must not wait for a key that cannot finish it.
+            self.pager.load().check_cipher_fits_page_size(cipher)?;
+        }
+        let mut pending = self.pending_encryption.lock();
+        match (pending.as_ref(), &setting) {
+            (Some(EncryptionSetting::Cipher(cipher)), EncryptionSetting::Key(key))
+            | (Some(EncryptionSetting::Key(key)), EncryptionSetting::Cipher(cipher)) => {
+                let (cipher, key) = (*cipher, key.clone());
+                self.pager.load().encrypt_new_database(cipher, &key)?;
+                // The database was plaintext, and a connection to a plaintext
+                // database has no key.
+                let stored = self.encryption_key.set(key);
+                turso_assert!(
+                    stored.is_ok(),
+                    "connection to a plaintext database had a key"
+                );
+                *pending = None;
+            }
+            // The first value, or a value that replaces the waiting one.
+            _ => *pending = Some(setting),
+        }
+        self.encryption_setup_pending
+            .store(pending.is_some(), Ordering::Release);
+        // Statements prepared before this one must be prepared again, because
+        // they were prepared for the plaintext page layout and before the check
+        // for an incomplete setup.
+        self.bump_prepare_context_generation();
+        Ok(())
+    }
+
+    /// Checks that the main database can become encrypted through this
+    /// connection. The last check, [Pager::check_can_encrypt_new_database],
+    /// also checks that the encryption feature is on and that the database is
+    /// not encrypted. `running` is true when the PRAGMA runs. Only then are
+    /// the active statements checked: the running PRAGMA is one of them, and
+    /// a PRAGMA that is prepared again when it starts to run is one as well.
+    fn check_new_database_encryption(&self, running: bool) -> Result<()> {
+        self.check_encryption_pragmas_enabled()?;
+        if self.mvcc_enabled() {
+            return Err(encryption_pragma_refused("MVCC is enabled"));
+        }
+        // Other processes can use the same new database file.
+        if self.db.opts.enable_multiprocess_wal {
+            return Err(encryption_pragma_refused("multiprocess WAL is enabled"));
+        }
+        // The PRAGMAs write nothing, but they decide how each later write of
+        // each connection is encrypted.
+        if self.db.is_readonly() {
+            return Err(encryption_pragma_refused("the database is read-only"));
+        }
+        if self.is_query_only() {
+            return Err(encryption_pragma_refused("PRAGMA query_only is on"));
+        }
+        if !self.get_auto_commit() || self.get_tx_state() != TransactionState::None {
+            return Err(encryption_pragma_refused("a transaction is open"));
+        }
+        if running && self.n_active_root_statements.load(Ordering::SeqCst) > 1 {
+            return Err(encryption_pragma_refused("another statement is running"));
+        }
+        self.pager.load().check_can_encrypt_new_database()
+    }
+
+    /// Refuses `PRAGMA cipher = ...` and `PRAGMA hexkey = ...` on a
+    /// connection that [Connection::disable_encryption_pragmas] disabled them
+    /// on.
+    fn check_encryption_pragmas_enabled(&self) -> Result<()> {
+        if self.encryption_pragmas_disabled.load(Ordering::Acquire) {
+            return Err(encryption_pragma_refused(
+                "this connection does not accept them",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuses a statement while `PRAGMA cipher` or `PRAGMA hexkey` waits for
+    /// the other value, because the statement could write the database as
+    /// plaintext. Callers do not call it for the encryption PRAGMAs, which
+    /// give the value that is missing.
+    pub(crate) fn check_encryption_setup_complete(&self) -> Result<()> {
+        if !self.encryption_setup_pending.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let missing = match *self.pending_encryption.lock() {
+            None => return Ok(()),
+            Some(EncryptionSetting::Key(_)) => "PRAGMA cipher",
+            Some(EncryptionSetting::Cipher(_)) => "PRAGMA hexkey",
+        };
+        // Another connection can write the database while a value waits.
+        // Then the setup can never finish, so do not ask for the other value.
+        let pager = self.pager.load();
+        if pager.db_initialized() || pager.encryption_cipher() != CipherMode::None {
+            return Err(LimboError::InvalidArgument(
+                "encryption setup is incomplete and cannot finish, because the database is no longer new and empty; close the connection".into(),
+            ));
+        }
+        Err(LimboError::InvalidArgument(format!(
+            "encryption setup is incomplete: set {missing} before other statements, or close the connection"
+        )))
     }
 
     pub fn set_reserved_bytes(&self, reserved_bytes: u8) -> Result<()> {
@@ -5084,9 +5519,12 @@ impl Connection {
     }
 
     /// Get the MvStore for a specific database.
-    /// Returns None for databases without MVCC or for bootstrap connections.
+    /// Returns None for databases without MVCC, for bootstrap connections,
+    /// and for a locked connection (see [Connection::is_locked]).
     pub fn mv_store_for_db(&self, db: usize) -> Option<Arc<MvStore>> {
-        if self.is_mvcc_bootstrap_connection() {
+        // A locked connection must not see the rows that another connection
+        // loaded, as in `Connection::mv_store`.
+        if self.is_mvcc_bootstrap_connection() || self.is_locked() {
             return None;
         }
         match db {
@@ -5109,6 +5547,8 @@ impl Connection {
     /// Explicit checkpoints still run. Fails when the database does not use
     /// MVCC.
     pub fn disable_mvcc_auto_checkpoint(&self) -> Result<()> {
+        // The threshold belongs to the MVCC store of the database.
+        self.check_unlocked()?;
         self.set_mvcc_checkpoint_threshold(-1)
     }
 
@@ -5432,6 +5872,7 @@ mod tests {
 #[cfg(all(test, shuttle))]
 mod shuttle_encryption_tests {
     use super::*;
+    use crate::database::database_tests::locked_database;
     use crate::thread;
 
     #[test]
@@ -5491,6 +5932,127 @@ mod shuttle_encryption_tests {
         });
     }
 
+    /// A keyless connect that races `PRAGMA cipher` and `PRAGMA hexkey` on
+    /// the only connection of a new database: no plaintext pager exists next
+    /// to the encrypted database. Either the PRAGMAs fail because the peer
+    /// has a plaintext connection, or the database becomes encrypted and the
+    /// peer has no connection or a locked one.
+    #[test]
+    fn seeded_encryption_pragma_races_keyless_connect() {
+        seeded("encryption PRAGMA races a keyless connect", || {
+            let db = Database::open(
+                Arc::new(crate::MemoryIO::new()),
+                ":memory:",
+                crate::OpenOptions::new(Arc::new(
+                    crate::dialect::cannot_parse::DialectThatCannotParse,
+                ))
+                .db_opts(DatabaseOpts::new().with_encryption(true)),
+            )
+            .unwrap();
+            let owner = db
+                .connect(ConnectOpts::new(crate::SessionRole::Superuser))
+                .unwrap();
+            let peer_db = db.clone();
+            // Each thread returns its connection, so both stay open until the check.
+            let owner = thread::spawn(move || {
+                let encrypted = owner
+                    .set_encryption_pragma(EncryptionSetting::Cipher(CipherMode::Aegis256))
+                    .is_ok()
+                    && owner
+                        .set_encryption_pragma(EncryptionSetting::Key(key(1)))
+                        .is_ok();
+                (owner, encrypted)
+            });
+            let peer = thread::spawn(move || {
+                peer_db
+                    .connect(ConnectOpts::new(crate::SessionRole::Superuser))
+                    .ok()
+            });
+            let (_owner, encrypted) = owner.join().unwrap();
+            let peer = peer.join().unwrap();
+            if encrypted {
+                assert!(peer.as_ref().is_none_or(|peer| peer.is_locked()));
+                assert_single_binding(&db, CipherMode::Aegis256, 1);
+            } else {
+                let peer = peer.expect("only a plaintext peer makes the PRAGMAs fail");
+                assert!(!peer.is_locked());
+                assert_eq!(peer.get_encryption_cipher_mode(), None);
+                assert_eq!(db.encryption_cipher(), CipherMode::None);
+            }
+        });
+    }
+
+    /// `PRAGMA hexkey` on a locked connection races a connect with the key
+    /// and `PRAGMA hexkey` with a wrong key on another locked connection.
+    /// The open steps that need the key run once, both right keys unlock, and
+    /// the wrong key leaves its connection locked. While the connect runs the
+    /// open steps, `PRAGMA hexkey` returns busy and tries again, as with a
+    /// busy timeout.
+    #[test]
+    fn seeded_unlock_races_keyed_connect() {
+        seeded("unlock races a keyed connect", || {
+            let db = locked_database();
+            let io = db.io.clone();
+            let unlocking = db
+                .connect(ConnectOpts::new(crate::SessionRole::Superuser))
+                .unwrap();
+            let wrong = db
+                .connect(ConnectOpts::new(crate::SessionRole::Superuser))
+                .unwrap();
+            let connecting = db.clone();
+            let pragma = |conn: Arc<Connection>, byte: u8| {
+                let io = io.clone();
+                thread::spawn(move || {
+                    let result = loop {
+                        let mut state = None;
+                        match io.block(|| {
+                            conn.run_encryption_pragma(
+                                &EncryptionSetting::Key(key(byte)),
+                                &mut state,
+                            )
+                        }) {
+                            Err(LimboError::Busy) => thread::yield_now(),
+                            result => break result,
+                        }
+                    };
+                    (conn, result.is_ok())
+                })
+            };
+            let unlocking = pragma(unlocking, 1);
+            let wrong = pragma(wrong, 2);
+            let keyed = thread::spawn(move || {
+                connecting
+                    .connect(
+                        ConnectOpts::new(crate::SessionRole::Superuser)
+                            .with_encryption_key(Some(key(1))),
+                    )
+                    .unwrap()
+            });
+            let (unlocked, unlocked_ok) = unlocking.join().unwrap();
+            let (wrong, wrong_ok) = wrong.join().unwrap();
+            let keyed = keyed.join().unwrap();
+            assert!(unlocked_ok && !unlocked.is_locked());
+            assert!(!wrong_ok && wrong.is_locked());
+            assert!(!keyed.is_locked());
+            assert!(!db.is_locked());
+            for conn in [&unlocked, &keyed] {
+                let pager = conn.get_pager();
+                assert_eq!(
+                    io.block(|| pager.with_header(|header| header.user_version.get()))
+                        .unwrap(),
+                    7
+                );
+            }
+            // The internal connections of the open steps are gone, and the
+            // connection that is still locked does not count.
+            assert_eq!(db.n_connections.load(Ordering::SeqCst), 2);
+            assert!(matches!(
+                wrong.get_pager().begin_read_tx(),
+                Err(LimboError::NotADB)
+            ));
+        });
+    }
+
     fn connections() -> (Arc<Database>, Arc<Connection>, Arc<Connection>) {
         let db = Database::open(
             Arc::new(crate::MemoryIO::new()),
@@ -5539,9 +6101,11 @@ mod shuttle_encryption_tests {
             )
             .unwrap();
         assert_eq!(valid.get_encryption_cipher_mode(), Some(cipher));
+        // A connection without a key is locked.
         assert!(db
             .connect(ConnectOpts::new(crate::SessionRole::Superuser))
-            .is_err());
+            .unwrap()
+            .is_locked());
         assert!(db
             .connect(
                 ConnectOpts::new(crate::SessionRole::Superuser)
