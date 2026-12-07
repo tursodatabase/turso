@@ -741,3 +741,470 @@ test update-generated-column-reads-timestamp-that-trigger-sets {
 expect {
     1|2025-01-01 10:00:00|2025-01-01 11:00:00
 }
+
+# An assignment converts its value to the type of its column as PL/pgSQL
+# does: with an implicit or an assignment cast when one exists, and else
+# through text, and then with the type modifier of the column. tursopg
+# converts an assigned value as a value of an unknown type, and it does not
+# apply the type modifier. The gap tests below record what this changes.
+
+# The row that a BEFORE INSERT trigger reads has the types of the columns, as
+# the row that the statement writes: 2.6 becomes 3 in an int column.
+@setup test_assign
+test insert-trigger-reads-rounded-integer {
+    CREATE TABLE t (a int, b int);
+    CREATE TRIGGER t_set_a BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('a', 'new.b * 10');
+    INSERT INTO t VALUES (1, 2.6);
+    SELECT a, b FROM t;
+}
+expect {
+    30|3
+}
+
+@setup test_assign
+test insert-trigger-reads-rounded-numeric {
+    CREATE TABLE t (a int, n numeric(10, 2));
+    CREATE TRIGGER t_double_n BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('n', 'new.n * 2');
+    INSERT INTO t VALUES (1, 1.555);
+    SELECT n FROM t;
+}
+expect {
+    3.12
+}
+
+# An assignment applies the type modifier too, so the next assignment reads
+# the rounded value.
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-rounds-numeric {
+    CREATE TABLE t (a int, n numeric(10, 2), m numeric(10, 2));
+    CREATE TRIGGER t_set BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('n', '1.555', 'm', 'new.n * 2');
+    INSERT INTO t (a) VALUES (1);
+    SELECT n, m FROM t;
+}
+expect {
+    1.56|3.12
+}
+expect @tursopg {
+    1.555|3.110
+}
+
+# An assignment applies the length of a varchar(n) column, so a trigger
+# cannot store a value that is too long.
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-checks-varchar-length {
+    CREATE TABLE t (a int, v varchar(3));
+    CREATE TRIGGER t_set_v BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('v', 'new.a::text || ''bcdef''');
+    INSERT INTO t (a) VALUES (1);
+    SELECT a, v FROM t;
+}
+@sqlstate 22001
+expect error {
+}
+expect @tursopg {
+    1|1bcdef
+}
+
+# An assignment converts a value from the type of its expression, so an
+# integer becomes a numeric before the type modifier applies.
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-converts-integer-to-numeric {
+    CREATE TABLE t (a int, n numeric(10, 2), m numeric(10, 2));
+    CREATE TRIGGER t_set_n BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('n', '5');
+    CREATE TRIGGER t_set_m BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('m', 'new.a * 3');
+    INSERT INTO t (a) VALUES (1);
+    UPDATE t SET a = 2;
+    SELECT a, n, m FROM t;
+}
+expect {
+    2|5.00|6.00
+}
+@sqlstate 23000
+expect @tursopg error {
+}
+
+# The type of a scalar subquery is known only after planning. An assignment
+# converts its value from that type, as INSERT does: an enum gives its label
+# and a date gives its text.
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-converts-scalar-subquery-of-enum {
+    CREATE TYPE mood AS ENUM ('sad', 'happy');
+    CREATE TABLE t (id int, m mood, c text);
+    CREATE TRIGGER t_set_c BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', '(SELECT new.m)');
+    INSERT INTO t (id, m) VALUES (1, 'happy');
+    SELECT id, m, c FROM t;
+}
+expect {
+    1|happy|happy
+}
+expect @tursopg {
+    1|happy|16385
+}
+
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-converts-scalar-subquery-of-date {
+    CREATE TABLE o (d date);
+    INSERT INTO o VALUES ('2025-01-02');
+    CREATE TABLE t (id int, c text, ts timestamp, n int);
+    CREATE TRIGGER t_set BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', '(SELECT d FROM o)', 'ts', '(SELECT max(d) FROM o)', 'n', '(SELECT count(*) FROM o)');
+    INSERT INTO t (id) VALUES (1);
+    SELECT id, c, ts, n FROM t;
+}
+expect {
+    1|2025-01-02|2025-01-02 00:00:00|1
+}
+expect @tursopg {
+    1|9133|2000-01-01 00:00:00.009133|1
+}
+
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test update-assignment-converts-scalar-subquery {
+    CREATE TYPE mood AS ENUM ('sad', 'happy');
+    CREATE TABLE o (d date);
+    INSERT INTO o VALUES ('2025-01-02');
+    CREATE TABLE t (id int, m mood, c text, e text);
+    INSERT INTO t (id, m) VALUES (1, 'sad');
+    CREATE TRIGGER t_set BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', '(SELECT new.m)', 'e', 'coalesce((SELECT d FROM o), current_date)');
+    UPDATE t SET m = 'happy';
+    SELECT id, m, c, e FROM t;
+}
+expect {
+    1|happy|happy|2025-01-02
+}
+expect @tursopg {
+    1|happy|16385|9133
+}
+
+# PL/pgSQL converts a value that has no assignment cast to the type of its
+# column through text, so the input of the column type reads a text. An
+# INSERT refuses the same text in an int column.
+@setup test_assign
+test assignment-converts-text-to-integer {
+    CREATE TABLE t (s text, b int);
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.s');
+    INSERT INTO t (s) VALUES ('12');
+    SELECT s, b FROM t;
+}
+expect {
+    12|12
+}
+
+@setup test_assign
+test assignment-converts-text-to-date {
+    CREATE TABLE t (s text, d date);
+    INSERT INTO t VALUES ('2024-01-02', NULL);
+    CREATE TRIGGER t_set_d BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('d', 'new.s');
+    UPDATE t SET s = '2025-03-04';
+    SELECT s, d FROM t;
+}
+expect {
+    2025-03-04|2025-03-04
+}
+
+# The input of bytea reads the hex or the escape format of the bytes in a
+# text. tursopg does not convert an assigned text to bytea, and bytea refuses
+# a text value. An INSERT converts a string literal with the input of bytea.
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-converts-text-to-bytea {
+    CREATE TABLE t (s text, c bytea);
+    CREATE TRIGGER t_set_c BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', 'new.s');
+    INSERT INTO t (s) VALUES ('\x0102');
+    SELECT s, c FROM t;
+}
+expect {
+    \x0102|\x0102
+}
+@sqlstate 23000
+expect @tursopg error {
+}
+
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-converts-string-literal-to-bytea {
+    CREATE TABLE t (a int, c bytea);
+    INSERT INTO t VALUES (1, NULL);
+    CREATE TRIGGER t_set_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', '''\x0102''');
+    UPDATE t SET a = 2;
+    SELECT a, c FROM t;
+}
+expect {
+    2|\x0102
+}
+@sqlstate 23000
+expect @tursopg error {
+}
+
+# The type modifier applies after the input of the type.
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-converts-text-to-numeric-with-scale {
+    CREATE TABLE t (s text, n numeric(10, 2));
+    CREATE TRIGGER t_set_n BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('n', 'new.s');
+    INSERT INTO t (s) VALUES ('1.555');
+    SELECT n FROM t;
+}
+expect {
+    1.56
+}
+@sqlstate 23000
+expect @tursopg error {
+}
+
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-of-text-fails-input-of-type {
+    CREATE TABLE t (s text, b int);
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.s');
+    INSERT INTO t (s) VALUES ('abc');
+}
+@sqlstate 22P02
+expect error {
+}
+@sqlstate 23000
+expect @tursopg error {
+}
+
+# PL/pgSQL also converts a value of another type through text: the output
+# function of its type writes the value, and the input function of the
+# column type reads it. The explicit cast of int4 to bool is not used, so 2
+# fails where `2::boolean` gives true.
+@setup test_assign
+test assignment-converts-integer-to-boolean-through-text {
+    CREATE TABLE t (a int, f boolean);
+    CREATE TRIGGER t_set_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('f', 'new.a');
+    INSERT INTO t (a) VALUES (1), (0);
+    SELECT a, f FROM t ORDER BY a;
+}
+expect {
+    0|f
+    1|t
+}
+
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-of-integer-fails-input-of-boolean {
+    CREATE TABLE t (a int, f boolean);
+    CREATE TRIGGER t_set_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('f', 'new.a');
+    INSERT INTO t (a) VALUES (2);
+}
+@sqlstate 22P02
+expect error {
+}
+@sqlstate 42804
+expect @tursopg error {
+}
+
+@setup test_assign
+test assignment-converts-integer-to-jsonb-through-text {
+    CREATE TABLE t (a int, j jsonb);
+    CREATE TRIGGER t_set_j BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('j', 'new.a * 2');
+    INSERT INTO t (a) VALUES (5);
+    SELECT a, j FROM t;
+}
+expect {
+    5|10
+}
+
+@setup test_assign
+test assignment-converts-jsonb-to-integer-through-text {
+    CREATE TABLE t (j jsonb, b int);
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.j');
+    INSERT INTO t (j) VALUES ('5');
+    SELECT j, b FROM t;
+}
+expect {
+    5|5
+}
+
+# PL/pgSQL converts an enum through its label. NEW holds the stored id of
+# the enum, which tursopg converts as a value of an unknown type.
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-converts-enum-to-text {
+    CREATE TYPE mood AS ENUM ('1', 'x');
+    CREATE TABLE t (a mood, b text);
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a');
+    INSERT INTO t (a) VALUES ('x');
+    SELECT a, b FROM t;
+}
+expect {
+    x|x
+}
+expect @tursopg {
+    x|16385
+}
+
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-converts-enum-to-integer-through-text {
+    CREATE TYPE mood AS ENUM ('1', 'x');
+    CREATE TABLE t (a mood, c int);
+    CREATE TRIGGER t_set_c BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', 'new.a');
+    INSERT INTO t (a) VALUES ('1');
+    SELECT a, c FROM t;
+}
+expect {
+    1|1
+}
+expect @tursopg {
+    1|16384
+}
+
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-converts-stored-enum-through-text {
+    CREATE TYPE mood AS ENUM ('1', 'x');
+    CREATE TABLE t (k int, a mood, b text, c int);
+    INSERT INTO t VALUES (1, '1', NULL, NULL);
+    CREATE TRIGGER t_set BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a', 'c', 'new.a');
+    UPDATE t SET k = 2;
+    SELECT k, a, b, c FROM t;
+}
+expect {
+    2|1|1|1
+}
+expect @tursopg {
+    2|1|16384|16384
+}
+
+# PL/pgSQL converts a value of another type to an enum through text too: the
+# output of the integer 1 is the label '1'.
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-converts-integer-to-enum-through-text {
+    CREATE TYPE mood AS ENUM ('1', 'x');
+    CREATE TABLE t (i int, a mood);
+    CREATE TRIGGER t_set_a BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('a', 'new.i');
+    INSERT INTO t (i) VALUES (1);
+    SELECT i, a FROM t;
+}
+expect {
+    1|1
+}
+@sqlstate 22P02
+expect @tursopg error {
+}
+
+# The input of the enum refuses a text that is not a label.
+@setup test_assign
+test assignment-of-integer-that-is-not-an-enum-label-fails {
+    CREATE TYPE mood AS ENUM ('1', 'x');
+    CREATE TABLE t (i int, a mood);
+    CREATE TRIGGER t_set_a BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('a', 'new.i');
+    INSERT INTO t (i) VALUES (2);
+}
+@sqlstate 22P02
+expect error {
+}
+
+# A SET value that is too long for its column fails before the trigger runs,
+# so the trigger cannot make it shorter.
+@setup test_assign
+test update-checks-length-before-trigger {
+    CREATE TABLE t (a int, v varchar(3));
+    INSERT INTO t VALUES (1, 'a');
+    CREATE TRIGGER t_cut_v BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('v', 'substr(new.v, 1, 2)');
+    UPDATE t SET v = 'abcdef';
+}
+@sqlstate 22001
+expect error {
+}
+
+# A varchar(3) value that is too long only by spaces at its end loses the
+# extra spaces before the trigger runs, so the trigger reads 'ab '.
+@setup test_assign
+test update-drops-extra-trailing-spaces-before-trigger {
+    CREATE TABLE t (a int, w varchar(3));
+    INSERT INTO t VALUES (1, 'ab');
+    CREATE TRIGGER t_cut_w BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('w', 'substr(new.w, 1, 2)');
+    UPDATE t SET w = 'ab  ';
+    SELECT a, w FROM t;
+}
+expect {
+    1|ab
+}
+
+@setup test_assign
+test insert-drops-extra-trailing-spaces-before-trigger {
+    CREATE TABLE t (a int, w varchar(3));
+    CREATE TRIGGER t_cut_w BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('w', 'substr(new.w, 1, 2)');
+    INSERT INTO t VALUES (1, 'abc  ');
+    SELECT a, w FROM t;
+}
+expect {
+    1|ab
+}
+
+# The assignment applies the type modifier of the column to the value that
+# the trigger sets, also in a SET column.
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test update-rounds-numeric-that-trigger-sets {
+    CREATE TABLE t (a int, n numeric(5, 1));
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER t_add_n BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('n', 'new.n + 0.05');
+    UPDATE t SET n = 7;
+    SELECT a, n FROM t;
+}
+expect {
+    1|7.1
+}
+expect @tursopg {
+    1|7.05
+}
+
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test update-checks-length-of-value-that-trigger-sets {
+    CREATE TABLE t (a int, v varchar(3));
+    INSERT INTO t VALUES (1, 'a');
+    CREATE TRIGGER t_set_v BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('v', '''abcdef''');
+    UPDATE t SET v = 'b';
+    SELECT a, v FROM t;
+}
+@sqlstate 22001
+expect error {
+}
+expect @tursopg {
+    1|abcdef
+}
+
+# PostgreSQL applies the type modifier of a column to the value that a
+# trigger sets in it, also when SET does not change the column.
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test update-assignment-rounds-numeric-outside-set {
+    CREATE TABLE u (id int primary key, a int, n numeric(10,2), v varchar(3));
+    CREATE TRIGGER tu BEFORE UPDATE ON u FOR EACH ROW EXECUTE FUNCTION test_assign('n', '3.333');
+    INSERT INTO u VALUES (1, 3, 0, 'x');
+    UPDATE u SET a = 1;
+    SELECT id, n FROM u;
+}
+expect {
+    1|3.33
+}
+expect @tursopg {
+    1|3.333
+}
+
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test update-assignment-checks-varchar-length-outside-set {
+    CREATE TABLE u (id int primary key, a int, n numeric(10,2), v varchar(3));
+    CREATE TRIGGER tu BEFORE UPDATE ON u FOR EACH ROW EXECUTE FUNCTION test_assign('v', '''abcdef''');
+    INSERT INTO u VALUES (1, 3, 0, 'x');
+    UPDATE u SET a = 1;
+    SELECT id, v FROM u;
+}
+@sqlstate 22001
+expect error {
+}
+expect @tursopg {
+    1|abcdef
+}
