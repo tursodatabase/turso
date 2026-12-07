@@ -175,21 +175,15 @@ macro_rules! debug_validate_cells {
 
 /// State machine of destroy operations
 /// Keep track of traversal so that it can be resumed when IO is encountered
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 enum DestroyState {
-    Start,
-    LoadPage,
     ProcessPage,
     ClearOverflowPages {
-        cell: BTreeCell,
+        first_overflow_page: Option<u32>,
+        left_child_page: Option<i64>,
     },
-    /// Transitional state used after a spill yield from one of the descent
-    /// reads inside `ProcessPage` or after `ClearOverflowPages` returned
-    /// `Done`. We've committed to descending into `target` (its parent's
-    /// cell_idx has already been advanced or `clear_overflow_pages` has
-    /// already cleared the overflow chain for the divider cell), so on
-    /// re-entry we just retry the read + push + transition to `LoadPage`
-    /// without re-running those prior steps.
+    /// Descend into `target` after parent state updates or overflow clearing
+    /// have already been applied, so a spill yield retries only the read+push.
     PendingDescent {
         target: i64,
     },
@@ -205,15 +199,12 @@ struct DestroyInfo {
 enum DeleteState {
     Start,
     DeterminePostBalancingSeekKey,
-    LoadPage {
-        post_balancing_seek_key: Option<CursorContext>,
-    },
     FindCell {
         post_balancing_seek_key: Option<CursorContext>,
     },
     ClearOverflowPages {
         cell_idx: usize,
-        cell: BTreeCell,
+        first_overflow_page: Option<u32>,
         original_child_pointer: Option<u32>,
         post_balancing_seek_key: Option<CursorContext>,
     },
@@ -483,16 +474,6 @@ impl<'a> BTreeKey<'a> {
             BTreeKey::IndexKey(_) => None,
         }
     }
-
-    /// Assert that the key is an integer rowid and return it.
-    fn to_rowid(&self) -> i64 {
-        match self {
-            BTreeKey::TableRowId((rowid, _)) => *rowid,
-            BTreeKey::IndexKey(_) => {
-                panic!("BTreeKey::to_rowid called on IndexKey")
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -525,21 +506,6 @@ enum CursorState {
     Delete(DeleteState),
 }
 
-impl CursorState {
-    fn destroy_info(&self) -> Option<&DestroyInfo> {
-        match self {
-            CursorState::Destroy(x) => Some(x),
-            _ => None,
-        }
-    }
-    fn mut_destroy_info(&mut self) -> Option<&mut DestroyInfo> {
-        match self {
-            CursorState::Destroy(x) => Some(x),
-            _ => None,
-        }
-    }
-}
-
 impl Debug for CursorState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -551,7 +517,7 @@ impl Debug for CursorState {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum OverflowState {
     Start,
     ProcessPage {
@@ -565,7 +531,6 @@ enum OverflowState {
     ReadNext {
         next: u32,
     },
-    Done,
 }
 
 /// Holds a Record or RowId, so that these can be transformed into a SeekKey to restore
@@ -1720,8 +1685,8 @@ impl BTreeCursor {
                 .payload;
 
             // The record takes the buffer, so the payload is not copied again.
-            let mut reuse_immutable = self.get_immutable_record_or_create()?;
-            reuse_immutable.as_mut().unwrap().set_payload(payload_swap);
+            self.get_immutable_record_or_create()?
+                .set_payload(payload_swap);
 
             break Ok(IOResult::Done(()));
         }
@@ -2828,7 +2793,7 @@ impl BTreeCursor {
             ));
         }
         let usable_space = self.usable_space();
-        let ret = loop {
+        loop {
             let CursorState::Write(write_state) = &mut self.state else {
                 panic!("expected write state");
             };
@@ -2836,32 +2801,30 @@ impl BTreeCursor {
                 WriteState::Start => {
                     let page = self.stack.top();
 
-                    // get page and find cell
-                    let cell_idx = {
-                        self.pager.add_dirty(&page)?;
-                        self.stack.current_cell_index()
-                    };
-                    if cell_idx == -1 {
-                        // This might be a brand new table and the cursor hasn't moved yet. Let's advance it to the first slot.
+                    self.pager.add_dirty(&page)?;
+                    if self.stack.current_cell_index() == -1 {
+                        // Brand-new table where the cursor has not moved yet: advance to slot 0.
                         self.stack.set_cell_index(0);
                     }
                     let cell_idx = self.stack.current_cell_index() as usize;
                     tracing::debug!(cell_idx);
 
-                    // if the cell index is less than the total cells, check: if its an existing
-                    // rowid, we are going to update / overwrite the cell
+                    // If cell_idx points at an existing key matching bkey, overwrite it in place.
                     if cell_idx < page.get_contents().cell_count() {
                         let cell = page.get_contents().cell_get(cell_idx, usable_space)?;
                         match cell {
                             BTreeCell::TableLeafCell(tbl_leaf) => {
-                                if tbl_leaf.rowid == bkey.to_rowid() {
+                                let rowid = bkey
+                                    .maybe_rowid()
+                                    .expect("TableLeafCell insert requires TableRowId");
+                                if tbl_leaf.rowid == rowid {
                                     tracing::debug!("TableLeafCell: found exact match with cell_idx={cell_idx}, overwriting");
                                     self.has_record = true;
-                                    *write_state = WriteState::Overwrite {
+                                    self.state = CursorState::Write(WriteState::Overwrite {
                                         page,
                                         cell_idx,
                                         state: Some(OverwriteCellState::AllocatePayload),
-                                    };
+                                    });
                                     continue;
                                 }
                             }
@@ -2869,42 +2832,33 @@ impl BTreeCursor {
                                 return_if_io!(self.record());
                                 let cmp = compare_immutable_iter(
                                     record.iter()?,
-                                    self.get_immutable_record()
-                                        .as_ref()
-                                        .unwrap()
-                                        .iter()?,
-                                        &self.index_info.as_ref().unwrap().key_info,
+                                    self.get_immutable_record().unwrap().iter()?,
+                                    &self.index_info.as_ref().unwrap().key_info,
                                 )?;
                                 if cmp == Ordering::Equal {
                                     tracing::debug!("IndexLeafCell: found exact match with cell_idx={cell_idx}, overwriting");
                                     self.set_has_record(true);
-                                    let CursorState::Write(write_state) = &mut self.state else {
-                                        panic!("expected write state");
-                                    };
-                                    *write_state = WriteState::Overwrite {
+                                    self.state = CursorState::Write(WriteState::Overwrite {
                                         page,
                                         cell_idx,
                                         state: Some(OverwriteCellState::AllocatePayload),
-                                    };
+                                    });
                                     continue;
-                                } else {
-                                    turso_assert!(
-                                        !matches!(cell, BTreeCell::IndexInteriorCell(..)),
-                                         "we should not be inserting a new index interior cell. the only valid operation on an index interior cell is an overwrite!"
-                                    );
                                 }
+                                turso_assert!(
+                                    !matches!(cell, BTreeCell::IndexInteriorCell(..)),
+                                    "we should not be inserting a new index interior cell. the only valid operation on an index interior cell is an overwrite!"
+                                );
                             }
-                            other => panic!("unexpected cell type, expected TableLeaf or IndexLeaf, found: {other:?}"),
+                            other => panic!(
+                                "unexpected cell type, expected TableLeaf or IndexLeaf, found: {other:?}"
+                            ),
                         }
                     }
 
-                    let CursorState::Write(write_state) = &mut self.state else {
-                        panic!("expected write state");
-                    };
                     // Reuse the cell payload buffer to avoid allocations
                     let mut payload = take_vec(&mut self.reusable_cell_payload);
                     payload.clear();
-                    // Reserve capacity if needed (typical cell is small)
                     // child pointer (4) + payload size varint (up to 9) + rowid varint (up to 9)
                     const MAX_CELL_HEADER: usize = 22;
                     let needed_capacity = record.get_payload().len() + MAX_CELL_HEADER;
@@ -2915,17 +2869,16 @@ impl BTreeCursor {
                         )?;
                     }
                     // The current state (`WriteState::Start`) has no allocations, so
-                    // we std::mem::forget it to save on drop glue
+                    // std::mem::forget it to skip drop glue.
                     std::mem::forget(std::mem::replace(
-                        write_state,
-                        WriteState::Insert {
+                        &mut self.state,
+                        CursorState::Write(WriteState::Insert {
                             page,
                             cell_idx,
                             new_payload: payload,
                             fill_cell_payload_state: FillCellPayloadState::Start,
-                        },
+                        }),
                     ));
-                    continue;
                 }
                 WriteState::Insert {
                     page,
@@ -2954,13 +2907,12 @@ impl BTreeCursor {
                             *cell_idx,
                             usable_space,
                         )?;
-                    };
+                    }
                     self.stack.set_cell_index(*cell_idx as i32);
                     let overflows = !page.get_contents().overflow_cells.is_empty();
 
                     // Recover the reusable buffer before transitioning state
-                    let recovered_payload = take_vec(new_payload);
-                    self.reusable_cell_payload = recovered_payload;
+                    self.reusable_cell_payload = take_vec(new_payload);
 
                     if overflows {
                         *write_state = WriteState::Balancing;
@@ -2974,7 +2926,6 @@ impl BTreeCursor {
                     } else {
                         *write_state = WriteState::Finish;
                     }
-                    continue;
                 }
                 WriteState::Overwrite {
                     page,
@@ -2984,64 +2935,46 @@ impl BTreeCursor {
                     turso_assert!(page.is_loaded(), "page is not loaded", { "page_id": page.get().id() });
                     let page = page.clone();
 
-                    // Currently it's necessary to .take() here to prevent double-borrow of `self` in `overwrite_cell`.
-                    // We insert the state back if overwriting returns IO.
+                    // Temporarily take `state` to pass `&mut self` to `overwrite_cell`; put it back on IO.
                     let mut state = state.take().expect("state should be present");
                     let cell_idx = *cell_idx;
                     if let IOResult::IO(io) =
                         self.overwrite_cell(&page, cell_idx, &record, &mut state)?
                     {
-                        let CursorState::Write(write_state) = &mut self.state else {
-                            panic!("expected write state");
-                        };
-                        *write_state = WriteState::Overwrite {
+                        self.state = CursorState::Write(WriteState::Overwrite {
                             page,
                             cell_idx,
                             state: Some(state),
-                        };
+                        });
                         return Ok(IOResult::IO(io));
                     }
                     let overflows = !page.get_contents().overflow_cells.is_empty();
-                    let underflows = !overflows && {
-                        let free_space = compute_free_space(page.get_contents(), usable_space)?;
-                        free_space * 3 > usable_space * 2
-                    };
-                    let CursorState::Write(write_state) = &mut self.state else {
-                        panic!("expected write state");
-                    };
+                    let underflows = !overflows
+                        && compute_free_space(page.get_contents(), usable_space)? * 3
+                            > usable_space * 2;
                     if overflows || underflows {
-                        *write_state = WriteState::Balancing;
+                        self.state = CursorState::Write(WriteState::Balancing);
                         turso_assert!(matches!(self.balance_state.sub_state, BalanceSubState::Start), "no balancing operation should be in progress during overwrite", { "state": self.state, "sub_state": self.balance_state.sub_state });
                         // If we balance, we must save the cursor position and seek to it later.
                         self.save_context(CursorContext::seek_eq_only(bkey));
                     } else {
-                        *write_state = WriteState::Finish;
+                        self.state = CursorState::Write(WriteState::Finish);
                     }
-                    continue;
                 }
                 WriteState::Balancing => {
                     return_if_io!(self.balance(None));
-                    let CursorState::Write(write_state) = &mut self.state else {
-                        panic!("expected write state");
-                    };
-                    *write_state = WriteState::Finish;
+                    self.state = CursorState::Write(WriteState::Finish);
                 }
                 WriteState::Finish => {
-                    break Ok(IOResult::Done(()));
+                    break;
                 }
-            };
-        };
-        if matches!(self.state, CursorState::Write(WriteState::Finish)) {
-            // if there was a balance triggered, the cursor position is invalid.
-            // it's probably not the greatest idea in the world to do this eagerly here,
-            // but at least it works.
-            return_if_io!(self.restore_context());
-            // WriteState::Finish owns nothing: std::mem::forget it to skip the drop glue
-            std::mem::forget(std::mem::replace(&mut self.state, CursorState::None));
-        } else {
-            self.state = CursorState::None;
+            }
         }
-        ret
+        // If balancing ran, the cursor position is saved and must be restored.
+        return_if_io!(self.restore_context());
+        // WriteState::Finish owns nothing: std::mem::forget it to skip drop glue.
+        std::mem::forget(std::mem::replace(&mut self.state, CursorState::None));
+        Ok(IOResult::Done(()))
     }
 
     /// The loaded index page at the top of the stack, the key info of the index, and the cell
@@ -5070,34 +5003,35 @@ impl BTreeCursor {
         // page validation below instead of re-reading it per `ReadNext`.
         let mut database_size: Option<u32> = None;
         loop {
-            match self.overflow_state.clone() {
-                OverflowState::Start => {
-                    if let Some(next_page) = first_overflow_page {
-                        let database_size =
-                            return_if_io!(self.overflow_database_size(&mut database_size));
-                        if unlikely(!Self::valid_overflow_page_id(next_page, database_size)) {
-                            self.overflow_state = OverflowState::Start;
-                            return Err(
-                                LimboError::Corrupt("Invalid overflow page number".into()).into()
-                            );
-                        }
-                        // No mutations precede this read in the Start branch,
-                        // so a spill yield safely re-enters here.
-                        let (page, c) = return_if_io!(self.pager.read_page(next_page as i64));
-                        self.overflow_state = OverflowState::ProcessPage { next_page: page };
-                        if let Some(c) = c {
-                            io_yield_one!(c);
-                        }
-                    } else {
-                        self.overflow_state = OverflowState::Done;
+            match &self.overflow_state {
+                OverflowState::Start | OverflowState::ReadNext { .. } => {
+                    let next_page = match self.overflow_state {
+                        OverflowState::Start => match first_overflow_page {
+                            Some(next_page) => next_page,
+                            None => return Ok(IOResult::Done(())),
+                        },
+                        OverflowState::ReadNext { next } => next,
+                        OverflowState::ProcessPage { .. } => unreachable!(),
+                    };
+                    let db_size = return_if_io!(self.overflow_database_size(&mut database_size));
+                    if unlikely(next_page < 2 || next_page > db_size) {
+                        self.overflow_state = OverflowState::Start;
+                        return Err(
+                            LimboError::Corrupt("Invalid overflow page number".into()).into(),
+                        );
+                    }
+                    let (page, c) = return_if_io!(self.pager.read_page(next_page as i64));
+                    self.overflow_state = OverflowState::ProcessPage { next_page: page };
+                    if let Some(c) = c {
+                        io_yield_one!(c);
                     }
                 }
-                OverflowState::ProcessPage { next_page: page } => {
-                    turso_assert!(page.is_loaded(), "page should be loaded");
+                OverflowState::ProcessPage { next_page } => {
+                    turso_assert!(next_page.is_loaded(), "page should be loaded");
 
-                    let contents = page.get_contents();
-                    let next = contents.read_u32_no_offset(0);
-                    let next_page_id = page.get().id();
+                    let next = next_page.get_contents().read_u32_no_offset(0);
+                    let next_page_id = next_page.get().id();
+                    let page = next_page.clone();
 
                     return_if_io!(self.pager.free_page(Some(page), next_page_id));
 
@@ -5107,29 +5041,11 @@ impl BTreeCursor {
                     if next != 0 {
                         self.overflow_state = OverflowState::ReadNext { next };
                     } else {
-                        self.overflow_state = OverflowState::Done;
-                    }
-                }
-                OverflowState::ReadNext { next } => {
-                    let database_size =
-                        return_if_io!(self.overflow_database_size(&mut database_size));
-                    if unlikely(!Self::valid_overflow_page_id(next, database_size)) {
                         self.overflow_state = OverflowState::Start;
-                        return Err(
-                            LimboError::Corrupt("Invalid overflow page number".into()).into()
-                        );
-                    }
-                    let (page, c) = return_if_io!(self.pager.read_page(next as i64));
-                    self.overflow_state = OverflowState::ProcessPage { next_page: page };
-                    if let Some(c) = c {
-                        io_yield_one!(c);
+                        return Ok(IOResult::Done(()));
                     }
                 }
-                OverflowState::Done => {
-                    self.overflow_state = OverflowState::Start;
-                    return Ok(IOResult::Done(()));
-                }
-            };
+            }
         }
     }
 
@@ -5143,10 +5059,6 @@ impl BTreeCursor {
             return_if_io!(self.pager.with_header(|header| header.database_size)).get();
         *cache = Some(database_size);
         Ok(IOResult::Done(database_size))
-    }
-
-    fn valid_overflow_page_id(page_id: u32, database_size: u32) -> bool {
-        page_id >= 2 && page_id <= database_size
     }
 
     /// Deletes all contents of the B-tree by freeing all its pages in an iterative depth-first order.
@@ -5172,7 +5084,7 @@ impl BTreeCursor {
         if let CursorState::None = &self.state {
             let c = return_if_io!(self.move_to_root_nonblock());
             self.state = CursorState::Destroy(DestroyInfo {
-                state: DestroyState::Start,
+                state: DestroyState::ProcessPage,
                 removed_entries: 0,
             });
             if let Some(c) = c {
@@ -5181,221 +5093,92 @@ impl BTreeCursor {
         }
 
         loop {
-            let destroy_state = {
-                let destroy_info = self
-                    .state
-                    .destroy_info()
-                    .expect("unable to get a mut reference to destroy state in cursor");
-                destroy_info.state.clone()
+            let CursorState::Destroy(DestroyInfo { state, .. }) = self.state else {
+                unreachable!("expected destroy state");
             };
 
-            match destroy_state {
-                DestroyState::Start => {
-                    let destroy_info = self
-                        .state
-                        .mut_destroy_info()
-                        .expect("unable to get a mut reference to destroy state in cursor");
-                    destroy_info.state = DestroyState::LoadPage;
-                }
-                DestroyState::LoadPage => {
-                    let _page = self.stack.top_ref();
-
-                    let destroy_info = self
-                        .state
-                        .mut_destroy_info()
-                        .expect("unable to get a mut reference to destroy state in cursor");
-                    destroy_info.state = DestroyState::ProcessPage;
-                }
+            match state {
                 DestroyState::ProcessPage => {
                     self.stack.advance();
                     let page = self.stack.top_ref();
                     let contents = page.get_contents();
                     let cell_idx = self.stack.current_cell_index();
+                    let cell_count = contents.cell_count() as i32;
 
-                    //  If we've processed all cells in this page, figure out what to do with this page
-                    if cell_idx >= contents.cell_count() as i32 {
-                        match (contents.is_leaf(), cell_idx) {
-                            //  Leaf pages with all cells processed
-                            (true, n) if n >= contents.cell_count() as i32 => {
-                                let destroy_info = self.state.mut_destroy_info().expect(
-                                    "unable to get a mut reference to destroy state in cursor",
-                                );
-                                destroy_info.state = DestroyState::FreePage;
-                                continue;
+                    if cell_idx >= cell_count {
+                        let next = if !contents.is_leaf() && cell_idx == cell_count {
+                            match contents.rightmost_pointer()? {
+                                Some(rightmost) => DestroyState::PendingDescent {
+                                    target: rightmost as i64,
+                                },
+                                None => DestroyState::FreePage,
                             }
-                            //  Non-leaf page which has processed all children but not it's potential right child
-                            (false, n) if n == contents.cell_count() as i32 => {
-                                if let Some(rightmost) = contents.rightmost_pointer()? {
-                                    // Spill yield here would re-enter
-                                    // `ProcessPage` and re-fire the loop-top
-                                    // `stack.advance()`. Route through
-                                    // `PendingDescent` so re-entry resumes
-                                    // there.
-                                    match self.pager.read_page(rightmost as i64)? {
-                                        IOResult::Done((rightmost_page, c)) => {
-                                            self.stack.push(rightmost_page)?;
-                                            let destroy_info =
-                                                self.state.mut_destroy_info().expect(
-                                                    "unable to get a mut reference to destroy state in cursor",
-                                                );
-                                            destroy_info.state = DestroyState::LoadPage;
-                                            if let Some(c) = c {
-                                                io_yield_one!(c);
-                                            }
-                                        }
-                                        IOResult::IO(IOCompletions(spill_c)) => {
-                                            let destroy_info =
-                                                self.state.mut_destroy_info().expect(
-                                                    "unable to get a mut reference to destroy state in cursor",
-                                                );
-                                            destroy_info.state = DestroyState::PendingDescent {
-                                                target: rightmost as i64,
-                                            };
-                                            io_yield_one!(spill_c);
-                                        }
-                                    }
-                                } else {
-                                    let destroy_info = self.state.mut_destroy_info().expect(
-                                        "unable to get a mut reference to destroy state in cursor",
-                                    );
-                                    destroy_info.state = DestroyState::FreePage;
-                                }
-                                continue;
-                            }
-                            //  Non-leaf page which has processed all children and it's right child
-                            (false, n) if n > contents.cell_count() as i32 => {
-                                let destroy_info = self.state.mut_destroy_info().expect(
-                                    "unable to get a mut reference to destroy state in cursor",
-                                );
-                                destroy_info.state = DestroyState::FreePage;
-                                continue;
-                            }
-                            _ => unreachable!("Invalid cell idx state"),
-                        }
+                        } else {
+                            DestroyState::FreePage
+                        };
+                        let CursorState::Destroy(info) = &mut self.state else {
+                            unreachable!("expected destroy state");
+                        };
+                        info.state = next;
+                        continue;
                     }
 
-                    //  We have not yet processed all cells in this page
-                    //  Get the current cell
                     let cell = contents.cell_get(cell_idx as usize, self.usable_space())?;
-
-                    match contents.is_leaf() {
-                        //  For a leaf cell, clear the overflow pages associated with this cell
-                        true => {
-                            // For a leaf cell without overflow pages, the
-                            // ClearOverflowPages and LoadPage states only
-                            // come back to ProcessPage. The loop stays in
-                            // ProcessPage, which moves to the next cell.
-                            let no_overflow = cell.first_overflow_page().is_none()
-                                && matches!(self.overflow_state, OverflowState::Start);
-                            let destroy_info = self
-                                .state
-                                .mut_destroy_info()
-                                .expect("unable to get a mut reference to destroy state in cursor");
-                            destroy_info.removed_entries += 1;
-                            if !no_overflow {
-                                destroy_info.state = DestroyState::ClearOverflowPages { cell };
-                            }
-                            continue;
-                        }
-                        //  For interior cells, check the type of cell to determine what to do
-                        false => match &cell {
-                            //  For index interior cells, remove the overflow pages
-                            BTreeCell::IndexInteriorCell(_) => {
-                                let destroy_info = self.state.mut_destroy_info().expect(
-                                    "unable to get a mut reference to destroy state in cursor",
-                                );
-                                destroy_info.removed_entries += 1;
-                                destroy_info.state = DestroyState::ClearOverflowPages { cell };
-                                continue;
-                            }
-                            //  For all other interior cells, load the left child page
-                            _ => {
-                                let child_page_id = match &cell {
-                                    BTreeCell::TableInteriorCell(cell) => cell.left_child_page,
-                                    BTreeCell::IndexInteriorCell(cell) => cell.left_child_page,
-                                    _ => panic!("expected interior cell"),
+                    let overflow_idle = matches!(self.overflow_state, OverflowState::Start);
+                    let CursorState::Destroy(info) = &mut self.state else {
+                        unreachable!("expected destroy state");
+                    };
+                    match cell {
+                        BTreeCell::TableLeafCell(_) | BTreeCell::IndexLeafCell(_) => {
+                            info.removed_entries += 1;
+                            let first_overflow_page = cell.first_overflow_page();
+                            if first_overflow_page.is_some() || !overflow_idle {
+                                info.state = DestroyState::ClearOverflowPages {
+                                    first_overflow_page,
+                                    left_child_page: None,
                                 };
-                                // Spill yield routed through `PendingDescent`
-                                // — see the rightmost branch comment above.
-                                match self.pager.read_page(child_page_id as i64)? {
-                                    IOResult::Done((child_page, c)) => {
-                                        self.stack.push(child_page)?;
-                                        let destroy_info =
-                                            self.state.mut_destroy_info().expect(
-                                                "unable to get a mut reference to destroy state in cursor",
-                                            );
-                                        destroy_info.state = DestroyState::LoadPage;
-                                        if let Some(c) = c {
-                                            io_yield_one!(c);
-                                        }
-                                    }
-                                    IOResult::IO(IOCompletions(spill_c)) => {
-                                        let destroy_info =
-                                            self.state.mut_destroy_info().expect(
-                                                "unable to get a mut reference to destroy state in cursor",
-                                            );
-                                        destroy_info.state = DestroyState::PendingDescent {
-                                            target: child_page_id as i64,
-                                        };
-                                        io_yield_one!(spill_c);
-                                    }
-                                }
                             }
-                        },
+                        }
+                        BTreeCell::IndexInteriorCell(cell) => {
+                            info.removed_entries += 1;
+                            info.state = if cell.first_overflow_page.is_none() && overflow_idle {
+                                DestroyState::PendingDescent {
+                                    target: cell.left_child_page as i64,
+                                }
+                            } else {
+                                DestroyState::ClearOverflowPages {
+                                    first_overflow_page: cell.first_overflow_page,
+                                    left_child_page: Some(cell.left_child_page as i64),
+                                }
+                            };
+                        }
+                        BTreeCell::TableInteriorCell(cell) => {
+                            info.state = DestroyState::PendingDescent {
+                                target: cell.left_child_page as i64,
+                            };
+                        }
                     }
                 }
-                DestroyState::ClearOverflowPages { cell } => {
-                    return_if_io!(self.clear_overflow_pages(cell.first_overflow_page()));
-                    match cell {
-                        //  For an index interior cell, clear the left child page now that overflow pages have been cleared
-                        BTreeCell::IndexInteriorCell(index_int_cell) => {
-                            // `clear_overflow_pages` has returned `Done` and
-                            // reset its internal state to `Start`. Re-entry
-                            // into `ClearOverflowPages` would re-run it
-                            // against the same (already-cleared) cell, so
-                            // route a spill yield from the read through
-                            // `PendingDescent` to skip back into the descent
-                            // path.
-                            let target = index_int_cell.left_child_page as i64;
-                            match self.pager.read_page(target)? {
-                                IOResult::Done((child_page, c)) => {
-                                    self.stack.push(child_page)?;
-                                    let destroy_info = self.state.mut_destroy_info().expect(
-                                        "unable to get a mut reference to destroy state in cursor",
-                                    );
-                                    destroy_info.state = DestroyState::LoadPage;
-                                    if let Some(c) = c {
-                                        io_yield_one!(c);
-                                    }
-                                }
-                                IOResult::IO(IOCompletions(spill_c)) => {
-                                    let destroy_info = self.state.mut_destroy_info().expect(
-                                        "unable to get a mut reference to destroy state in cursor",
-                                    );
-                                    destroy_info.state = DestroyState::PendingDescent { target };
-                                    io_yield_one!(spill_c);
-                                }
-                            }
-                        }
-                        //  For any leaf cell, advance the index now that overflow pages have been cleared
-                        BTreeCell::TableLeafCell(_) | BTreeCell::IndexLeafCell(_) => {
-                            let destroy_info = self
-                                .state
-                                .mut_destroy_info()
-                                .expect("unable to get a mut reference to destroy state in cursor");
-                            destroy_info.state = DestroyState::LoadPage;
-                        }
-                        _ => panic!("unexpected cell type"),
-                    }
+                DestroyState::ClearOverflowPages {
+                    first_overflow_page,
+                    left_child_page,
+                } => {
+                    return_if_io!(self.clear_overflow_pages(first_overflow_page));
+                    let CursorState::Destroy(info) = &mut self.state else {
+                        unreachable!("expected destroy state");
+                    };
+                    info.state = match left_child_page {
+                        Some(target) => DestroyState::PendingDescent { target },
+                        None => DestroyState::ProcessPage,
+                    };
                 }
                 DestroyState::PendingDescent { target } => {
                     let (child_page, c) = return_if_io!(self.pager.read_page(target));
                     self.stack.push(child_page)?;
-                    let destroy_info = self
-                        .state
-                        .mut_destroy_info()
-                        .expect("unable to get a mut reference to destroy state in cursor");
-                    destroy_info.state = DestroyState::LoadPage;
+                    let CursorState::Destroy(info) = &mut self.state else {
+                        unreachable!("expected destroy state");
+                    };
+                    info.state = DestroyState::ProcessPage;
                     if let Some(c) = c {
                         io_yield_one!(c);
                     }
@@ -5406,44 +5189,38 @@ impl BTreeCursor {
 
                     if self.stack.has_parent() {
                         return_if_io!(self.pager.free_page(Some(page), page_id));
-
                         self.stack.pop();
-                        let destroy_info = self
-                            .state
-                            .mut_destroy_info()
-                            .expect("unable to get a mut reference to destroy state in cursor");
-                        destroy_info.state = DestroyState::ProcessPage;
+                        let CursorState::Destroy(info) = &mut self.state else {
+                            unreachable!("expected destroy state");
+                        };
+                        info.state = DestroyState::ProcessPage;
                     } else {
                         if keep_root {
-                            self.clear_root(&page)?;
+                            let page_type = match page.get_contents().page_type()? {
+                                PageType::TableLeaf | PageType::TableInterior => {
+                                    PageType::TableLeaf
+                                }
+                                PageType::IndexLeaf | PageType::IndexInterior => {
+                                    PageType::IndexLeaf
+                                }
+                            };
+                            self.pager.add_dirty(&page)?;
+                            btree_init_page(&page, page_type, 0, self.pager.usable_space());
                         } else {
                             return_if_io!(self.pager.free_page(Some(page), page_id));
                         }
 
-                        let removed_entries = self
-                            .state
-                            .destroy_info()
-                            .expect("unable to get a reference to destroy state in cursor")
-                            .removed_entries;
-                        self.state = CursorState::None;
+                        let CursorState::Destroy(DestroyInfo {
+                            removed_entries, ..
+                        }) = std::mem::replace(&mut self.state, CursorState::None)
+                        else {
+                            unreachable!("expected destroy state");
+                        };
                         return Ok(IOResult::Done(removed_entries));
                     }
                 }
             }
         }
-    }
-
-    fn clear_root(&mut self, root_page: &PageRef) -> Result<()> {
-        let contents = root_page.get_contents();
-
-        let page_type = match contents.page_type()? {
-            PageType::TableLeaf | PageType::TableInterior => PageType::TableLeaf,
-            PageType::IndexLeaf | PageType::IndexInterior => PageType::IndexLeaf,
-        };
-
-        self.pager.add_dirty(root_page)?;
-        btree_init_page(root_page, page_type, 0, self.pager.usable_space());
-        Ok(())
     }
 
     /// True iff the cursor sits cleanly on a row: valid, positioned, and not mid-way
@@ -5873,29 +5650,25 @@ impl BTreeCursor {
                         rowid,
                         fill_cell_payload_state: FillCellPayloadState::Start,
                     };
-                    continue;
                 }
                 OverwriteCellState::FillPayload {
                     new_payload,
                     rowid,
                     fill_cell_payload_state,
                 } => {
-                    {
-                        return_if_io!(fill_cell_payload(
-                            page,
-                            *rowid,
-                            new_payload,
-                            cell_idx,
-                            record,
-                            self.usable_space(),
-                            &self.pager,
-                            fill_cell_payload_state,
-                        ));
-                    }
-                    let (old_offset, old_local_size, old_first_overflow_page) = {
-                        let contents = page.get_contents();
-                        contents.cell_get_raw_region_and_overflow(cell_idx, self.usable_space())?
-                    };
+                    return_if_io!(fill_cell_payload(
+                        page,
+                        *rowid,
+                        new_payload,
+                        cell_idx,
+                        record,
+                        self.usable_space(),
+                        &self.pager,
+                        fill_cell_payload_state,
+                    ));
+                    let (old_offset, old_local_size, old_first_overflow_page) = page
+                        .get_contents()
+                        .cell_get_raw_region_and_overflow(cell_idx, self.usable_space())?;
 
                     *state = OverwriteCellState::ClearOverflowPagesAndOverwrite {
                         new_payload: take_vec(new_payload),
@@ -5903,7 +5676,6 @@ impl BTreeCursor {
                         old_local_size,
                         old_first_overflow_page,
                     };
-                    continue;
                 }
                 OverwriteCellState::ClearOverflowPagesAndOverwrite {
                     new_payload,
@@ -5926,17 +5698,14 @@ impl BTreeCursor {
                     return_if_io!(self.clear_overflow_pages(old_first_overflow_page));
                     let contents = page.get_contents();
 
-                    // if it all fits in local space and old_local_size is enough, do an in-place overwrite
+                    // If the new local cell has the exact same byte length, overwrite in place.
                     if new_payload.len() == *old_local_size {
-                        Self::overwrite_content(page, *old_offset, new_payload)?;
-                        // Recover the reusable buffer
-                        self.reusable_cell_payload = take_vec(new_payload);
-                        return Ok(IOResult::Done(()));
+                        contents.as_ptr()[*old_offset..*old_offset + new_payload.len()]
+                            .copy_from_slice(new_payload);
+                    } else {
+                        drop_cell(contents, cell_idx, self.usable_space())?;
+                        insert_into_cell(contents, new_payload, cell_idx, self.usable_space())?;
                     }
-
-                    drop_cell(contents, cell_idx, self.usable_space())?;
-                    insert_into_cell(contents, new_payload, cell_idx, self.usable_space())?;
-                    // Recover the reusable buffer
                     self.reusable_cell_payload = take_vec(new_payload);
                     return Ok(IOResult::Done(()));
                 }
@@ -5944,19 +5713,15 @@ impl BTreeCursor {
         }
     }
 
-    pub fn overwrite_content(page: &PageRef, dest_offset: usize, new_payload: &[u8]) -> Result<()> {
-        turso_assert!(page.is_loaded(), "page should be loaded");
-        let buf = page.get_contents().as_ptr();
-        buf[dest_offset..dest_offset + new_payload.len()].copy_from_slice(new_payload);
-        Ok(())
-    }
-
     #[inline]
-    fn get_immutable_record_or_create(&mut self) -> Result<Option<&mut ImmutableRecord>> {
+    fn get_immutable_record_or_create(&mut self) -> Result<&mut ImmutableRecord> {
         if self.reusable_immutable_record.is_none() {
             self.allocate_reusable_record()?;
         }
-        Ok(self.reusable_immutable_record.as_mut())
+        Ok(self
+            .reusable_immutable_record
+            .as_mut()
+            .expect("reusable_immutable_record was initialized above"))
     }
 
     #[cold]
@@ -6025,25 +5790,16 @@ impl BTreeCursor {
         if self.valid_state != CursorValidState::Valid || !self.has_record {
             return None;
         }
-        if self.stack.current_page < 0
-            || (self.stack.current_page as usize) >= self.stack.stack.len()
-            || self.stack.stack[self.stack.current_page as usize].is_none()
+        let level = usize::try_from(self.stack.current_page).ok()?;
+        let page = self.stack.stack.get(level)?.as_ref()?;
+        let cell_idx = usize::try_from(self.stack.current_cell_index()).ok()?;
+        let contents = page.get_contents();
+        if !matches!(contents.page_type(), Ok(PageType::TableLeaf))
+            || cell_idx >= contents.cell_count()
         {
             return None;
         }
-        let cell_idx = self.stack.current_cell_index();
-        if cell_idx < 0 {
-            return None;
-        }
-        let page = self.stack.top_ref();
-        let contents = page.get_contents();
-        if !matches!(contents.page_type(), Ok(PageType::TableLeaf)) {
-            return None;
-        }
-        if cell_idx as usize >= contents.cell_count() {
-            return None;
-        }
-        contents.cell_table_leaf_read_rowid(cell_idx as usize).ok()
+        contents.cell_table_leaf_read_rowid(cell_idx).ok()
     }
 
     /// saveAllCursors pass for this cursor's insert/delete entry. Iteration
@@ -6056,8 +5812,8 @@ impl BTreeCursor {
     fn drive_pending_peer_save(&mut self, written_rowid: Option<i64>) -> IOResultOr<()> {
         // BTCF_Multiple fast path (sqlite3 btree.c:9348).
         if self.pending_peer_save.is_none()
-            && matches!(self.state, CursorState::None)
-            && !self.has_peers.load(crate::sync::atomic::Ordering::Relaxed)
+            && (!matches!(self.state, CursorState::None)
+                || !self.has_peers.load(crate::sync::atomic::Ordering::Relaxed))
         {
             return Ok(IOResult::Done(()));
         }
@@ -6557,9 +6313,7 @@ impl CursorTrait for BTreeCursor {
         if let Some(next_page) = first_overflow_page {
             return_if_io!(self.process_overflow_read(payload, next_page, payload_size))
         } else {
-            let record = self
-                .get_immutable_record_or_create()?
-                .expect("record was allocated above");
+            let record = self.get_immutable_record_or_create()?;
             record.invalidate();
             crate::with_btree_allocation_site!(RecordPayload, record.start_serialization(payload))?;
         };
@@ -6602,17 +6356,15 @@ impl CursorTrait for BTreeCursor {
 
     #[cfg_attr(debug_assertions, instrument(skip(self), level = Level::DEBUG))]
     /// Delete state machine flow:
-    /// 1. Start -> check if the rowid to be delete is present in the page or not. If not we early return
-    /// 2. DeterminePostBalancingSeekKey -> determine the key to seek to after balancing.
-    /// 3. LoadPage -> load the page.
-    /// 4. FindCell -> find the cell to be deleted in the page.
-    /// 5. ClearOverflowPages -> Clear the overflow pages if there are any before dropping the cell, then if we are in a leaf page we just drop the cell in place.
-    /// if we are in interior page, we need to rotate keys in order to replace current cell (InteriorNodeReplacement).
-    /// 6. InteriorNodeReplacement -> we copy the left subtree leaf node into the deleted interior node's place.
-    /// 7. Balancing -> perform balancing
-    /// 8. PostInteriorNodeReplacement -> if an interior node was replaced, we need to advance the cursor once.
-    /// 9. SeekAfterBalancing -> adjust the cursor to a node that is closer to the deleted value. go to Finish
-    /// 10. Finish -> Delete operation is done. Return CursorResult(Ok())
+    /// 1. Start -> check if the row to be deleted is present; early return if not.
+    /// 2. DeterminePostBalancingSeekKey -> save seek key if deletion may trigger balancing.
+    /// 3. FindCell -> read the cell to be deleted.
+    /// 4. ClearOverflowPages -> free any overflow chain, then drop the cell on a leaf
+    ///    or rotate a predecessor key on an interior page (`InteriorNodeReplacement`).
+    /// 5. InteriorNodeReplacement -> copy the left subtree's largest leaf cell into the deleted interior slot.
+    /// 6. CheckNeedsBalancing -> check leaf and replaced-interior underflow/overflow.
+    /// 7. PostInteriorNodeReplacement / Balancing -> advance past replacement or rebalance.
+    /// 8. RestoreContextAfterBalancing -> restore cursor position and set skip_advance.
     fn delete(&mut self) -> IOResultOr<()> {
         self.noted_payload = NotedPayload::NONE;
         self.blob_cache.reset();
@@ -6658,7 +6410,7 @@ impl CursorTrait for BTreeCursor {
                     let page = self.stack.top_ref();
                     let cell_idx = self.stack.current_cell_index() as usize;
                     if !delete_may_need_balancing(page.get_contents(), cell_idx, usable_space)? {
-                        self.state = CursorState::Delete(DeleteState::LoadPage {
+                        self.state = CursorState::Delete(DeleteState::FindCell {
                             post_balancing_seek_key: None,
                         });
                         continue;
@@ -6684,16 +6436,8 @@ impl CursorTrait for BTreeCursor {
                         }
                     };
 
-                    self.state = CursorState::Delete(DeleteState::LoadPage {
-                        post_balancing_seek_key: Some(target_key),
-                    });
-                }
-
-                DeleteState::LoadPage {
-                    post_balancing_seek_key,
-                } => {
                     self.state = CursorState::Delete(DeleteState::FindCell {
-                        post_balancing_seek_key: post_balancing_seek_key.take(),
+                        post_balancing_seek_key: Some(target_key),
                     });
                 }
 
@@ -6718,24 +6462,27 @@ impl CursorTrait for BTreeCursor {
                     );
 
                     let cell = contents.cell_get(cell_idx, usable_space)?;
-
-                    let original_child_pointer = match &cell {
+                    let first_overflow_page = cell.first_overflow_page();
+                    let original_child_pointer = match cell {
                         BTreeCell::TableInteriorCell(interior) => Some(interior.left_child_page),
                         BTreeCell::IndexInteriorCell(interior) => Some(interior.left_child_page),
-                        _ => None,
+                        BTreeCell::TableLeafCell(_) | BTreeCell::IndexLeafCell(_) => None,
                     };
 
                     self.state = CursorState::Delete(DeleteState::ClearOverflowPages {
                         cell_idx,
-                        cell,
+                        first_overflow_page,
                         original_child_pointer,
                         post_balancing_seek_key: post_balancing_seek_key.take(),
                     });
                 }
 
-                DeleteState::ClearOverflowPages { cell, .. } => {
-                    let cell = cell.clone();
-                    return_if_io!(self.clear_overflow_pages(cell.first_overflow_page()));
+                DeleteState::ClearOverflowPages {
+                    first_overflow_page,
+                    ..
+                } => {
+                    let first_overflow_page = *first_overflow_page;
+                    return_if_io!(self.clear_overflow_pages(first_overflow_page));
 
                     let CursorState::Delete(DeleteState::ClearOverflowPages {
                         cell_idx,
@@ -6770,16 +6517,9 @@ impl CursorTrait for BTreeCursor {
                 }
 
                 DeleteState::InteriorNodeReplacement { .. } => {
-                    // This is an interior node, we need to handle deletion differently.
-                    // 1. Move cursor to the largest key in the left subtree.
-                    // 2. Replace the cell in the interior (parent) node with that key.
-                    // 3. Delete that key from the child page.
-
-                    // Step 1: Move cursor to the largest key in the left subtree.
-                    // The largest key is always in a leaf, and so this traversal may involvegoing multiple pages downwards,
-                    // so we store the page we are currently on.
-
-                    // avoid calling prev() because it internally calls restore_context() which may cause unintended behavior.
+                    // Replace the deleted interior cell with the largest key in its left subtree
+                    // (always in a leaf), then delete that predecessor from the leaf.
+                    // Avoid prev() because it calls restore_context().
                     return_if_io!(self.get_prev_record());
 
                     let CursorState::Delete(DeleteState::InteriorNodeReplacement {
@@ -6794,12 +6534,13 @@ impl CursorTrait for BTreeCursor {
                         unreachable!("expected interior node replacement state");
                     };
 
-                    // Ensure we keep the parent page at the same position as before the replacement.
+                    // Keep the parent page at the same cell index as before the replacement.
                     self.stack
                         .node_states
                         .get_mut(btree_depth)
                         .expect("parent page should be on the stack")
                         .cell_idx = cell_idx as i32;
+                    let child_pointer = original_child_pointer.expect("there should be a pointer");
                     let (cell_payload, leaf_cell_idx) = {
                         let leaf_page = self.stack.top_ref();
                         let leaf_contents = leaf_page.get_contents();
@@ -6810,28 +6551,15 @@ impl CursorTrait for BTreeCursor {
                             leaf_contents.cell_get(leaf_cell_idx, usable_space)?;
 
                         let mut cell_payload: crate::alloc::Vec<u8> = crate::alloc::vec![];
-                        let child_pointer =
-                            original_child_pointer.expect("there should be a pointer");
-                        // Rewrite the old leaf cell as an interior cell depending on type.
+                        crate::with_btree_allocation_site!(
+                            CellPayload,
+                            cell_payload.try_extend(child_pointer.to_be_bytes())
+                        )?;
                         match last_cell_on_child_page {
                             BTreeCell::TableLeafCell(leaf_cell) => {
-                                // Table interior cells contain the left child pointer and the rowid as varint.
-                                crate::with_btree_allocation_site!(
-                                    CellPayload,
-                                    cell_payload.try_extend(child_pointer.to_be_bytes())
-                                )?;
                                 write_varint_to_vec(leaf_cell.rowid as u64, &mut cell_payload)?;
                             }
                             BTreeCell::IndexLeafCell(leaf_cell) => {
-                                // Index interior cells contain:
-                                // 1. The left child pointer
-                                // 2. The payload size as varint
-                                // 3. The payload
-                                // 4. The first overflow page as varint, omitted if no overflow.
-                                crate::with_btree_allocation_site!(
-                                    CellPayload,
-                                    cell_payload.try_extend(child_pointer.to_be_bytes())
-                                )?;
                                 write_varint_to_vec(leaf_cell.payload_size, &mut cell_payload)?;
                                 crate::with_btree_allocation_site!(
                                     CellPayload,
@@ -6850,34 +6578,22 @@ impl CursorTrait for BTreeCursor {
                     };
 
                     let leaf_page = self.stack.top_ref();
-
                     self.pager.add_dirty(page)?;
                     self.pager.add_dirty(leaf_page)?;
 
-                    // Step 2: Replace the cell in the parent (interior) page.
                     {
                         let parent_contents = page.get_contents();
                         let parent_page_id = page.get().id();
-                        let left_child_page = u32::from_be_bytes(
-                            cell_payload[..4].try_into().expect("invalid cell payload"),
-                        );
                         turso_assert!(
-                            left_child_page as usize != parent_page_id,
+                            child_pointer as usize != parent_page_id,
                             "corrupt: current page and left child page are the same",
-                            { "left_child_page": left_child_page, "parent_page_id": parent_page_id }
+                            { "left_child_page": child_pointer, "parent_page_id": parent_page_id }
                         );
-
-                        // First, drop the old cell that is being replaced.
                         drop_cell(parent_contents, cell_idx, usable_space)?;
-                        // Then, insert the new cell (the predecessor) in its place.
                         insert_into_cell(parent_contents, &cell_payload, cell_idx, usable_space)?;
                     }
 
-                    // Step 3: Delete the predecessor cell from the leaf page.
-                    {
-                        let leaf_contents = leaf_page.get_contents();
-                        drop_cell(leaf_contents, leaf_cell_idx, usable_space)?;
-                    }
+                    drop_cell(leaf_page.get_contents(), leaf_cell_idx, usable_space)?;
 
                     self.state = CursorState::Delete(DeleteState::CheckNeedsBalancing {
                         btree_depth,
@@ -6888,31 +6604,24 @@ impl CursorTrait for BTreeCursor {
 
                 DeleteState::CheckNeedsBalancing { btree_depth, .. } => {
                     let page = self.stack.top_ref();
-                    // Check if either the leaf page we took the replacement cell from underflows, or if the interior page we inserted it into overflows OR underflows.
-                    // If the latter is true, we must always balance that level regardless of whether the leaf page (or any ancestor pages in between) need balancing.
+                    // Check if either the leaf page underflows, or the replaced interior page
+                    // overflows or underflows (in which case we must balance that level too).
+                    let leaf_underflows =
+                        compute_free_space(page.get_contents(), usable_space)? * 3
+                            > usable_space * 2;
 
-                    let leaf_underflows = {
-                        let leaf_contents = page.get_contents();
-                        let free_space = compute_free_space(leaf_contents, usable_space)?;
-                        free_space * 3 > usable_space * 2
-                    };
-
-                    let interior_overflows_or_underflows = {
-                        // Invariant: ancestor pages on the stack are pinned to the page cache,
-                        // so we don't need return_if_locked_maybe_load! any ancestor,
-                        // and we already loaded the current page above.
-                        let interior_page = self
+                    let interior_overflows_or_underflows = if *btree_depth == self.stack.current() {
+                        !page.get_contents().overflow_cells.is_empty() || leaf_underflows
+                    } else {
+                        // Ancestor pages on the stack are pinned and loaded.
+                        let interior_contents = self
                             .stack
                             .get_page_at_level(*btree_depth)
-                            .expect("ancestor page should be on the stack");
-                        let interior_contents = interior_page.get_contents();
-                        let overflows = !interior_contents.overflow_cells.is_empty();
-                        if overflows {
-                            true
-                        } else {
-                            let free_space = compute_free_space(interior_contents, usable_space)?;
-                            free_space * 3 > usable_space * 2
-                        }
+                            .expect("ancestor page should be on the stack")
+                            .get_contents();
+                        !interior_contents.overflow_cells.is_empty()
+                            || compute_free_space(interior_contents, usable_space)? * 3
+                                > usable_space * 2
                     };
 
                     let needs_balancing = leaf_underflows || interior_overflows_or_underflows;
@@ -6928,9 +6637,7 @@ impl CursorTrait for BTreeCursor {
                     };
 
                     if needs_balancing {
-                        let balance_only_ancestor =
-                            !leaf_underflows && interior_overflows_or_underflows;
-                        if balance_only_ancestor {
+                        if !leaf_underflows && interior_overflows_or_underflows {
                             // Only need to balance the ancestor page; move there immediately.
                             while self.stack.current() > btree_depth {
                                 self.stack.pop();
@@ -6943,29 +6650,17 @@ impl CursorTrait for BTreeCursor {
                             .expect("post_balancing_seek_key should be Some");
                         self.save_context(post_balancing_seek_key);
                         self.state = CursorState::Delete(DeleteState::Balancing {
-                            balance_ancestor_at_depth: if balance_both {
-                                Some(btree_depth)
-                            } else {
-                                None
-                            },
+                            balance_ancestor_at_depth: balance_both.then_some(btree_depth),
                         });
+                    } else if interior_node_was_replaced {
+                        // Advance once to land on the interior cell holding the smaller
+                        // replacement key, so the next next() skips over it.
+                        self.state = CursorState::Delete(DeleteState::PostInteriorNodeReplacement);
                     } else {
-                        // No balancing needed.
-                        if interior_node_was_replaced {
-                            // If we did replace an interior node, we need to advance the cursor once to
-                            // get back at the interior node that now has the replaced content.
-                            // The reason it is important to land here is that the replaced cell was smaller (LT) than the deleted cell,
-                            // so we must ensure we skip over it. I.e., when BTreeCursor::next() is called, it will move past the cell
-                            // that holds the replaced content.
-                            self.state =
-                                CursorState::Delete(DeleteState::PostInteriorNodeReplacement);
-                        } else {
-                            // If we didn't replace an interior node, we are done,
-                            // except we need to retreat, so that the next call to BTreeCursor::next() lands at the next record (because we deleted the current one)
-                            self.stack.retreat();
-                            self.state = CursorState::None;
-                            return Ok(IOResult::Done(()));
-                        }
+                        // Retreat so the next next() lands on the cell that shifted into this slot.
+                        self.stack.retreat();
+                        self.state = CursorState::None;
+                        return Ok(IOResult::Done(()));
                     }
                 }
                 DeleteState::PostInteriorNodeReplacement => {
@@ -6984,10 +6679,8 @@ impl CursorTrait for BTreeCursor {
                 DeleteState::RestoreContextAfterBalancing => {
                     return_if_io!(self.restore_context());
 
-                    // We deleted key K, and performed a seek to: GE { eq_only: true } K.
-                    // This means that the cursor is now pointing to the next key after K.
-                    // We need to make the next call to BTreeCursor::next() a no-op so that we don't skip over
-                    // a row when deleting rows in a loop.
+                    // After deleting K and seeking GE { eq_only: true } K, the cursor already
+                    // sits on the next key after K, so the next next() must be a no-op.
                     self.skip_advance = true;
                     self.state = CursorState::None;
                     return Ok(IOResult::Done(()));
@@ -7066,16 +6759,12 @@ impl CursorTrait for BTreeCursor {
     ///
     /// Only supposed to be used in the context of a simple Count Select Statement
     fn count(&mut self) -> IOResultOr<usize> {
-        let mut mem_page;
-        let mut contents;
-
         if self.valid_state == CursorValidState::Invalid {
             return Ok(IOResult::Done(0));
         }
 
         'outer: loop {
-            let state = self.count_state;
-            match state {
+            match self.count_state {
                 CountState::Start => {
                     self.clear_saved_seek();
                     let c = return_if_io!(self.move_to_root_nonblock());
@@ -7086,104 +6775,48 @@ impl CursorTrait for BTreeCursor {
                 }
                 CountState::Loop => {
                     self.stack.advance();
-                    mem_page = self.stack.top_ref();
-                    contents = mem_page.get_contents();
+                    let mut contents = self.stack.top_ref().get_contents();
 
-                    /* If this is a leaf page or the tree is not an int-key tree, then
-                     ** this page contains countable entries. Increment the entry counter
-                     ** accordingly.
-                     */
+                    // Every page except table-interior pages holds countable entries.
                     if !matches!(contents.page_type()?, PageType::TableInterior) {
                         self.count += contents.cell_count();
                     }
 
                     let cell_idx = self.stack.current_cell_index() as usize;
-
-                    // Second condition is necessary in case we return if the page is locked in the loop below
                     if contents.is_leaf() || cell_idx > contents.cell_count() {
                         loop {
                             if !self.stack.has_parent() {
-                                // All pages of the b-tree have been visited. Return successfully.
-                                // Move the `move_to_root_nonblock` call into `Finish` so a spill
-                                // yield from it can't re-enter `Loop`'s `count += cell_count()`.
+                                // Move move_to_root_nonblock into `Finish` so a spill yield
+                                // cannot re-enter `Loop`'s count increment.
                                 self.count_state = CountState::Finish;
                                 continue 'outer;
                             }
 
-                            // Move to parent
                             self.stack.pop();
-
-                            mem_page = self.stack.top_ref();
+                            let mem_page = self.stack.top_ref();
                             turso_assert!(mem_page.is_loaded(), "page should be loaded");
                             contents = mem_page.get_contents();
 
-                            let cell_idx = self.stack.current_cell_index() as usize;
-
-                            if cell_idx <= contents.cell_count() {
+                            if (self.stack.current_cell_index() as usize) <= contents.cell_count() {
                                 break;
                             }
                         }
                     }
 
                     let cell_idx = self.stack.current_cell_index() as usize;
-
                     turso_assert_less_than_or_equal!(cell_idx, contents.cell_count());
                     turso_assert!(!contents.is_leaf());
 
-                    if cell_idx == contents.cell_count() {
-                        // Move to right child
-                        // should be safe as contents is not a leaf page
-                        let right_most_pointer = contents.rightmost_pointer()?.unwrap();
-                        // Spill yield here would re-enter `CountState::Loop`,
-                        // which re-runs `stack.advance()` and the leaf-count
-                        // increment. Transition to `CountState::Descend` so
-                        // re-entry skips those mutations and only retries the
-                        // read + (second) advance + push.
-                        match self.pager.read_page(right_most_pointer as i64)? {
-                            IOResult::Done((child, c)) => {
-                                self.stack.advance();
-                                self.stack.push(child)?;
-                                if let Some(c) = c {
-                                    io_yield_one!(c);
-                                }
-                            }
-                            IOResult::IO(IOCompletions(spill_c)) => {
-                                self.count_state = CountState::Descend {
-                                    target: right_most_pointer as i64,
-                                };
-                                io_yield_one!(spill_c);
-                            }
-                        }
+                    let target = if cell_idx == contents.cell_count() {
+                        contents.rightmost_pointer()?.unwrap() as i64
                     } else {
-                        // Move to child left page.
-                        // Avoid full cell decoding (transmute, varint parsing, record building)
-                        // by directly reading the 4-byte left child pointer.
-                        let left_child_page =
-                            contents.cell_interior_read_left_child_page(cell_idx)?;
-
-                        // Same re-entry handling as the rightmost
-                        // branch above.
-                        match self.pager.read_page(left_child_page as i64)? {
-                            IOResult::Done((child, c)) => {
-                                self.stack.advance();
-                                self.stack.push(child)?;
-                                if let Some(c) = c {
-                                    io_yield_one!(c);
-                                }
-                            }
-                            IOResult::IO(IOCompletions(spill_c)) => {
-                                self.count_state = CountState::Descend {
-                                    target: left_child_page as i64,
-                                };
-                                io_yield_one!(spill_c);
-                            }
-                        }
-                    }
+                        contents.cell_interior_read_left_child_page(cell_idx)? as i64
+                    };
+                    // Route the descent through `CountState::Descend` so a spill yield
+                    // cannot re-enter `Loop` and repeat `stack.advance()` / `count +=`.
+                    self.count_state = CountState::Descend { target };
                 }
                 CountState::Descend { target } => {
-                    // Resume after a spill yield from `CountState::Loop` mid-
-                    // descent. The loop-top mutations are already applied for
-                    // this step; finish the descent and return to `Loop`.
                     let (child, c) = return_if_io!(self.pager.read_page(target));
                     self.stack.advance();
                     self.stack.push(child)?;
@@ -10889,8 +10522,7 @@ mod tests {
                 &cursor_pager,
             )
             .unwrap();
-            let rec_slot = cursor.get_immutable_record_or_create().unwrap();
-            let bytes = rec_slot.as_ref().unwrap().get_payload();
+            let bytes = cursor.get_immutable_record_or_create().unwrap().get_payload();
             assert_eq!(bytes.len(), 2 * data_per_page);
             assert!(bytes[..data_per_page].iter().all(|&b| b == b'A'));
             assert!(bytes[data_per_page..].iter().all(|&b| b == b'B'));
@@ -12710,8 +12342,7 @@ mod tests {
         )
         .unwrap();
 
-        let rec_slot = cursor.get_immutable_record_or_create().unwrap();
-        let bytes = rec_slot.as_ref().unwrap().get_payload();
+        let bytes = cursor.get_immutable_record_or_create().unwrap().get_payload();
         assert_eq!(bytes.len(), 2 * data_per_page);
         assert!(bytes[..data_per_page].iter().all(|&b| b == b'A'));
         assert!(bytes[data_per_page..].iter().all(|&b| b == b'B'));
