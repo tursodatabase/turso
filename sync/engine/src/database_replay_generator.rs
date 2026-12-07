@@ -905,10 +905,12 @@ impl DatabaseReplayGenerator {
             // matches the values of a row with the columns by position, so the
             // columns that stay must be the first columns of the remote table.
             // A column that stays and is generated on one side only also comes
-            // from a wrong match of the columns. So does a regular column that
-            // stays with another type than the remote column at its place, for
-            // example after the remote dropped a column and gave its name to
-            // another column.
+            // from a wrong match of the columns. A regular column that stays
+            // with another type than the remote column at its place is not an
+            // error: the remote can have changed the type with ALTER COLUMN,
+            // or dropped the column and renamed a new column to its name. The
+            // refresh then changes the column to the remote definition, and the
+            // rows of the transaction give it the remote values.
             let Some(staying_columns) =
                 staying_columns_with_remote(local_columns, &names, remote_columns)
             else {
@@ -923,17 +925,6 @@ impl DatabaseReplayGenerator {
             {
                 return Err(Error::DatabaseTapeError(format!(
                     "the generated columns {} of table {tbl_name} use a dropped column, but the column {} is generated on one side only",
-                    users.join(", "),
-                    column.col_name
-                )));
-            }
-            if let Some((column, _)) = staying_columns.iter().find(|(column, remote_column)| {
-                !is_generated(column)
-                    && !is_generated(remote_column)
-                    && !same_type(column, remote_column)
-            }) {
-                return Err(Error::DatabaseTapeError(format!(
-                    "the generated columns {} of table {tbl_name} use a dropped column, but the column {} has another type in the remote table",
                     users.join(", "),
                     column.col_name
                 )));
@@ -1251,22 +1242,6 @@ fn staying_columns_with_remote<'a>(
                 .then_some((column, remote_column))
         })
         .collect()
-}
-
-/// Returns whether the local column `local` has the declared type of the
-/// remote column `remote`. It ignores ASCII case. It does not compare the
-/// constraints, because core writes them in another form when it writes the
-/// table text again after ALTER TABLE, for example a REFERENCES clause as a
-/// table FOREIGN KEY.
-fn same_type(
-    local: &turso_core::ast::ColumnDefinition,
-    remote: &turso_core::ast::ColumnDefinition,
-) -> bool {
-    match (&local.col_type, &remote.col_type) {
-        (None, None) => true,
-        (Some(local), Some(remote)) => local.to_string().eq_ignore_ascii_case(&remote.to_string()),
-        _ => false,
-    }
 }
 
 /// Returns the index in `columns` of the next column of `names` to drop: the

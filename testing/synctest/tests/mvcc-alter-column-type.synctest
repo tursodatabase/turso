@@ -34,6 +34,72 @@ test mvcc-alter-column-type-then-drop-gencol-input {
     }
 }
 
+# The server changes the type of a column without ALTER COLUMN: it adds a new column, copies
+# the values, drops the old column and renames the new column to the old name. The same
+# transaction drops the input of a generated column. The pull must not fail, and it must give
+# the local column the remote type and the remote values.
+test mvcc-change-column-type-by-rename-then-drop-gencol-input {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts INTEGER NOT NULL, a varchar, a_v1 TEXT GENERATED ALWAYS AS (a));
+    server exec INSERT INTO t (id, ts, a) VALUES ('r1', 10, 'a');
+    a init
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN a_v1;
+    server exec ALTER TABLE t DROP COLUMN a;
+    server exec ALTER TABLE t ADD COLUMN ts_new TIMESTAMP NOT NULL DEFAULT 0;
+    server exec UPDATE t SET ts_new = ts + 1;
+    server exec ALTER TABLE t DROP COLUMN ts;
+    server exec ALTER TABLE t RENAME COLUMN ts_new TO ts;
+    server exec ALTER TABLE t ADD COLUMN a_v1 TEXT GENERATED ALWAYS AS (NULL);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT sql FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id STRING PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, ts TIMESTAMP NOT NULL DEFAULT 0, a_v1 TEXT GENERATED ALWAYS AS (NULL))
+    }
+    a exec SELECT id, ts, a_v1 FROM t;
+    expect {
+        r1|11|
+    }
+    a exec INSERT INTO t (id) VALUES ('r2');
+    a push
+    server exec SELECT id, ts FROM t ORDER BY id;
+    expect {
+        r1|11
+        r2|0
+    }
+}
+
+# The server drops a column and renames another column of another type to its name. The pull
+# must give the local column the remote type and the remote values.
+test mvcc-rename-column-to-dropped-name-of-another-type {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id TEXT PRIMARY KEY, x INTEGER, y TEXT, g TEXT GENERATED ALWAYS AS (y));
+    server exec INSERT INTO t (id, x, y) VALUES ('r1', 1, 'b');
+    a init
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN g;
+    server exec ALTER TABLE t DROP COLUMN x;
+    server exec ALTER TABLE t RENAME COLUMN y TO x;
+    server exec ALTER TABLE t ADD COLUMN g TEXT GENERATED ALWAYS AS (x);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT sql FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id TEXT PRIMARY KEY, x TEXT, g TEXT GENERATED ALWAYS AS (x))
+    }
+    a exec SELECT id, x, g FROM t;
+    expect {
+        r1|b|b
+    }
+}
+
 # Two clients create the same table with another type of the PRIMARY KEY column. Core cannot
 # change the type of a PRIMARY KEY column, so the pull keeps the local type and does not fail.
 test mvcc-create-table-conflict-on-primary-key-type {
