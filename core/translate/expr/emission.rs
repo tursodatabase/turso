@@ -155,7 +155,7 @@ pub fn process_returning_clause(
                     Some(ast::As::ImplicitColumnName(name)) => {
                         (None, Some(name.as_str().to_string()))
                     }
-                    Some(ast::As::ReplacedColumnName(_)) | None => (None, None),
+                    None => (None, None),
                 };
 
                 result_columns.push(ResultSetColumn {

@@ -1,0 +1,40 @@
+@database :memory:
+@requires-file trigger "trigger tests require trigger support"
+
+# A statement in a trigger body can read new.x and old.x in each part of the
+# statement: a FROM subquery, a CTE body, the LIMIT of a recursive CTE, the
+# ORDER BY of a compound SELECT, the VALUES of an INSERT, the SET of an
+# upsert, and the LIMIT of a SELECT.
+
+setup schema {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b, c);
+    CREATE TABLE log(x, y);
+    CREATE TABLE u(k PRIMARY KEY, v);
+    INSERT INTO u VALUES(1, 'old_v');
+}
+
+@setup schema
+test trigger-scope-paths-read-new-row {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+      INSERT INTO log SELECT s.v, 1 FROM (SELECT new.b AS v) AS s;
+      INSERT INTO log WITH c(v) AS (SELECT new.b) SELECT v, 2 FROM c;
+      INSERT INTO log WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c LIMIT new.a) SELECT max(n), 3 FROM c;
+      INSERT INTO log SELECT new.b, 4 UNION SELECT 'z', 4 ORDER BY new.b;
+      INSERT INTO log VALUES(new.c, 5);
+      INSERT INTO u VALUES(1, 'x') ON CONFLICT(k) DO UPDATE SET v = new.c;
+      INSERT INTO log SELECT v, 6 FROM u;
+      INSERT INTO log SELECT new.b, 7 LIMIT new.a - 2;
+    END;
+    INSERT INTO t VALUES(3, 'row_b', 'row_c');
+    SELECT * FROM log;
+}
+expect {
+    row_b|1
+    row_b|2
+    3|3
+    row_b|4
+    z|4
+    row_c|5
+    row_c|6
+    row_b|7
+}

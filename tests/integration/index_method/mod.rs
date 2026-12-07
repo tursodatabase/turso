@@ -7471,3 +7471,148 @@ fn fts_drop_index_fails_while_an_fts_query_is_reading(tmp_db: TempDatabase) {
     let integrity: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
     assert_eq!(integrity, vec![("ok".to_string(),)]);
 }
+
+/// An index method whose only pattern reads `new.body` in a result column. A
+/// pattern is not part of a trigger body, so `new.body` must never bind to the
+/// NEW row of a trigger. If it binds, the pattern matches the query in the
+/// trigger body below, and the query fails in `query_start`.
+#[derive(Debug)]
+struct TriggerRowPatternMethod;
+
+#[derive(Debug)]
+struct TriggerRowPatternAttachment {
+    table_name: String,
+    index_name: String,
+    patterns: Vec<turso_core::ast::Select>,
+}
+
+#[derive(Debug)]
+struct TriggerRowPatternCursor;
+
+impl IndexMethod for TriggerRowPatternMethod {
+    fn attach(
+        &self,
+        dialect: &dyn turso_core::Dialect,
+        configuration: &IndexMethodConfiguration,
+    ) -> Result<Arc<dyn IndexMethodAttachment>> {
+        let sql = format!(
+            "SELECT new.body FROM {} WHERE instr(body, ?)",
+            configuration.table_name
+        );
+        let Some(turso_core::ast::Cmd::Stmt(turso_core::ast::Stmt::Select(pattern))) =
+            turso_core::dialect::parse_statement(dialect, &sql)?
+        else {
+            panic!("the pattern is a SELECT");
+        };
+        Ok(Arc::new(TriggerRowPatternAttachment {
+            table_name: configuration.table_name.clone(),
+            index_name: configuration.index_name.clone(),
+            patterns: vec![pattern],
+        }))
+    }
+}
+
+impl IndexMethodAttachment for TriggerRowPatternAttachment {
+    fn definition<'a>(&'a self) -> turso_core::index_method::IndexMethodDefinition<'a> {
+        turso_core::index_method::IndexMethodDefinition {
+            method_name: "trigger_row_pattern",
+            table_name: &self.table_name,
+            index_name: &self.index_name,
+            patterns: &self.patterns,
+            backing_btree: false,
+            results_materialized: true,
+            mvcc_support: turso_core::index_method::IndexMethodMvccSupport::ExternalTransactional,
+        }
+    }
+
+    fn init(&self) -> Result<Box<dyn turso_core::index_method::IndexMethodCursor>> {
+        Ok(Box::new(TriggerRowPatternCursor))
+    }
+
+    fn backing_schema(&self) -> turso_core::index_method::BackingSchema {
+        turso_core::index_method::BackingSchema::default()
+    }
+}
+
+impl turso_core::index_method::IndexMethodCursor for TriggerRowPatternCursor {
+    fn create(&mut self, _context: &IndexMethodContext) -> turso_core::types::IOResultOr<()> {
+        Ok(IOResult::Done(()))
+    }
+
+    fn destroy(&mut self, _context: &IndexMethodContext) -> turso_core::types::IOResultOr<()> {
+        Ok(IOResult::Done(()))
+    }
+
+    fn open_read(&mut self, _context: &IndexMethodContext) -> turso_core::types::IOResultOr<()> {
+        Ok(IOResult::Done(()))
+    }
+
+    fn open_write(&mut self, _context: &IndexMethodContext) -> turso_core::types::IOResultOr<()> {
+        Ok(IOResult::Done(()))
+    }
+
+    fn insert(&mut self, _values: &[Register]) -> turso_core::types::IOResultOr<()> {
+        Ok(IOResult::Done(()))
+    }
+
+    fn delete(&mut self, _values: &[Register]) -> turso_core::types::IOResultOr<()> {
+        Ok(IOResult::Done(()))
+    }
+
+    fn query_start(&mut self, _values: &[Register]) -> turso_core::types::IOResultOr<bool> {
+        Err(turso_core::LimboError::InternalError(
+            "the index method pattern read a trigger row".to_string(),
+        )
+        .into())
+    }
+
+    fn query_next(&mut self) -> turso_core::types::IOResultOr<bool> {
+        Ok(IOResult::Done(false))
+    }
+
+    fn query_column(&mut self, _idx: usize) -> turso_core::types::IOResultOr<Value> {
+        Ok(IOResult::Done(Value::Null))
+    }
+
+    fn query_rowid(&mut self) -> turso_core::types::IOResultOr<Option<i64>> {
+        Ok(IOResult::Done(None))
+    }
+
+    fn estimate_cost(
+        &self,
+        _context: &turso_core::index_method::IndexMethodCostContext<'_>,
+    ) -> Option<turso_core::index_method::IndexMethodCostEstimate> {
+        Some(turso_core::index_method::IndexMethodCostEstimate {
+            estimated_cost: 0.0,
+            estimated_rows: 1,
+        })
+    }
+}
+
+/// `new.body` in an index method pattern does not read the NEW row of the
+/// trigger whose body runs the query, so the pattern does not match the query.
+#[test]
+fn index_method_pattern_cannot_read_trigger_row() {
+    let tmp_db = TempDatabase::builder()
+        .with_opts(turso_core::DatabaseOpts::new().with_index_method(true))
+        .build();
+    tmp_db.db.builtin_syms.write().index_methods.insert(
+        "trigger_row_pattern".to_string(),
+        Arc::new(TriggerRowPatternMethod),
+    );
+    let conn = tmp_db.connect_limbo();
+    for sql in [
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)",
+        "CREATE INDEX docs_pattern ON docs USING trigger_row_pattern(body)",
+        "CREATE TABLE src(body TEXT)",
+        "CREATE TABLE found(id INTEGER)",
+        "CREATE TRIGGER src_insert AFTER INSERT ON src BEGIN \
+         INSERT INTO found SELECT id FROM docs WHERE instr(body, new.body); END",
+        "INSERT INTO docs VALUES (1, 'a'), (2, 'b')",
+        "INSERT INTO src VALUES ('b')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT id FROM found");
+    assert_eq!(rows, vec![(2,)]);
+}

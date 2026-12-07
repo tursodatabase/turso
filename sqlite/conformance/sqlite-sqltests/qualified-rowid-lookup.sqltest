@@ -1,0 +1,92 @@
+@database :memory:
+
+# For a qualified name x.rowid, SQLite's lookupName counts declared columns
+# and implicit rowids apart. A declared column named rowid wins over the
+# implicit rowid of another FROM item with the same name. Two implicit
+# rowids, with no declared column, make the name ambiguous.
+
+setup schema {
+    CREATE TABLE a1(p);
+    CREATE TABLE b1(rowid, q);
+    CREATE TABLE c1(z);
+    INSERT INTO a1 VALUES(1);
+    INSERT INTO b1 VALUES(42, 2);
+    INSERT INTO c1 VALUES(3);
+}
+
+@setup schema
+test qualified-rowid-declared-column-wins-over-earlier-implicit-rowid {
+    SELECT x.rowid FROM a1 AS x, b1 AS x;
+}
+expect {
+    42
+}
+
+@setup schema
+test qualified-rowid-declared-column-wins-over-later-implicit-rowid {
+    SELECT x.rowid FROM b1 AS x, a1 AS x;
+}
+expect {
+    42
+}
+
+@setup schema
+test qualified-rowid-declared-column-wins-in-parenthesized-join {
+    SELECT x.rowid FROM (a1 AS x CROSS JOIN b1 AS x);
+}
+expect {
+    42
+}
+
+@setup schema
+test qualified-rowid-declared-column-wins-over-parenthesized-join-rowid {
+    SELECT x.rowid FROM (a1 AS x CROSS JOIN c1), b1 AS x;
+}
+expect {
+    42
+}
+
+@setup schema
+test qualified-rowid-declared-column-wins-in-outer-query {
+    SELECT (SELECT x.rowid FROM c1) FROM a1 AS x, b1 AS x;
+}
+expect {
+    42
+}
+
+@setup schema
+test qualified-rowid-two-implicit-rowids-ambiguous {
+    SELECT x.rowid FROM a1 AS x, a1 AS x;
+}
+expect error {
+    ambiguous column name: x\.rowid
+}
+
+@setup schema
+test qualified-rowid-two-implicit-rowids-in-outer-query-ambiguous {
+    SELECT (SELECT x.rowid FROM c1) FROM a1 AS x, c1 AS x;
+}
+expect error {
+    ambiguous column name: x\.rowid
+}
+
+# A WITHOUT ROWID table has no rowid, so it is not a rowid match.
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@setup schema
+test qualified-rowid-without-rowid-table-is-not-a-match {
+    CREATE TABLE w(k PRIMARY KEY) WITHOUT ROWID;
+    INSERT INTO w VALUES(9);
+    SELECT x.rowid FROM w AS x, a1 AS x;
+}
+expect {
+    1
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test qualified-rowid-of-without-rowid-table-no-such-column {
+    CREATE TABLE w(k PRIMARY KEY) WITHOUT ROWID;
+    SELECT w.rowid FROM w;
+}
+expect error {
+    no such column: w\.rowid
+}

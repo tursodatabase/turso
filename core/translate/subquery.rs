@@ -869,8 +869,7 @@ pub fn plan_subqueries_from_returning(
 
 /// Binds and plans the subqueries in an expression that has no FROM clause,
 /// such as a trigger WHEN clause or a VACUUM INTO path, so there are no outer
-/// query references. Trigger NEW/OLD references should already be rewritten
-/// to Expr::Register. `root` is the scope that the expression starts from.
+/// query references. `root` is the scope that the expression starts from.
 #[turso_macros::trace_stack]
 pub fn plan_subqueries_in_expr_without_from_clause(
     program: &mut ProgramBuilder,
