@@ -1231,6 +1231,8 @@ pub(crate) fn dialect_cast_source(ty: ExprType, schema: &Schema) -> CastSource {
             dimensions,
         } => match dialect_cast_source(*element, schema) {
             CastSource::Typed(element) => typed(element.identity, dimensions),
+            // FIXME(pg-catalog): PostgreSQL resolves an array of untyped elements to text[]. A dialect that types the expression replaces this.
+            CastSource::Untyped => typed(TypeIdentity::Name("TEXT".to_string()), dimensions),
             other => other,
         },
         _ => CastSource::Unnamed,

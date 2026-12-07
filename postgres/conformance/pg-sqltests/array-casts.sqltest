@@ -1,5 +1,74 @@
 @database :memory:
 
+test array-column-cast-to-text {
+    CREATE TABLE t (a smallint[], b boolean[], c text[]);
+    INSERT INTO t VALUES ('{2,3}', '{t,f}', '{a,"b c",NULL}');
+    SELECT a::text, b::text, c::text FROM t;
+}
+expect {
+    {2,3}|{t,f}|{a,"b c",NULL}
+}
+
+test array-cast-to-varchar-with-a-length {
+    CREATE TABLE t (a smallint[]);
+    INSERT INTO t VALUES ('{2,3}');
+    SELECT a::varchar, length(a::varchar(3)) FROM t;
+}
+expect {
+    {2,3}|3
+}
+
+test null-array-cast-to-text {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES (NULL);
+    SELECT a::text IS NULL FROM t;
+}
+expect {
+    t
+}
+
+test array-literal-cast-to-text {
+    SELECT (ARRAY[2,3])::text;
+}
+expect {
+    {2,3}
+}
+
+test array-assigned-to-a-text-column {
+    CREATE TABLE t (a int[]);
+    CREATE TABLE s (v text);
+    INSERT INTO t VALUES ('{1,2}');
+    INSERT INTO s SELECT a FROM t;
+    SELECT v FROM s;
+}
+expect {
+    {1,2}
+}
+
+@compat-gap "cast:nested array literal -> varchar(n)[]"
+test nested-array-literal-cast-to-a-varchar-array {
+    SELECT '{{repeat:1:{}}{ab,cd},{ef,gh}}'::varchar(1)[];
+}
+expect {
+    {{repeat:1:{}}{a,c},{e,g}}
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+test newline-in-an-element-survives-a-cast-to-text-and-back {
+    SELECT (ARRAY[E'a\nb']::text::text[])[1] = E'a\nb';
+}
+expect {
+    t
+}
+
+test escapes-in-an-element-survive-a-cast-to-text-and-back {
+    SELECT (ARRAY[E'a\tb', 'x"y', E'p\\q', 'NULL', '']::text::text[]) = ARRAY[E'a\tb', 'x"y', E'p\\q', 'NULL', ''];
+}
+expect {
+    t
+}
+
 test nested-array-literal-cast-to-an-int-array {
     SELECT ((chr(123) || chr(123) || '1,2' || chr(125) || ',' || chr(123) || '3,4' || chr(125) || chr(125))::int[])::text;
 }
