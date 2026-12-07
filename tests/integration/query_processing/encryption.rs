@@ -796,11 +796,12 @@ fn test_per_page_encryption(tmp_db: TempDatabase) -> anyhow::Result<()> {
         );
     }
     {
-        // test connecting to encrypted db without using URI.
-        assert!(tmp_db
-            .db
-            .connect(ConnectOpts::new(turso_core::SessionRole::Superuser))
-            .is_err());
+        // A connection without a key to the encrypted database is locked.
+        assert_locked(
+            tmp_db
+                .db
+                .connect(ConnectOpts::new(turso_core::SessionRole::Superuser)),
+        );
     }
 
     Ok(())
@@ -1184,22 +1185,18 @@ fn test_encryption_key_validation_with_cached_database(_db: TempDatabase) -> any
         ));
     }
 
-    // Step 4: Opening without encryption options should fail immediately
+    // Step 4: Opening without encryption options gives the database, but
+    // its connections are locked until they give the key.
     {
-        let result = Database::open_file_with_flags(
+        let db = Database::open_file_with_flags(
             io.clone(),
             db_path_str,
             OpenFlags::default(),
             opts,
             None,
             Arc::new(SqliteDialect),
-        );
-
-        assert_that!(result)
-            .described_as("opening an encrypted database with no encryption options")
-            .err()
-            .display_string()
-            .contains("encrypted database requires an encryption key");
+        )?;
+        assert_locked(db.connect(ConnectOpts::new(turso_core::SessionRole::Superuser)));
     }
 
     // Step 5: verify correct key still works after wrong key attempt
@@ -1583,15 +1580,18 @@ fn test_vacuum_into_unencrypts(tmp_db: TempDatabase) -> anyhow::Result<()> {
 
     // 2. Demonstrate that the encrypted source CANNOT be read or vacuumed without keys
     {
-        let result = Database::open(
+        let db = Database::open(
             tmp_db.io.clone(),
             tmp_db.path.to_str().unwrap(),
             OpenOptions::new(Arc::new(SqliteDialect)).db_opts(tmp_db.db_opts),
-        );
-        assert_that!(result)
-            .err()
-            .display_string()
-            .contains("encrypted database requires an encryption key");
+        )?;
+        let conn = db.connect(ConnectOpts::new(turso_core::SessionRole::Superuser))?;
+        assert_locked(Ok(conn.clone()));
+        let error = conn
+            .execute(format!("VACUUM INTO '{dest_path_str}'"))
+            .unwrap_err();
+        assert!(matches!(error, LimboError::NotADB), "{error}");
+        assert!(!dest_path.exists());
     }
 
     // 3. Execute VACUUM INTO using an authorized connection
@@ -2105,7 +2105,11 @@ fn test_cached_encrypted_database_validates_each_connection() -> anyhow::Result<
                     .encryption(encryption),
             )
         };
-        assert!(open(None).is_err());
+        // An open without a key gets the cached database, but its
+        // connections are locked.
+        let keyless = open(None)?;
+        assert!(Arc::ptr_eq(&keyless, &tmp.db));
+        assert_locked(keyless.connect(ConnectOpts::new(turso_core::SessionRole::Superuser)));
         assert!(open(Some(EncryptionOpts {
             cipher: CIPHER_B.to_string(),
             hexkey: KEY_A.to_string(),
@@ -2117,9 +2121,7 @@ fn test_cached_encrypted_database_validates_each_connection() -> anyhow::Result<
             hexkey: KEY_A.to_string(),
         }))?;
         assert!(Arc::ptr_eq(&cached, &tmp.db));
-        assert!(cached
-            .connect(ConnectOpts::new(turso_core::SessionRole::Superuser))
-            .is_err());
+        assert_locked(cached.connect(ConnectOpts::new(turso_core::SessionRole::Superuser)));
         let wrong = cached.connect(
             ConnectOpts::new(turso_core::SessionRole::Superuser)
                 .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_B)?)),
@@ -2154,7 +2156,7 @@ fn test_cached_encrypted_database_validates_each_connection() -> anyhow::Result<
                 }
             }
         };
-        assert!(connect_async(None).is_err());
+        assert_locked(connect_async(None));
         assert!(connect_async(Some(EncryptionKey::from_hex_string(KEY_B)?)).is_err());
         let async_reader = connect_async(Some(EncryptionKey::from_hex_string(KEY_A)?))?;
         let rows: Vec<(String,)> = async_reader.exec_rows("SELECT value FROM secrets");
@@ -2235,7 +2237,10 @@ fn test_encrypted_database_open_in_progress_rejects_invalid_credentials() -> any
             None
         };
         drop(creator);
-        assert!(drive(&mut turso_core::OpenDbAsyncState::new(), &base).is_err());
+        // An open without a key gets the database in a locked state.
+        let keyless = drive(&mut turso_core::OpenDbAsyncState::new(), &base)?;
+        assert_locked(keyless.connect(ConnectOpts::new(turso_core::SessionRole::Superuser)));
+        drop(keyless);
         if let Ok(db) = drive(&mut turso_core::OpenDbAsyncState::new(), &wrong) {
             assert!(db
                 .connect(
@@ -2264,10 +2269,10 @@ fn test_new_encrypted_database_checks_keys_after_first_write() -> anyhow::Result
         .with_page_size(8192)
         .build();
     let writer = tmp.connect_limbo();
-    assert!(tmp
-        .db
-        .connect(ConnectOpts::new(turso_core::SessionRole::Superuser))
-        .is_err());
+    assert_locked(
+        tmp.db
+            .connect(ConnectOpts::new(turso_core::SessionRole::Superuser)),
+    );
     assert_wrong_key_refusal(
         tmp.db.connect(
             ConnectOpts::new(turso_core::SessionRole::Superuser)
@@ -2282,10 +2287,10 @@ fn test_new_encrypted_database_checks_keys_after_first_write() -> anyhow::Result
     let bytes = std::fs::read(&tmp.path)?;
     assert_eq!(&bytes[..5], b"Turso");
     assert_eq!(u16::from_be_bytes([bytes[16], bytes[17]]), 8192);
-    assert!(tmp
-        .db
-        .connect(ConnectOpts::new(turso_core::SessionRole::Superuser))
-        .is_err());
+    assert_locked(
+        tmp.db
+            .connect(ConnectOpts::new(turso_core::SessionRole::Superuser)),
+    );
     assert_wrong_key_refusal(
         tmp.db.connect(
             ConnectOpts::new(turso_core::SessionRole::Superuser)
@@ -2455,9 +2460,7 @@ fn test_wrong_key_is_rejected_after_dropping_initial_writer() -> anyhow::Result<
     };
     drop(first);
     pending.wait(&*io)?;
-    assert!(db
-        .connect(ConnectOpts::new(turso_core::SessionRole::Superuser))
-        .is_err());
+    assert_locked(db.connect(ConnectOpts::new(turso_core::SessionRole::Superuser)));
     assert_wrong_key_refusal(
         db.connect(
             ConnectOpts::new(turso_core::SessionRole::Superuser)
@@ -2542,14 +2545,12 @@ fn test_wrong_key_attach_releases_its_read_lock() -> anyhow::Result<()> {
 #[test]
 fn test_missing_key_refusals_leave_no_read_lock() -> anyhow::Result<()> {
     let database = ReadLockDatabase::new("missing-key")?;
-    let refused = database
+    // A keyless connection is locked: its statements are refused, and it
+    // stays open below while the checkpoint runs.
+    let locked = database
         .db
-        .connect(ConnectOpts::new(turso_core::SessionRole::Superuser));
-    assert!(
-        matches!(&refused, Err(LimboError::InvalidArgument(message)) if message.contains("requires an encryption key")),
-        "a keyless connection must be refused: {:?}",
-        refused.err()
-    );
+        .connect(ConnectOpts::new(turso_core::SessionRole::Superuser))?;
+    assert_locked(Ok(locked.clone()));
     let main = Database::open(
         database.io.clone(),
         &format!("{}-main", database.path),
@@ -2668,6 +2669,16 @@ fn test_cached_database_open_async_rejects_wrong_encryption_key() -> anyhow::Res
 
     assert_wrong_key_refusal(opened);
     Ok(())
+}
+
+/// A connection without the key of an encrypted database is locked: it
+/// reads nothing and refuses statements with "file is not a database".
+#[track_caller]
+fn assert_locked(connection: turso_core::Result<Arc<turso_core::Connection>>) {
+    let connection = connection.expect("a connection without a key is locked, not refused");
+    assert!(connection.is_locked());
+    let error = connection.execute("SELECT 1").unwrap_err();
+    assert!(matches!(error, LimboError::NotADB), "{error}");
 }
 
 fn assert_wrong_key_refusal<T>(refused: turso_core::Result<T>) {

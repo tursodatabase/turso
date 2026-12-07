@@ -170,6 +170,41 @@ impl Drop for EncryptionKey {
     }
 }
 
+/// Reads the cipher from the first bytes of a database file without a key.
+/// Returns `None` when the bytes do not start with the Turso prefix, and
+/// `NotADB` when they start with it but are not a header that this version
+/// writes. A Turso header is not authenticated before a key decrypts page 1,
+/// so the caller must not do anything that cannot be undone because of it.
+pub(crate) fn cipher_of_turso_header(header: &[u8]) -> Option<Result<CipherMode>> {
+    if !header.starts_with(TURSO_HEADER_PREFIX) {
+        return None;
+    }
+    let valid = header.len() >= TURSO_HEADER_SIZE
+        && header[VERSION_OFFSET] == TURSO_VERSION
+        && header[CIPHER_OFFSET + 1..TURSO_HEADER_SIZE]
+            .iter()
+            .all(|&byte| byte == 0);
+    if !valid {
+        return Some(Err(LimboError::NotADB));
+    }
+    Some(CipherMode::from_cipher_id(header[CIPHER_OFFSET]).map_err(|_| LimboError::NotADB))
+}
+
+/// A value that `PRAGMA cipher` or `PRAGMA hexkey` assigns.
+#[derive(Debug, Clone)]
+pub enum EncryptionSetting {
+    Cipher(CipherMode),
+    Key(EncryptionKey),
+}
+
+/// The error for an assignment to `PRAGMA cipher` or `PRAGMA hexkey` that
+/// cannot change the database. `reason` tells which condition failed.
+pub(crate) fn encryption_pragma_refused(reason: &str) -> LimboError {
+    LimboError::InvalidArgument(format!(
+        "encryption must be configured when opening the database; PRAGMA cipher and PRAGMA hexkey can encrypt only a new, empty database ({reason})"
+    ))
+}
+
 macro_rules! define_aegis_cipher {
     ($struct_name:ident, $cipher_type:ty, key128, $nonce_size:literal, $name:literal) => {
         define_aegis_cipher!(@impl $struct_name, $cipher_type, $nonce_size, $name, 16, as_128);
