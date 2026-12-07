@@ -1446,6 +1446,10 @@ impl turso_binder::NameSource for JoinedTable {
         self.internal_id
     }
 
+    fn identifier(&self) -> &str {
+        &self.identifier
+    }
+
     fn join_info(&self) -> Option<&JoinInfo> {
         self.join_info.as_ref()
     }

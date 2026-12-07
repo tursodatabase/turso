@@ -1,53 +1,8 @@
-use turso_ast::{Expr, Name, TableInternalId};
-use turso_binder::{
-    resolve_unqualified_column_except, ColumnLookup, JoinInfo, JoinType, NameError, NameSource,
-};
+mod common;
 
-struct MockTable {
-    id: TableInternalId,
-    columns: Vec<&'static str>,
-    rowid_alias: Option<usize>,
-    join: Option<JoinInfo>,
-}
-
-impl NameSource for MockTable {
-    fn internal_id(&self) -> TableInternalId {
-        self.id
-    }
-
-    fn join_info(&self) -> Option<&JoinInfo> {
-        self.join.as_ref()
-    }
-
-    fn lookup_column(&self, name: &str, _include_rowid_names: bool) -> ColumnLookup {
-        match self
-            .columns
-            .iter()
-            .position(|column| column.eq_ignore_ascii_case(name))
-        {
-            Some(index) => ColumnLookup::Found(index),
-            None => ColumnLookup::Missing,
-        }
-    }
-
-    fn is_rowid_alias(&self, column_index: usize) -> bool {
-        self.rowid_alias == Some(column_index)
-    }
-}
-
-fn table(id: usize, columns: &[&'static str], join: Option<(JoinType, &[&str])>) -> MockTable {
-    MockTable {
-        id: TableInternalId::from(id),
-        columns: columns.to_vec(),
-        rowid_alias: (columns.first() == Some(&"id")).then_some(0),
-        join: join.map(|(join_type, using)| JoinInfo {
-            join_type,
-            using: using.iter().map(|name| Name::from_string(*name)).collect(),
-            no_reorder: false,
-            lateral: false,
-        }),
-    }
-}
+use common::{table, MockTable};
+use turso_ast::{Expr, TableInternalId};
+use turso_binder::{resolve_unqualified_column_except, JoinType, NameError};
 
 fn column(id: usize, column: usize, is_rowid_alias: bool) -> Expr {
     Expr::Column {

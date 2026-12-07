@@ -7,6 +7,8 @@ pub const ROWID_STRS: [&str; 3] = ["rowid", "_rowid_", "oid"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum NameError {
+    #[error("no such column: {0}")]
+    NoSuchColumn(String),
     #[error("ambiguous column name: {0}")]
     AmbiguousColumn(String),
     #[error("ambiguous reference to {0} in USING()")]
@@ -16,6 +18,9 @@ pub enum NameError {
 /// A FROM item that an unqualified name can resolve against.
 pub trait NameSource {
     fn internal_id(&self) -> TableInternalId;
+
+    /// The name that qualifies the columns of the source: its alias, or its table name.
+    fn identifier(&self) -> &str;
 
     fn join_info(&self) -> Option<&JoinInfo>;
 
@@ -245,4 +250,30 @@ pub fn merge_columns(
         expr: Expr::MergedColumn(expressions),
         source_columns,
     }
+}
+
+/// Bind `table_name.column_name` against the sources that `table_name` names.
+pub fn resolve_qualified_column<S: NameSource>(
+    tables: &[S],
+    table_name: &str,
+    column_name: &str,
+) -> Result<Option<ResolvedColumn>, NameError> {
+    let mut found = None;
+    for table in tables
+        .iter()
+        .filter(|table| table.identifier().eq_ignore_ascii_case(table_name))
+    {
+        let ColumnLookup::Found(column_index) = table.lookup_column(column_name, false) else {
+            continue;
+        };
+        if found.is_some() {
+            return Err(NameError::AmbiguousColumn(column_name.to_string()));
+        }
+        found = Some(merge_columns([(
+            table.internal_id(),
+            column_index,
+            table.is_rowid_alias(column_index),
+        )]));
+    }
+    Ok(found)
 }
