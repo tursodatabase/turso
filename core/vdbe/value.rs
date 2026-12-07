@@ -42,9 +42,6 @@ mod cmath {
     pub fn asin(x: f64) -> f64 {
         x.asin()
     }
-    pub fn asinh(x: f64) -> f64 {
-        x.asinh()
-    }
     pub fn cos(x: f64) -> f64 {
         x.cos()
     }
@@ -53,9 +50,6 @@ mod cmath {
     }
     pub fn acos(x: f64) -> f64 {
         x.acos()
-    }
-    pub fn acosh(x: f64) -> f64 {
-        x.acosh()
     }
     pub fn tan(x: f64) -> f64 {
         x.tan()
@@ -93,12 +87,10 @@ mod cmath {
         pub fn sin(x: f64) -> f64;
         pub fn sinh(x: f64) -> f64;
         pub fn asin(x: f64) -> f64;
-        pub fn asinh(x: f64) -> f64;
 
         pub fn cos(x: f64) -> f64;
         pub fn cosh(x: f64) -> f64;
         pub fn acos(x: f64) -> f64;
-        pub fn acosh(x: f64) -> f64;
 
         pub fn tan(x: f64) -> f64;
         pub fn tanh(x: f64) -> f64;
@@ -1135,9 +1127,9 @@ impl Value {
         #[allow(unused_unsafe)]
         let result = match function {
             MathFunc::Acos => unsafe { cmath::acos(f) },
-            MathFunc::Acosh => unsafe { cmath::acosh(f) },
+            MathFunc::Acosh => libm::acosh(f),
             MathFunc::Asin => unsafe { cmath::asin(f) },
-            MathFunc::Asinh => unsafe { cmath::asinh(f) },
+            MathFunc::Asinh => libm::asinh(f),
             MathFunc::Atan => unsafe { cmath::atan(f) },
             MathFunc::Atanh => unsafe { cmath::atanh(f) },
             MathFunc::Ceil | MathFunc::Ceiling => libm::ceil(f),
