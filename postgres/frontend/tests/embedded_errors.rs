@@ -736,6 +736,49 @@ fn foreign_key_violation_of_several_rows_reports_the_first_row() {
     }
 }
 
+/// PostgreSQL 18 names a table that was created with a quoted name as it was
+/// written, and so does the default name of its foreign key.
+#[test]
+fn foreign_key_violation_names_a_quoted_child_table_as_it_was_written() {
+    let (_io, conn) = pg_connection_with_fk();
+    for sql in [
+        r#"CREATE TABLE "Par" (id INT PRIMARY KEY)"#,
+        r#"CREATE TABLE "Chi" (pid INT REFERENCES "Par"(id))"#,
+        r#"INSERT INTO "Par" VALUES (1)"#,
+        r#"INSERT INTO "Chi" VALUES (1)"#,
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for (sql, detail) in [
+        // One row fails at once.
+        (
+            r#"INSERT INTO "Chi" VALUES (5)"#,
+            r#"Key (pid)=(5) is not present in table "Par"."#,
+        ),
+        // The violation of one of several rows is counted.
+        (
+            r#"INSERT INTO "Chi" VALUES (5), (6)"#,
+            r#"Key (pid)=(5) is not present in table "Par"."#,
+        ),
+        (
+            r#"UPDATE "Chi" SET pid = 7"#,
+            r#"Key (pid)=(7) is not present in table "Par"."#,
+        ),
+    ] {
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "23503", "{sql}");
+        assert_eq!(
+            e.message,
+            r#"insert or update on table "Chi" violates foreign key constraint "Chi_pid_fkey""#,
+            "{sql}"
+        );
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.table_name.as_deref(), Some("Chi"), "{sql}");
+        assert_eq!(cv.constraint_name.as_deref(), Some("Chi_pid_fkey"), "{sql}");
+        assert_eq!(cv.detail.as_deref(), Some(detail), "{sql}");
+    }
+}
+
 #[test]
 fn foreign_key_violation_does_not_name_a_key_that_a_later_row_repaired() {
     let cases: [(&[&str], &str, &str); 2] = [

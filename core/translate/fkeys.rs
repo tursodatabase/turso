@@ -1269,7 +1269,7 @@ pub(crate) fn fk_constraint_info(
     let columns = fk.child_columns.to_vec();
     let name = fk.constraint_name.clone();
     let mut info = ConstraintInfo::fk(
-        &child_table.name.key(),
+        child_table.name.as_str(),
         name,
         columns,
         regs,
