@@ -1477,9 +1477,9 @@ impl BTreeCursor {
 
                 if cell_idx >= cell_count as i32 {
                     self.stack.set_cell_index(cell_count as i32 - 1);
-                } else if !self.stack.current_cell_index_less_than_min()
-                    && !(is_index && self.going_upwards)
+                } else if cell_idx >= 0
                     && page_type != PageType::IndexInterior
+                    && (!is_index || !self.going_upwards)
                 {
                     self.stack.retreat();
                 }
