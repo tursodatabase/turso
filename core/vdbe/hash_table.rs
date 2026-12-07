@@ -32,6 +32,13 @@ pub const DEFAULT_MEM_BUDGET: usize = 32 * 1024;
 #[cfg(not(debug_assertions))]
 pub const DEFAULT_MEM_BUDGET: usize = 64 * 1024 * 1024;
 const DEFAULT_BUCKETS: usize = 1024;
+/// When the in-memory table holds this many entries for each bucket, it doubles
+/// its buckets (see [HashTable::grow_buckets_if_full]).
+const MAX_ENTRIES_PER_BUCKET: usize = 16;
+/// The in-memory table does not grow its buckets before it holds this many
+/// entries. The entries of a smaller table stay in the CPU caches, so a long
+/// chain costs less than the move of the entries into more buckets.
+const MIN_ENTRIES_TO_GROW: usize = DEFAULT_BUCKETS * MAX_ENTRIES_PER_BUCKET;
 /// Minimum number of partitions for grace hash join.
 pub const MIN_PARTITIONS: usize = 16;
 /// Maximum number of partitions for adaptive partitioning.
@@ -1274,6 +1281,7 @@ impl HashTable {
             spill_state.partition_buffers[partition_idx].insert(entry)?;
         } else {
             // Normal mode, insert into hash bucket
+            self.grow_buckets_if_full()?;
             let bucket_idx = (hash as usize) % self.buckets.len();
             if self.buckets[bucket_idx].entries.is_empty() {
                 self.non_empty_buckets.try_push(bucket_idx)?;
@@ -1381,6 +1389,7 @@ impl HashTable {
         }
 
         // Non-spilled mode: check main buckets
+        self.grow_buckets_if_full()?;
         let bucket_idx = (hash as usize) % self.buckets.len();
         let bucket = &self.buckets[bucket_idx];
         for entry in &bucket.entries {
@@ -1415,6 +1424,70 @@ impl HashTable {
         self.num_entries += 1;
         self.mem_used += entry_size;
         Ok(IOResult::Done(true))
+    }
+
+    /// Doubles the buckets of the in-memory table when it holds
+    /// [MAX_ENTRIES_PER_BUCKET] entries for each bucket and at least
+    /// [MIN_ENTRIES_TO_GROW] entries. A probe and a DISTINCT insert read all the
+    /// entries of one bucket, so without this a large table makes each of them
+    /// read a long chain.
+    ///
+    /// The unmatched scan of an outer join returns the entries in bucket order.
+    /// Thus a table that tracks matched entries keeps its buckets, so that the
+    /// order of the rows of the join does not change.
+    fn grow_buckets_if_full(&mut self) -> Result<()> {
+        if self.track_matched
+            || self.num_entries < MIN_ENTRIES_TO_GROW
+            || self.num_entries < self.buckets.len() * MAX_ENTRIES_PER_BUCKET
+        {
+            return Ok(());
+        }
+        self.grow_buckets()
+    }
+
+    /// Doubles the number of buckets. `hash % (2 * n)` is `hash % n` or
+    /// `hash % n + n`, so bucket `i` splits into buckets `i` and `i + n`. Both
+    /// keep the insertion order of their entries, so a probe returns the
+    /// entries of a key in the same order as before.
+    #[cold]
+    #[inline(never)]
+    fn grow_buckets(&mut self) -> Result<()> {
+        turso_assert!(
+            self.spill_state.is_none(),
+            "only the in-memory table grows its buckets"
+        );
+        let old_count = self.buckets.len();
+        let new_count = old_count * 2;
+        let moves = |idx: usize, entry: &HashEntry| (entry.hash as usize) % new_count != idx;
+        // All the memory is reserved before the first entry moves. Thus a failed
+        // allocation leaves the table as it was, and not with some buckets split.
+        self.non_empty_buckets
+            .try_reserve(new_count.saturating_sub(self.non_empty_buckets.len()))?;
+        self.buckets.try_reserve_exact(old_count)?;
+        self.buckets.resize_with(new_count, HashBucket::new);
+        let (low, high) = self.buckets.split_at_mut(old_count);
+        let reserved = low.iter().zip(high.iter_mut()).enumerate().try_for_each(
+            |(idx, (bucket, new_bucket))| {
+                let move_count = bucket.entries.iter().filter(|e| moves(idx, e)).count();
+                new_bucket.entries.try_reserve_exact(move_count)
+            },
+        );
+        if let Err(err) = reserved {
+            self.buckets.truncate(old_count);
+            return Err(err.into());
+        }
+        for (idx, (bucket, new_bucket)) in low.iter_mut().zip(high.iter_mut()).enumerate() {
+            for entry in bucket.entries.extract_if(.., |e| moves(idx, e)) {
+                new_bucket.entries.push(entry);
+            }
+        }
+        self.non_empty_buckets.clear();
+        for (idx, bucket) in self.buckets.iter().enumerate() {
+            if !bucket.is_empty() {
+                self.non_empty_buckets.push(idx);
+            }
+        }
+        Ok(())
     }
 
     fn spilled_key_equals(
@@ -3317,6 +3390,109 @@ mod hashtests {
         // No more matches
         let result4 = ht.next_match().unwrap();
         assert!(result4.is_none());
+    }
+
+    #[test]
+    fn test_hash_table_grows_buckets_and_keeps_match_order() {
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            initial_buckets: 64,
+            mem_budget: usize::MAX,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Default,
+            track_matched: false,
+            partition_count: None,
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+
+        // Each key has three rows. The rows of a key are inserted far apart,
+        // so that the buckets grow between them.
+        let num_keys = 6000;
+        for round in 0..3 {
+            for key in 0..num_keys {
+                let rowid = round * num_keys + key;
+                let _ = ht
+                    .insert(vec![Value::from_i64(key)], rowid, vec![], None)
+                    .unwrap();
+            }
+        }
+        assert!(ht.buckets.len() > 64, "the buckets should grow");
+        assert!(ht.num_entries <= ht.buckets.len() * MAX_ENTRIES_PER_BUCKET);
+        let mut non_empty_buckets = ht.non_empty_buckets.clone();
+        non_empty_buckets.sort_unstable();
+        let expected_non_empty: Vec<usize> = (0..ht.buckets.len())
+            .filter(|&idx| !ht.buckets[idx].is_empty())
+            .try_collect()
+            .unwrap();
+        assert_eq!(non_empty_buckets, expected_non_empty);
+
+        let _ = ht.finalize_build(None);
+        for key in 0..num_keys {
+            let first = ht.probe(vec![Value::from_i64(key)], None).unwrap();
+            let mut rowids = vec![first.expect("key should match").rowid];
+            while let Some(entry) = ht.next_match().unwrap() {
+                rowids.push(entry.rowid);
+            }
+            assert_eq!(rowids, vec![key, num_keys + key, 2 * num_keys + key]);
+        }
+    }
+
+    #[test]
+    fn test_hash_table_that_tracks_matches_keeps_its_buckets() {
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            initial_buckets: 4,
+            mem_budget: usize::MAX,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Default,
+            track_matched: true,
+            partition_count: None,
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        for i in 0..(MIN_ENTRIES_TO_GROW as i64 + 100) {
+            let _ = ht
+                .insert(vec![Value::from_i64(i)], i, vec![], None)
+                .unwrap();
+        }
+        assert_eq!(ht.buckets.len(), 4);
+    }
+
+    #[test]
+    fn test_hash_table_distinct_grows_buckets() {
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            initial_buckets: DEFAULT_BUCKETS,
+            mem_budget: usize::MAX,
+            num_keys: 1,
+            collations: vec![CollationSeq::NOCASE],
+            temp_store: crate::TempStore::Default,
+            track_matched: false,
+            partition_count: None,
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        let mut insert = |text: String| {
+            let key_values = vec![Value::Text(text.into())];
+            let key_refs: Vec<ValueRef> =
+                key_values.iter().map(|v| v.as_ref()).try_collect().unwrap();
+            match ht.insert_distinct(&key_values, &key_refs, None).unwrap() {
+                IOResult::Done(inserted) => inserted,
+                IOResult::IO(_) => panic!("an in-memory table does not do I/O"),
+            }
+        };
+        let num_keys = MIN_ENTRIES_TO_GROW + 1000;
+        for i in 0..num_keys {
+            assert!(insert(format!("key_{i}")));
+        }
+        for i in 0..num_keys {
+            assert!(!insert(format!("KEY_{i}")), "NOCASE duplicate of key_{i}");
+        }
+        assert!(
+            ht.buckets.len() > DEFAULT_BUCKETS,
+            "the buckets should grow"
+        );
+        assert_eq!(ht.num_entries, num_keys);
     }
 
     #[test]
