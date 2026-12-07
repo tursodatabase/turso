@@ -359,11 +359,17 @@ fn on_delete_restrict_fails_before_the_cascade_of_a_key_that_is_declared_after_i
     .unwrap();
 
     // WHEN: user 1 is deleted.
-    conn.execute("DELETE FROM auth.users WHERE id = 1")
+    let error = conn
+        .execute("DELETE FROM auth.users WHERE id = 1")
         .unwrap_err();
 
-    // THEN: the delete fails, and the user and the membership stay. The
-    // SQLSTATE of the error is gap D-51.
+    // THEN: the delete fails with the error of the RESTRICT key, and the user
+    // and the membership stay.
+    assert_eq!(error.sqlstate, "23001");
+    assert_eq!(
+        error.constraint_name.as_deref(),
+        Some("memberships_owner_id_fkey")
+    );
     assert_eq!(rows(&conn, "SELECT count(*) FROM auth.users"), "1");
     assert_eq!(rows(&conn, "SELECT count(*) FROM memberships"), "1");
 }
@@ -395,12 +401,18 @@ fn on_delete_restrict_fails_when_a_cascade_through_another_table_deletes_the_row
     .unwrap();
 
     // WHEN: user 1 is deleted.
-    conn.execute("DELETE FROM auth.users WHERE id = 1")
+    let error = conn
+        .execute("DELETE FROM auth.users WHERE id = 1")
         .unwrap_err();
 
-    // THEN: the delete fails and all the rows stay. The delete of the profile
-    // would delete the invoice, but PostgreSQL checks the RESTRICT before
-    // that second delete. The SQLSTATE of the error is gap D-51.
+    // THEN: the delete fails with the error of the RESTRICT key, and all the
+    // rows stay. The delete of the profile would delete the invoice, but
+    // PostgreSQL checks the RESTRICT before that second delete.
+    assert_eq!(error.sqlstate, "23001");
+    assert_eq!(
+        error.constraint_name.as_deref(),
+        Some("invoices_user_id_fkey")
+    );
     assert_eq!(
         rows(
             &conn,
