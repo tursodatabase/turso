@@ -185,15 +185,8 @@ fn upsert_of_a_referenced_row_that_keeps_its_key_is_accepted(db: TempDatabase) {
 }
 
 // D-51: delete of a row referenced with ON DELETE RESTRICT
-// tursopg: SQLSTATE 23503 with the message of SQLite and no DETAIL.
-// PostgreSQL: SQLSTATE 23001 with the message
-// update or delete on table "users" violates RESTRICT setting of foreign key constraint "profiles_user_id_fkey" on table "profiles"
-// and the DETAIL
-// Key (id)=(1) is referenced from table "profiles".
 #[turso_macros::test]
-fn gap_d_51_tursopg_returns_wrong_result_delete_of_a_row_referenced_with_on_delete_restrict(
-    db: TempDatabase,
-) {
+fn gap_d_51_delete_of_a_row_referenced_with_on_delete_restrict(db: TempDatabase) {
     // GIVEN: a profile in `public` that references user 1 in `auth` with
     // `ON DELETE RESTRICT`.
     let conn = connect_with_foreign_keys(&db);
@@ -214,9 +207,17 @@ fn gap_d_51_tursopg_returns_wrong_result_delete_of_a_row_referenced_with_on_dele
         .execute("DELETE FROM auth.users WHERE id = 1")
         .unwrap_err();
 
-    // THEN: the delete fails and the user stays. The SQLSTATE is the one of
-    // a foreign key without an action.
-    assert_eq!(error.sqlstate, "23503");
+    // THEN: the delete fails with the error of a RESTRICT key, which names
+    // the foreign key, the child table and the key, and the user stays.
+    assert_eq!(error.sqlstate, "23001");
+    assert_eq!(
+        error.message,
+        r#"update or delete on table "users" violates RESTRICT setting of foreign key constraint "profiles_user_id_fkey" on table "profiles""#
+    );
+    assert_eq!(
+        error.detail.as_deref(),
+        Some(r#"Key (id)=(1) is referenced from table "profiles"."#)
+    );
     assert_eq!(rows(&conn, "SELECT id FROM auth.users"), "1");
 }
 

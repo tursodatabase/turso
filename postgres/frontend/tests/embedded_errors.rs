@@ -646,6 +646,56 @@ fn foreign_key_update_of_a_referenced_composite_key_reports_the_old_key() {
 }
 
 #[test]
+fn foreign_key_restrict_reports_restrict_violation() {
+    for sql in ["DELETE FROM parent", "UPDATE parent SET id = 2"] {
+        let (_io, conn) = pg_connection_with_fk();
+        conn.execute("CREATE TABLE parent (id INT PRIMARY KEY)")
+            .unwrap();
+        conn.execute(
+            "CREATE TABLE child (pid INT REFERENCES parent(id) ON DELETE RESTRICT ON UPDATE RESTRICT)",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO parent VALUES (1)").unwrap();
+        conn.execute("INSERT INTO child VALUES (1)").unwrap();
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "23001", "{sql}");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.table_name.as_deref(), Some("child"), "{sql}");
+        assert_eq!(
+            e.message,
+            "update or delete on table \"parent\" violates RESTRICT setting of foreign key constraint \"child_pid_fkey\" on table \"child\"",
+            "{sql}"
+        );
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (id)=(1) is referenced from table \"child\"."),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn foreign_key_restrict_reports_a_row_that_references_its_own_old_key() {
+    let (_io, conn) = pg_connection_with_fk();
+    conn.execute(
+        "CREATE TABLE t (id INT PRIMARY KEY, par INT REFERENCES t(id) ON UPDATE RESTRICT)",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO t VALUES (3, NULL), (4, 3)")
+        .unwrap();
+    let e = exec_err(&conn, "UPDATE t SET id = 5, par = 4 WHERE id = 4");
+    assert_eq!(e.sqlstate, "23001");
+    assert_eq!(
+        e.message,
+        "update or delete on table \"t\" violates RESTRICT setting of foreign key constraint \"t_par_fkey\" on table \"t\""
+    );
+    assert_eq!(
+        constraint_violation(&e).detail.as_deref(),
+        Some("Key (id)=(4) is referenced from table \"t\".")
+    );
+}
+
+#[test]
 fn foreign_key_referenced_parent_key_shows_custom_type_values_as_the_user_wrote_them() {
     let (_io, conn) = pg_connection_with_fk();
     for sql in [

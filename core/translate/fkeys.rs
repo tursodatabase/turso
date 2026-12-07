@@ -2004,6 +2004,7 @@ fn emit_fk_referenced_parent_violation(
         foreign_key: Some(crate::ForeignKeyViolation::ReferencedParent {
             child_table: fk_ref.child_table.name.as_str().to_string(),
             child_columns: fk_ref.fk.child_columns.to_vec(),
+            restrict,
         }),
     };
     emit_constraint_values_output(program, resolver, parent_table, &mut info)?;
