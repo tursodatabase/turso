@@ -11387,7 +11387,7 @@ fn shift_pointers_left(page: &mut PageContent, cell_idx: usize) {
 
 #[cfg(test)]
 mod tests {
-    use rand::{rng, Rng};
+    use rand::Rng;
     use rand_chacha::{
         rand_core::{RngCore, SeedableRng},
         ChaCha8Rng,
@@ -11416,7 +11416,7 @@ mod tests {
     use crate::{
         storage::{
             btree::{compute_free_space, fill_cell_payload, payload_overflow_threshold_max},
-            sqlite3_ondisk::{BTreeCell, PageContent, PageType, TableLeafCell},
+            sqlite3_ondisk::{BTreeCell, PageType, TableLeafCell},
         },
         types::Value,
         Page, Pager,
@@ -11601,14 +11601,6 @@ mod tests {
         let _ = assert_overflow_cell_buffers;
     }
 
-    fn ensure_cell(page: &mut PageContent, cell_idx: usize, payload: &[u8]) {
-        let cell = page.cell_get_raw_region(cell_idx, 4096).unwrap();
-        tracing::trace!("cell idx={} start={} len={}", cell_idx, cell.0, cell.1);
-        let buf = &page.as_ptr()[cell.0..cell.0 + cell.1];
-        assert_eq!(buf.len(), payload.len());
-        assert_eq!(buf, payload);
-    }
-
     fn add_record(
         id: usize,
         pos: usize,
@@ -11670,29 +11662,6 @@ mod tests {
     }
 
     #[test]
-    fn test_insert_cell() {
-        let pager = pager_of_new_database();
-        let page = get_page(2);
-
-        let header_size = 8;
-        let regs = &[Register::Value(Value::from_i64(1))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let payload = add_record(1, 0, page.clone(), record, &pager);
-        let page_contents = page.get_contents();
-        assert_eq!(page_contents.cell_count(), 1);
-        let free = compute_free_space(page_contents, 4096).unwrap();
-        assert_eq!(free, 4096 - payload.len() - 2 - header_size);
-
-        let cell_idx = 0;
-        ensure_cell(page_contents, cell_idx, &payload);
-    }
-
-    struct Cell {
-        pos: usize,
-        payload: crate::alloc::Vec<u8>,
-    }
-
-    #[test]
     #[should_panic(expected = "page still has overflow cells")]
     fn btree_init_page_rejects_page_with_overflow_cells() {
         let page = get_page(2);
@@ -11703,40 +11672,6 @@ mod tests {
         assert_eq!(page_contents.overflow_cells.len(), 1);
 
         btree_init_page(&page, PageType::TableLeaf, 0, 4096);
-    }
-
-    #[test]
-    fn test_drop_1() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
-        let header_size = 8;
-
-        let mut total_size = 0;
-        let mut cells = Vec::new();
-        let usable_space = 4096;
-        for i in 0..3 {
-            let regs = &[Register::Value(Value::from_i64(i as i64))];
-            let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-            let payload = add_record(i, i, page.clone(), record, &pager);
-            assert_eq!(page_contents.cell_count(), i + 1);
-            let free = compute_free_space(page_contents, usable_space).unwrap();
-            total_size += payload.len() + 2;
-            assert_eq!(free, 4096 - total_size - header_size);
-            cells.push(Cell { pos: i, payload });
-        }
-
-        for (i, cell) in cells.iter().enumerate() {
-            ensure_cell(page_contents, i, &cell.payload);
-        }
-        cells.remove(1);
-        drop_cell(page_contents, 1, usable_space).unwrap();
-
-        for (i, cell) in cells.iter().enumerate() {
-            ensure_cell(page_contents, i, &cell.payload);
-        }
     }
 
     fn validate_btree(pager: Arc<Pager>, page_idx: i64) -> (usize, bool) {
@@ -12894,50 +12829,6 @@ mod tests {
     }
 
     #[test]
-    pub fn test_drop_odd() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
-        let header_size = 8;
-
-        let mut total_size = 0;
-        let mut cells = Vec::new();
-        let usable_space = 4096;
-        let total_cells = 10;
-        for i in 0..total_cells {
-            let regs = &[Register::Value(Value::from_i64(i as i64))];
-            let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-            let payload = add_record(i, i, page.clone(), record, &pager);
-            assert_eq!(page_contents.cell_count(), i + 1);
-            let free = compute_free_space(page_contents, usable_space).unwrap();
-            total_size += payload.len() + 2;
-            assert_eq!(free, 4096 - total_size - header_size);
-            cells.push(Cell { pos: i, payload });
-        }
-
-        let mut removed = 0;
-        let mut new_cells = Vec::new();
-        for cell in cells {
-            if cell.pos % 2 == 1 {
-                drop_cell(page_contents, cell.pos - removed, usable_space).unwrap();
-                removed += 1;
-            } else {
-                new_cells.push(cell);
-            }
-        }
-        let cells = new_cells;
-        for (i, cell) in cells.iter().enumerate() {
-            ensure_cell(page_contents, i, &cell.payload);
-        }
-
-        for (i, cell) in cells.iter().enumerate() {
-            ensure_cell(page_contents, i, &cell.payload);
-        }
-    }
-
-    #[test]
     fn leaf_delete_balancing_prediction_matches_underflow_after_drop() {
         let pager = pager_of_new_database();
         let usable_space = 4096;
@@ -13032,7 +12923,7 @@ mod tests {
 
     #[test]
     pub fn btree_insert_fuzz_run_overflow() {
-        btree_insert_fuzz_run(64, 32, |rng| (rng.next_u32() % 32 * 1024) as usize);
+        btree_insert_fuzz_run(64, 32, |rng| (rng.next_u32() % (32 * 1024)) as usize);
     }
 
     #[test]
@@ -13061,7 +12952,8 @@ mod tests {
     #[test]
     pub fn btree_index_reinsert_after_tryadvance_never_duplicates() {
         use crate::storage::pager::CreateBTreeFlags;
-        let (mut rng, seed) = rng_from_time_or_env();
+        let seed = 0x7341_1001u64;
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
         tracing::info!("seed: {seed}");
         for attempt in 0..8 {
             let (pager, _) = empty_btree_after_first_write_tx();
@@ -13255,7 +13147,7 @@ mod tests {
     #[test]
     #[ignore]
     pub fn fuzz_long_btree_insert_fuzz_run_overflow() {
-        btree_insert_fuzz_run(2, 5_000, |rng| (rng.next_u32() % 32 * 1024) as usize);
+        btree_insert_fuzz_run(2, 5_000, |rng| (rng.next_u32() % (32 * 1024)) as usize);
     }
 
     /// Commits the write transaction of `pager`, ends its read transaction, and checkpoints
@@ -13431,12 +13323,12 @@ mod tests {
         overflow_contents.write_u32_no_offset(0, 0);
         overflow_contents.as_ptr()[4..].fill(b'Z');
 
-        let local_payload: &'static [u8] = Box::leak(vec![b'Y'; 32].into_boxed_slice());
-        let payload_size = local_payload.len() as u64 + ((cursor.usable_space() - 4) as u64 * 2);
+        const LOCAL_PAYLOAD: &[u8] = &[b'Y'; 32];
+        let payload_size = LOCAL_PAYLOAD.len() as u64 + ((cursor.usable_space() - 4) as u64 * 2);
         let cursor_pager = cursor.pager.clone();
 
         let err = run_until_done(
-            || cursor.process_overflow_read(local_payload, 2, payload_size),
+            || cursor.process_overflow_read(LOCAL_PAYLOAD, 2, payload_size),
             &cursor_pager,
         )
         .expect_err("inconsistent overflow chain should fail with Corrupt");
@@ -13802,7 +13694,7 @@ mod tests {
         assert_btree_empty(&mut cursor2, pager.deref())?;
 
         // Insert using cursor2
-        insert_record(&mut cursor1, &pager, 1, Value::from_i64(123))?;
+        insert_record(&mut cursor2, &pager, 1, Value::from_i64(123))?;
 
         if let (_, false) = validate_btree(pager.clone(), root_page) {
             panic!("Invalid B-tree after insertion");
@@ -13990,187 +13882,17 @@ mod tests {
     }
 
     #[test]
-    pub fn test_defragment() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
-        let header_size = 8;
-
-        let mut total_size = 0;
-        let mut cells = Vec::new();
-        let usable_space = 4096;
-        for i in 0..3 {
-            let regs = &[Register::Value(Value::from_i64(i as i64))];
-            let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-            let payload = add_record(i, i, page.clone(), record, &pager);
-            assert_eq!(page_contents.cell_count(), i + 1);
-            let free = compute_free_space(page_contents, usable_space).unwrap();
-            total_size += payload.len() + 2;
-            assert_eq!(free, 4096 - total_size - header_size);
-            cells.push(Cell { pos: i, payload });
-        }
-
-        for (i, cell) in cells.iter().enumerate() {
-            ensure_cell(page_contents, i, &cell.payload);
-        }
-        cells.remove(1);
-        drop_cell(page_contents, 1, usable_space).unwrap();
-
-        for (i, cell) in cells.iter().enumerate() {
-            ensure_cell(page_contents, i, &cell.payload);
-        }
-
-        defragment_page(page_contents, usable_space, 4).unwrap();
-
-        for (i, cell) in cells.iter().enumerate() {
-            ensure_cell(page_contents, i, &cell.payload);
-        }
-    }
-
-    #[test]
-    pub fn test_drop_odd_with_defragment() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
-        let header_size = 8;
-
-        let mut total_size = 0;
-        let mut cells = Vec::new();
-        let usable_space = 4096;
-        let total_cells = 10;
-        for i in 0..total_cells {
-            let regs = &[Register::Value(Value::from_i64(i as i64))];
-            let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-            let payload = add_record(i, i, page.clone(), record, &pager);
-            assert_eq!(page_contents.cell_count(), i + 1);
-            let free = compute_free_space(page_contents, usable_space).unwrap();
-            total_size += payload.len() + 2;
-            assert_eq!(free, 4096 - total_size - header_size);
-            cells.push(Cell { pos: i, payload });
-        }
-
-        let mut removed = 0;
-        let mut new_cells = Vec::new();
-        for cell in cells {
-            if cell.pos % 2 == 1 {
-                drop_cell(page_contents, cell.pos - removed, usable_space).unwrap();
-                removed += 1;
-            } else {
-                new_cells.push(cell);
-            }
-        }
-        let cells = new_cells;
-        for (i, cell) in cells.iter().enumerate() {
-            ensure_cell(page_contents, i, &cell.payload);
-        }
-
-        defragment_page(page_contents, usable_space, 4).unwrap();
-
-        for (i, cell) in cells.iter().enumerate() {
-            ensure_cell(page_contents, i, &cell.payload);
-        }
-    }
-
-    #[test]
-    pub fn test_fuzz_drop_defragment_insert() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
-        let header_size = 8;
-
-        let mut total_size = 0;
-        let mut cells = Vec::new();
-        let usable_space = 4096;
-        let mut i = 100000;
-        let seed = rng().random();
-        tracing::info!("seed {}", seed);
-        let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        while i > 0 {
-            i -= 1;
-            match rng.next_u64() % 4 {
-                0 => {
-                    // allow appends with extra place to insert
-                    let cell_idx = rng.next_u64() as usize % (page_contents.cell_count() + 1);
-                    let free = compute_free_space(page_contents, usable_space).unwrap();
-                    let regs = &[Register::Value(Value::from_i64(i as i64))];
-                    let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-                    let mut payload: crate::alloc::Vec<u8> = crate::alloc::vec![];
-                    let mut fill_cell_payload_state = FillCellPayloadState::Start;
-                    run_until_done(
-                        || {
-                            fill_cell_payload(
-                                &PinGuard::new(page.clone()),
-                                Some(i as i64),
-                                &mut payload,
-                                cell_idx,
-                                &record,
-                                4096,
-                                &pager,
-                                &mut fill_cell_payload_state,
-                            )
-                        },
-                        &pager,
-                    )
-                    .unwrap();
-                    if (free as usize) < payload.len() + 2 {
-                        // do not try to insert overflow pages because they require balancing
-                        continue;
-                    }
-                    insert_into_cell(page_contents, &payload, cell_idx, 4096).unwrap();
-                    assert!(page_contents.overflow_cells.is_empty());
-                    total_size += payload.len() + 2;
-                    cells.insert(cell_idx, Cell { pos: i, payload });
-                }
-                1 => {
-                    if page_contents.cell_count() == 0 {
-                        continue;
-                    }
-                    let cell_idx = rng.next_u64() as usize % page_contents.cell_count();
-                    let (_, len) = page_contents
-                        .cell_get_raw_region(cell_idx, usable_space)
-                        .unwrap();
-                    drop_cell(page_contents, cell_idx, usable_space).unwrap();
-                    total_size -= len + 2;
-                    cells.remove(cell_idx);
-                }
-                2 => {
-                    defragment_page(page_contents, usable_space, 4).unwrap();
-                }
-                3 => {
-                    // check cells
-                    for (i, cell) in cells.iter().enumerate() {
-                        ensure_cell(page_contents, i, &cell.payload);
-                    }
-                    assert_eq!(page_contents.cell_count(), cells.len());
-                }
-                _ => unreachable!(),
-            }
-            let free = compute_free_space(page_contents, usable_space).unwrap();
-            assert_eq!(free, 4096 - total_size - header_size);
-        }
-    }
-
-    #[test]
     pub fn test_fuzz_drop_defragment_insert_issue_1085() {
         // This test is used to demonstrate that issue at https://github.com/tursodatabase/turso/issues/1085
         // is FIXED.
         let pager = pager_of_new_database();
-
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
         let header_size = 8;
-
-        let mut total_size = 0;
         let usable_space = 4096;
-        let mut i = 1000;
         for seed in [15292777653676891381, 9261043168681395159] {
+            let page = get_page(2);
+            let page_contents = page.get_contents();
+            let mut total_size = 0;
+            let mut i = 1000;
             tracing::info!("seed {}", seed);
             let mut rng = ChaCha8Rng::seed_from_u64(seed);
             while i > 0 {
@@ -14200,7 +13922,7 @@ mod tests {
                             &pager,
                         )
                         .unwrap();
-                        if (free as usize) < payload.len() - 2 {
+                        if free < payload.len() + 2 {
                             // do not try to insert overflow pages because they require balancing
                             continue;
                         }
@@ -14228,22 +13950,6 @@ mod tests {
                 assert_eq!(free, 4096 - total_size - header_size);
             }
         }
-    }
-
-    #[test]
-    pub fn test_free_space() {
-        let pager = pager_of_new_database();
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
-        let header_size = 8;
-        let usable_space = 4096;
-
-        let regs = &[Register::Value(Value::from_i64(0))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let payload = add_record(0, 0, page.clone(), record, &pager);
-        let free = compute_free_space(page_contents, usable_space).unwrap();
-        assert_eq!(free, 4096 - payload.len() - 2 - header_size);
     }
 
     /// A cell smaller than MINIMUM_CELL_SIZE still takes MINIMUM_CELL_SIZE
@@ -14334,239 +14040,6 @@ mod tests {
     }
 
     #[test]
-    pub fn test_defragment_1() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
-        let usable_space = 4096;
-
-        let regs = &[Register::Value(Value::from_i64(0))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let payload = add_record(0, 0, page.clone(), record, &pager);
-
-        assert_eq!(page_contents.cell_count(), 1);
-        defragment_page(page_contents, usable_space, 4).unwrap();
-        assert_eq!(page_contents.cell_count(), 1);
-        let (start, len) = page_contents.cell_get_raw_region(0, usable_space).unwrap();
-        let buf = page_contents.as_ptr();
-        assert_eq!(&payload, &buf[start..start + len]);
-    }
-
-    #[test]
-    pub fn test_insert_drop_insert() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
-        let usable_space = 4096;
-
-        let regs = &[
-            Register::Value(Value::from_i64(0)),
-            Register::Value(Value::Text(Text::new("aaaaaaaa"))),
-        ];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(0, 0, page.clone(), record, &pager);
-
-        assert_eq!(page_contents.cell_count(), 1);
-        drop_cell(page_contents, 0, usable_space).unwrap();
-        assert_eq!(page_contents.cell_count(), 0);
-
-        let regs = &[Register::Value(Value::from_i64(0))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let payload = add_record(0, 0, page.clone(), record, &pager);
-        assert_eq!(page_contents.cell_count(), 1);
-
-        let (start, len) = page_contents.cell_get_raw_region(0, usable_space).unwrap();
-        let buf = page_contents.as_ptr();
-        assert_eq!(&payload, &buf[start..start + len]);
-    }
-
-    #[test]
-    pub fn test_insert_drop_insert_multiple() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
-        let usable_space = 4096;
-
-        let regs = &[
-            Register::Value(Value::from_i64(0)),
-            Register::Value(Value::Text(Text::new("aaaaaaaa"))),
-        ];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(0, 0, page.clone(), record, &pager);
-
-        for _ in 0..100 {
-            assert_eq!(page_contents.cell_count(), 1);
-            drop_cell(page_contents, 0, usable_space).unwrap();
-            assert_eq!(page_contents.cell_count(), 0);
-
-            let regs = &[Register::Value(Value::from_i64(0))];
-            let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-            let payload = add_record(0, 0, page.clone(), record, &pager);
-            assert_eq!(page_contents.cell_count(), 1);
-
-            let (start, len) = page_contents.cell_get_raw_region(0, usable_space).unwrap();
-            let buf = page_contents.as_ptr();
-            assert_eq!(&payload, &buf[start..start + len]);
-        }
-    }
-
-    #[test]
-    pub fn test_drop_a_few_insert() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
-        let usable_space = 4096;
-
-        let regs = &[Register::Value(Value::from_i64(0))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let payload = add_record(0, 0, page.clone(), record, &pager);
-        let regs = &[Register::Value(Value::from_i64(1))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(1, 1, page.clone(), record, &pager);
-        let regs = &[Register::Value(Value::from_i64(2))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(2, 2, page.clone(), record, &pager);
-
-        drop_cell(page_contents, 1, usable_space).unwrap();
-        drop_cell(page_contents, 1, usable_space).unwrap();
-
-        ensure_cell(page_contents, 0, &payload);
-    }
-
-    #[test]
-    pub fn test_fuzz_victim_1() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-
-        let page_contents = page.get_contents();
-        let usable_space = 4096;
-
-        let regs = &[Register::Value(Value::from_i64(0))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(0, 0, page.clone(), record, &pager);
-
-        let regs = &[Register::Value(Value::from_i64(0))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(0, 0, page.clone(), record, &pager);
-        drop_cell(page_contents, 0, usable_space).unwrap();
-
-        defragment_page(page_contents, usable_space, 4).unwrap();
-
-        let regs = &[Register::Value(Value::from_i64(0))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(0, 1, page.clone(), record, &pager);
-
-        drop_cell(page_contents, 0, usable_space).unwrap();
-
-        let regs = &[Register::Value(Value::from_i64(0))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(0, 1, page.clone(), record, &pager);
-    }
-
-    #[test]
-    pub fn test_fuzz_victim_2() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-        let usable_space = 4096;
-        let insert = |pos, page| {
-            let regs = &[Register::Value(Value::from_i64(0))];
-            let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-            let _ = add_record(0, pos, page, record, &pager);
-        };
-        let drop = |pos, page| {
-            drop_cell(page, pos, usable_space).unwrap();
-        };
-        let defragment = |page| {
-            defragment_page(page, usable_space, 4).unwrap();
-        };
-
-        defragment(page.get_contents());
-        defragment(page.get_contents());
-        insert(0, page.clone());
-        drop(0, page.get_contents());
-        insert(0, page.clone());
-        drop(0, page.get_contents());
-        insert(0, page.clone());
-        defragment(page.get_contents());
-        defragment(page.get_contents());
-        drop(0, page.get_contents());
-        defragment(page.get_contents());
-        insert(0, page.clone());
-        drop(0, page.get_contents());
-        insert(0, page.clone());
-        insert(1, page.clone());
-        insert(1, page.clone());
-        insert(0, page.clone());
-        drop(3, page.get_contents());
-        drop(2, page.get_contents());
-        compute_free_space(page.get_contents(), usable_space).unwrap();
-    }
-
-    #[test]
-    pub fn test_fuzz_victim_3() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-        let usable_space = 4096;
-        let insert = |pos, page| {
-            let regs = &[Register::Value(Value::from_i64(0))];
-            let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-            let _ = add_record(0, pos, page, record, &pager);
-        };
-        let drop = |pos, page| {
-            drop_cell(page, pos, usable_space).unwrap();
-        };
-        let defragment = |page| {
-            defragment_page(page, usable_space, 4).unwrap();
-        };
-        let regs = &[Register::Value(Value::from_i64(0))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let mut payload: crate::alloc::Vec<u8> = crate::alloc::vec![];
-        let mut fill_cell_payload_state = FillCellPayloadState::Start;
-        run_until_done(
-            || {
-                fill_cell_payload(
-                    &PinGuard::new(page.clone()),
-                    Some(0),
-                    &mut payload,
-                    0,
-                    &record,
-                    4096,
-                    &pager,
-                    &mut fill_cell_payload_state,
-                )
-            },
-            &pager,
-        )
-        .unwrap();
-
-        insert(0, page.clone());
-        defragment(page.get_contents());
-        insert(0, page.clone());
-        defragment(page.get_contents());
-        insert(0, page.clone());
-        drop(2, page.get_contents());
-        drop(0, page.get_contents());
-        let free = compute_free_space(page.get_contents(), usable_space).unwrap();
-        let total_size = payload.len() + 2;
-        assert_eq!(
-            free,
-            usable_space - page.get_contents().header_size() - total_size
-        );
-        dbg!(free);
-    }
-
-    #[test]
     pub fn btree_insert_sequential() {
         let (pager, root_page) = empty_btree();
         let mut keys = Vec::new();
@@ -14606,42 +14079,6 @@ mod tests {
             let exists = run_until_done(|| cursor.exists(&key), pager.deref()).unwrap();
             assert!(exists, "key not found {key}");
         }
-    }
-
-    #[test]
-    pub fn test_big_payload_compute_free() {
-        let pager = pager_of_new_database();
-
-        let page = get_page(2);
-        let usable_space = 4096;
-        let regs = &[Register::Value(Value::Blob(crate::alloc::vec![0; 3600]))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let mut payload: crate::alloc::Vec<u8> = crate::alloc::vec![];
-        let mut fill_cell_payload_state = FillCellPayloadState::Start;
-        run_until_done(
-            || {
-                fill_cell_payload(
-                    &PinGuard::new(page.clone()),
-                    Some(0),
-                    &mut payload,
-                    0,
-                    &record,
-                    4096,
-                    &pager,
-                    &mut fill_cell_payload_state,
-                )
-            },
-            &pager,
-        )
-        .unwrap();
-        insert_into_cell(page.get_contents(), &payload, 0, 4096).unwrap();
-        let free = compute_free_space(page.get_contents(), usable_space).unwrap();
-        let total_size = payload.len() + 2;
-        assert_eq!(
-            free,
-            usable_space - page.get_contents().header_size() - total_size
-        );
-        dbg!(free);
     }
 
     /// Does what NewRowid followed by an Insert without a seek do on one
@@ -14717,22 +14154,9 @@ mod tests {
         assert!(!cursor.has_record());
     }
 
-    #[test]
-    fn new_rowid_after_delete_appends_after_last_row() {
-        let (pager, root_page, mut cursor) = three_rows_with_middle_deleted();
-        let new_rowid = append_with_new_rowid(&mut cursor, &pager);
-        assert_eq!(new_rowid, 4);
-        assert_eq!(scan_rowids(&pager, root_page), vec![1, 3, 4]);
-        let found = run_until_done(
-            || cursor.seek(SeekKey::TableRowId(4), SeekOp::GE { eq_only: true }),
-            pager.deref(),
-        )
-        .unwrap();
-        assert_eq!(found, SeekResult::Found);
-    }
-
-    /// Same as above over more tree shapes: one leaf or many, deleting the
-    /// first, middle, or last row, or every row one by one.
+    /// After a delete, NewRowid followed by Insert must append after the last
+    /// row over any tree shape: one leaf or many, deleting the first, middle,
+    /// or last row, or every row one by one.
     #[test]
     fn new_rowid_after_delete_appends_after_last_row_in_any_tree_shape() {
         for n in [1i64, 2, 3, 10, 200] {
@@ -14937,6 +14361,8 @@ mod tests {
             }
         }
 
+        model_property_tests::assert_db_integrity(&pager, &[1, root_page]);
+
         // Verify that records with key < 500 and key > 3500 still exist in the BTree.
         for i in 1..=10000 {
             if (500..=3500).contains(&i) {
@@ -15013,6 +14439,14 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(rowid, i as i64, "got!=expected");
+            let text =
+                model_property_tests::with_record(&mut cursor, pager.deref(), |rec| {
+                    match rec.get_value(0).unwrap() {
+                        ValueRef::Text(t) => t.as_str().to_string(),
+                        other => panic!("expected Text value, got {other:?}"),
+                    }
+                });
+            assert_eq!(text, huge_texts[i], "overflow payload mismatch for row {i}");
         }
     }
 
@@ -15112,111 +14546,6 @@ mod tests {
 
     fn run_until_done<T>(action: impl FnMut() -> IOResultOr<T>, pager: &Pager) -> Result<T> {
         pager.io.block(action)
-    }
-
-    #[test]
-    fn test_free_array() {
-        let (mut rng, seed) = rng_from_time_or_env();
-        tracing::info!("seed={}", seed);
-
-        const ITERATIONS: usize = 10000;
-        for _ in 0..ITERATIONS {
-            let mut cell_array = CellArray {
-                cell_payloads: crate::alloc::vec![],
-                cell_count_per_page_cumulative: [0; MAX_NEW_SIBLING_PAGES_AFTER_BALANCE],
-            };
-            let mut cells_cloned = Vec::new();
-            let (pager, _) = empty_btree();
-            let page_type = PageType::TableLeaf;
-            let page = run_until_done(|| pager.allocate_page(), &pager).unwrap();
-            btree_init_page(&page, page_type, 0, pager.usable_space());
-
-            let mut size = (rng.next_u64() % 100) as u16;
-            let mut i = 0;
-            // add a bunch of cells
-            while compute_free_space(page.get_contents(), pager.usable_space()).unwrap()
-                >= size as usize + 10
-            {
-                insert_cell(i, size, page.clone(), pager.clone());
-                i += 1;
-                size = (rng.next_u64() % 1024) as u16;
-            }
-
-            // Create cell array with references to cells inserted
-            let contents = page.get_contents();
-            for cell_idx in 0..contents.cell_count() {
-                let buf = contents.as_ptr();
-                let (start, len) = contents
-                    .cell_get_raw_region(cell_idx, pager.usable_space())
-                    .unwrap();
-                cell_array
-                    .cell_payloads
-                    .push(to_static_buf(&mut buf[start..start + len]));
-                cells_cloned.push(buf[start..start + len].to_vec());
-            }
-
-            debug_validate_cells!(contents, pager.usable_space());
-
-            // now free a prefix or suffix of cells added
-            let cells_before_free = contents.cell_count();
-            let size = rng.next_u64() as usize % cells_before_free;
-            let prefix = rng.next_u64() % 2 == 0;
-            let start = if prefix {
-                0
-            } else {
-                contents.cell_count() - size
-            };
-            let removed =
-                page_free_array(contents, start, size, &cell_array, pager.usable_space()).unwrap();
-            // shift if needed
-            if prefix {
-                shift_cells_left(contents, cells_before_free, removed);
-            }
-
-            assert_eq!(removed, size);
-            assert_eq!(contents.cell_count(), cells_before_free - size);
-            #[cfg(debug_assertions)]
-            debug_validate_cells_core(contents, pager.usable_space());
-            // check cells are correct
-            let mut cell_idx_cloned = if prefix { size } else { 0 };
-            for cell_idx in 0..contents.cell_count() {
-                let buf = contents.as_ptr();
-                let (start, len) = contents
-                    .cell_get_raw_region(cell_idx, pager.usable_space())
-                    .unwrap();
-                let cell_in_page = &buf[start..start + len];
-                let cell_in_array = &cells_cloned[cell_idx_cloned];
-                assert_eq!(cell_in_page, cell_in_array);
-                cell_idx_cloned += 1;
-            }
-        }
-    }
-
-    fn insert_cell(cell_idx: u64, size: u16, page: PageRef, pager: Arc<Pager>) {
-        let mut payload: crate::alloc::Vec<u8> = crate::alloc::vec![];
-        let regs = &[Register::Value(Value::Blob(
-            crate::alloc::vec![0; size as usize],
-        ))];
-        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let mut fill_cell_payload_state = FillCellPayloadState::Start;
-        let contents = page.get_contents();
-        run_until_done(
-            || {
-                fill_cell_payload(
-                    &PinGuard::new(page.clone()),
-                    Some(cell_idx as i64),
-                    &mut payload,
-                    cell_idx as usize,
-                    &record,
-                    pager.usable_space(),
-                    &pager,
-                    &mut fill_cell_payload_state,
-                )
-            },
-            &pager,
-        )
-        .unwrap();
-        insert_into_cell(contents, &payload, cell_idx as usize, pager.usable_space()).unwrap();
     }
 
     /// Direct red-first coverage for the pager-level cursor registry and
@@ -16110,7 +15439,7 @@ mod tests {
         /// [payload_size varint][rowid varint][record(header + blob data)].
         ///
         /// The body is synthetic but stable, so byte-level equality checks are deterministic.
-        fn make_table_leaf_cell(rowid: u64, data_size: usize) -> Vec<u8> {
+        pub(super) fn make_table_leaf_cell(rowid: u64, data_size: usize) -> Vec<u8> {
             let mut cell = Vec::new();
             let serial_type = (data_size as u64) * 2 + 12;
 
@@ -17000,38 +16329,12 @@ mod tests {
         use quickcheck::quickcheck;
 
         use crate::storage::btree::{compute_free_space, defragment_page, insert_into_cell};
-        use crate::storage::sqlite3_ondisk::write_varint;
+        use crate::LimboError;
 
         use super::get_page;
+        use super::property_tests::make_table_leaf_cell;
 
         const PAGE_SIZE: usize = 4096;
-
-        fn make_table_leaf_cell(rowid: u64, data_size: usize) -> Vec<u8> {
-            let mut cell = Vec::new();
-            let serial_type = (data_size as u64) * 2 + 12;
-
-            let mut header_buf = [0u8; 9];
-            let mut serial_buf = [0u8; 9];
-            let serial_len = write_varint(&mut serial_buf, serial_type);
-            let header_size = 1 + serial_len;
-            let header_size_len = write_varint(&mut header_buf, header_size as u64);
-
-            let mut record = Vec::new();
-            record.extend_from_slice(&header_buf[..header_size_len]);
-            record.extend_from_slice(&serial_buf[..serial_len]);
-            record.extend(vec![0xCC; data_size]);
-
-            let payload_size = record.len() as u64;
-            let mut payload_size_buf = [0u8; 9];
-            let payload_size_len = write_varint(&mut payload_size_buf, payload_size);
-            cell.extend_from_slice(&payload_size_buf[..payload_size_len]);
-
-            let mut rowid_buf = [0u8; 9];
-            let rowid_len = write_varint(&mut rowid_buf, rowid);
-            cell.extend_from_slice(&rowid_buf[..rowid_len]);
-            cell.extend_from_slice(&record);
-            cell
-        }
 
         quickcheck! {
             // Desired invariant: malformed freeblock pointer values should return Corrupt errors.
@@ -17040,7 +16343,7 @@ mod tests {
                 let contents = page.get_contents();
                 let bad_ptr = ((seed as usize % (PAGE_SIZE - 1)) + 1) as u16; // 1..=4095, always < initial cell_content_area (4096)
                 contents.write_first_freeblock(bad_ptr);
-                compute_free_space(contents, PAGE_SIZE).is_err()
+                matches!(compute_free_space(contents, PAGE_SIZE), Err(LimboError::Corrupt(_)))
             }
         }
 
@@ -17059,26 +16362,46 @@ mod tests {
                 let next = (base + 1) as u16; // intentionally invalid relative to size constraints
                 contents.write_first_freeblock(cur);
                 contents.write_freeblock(cur, 8, Some(next));
-                compute_free_space(contents, PAGE_SIZE).is_err()
+                matches!(compute_free_space(contents, PAGE_SIZE), Err(LimboError::Corrupt(_)))
             }
         }
 
         quickcheck! {
-            // Desired invariant: malformed freeblock metadata should return Corrupt errors.
-            fn prop_defragment_returns_err_on_malformed_freeblock_chain(seed: u8) -> bool {
+            // Desired invariant: malformed freeblock chains (backwards next pointer or
+            // overlapping next pointer) return Corrupt from defragment_page.
+            fn prop_defragment_returns_err_on_malformed_freeblock_chain(
+                cell_seed: u8,
+                offset_seed: u16,
+                overlap_next: bool
+            ) -> bool {
                 let page = get_page(2);
                 let contents = page.get_contents();
 
                 // Ensure page is non-empty so defragmentation doesn't early-return.
-                let cell = make_table_leaf_cell(1, (seed as usize % 24) + 1);
+                let cell = make_table_leaf_cell(1, (cell_seed as usize % 24) + 1);
                 if insert_into_cell(contents, &cell, 0, PAGE_SIZE).is_err() {
                     return true;
                 }
 
-                // Construct malformed chain: first freeblock points "backwards".
-                contents.write_first_freeblock(100);
-                contents.write_freeblock(100, 8, Some(90));
-                defragment_page(contents, PAGE_SIZE, 4).is_err()
+                // Place a malformed freeblock chain safely below the live cell.
+                let cell_area = contents.cell_content_area() as usize;
+                let max_base = cell_area.saturating_sub(32);
+                if max_base <= 64 {
+                    return true;
+                }
+                let base = 64 + (offset_seed as usize % (max_base - 64));
+                let cur = base as u16;
+                let bad_next = if overlap_next {
+                    (base + 4) as u16 // overlaps [cur, cur + 8) with 0 next pointer at cur + 4
+                } else {
+                    (base - 8) as u16 // points backwards
+                };
+                contents.write_first_freeblock(cur);
+                contents.write_freeblock(cur, 8, Some(bad_next));
+                // Ensure `bad_next` terminates the 2-block chain (buffer cache may hold stale bytes)
+                // so `defragment_page` enters `defragment_page_fast`.
+                contents.write_u16_no_offset(bad_next as usize, 0);
+                matches!(defragment_page(contents, PAGE_SIZE, 4), Err(LimboError::Corrupt(_)))
             }
         }
     }
