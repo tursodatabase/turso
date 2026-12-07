@@ -500,7 +500,8 @@ pub fn expr_contains_nondeterministic_scalar_function(
 ///
 /// Unlike [expr_contains_nondeterministic_scalar_function], the date and time
 /// functions do not count. Like SQLite's SQLITE_FUNC_SLOCHNG functions, they
-/// give the same value for the whole statement.
+/// give the same value for the whole statement. A function that the dialect
+/// says is stable does not count either.
 pub fn expr_contains_function_that_changes_within_statement(
     expr: &ast::Expr,
     resolver: &Resolver<'_>,
@@ -508,6 +509,7 @@ pub fn expr_contains_function_that_changes_within_statement(
     expr_contains_function(expr, resolver, |func| {
         is_nondeterministic_scalar_like_function(func)
             && !matches!(func, Func::Scalar(f) if f.is_date_time_function())
+            && !resolver.catalog.dialect.is_stable_function(func)
     })
 }
 

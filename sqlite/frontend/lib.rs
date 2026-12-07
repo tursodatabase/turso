@@ -23,6 +23,12 @@ impl Dialect for SqliteDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
+    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
+        // The engine knows the date and time functions, which are the only
+        // functions of SQLite that are stable in a statement.
+        false
+    }
+
     fn type_of(
         &self,
         expr: &turso_core::ast::Expr,

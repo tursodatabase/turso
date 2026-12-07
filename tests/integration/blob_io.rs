@@ -880,6 +880,10 @@ impl Dialect for SecretTableDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
+    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
+        false
+    }
+
     fn type_of(
         &self,
         expr: &turso_core::ast::Expr,

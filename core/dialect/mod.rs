@@ -292,6 +292,21 @@ pub trait Dialect: Send + Sync + 'static {
         resolve_builtin_function(name, arg_count)
     }
 
+    /// Whether `func` is stable: while one statement runs, every call of
+    /// `func` with the same arguments returns the same value, and a call has
+    /// no side effects. The value can differ from one statement to the next.
+    /// Examples are a function that returns the time at which the statement
+    /// started and a function that reads a session setting.
+    ///
+    /// A function that is not stable is volatile: two calls in one statement
+    /// can return different values, as for a random number or a clock that
+    /// is read at each call.
+    ///
+    /// The engine asks only about a function that is not deterministic. It
+    /// can compute a stable call once and use the value in several places,
+    /// or compute the call several times where one value is expected.
+    fn is_stable_function(&self, func: &Func) -> bool;
+
     /// Run built-in scalar function `func` on the registers that hold its
     /// arguments.
     ///
