@@ -724,6 +724,18 @@ impl Drop for Connection {
                 .n_connections
                 .fetch_sub(1, crate::sync::atomic::Ordering::SeqCst);
         }
+        // No cursor or statement reaches the injectors of this connection after
+        // the drop, so they no longer count as installed. This runs last, so
+        // that the rollback above still reaches the injection points.
+        #[cfg(any(test, injected_yields))]
+        for installed in [
+            self.yield_injector.read().is_some(),
+            self.failure_injector.read().is_some(),
+        ] {
+            if installed {
+                crate::mvcc::yield_hooks::count_installed_injector(false);
+            }
+        }
     }
 }
 
@@ -3028,6 +3040,7 @@ impl Connection {
                     "yield injector should be empty before installing a new one"
                 );
                 *slot = Some(injector);
+                crate::mvcc::yield_hooks::count_installed_injector(true);
             }
             None => {
                 turso_assert!(
@@ -3035,6 +3048,7 @@ impl Connection {
                     "yield injector should be installed before it is cleared"
                 );
                 *slot = None;
+                crate::mvcc::yield_hooks::count_installed_injector(false);
             }
         }
     }
@@ -3054,6 +3068,7 @@ impl Connection {
                     "failure injector should be empty before installing a new one"
                 );
                 *slot = Some(injector);
+                crate::mvcc::yield_hooks::count_installed_injector(true);
             }
             None => {
                 turso_assert!(
@@ -3061,6 +3076,7 @@ impl Connection {
                     "failure injector should be installed before it is cleared"
                 );
                 *slot = None;
+                crate::mvcc::yield_hooks::count_installed_injector(false);
             }
         }
     }
