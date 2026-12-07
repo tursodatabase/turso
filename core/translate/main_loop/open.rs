@@ -189,9 +189,6 @@ impl OpenLoop {
             LoopConditionEmitter::new(
                 program,
                 t_ctx,
-                table_references,
-                join_order,
-                predicates,
                 &placements,
                 join_index,
                 condition_fail_target,
@@ -260,9 +257,6 @@ impl OpenLoop {
             LoopConditionEmitter::new(
                 program,
                 t_ctx,
-                table_references,
-                join_order,
-                predicates,
                 &placements,
                 join_index,
                 condition_fail_target,

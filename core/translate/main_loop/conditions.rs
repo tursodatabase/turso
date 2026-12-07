@@ -24,10 +24,14 @@ fn condition_references_subquery(expr: &Expr, subqueries: &[NonFromClauseSubquer
     found
 }
 
-/// What the condition emitter needs to know about the WHERE terms at each
-/// loop of a join order. [place_terms] finds it once for all the loops.
-pub(super) struct TermPlacements {
-    /// One [TermPlacement] for each term.
+/// The WHERE terms of a join order, and what the condition emitter needs to
+/// know about them at each loop. [place_terms] finds it once for all the
+/// loops.
+pub(super) struct TermPlacements<'a> {
+    table_references: &'a TableReferences,
+    join_order: &'a [JoinOrderMember],
+    predicates: &'a [WhereTerm],
+    /// One [TermPlacement] for each term of `predicates`.
     terms: Vec<TermPlacement>,
     /// Whether a table has an index method that can evaluate a term (see
     /// [crate::translate::optimizer::plan_index_method_predicate]). It is
@@ -51,13 +55,13 @@ struct TermPlacement {
 /// Place each term of `predicates`, as [WhereTerm::should_eval_at_loop] does
 /// at each loop. A term that reads no subquery has the same place at each
 /// loop, so each loop reads it from the result.
-pub(super) fn place_terms(
-    predicates: &[WhereTerm],
-    join_order: &[JoinOrderMember],
+pub(super) fn place_terms<'a>(
+    predicates: &'a [WhereTerm],
+    join_order: &'a [JoinOrderMember],
     subqueries: &[NonFromClauseSubquery],
-    table_references: &TableReferences,
+    table_references: &'a TableReferences,
     resolver: &Resolver,
-) -> TermPlacements {
+) -> TermPlacements<'a> {
     let terms = predicates
         .iter()
         .map(|term| {
@@ -81,6 +85,9 @@ pub(super) fn place_terms(
         })
         .collect();
     TermPlacements {
+        table_references,
+        join_order,
+        predicates,
         terms,
         any_index_method: std::cell::OnceCell::new(),
     }
@@ -256,11 +263,8 @@ pub(super) fn hash_build_prefilter_where_terms(
 pub(super) struct LoopConditionEmitter<'a, 'ctx> {
     program: &'a mut ProgramBuilder,
     t_ctx: &'a TranslateCtx<'ctx>,
-    table_references: &'a TableReferences,
-    join_order: &'a [JoinOrderMember],
-    predicates: &'a [WhereTerm],
-    /// The [place_terms] of `predicates`.
-    placements: &'a TermPlacements,
+    /// The WHERE terms and the [place_terms] of each term.
+    placements: &'a TermPlacements<'a>,
     join_index: usize,
     condition_fail_target: BranchOffset,
     from_outer_join: bool,
@@ -268,14 +272,10 @@ pub(super) struct LoopConditionEmitter<'a, 'ctx> {
 }
 
 impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
-    #[expect(clippy::too_many_arguments)]
     pub(super) const fn new(
         program: &'a mut ProgramBuilder,
         t_ctx: &'a TranslateCtx<'ctx>,
-        table_references: &'a TableReferences,
-        join_order: &'a [JoinOrderMember],
-        predicates: &'a [WhereTerm],
-        placements: &'a TermPlacements,
+        placements: &'a TermPlacements<'a>,
         join_index: usize,
         condition_fail_target: BranchOffset,
         from_outer_join: bool,
@@ -284,9 +284,6 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
         Self {
             program,
             t_ctx,
-            table_references,
-            join_order,
-            predicates,
             placements,
             join_index,
             condition_fail_target,
@@ -311,6 +308,7 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
     /// A RIGHT JOIN can move a WHERE condition past the subquery's first possible
     /// loop. The subquery must move with the condition so its input cursors are valid.
     fn emit_correlated_subqueries(&mut self) -> Result<()> {
+        let placements = self.placements;
         let resolver = &self.t_ctx.resolver;
         let mut subqueries_to_emit = Vec::new();
         for (subquery_index, subquery) in self.subqueries.iter().enumerate() {
@@ -321,7 +319,7 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
                 continue;
             }
 
-            let mut conditions = self
+            let mut conditions = placements
                 .predicates
                 .iter()
                 .filter(|condition| {
@@ -334,9 +332,9 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
                 if conditions.any(|condition| {
                     condition.should_eval_at_loop(
                         self.join_index,
-                        self.join_order,
+                        placements.join_order,
                         self.subqueries,
-                        Some(self.table_references),
+                        Some(placements.table_references),
                         resolver,
                     )
                 }) {
@@ -348,7 +346,7 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
             // The non-outer pass also emits correlated subqueries used outside
             // predicates, such as a subquery in the result list.
             if !self.from_outer_join
-                && subquery.get_eval_at(self.join_order, Some(self.table_references))?
+                && subquery.get_eval_at(placements.join_order, Some(placements.table_references))?
                     == EvalAt::Loop(self.join_index)
             {
                 subqueries_to_emit.push(subquery_index);
@@ -378,17 +376,16 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
     /// Emit the conditions of this loop that `subquery_ref_filter` selects.
     fn emit_conditions(&mut self, subquery_ref_filter: SubqueryRefFilter) -> Result<()> {
         let placements = self.placements;
-        turso_assert_eq!(placements.terms.len(), self.predicates.len());
         let resolver = &self.t_ctx.resolver;
         let prefiltered_terms = hash_build_prefilter_where_terms(
             self.t_ctx,
-            self.table_references,
-            self.join_order,
-            self.predicates,
+            placements.table_references,
+            placements.join_order,
+            placements.predicates,
             self.subqueries,
             self.join_index,
         )?;
-        for cond in self
+        for cond in placements
             .predicates
             .iter()
             .zip(&placements.terms)
@@ -406,9 +403,9 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
                 if placement.references_subquery {
                     cond.should_eval_at_loop(
                         self.join_index,
-                        self.join_order,
+                        placements.join_order,
                         self.subqueries,
-                        Some(self.table_references),
+                        Some(placements.table_references),
                         resolver,
                     )
                 } else {
@@ -419,13 +416,13 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
         {
             let any_index_method = *placements.any_index_method.get_or_init(|| {
                 crate::translate::optimizer::any_table_has_index_method(
-                    self.table_references,
+                    placements.table_references,
                     resolver,
                 )
             });
             emit_where_term(
                 self.program,
-                self.table_references,
+                placements.table_references,
                 cond,
                 self.condition_fail_target,
                 any_index_method,
