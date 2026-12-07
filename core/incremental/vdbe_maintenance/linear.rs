@@ -1,6 +1,6 @@
 use super::binding::{remap_bound_expr, seed_ephemeral_stream_cache, stream_table_references};
-use super::output::{EmittedNodeOutput, NodeOutputContract};
-use super::stream::{emit_ephemeral_delta_row, open_ephemeral_delta, EphemeralDelta};
+use super::output::{EmittedNodeOutput, MaintenanceNode};
+use super::stream::{emit_ephemeral_delta_row, EphemeralDelta};
 use crate::ast;
 use crate::incremental::dag;
 use crate::translate::emitter::Resolver;
@@ -13,23 +13,14 @@ use crate::vdbe::builder::ProgramBuilder;
 use crate::vdbe::insn::Insn;
 use crate::{LimboError, Result};
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_filter(
     program: &mut ProgramBuilder,
-    view_name: &str,
-    node_id: dag::NodeId,
+    node: MaintenanceNode,
     input: &EphemeralDelta,
-    output_contract: &NodeOutputContract,
     predicate: &ast::Expr,
     resolver: &mut Resolver<'_>,
 ) -> Result<EmittedNodeOutput> {
-    let output = open_ephemeral_delta(
-        program,
-        &format!("{view_name}_filter_delta_{node_id}"),
-        output_contract.schema.as_ref().clone(),
-        output_contract.emitted_identity,
-        output_contract.binding_rowids.clone(),
-    )?;
+    let output = node.open_emitted_delta(program, "filter")?;
 
     let (table_references, binding_remap) = stream_table_references(program, &input.schema);
 
@@ -90,7 +81,7 @@ pub(super) fn emit_filter(
         is_index: false,
     });
     program.preassign_label_to_next_insn(end_label);
-    EmittedNodeOutput::from_ephemeral(node_id, output, output_contract)
+    node.emitted(output)
 }
 
 fn append_alias_values(
@@ -152,39 +143,23 @@ fn append_alias_values(
 
 pub(super) fn emit_alias(
     program: &mut ProgramBuilder,
-    view_name: &str,
-    node_id: dag::NodeId,
+    node: MaintenanceNode,
     input: &EphemeralDelta,
-    output_contract: &NodeOutputContract,
 ) -> Result<EmittedNodeOutput> {
-    let output = open_ephemeral_delta(
-        program,
-        &format!("{view_name}_alias_delta_{node_id}"),
-        output_contract.schema.as_ref().clone(),
-        output_contract.emitted_identity,
-        output_contract.binding_rowids.clone(),
-    )?;
+    let output = node.open_emitted_delta(program, "alias")?;
     append_alias_values(program, input, &output)?;
-    EmittedNodeOutput::from_ephemeral(node_id, output, output_contract)
+    node.emitted(output)
 }
 
 /// Extend each input row with NULL columns: `before ++ input ++ after`. The
 /// bindings of the NULL columns get a NULL rowid.
 pub(super) fn emit_pad(
     program: &mut ProgramBuilder,
-    view_name: &str,
-    node_id: dag::NodeId,
+    node: MaintenanceNode,
     input: &EphemeralDelta,
     before: &dag::StreamSchema,
-    output_contract: &NodeOutputContract,
 ) -> Result<EmittedNodeOutput> {
-    let output = open_ephemeral_delta(
-        program,
-        &format!("{view_name}_pad_delta_{node_id}"),
-        output_contract.schema.as_ref().clone(),
-        output_contract.emitted_identity,
-        output_contract.binding_rowids.clone(),
-    )?;
+    let output = node.open_emitted_delta(program, "pad")?;
     let input_bindings = before.bindings.len()..before.bindings.len() + input.schema.bindings.len();
     turso_assert!(
         output.identity_width() == input.identity_width()
@@ -283,28 +258,19 @@ pub(super) fn emit_pad(
         is_index: false,
     });
     program.preassign_label_to_next_insn(end_label);
-    EmittedNodeOutput::from_ephemeral(node_id, output, output_contract)
+    node.emitted(output)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_project(
     program: &mut ProgramBuilder,
-    view_name: &str,
-    node_id: dag::NodeId,
+    node: MaintenanceNode,
     input: &EphemeralDelta,
     projections: &[ast::Expr],
-    output_contract: &NodeOutputContract,
     resolver: &mut Resolver<'_>,
 ) -> Result<EmittedNodeOutput> {
-    let output = open_ephemeral_delta(
-        program,
-        &format!("{view_name}_project_delta_{node_id}"),
-        output_contract.schema.as_ref().clone(),
-        output_contract.emitted_identity,
-        output_contract.binding_rowids.clone(),
-    )?;
+    let output = node.open_emitted_delta(program, "project")?;
     emit_project_rows(program, input, projections, &output, resolver)?;
-    EmittedNodeOutput::from_ephemeral(node_id, output, output_contract)
+    node.emitted(output)
 }
 
 #[allow(clippy::too_many_arguments)]

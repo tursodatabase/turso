@@ -1,9 +1,8 @@
 use super::binding::{make_joined_table, remap_bound_expr, BindingRemap};
-use super::output::{DeltaSource, EmittedNodeOutput, NodeOutput, NodeOutputContract};
-use super::plan::OperatorStateDef;
+use super::output::{DeltaSource, EmittedNodeOutput, MaintenanceNode, NodeOutput};
 use super::stream::{
-    emit_ephemeral_delta_row, open_ephemeral_delta, scratch_table, ArrangementHandle,
-    ArrangementIdentityColumn, DeltaIdentity,
+    emit_ephemeral_delta_row, scratch_table, ArrangementHandle, ArrangementIdentityColumn,
+    DeltaIdentity,
 };
 use super::MaintenanceInput;
 use crate::ast;
@@ -489,17 +488,14 @@ fn emit_join_phase(
 ///
 /// The returned emitted output is validated against the node's planned
 /// identity and binding namespace before the dispatcher can publish it.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_inner_join(
     program: &mut ProgramBuilder,
-    view_name: &str,
-    node_id: dag::NodeId,
-    output_contract: &NodeOutputContract,
+    node: MaintenanceNode,
     contract: &JoinContract,
     input: MaintenanceInput,
     resolver: &mut Resolver<'_>,
 ) -> Result<EmittedNodeOutput> {
-    let width = output_contract.schema.len();
+    let width = node.output().schema.len();
     let natural_width = contract
         .inputs
         .iter()
@@ -510,13 +506,7 @@ pub(super) fn emit_inner_join(
         "join physical inputs must match the planned output schema"
     );
 
-    let channel = open_ephemeral_delta(
-        program,
-        &format!("{view_name}_join_delta_{node_id}"),
-        output_contract.schema.as_ref().clone(),
-        output_contract.emitted_identity,
-        output_contract.binding_rowids.clone(),
-    )?;
+    let channel = node.open_emitted_delta(program, "join")?;
 
     // [transport identity..., binding rowids..., natural join row..., weight].
     let eph_rec_start = program.alloc_registers(channel.record_width());
@@ -527,7 +517,7 @@ pub(super) fn emit_inner_join(
         emit_join_phase(
             program,
             resolver,
-            view_name,
+            node.view_name,
             contract,
             &sides,
             negate,
@@ -660,7 +650,7 @@ pub(super) fn emit_inner_join(
         )?;
     }
 
-    EmittedNodeOutput::from_ephemeral(node_id, channel, output_contract)
+    node.emitted(channel)
 }
 
 /// Emit a semi or anti join: the rows of the first input that some (semi) or
@@ -684,19 +674,16 @@ pub(super) fn emit_inner_join(
 /// delta rows, and visiting each row once means every decision reads the
 /// row's final counts. A row inserted and deleted by the same statement
 /// therefore never reaches the output.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_semi_or_anti_join(
     program: &mut ProgramBuilder,
-    view_name: &str,
-    node_id: dag::NodeId,
+    node: MaintenanceNode,
     kind: dag::JoinKind,
     contract: &JoinContract,
-    output_contract: &NodeOutputContract,
     input: MaintenanceInput,
-    operator_state: &OperatorStateDef,
     schema: &Schema,
     resolver: &mut Resolver<'_>,
 ) -> Result<EmittedNodeOutput> {
+    let view_name = node.view_name;
     let keeps_matched_rows = match kind {
         dag::JoinKind::Semi => true,
         dag::JoinKind::Anti => false,
@@ -707,13 +694,7 @@ pub(super) fn emit_semi_or_anti_join(
         }
     };
     let rows = &contract.inputs[0];
-    let output = open_ephemeral_delta(
-        program,
-        &format!("{view_name}_semi_join_delta_{node_id}"),
-        output_contract.schema.as_ref().clone(),
-        output_contract.emitted_identity,
-        output_contract.binding_rowids.clone(),
-    )?;
+    let output = node.open_emitted_delta(program, "semi_join")?;
     if output.width != rows.schema.len()
         || output.identity_width() != 1
         || !matches!(
@@ -727,7 +708,7 @@ pub(super) fn emit_semi_or_anti_join(
         ));
     }
 
-    let state_name = operator_state.match_counts_table_name()?.to_string();
+    let state_name = node.state.match_counts_table_name()?.to_string();
     let state_table = schema
         .get_btree_table(NamespaceId::ROOT, &state_name)
         .ok_or_else(|| {
@@ -1177,7 +1158,7 @@ pub(super) fn emit_semi_or_anti_join(
         description_reg: None,
     });
     program.preassign_label_to_next_insn(end_label);
-    EmittedNodeOutput::from_ephemeral(node_id, output, output_contract)
+    node.emitted(output)
 }
 
 /// Emit the subroutine that adds one change to a row's sums in the scratch
