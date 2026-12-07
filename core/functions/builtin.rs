@@ -408,6 +408,8 @@ pub(crate) fn resolve_builtin_function_name(
         "array_to_string" => Ok(Some(Func::Scalar(ScalarFunc::ArrayToString))),
         "array_overlap" | "array_overlaps" => Ok(Some(Func::Scalar(ScalarFunc::ArrayOverlap))),
         "array_contains_all" => Ok(Some(Func::Scalar(ScalarFunc::ArrayContainsAll))),
+        // Record construction (written by the binder for the row of a table)
+        "record" => Ok(Some(Func::Scalar(ScalarFunc::Record))),
         // Struct/Union functions
         "struct_pack" => Ok(Some(Func::Scalar(ScalarFunc::StructPack))),
         "struct_extract" => Ok(Some(Func::Scalar(ScalarFunc::StructExtractFunc))),
@@ -432,7 +434,10 @@ pub fn call_builtin_scalar(
 ) -> crate::Result<Value> {
     let connection = context.connection;
     match func {
-        ScalarFunc::Array | ScalarFunc::ArrayElement | ScalarFunc::ArraySetElement => {
+        ScalarFunc::Array
+        | ScalarFunc::ArrayElement
+        | ScalarFunc::ArraySetElement
+        | ScalarFunc::Record => {
             unreachable!("desugared to dedicated instructions, not Function")
         }
         ScalarFunc::Coalesce | ScalarFunc::IfNull | ScalarFunc::Iif => {

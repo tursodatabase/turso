@@ -206,6 +206,7 @@ fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], typer: &ExprTyper) -
         Func::Scalar(ScalarFunc::StringToArray) => {
             ExprType::array(ExprType::Builtin(BuiltinType::Text), 1)
         }
+        Func::Scalar(ScalarFunc::Record) => typer.record_type(args),
         Func::Agg(AggFunc::ArrayAgg) => ExprType::array(
             args.first()
                 .map_or(ExprType::Builtin(BuiltinType::Any), |arg| {
@@ -367,8 +368,10 @@ fn common_element_type(a: ExprType, b: ExprType) -> ExprType {
 fn common_scalar_type(a: ExprType, b: ExprType) -> ExprType {
     use BuiltinType::{Decimal, Integer, Numeric, Real, Text};
     match (a, b) {
-        (ExprType::Unknown | ExprType::RowValue, _)
-        | (_, ExprType::Unknown | ExprType::RowValue) => ExprType::Unknown,
+        (ExprType::Unknown | ExprType::RowValue | ExprType::Record { .. }, _)
+        | (_, ExprType::Unknown | ExprType::RowValue | ExprType::Record { .. }) => {
+            ExprType::Unknown
+        }
         (ExprType::NotKnownYet, _) | (_, ExprType::NotKnownYet) => ExprType::NotKnownYet,
         (ExprType::Untyped, ExprType::Untyped) => ExprType::Untyped,
         (
@@ -419,7 +422,10 @@ fn arithmetic_type(lhs: &ExprType, rhs: &ExprType) -> ExprType {
     let has_no_number_type = |ty: &ExprType| {
         matches!(
             ty,
-            ExprType::Array { .. } | ExprType::RowValue | ExprType::Unknown
+            ExprType::Array { .. }
+                | ExprType::RowValue
+                | ExprType::Record { .. }
+                | ExprType::Unknown
         )
     };
     if has_no_number_type(lhs) || has_no_number_type(rhs) {

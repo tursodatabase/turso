@@ -2950,9 +2950,11 @@ fn range_type(ty: &ExprType) -> RangeType {
             | BuiltinType::Any,
         ) => RangeType::Sqlite(RangeOffsets::None),
         ExprType::Custom { type_def, .. } => RangeType::Custom(declared_range_offsets(type_def)),
-        ExprType::Array { .. } | ExprType::Unknown | ExprType::NotKnownYet | ExprType::RowValue => {
-            RangeType::Custom(RangeOffsets::None)
-        }
+        ExprType::Array { .. }
+        | ExprType::Unknown
+        | ExprType::NotKnownYet
+        | ExprType::RowValue
+        | ExprType::Record { .. } => RangeType::Custom(RangeOffsets::None),
     }
 }
 

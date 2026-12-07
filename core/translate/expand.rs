@@ -1373,6 +1373,8 @@ fn add_join_group_table(
             plan: Box::new(subplan),
             columns,
             column_types,
+            // The source columns of the join keep the names.
+            renamed_columns: crate::alloc::vec![],
             parenthesized_join_columns: Some(join_columns),
             result_columns_start_reg: None,
             materialized_cursor_id: None,
@@ -2600,6 +2602,21 @@ fn expand_table_star(
     table_name: &str,
     long_names: bool,
 ) -> crate::Result<()> {
+    if !append_table_star(table_references, out_columns, table_name, long_names)? {
+        crate::bail_parse_error!("no such table: {}", table_name);
+    }
+    Ok(())
+}
+
+/// Appends the columns of `<table_name>.*` to `out_columns`, as
+/// [expand_table_star] does, and returns false when no table of the query
+/// has that name.
+pub(crate) fn append_table_star(
+    table_references: &mut TableReferences,
+    out_columns: &mut Vec<ResultColumn>,
+    table_name: &str,
+    long_names: bool,
+) -> crate::Result<bool> {
     let normalized_name = crate::util::normalize_ident(table_name);
     let tables = table_references.joined_tables();
 
@@ -2656,7 +2673,7 @@ fn expand_table_star(
         }
     }
     if matching_columns.is_empty() {
-        crate::bail_parse_error!("no such table: {}", table_name);
+        return Ok(false);
     }
 
     out_columns.reserve(matching_columns.len());
@@ -2696,7 +2713,7 @@ fn expand_table_star(
     for (table_id, column_index) in used_columns {
         table_references.mark_column_used(table_id, column_index);
     }
-    Ok(())
+    Ok(true)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

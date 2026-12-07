@@ -277,14 +277,14 @@ impl PostgreSQLTranslator {
         &self,
         parse_result: &ParseResult,
     ) -> Result<TranslateResult, ParseError> {
-        if parse_result.protobuf.nodes().is_empty() {
+        let nodes = parse_result.protobuf.nodes();
+        let Some(node) = nodes.first() else {
             return Err(ParseError::sqlstate(
                 SQLSTATE_FEATURE_NOT_SUPPORTED,
                 "No statements found".to_string(),
             ));
-        }
-
-        let node = &parse_result.protobuf.nodes()[0];
+        };
+        check_row_arguments(nodes.iter().map(|(node, ..)| node))?;
 
         // CREATE TABLE is special: serial columns generate prerequisite CREATE SEQUENCE stmts
         if let NodeRef::CreateStmt(create) = &node.0 {
@@ -4945,11 +4945,18 @@ impl PostgreSQLTranslator {
             });
         }
 
-        // Translate function arguments
+        // Translate function arguments. `t.*` is the row of table t. For a
+        // function that takes a row, the engine makes a record of its columns.
         let mut args = func_call
             .args
             .iter()
-            .map(|arg| Ok(Box::new(self.translate_expr(arg)?)))
+            .map(|arg| match table_star(arg) {
+                Some(table) if takes_row(&func_name) => Ok(Box::new(ast::Expr::Qualified(
+                    exact_name(table),
+                    exact_name("*"),
+                ))),
+                _ => Ok(Box::new(self.translate_expr(arg)?)),
+            })
             .collect::<Result<Vec<_>, ParseError>>()?;
         // FIXME(pg-catalog): This hand-codes the first entry of proargtypes of jsonb_extract_path in pg_proc, which is jsonb: PostgreSQL reads a string literal or NULL without a type there as jsonb. Function resolution in pg_proc replaces this.
         if func_name.eq_ignore_ascii_case("jsonb_extract_path") {
@@ -11097,6 +11104,159 @@ fn is_text_pattern(node: &pg_query::protobuf::Node) -> bool {
     }
 }
 
+/// Whether an argument of the function `name` can be the row of a table.
+// FIXME(pg-catalog): This hand-codes the functions of pg_proc that tursopg
+// runs with a parameter that takes a row: the proargtypes of to_json and
+// to_jsonb are (anyelement), and those of row_to_json are (record) and
+// (record, boolean). Function resolution in pg_proc replaces this list.
+fn takes_row(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "to_json" | "to_jsonb" | "row_to_json"
+    )
+}
+
+/// Fails when an argument of a function that takes a row names a function in
+/// FROM that returns one value for each row, as `g` and `g.*` do after
+/// `FROM generate_series(1, 2) g(n)`. PostgreSQL reads such a name as the
+/// value. tursopg makes a subquery of the function, and the engine reads the
+/// name of a subquery as its row, which gives `{"n":1}` where PostgreSQL
+/// gives `1`.
+///
+/// The translator does not know which item of which FROM clause a name is.
+/// It refuses a name that such a function has anywhere in the statement. A
+/// name without `.*` that is also the name of the column of the function is
+/// the column, which is the value, and is not refused.
+fn check_row_arguments<'a>(
+    nodes: impl Iterator<Item = &'a NodeRef<'a>> + Clone,
+) -> Result<(), ParseError> {
+    use pg_query::protobuf::node::Node;
+    let value_functions: Vec<ValueFunction<'_>> = nodes
+        .clone()
+        .filter_map(|node| match node {
+            NodeRef::RangeFunction(function) => value_function(function),
+            _ => None,
+        })
+        .collect();
+    if value_functions.is_empty() {
+        return Ok(());
+    }
+    for node in nodes {
+        let NodeRef::FuncCall(call) = node else {
+            continue;
+        };
+        let Some(name) = last_string(&call.funcname).filter(|name| takes_row(name)) else {
+            continue;
+        };
+        for arg in &call.args {
+            let Some(Node::ColumnRef(column)) = &arg.node else {
+                continue;
+            };
+            let named = match column.fields.as_slice() {
+                [table] => string_value(table).and_then(|table| {
+                    value_functions
+                        .iter()
+                        .find(|function| function.name == table && function.column != table)
+                }),
+                [table, star] if matches!(star.node, Some(Node::AStar(_))) => string_value(table)
+                    .and_then(|table| {
+                        value_functions
+                            .iter()
+                            .find(|function| function.name == table)
+                    }),
+                _ => None,
+            };
+            if let Some(function) = named {
+                return Err(ParseError::not_supported(format!(
+                    "the name of a function in FROM as an argument of {name}()"
+                ))
+                .with_hint(format!(
+                    "Name the column of the function: {}.{}.",
+                    function.name, function.column
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A function in FROM that returns one value for each row: the name that the
+/// query gives the function, and the name of its column.
+struct ValueFunction<'a> {
+    name: &'a str,
+    column: &'a str,
+}
+
+/// The names of the function in FROM `function` when it returns one value for
+/// each row. None for a function that returns rows of columns, and WITH
+/// ORDINALITY makes rows of two columns.
+// FIXME(pg-catalog): This hand-codes the functions that tursopg runs in FROM
+// whose prorettype in pg_proc is the type of one value: generate_series
+// (integer, bigint, numeric, timestamp or timestamptz), unnest(anyarray)
+// (anyelement), current_schema and current_database (name), and version
+// (text). The prorettype of the others is record. A lookup of prorettype in
+// pg_proc replaces this list.
+fn value_function(function: &pg_query::protobuf::RangeFunction) -> Option<ValueFunction<'_>> {
+    use pg_query::protobuf::node::Node;
+    if function.ordinality {
+        return None;
+    }
+    let [item] = function.functions.as_slice() else {
+        return None;
+    };
+    let call = match item.node.as_ref()? {
+        Node::List(list) => match list.items.first()?.node.as_ref()? {
+            Node::FuncCall(call) => call,
+            _ => return None,
+        },
+        Node::FuncCall(call) => call,
+        _ => return None,
+    };
+    let function_name = call.funcname.last().and_then(string_value)?;
+    let returns_value = match function_name {
+        "generate_series" | "current_schema" | "current_database" | "version" => true,
+        "unnest" => call.args.len() == 1,
+        _ => false,
+    };
+    if !returns_value {
+        return None;
+    }
+    let name = function
+        .alias
+        .as_ref()
+        .map_or(function_name, |alias| alias.aliasname.as_str());
+    let column = function
+        .alias
+        .as_ref()
+        .and_then(|alias| alias.colnames.first())
+        .and_then(string_value)
+        .unwrap_or(name);
+    Some(ValueFunction { name, column })
+}
+
+/// The text of a String node, or None for any other node.
+fn string_value(node: &pg_query::protobuf::Node) -> Option<&str> {
+    match &node.node {
+        Some(pg_query::protobuf::node::Node::String(string)) => Some(string.sval.as_str()),
+        _ => None,
+    }
+}
+
+/// The table `t` of a column reference `t.*`, or None for any other node.
+fn table_star(node: &pg_query::protobuf::Node) -> Option<String> {
+    use pg_query::protobuf::node::Node;
+    let Some(Node::ColumnRef(column_ref)) = &node.node else {
+        return None;
+    };
+    match column_ref.fields.as_slice() {
+        [table, star] if matches!(star.node, Some(Node::AStar(_))) => match &table.node {
+            Some(Node::String(table)) => Some(table.sval.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The numbers of arguments that the function `name` takes, when its first
 /// parameter is polymorphic: PostgreSQL takes its type from the argument.
 // FIXME(pg-catalog): This hand-codes the proargtypes of to_json and to_jsonb
@@ -11181,10 +11341,12 @@ fn function_name(names: &[pg_query::protobuf::Node]) -> Result<String, ParseErro
 }
 
 /// FIXME(pg-catalog): A call of jsonb_delete by name is refused because tursopg cannot check the types of its arguments as PostgreSQL does: a string literal and a text value both have the type text in core, and only the literal is jsonb input for PostgreSQL. Core still calls the function for the operator `-`, whose rows check the types. Argument types from pg_proc, checked when the statement is planned, replace this, and jsonb_delete leaves the list.
-/// tursopg functions that user SQL cannot call: the translator and the
-/// operators call them. PostgreSQL does not have int8_out_of_range and
-/// pg_cast.
-const FUNCTIONS_USER_SQL_CANNOT_CALL: &[&str] = &["int8_out_of_range", "pg_cast", "jsonb_delete"];
+/// tursopg functions that user SQL cannot call: the translator, the
+/// operators and the engine call them. PostgreSQL does not have
+/// int8_out_of_range, pg_cast and record. The engine writes a call of record
+/// for the row of a table that is an argument of a function.
+const FUNCTIONS_USER_SQL_CANNOT_CALL: &[&str] =
+    &["int8_out_of_range", "pg_cast", "jsonb_delete", "record"];
 
 // FIXME(pg-collation): This hand-codes the pg_collation entries that compare bytes (C, POSIX, ucs_basic) and counts default among them, where PostgreSQL's default collation is the one of the database (pg_database.datcollate, en_US.utf8 in the postgres:18 image). It matches the names without regard to case, so it accepts `COLLATE C`, which PostgreSQL folds to "c" and refuses. A lookup in a pg_collation table replaces this.
 fn is_binary_collation(collname: &[pg_query::protobuf::Node]) -> bool {
@@ -15424,7 +15586,20 @@ mod tests {
 
     #[test]
     fn fail_closed_column_references() {
+        // `t.*` is the row of t in an argument of a function that takes a row.
+        assert_translates("SELECT to_json(t.*), to_jsonb(t.*), row_to_json(t.*) FROM t");
         assert_not_supported("SELECT count(t.*) FROM t", "table.* inside an expression");
+        assert_not_supported(
+            "SELECT to_json(g) FROM generate_series(1, 2) g(n)",
+            "the name of a function in FROM as an argument of to_json()",
+        );
+        assert_not_supported(
+            "SELECT (SELECT row_to_json(g.*)) FROM generate_series(1, 2) g",
+            "the name of a function in FROM as an argument of row_to_json()",
+        );
+        assert_translates("SELECT to_json(g), to_json(h.*) FROM generate_series(1, 2) g, t h");
+        assert_translates("SELECT to_json(g.*) FROM generate_series(1, 2) WITH ORDINALITY g");
+        assert_not_supported("SELECT t.* IS NULL FROM t", "table.* inside an expression");
         assert_not_supported(
             "SELECT row_to_json(s.t.*) FROM s.t",
             "table.* inside an expression",

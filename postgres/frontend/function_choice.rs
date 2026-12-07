@@ -33,7 +33,7 @@ enum NumericRow {
 }
 
 /// FIXME(pg-catalog): This is the list of rows of pg_proc that take a numeric and that tursopg runs. A call with a numeric argument and no row here is refused, as a call with no row in pg_proc is. A lookup of the argument types in pg_proc replaces the list.
-const NUMERIC_ROWS: [(&str, NumericRow); 53] = [
+const NUMERIC_ROWS: [(&str, NumericRow); 54] = [
     ("coalesce", NumericRow::PassThrough),
     ("ifnull", NumericRow::PassThrough),
     ("nullif", NumericRow::PassThrough),
@@ -49,6 +49,8 @@ const NUMERIC_ROWS: [(&str, NumericRow); 53] = [
     ("unlikely", NumericRow::PassThrough),
     ("to_json", NumericRow::PassThrough),
     ("to_jsonb", NumericRow::PassThrough),
+    // The engine's constructor of a record, which keeps each field as it is.
+    ("record", NumericRow::PassThrough),
     ("jsonb_field", NumericRow::PassThrough),
     ("jsonb_field_text", NumericRow::PassThrough),
     ("lag", NumericRow::PassThrough),
@@ -139,6 +141,9 @@ pub(crate) fn choose_function(
     let args = args();
     if name == "~~*" {
         return crate::operators::choose_ilike(&args);
+    }
+    if name == "row_to_json" && matches!(args.len(), 1 | 2) {
+        return choose_row_to_json(&args);
     }
     if PROCS.iter().any(|row| row.name == name) {
         check_arguments_that_never_cast(&name, &args)?;
@@ -657,6 +662,43 @@ fn choose_date_trunc(args: &[OperandType]) -> Result<FunctionChoice> {
     }))
 }
 
+/// The choice of `row_to_json(record)` and `row_to_json(record, boolean)`.
+/// Arguments of any other types find no function. A NULL, a parameter and a
+/// string literal have no type of their own, so they take the type of the
+/// parameter, as in PostgreSQL.
+///
+/// FIXME(pg-catalog): This hand-codes the proargtypes of row_to_json in
+/// pg_proc, which are (record) and (record, boolean). Resolving the call by
+/// the rows replaces it.
+fn choose_row_to_json(args: &[OperandType]) -> Result<FunctionChoice> {
+    let has_no_type = |arg: &OperandType| {
+        matches!(
+            arg,
+            OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed
+        )
+    };
+    let record = &args[0];
+    let record_fits = has_no_type(record) || matches!(record, OperandType::Record);
+    let pretty_fits = args
+        .get(1)
+        .is_none_or(|pretty| has_no_type(pretty) || operand_type_name(pretty) == "boolean");
+    if !record_fits || !pretty_fits {
+        let names: Vec<String> = args.iter().map(operand_type_name).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        return Err(undefined_function("row_to_json", &names));
+    }
+    if matches!(record, OperandType::StringLiteral(_)) {
+        // PostgreSQL reads the literal as the text of a record, and it has
+        // no input for a record whose type is not declared.
+        return Err(sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "input of anonymous composite types is not implemented",
+            None,
+        ));
+    }
+    Ok(FunctionChoice::LeftToTheEngine)
+}
+
 /// The registered date, timestamp, timestamptz or interval type of an operand.
 fn registered_time_type(arg: &OperandType) -> Option<&'static str> {
     let OperandType::Registered(ty) = arg else {
@@ -931,6 +973,7 @@ const NETWORK_POLYMORPHIC_FUNCTIONS: &[&str] = &[
     "min",
     "nth_value",
     "nullif",
+    "record",
 ];
 
 /// The choice of the call of `name` when an argument is an inet or a cidr. The

@@ -1056,6 +1056,8 @@ fn check_type_accepts_collate(ty: &ExprType, schema: &Schema) -> Result<()> {
         // 1, 'a')`, applies to one of its values, and that value is checked as
         // the operand of its own COLLATE.
         ExprType::RowValue => true,
+        // A record is not text.
+        ExprType::Record { .. } => false,
     };
     if accepts {
         return Ok(());

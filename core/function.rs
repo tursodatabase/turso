@@ -126,7 +126,12 @@ pub enum ExtFunc {
         return_type: Option<crate::native_ext::ReturnType>,
         /// Whether a call also gets the type name of each argument, such as
         /// `boolean[]`, as one more text argument per argument, after them.
+        /// The type of a record argument has its fields:
+        /// `record("id" integer, "s" text)`.
         receives_argument_types: bool,
+        /// Whether an argument of a call can name the row of a table of the
+        /// query. The argument is then a record of the columns of the row.
+        takes_records: bool,
         /// FIXME(pg-catalog): HACK. Set only by
         /// `ExternalFunc::returning_argument_type`, for
         /// date_trunc. The index of the argument
@@ -195,6 +200,16 @@ impl ExtFunc {
             self,
             Self::NativeScalar {
                 receives_argument_types: true,
+                ..
+            }
+        )
+    }
+
+    pub fn takes_records(&self) -> bool {
+        matches!(
+            self,
+            Self::NativeScalar {
+                takes_records: true,
                 ..
             }
         )
@@ -1099,6 +1114,9 @@ pub enum ScalarFunc {
     ArrayToString,
     ArrayOverlap,
     ArrayContainsAll,
+    /// `record(name1, value1, name2, value2, ...)`: a record with a field for
+    /// each name. The binder writes it for the row of a table.
+    Record,
     // Struct/Union construction and access
     StructPack,
     StructExtractFunc,
@@ -1213,7 +1231,8 @@ impl Deterministic for ScalarFunc {
             | ScalarFunc::StringToArray
             | ScalarFunc::ArrayToString
             | ScalarFunc::ArrayOverlap
-            | ScalarFunc::ArrayContainsAll => true,
+            | ScalarFunc::ArrayContainsAll
+            | ScalarFunc::Record => true,
             ScalarFunc::StructPack
             | ScalarFunc::StructExtractFunc
             | ScalarFunc::UnionValueFunc
@@ -1245,6 +1264,9 @@ impl ScalarFunc {
             | Self::UnionExtractFunc
             // An integer, or a real with the 'subsec' modifier.
             | Self::UnixEpoch
+            // A record type with the fields that the call names, which the
+            // type of the call gives.
+            | Self::Record
             // A value of whatever struct or union type it is compared with or
             // stored in, such as `pos <> struct_pack(0, 0)` on a point column.
             | Self::StructPack
@@ -1446,6 +1468,7 @@ impl ScalarFunc {
             | Self::ArraySlice
             | Self::StringToArray
             | Self::ArrayToString
+            | Self::Record
             | Self::StructPack
             | Self::StructExtractFunc
             | Self::UnionValueFunc
@@ -1580,6 +1603,7 @@ impl Display for ScalarFunc {
             Self::ArrayToString => "array_to_string",
             Self::ArrayOverlap => "array_overlap",
             Self::ArrayContainsAll => "array_contains_all",
+            Self::Record => "record",
             Self::StructPack => "struct_pack",
             Self::StructExtractFunc => "struct_extract",
             Self::UnionValueFunc => "union_value",
@@ -1602,6 +1626,7 @@ impl ScalarFunc {
                 | Self::Array
                 | Self::ArrayElement
                 | Self::ArraySetElement
+                | Self::Record
                 | Self::StatInit
                 | Self::StatPush
                 | Self::StatGet
@@ -1748,7 +1773,7 @@ impl ScalarFunc {
             // struct_pack is intentionally variable-arity: field count validation
             // happens at INSERT time when the value is stored into a typed column.
             // Standalone calls produce a generic record blob.
-            Self::StructPack => &[-1],
+            Self::StructPack | Self::Record => &[-1],
             Self::StructExtractFunc => &[2], // struct_extract(col, 'field')
             Self::UnionValueFunc => &[2],    // union_value('tag', value)
             Self::UnionTagFunc => &[1],      // union_tag(col)

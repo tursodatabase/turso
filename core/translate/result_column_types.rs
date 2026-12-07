@@ -104,6 +104,7 @@ fn expression_type(ty: &ExprType, schema: &Schema) -> Option<ColumnTypeInfo> {
         | ExprType::Unknown
         | ExprType::NotKnownYet
         | ExprType::RowValue
+        | ExprType::Record { .. }
         | ExprType::Array { .. } => return None,
     };
     Some(ColumnTypeInfo {
