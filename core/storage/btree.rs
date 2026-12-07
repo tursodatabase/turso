@@ -1306,7 +1306,9 @@ impl BTreeCursor {
             CursorValidState::Valid
         };
         let usable_space = pager.usable_space();
-        let reusable_cell_payload = pager.take_cell_payload_buf().unwrap_or_default();
+        let reusable_cell_payload = pager
+            .take_cell_payload_buf()
+            .unwrap_or_else(|| crate::alloc::vec![]);
         Self {
             pager,
             root_page,
@@ -6942,7 +6944,7 @@ impl Drop for BTreeCursor {
             self.pager.recycle_record_buf(record.retire());
         }
         self.pager
-            .recycle_cell_payload_buf(std::mem::take(&mut self.reusable_cell_payload));
+            .recycle_cell_payload_buf(take_vec(&mut self.reusable_cell_payload));
         if !self
             .did_register
             .load(crate::sync::atomic::Ordering::Relaxed)
