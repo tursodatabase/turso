@@ -868,7 +868,7 @@ pub fn emit_upsert(
             &btree_table,
             connection,
         );
-        // The DO UPDATE code does not yet write the columns that a trigger
+        // TODO (temporary): The DO UPDATE code does not yet write the columns that a trigger
         // sets: it reads them from the table again after the triggers.
         if !columns_modified_by_triggers(
             &relevant_before_update_triggers,
