@@ -1139,12 +1139,7 @@ pub fn translate_create_sequence(
         data: Box::new(AddSequenceData {
             db: database_id,
             namespace: namespace.id,
-            name: normalized_name,
-            start: seq.start_value,
-            increment: seq.increment_by,
-            min_value: seq.min_value,
-            max_value: seq.max_value,
-            cycle: seq.cycle,
+            sequence: seq,
         }),
     });
 

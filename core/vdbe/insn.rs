@@ -14,7 +14,7 @@ use crate::ast::{ResolveType, SortOrder};
 use crate::function::AccumulatorFunc;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::{
-    schema::{BTreeTable, CheckConstraint, Column, ForeignKey, Index, UniqueSet},
+    schema::{BTreeTable, CheckConstraint, Column, ForeignKey, Index, Sequence, UniqueSet},
     storage::{pager::CreateBTreeFlags, wal::CheckpointMode},
     sync::{Arc, OnceLock, Weak},
     translate::{collate::CollationSeq, emitter::TransactionMode, plan::BitSet},
@@ -362,12 +362,8 @@ pub struct IntegrityCkData {
 pub struct AddSequenceData {
     pub db: usize,
     pub namespace: NamespaceId,
-    pub name: String,
-    pub start: i64,
-    pub increment: i64,
-    pub min_value: i64,
-    pub max_value: i64,
-    pub cycle: bool,
+    /// The sequence to add to the schema of `namespace`.
+    pub sequence: Sequence,
 }
 
 /// Data for SorterOpen instruction (boxed to keep Insn small).

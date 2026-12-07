@@ -14314,24 +14314,11 @@ pub fn op_add_sequence(
     let AddSequenceData {
         db,
         namespace,
-        name,
-        start,
-        increment,
-        min_value,
-        max_value,
-        cycle,
+        sequence,
     } = data.as_ref();
-    let seq = crate::schema::Sequence::new(
-        name.clone(),
-        Some(*start),
-        Some(*increment),
-        Some(*min_value),
-        Some(*max_value),
-        *cycle,
-    )?;
     let conn = connection.clone();
     conn.with_database_schema_mut(*db, |schema| {
-        schema.add_sequence(*namespace, seq);
+        schema.add_sequence(*namespace, sequence.clone());
     })?;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
