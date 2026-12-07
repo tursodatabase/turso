@@ -499,6 +499,11 @@ impl Statement {
         self.state.metrics()
     }
 
+    /// The `search_count` of [Self::metrics], without building the rest.
+    pub fn search_count(&self) -> i64 {
+        self.state.search_count()
+    }
+
     pub fn reset_metrics(&mut self) {
         self.state.reset_metrics();
     }

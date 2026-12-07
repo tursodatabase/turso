@@ -1848,6 +1848,16 @@ impl ProgramState {
         metrics
     }
 
+    /// `metrics().search_count` without building the whole metrics struct (the C
+    /// binding reads it after every step).
+    pub(crate) fn search_count(&self) -> i64 {
+        let mut n = self.metrics.search_count;
+        if let Some(OpProgramState::Step { statement, .. }) = self.active_op_state.program_ref() {
+            n = n.wrapping_add(statement.search_count());
+        }
+        n
+    }
+
     pub(crate) fn reset_metrics(&mut self) {
         self.sync_step_counts();
         self.metrics.reset();
