@@ -523,101 +523,6 @@ pub(super) fn choose_best_btree_candidate(
     Ok(has_valid_candidate)
 }
 
-/// Residual filter output adjustment (mirrors SQLite's whereLoopOutputAdjust).
-///
-/// When two indexes have the same seek cost, the one whose seek
-/// prerequisites already cover more residual WHERE constraints will
-/// produce fewer output rows (because those residual filters can be
-/// accounted for). This breaks ties correctly: a join-driven seek
-/// like fromId=e1.toId (prereqs={e1}) can claim credit for the
-/// constant residual label='requires', but a constant seek like
-/// label='requires' (prereqs={}) cannot claim credit for the
-/// join-dependent residual fromId=e1.toId.
-fn residual_selectivity(
-    rhs_constraints: &TableConstraints,
-    usable_constraint_refs: &[RangeConstraintRef],
-    rhs_table_mask: &TableMask,
-) -> Result<f64> {
-    // Tables whose constraints this loop can account for: the loop's own
-    // prerequisite tables plus the current table itself. One pass over the
-    // refs also collects which constraint positions the index seek consumes.
-    let mut allowed_mask = rhs_table_mask.try_clone()?;
-    let mut consumed: SmallVec<[usize; 8]> = SmallVec::new();
-    for ucref in usable_constraint_refs {
-        for idx in [
-            ucref.eq.as_ref().map(|e| e.constraint_pos),
-            ucref.lower_bound,
-            ucref.upper_bound,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            allowed_mask.union_with(&rhs_constraints.constraints[idx].lhs_mask)?;
-            consumed.push(idx);
-        }
-    }
-
-    // Multiply selectivities of residual constraints whose prerequisites
-    // are within the allowed mask (i.e. already satisfied by this loop).
-    // The tests of the constraint's own fields come first, because they are
-    // cheaper than the tests of the consumed positions and the masks.
-    Ok(rhs_constraints
-        .constraints
-        .iter()
-        .enumerate()
-        .filter(|(i, c)| {
-            c.usable
-                && c.outer_join_compatible
-                && matches!(
-                    c.operator,
-                    ConstraintOperator::AstNativeOperator(ast::Operator::Equals)
-                        | ConstraintOperator::AstNativeOperator(ast::Operator::Greater)
-                        | ConstraintOperator::AstNativeOperator(ast::Operator::GreaterEquals)
-                        | ConstraintOperator::AstNativeOperator(ast::Operator::Less)
-                        | ConstraintOperator::AstNativeOperator(ast::Operator::LessEquals)
-                )
-                && !consumed.contains(i)
-                && allowed_mask.contains_all_set_bits_of(&c.lhs_mask)
-        })
-        .map(|(_, c)| c.selectivity)
-        .product())
-}
-
-fn consumed_where_terms_from_constraint_refs(
-    constraints: &[Constraint],
-    constraint_refs: &[RangeConstraintRef],
-) -> Result<BitSet<usize>> {
-    let mut consumed = BitSet::default();
-    for cref in constraint_refs {
-        for constraint_idx in [
-            cref.eq.as_ref().map(|eq| eq.constraint_pos),
-            cref.lower_bound,
-            cref.upper_bound,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let where_term_idx = constraints[constraint_idx].where_clause_pos.0;
-            consumed.set(where_term_idx)?;
-        }
-    }
-    Ok(consumed)
-}
-
-fn consume_partial_index_predicate_terms(
-    consumed: &mut BitSet<usize>,
-    index: &Index,
-    rhs_table: &JoinedTable,
-    where_clause: &[WhereTerm],
-) -> Result<()> {
-    let predicate_terms = partial_index_predicate_terms(index, rhs_table, where_clause)
-        .expect("selected partial index predicate must be implied by query");
-    for term_idx in predicate_terms {
-        consumed.set(term_idx)?;
-    }
-    Ok(())
-}
-
 #[expect(clippy::too_many_arguments)]
 /// Evaluate whether an `IN (...)` predicate should replace the ordinary btree
 /// access path with repeated equality seeks.
@@ -778,14 +683,6 @@ pub(super) fn choose_best_in_seek_candidate(
     Ok(best_in_seek)
 }
 
-/// Whether a constraint of the table is an `IN` that can drive an IN seek.
-pub(super) fn has_in_seek_constraint(constraints: &TableConstraints) -> bool {
-    constraints
-        .constraints
-        .iter()
-        .any(|c| matches!(c.operator, ConstraintOperator::In { not: false, .. }))
-}
-
 #[expect(clippy::too_many_arguments)]
 fn consider_in_seek_access_method(
     rhs_table: &JoinedTable,
@@ -823,53 +720,6 @@ fn consider_in_seek_access_method(
         })
     })
     .transpose()
-}
-
-/// Add the cost of ready `WHERE` conditions.
-fn cost_with_where_work(
-    method: &AccessMethod,
-    ready_where: &[(usize, usize)],
-    input_cardinality: f64,
-    params: &CostModelParams,
-) -> Cost {
-    let used_steps: usize = ready_where
-        .iter()
-        .filter(|(term_idx, _)| method.consumed_where_terms.get(*term_idx))
-        .map(|(_, step_count)| step_count)
-        .sum();
-    let remaining_steps: usize = ready_where
-        .iter()
-        .filter(|(term_idx, _)| !method.consumed_where_terms.get(*term_idx))
-        .map(|(_, step_count)| step_count)
-        .sum();
-    let output_rows = input_cardinality * method.estimated_rows_per_outer_row;
-    let used_rows = input_cardinality.max(output_rows);
-    let work = used_rows * used_steps as f64 + output_rows * remaining_steps as f64;
-    method.cost + Cost(work * params.cpu_cost_per_where_step)
-}
-
-pub(super) fn add_where_cost(
-    method: &mut AccessMethod,
-    ready_where: &[(usize, usize)],
-    input_cardinality: f64,
-    params: &CostModelParams,
-) {
-    method.cost = cost_with_where_work(method, ready_where, input_cardinality, params);
-}
-
-fn replace_if_cheaper(
-    best_method: &mut AccessMethod,
-    best_cost: &mut Cost,
-    method: AccessMethod,
-    ready_where: &[(usize, usize)],
-    input_cardinality: f64,
-    params: &CostModelParams,
-) {
-    let cost = cost_with_where_work(&method, ready_where, input_cardinality, params);
-    if cost < *best_cost {
-        *best_method = method;
-        *best_cost = cost;
-    }
 }
 
 /// Return the best [AccessMethod] for a given join order.
@@ -1253,49 +1103,6 @@ fn find_best_access_method_for_btree<'a>(
     Ok(Some(best_access_method))
 }
 
-fn has_two_local_constraint_terms(
-    constraints: &TableConstraints,
-    where_clause: &[WhereTerm],
-) -> bool {
-    let mut first_term = None;
-    for constraint in &constraints.constraints {
-        let term = constraint.where_clause_pos.0;
-        if !constraint.lhs_mask.is_empty() || where_clause[term].consumed {
-            continue;
-        }
-        if first_term.is_some_and(|first| first != term) {
-            return true;
-        }
-        first_term = Some(term);
-    }
-    false
-}
-
-/// Whether an argument of this table function reads a table that is not joined before it.
-fn table_function_argument_reads_a_later_table(
-    table_function: &JoinedTable,
-    constraints: &[Constraint],
-    where_clause: &[WhereTerm],
-    lhs_mask: &TableMask,
-    join_order: &[JoinOrderMember],
-) -> bool {
-    let own_index = join_order
-        .iter()
-        .find(|member| member.table_id == table_function.internal_id)
-        .map(|member| member.original_idx);
-    constraints.iter().any(|constraint| {
-        let term = &where_clause[constraint.where_clause_pos.0];
-        if term.origin.table_function_table() != Some(table_function.internal_id) {
-            return false;
-        }
-        let mut read = constraint.lhs_mask.clone();
-        if let Some(own_index) = own_index {
-            read.clear(own_index);
-        }
-        !lhs_mask.contains_all_set_bits_of(&read)
-    })
-}
-
 #[expect(clippy::too_many_arguments)]
 fn find_best_access_method_for_vtab(
     table: &JoinedTable,
@@ -1387,6 +1194,199 @@ fn find_best_access_method_for_vtab(
         Err(ResultCode::ConstraintViolation) => Ok(None),
         Err(e) => Err(LimboError::from(e)),
     }
+}
+
+/// Residual filter output adjustment (mirrors SQLite's whereLoopOutputAdjust).
+///
+/// When two indexes have the same seek cost, the one whose seek
+/// prerequisites already cover more residual WHERE constraints will
+/// produce fewer output rows (because those residual filters can be
+/// accounted for). This breaks ties correctly: a join-driven seek
+/// like fromId=e1.toId (prereqs={e1}) can claim credit for the
+/// constant residual label='requires', but a constant seek like
+/// label='requires' (prereqs={}) cannot claim credit for the
+/// join-dependent residual fromId=e1.toId.
+fn residual_selectivity(
+    rhs_constraints: &TableConstraints,
+    usable_constraint_refs: &[RangeConstraintRef],
+    rhs_table_mask: &TableMask,
+) -> Result<f64> {
+    // Tables whose constraints this loop can account for: the loop's own
+    // prerequisite tables plus the current table itself. One pass over the
+    // refs also collects which constraint positions the index seek consumes.
+    let mut allowed_mask = rhs_table_mask.try_clone()?;
+    let mut consumed: SmallVec<[usize; 8]> = SmallVec::new();
+    for ucref in usable_constraint_refs {
+        for idx in [
+            ucref.eq.as_ref().map(|e| e.constraint_pos),
+            ucref.lower_bound,
+            ucref.upper_bound,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            allowed_mask.union_with(&rhs_constraints.constraints[idx].lhs_mask)?;
+            consumed.push(idx);
+        }
+    }
+
+    // Multiply selectivities of residual constraints whose prerequisites
+    // are within the allowed mask (i.e. already satisfied by this loop).
+    // The tests of the constraint's own fields come first, because they are
+    // cheaper than the tests of the consumed positions and the masks.
+    Ok(rhs_constraints
+        .constraints
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| {
+            c.usable
+                && c.outer_join_compatible
+                && matches!(
+                    c.operator,
+                    ConstraintOperator::AstNativeOperator(ast::Operator::Equals)
+                        | ConstraintOperator::AstNativeOperator(ast::Operator::Greater)
+                        | ConstraintOperator::AstNativeOperator(ast::Operator::GreaterEquals)
+                        | ConstraintOperator::AstNativeOperator(ast::Operator::Less)
+                        | ConstraintOperator::AstNativeOperator(ast::Operator::LessEquals)
+                )
+                && !consumed.contains(i)
+                && allowed_mask.contains_all_set_bits_of(&c.lhs_mask)
+        })
+        .map(|(_, c)| c.selectivity)
+        .product())
+}
+
+fn consumed_where_terms_from_constraint_refs(
+    constraints: &[Constraint],
+    constraint_refs: &[RangeConstraintRef],
+) -> Result<BitSet<usize>> {
+    let mut consumed = BitSet::default();
+    for cref in constraint_refs {
+        for constraint_idx in [
+            cref.eq.as_ref().map(|eq| eq.constraint_pos),
+            cref.lower_bound,
+            cref.upper_bound,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let where_term_idx = constraints[constraint_idx].where_clause_pos.0;
+            consumed.set(where_term_idx)?;
+        }
+    }
+    Ok(consumed)
+}
+
+fn consume_partial_index_predicate_terms(
+    consumed: &mut BitSet<usize>,
+    index: &Index,
+    rhs_table: &JoinedTable,
+    where_clause: &[WhereTerm],
+) -> Result<()> {
+    let predicate_terms = partial_index_predicate_terms(index, rhs_table, where_clause)
+        .expect("selected partial index predicate must be implied by query");
+    for term_idx in predicate_terms {
+        consumed.set(term_idx)?;
+    }
+    Ok(())
+}
+
+/// Whether a constraint of the table is an `IN` that can drive an IN seek.
+pub(super) fn has_in_seek_constraint(constraints: &TableConstraints) -> bool {
+    constraints
+        .constraints
+        .iter()
+        .any(|c| matches!(c.operator, ConstraintOperator::In { not: false, .. }))
+}
+
+/// Add the cost of ready `WHERE` conditions.
+fn cost_with_where_work(
+    method: &AccessMethod,
+    ready_where: &[(usize, usize)],
+    input_cardinality: f64,
+    params: &CostModelParams,
+) -> Cost {
+    let used_steps: usize = ready_where
+        .iter()
+        .filter(|(term_idx, _)| method.consumed_where_terms.get(*term_idx))
+        .map(|(_, step_count)| step_count)
+        .sum();
+    let remaining_steps: usize = ready_where
+        .iter()
+        .filter(|(term_idx, _)| !method.consumed_where_terms.get(*term_idx))
+        .map(|(_, step_count)| step_count)
+        .sum();
+    let output_rows = input_cardinality * method.estimated_rows_per_outer_row;
+    let used_rows = input_cardinality.max(output_rows);
+    let work = used_rows * used_steps as f64 + output_rows * remaining_steps as f64;
+    method.cost + Cost(work * params.cpu_cost_per_where_step)
+}
+
+pub(super) fn add_where_cost(
+    method: &mut AccessMethod,
+    ready_where: &[(usize, usize)],
+    input_cardinality: f64,
+    params: &CostModelParams,
+) {
+    method.cost = cost_with_where_work(method, ready_where, input_cardinality, params);
+}
+
+fn replace_if_cheaper(
+    best_method: &mut AccessMethod,
+    best_cost: &mut Cost,
+    method: AccessMethod,
+    ready_where: &[(usize, usize)],
+    input_cardinality: f64,
+    params: &CostModelParams,
+) {
+    let cost = cost_with_where_work(&method, ready_where, input_cardinality, params);
+    if cost < *best_cost {
+        *best_method = method;
+        *best_cost = cost;
+    }
+}
+
+fn has_two_local_constraint_terms(
+    constraints: &TableConstraints,
+    where_clause: &[WhereTerm],
+) -> bool {
+    let mut first_term = None;
+    for constraint in &constraints.constraints {
+        let term = constraint.where_clause_pos.0;
+        if !constraint.lhs_mask.is_empty() || where_clause[term].consumed {
+            continue;
+        }
+        if first_term.is_some_and(|first| first != term) {
+            return true;
+        }
+        first_term = Some(term);
+    }
+    false
+}
+
+/// Whether an argument of this table function reads a table that is not joined before it.
+fn table_function_argument_reads_a_later_table(
+    table_function: &JoinedTable,
+    constraints: &[Constraint],
+    where_clause: &[WhereTerm],
+    lhs_mask: &TableMask,
+    join_order: &[JoinOrderMember],
+) -> bool {
+    let own_index = join_order
+        .iter()
+        .find(|member| member.table_id == table_function.internal_id)
+        .map(|member| member.original_idx);
+    constraints.iter().any(|constraint| {
+        let term = &where_clause[constraint.where_clause_pos.0];
+        if term.origin.table_function_table() != Some(table_function.internal_id) {
+            return false;
+        }
+        let mut read = constraint.lhs_mask.clone();
+        if let Some(own_index) = own_index {
+            read.clear(own_index);
+        }
+        !lhs_mask.contains_all_set_bits_of(&read)
+    })
 }
 
 /// Return the one table read by an expression.
