@@ -4,8 +4,7 @@
 use crate::connection::Connection;
 use crate::namespace::NamespaceId;
 use crate::schema::{
-    Schema, Sequence, SequencesByNamespace, UnbuiltViewsAndIndexes, TURSO_NAMESPACES_TABLE_NAME,
-    TURSO_TYPES_TABLE_NAME,
+    Schema, Sequence, SequencesByNamespace, UnbuiltViewsAndIndexes, TURSO_TYPES_TABLE_NAME,
 };
 use crate::statement::StatementOrigin;
 use crate::sync::Arc;
@@ -255,12 +254,13 @@ pub(crate) fn load_steps(conn: &Arc<Connection>, steps_for: StepsFor) -> Vec<Box
     if reads_schema_rows {
         steps.push(Box::new(SchemaRows::new(conn.clone())));
     }
-    steps.push(Box::new(NamespaceNames::new(conn.clone())));
     if reads_schema_rows {
         steps.push(Box::new(Sequences::new(conn.clone(), preserved_sequences)));
         steps.push(Box::new(CustomTypes::new(conn.clone())));
         steps.push(Box::new(ViewsAndIndexes::new(conn.clone())));
     }
+    // The views of the schema rows wait for the names of the namespaces,
+    // which a step of the catalog reads.
     steps.extend(conn.db.dialect().catalog().load_steps());
     steps
 }
@@ -318,59 +318,6 @@ impl LoadStep for SchemaRows {
             &attached_database_id,
             self.conn.db.dialect().as_ref(),
         )
-    }
-}
-
-/// Reads the names of the namespaces from the namespaces table.
-pub(crate) struct NamespaceNames {
-    conn: Arc<Connection>,
-    queried: bool,
-    rows: Vec<(i64, String)>,
-}
-
-impl NamespaceNames {
-    pub(crate) fn new(conn: Arc<Connection>) -> Self {
-        Self {
-            conn,
-            queried: false,
-            rows: Vec::new(),
-        }
-    }
-}
-
-impl LoadStep for NamespaceNames {
-    fn next_query(&mut self, load: &mut SchemaLoad) -> Result<Option<LoadQuery>> {
-        // The names are loaded already in a schema without namespaces, and
-        // in one that the MVCC bootstrap read while the database was opened.
-        if self.queried || load.schema().namespace_names_loaded() {
-            return Ok(None);
-        }
-        self.queried = true;
-        // Under a dialect without namespaces, a table of that name is an
-        // ordinary table.
-        if load.schema().supports_namespaces()
-            && load
-                .schema()
-                .has_table(NamespaceId::ROOT, TURSO_NAMESPACES_TABLE_NAME)
-        {
-            return Ok(Some(LoadQuery::internal_helper(format!(
-                "SELECT id, name FROM {TURSO_NAMESPACES_TABLE_NAME}"
-            ))));
-        }
-        load.schema_mut()?
-            .load_namespace_names(self.conn.db.dialect().as_ref(), &[])?;
-        Ok(None)
-    }
-
-    fn row(&mut self, _load: &mut SchemaLoad, row: &Row) -> Result<()> {
-        self.rows
-            .push((row.get::<i64>(0)?, row.get::<&str>(1)?.to_string()));
-        Ok(())
-    }
-
-    fn end_of_rows(&mut self, load: &mut SchemaLoad) -> Result<()> {
-        load.schema_mut()?
-            .load_namespace_names(self.conn.db.dialect().as_ref(), &self.rows)
     }
 }
 

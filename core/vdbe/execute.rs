@@ -14340,14 +14340,24 @@ pub fn op_add_namespace(
     load_insn!(
         AddNamespace {
             db,
-            namespace,
+            namespace_reg,
             name
         },
         insn
     );
+    let id = state.registers[*namespace_reg]
+        .get_value()
+        .as_int()
+        .and_then(|id| u32::try_from(id).ok())
+        .filter(|id| *id != 0)
+        .ok_or_else(|| {
+            LimboError::InternalError(format!(
+                "AddNamespace: the catalog gave no valid id for namespace {name}"
+            ))
+        })?;
     let conn = connection.clone();
     conn.with_database_schema_mut(*db, |schema| {
-        schema.name_namespace(*namespace, name);
+        schema.name_namespace(NamespaceId::new(id), name);
     })?;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)

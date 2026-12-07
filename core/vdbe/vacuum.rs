@@ -774,7 +774,7 @@ pub(crate) fn vacuum_target_build_step(
             VacuumTargetBuildPhase::PrepareCreateTable { idx } => {
                 let entries_len = state.tables_to_create.len();
                 if idx >= entries_len {
-                    // The rows of the namespaces table are copied with the
+                    // The rows that store the namespaces are copied with the
                     // data, but the tables of a namespace are copied by the
                     // namespace's name, so the target needs the names first.
                     // Naming them any earlier would not last: switching the

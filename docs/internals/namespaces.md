@@ -19,11 +19,13 @@ The types live in `core/namespace.rs`:
 
 ## Namespace representation
 
-A database keeps its namespaces in the table `__turso_internal_namespaces(id INTEGER PRIMARY KEY, name TEXT NOT NULL)` of its root namespace, shown in the figure below with the `sqlite_schema` rows of the objects.
+The engine has no table for namespaces. The catalog of the dialect stores them: `Catalog::emit` stores the row of a new namespace and puts its id into a register, `Catalog::emit` deletes the row of a dropped one, and a load step of the catalog (`Catalog::load_steps`) reads the `(id, name)` rows and gives them to `Schema::load_namespace_names`. The catalog of SQLite stores none and refuses both commands. The Postgres frontend keeps its schemas in the table `__turso_internal_namespaces(id INTEGER PRIMARY KEY, name TEXT NOT NULL)` of the root namespace, shown in the figure below with the `sqlite_schema` rows of the objects.
 
 ![On-disk format](namespaces/ondisk.svg)
 
-A row of the namespaces table records a namespace: its id, which is the rowid, and its name. The first CREATE SCHEMA creates the table. A namespace exists while its row exists, so a schema can be empty. The Postgres frontend creates `public` when it first connects to a database, as initdb does, so `public` is usually namespace 1.
+A row of the namespaces table records a namespace: its id, which is the rowid, and its name. The open functions of the frontend create the table with a row for `public`, which is namespace 1. A namespace exists while its row exists, so a schema can be empty.
+
+Before the open functions create the table, the database stores no namespaces, and the dialect says which ones it has and with which ids (`Dialect::default_namespaces`): `public` with id 1. A database that is opened with the Postgres dialect but without those open functions stays in that state, and CREATE SCHEMA and DROP SCHEMA fail in it.
 
 The objects of a namespace share the one `sqlite_schema` with the engine's tables of the root namespace, so their names encode the namespace. An object `users` of the namespace with id 2 is stored under the name `__turso_ns2_users`. The `name` and `tbl_name` columns of its row use that name, and so does the SQL text of the row: the loader reads `CREATE TABLE __turso_ns2_users (...)` and decodes it to table `users` of namespace 2. Views, indexes, triggers and sequences are named the same way. Encoding the id rather than the name means the mangled names of two schemas can never collide, whatever the schemas are called: `app."sub.t"` and `"app.sub".t` are different tables, and `public."app.x"` is not a table of schema `app`.
 
@@ -72,9 +74,9 @@ Places that address an internal table like `sqlite_schema` name `NamespaceId::RO
 
 `CREATE SCHEMA app` and `DROP SCHEMA app` are statements of core (`translate_create_schema` and `translate_drop_schema` in `core/translate/schema/mod.rs`), accepted only when the dialect supports namespaces. They exist only in the AST: the SQLite parser has no such syntax, and a frontend runs them through `Connection::create_namespace` and `drop_namespace`, which prepare the statement without parsing it.
 
-CREATE SCHEMA picks the next id, one more than the largest id that a namespace or any object stored under a namespace has, so an id whose objects are still stored is never given out again. It inserts the namespace's row into the namespaces table, names the namespace in the schema in memory with the `AddNamespace` opcode, and bumps the schema cookie. The cookie change makes the namespace visible to every connection of the database, and the row is deleted again if the transaction rolls back.
+CREATE SCHEMA gives the command to the catalog of the dialect, which stores the namespace and puts its id into a register. The Postgres frontend picks the next id (`Schema::next_namespace_id`), one more than the largest id that a namespace or any object stored under a namespace has, so an id whose objects are still stored is never given out again, and inserts the row into its namespaces table. Core then names the namespace in the schema in memory with the `AddNamespace` opcode, which reads the id from the register, and bumps the schema cookie. The cookie change makes the namespace visible to every connection of the database, and the row is deleted again if the transaction rolls back.
 
-DROP SCHEMA deletes the row and forgets the name with the `DropNamespace` opcode. The objects stored under the id stay until they are dropped, so the caller drops them first; the id is not reused while any of them remain.
+DROP SCHEMA has the catalog delete the row and forgets the name with the `DropNamespace` opcode. The objects stored under the id stay until they are dropped, so the caller drops them first; the id is not reused while any of them remain.
 
 `Connection::create_namespace(name)` and `Connection::drop_namespace(name)` run these statements for a frontend that creates schemas from its own syntax.
 
