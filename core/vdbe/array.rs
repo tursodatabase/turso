@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 
-use super::array_value::{encode_array, ArrayValue, ArrayView, DEFAULT_LOWER_BOUND};
+use super::array_value::{
+    encode_array, encode_array_of, ArrayValue, ArrayView, DEFAULT_LOWER_BOUND,
+};
 use crate::numeric::Numeric;
 use crate::types::array_text::{parse_text_array, parse_text_array_value};
 use crate::types::Value;
@@ -137,7 +139,7 @@ pub(crate) fn exec_array_prepend(arr: &Value, elem: &Value) -> Result<Value> {
     let mut elements = Vec::with_capacity(array.elements.len() + 1);
     elements.push(elem.clone());
     elements.extend(array.elements);
-    encode_array(array.lower_bound, &elements)
+    encode_array_of(array.dimensions, array.lower_bound, &elements)
 }
 
 pub(crate) fn exec_array_cat(a: &Value, b: &Value) -> Result<Value> {
@@ -151,6 +153,7 @@ pub(crate) fn exec_array_cat(a: &Value, b: &Value) -> Result<Value> {
         return Ok(Value::Null);
     };
     if array_a.elements.is_empty() {
+        array_a.dimensions = array_b.dimensions;
         array_a.lower_bound = array_b.lower_bound;
     }
     array_a.elements.extend(array_b.elements);
@@ -165,7 +168,7 @@ pub(crate) fn exec_array_remove(arr: &Value, target: &Value) -> Result<Value> {
         return Ok(Value::Null);
     };
     let result: Vec<Value> = array.elements.into_iter().filter(|e| e != target).collect();
-    encode_array(array.lower_bound, &result)
+    encode_array_of(array.dimensions, array.lower_bound, &result)
 }
 
 pub(crate) fn exec_array_contains(arr: &Value, target: &Value) -> Value {
@@ -241,7 +244,11 @@ pub(crate) fn exec_array_slice(arr: &Value, start: &Value, end: &Value) -> Resul
     };
     let end = end.clamp(0, array.elements.len() as i64) as usize;
     let start = (start.max(0) as usize).min(end);
-    encode_array(DEFAULT_LOWER_BOUND, &array.elements[start..end])
+    encode_array_of(
+        array.dimensions,
+        DEFAULT_LOWER_BOUND,
+        &array.elements[start..end],
+    )
 }
 
 /// Split a string into an array using a delimiter.

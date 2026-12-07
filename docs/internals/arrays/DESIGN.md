@@ -29,7 +29,10 @@ An array value has:
   It can be any 32-bit integer. An array with no elements has no bounds.
 - **Dimensions.** A one-dimensional array has elements. An array of more
   dimensions is an array of arrays: each element of the outer array is an array
-  of the next dimension. Each dimension has its own lower bound.
+  of the next dimension. Each dimension has its own lower bound. An array has
+  from 1 to 6 dimensions, as in PostgreSQL, and a stored array says how many
+  it has. The type of an array does not: `integer[]` and `integer[][]` are the
+  same type, as in PostgreSQL.
 
 An array is one value. It is stored as a BLOB in a column and in a register.
 

@@ -50,6 +50,7 @@ fn parse_text_array_as(text: &str, unquoted: UnquotedElements) -> Option<ArrayVa
         return None;
     }
     Some(ArrayValue {
+        dimensions: 1,
         lower_bound,
         elements,
     })

@@ -286,6 +286,7 @@ impl Hash for ArraySortKey<'_> {
             Self::Elements(array) => {
                 1u8.hash(state);
                 array.0.elements.len().hash(state);
+                array.0.dimensions.hash(state);
                 array.0.lower_bound.hash(state);
                 for element in &array.0.elements {
                     hash_sqlite_value(element.as_value_ref(), state);
@@ -300,7 +301,7 @@ impl Hash for ArraySortKey<'_> {
 }
 
 /// Arrays compared as PostgreSQL's `array_cmp` does: element by element, then
-/// by length, then by lower bound. A NULL element is greater than any other
+/// by length, then by the number of dimensions, then by lower bound. A NULL element is greater than any other
 /// element and equal to another NULL. Other elements compare in SQLite's
 /// order.
 struct ArrayElements(ArrayValue, bool);
@@ -334,6 +335,7 @@ impl Ord for ArrayElements {
                     .map(null_last_key)
                     .cmp(other.0.elements.iter().map(null_last_key))
             })
+            .then(self.0.dimensions.cmp(&other.0.dimensions))
             .then(self.0.lower_bound.cmp(&other.0.lower_bound))
     }
 }
@@ -430,6 +432,7 @@ mod tests {
 
     fn array_with_bound(lower_bound: i32, elements: &[i64]) -> Value {
         ArrayValue {
+            dimensions: 1,
             lower_bound,
             elements: elements.iter().map(|element| int(*element)).collect(),
         }
