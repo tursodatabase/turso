@@ -2993,6 +2993,13 @@ fn find_table_access_plan(
         cost_limit,
         allow_automatic_index: resolver.automatic_index,
         resolver,
+        schema,
+        analyze_stats: &schema.analyze_stats,
+        available_indexes,
+        table_references,
+        subqueries,
+        where_clause,
+        params,
     };
 
     let Some(best_join_order_result) = compute_best_join_order_with_context(
@@ -3002,14 +3009,7 @@ fn find_table_access_plan(
         &constraints_per_table,
         &base_table_rows,
         &mut access_methods_arena,
-        where_clause,
-        subqueries,
         &index_method_candidates,
-        params,
-        &schema.analyze_stats,
-        available_indexes,
-        table_references,
-        schema,
     )?
     else {
         return Ok(None);
@@ -3219,24 +3219,24 @@ fn plan_unmatched_right_rows(
             &constraints_for_unmatched_rows,
             &left_tables,
             &join_prefix,
-            JoinPlanningContext {
+            &JoinPlanningContext {
                 maybe_order_target: None,
                 cost_limit: None,
                 // In SQLite, `WHERE_RIGHT_JOIN` mode disables automatic indexes.
                 allow_automatic_index: false,
                 resolver,
+                schema,
+                analyze_stats: &schema.analyze_stats,
+                available_indexes,
+                table_references: &tables_for_unmatched_rows,
+                subqueries,
+                where_clause: &where_clause_for_unmatched_rows,
+                params,
             },
-            &where_clause_for_unmatched_rows,
             // The result subroutine evaluates all WHERE terms after matching.
             &[],
-            available_indexes,
-            &tables_for_unmatched_rows,
-            subqueries,
-            schema,
-            &schema.analyze_stats,
             1.0,
             TableRows::new(base_row_count, params),
-            params,
             // This read is planned once, so there is no work to share.
             None,
         )?

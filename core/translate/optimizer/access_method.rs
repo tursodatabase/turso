@@ -879,19 +879,22 @@ pub fn find_best_access_method_for_join_order<'a>(
     rhs_constraints: &TableConstraints,
     lhs_mask: &TableMask,
     join_order: &[JoinOrderMember],
-    planning_context: JoinPlanningContext<'_>,
-    where_clause: &'a [WhereTerm],
+    planning_context: &JoinPlanningContext<'a>,
     ready_where: &[(usize, usize)],
-    available_indexes: &AvailableIndexes,
-    table_references: &TableReferences,
-    subqueries: &[NonFromClauseSubquery],
-    schema: &Schema,
-    analyze_stats: &AnalyzeStats,
     input_cardinality: f64,
     table_rows: TableRows,
-    params: &CostModelParams,
     multi_index_work: Option<&MultiIndexTableWork<'a>>,
 ) -> Result<Option<AccessMethod>> {
+    let JoinPlanningContext {
+        where_clause,
+        available_indexes,
+        table_references,
+        subqueries,
+        schema,
+        analyze_stats,
+        params,
+        ..
+    } = *planning_context;
     let base_row_count = table_rows.rows;
     match &rhs_table.table {
         Table::BTree(_) => find_best_access_method_for_btree(
@@ -1955,7 +1958,7 @@ fn find_best_access_method_for_subquery(
     subquery: &FromClauseSubquery,
     rhs_constraints: &TableConstraints,
     join_order: &[JoinOrderMember],
-    planning_context: JoinPlanningContext<'_>,
+    planning_context: &JoinPlanningContext<'_>,
     ready_where: &[(usize, usize)],
     input_cardinality: f64,
     base_row_count: RowCountEstimate,
