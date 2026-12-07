@@ -1761,6 +1761,11 @@ pub struct Pager {
     /// Note that schema cookie is 32-bits, but we use 64-bit field so we can
     /// represent case where value is not set.
     schema_cookie: AtomicU64,
+    /// The schema cookie as this pager last read it from page 1 (which also refreshed
+    /// `reserved_space`); cleared with `schema_cookie`. Only this value lets
+    /// `get_schema_cookie` skip the header read: `schema_cookie` itself is also seeded
+    /// from elsewhere (reparse, header writes) without that refresh.
+    header_cookie: AtomicU64,
     free_page_state: RwLock<FreePageState>,
     /// State machine for async cache spilling.
     spill_state: RwLock<SpillState>,
@@ -2071,6 +2076,7 @@ impl Pager {
             allocate_page1_state,
             reserved_space: AtomicU16::new(RESERVED_SPACE_NOT_SET),
             schema_cookie: AtomicU64::new(Self::SCHEMA_COOKIE_NOT_SET),
+            header_cookie: AtomicU64::new(Self::SCHEMA_COOKIE_NOT_SET),
             free_page_state: RwLock::new(FreePageState::Start),
             spill_state: RwLock::new(SpillState::Idle),
             cacheflush_state: RwLock::new(CacheFlushState::default()),
@@ -3401,15 +3407,29 @@ impl Pager {
     pub fn set_schema_cookie(&self, cookie: Option<u32>) {
         let value = cookie.map_or(Self::SCHEMA_COOKIE_NOT_SET, |v| v as u64);
         self.schema_cookie.store(value, Ordering::SeqCst);
+        self.header_cookie
+            .store(Self::SCHEMA_COOKIE_NOT_SET, Ordering::SeqCst);
     }
 
     pub fn get_schema_cookie(&self) -> IOResultOr<u32> {
-        self.with_header(|header| {
+        // The cache is cleared whenever the header may have changed under us (a new read
+        // snapshot that sees other writers, rollback, vacuum, SetCookie), so within a
+        // transaction every statement after the first needn't read page 1 again.
+        let known = self.header_cookie.load(Ordering::SeqCst);
+        if known != Self::SCHEMA_COOKIE_NOT_SET {
+            return Ok(IOResult::Done(known as u32));
+        }
+        let res = self.with_header(|header| {
             if self.db_initialized() {
                 self.set_reserved_space(header.reserved_space);
             }
             header.schema_cookie.get()
-        })
+        })?;
+        if let IOResult::Done(cookie) = res {
+            self.set_schema_cookie(Some(cookie));
+            self.header_cookie.store(cookie as u64, Ordering::SeqCst);
+        }
+        Ok(res)
     }
 
     /// This connection's frozen WAL position `(checkpoint_seq, max_frame)` — the read mark for a
