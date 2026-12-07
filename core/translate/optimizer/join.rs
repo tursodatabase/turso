@@ -32,7 +32,7 @@ use crate::{
             cost::{
                 estimate_rows_per_seek, index_access_is_unique_point_lookup,
                 rows_per_leaf_page_for_index, where_expr_steps, AnalyzeCtx, Cost, IndexInfo,
-                RowCountEstimate,
+                RowCountEstimate, TableRows,
             },
             order::plan_satisfies_order_target,
         },
@@ -540,6 +540,9 @@ struct JoinSearch<'a, 'p, 'w> {
     /// The constraints of each table, in the order of `joined_tables`.
     constraints: &'a [TableConstraints],
     base_table_rows: &'a [RowCountEstimate],
+    /// The costs of each table that depend only on its row count, in the
+    /// order of `base_table_rows`.
+    table_rows: &'a [TableRows],
     where_clause: &'w [WhereTerm],
     multi_index_work: &'a [MultiIndexTableWork<'w>],
     where_terms: &'a WhereTermsInfo,
@@ -594,6 +597,7 @@ fn join_lhs_and_rhs(
         planning_context,
         constraints: all_constraints,
         base_table_rows,
+        table_rows,
         where_clause,
         multi_index_work,
         where_terms,
@@ -617,10 +621,11 @@ fn join_lhs_and_rhs(
     let rhs_table_number = join_order.last().unwrap().original_idx;
     let rhs_table_reference = &joined_tables[rhs_table_number];
     let rhs_constraints = &all_constraints[rhs_table_number];
-    let rhs_base_rows = base_table_rows
+    let rhs_table_rows = table_rows
         .get(rhs_table_number)
         .copied()
-        .unwrap_or_else(|| RowCountEstimate::hardcoded_fallback(params));
+        .unwrap_or_else(|| TableRows::new(RowCountEstimate::hardcoded_fallback(params), params));
+    let rhs_base_rows = rhs_table_rows.rows;
     turso_debug_assert!(lhs.map_or(lhs_mask.is_empty(), |lhs| {
         lhs.data.len() == lhs_mask.count()
             && lhs.table_numbers().all(|table_no| lhs_mask.get(table_no))
@@ -644,7 +649,7 @@ fn join_lhs_and_rhs(
         schema,
         analyze_stats,
         input_cardinality,
-        rhs_base_rows,
+        rhs_table_rows,
         params,
         Some(&multi_index_work[rhs_table_number]),
     )?
@@ -1475,12 +1480,17 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
         planning_context.resolver,
         num_tables,
     )?;
+    let table_rows: Vec<TableRows> = base_table_rows
+        .iter()
+        .map(|rows| TableRows::new(*rows, params))
+        .collect();
     let search = JoinSearch {
         joined_tables,
         initial_input_cardinality,
         planning_context,
         constraints,
         base_table_rows,
+        table_rows: &table_rows,
         where_clause,
         multi_index_work: &multi_index_work,
         where_terms: &where_terms,

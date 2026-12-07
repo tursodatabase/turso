@@ -470,6 +470,11 @@ pub fn translate_insert(
         btree_table.rowid_alias_conflict_clause,
         on_conflict.is_some(),
     );
+    // Each constraint to check, one for each index and one for a rowid that
+    // the statement gives, adds about ten instructions: its key, its record,
+    // its insert and its checks. Make room for them at once, so that the
+    // instructions are not copied at each doubling of the Vec.
+    program.reserve_insns(10 * constraints.constraints_to_check.len());
     // Like SQLite, code only an upsert arm that some constraint check can jump
     // to, and bind the names of a DO UPDATE arm only then (insert.c
     // sqlite3GenerateConstraintChecks calls upsert.c sqlite3UpsertDoUpdate

@@ -1541,6 +1541,11 @@ impl Name {
         &self.value
     }
 
+    /// Return the string value of the name, without a copy.
+    pub fn into_string(self) -> String {
+        self.value
+    }
+
     /// Convert value to the string literal (e.g. single-quoted string with escaped single quotes)
     pub fn as_literal(&self) -> String {
         format!("'{}'", self.value.replace("'", "''"))

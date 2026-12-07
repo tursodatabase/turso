@@ -141,6 +141,12 @@ pub fn parse_from(
     let from_owned = unwrap_leading_from_groups(from_owned);
     let select_owned = from_owned.select;
     let joins_owned = from_owned.joins;
+    // Each item of the FROM clause adds one or more joined tables. Reserve
+    // them all at the start, because each growth of the list moves all the
+    // joined tables that it holds.
+    table_references
+        .joined_tables_mut()
+        .reserve(1 + joins_owned.len());
     let from_item_start = table_references.joined_tables().len();
     let has_right_or_full_join = any_right_or_full_join(&joins_owned);
     parse_from_clause_table(
@@ -2476,7 +2482,11 @@ pub(super) fn expand_star(
     resolver: &Resolver<'_>,
 ) -> crate::Result<()> {
     let tables = table_references.joined_tables();
-    let mut used_columns = Vec::new();
+    // Each column of each table adds at most one result column, and almost
+    // always one read. Reserve the space once, not once per doubling.
+    let column_count = tables.iter().map(|table| table.columns().len()).sum();
+    out_columns.reserve(column_count);
+    let mut used_columns = Vec::with_capacity(column_count);
     for (table_index, table) in tables.iter().enumerate() {
         // Semi/anti-join tables are internal (from EXISTS/NOT EXISTS unnesting)
         // and should not contribute columns to SELECT *.
@@ -2649,7 +2659,8 @@ fn expand_table_star(
         crate::bail_parse_error!("no such table: {}", table_name);
     }
 
-    let mut used_columns = Vec::new();
+    out_columns.reserve(matching_columns.len());
+    let mut used_columns = Vec::with_capacity(matching_columns.len());
     for (table_index, mut column_index) in matching_columns {
         let table = &tables[table_index];
         // SQLite cannot add a nameless column to a qualified star result.

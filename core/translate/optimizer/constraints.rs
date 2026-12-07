@@ -882,19 +882,23 @@ pub fn table_constraints_from_where_clause(
             {
                 continue;
             }
-            // Resolve the comparison affinity once per term per SQLite's
-            // `comparisonAffinity` (see `Constraint::comparison_affinity`)
-            // and propagate it to every constraint derived from this term.
-            let cmp_aff = operator
-                .as_ast_operator()
-                .filter(|op| op.is_comparison())
-                .map(|_| {
-                    comparison_affinity(
-                        lhs,
-                        rhs,
-                        &ExprContext::new(Some(table_references), resolver),
-                    )
-                });
+            // The comparison affinity of the term, per SQLite's
+            // `comparisonAffinity` (see `Constraint::comparison_affinity`).
+            // Each constraint derived from this term gets it. It is found
+            // only for a constraint, because most terms constrain no column
+            // of this table.
+            let cmp_aff = || {
+                operator
+                    .as_ast_operator()
+                    .filter(|op| op.is_comparison())
+                    .map(|_| {
+                        comparison_affinity(
+                            lhs,
+                            rhs,
+                            &ExprContext::new(Some(table_references), resolver),
+                        )
+                    })
+            };
             let cmp_collation = match operator.as_ast_operator() {
                 Some(op) if op.is_comparison() => {
                     Some(decide_once(&mut term_collations[i], || {
@@ -908,7 +912,6 @@ pub fn table_constraints_from_where_clause(
                 _ => None,
             };
             let is_op = matches!(operator.as_ast_operator(), Some(ast::Operator::Is));
-            let outer_join_compatible = can_use_before_null_extension(is_op);
             // See [Constraint::null_matching]. The constraining value sits
             // on the opposite side of the constrained column.
             let null_matching =
@@ -998,9 +1001,9 @@ pub fn table_constraints_from_where_clause(
                     lhs_mask,
                     selectivity,
                     usable: true,
-                    outer_join_compatible,
+                    outer_join_compatible: can_use_before_null_extension(is_op),
                     is_rowid,
-                    comparison_affinity: cmp_aff,
+                    comparison_affinity: cmp_aff(),
                     null_matching: null_matching(constraining),
                     collation: cmp_collation.clone(),
                     constraining_expr_changes_within_statement: changes_within_statement(
@@ -1037,12 +1040,6 @@ pub fn table_constraints_from_where_clause(
                 .unwrap_or(params.rows_per_table_fallback as u64)
                 as f64;
             let selectivity = estimate_in_selectivity(estimated_values, row_count, *not);
-            // SQLite's `comparisonAffinity` for IN-list (`x IN (lit, ...)`)
-            // is the LHS column's affinity; the RHS literals are not folded.
-            let cmp_aff = Some(get_expr_affinity(
-                lhs,
-                &ExprContext::new(Some(table_references), resolver),
-            ));
             let cmp_collation = Some(decide_once(&mut term_collations[i], || {
                 in_list_collation(
                     lhs,
@@ -1054,6 +1051,12 @@ pub fn table_constraints_from_where_clause(
             if let Some((table_col_pos, is_rowid)) =
                 in_operand_column(lhs, table_reference.internal_id, rowid_alias_column)
             {
+                // SQLite's `comparisonAffinity` for IN-list (`x IN (lit, ...)`)
+                // is the LHS column's affinity; the RHS literals are not folded.
+                let cmp_aff = Some(get_expr_affinity(
+                    lhs,
+                    &ExprContext::new(Some(table_references), resolver),
+                ));
                 cs.constraints.push(Constraint {
                     where_clause_pos: (i, BinaryExprSide::Rhs),
                     operator: ConstraintOperator::In {
