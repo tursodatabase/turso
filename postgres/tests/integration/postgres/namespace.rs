@@ -280,16 +280,35 @@ fn pragma_table_info_finds_a_view_of_a_namespace_through_the_search_path(db: Tem
     );
 }
 
-/// Opens `path` with the PostgreSQL dialect and without MVCC, which tursopg
-/// always turns on but which refuses materialized views.
+/// Opens `path` with the open function of the frontend, which creates the
+/// catalog tables, but without MVCC. tursopg always turns MVCC on, and
+/// MVCC refuses materialized views.
 fn open_without_mvcc(path: &Path) -> Arc<Connection> {
-    let db = turso_core::Database::open(
-        Arc::new(turso_core::PlatformIO::new().unwrap()),
-        path.to_str().unwrap(),
-        turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
-            .db_opts(turso_core::DatabaseOpts::new().with_views(true)),
-    )
-    .unwrap();
+    let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+    let path = path.to_str().unwrap();
+    let file = io
+        .open_file(path, turso_core::OpenFlags::default(), true)
+        .unwrap();
+    let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+        .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
+            file,
+        )))
+        .db_opts(turso_core::DatabaseOpts::new().with_views(true));
+    let mut state = turso_pg::OpenDatabaseState::default();
+    let db = loop {
+        match turso_pg::open_database_async(
+            &mut state,
+            io.clone(),
+            path,
+            &options,
+            turso_core::ConnectOpts::new(SessionRole::Superuser),
+        )
+        .unwrap()
+        {
+            turso_core::IOResult::Done(db) => break db,
+            turso_core::IOResult::IO(completions) => completions.wait(io.as_ref()).unwrap(),
+        }
+    };
     db.connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
         .unwrap()
 }
@@ -308,15 +327,22 @@ fn open_through_the_engine(path: &Path, mvcc: bool) -> Arc<Connection> {
         .unwrap()
 }
 
-fn has_namespaces_table(conn: &Arc<Connection>) -> bool {
-    query_i64(
-        conn,
-        "SELECT count(*) FROM sqlite_schema WHERE name = '__turso_internal_namespaces'",
-    ) == 1
+/// The number of rows of the namespaces table of the frontend.
+fn stored_namespaces(conn: &Arc<Connection>) -> i64 {
+    let rows = conn
+        .prepare_engine_schema_statement("SELECT count(*) FROM __turso_internal_namespaces")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    rows[0][0].as_int().unwrap()
 }
 
+/// A program that embeds the engine with the PostgreSQL dialect, without
+/// the open functions of the frontend, gets no namespaces table. The
+/// database has the default namespace `public`, and no schema can be
+/// created or dropped.
 #[test]
-fn a_new_database_has_public_without_storing_it() {
+fn a_database_without_the_namespaces_table_has_only_public() {
     for mvcc in [false, true] {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("main.db");
@@ -325,7 +351,8 @@ fn a_new_database_has_public_without_storing_it() {
         assert_eq!(conn.qualifier("public"), public, "mvcc={mvcc}");
         conn.execute("CREATE TABLE public.t(x INTEGER); INSERT INTO public.t VALUES(7)")
             .unwrap();
-        assert!(!has_namespaces_table(&conn), "mvcc={mvcc}");
+        assert!(conn.create_namespace("app").is_err(), "mvcc={mvcc}");
+        assert!(conn.drop_namespace("public").is_err(), "mvcc={mvcc}");
         drop(conn);
 
         let conn = open_through_the_engine(&path, mvcc);
@@ -334,53 +361,51 @@ fn a_new_database_has_public_without_storing_it() {
     }
 }
 
-#[test]
-fn dropping_public_in_a_new_database_stores_that_it_is_gone() {
-    for mvcc in [false, true] {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("main.db");
-        let conn = open_through_the_engine(&path, mvcc);
-        conn.drop_namespace("public").unwrap();
-        assert_eq!(conn.qualifier("public"), None, "mvcc={mvcc}");
-        drop(conn);
+/// The open functions of the frontend create the namespaces table with a
+/// row for `public`, and a new schema gets a row.
+#[turso_macros::test(mvcc)]
+fn a_new_database_stores_public_and_each_new_schema(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    assert_eq!(
+        conn.qualifier("public"),
+        Some(Qualifier::in_main("public", NamespaceId::new(1)))
+    );
+    assert_eq!(stored_namespaces(&conn), 1);
+    conn.create_namespace("app").unwrap();
+    assert_eq!(stored_namespaces(&conn), 2);
 
-        let conn = open_through_the_engine(&path, mvcc);
-        assert_eq!(conn.qualifier("public"), None, "mvcc={mvcc}");
-        assert!(has_namespaces_table(&conn), "mvcc={mvcc}");
-        assert_eq!(
-            query_i64(&conn, "SELECT count(*) FROM __turso_internal_namespaces"),
-            0,
-            "mvcc={mvcc}"
-        );
-    }
+    let path = db.path.clone();
+    drop(conn);
+    drop(db);
+    let db = reopen(&path);
+    let conn = db.connect_limbo();
+    assert_eq!(
+        conn.qualifier("public"),
+        Some(Qualifier::in_main("public", NamespaceId::new(1)))
+    );
+    assert_eq!(
+        conn.qualifier("app"),
+        Some(Qualifier::in_main("app", NamespaceId::new(2)))
+    );
+    assert_eq!(stored_namespaces(&conn), 2);
 }
 
-#[test]
-fn the_first_schema_of_a_new_database_stores_public_with_it() {
-    for mvcc in [false, true] {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("main.db");
-        let conn = open_through_the_engine(&path, mvcc);
-        conn.create_namespace("app").unwrap();
-        drop(conn);
+/// `public` is a stored row, so a database that dropped it does not get it
+/// back when it is opened again.
+#[turso_macros::test(mvcc)]
+fn a_dropped_public_stays_dropped_after_reopening(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.drop_namespace("public").unwrap();
+    assert_eq!(conn.qualifier("public"), None);
+    assert_eq!(stored_namespaces(&conn), 0);
 
-        let conn = open_through_the_engine(&path, mvcc);
-        assert_eq!(
-            conn.qualifier("public"),
-            Some(Qualifier::in_main("public", NamespaceId::new(1))),
-            "mvcc={mvcc}"
-        );
-        assert_eq!(
-            conn.qualifier("app"),
-            Some(Qualifier::in_main("app", NamespaceId::new(2))),
-            "mvcc={mvcc}"
-        );
-        assert_eq!(
-            query_i64(&conn, "SELECT count(*) FROM __turso_internal_namespaces"),
-            2,
-            "mvcc={mvcc}"
-        );
-    }
+    let path = db.path.clone();
+    drop(conn);
+    drop(db);
+    let db = reopen(&path);
+    let conn = db.connect_limbo();
+    assert_eq!(conn.qualifier("public"), None);
+    assert_eq!(stored_namespaces(&conn), 0);
 }
 
 #[test]
@@ -577,4 +602,35 @@ fn a_namespace_is_created_and_dropped_after_another_connection_changes_the_schem
     other.execute("CREATE TABLE public.y(a INTEGER)").unwrap();
     conn.drop_namespace("shop").unwrap();
     assert_eq!(other.qualifier("shop"), None);
+}
+
+/// A read-only open creates no table. In a database without the namespaces
+/// table, CREATE SCHEMA and DROP SCHEMA fail as statements that write in a
+/// read-only database, and not as a corrupt database.
+#[test]
+fn a_read_only_database_without_the_namespaces_table_refuses_schema_statements() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.inner()
+        .prepare_engine_schema_statement("DROP TABLE __turso_internal_namespaces")
+        .unwrap()
+        .run_ignore_rows()
+        .unwrap();
+    conn.close().unwrap();
+    drop(conn);
+    let TempDatabase { path, io, db } = db;
+    drop(db);
+    let db = turso_pg::open_database_with_io(
+        io,
+        path.to_str().unwrap(),
+        turso_core::OpenFlags::default() | turso_core::OpenFlags::ReadOnly,
+        turso_core::DatabaseOpts::new().with_encryption(true),
+    )
+    .unwrap();
+    let conn = turso_pg::PgConnection::connect(&db).unwrap();
+
+    for sql in ["CREATE SCHEMA app", "DROP SCHEMA public"] {
+        let error = conn.execute(sql).unwrap_err();
+        assert_eq!(error.sqlstate, "25006", "{sql}: {error}");
+    }
 }

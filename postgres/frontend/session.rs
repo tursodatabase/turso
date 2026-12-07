@@ -3246,13 +3246,32 @@ mod tests {
 
     #[test]
     fn a_materialized_view_of_a_schema_is_maintained_and_dropped_with_the_schema() {
-        let db = Database::open(
-            Arc::new(MemoryIO::new()),
-            ":memory:",
-            OpenOptions::new(Arc::new(PostgresDialect))
-                .db_opts(DatabaseOpts::new().with_views(true)),
-        )
-        .unwrap();
+        // Materialized views do not work under MVCC, which
+        // `open_database_with_io` turns on.
+        let io: Arc<dyn turso_core::IO> = Arc::new(MemoryIO::new());
+        let file = io
+            .open_file(":memory:", turso_core::OpenFlags::default(), true)
+            .unwrap();
+        let options = OpenOptions::new(Arc::new(PostgresDialect))
+            .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
+                file,
+            )))
+            .db_opts(DatabaseOpts::new().with_views(true));
+        let mut state = crate::OpenDatabaseState::default();
+        let db = loop {
+            match crate::open_database_async(
+                &mut state,
+                io.clone(),
+                ":memory:",
+                &options,
+                turso_core::ConnectOpts::new(SessionRole::Superuser),
+            )
+            .unwrap()
+            {
+                turso_core::IOResult::Done(db) => break db,
+                turso_core::IOResult::IO(completions) => completions.wait(io.as_ref()).unwrap(),
+            }
+        };
         let conn = PgConnection::connect(&db).unwrap();
         conn.execute(
             "CREATE SCHEMA app; \
@@ -3285,11 +3304,11 @@ mod tests {
 
     #[test]
     fn a_view_of_a_schema_reads_catalog_tables_with_aliases_and_using() {
-        let db = Database::open(
+        let db = open_database_with_io(
             Arc::new(MemoryIO::new()),
             ":memory:",
-            OpenOptions::new(Arc::new(PostgresDialect))
-                .db_opts(DatabaseOpts::new().with_views(true)),
+            turso_core::OpenFlags::default(),
+            DatabaseOpts::new().with_views(true),
         )
         .unwrap();
         let conn = PgConnection::connect(&db).unwrap();
@@ -3365,10 +3384,11 @@ mod tests {
     #[test]
     fn create_schema_on_an_in_memory_database_stores_the_schema_in_it() {
         for path in [":memory:", ":memory:named", "file::memory:"] {
-            let db = Database::open(
+            let db = open_database_with_io(
                 Arc::new(MemoryIO::new()),
                 path,
-                OpenOptions::new(Arc::new(PostgresDialect)),
+                turso_core::OpenFlags::default(),
+                DatabaseOpts::new(),
             )
             .unwrap();
             let conn = PgConnection::connect(&db).unwrap();

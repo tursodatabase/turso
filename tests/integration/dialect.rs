@@ -1957,17 +1957,25 @@ impl turso_core::Catalog for NotesCommands {
                     .unwrap()
                     .push(format!("drop type {}", ty.name));
             }
+            // The catalog of SQLite stores no namespaces, so this catalog
+            // gives the namespace its id and stores nothing.
             turso_core::CatalogCmd::CreateSchema(schema) => {
                 self.commands
                     .lock()
                     .unwrap()
                     .push(format!("create schema {}", schema.name));
+                program.emit_insn(turso_core::vdbe::insn::Insn::Integer {
+                    dest: schema.id_reg,
+                    value: 1,
+                });
+                return Ok(());
             }
             turso_core::CatalogCmd::DropSchema(schema) => {
                 self.commands
                     .lock()
                     .unwrap()
                     .push(format!("drop schema {}", schema.name));
+                return Ok(());
             }
             _ => {}
         }
