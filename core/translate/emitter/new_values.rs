@@ -152,7 +152,7 @@ pub(crate) fn element_assignment_cast(
     column: &Column,
     resolver: &Resolver,
 ) -> Result<Option<ast::Expr>> {
-    cast_on_assignment(value, &|| CastSource::Untyped, column, resolver)
+    cast_on_assignment(value, &|| CastSource::Untyped, column, 0, resolver)
 }
 
 /// `value` converted to the type of `column` as the dialect does a cast on
@@ -167,7 +167,7 @@ pub(crate) fn assignment_cast(
     if column.is_array() {
         return Ok(None);
     }
-    cast_on_assignment(value, source, column, resolver)
+    cast_on_assignment(value, source, column, column.array_dimensions(), resolver)
 }
 
 #[turso_macros::funnel(id = "input-conversion")]
@@ -175,6 +175,7 @@ fn cast_on_assignment(
     value: &ast::Expr,
     source: &dyn Fn() -> CastSource,
     column: &Column,
+    array_dimensions: u32,
     resolver: &Resolver,
 ) -> Result<Option<ast::Expr>> {
     if column.ty_str.is_empty() {
@@ -182,7 +183,7 @@ fn cast_on_assignment(
     }
     let target = crate::translate::expr::expr_type::type_ref_of_name(
         &column.ty_str,
-        0,
+        array_dimensions,
         crate::translate::expr::expr_type::column_modifiers(column),
         resolver.schema(),
     );
