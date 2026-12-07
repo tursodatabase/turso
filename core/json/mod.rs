@@ -869,6 +869,7 @@ pub fn json_type(
             Ok(Value::Null)
         }
     } else {
+        convert_dbtype_to_jsonb(value, Conv::Strict)?;
         Ok(Value::Null)
     }
 }
@@ -2297,5 +2298,23 @@ mod tests {
         assert!(is_jsonb_blob(invalid_utf8_key));
         let jsonb = Jsonb::from_raw_data(invalid_utf8_key).unwrap();
         assert_eq!(jsonb.to_string().unwrap(), "{\"aaaaaa\u{FFFD}\":null}");
+    }
+
+    #[test]
+    fn test_json_type_malformed_json_with_null_path() {
+        let json_cache = JsonCacheCell::new();
+        let err = json_type(Value::build_text("abc"), Some(Value::Null), &json_cache).unwrap_err();
+        assert!(
+            err.to_string().contains("malformed JSON"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            json_type(Value::build_text("{}"), Some(Value::Null), &json_cache).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            json_type(Value::Null, Some(Value::build_text("abc")), &json_cache).unwrap(),
+            Value::Null
+        );
     }
 }
