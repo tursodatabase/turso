@@ -1189,7 +1189,7 @@ impl Page {
     /// Returns false if the wal_tag is TAG_UNSET (page was modified since last WAL write).
     pub fn has_wal_tag(&self) -> bool {
         let tag = self.get().wal_tag.load(Ordering::Acquire);
-        let result = tag != TAG_UNSET && tag != TAG_WRITE_PENDING;
+        let result = Self::wal_tag_holds_frame(tag);
         tracing::debug!(
             "has_wal_tag(page={}) = {} (tag={:x})",
             self.get().id(),
@@ -1197,6 +1197,48 @@ impl Page {
             tag
         );
         result
+    }
+
+    /// Returns true if a rollback must remove the page from the page cache: the
+    /// page is dirty, locked, not loaded or pinned, or it has a WAL tag of a
+    /// frame after `committed_max_frame`. This is the check of
+    /// `PageCache::discard_uncommitted_pages`, which runs it for each cached
+    /// page, so it reads each field once and does not log.
+    #[inline]
+    pub fn must_discard_on_rollback(&self, committed_max_frame: u64) -> bool {
+        let inner = self.get();
+        let flags = inner.flags.load(Ordering::Acquire);
+        if flags & (PAGE_DIRTY | PAGE_LOCKED) != 0 || flags & PAGE_LOADED == 0 {
+            return true;
+        }
+        if inner.pin_count.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        let tag = inner.wal_tag.load(Ordering::Acquire);
+        Self::wal_tag_holds_frame(tag) && unpack_tag_pair(tag).0 > committed_max_frame
+    }
+
+    /// Returns true if the page is not dirty and has a WAL tag of a frame after
+    /// `max_frame`. This is the check of
+    /// `PageCache::delete_clean_pages_after_wal_frame`, which runs it for each
+    /// cached page, so it reads each field once and does not log.
+    #[inline]
+    pub fn is_clean_with_wal_frame_after(&self, max_frame: u64) -> bool {
+        let inner = self.get();
+        if inner.flags.load(Ordering::Acquire) & PAGE_DIRTY != 0 {
+            return false;
+        }
+        let tag = inner.wal_tag.load(Ordering::Acquire);
+        Self::wal_tag_holds_frame(tag) && unpack_tag_pair(tag).0 > max_frame
+    }
+
+    /// Returns true if `tag` holds the frame of a WAL write: it is neither
+    /// [TAG_UNSET] nor [TAG_WRITE_PENDING]. [Self::has_wal_tag],
+    /// [Self::must_discard_on_rollback] and [Self::is_clean_with_wal_frame_after]
+    /// use this one rule.
+    #[inline]
+    fn wal_tag_holds_frame(tag: u64) -> bool {
+        tag != TAG_UNSET && tag != TAG_WRITE_PENDING
     }
 
     #[inline]
@@ -6844,6 +6886,56 @@ mod tests {
         default_page1, CacheFlushState, CollectingState, Page, PageRef, Pager, SharedPagerState,
     };
     use crate::{Buffer, Completion, CompletionError, LimboError};
+
+    /// `must_discard_on_rollback` and `is_clean_with_wal_frame_after` read each
+    /// field once. Their results must be the results of the separate checks
+    /// that the rollback scans of the page cache used before.
+    #[test]
+    fn rollback_page_checks_match_the_separate_page_checks() {
+        let committed_max_frame = 10;
+        for state in 0..(1u32 << 4) * 5 {
+            let page = Page::new(2);
+            let (flag_bits, tag_kind) = (state % 16, state / 16);
+            if flag_bits & 1 != 0 {
+                page.set_dirty();
+            }
+            if flag_bits & 2 != 0 {
+                page.set_locked();
+            }
+            if flag_bits & 4 != 0 {
+                page.set_loaded();
+            }
+            if flag_bits & 8 != 0 {
+                page.pin();
+            }
+            // set_dirty clears the WAL tag, so the tag is set after the flags.
+            match tag_kind {
+                0 => page.clear_wal_tag(),
+                1 => page.set_write_pending(),
+                2 => page.set_wal_tag(committed_max_frame - 1, 3),
+                3 => page.set_wal_tag(committed_max_frame, 3),
+                _ => page.set_wal_tag(committed_max_frame + 1, 3),
+            }
+            let expected = page.is_dirty()
+                || page.is_locked()
+                || !page.is_loaded()
+                || page.is_pinned()
+                || (page.has_wal_tag() && page.wal_tag_pair().0 > committed_max_frame);
+            assert_eq!(
+                page.must_discard_on_rollback(committed_max_frame),
+                expected,
+                "flag bits {flag_bits:#b}, tag kind {tag_kind}"
+            );
+            let expected_clean_after = !page.is_dirty()
+                && page.has_wal_tag()
+                && page.wal_tag_pair().0 > committed_max_frame;
+            assert_eq!(
+                page.is_clean_with_wal_frame_after(committed_max_frame),
+                expected_clean_after,
+                "flag bits {flag_bits:#b}, tag kind {tag_kind}"
+            );
+        }
+    }
 
     #[test]
     fn checkpoint_reset_does_not_reuse_failed_header_read() {

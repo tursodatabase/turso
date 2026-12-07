@@ -907,7 +907,7 @@ impl PageCache {
     ) -> impl Iterator<Item = (PageCacheKey, &PageRef)> {
         self.map.iter().filter_map(move |(&key, &entry_ptr)| {
             let page = unsafe { &(*entry_ptr).page };
-            (!page.is_dirty() && page.has_wal_tag() && page.wal_tag_pair().0 > max_frame)
+            page.is_clean_with_wal_frame_after(max_frame)
                 .then_some((key, page))
         })
     }
@@ -951,11 +951,7 @@ impl PageCache {
             .filter(|(key, &entry_ptr)| {
                 let page = unsafe { &(*entry_ptr).page };
                 tx_dirty_pages.contains(key.0 as u32)
-                    || page.is_dirty()
-                    || page.is_locked()
-                    || !page.is_loaded()
-                    || page.is_pinned()
-                    || (page.has_wal_tag() && page.wal_tag_pair().0 > committed_max_frame)
+                    || page.must_discard_on_rollback(committed_max_frame)
             })
             .map(|(&key, &entry_ptr)| (key, entry_ptr))
             .collect();
