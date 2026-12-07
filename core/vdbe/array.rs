@@ -15,6 +15,12 @@ pub fn array_values_from_any(arr: &Value) -> Option<Vec<Value>> {
     array_from_any(arr).map(|array| array.elements)
 }
 
+/// The elements of the array `arr` that are not arrays, in the order it is written, whatever its
+/// dimensions. None if the value is not an array.
+pub fn array_leaves(arr: &Value) -> Option<Vec<Value>> {
+    array_from_any(arr)?.leaves().ok()
+}
+
 /// [array_values_from_any] with the lower bound of the array.
 pub(crate) fn array_from_any(arr: &Value) -> Option<ArrayValue> {
     match arr {
@@ -36,18 +42,6 @@ pub(crate) fn compute_array_length(val: &Value) -> Option<i64> {
             Err(_) => None,
         },
         Value::Text(t) => parse_text_array(t.as_str()).map(|v| v.len() as i64),
-        _ => None,
-    }
-}
-
-/// The subscript of the first element of an array value. None for NULL and
-/// for a value that is not an array.
-pub(crate) fn compute_array_lower_bound(val: &Value) -> Option<i64> {
-    match val {
-        Value::Blob(b) => ArrayView::parse(b)
-            .ok()
-            .map(|view| i64::from(view.lower_bound())),
-        Value::Text(t) => parse_text_array_value(t.as_str()).map(|a| i64::from(a.lower_bound)),
         _ => None,
     }
 }
@@ -446,8 +440,10 @@ pub(crate) fn make_array_from_registers(
     registers: &[super::Register],
     start_reg: usize,
     count: usize,
+    dimensions: u32,
 ) -> Result<Value> {
-    encode_array(
+    encode_array_of(
+        dimensions,
         DEFAULT_LOWER_BOUND,
         registers[start_reg..start_reg + count]
             .iter()
@@ -680,7 +676,7 @@ mod tests {
             Register::Value(Value::build_text("two")),
             Register::Value(Value::from_i64(3)),
         ];
-        let result = make_array_from_registers(&registers, 0, 3).unwrap();
+        let result = make_array_from_registers(&registers, 0, 3, 1).unwrap();
         let Value::Blob(blob) = &result else {
             panic!("Expected Blob");
         };

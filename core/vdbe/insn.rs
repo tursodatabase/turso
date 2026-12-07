@@ -445,8 +445,6 @@ pub struct ArrayEncodeData {
     /// The declared element type name, for error messages.
     pub element_type: Arc<str>,
     pub element_kind: crate::types::StrictType,
-    /// The number of dimensions of the array: 2 for INTEGER[][].
-    pub dimensions: u32,
     pub target: ArrayEncodeTarget,
 }
 
@@ -1087,11 +1085,14 @@ pub enum Insn {
     },
 
     /// Access element at index from a record-format array BLOB.
-    /// If array is NULL or index out of bounds, dest = NULL.
+    /// If array is NULL or index out of bounds, dest = NULL. An array of more than one dimension
+    /// gives NULL for one subscript, as PostgreSQL does, unless `inner` says that the caller
+    /// subscripts the result again: then it gives the inner array.
     ArrayElement {
         array_reg: usize,
         index_reg: usize,
         dest: usize,
+        inner: bool,
         /// The subscripts of the type of the operand, when it is a text of a type that has them.
         subscript: Option<crate::types::Subscript>,
     },
@@ -1103,17 +1104,25 @@ pub enum Insn {
         dest: usize,
     },
 
-    /// Get the subscript of the first element of an array.
+    /// Get the number of elements of an array that are not arrays, whatever its dimensions.
     /// If the value is not an array, dest = NULL.
-    ArrayLowerBound {
+    ArrayLeafCount {
         reg: usize,
         dest: usize,
     },
 
-    /// Give the array in `reg` the lower bound in `bound_reg`.
-    ArraySetLowerBound {
+    /// Get the leaf of the array in `reg` that is number `index_reg`, counted from 1.
+    ArrayLeaf {
         reg: usize,
-        bound_reg: usize,
+        index_reg: usize,
+        dest: usize,
+    },
+
+    /// Replace the leaves of the array in `reg` with the elements of the array in `leaves_reg`,
+    /// which has as many. The array keeps its dimensions and its lower bounds.
+    ArraySetLeaves {
+        reg: usize,
+        leaves_reg: usize,
     },
 
     /// Create an array from contiguous registers (static count).
@@ -1122,6 +1131,7 @@ pub enum Insn {
     MakeArray {
         start_reg: usize,
         count: usize,
+        dimensions: u32,
         dest: usize,
     },
 
@@ -2548,8 +2558,9 @@ impl InsnVariants {
             InsnVariants::ValueOutput => execute::op_value_output,
             InsnVariants::ArrayElement => execute::op_array_element,
             InsnVariants::ArrayLength => execute::op_array_length,
-            InsnVariants::ArrayLowerBound => execute::op_array_lower_bound,
-            InsnVariants::ArraySetLowerBound => execute::op_array_set_lower_bound,
+            InsnVariants::ArrayLeafCount => execute::op_array_leaf_count,
+            InsnVariants::ArrayLeaf => execute::op_array_leaf,
+            InsnVariants::ArraySetLeaves => execute::op_array_set_leaves,
             InsnVariants::MakeArray => execute::op_make_array,
             InsnVariants::StructField => execute::op_struct_field,
             InsnVariants::UnionPack => execute::op_union_pack,

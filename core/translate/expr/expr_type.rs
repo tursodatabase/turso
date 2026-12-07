@@ -129,15 +129,11 @@ impl ExprType {
         }
     }
 
-    /// The OUTPUT of the element type of a one-dimensional array. A condition
-    /// is a value of the schema's type for conditions, and a domain has the
-    /// OUTPUT of its base type.
+    /// The OUTPUT of the element type of an array. A condition is a value of
+    /// the schema's type for conditions, and a domain has the OUTPUT of its
+    /// base type.
     pub(crate) fn element_output(&self, schema: &Schema) -> Option<TextOutput> {
-        let Self::Array {
-            element,
-            dimensions: 1,
-        } = self
-        else {
+        let Self::Array { element, .. } = self else {
             return None;
         };
         element.output(schema)

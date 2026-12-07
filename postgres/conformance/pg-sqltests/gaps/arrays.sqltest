@@ -108,20 +108,14 @@ test two-dimensional-array-text-input {
 expect {
     2
 }
-@sqlstate 23000
-expect @tursopg error {
-    cannot cast a non-array value to an array
-}
+@sqlstate 0A000
+expect @tursopg error {}
 
-@compat-gap "type:_bool"
 test two-dimensional-boolean-array-text-output {
     SELECT ARRAY[ARRAY[true,false],ARRAY[false,true]];
 }
 expect {
     {{repeat:1:{}}{t,f},{f,t}}
-}
-expect @tursopg {
-    {"\\\\x030908","\\\\x030809"}
 }
 
 test boolean-array-prints-t-and-f {

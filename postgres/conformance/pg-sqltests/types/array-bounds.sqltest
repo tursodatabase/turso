@@ -85,6 +85,15 @@ expect {
     |10|20|30|
 }
 
+test one-subscript-of-an-array-of-two-dimensions-is-null {
+    CREATE TABLE t (m int[][]);
+    INSERT INTO t VALUES (ARRAY[ARRAY[1,2],ARRAY[3,4]]);
+    SELECT m[2] IS NULL, m[2][1], m[1][2] FROM t;
+}
+expect {
+    t|3|2
+}
+
 test a-subscript-of-an-array-that-starts-at-one {
     CREATE TABLE t (a int[]);
     INSERT INTO t VALUES ('{10,20,30}');

@@ -3,7 +3,7 @@ use std::fmt::Write;
 use crate::dialect::Dialect;
 use crate::numeric::Numeric;
 use crate::types::{TextOutput, Value};
-use crate::vdbe::array_value::{encode_array, ArrayValue, ArrayView, DEFAULT_LOWER_BOUND};
+use crate::vdbe::array_value::{inner_array, ArrayValue, ArrayView, DEFAULT_LOWER_BOUND};
 use crate::Result;
 
 /// Parse a text array literal in PG format `{1, hello, NULL}` into a Vec<Value>.
@@ -190,11 +190,41 @@ pub(crate) fn serialize_array_from_blob(
 ) -> Result<String> {
     let view = ArrayView::parse(blob)?;
     let mut result = String::new();
-    if view.lower_bound() != DEFAULT_LOWER_BOUND {
-        let count = view.elements().count() as i64;
-        let upper_bound = i64::from(view.lower_bound()) + count - 1;
-        let _ = write!(result, "[{}:{upper_bound}]=", view.lower_bound());
+    let mut bounds = Vec::new();
+    collect_bounds(&view, &mut bounds)?;
+    if bounds
+        .iter()
+        .any(|(lower, _)| *lower != i64::from(DEFAULT_LOWER_BOUND))
+    {
+        for (lower, upper) in bounds {
+            let _ = write!(result, "[{lower}:{upper}]");
+        }
+        result.push('=');
     }
+    write_braces(&mut result, &view, dialect, element_output.as_ref())?;
+    Ok(result)
+}
+
+/// The lower and upper bound of each dimension of `view`, outermost first. The inner dimensions are
+/// read from the first element, as all elements have the same shape.
+fn collect_bounds(view: &ArrayView<'_>, bounds: &mut Vec<(i64, i64)>) -> Result<()> {
+    let count = view.elements().count() as i64;
+    let lower = i64::from(view.lower_bound());
+    bounds.push((lower, lower + count - 1));
+    if view.dimensions() > 1 {
+        if let Some(first) = view.elements().next() {
+            collect_bounds(&ArrayView::parse(inner_array(&first?)?)?, bounds)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_braces(
+    result: &mut String,
+    view: &ArrayView<'_>,
+    dialect: &dyn Dialect,
+    element_output: Option<&TextOutput>,
+) -> Result<()> {
     result.push('{');
     let mut first = true;
     for vref in view.elements() {
@@ -203,10 +233,19 @@ pub(crate) fn serialize_array_from_blob(
             result.push(',');
         }
         first = false;
-        write_value_ref_pg(&mut result, &vref, dialect, element_output.as_ref())?;
+        match (view.dimensions(), vref) {
+            (2.., crate::ValueRef::Null) => result.push_str("NULL"),
+            (2.., inner) => write_braces(
+                result,
+                &ArrayView::parse(inner_array(&inner)?)?,
+                dialect,
+                element_output,
+            )?,
+            (_, vref) => write_value_ref_pg(result, &vref, dialect, element_output)?,
+        }
     }
     result.push('}');
-    Ok(result)
+    Ok(())
 }
 
 /// The PostgreSQL text of the array `array`, as `array_out` writes it, with
@@ -310,6 +349,7 @@ fn write_pg_text_element(result: &mut String, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vdbe::array_value::encode_array;
 
     #[test]
     fn test_parse_text_array_multibyte_utf8() {
