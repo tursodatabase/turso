@@ -1,7 +1,8 @@
 //! The namespaces of the main database, as the engine keeps them for the
 //! PostgreSQL dialect: how they are stored, reloaded, copied and looked up.
-//! A new database has `public` as namespace 1, so the first schema a test
-//! creates is namespace 2.
+//! The id of a namespace is the oid of its row in `pg_namespace`. A new
+//! database has `public` as namespace 2200, and the first schema that a
+//! test creates takes the first oid of the oid counter, 16384.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -49,7 +50,7 @@ fn a_namespace_is_part_of_its_transaction_and_seen_by_other_connections(db: Temp
     conn.execute("COMMIT").unwrap();
     assert_eq!(
         other.qualifier("app"),
-        Some(Qualifier::in_main("app", NamespaceId::new(2)))
+        Some(Qualifier::in_main("app", NamespaceId::new(16384)))
     );
     assert_eq!(query_i64(&other, "SELECT x FROM app.t"), 5);
 
@@ -61,7 +62,7 @@ fn a_namespace_is_part_of_its_transaction_and_seen_by_other_connections(db: Temp
     let reopened = db.connect_limbo();
     assert_eq!(
         reopened.qualifier("app"),
-        Some(Qualifier::in_main("app", NamespaceId::new(2)))
+        Some(Qualifier::in_main("app", NamespaceId::new(16384)))
     );
     assert_eq!(query_i64(&reopened, "SELECT x FROM app.t"), 5);
 }
@@ -72,7 +73,8 @@ fn a_namespace_keeps_the_objects_stored_under_its_id(db: TempDatabase) {
     conn.execute("CREATE TABLE public.t(x INTEGER); INSERT INTO public.t VALUES(1)")
         .unwrap();
     let app = conn.create_namespace("app").unwrap();
-    assert_eq!(app, Qualifier::in_main("app", NamespaceId::new(2)));
+    // The table public.t took the first oid.
+    assert_eq!(app, Qualifier::in_main("app", NamespaceId::new(16385)));
     assert_eq!(conn.qualifier("app"), Some(app));
     assert!(conn.create_namespace("app").is_err());
     assert!(conn.create_namespace("main").is_err());
@@ -84,11 +86,11 @@ fn a_namespace_keeps_the_objects_stored_under_its_id(db: TempDatabase) {
     assert_eq!(
         query_i64(
             &conn,
-            "SELECT count(*) FROM sqlite_schema WHERE name = '__turso_ns2_t'"
+            "SELECT count(*) FROM sqlite_schema WHERE name = '__turso_ns16385_t'"
         ),
         1
     );
-    assert!(conn.prepare("SELECT x FROM __turso_ns2_t").is_err());
+    assert!(conn.prepare("SELECT x FROM __turso_ns16385_t").is_err());
     conn.execute("INSERT INTO app.t VALUES(6)").unwrap();
     conn.execute("UPDATE app.t SET x = x + 10 WHERE x = 6")
         .unwrap();
@@ -97,17 +99,14 @@ fn a_namespace_keeps_the_objects_stored_under_its_id(db: TempDatabase) {
     assert_eq!(query_i64(&conn, "SELECT count(*) FROM app.t"), 1);
     assert_eq!(query_i64(&conn, "SELECT count(*) FROM public.t"), 1);
     assert!(conn
-        .execute("CREATE TABLE public.__turso_ns2_u(x INTEGER)")
+        .execute("CREATE TABLE public.__turso_ns16385_u(x INTEGER)")
         .is_err());
     assert!(conn
-        .execute("CREATE TABLE app.__turso_ns2_u(x INTEGER)")
+        .execute("CREATE TABLE app.__turso_ns16385_u(x INTEGER)")
         .is_err());
     assert_eq!(
-        query_i64(
-            &conn,
-            "SELECT id FROM __turso_internal_namespaces WHERE name = 'app'"
-        ),
-        2
+        query_i64(&conn, "SELECT oid FROM pg_namespace WHERE nspname = 'app'"),
+        16385
     );
     assert!(conn.drop_namespace("shop").is_err());
 
@@ -116,7 +115,7 @@ fn a_namespace_keeps_the_objects_stored_under_its_id(db: TempDatabase) {
     assert_eq!(
         query_i64(
             &conn,
-            "SELECT count(*) FROM sqlite_schema WHERE name = '__turso_ns2_t'"
+            "SELECT count(*) FROM sqlite_schema WHERE name = '__turso_ns16385_t'"
         ),
         0
     );
@@ -126,21 +125,22 @@ fn a_namespace_keeps_the_objects_stored_under_its_id(db: TempDatabase) {
     assert!(conn.prepare("SELECT x FROM app.t").is_err());
     assert!(conn.drop_namespace("app").is_err());
     assert!(conn.drop_namespace("main").is_err());
+    // The oid of a dropped schema is not given again.
     let shop = conn.create_namespace("shop").unwrap();
-    assert_eq!(shop.target.id, NamespaceId::new(2));
+    assert!(shop.target.id > NamespaceId::new(16385), "{shop:?}");
 }
 
 #[turso_macros::test]
 fn an_id_whose_objects_are_still_stored_is_not_given_to_a_new_namespace(db: TempDatabase) {
     let conn = db.connect_limbo();
     let app = conn.create_namespace("app").unwrap();
-    assert_eq!(app.target.id, NamespaceId::new(2));
+    assert_eq!(app.target.id, NamespaceId::new(16384));
     conn.execute("CREATE TABLE app.t(x INTEGER); INSERT INTO app.t VALUES(5)")
         .unwrap();
     conn.drop_namespace("app").unwrap();
 
     let shop = conn.create_namespace("shop").unwrap();
-    assert_eq!(shop.target.id, NamespaceId::new(3));
+    assert!(shop.target.id > app.target.id, "{shop:?}");
     assert!(conn.prepare("SELECT x FROM shop.t").is_err());
 }
 
@@ -211,7 +211,7 @@ fn objects_of_a_namespace_survive_reopening_and_renaming(db: TempDatabase) {
     assert_eq!(
         query_i64(
             &conn,
-            "SELECT count(*) FROM sqlite_schema WHERE tbl_name = '__turso_ns2_u'"
+            "SELECT count(*) FROM sqlite_schema WHERE tbl_name = '__turso_ns16384_u'"
         ),
         3
     );
@@ -222,7 +222,7 @@ fn objects_of_a_namespace_survive_reopening_and_renaming(db: TempDatabase) {
     assert_eq!(
         query_i64(
             &conn,
-            "SELECT count(*) FROM sqlite_schema WHERE name LIKE '__turso_ns2_%'"
+            "SELECT count(*) FROM sqlite_schema WHERE name LIKE '__turso_ns16384_%'"
         ),
         0
     );
@@ -313,99 +313,56 @@ fn open_without_mvcc(path: &Path) -> Arc<Connection> {
         .unwrap()
 }
 
-/// Opens `path` with the PostgreSQL dialect through the engine alone, as a
-/// program that embeds it does, without the frontend's open functions.
-fn open_through_the_engine(path: &Path, mvcc: bool) -> Arc<Connection> {
-    let db = turso_core::Database::open(
-        Arc::new(turso_core::PlatformIO::new().unwrap()),
-        path.to_str().unwrap(),
-        turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
-            .db_opts(turso_core::DatabaseOpts::new().with_mvcc(mvcc)),
-    )
-    .unwrap();
-    db.connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
-        .unwrap()
-}
+/// `public` is a built-in row of `pg_namespace`, so no statement drops it
+/// and the database has it when it is opened again.
+#[turso_macros::test(mvcc)]
+fn public_is_not_dropped_and_no_row_stores_it(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    let public = Some(Qualifier::in_main("public", NamespaceId::new(2200)));
+    assert_eq!(conn.inner().qualifier("public"), public);
+    for sql in ["DROP SCHEMA public", "DROP SCHEMA public CASCADE"] {
+        let error = conn.execute(sql).unwrap_err().to_string();
+        assert!(
+            error.contains("DROP SCHEMA public is not supported"),
+            "{sql}: {error}"
+        );
+    }
+    // Core refuses it too, for a caller that does not go through the
+    // frontend.
+    let error = conn
+        .inner()
+        .drop_namespace("public")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("every database has it"), "{error}");
+    assert_eq!(conn.inner().qualifier("public"), public);
+    let error = conn
+        .execute("CREATE SCHEMA public")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("already exists"), "{error}");
 
-/// The number of rows of the namespaces table of the frontend.
-fn stored_namespaces(conn: &Arc<Connection>) -> i64 {
-    let rows = conn
-        .prepare_engine_schema_statement("SELECT count(*) FROM __turso_internal_namespaces")
+    let path = db.path.clone();
+    drop(conn);
+    drop(db);
+    let db = reopen(&path);
+    let conn = db.connect_postgres();
+    assert_eq!(conn.inner().qualifier("public"), public);
+    assert_eq!(
+        pg_query_i64(
+            &conn,
+            "SELECT count(*) FROM pg_namespace WHERE nspname = 'public'"
+        ),
+        1
+    );
+    // The statements of the engine read the stored table alone.
+    let stored = conn
+        .inner()
+        .prepare_engine_schema_statement("SELECT count(*) FROM pg_namespace")
         .unwrap()
         .run_collect_rows()
         .unwrap();
-    rows[0][0].as_int().unwrap()
-}
-
-/// A program that embeds the engine with the PostgreSQL dialect, without
-/// the open functions of the frontend, gets no namespaces table. The
-/// database has the default namespace `public`, and no schema can be
-/// created or dropped.
-#[test]
-fn a_database_without_the_namespaces_table_has_only_public() {
-    for mvcc in [false, true] {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("main.db");
-        let conn = open_through_the_engine(&path, mvcc);
-        let public = Some(Qualifier::in_main("public", NamespaceId::new(1)));
-        assert_eq!(conn.qualifier("public"), public, "mvcc={mvcc}");
-        conn.execute("CREATE TABLE public.t(x INTEGER); INSERT INTO public.t VALUES(7)")
-            .unwrap();
-        assert!(conn.create_namespace("app").is_err(), "mvcc={mvcc}");
-        assert!(conn.drop_namespace("public").is_err(), "mvcc={mvcc}");
-        drop(conn);
-
-        let conn = open_through_the_engine(&path, mvcc);
-        assert_eq!(conn.qualifier("public"), public, "mvcc={mvcc}");
-        assert_eq!(query_i64(&conn, "SELECT x FROM public.t"), 7, "mvcc={mvcc}");
-    }
-}
-
-/// The open functions of the frontend create the namespaces table with a
-/// row for `public`, and a new schema gets a row.
-#[turso_macros::test(mvcc)]
-fn a_new_database_stores_public_and_each_new_schema(db: TempDatabase) {
-    let conn = db.connect_limbo();
-    assert_eq!(
-        conn.qualifier("public"),
-        Some(Qualifier::in_main("public", NamespaceId::new(1)))
-    );
-    assert_eq!(stored_namespaces(&conn), 1);
-    conn.create_namespace("app").unwrap();
-    assert_eq!(stored_namespaces(&conn), 2);
-
-    let path = db.path.clone();
-    drop(conn);
-    drop(db);
-    let db = reopen(&path);
-    let conn = db.connect_limbo();
-    assert_eq!(
-        conn.qualifier("public"),
-        Some(Qualifier::in_main("public", NamespaceId::new(1)))
-    );
-    assert_eq!(
-        conn.qualifier("app"),
-        Some(Qualifier::in_main("app", NamespaceId::new(2)))
-    );
-    assert_eq!(stored_namespaces(&conn), 2);
-}
-
-/// `public` is a stored row, so a database that dropped it does not get it
-/// back when it is opened again.
-#[turso_macros::test(mvcc)]
-fn a_dropped_public_stays_dropped_after_reopening(db: TempDatabase) {
-    let conn = db.connect_limbo();
-    conn.drop_namespace("public").unwrap();
-    assert_eq!(conn.qualifier("public"), None);
-    assert_eq!(stored_namespaces(&conn), 0);
-
-    let path = db.path.clone();
-    drop(conn);
-    drop(db);
-    let db = reopen(&path);
-    let conn = db.connect_limbo();
-    assert_eq!(conn.qualifier("public"), None);
-    assert_eq!(stored_namespaces(&conn), 0);
+    assert_eq!(stored, [[turso_core::Value::from_i64(0)]]);
 }
 
 #[test]
@@ -428,11 +385,11 @@ fn a_materialized_view_of_a_namespace_is_maintained_and_survives_reopening() {
     assert_eq!(
         query_i64(
             &conn,
-            "SELECT count(*) FROM sqlite_schema WHERE name LIKE '__turso_internal_dbsp%__turso_ns2_mv%'"
+            "SELECT count(*) FROM sqlite_schema WHERE name LIKE '__turso_internal_dbsp%__turso_ns16384_mv%'"
         ),
         query_i64(
             &conn,
-            "SELECT count(*) FROM sqlite_schema WHERE name LIKE '__turso_internal_dbsp%__turso_ns1_mv%'"
+            "SELECT count(*) FROM sqlite_schema WHERE name LIKE '__turso_internal_dbsp%__turso_ns2200_mv%'"
         )
     );
     drop(conn);
@@ -446,7 +403,7 @@ fn a_materialized_view_of_a_namespace_is_maintained_and_survives_reopening() {
     assert_eq!(
         query_i64(
             &conn,
-            "SELECT count(*) FROM sqlite_schema WHERE name LIKE '%__turso_ns2_mv%'"
+            "SELECT count(*) FROM sqlite_schema WHERE name LIKE '%__turso_ns16384_mv%'"
         ),
         0
     );
@@ -598,21 +555,22 @@ fn a_namespace_is_created_and_dropped_after_another_connection_changes_the_schem
     conn.execute("SELECT 1").unwrap();
     other.execute("CREATE TABLE public.x(a INTEGER)").unwrap();
     let shop = conn.create_namespace("shop").unwrap();
-    assert_eq!(shop.target.id, NamespaceId::new(2));
+    // The table public.x took the first oid.
+    assert_eq!(shop.target.id, NamespaceId::new(16385));
     other.execute("CREATE TABLE public.y(a INTEGER)").unwrap();
     conn.drop_namespace("shop").unwrap();
     assert_eq!(other.qualifier("shop"), None);
 }
 
-/// A read-only open creates no table. In a database without the namespaces
-/// table, CREATE SCHEMA and DROP SCHEMA fail as statements that write in a
-/// read-only database, and not as a corrupt database.
+/// A read-only open creates no table. In a database without the stored
+/// table of `pg_namespace`, CREATE SCHEMA fails as a statement that writes
+/// in a read-only database, and not as a corrupt database.
 #[test]
-fn a_read_only_database_without_the_namespaces_table_refuses_schema_statements() {
+fn a_read_only_database_without_the_stored_schemas_refuses_create_schema() {
     let db = TempDatabase::builder().build();
     let conn = db.connect_postgres();
     conn.inner()
-        .prepare_engine_schema_statement("DROP TABLE __turso_internal_namespaces")
+        .prepare_engine_schema_statement("DROP TABLE pg_namespace")
         .unwrap()
         .run_ignore_rows()
         .unwrap();
@@ -629,8 +587,54 @@ fn a_read_only_database_without_the_namespaces_table_refuses_schema_statements()
     .unwrap();
     let conn = turso_pg::PgConnection::connect(&db).unwrap();
 
-    for sql in ["CREATE SCHEMA app", "DROP SCHEMA public"] {
-        let error = conn.execute(sql).unwrap_err();
-        assert_eq!(error.sqlstate, "25006", "{sql}: {error}");
-    }
+    let error = conn.execute("CREATE SCHEMA app").unwrap_err();
+    assert_eq!(error.sqlstate, "25006", "{error}");
+}
+
+/// The stored rows of `pg_namespace` are where the database keeps its
+/// schemas: the oid of a row is the id of the namespace, a table names its
+/// schema by that oid, and a schema that is created again is a new one.
+#[turso_macros::test(mvcc)]
+fn pg_namespace_stores_the_schemas_and_their_oids(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    let oid_of = |conn: &turso_pg::Connection, schema: &str| {
+        pg_query_i64(
+            conn,
+            &format!("SELECT oid FROM pg_namespace WHERE nspname = '{schema}'"),
+        )
+    };
+    assert_eq!(oid_of(&conn, "public"), 2200);
+    conn.execute("CREATE SCHEMA app").unwrap();
+    conn.execute("CREATE TABLE app.t (x int)").unwrap();
+    let app = oid_of(&conn, "app");
+    assert_eq!(app, 16384);
+    assert_eq!(
+        pg_query_i64(
+            &conn,
+            "SELECT relnamespace FROM pg_class WHERE relname = 't'"
+        ),
+        app
+    );
+
+    conn.execute("CREATE SCHEMA again").unwrap();
+    let first = oid_of(&conn, "again");
+    conn.execute("DROP SCHEMA again").unwrap();
+    conn.execute("CREATE SCHEMA again").unwrap();
+    let again = oid_of(&conn, "again");
+    assert!(again > first, "{again} {first}");
+
+    let path = db.path.clone();
+    drop(conn);
+    drop(db);
+    let db = reopen(&path);
+    let conn = db.connect_postgres();
+    assert_eq!(oid_of(&conn, "app"), app);
+    assert_eq!(oid_of(&conn, "public"), 2200);
+    assert_eq!(oid_of(&conn, "again"), again);
+    assert_eq!(
+        conn.inner().qualifier("app"),
+        Some(Qualifier::in_main("app", NamespaceId::new(app as u32)))
+    );
+    conn.execute("INSERT INTO app.t VALUES (1)").unwrap();
+    assert_eq!(pg_query_i64(&conn, "SELECT count(*) FROM app.t"), 1);
 }

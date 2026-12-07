@@ -1938,6 +1938,30 @@ expect {
     6171|pg_database_owner|0|1|0|0|0|0|-1|0
 }
 
+# initdb grants these privileges after the bootstrap, so postgres.bki does
+# not have them.
+test pg-namespace-has-the-privileges-that-initdb-grants {
+    SELECT nspname, nspowner, nspacl::text FROM pg_namespace
+    WHERE nspname IN ('pg_catalog', 'pg_toast', 'information_schema') ORDER BY nspname;
+}
+expect {
+    information_schema|10|{postgres=UC/postgres,=U/postgres}
+    pg_catalog|10|{postgres=UC/postgres,=U/postgres}
+    pg_toast|10|
+}
+
+# pg_dump compares the privileges of a schema with its row here. Without the
+# row of pg_catalog, it writes GRANT USAGE ON SCHEMA pg_catalog TO PUBLIC.
+test pg-init-privs-has-the-privileges-of-the-built-in-schemas {
+    SELECT i.objoid, i.objsubid, i.privtype, i.initprivs::text, i.initprivs::text = n.nspacl::text
+    FROM pg_init_privs i JOIN pg_namespace n ON n.oid = i.objoid
+    WHERE i.classoid = 'pg_namespace'::regclass ORDER BY i.objoid;
+}
+expect {
+    11|0|i|{postgres=UC/postgres,=U/postgres}|t
+    2200|0|i|{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}|t
+}
+
 test pg-description-public-schema-default {
     SELECT d.objoid, d.classoid, d.objsubid, d.description
     FROM pg_catalog.pg_description d

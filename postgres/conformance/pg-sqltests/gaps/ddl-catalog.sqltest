@@ -438,7 +438,7 @@ expect {
     nextval('t_id_seq'::regclass)
 }
 expect @tursopg {
-    nextval ('__turso_ns1_t_id_seq')
+    nextval ('__turso_ns2200_t_id_seq')
 }
 
 # E-29: serial internal tables visible

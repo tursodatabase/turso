@@ -994,17 +994,19 @@ fn a_schema_keeps_its_oid_and_id_while_others_come_and_go(db: TempDatabase) {
         };
         rows.row().unwrap().get_value(0).to_string()
     };
-    assert_eq!(oid_of("b"), "16386");
-    assert_eq!(oid_of("a"), "16387");
+    assert_eq!(oid_of("public"), "2200");
+    assert_eq!(oid_of("b"), "16384");
+    assert_eq!(oid_of("a"), "16385");
     conn.execute("DROP SCHEMA b").unwrap();
-    assert_eq!(oid_of("a"), "16387");
+    assert_eq!(oid_of("a"), "16385");
     conn.execute("CREATE SCHEMA c").unwrap();
-    assert_eq!(oid_of("c"), "16388");
+    assert_eq!(oid_of("c"), "16386");
+    // The id of the namespace is the oid of the schema.
     assert_eq!(
         conn.inner().qualifier("c"),
         Some(turso_core::Qualifier::in_main(
             "c",
-            turso_core::NamespaceId::new(4)
+            turso_core::NamespaceId::new(16386)
         ))
     );
 }
@@ -1032,38 +1034,25 @@ fn test_postgres_drop_schema_cascade_drops_tables_that_reference_each_other(db: 
 }
 
 #[turso_macros::test]
-fn test_postgres_drop_schema_public_cascade(db: TempDatabase) {
+fn test_postgres_drop_schema_public_cascade_is_refused(db: TempDatabase) {
     let conn = db.connect_postgres();
-
-    // Create some tables in public schema
     conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
-        .unwrap();
-    conn.execute("CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT)")
         .unwrap();
     conn.execute("INSERT INTO users VALUES (1, 'alice')")
         .unwrap();
 
-    // DROP SCHEMA public CASCADE should drop all user tables
-    conn.execute("DROP SCHEMA public CASCADE").unwrap();
-
-    // Tables should be gone
-    let result = conn.query("SELECT * FROM users");
-    assert!(result.is_err());
-    let result = conn.query("SELECT * FROM posts");
-    assert!(result.is_err());
-
-    // public is gone like any other schema, so nothing on the search path
-    // exists to create in until it is recreated.
+    // public is a built-in schema, and tursopg does not drop it.
     let error = conn
-        .execute("CREATE TABLE newtable (id INTEGER PRIMARY KEY)")
+        .execute("DROP SCHEMA public CASCADE")
         .unwrap_err()
         .to_string();
-    assert!(error.contains("no schema has been selected"), "{error}");
-    conn.execute("CREATE SCHEMA public").unwrap();
-    conn.execute("CREATE TABLE newtable (id INTEGER PRIMARY KEY)")
-        .unwrap();
-    conn.execute("INSERT INTO newtable VALUES (1)").unwrap();
-    let mut rows = conn.query("SELECT id FROM newtable").unwrap().unwrap();
+    assert!(
+        error.contains("DROP SCHEMA public is not supported"),
+        "{error}"
+    );
+
+    // The statement dropped nothing.
+    let mut rows = conn.query("SELECT id FROM users").unwrap().unwrap();
     let StepResult::Row = rows.step().unwrap() else {
         panic!("expected row");
     };
@@ -4698,7 +4687,7 @@ fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabas
 
     let mut rows = conn
         .inner()
-        .prepare_internal("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB '__turso_internal_*' AND name NOT IN ('sqlite_sequence', 'pg_description', 'pg_enum', 'pg_init_privs', 'pg_class') ORDER BY name")
+        .prepare_internal("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB '__turso_internal_*' AND name NOT IN ('sqlite_sequence', 'pg_description', 'pg_enum', 'pg_init_privs', 'pg_class', 'pg_namespace') ORDER BY name")
         .unwrap();
     let mut stored = Vec::new();
     while let StepResult::Row = rows.step().unwrap() {
@@ -4709,16 +4698,16 @@ fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabas
         stored,
         [
             (
-                "__turso_ns1_t2".to_string(),
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns1_t2 (x int UNIQUE)".to_string()
+                "__turso_ns16384_t1".to_string(),
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns16384_t1 (x int UNIQUE)".to_string()
             ),
             (
-                "__turso_ns2_t1".to_string(),
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2_t1 (x int UNIQUE)".to_string()
+                "__turso_ns16384_t4".to_string(),
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns16384_t4 (x int REFERENCES __turso_ns16384_t1 (x), y int REFERENCES __turso_ns2200_t2 (x))".to_string()
             ),
             (
-                "__turso_ns2_t4".to_string(),
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2_t4 (x int REFERENCES __turso_ns2_t1 (x), y int REFERENCES __turso_ns1_t2 (x))".to_string()
+                "__turso_ns2200_t2".to_string(),
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_t2 (x int UNIQUE)".to_string()
             ),
         ]
     );
