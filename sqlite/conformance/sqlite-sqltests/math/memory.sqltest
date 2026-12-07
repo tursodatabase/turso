@@ -590,6 +590,13 @@ expect {
     709.889355822726|710.475860073944
 }
 
+test acosh-negative-args {
+    SELECT acosh(-2500000), acosh(-15740.6539422315), acosh(-67108863)
+}
+expect {
+    ||
+}
+
 test asin-int {
     SELECT asin(1)
 }
