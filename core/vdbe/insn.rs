@@ -520,7 +520,7 @@ pub struct ConstraintInfo {
     pub column_names: Vec<String>,
     pub violation_regs: Vec<usize>,
     pub row_col_names: Vec<String>,
-    pub parent_table: Option<String>,
+    pub foreign_key: Option<crate::ForeignKeyViolation>,
 }
 
 impl ConstraintInfo {
@@ -538,7 +538,7 @@ impl ConstraintInfo {
             column_names: cols,
             violation_regs: regs,
             row_col_names: vec![],
-            parent_table: None,
+            foreign_key: None,
         }
     }
 
@@ -556,7 +556,7 @@ impl ConstraintInfo {
             column_names: index.columns.iter().map(|col| col.name.clone()).collect(),
             violation_regs: regs,
             row_col_names: vec![],
-            parent_table: None,
+            foreign_key: None,
         }
     }
 
@@ -569,7 +569,7 @@ impl ConstraintInfo {
             column_names: vec![col],
             violation_regs: vec![],
             row_col_names: vec![],
-            parent_table: None,
+            foreign_key: None,
         }
     }
 
@@ -587,10 +587,11 @@ impl ConstraintInfo {
             column_names: vec![],
             violation_regs: regs,
             row_col_names: row_names,
-            parent_table: None,
+            foreign_key: None,
         }
     }
 
+    /// A child row references a key that no row of `parent_table` has.
     pub fn fk(
         child_table: &str,
         name: Option<String>,
@@ -606,7 +607,7 @@ impl ConstraintInfo {
             column_names: cols,
             violation_regs: regs,
             row_col_names: vec![],
-            parent_table: Some(parent_table),
+            foreign_key: Some(crate::ForeignKeyViolation::MissingParent { parent_table }),
         }
     }
 }

@@ -17,12 +17,9 @@
 //! `tursopg_returns_wrong_result` from the name. See
 //! postgres/CONTRIBUTING.md.
 //!
-//! For some foreign key errors, tursopg gives the PostgreSQL SQLSTATE with
-//! the message of SQLite. That is not a gap, because the SQLSTATE decides.
-//! Two tests in `parent_writes.rs` assert the message of tursopg, with the
-//! PostgreSQL message in a comment above them. When tursopg gives the
-//! PostgreSQL message, these tests fail: change their asserts. The other
-//! tests assert only the SQLSTATE of such an error.
+//! A violation of a deferred foreign key that COMMIT finds still has the
+//! message of SQLite and no DETAIL. That is not a gap, because the SQLSTATE
+//! decides, so a test of such an error asserts only its SQLSTATE.
 //!
 //! Run the tests with
 //! `cargo test -p turso_pg_tests --test integration_tests cross_schema_foreign_keys::`.

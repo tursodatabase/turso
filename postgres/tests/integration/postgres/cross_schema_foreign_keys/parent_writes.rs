@@ -10,11 +10,6 @@
 use super::{connect_to_users_and_profiles, connect_with_foreign_keys, rows};
 use crate::common::TempDatabase;
 
-// Not a gap: tursopg gives the PostgreSQL SQLSTATE. It gives the message of
-// SQLite and no DETAIL. PostgreSQL gives the message
-// update or delete on table "users" violates foreign key constraint "profiles_user_id_fkey" on table "profiles"
-// and the DETAIL
-// Key (id)=(1) is still referenced from table "profiles".
 #[turso_macros::test]
 fn delete_of_a_row_that_another_schema_references_fails(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
@@ -25,11 +20,18 @@ fn delete_of_a_row_that_another_schema_references_fails(db: TempDatabase) {
         .execute("DELETE FROM auth.users WHERE id = 1")
         .unwrap_err();
 
-    // THEN: the delete fails and the user stays. The error does not name the
-    // foreign key, the child table or the key.
+    // THEN: the delete fails, names the foreign key, the child table and the
+    // key, and the user stays.
     assert_eq!(error.sqlstate, "23503");
-    assert_eq!(error.message, "FOREIGN KEY constraint failed");
-    assert_eq!(error.detail, None);
+    assert_eq!(
+        error.message,
+        r#"update or delete on table "users" violates foreign key constraint "profiles_user_id_fkey" on table "profiles""#
+    );
+    assert_eq!(
+        error.detail.as_deref(),
+        Some(r#"Key (id)=(1) is still referenced from table "profiles"."#)
+    );
+    assert_eq!(error.table_name.as_deref(), Some("profiles"));
     assert_eq!(
         rows(&conn, "SELECT id FROM auth.users ORDER BY id"),
         "1 ; 2"
@@ -101,11 +103,6 @@ fn delete_of_a_parent_is_accepted_after_truncate_of_the_child_table(db: TempData
     assert_eq!(rows(&conn, "SELECT id FROM auth.users"), "2");
 }
 
-// Not a gap: tursopg gives the PostgreSQL SQLSTATE. It gives the message of
-// SQLite and no DETAIL. PostgreSQL gives the message
-// update or delete on table "users" violates foreign key constraint "profiles_user_id_fkey" on table "profiles"
-// and the DETAIL
-// Key (id)=(1) is still referenced from table "profiles".
 #[turso_macros::test]
 fn update_of_a_key_that_another_schema_references_fails(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
@@ -116,11 +113,17 @@ fn update_of_a_key_that_another_schema_references_fails(db: TempDatabase) {
         .execute("UPDATE auth.users SET id = 5 WHERE id = 1")
         .unwrap_err();
 
-    // THEN: the update fails and the key stays. The error does not name the
-    // foreign key, the child table or the key.
+    // THEN: the update fails, names the foreign key, the child table and the
+    // OLD key, and the key stays.
     assert_eq!(error.sqlstate, "23503");
-    assert_eq!(error.message, "FOREIGN KEY constraint failed");
-    assert_eq!(error.detail, None);
+    assert_eq!(
+        error.message,
+        r#"update or delete on table "users" violates foreign key constraint "profiles_user_id_fkey" on table "profiles""#
+    );
+    assert_eq!(
+        error.detail.as_deref(),
+        Some(r#"Key (id)=(1) is still referenced from table "profiles"."#)
+    );
     assert_eq!(
         rows(&conn, "SELECT id FROM auth.users ORDER BY id"),
         "1 ; 2"

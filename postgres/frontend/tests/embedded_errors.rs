@@ -590,6 +590,82 @@ fn foreign_key_update_reports_structured_fields() {
 }
 
 #[test]
+fn foreign_key_removal_of_a_referenced_parent_key_reports_structured_fields() {
+    for sql in ["DELETE FROM parent", "UPDATE parent SET id = 2"] {
+        let (_io, conn) = pg_connection_with_fk();
+        conn.execute("CREATE TABLE parent (id INT PRIMARY KEY)")
+            .unwrap();
+        conn.execute("CREATE TABLE child (pid INT REFERENCES parent(id))")
+            .unwrap();
+        conn.execute("INSERT INTO parent VALUES (1)").unwrap();
+        conn.execute("INSERT INTO child VALUES (1)").unwrap();
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "23503", "{sql}");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.table_name.as_deref(), Some("child"), "{sql}");
+        assert_eq!(
+            cv.constraint_name.as_deref(),
+            Some("child_pid_fkey"),
+            "{sql}"
+        );
+        assert_eq!(
+            e.message,
+            "update or delete on table \"parent\" violates foreign key constraint \"child_pid_fkey\" on table \"child\"",
+            "{sql}"
+        );
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (id)=(1) is still referenced from table \"child\"."),
+            "{sql}"
+        );
+        let mut stmt = conn.prepare("SELECT id FROM parent").unwrap();
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            vec![vec![Value::from_i64(1)]],
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn foreign_key_update_of_a_referenced_composite_key_reports_the_old_key() {
+    let (_io, conn) = pg_connection_with_fk();
+    conn.execute("CREATE TABLE parent (a INT, b TEXT, PRIMARY KEY (a, b))")
+        .unwrap();
+    conn.execute("CREATE TABLE child (a INT, b TEXT, CONSTRAINT child_fk FOREIGN KEY (a, b) REFERENCES parent(a, b))").unwrap();
+    conn.execute("INSERT INTO parent VALUES (1, 'x')").unwrap();
+    conn.execute("INSERT INTO child VALUES (1, 'x')").unwrap();
+    let e = exec_err(&conn, "UPDATE parent SET a = 2");
+    assert_eq!(e.sqlstate, "23503");
+    let cv = constraint_violation(&e);
+    assert_eq!(cv.constraint_name.as_deref(), Some("child_fk"));
+    assert_eq!(
+        cv.detail.as_deref(),
+        Some("Key (a, b)=(1, x) is still referenced from table \"child\".")
+    );
+}
+
+#[test]
+fn foreign_key_referenced_parent_key_shows_custom_type_values_as_the_user_wrote_them() {
+    let (_io, conn) = pg_connection_with_fk();
+    for sql in [
+        "CREATE TABLE parent (id uuid PRIMARY KEY)",
+        "CREATE TABLE child (pid uuid REFERENCES parent(id))",
+        "INSERT INTO parent VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
+        "INSERT INTO child VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let e = exec_err(&conn, "DELETE FROM parent");
+    assert_eq!(
+        constraint_violation(&e).detail.as_deref(),
+        Some(
+            "Key (id)=(a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11) is still referenced from table \"child\"."
+        )
+    );
+}
+
+#[test]
 fn constraint_details_show_custom_type_values_as_the_user_wrote_them() {
     let (_io, conn) = pg_connection();
     for sql in [

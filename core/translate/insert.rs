@@ -2000,7 +2000,7 @@ fn emit_notnulls(
                 column_names: vec![col_name],
                 violation_regs: all_regs,
                 row_col_names: all_names,
-                parent_table: None,
+                foreign_key: None,
             };
             // HaltIfNull runs for every row, so jump over the decode of the
             // reported row unless the value is NULL.

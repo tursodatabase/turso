@@ -41,11 +41,29 @@ pub struct ConstraintViolation {
     pub column_names: Vec<String>,
     pub values: Vec<crate::Value>,
     pub row_values: bool,
-    pub parent_table: Option<String>,
+    pub foreign_key: Option<ForeignKeyViolation>,
     /// Whether the row that breaks the constraint was in the table before the
     /// statement. In that case, the statement checked a new constraint or index
     /// against the rows of the table.
     pub existing_row: bool,
+}
+
+/// The side of a foreign key that a violation is on, with the table on the
+/// other side.
+#[derive(Debug, Clone)]
+pub enum ForeignKeyViolation {
+    /// A child row references a key that no row of `parent_table` has. The
+    /// table and columns of the violation are the child table and its
+    /// foreign key columns.
+    MissingParent { parent_table: String },
+    /// A DELETE or UPDATE of a parent row removes a key that rows of
+    /// `child_table` still reference. The table and columns of the violation
+    /// are the parent table and its key columns, and its values are the
+    /// removed key.
+    ReferencedParent {
+        child_table: String,
+        child_columns: Vec<String>,
+    },
 }
 
 impl ConstraintViolation {
@@ -59,7 +77,7 @@ impl ConstraintViolation {
             column_names: Vec::new(),
             values: Vec::new(),
             row_values: false,
-            parent_table: None,
+            foreign_key: None,
             existing_row: false,
         }
     }
