@@ -249,7 +249,7 @@ pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, Parse
         ("VARCHAR", _) => "varchar",
         ("BPCHAR", _) => "bpchar",
         ("CHAR", false) => "char",
-        ("TEXT" | "XML" | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY", _) => "TEXT",
+        ("TEXT", _) => "TEXT",
         ("BYTEA", false) => "bytea",
         ("BYTEA" | "BLOB", _) => "BLOB",
         _ => pg_type,
@@ -263,11 +263,12 @@ pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, Parse
     })
 }
 
-/// Refuses the date and time types that tursopg does not support, and arrays
-/// of every date and time type and of numeric, whose elements core cannot
-/// order. `_name` is PostgreSQL's name for the array of
-/// `name`. The names are compared without regard to case, so a quoted `"DATE"`
-/// is refused too, although PostgreSQL would not find a type of that name.
+/// Refuses PostgreSQL types that tursopg does not support (such as `timetz`,
+/// `xml`, `tsvector`, `tsquery`, `bit`, `varbit`, and geometric types), and
+/// arrays of every date and time type and of numeric, whose elements core
+/// cannot order. `_name` is PostgreSQL's name for the array of `name`. The
+/// names are compared without regard to case, so a quoted `"DATE"` is refused
+/// too, although PostgreSQL would not find a type of that name.
 pub(super) fn check_type_is_supported(
     name: &str,
     array_dimensions: usize,
@@ -283,6 +284,12 @@ pub(super) fn check_type_is_supported(
     // The date and time types tursopg supports, as scalars only.
     const SUPPORTED_DATETIME_TYPES: &[&str] =
         &["date", "time", "timestamp", "timestamptz", "interval"];
+    // FIXME(pg-catalog): Types with no pg_type implementation in tursopg that
+    // previously degraded silently to TEXT. Refused with 0A000 until implemented.
+    const UNSUPPORTED_TYPES: &[&str] = &[
+        "xml", "tsvector", "tsquery", "bit", "varbit", "point", "line", "lseg", "box", "path",
+        "polygon", "circle",
+    ];
     let (element, is_array) = match name.strip_prefix('_') {
         Some(element) => (element, true),
         None => (name, array_dimensions > 0),
@@ -290,6 +297,7 @@ pub(super) fn check_type_is_supported(
     let element = element.to_ascii_lowercase();
     let is_supported = match element.as_str() {
         "numeric" | "decimal" => !is_array,
+        e if UNSUPPORTED_TYPES.contains(&e) => false,
         _ => {
             !DATETIME_TYPES.contains(&element.as_str())
                 || (!is_array && SUPPORTED_DATETIME_TYPES.contains(&element.as_str()))
