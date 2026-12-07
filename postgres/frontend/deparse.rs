@@ -31,7 +31,7 @@ pub(crate) fn condition_text(
     table: &BTreeTable,
 ) -> Option<String> {
     let condition = name_reg_constants(conn, condition);
-    let printed = Printer { table }.expr(&condition)?;
+    let printed = Printer { conn, table }.expr(&condition)?;
     Some(printed.typed_text(None))
 }
 
@@ -57,7 +57,7 @@ pub(crate) fn default_text(
         }
     }
     let default = name_reg_constants(conn, default);
-    let printed = Printer { table }.expr(&default)?;
+    let printed = Printer { conn, table }.expr(&default)?;
     if printed.ty != PgType::UnknownLiteral {
         return Some(printed.text);
     }
@@ -286,6 +286,7 @@ pub(crate) fn name_reg_constants(conn: &Connection, expr: &ast::Expr) -> ast::Ex
 }
 
 struct Printer<'a> {
+    conn: &'a Connection,
     table: &'a BTreeTable,
 }
 
@@ -628,10 +629,14 @@ impl Printer<'_> {
         ))
     }
 
-    /// A role keyword, or one of the functions whose argument types this
-    /// module knows. PostgreSQL casts the arguments of other functions to
-    /// their parameter types, which are not known here.
+    /// A role keyword, a function that a user defined, or one of the
+    /// functions whose argument types this module knows. PostgreSQL casts
+    /// the arguments of other functions to their parameter types, which are
+    /// not known here.
     fn function_call(&self, name: &str, args: &[Box<ast::Expr>]) -> Option<Printed> {
+        if let Some(function) = crate::sql_functions::printed_call(self.conn, name, args.len()) {
+            return self.sql_function_call(&function, args);
+        }
         if args.is_empty() {
             return role_keyword(name).map(|keyword| Printed::new(keyword, PgType::Name));
         }
@@ -657,6 +662,36 @@ impl Printer<'_> {
             _ => return None,
         };
         Some(Printed::new(format!("{name}({arg_text})"), ty))
+    }
+
+    /// A call of `function` when each argument has the type of its
+    /// parameter, or is a quoted literal for a `text` parameter.
+    // FIXME(pg-catalog): PostgreSQL prints the cast of an argument to the
+    // type of its parameter, such as `f((a)::bigint)`, from the cast that
+    // pg_cast has for the two types. A lookup there, with the oids of the
+    // types, would print the calls that this refuses.
+    fn sql_function_call(
+        &self,
+        function: &crate::sql_functions::PrintedCall,
+        args: &[Box<ast::Expr>],
+    ) -> Option<Printed> {
+        let args = args
+            .iter()
+            .zip(&function.parameter_types)
+            .map(|(arg, parameter_type)| {
+                let arg = self.expr(arg)?;
+                match (arg.ty, PgType::of_column(parameter_type)) {
+                    (PgType::UnknownLiteral, PgType::Text) => Some(arg.typed_text(None)),
+                    (PgType::UnknownLiteral | PgType::Other, _) => None,
+                    (ty, parameter) if ty == parameter => Some(arg.text),
+                    _ => None,
+                }
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Printed::new(
+            format!("{}({})", function.name, args.join(", ")),
+            PgType::of_column(&function.return_type),
+        ))
     }
 
     /// A subquery without FROM that computes one value, such as `(SELECT
