@@ -777,6 +777,9 @@ impl DatabaseReplayGenerator {
                         }) else {
                             continue;
                         };
+                        // A changed generated column was dropped above and is added
+                        // again from the remote definition, so this changes only
+                        // regular columns.
                         if is_generated(local_column)
                             || is_generated(remote_column)
                             || same_type(local_column, remote_column)
