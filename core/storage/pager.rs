@@ -1801,6 +1801,9 @@ pub struct Pager {
     /// The boxes are the point: each one is a cursor-sized allocation.
     #[allow(clippy::vec_box)]
     cursor_allocations: Mutex<Vec<Box<std::mem::MaybeUninit<crate::storage::btree::BTreeCursor>>>>,
+    /// Cell payload buffers of closed b-tree cursors, for the next cursors on this pager
+    /// (as SQLite keeps one scratch buffer per btree instead of one per cursor).
+    cell_payload_pool: Mutex<Vec<crate::alloc::Vec<u8>>>,
 }
 
 /// Retired record buffers kept per pager. Each holds a page-sized allocation.
@@ -2099,6 +2102,7 @@ impl Pager {
             cursor_registry: Mutex::new(rustc_hash::FxHashMap::default()),
             record_pool: Mutex::new(Vec::new()),
             cursor_allocations: Mutex::new(Vec::new()),
+            cell_payload_pool: Mutex::new(Vec::new()),
         })
     }
 
@@ -2118,6 +2122,24 @@ impl Pager {
         let mut pool = self.cursor_allocations.lock();
         if pool.len() < CURSOR_POOL_SIZE {
             pool.push(allocation);
+        }
+    }
+
+    /// The cell payload buffer of an earlier cursor on this pager, if any.
+    pub(crate) fn take_cell_payload_buf(&self) -> Option<crate::alloc::Vec<u8>> {
+        self.cell_payload_pool.lock().pop()
+    }
+
+    /// Keep a closed cursor's cell payload buffer (emptied) for the next cursor. Buffers
+    /// that never grew, or grew past a page, are dropped.
+    pub(crate) fn recycle_cell_payload_buf(&self, mut buf: crate::alloc::Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > PageSize::MAX as usize {
+            return;
+        }
+        buf.clear();
+        let mut pool = self.cell_payload_pool.lock();
+        if pool.len() < CURSOR_POOL_SIZE {
+            pool.push(buf);
         }
     }
 
