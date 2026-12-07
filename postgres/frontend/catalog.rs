@@ -15,7 +15,7 @@ use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
         ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
-        ResultAliases, ScalarFuncContext, Visibility, POSTGRES_TABLE_SQL_PREFIX,
+        ForeignKeyOrder, ResultAliases, ScalarFuncContext, Visibility, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
@@ -485,6 +485,35 @@ impl Dialect for PostgresDialect {
     }
 
     fn supports_namespaces(&self) -> bool {
+        true
+    }
+
+    // FIXME(pg-catalog): PostgreSQL fires the row triggers of one event in
+    // the order of their names. The trigger that a foreign key has on its
+    // parent table has the name RI_ConstraintTrigger_a_<oid>, with the OID of
+    // the trigger. PostgreSQL compares the names as text, so the keys apply
+    // in the order in which they were created only while the OIDs have the
+    // same number of digits. Turso has no such triggers. It orders the keys
+    // by the place of the child table in the schema rows, and then by the
+    // place of the key in the table. A pg_trigger row for each foreign key
+    // would replace this.
+    fn foreign_key_order(&self) -> ForeignKeyOrder {
+        ForeignKeyOrder::OldestFirst
+    }
+
+    // FIXME(pg-triggers): PostgreSQL puts the triggers of the keys that
+    // reference a deleted or updated row in a queue, and the triggers that an
+    // action fires go to the end of that queue. So `ON DELETE RESTRICT` and
+    // `ON UPDATE RESTRICT` see the actions of the older keys of the row, but
+    // not the changes that those actions cascade to. Turso runs an action
+    // together with all that it causes. RESTRICT at its turn would then pass
+    // where PostgreSQL fails, so the check comes first. It fails where
+    // PostgreSQL passes when the action of an older key changes the same
+    // child row first: PostgreSQL 18.6 updates the child row of
+    // `x REFERENCES p(u) ON UPDATE CASCADE` and a later
+    // `x REFERENCES p(u) ON UPDATE RESTRICT` when `p.u` changes. A queue of
+    // trigger events for each statement would replace this.
+    fn checks_restrict_before_actions(&self) -> bool {
         true
     }
 

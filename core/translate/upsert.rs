@@ -22,7 +22,7 @@ use crate::translate::expr::{unwrap_parens, BindScope, QueryBindContext};
 use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::fkeys::{
     affected_parent_fks_for_update, emit_fk_child_update_counters, emit_fk_update_parent_actions,
-    fire_fk_update_actions,
+    fire_fk_update_actions, has_post_update_fk_steps,
 };
 use crate::translate::insert::{
     emit_insert_returning_row, emit_remember_written_rowid, format_unique_violation_desc,
@@ -853,12 +853,7 @@ pub fn emit_upsert(
         _ => crate::alloc::vec![],
     };
     let has_parent_fk_checks = !affected_parent_fks.is_empty();
-    let has_parent_fk_actions = affected_parent_fks.iter().any(|fk| {
-        matches!(
-            fk.fk.on_update,
-            ast::RefAct::Cascade | ast::RefAct::SetNull | ast::RefAct::SetDefault
-        )
-    });
+    let has_parent_fk_actions = has_post_update_fk_steps(resolver, &affected_parent_fks);
     let preserved_old_registers: Option<Vec<usize>> = if let Some(btree_table) = table_btree {
         let relevant_before_update_triggers = get_triggers_including_temp(
             resolver,
@@ -1535,8 +1530,8 @@ pub fn emit_upsert(
         }
     }
 
-    // Fire FK actions (CASCADE, SET NULL, SET DEFAULT) for parent-side updates.
-    // This must be done after the update is complete but before AFTER triggers.
+    // Fire FK actions (CASCADE, SET NULL, SET DEFAULT) and per-turn RESTRICT checks
+    // for parent-side updates. This must be done after the update is complete but before AFTER triggers.
     if let Some(bt) = table.btree() {
         if has_parent_fk_actions {
             fire_fk_update_actions(
