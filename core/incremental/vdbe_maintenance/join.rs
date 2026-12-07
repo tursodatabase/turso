@@ -1,16 +1,14 @@
 use super::binding::{make_joined_table, remap_bound_expr, BindingRemap};
-use super::output::{DeltaSource, EmittedNodeOutput, NodeOutput, NodeOutputContract};
-use super::plan::OperatorStateDef;
+use super::output::{DeltaSource, EmittedNodeOutput, MaintenanceNode, NodeOutput};
 use super::stream::{
-    emit_ephemeral_delta_row, open_ephemeral_delta, scratch_table, ArrangementHandle,
-    ArrangementIdentityColumn, DeltaIdentity,
+    emit_ephemeral_delta_row, scratch_table, ArrangementHandle, ArrangementIdentityColumn,
+    DeltaIdentity,
 };
 use super::MaintenanceInput;
 use crate::ast;
 use crate::incremental::dag;
 use crate::namespace::NamespaceId;
 use crate::schema::Schema;
-use crate::security::roles::RoleId;
 use crate::sync::Arc;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::Resolver;
@@ -19,7 +17,7 @@ use crate::translate::plan::TableReferences;
 use crate::turso_assert;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{to_u32, CmpInsFlags, InsertFlags, Insn, RegisterOrLiteral};
-use crate::{Connection, LimboError, Result};
+use crate::{LimboError, Result};
 
 const JOIN_ARITY: usize = 2;
 
@@ -400,7 +398,7 @@ fn emit_join_phase(
                 _ => program.emit_column_or_rowid(cursor_ids[pos], physical_column, value_reg),
             }
             let bound = remap_bound_expr(expr, &binding_remap)?;
-            resolver.cache_expr_reg(std::borrow::Cow::Owned(bound), value_reg, false);
+            resolver.cache_expr_reg(std::borrow::Cow::Owned(bound), value_reg);
         }
         for (binding_index, binding) in input.schema.bindings.iter().enumerate() {
             let rowid_reg = program.alloc_register();
@@ -426,7 +424,6 @@ fn emit_join_phase(
                     table: phase_id,
                 }),
                 rowid_reg,
-                false,
             );
         }
     }
@@ -491,18 +488,14 @@ fn emit_join_phase(
 ///
 /// The returned emitted output is validated against the node's planned
 /// identity and binding namespace before the dispatcher can publish it.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_inner_join(
     program: &mut ProgramBuilder,
-    view_name: &str,
-    node_id: dag::NodeId,
-    output_contract: &NodeOutputContract,
+    node: MaintenanceNode,
     contract: &JoinContract,
     input: MaintenanceInput,
-    schema: &Schema,
-    connection: &Arc<Connection>,
+    resolver: &mut Resolver<'_>,
 ) -> Result<EmittedNodeOutput> {
-    let width = output_contract.schema.len();
+    let width = node.output().schema.len();
     let natural_width = contract
         .inputs
         .iter()
@@ -513,66 +506,18 @@ pub(super) fn emit_inner_join(
         "join physical inputs must match the planned output schema"
     );
 
-    let channel = open_ephemeral_delta(
-        program,
-        &format!("{view_name}_join_delta_{node_id}"),
-        output_contract.schema.as_ref().clone(),
-        output_contract.emitted_identity,
-        output_contract.binding_rowids.clone(),
-    )?;
-    let eph_cursor_id = channel.cursor_id;
+    let channel = node.open_emitted_delta(program, "join")?;
 
     // [transport identity..., binding rowids..., natural join row..., weight].
     let eph_rec_start = program.alloc_registers(channel.record_width());
     let eph_value_start = eph_rec_start + channel.value_start;
     let eph_weight_reg = eph_rec_start + channel.weight_column;
-    let eph_rowid_reg = program.alloc_register();
-    let eph_record_reg = program.alloc_register();
-
-    let syms = connection.syms.read();
-    let qualifiers = connection.qualifiers(schema);
-    let mut resolver = Resolver::new(
-        schema,
-        connection.database_schemas(),
-        &connection.temp.database,
-        connection.attached_databases(),
-        &qualifiers,
-        &syms,
-        connection.experimental_custom_types_enabled(),
-        connection.get_dqs_dml().into(),
-        connection.dialect().get_internal_dialect(),
-        None,
-        RoleId::SUPERUSER,
-        crate::statement::StatementOrigin::InternalHelper,
-    );
-
-    let emit_eph_insert = |program: &mut ProgramBuilder| {
-        program.emit_insn(Insn::MakeRecord {
-            start_reg: to_u32(eph_rec_start),
-            count: to_u32(channel.record_width()),
-            dest_reg: to_u32(eph_record_reg),
-            index_name: None,
-            affinity_str: None,
-        });
-        program.emit_insn(Insn::NewRowid {
-            cursor: eph_cursor_id,
-            rowid_reg: eph_rowid_reg,
-            prev_largest_reg: 0,
-        });
-        program.emit_insn(Insn::Insert {
-            cursor: eph_cursor_id,
-            key_reg: eph_rowid_reg,
-            record_reg: eph_record_reg,
-            flag: InsertFlags::new().is_ephemeral_table_insert(),
-            table_name: String::new(),
-        });
-    };
 
     for &(sides, negate) in binary_join_phases(input) {
         emit_join_phase(
             program,
-            &mut resolver,
-            view_name,
+            resolver,
+            node.view_name,
             contract,
             &sides,
             negate,
@@ -699,14 +644,13 @@ pub(super) fn emit_inner_join(
                     destination == eph_value_start + width,
                     "join stream row does not match its declared schema"
                 );
-                emit_eph_insert(program);
+                channel.emit_append(program, eph_rec_start);
                 Ok(())
             },
         )?;
     }
 
-    drop(syms);
-    EmittedNodeOutput::from_ephemeral(node_id, channel, output_contract)
+    node.emitted(channel)
 }
 
 /// Emit a semi or anti join: the rows of the first input that some (semi) or
@@ -730,19 +674,16 @@ pub(super) fn emit_inner_join(
 /// delta rows, and visiting each row once means every decision reads the
 /// row's final counts. A row inserted and deleted by the same statement
 /// therefore never reaches the output.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_semi_or_anti_join(
     program: &mut ProgramBuilder,
-    view_name: &str,
-    node_id: dag::NodeId,
+    node: MaintenanceNode,
     kind: dag::JoinKind,
     contract: &JoinContract,
-    output_contract: &NodeOutputContract,
     input: MaintenanceInput,
-    operator_state: &OperatorStateDef,
     schema: &Schema,
-    connection: &Arc<Connection>,
+    resolver: &mut Resolver<'_>,
 ) -> Result<EmittedNodeOutput> {
+    let view_name = node.view_name;
     let keeps_matched_rows = match kind {
         dag::JoinKind::Semi => true,
         dag::JoinKind::Anti => false,
@@ -753,13 +694,7 @@ pub(super) fn emit_semi_or_anti_join(
         }
     };
     let rows = &contract.inputs[0];
-    let output = open_ephemeral_delta(
-        program,
-        &format!("{view_name}_semi_join_delta_{node_id}"),
-        output_contract.schema.as_ref().clone(),
-        output_contract.emitted_identity,
-        output_contract.binding_rowids.clone(),
-    )?;
+    let output = node.open_emitted_delta(program, "semi_join")?;
     if output.width != rows.schema.len()
         || output.identity_width() != 1
         || !matches!(
@@ -773,7 +708,7 @@ pub(super) fn emit_semi_or_anti_join(
         ));
     }
 
-    let state_name = operator_state.match_counts_table_name()?.to_string();
+    let state_name = node.state.match_counts_table_name()?.to_string();
     let state_table = schema
         .get_btree_table(NamespaceId::ROOT, &state_name)
         .ok_or_else(|| {
@@ -781,23 +716,6 @@ pub(super) fn emit_semi_or_anti_join(
                 "semi or anti join state {state_name} of materialized view {view_name} not found"
             ))
         })?;
-
-    let syms = connection.syms.read();
-    let qualifiers = connection.qualifiers(schema);
-    let mut resolver = Resolver::new(
-        schema,
-        connection.database_schemas(),
-        &connection.temp.database,
-        connection.attached_databases(),
-        &qualifiers,
-        &syms,
-        connection.experimental_custom_types_enabled(),
-        connection.get_dqs_dml().into(),
-        connection.dialect().get_internal_dialect(),
-        None,
-        RoleId::SUPERUSER,
-        crate::statement::StatementOrigin::InternalHelper,
-    );
 
     let state_cursor = program.alloc_cursor_id(CursorType::BTreeTable(state_table.clone()));
     program.emit_insn(Insn::OpenWrite {
@@ -933,7 +851,7 @@ pub(super) fn emit_semi_or_anti_join(
     for &(sides, negate) in binary_join_phases(input) {
         emit_join_phase(
             program,
-            &mut resolver,
+            resolver,
             view_name,
             contract,
             &sides,
@@ -1240,8 +1158,7 @@ pub(super) fn emit_semi_or_anti_join(
         description_reg: None,
     });
     program.preassign_label_to_next_insn(end_label);
-    drop(syms);
-    EmittedNodeOutput::from_ephemeral(node_id, output, output_contract)
+    node.emitted(output)
 }
 
 /// Emit the subroutine that adds one change to a row's sums in the scratch

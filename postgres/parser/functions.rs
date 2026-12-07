@@ -309,10 +309,9 @@ static PG_FUNCS: phf::Map<&'static str, PgFunc> = phf_map! {
 /// functions that return the same one for every argument type. Names are
 /// matched ignoring case. The list was copied by hand from PostgreSQL 18's
 /// pg_proc; functions returning timestamp or timestamptz are left out because
-/// tursopg supports both. Functions returning date stay listed: tursopg
-/// supports the date type, but it has not implemented these functions. age()
-/// is listed although age(xid) returns an integer, because tursopg has no xid
-/// type.
+/// tursopg supports both. Functions returning date or interval stay listed
+/// unless tursopg implements them: it supports the types, but not these
+/// functions.
 #[rustfmt::skip]
 pub fn datetime_result_type(name: &str) -> Option<&'static str> {
     Some(match name.to_ascii_lowercase().as_str() {
@@ -323,12 +322,43 @@ pub fn datetime_result_type(name: &str) -> Option<&'static str> {
         "timetz" | "timetz_in" | "timetz_larger" | "timetz_mi_interval" | "timetz_pl_interval"
         | "timetz_recv" | "timetz_smaller" | "interval_pl_timetz" => "timetz",
         "interval" | "interval_in" | "interval_larger" | "interval_smaller" | "interval_avg"
-        | "interval_div" | "interval_mi" | "interval_mul" | "interval_pl" | "interval_recv"
-        | "interval_sum" | "interval_um" | "justify_days" | "justify_hours" | "justify_interval"
-        | "make_interval" | "mul_d_interval" | "percentile_cont_interval_final" | "time_mi_time"
-        | "timestamp_mi" | "timestamptz_mi" | "age" => "interval",
+        | "interval_recv" | "interval_sum" | "percentile_cont_interval_final" | "time_mi_time" => "interval",
         _ => return None,
     })
+}
+
+/// FIXME(pg-catalog): The functions behind the operators of intervals and
+/// times, which the frontend registers under the names of their `oprcode`. A
+/// call by name has no result type, because only the operator that chooses the
+/// function gives it one, so the translator refuses it. Resolving a call by the
+/// `prorettype` of its pg_proc row replaces this.
+pub fn is_operator_function_of_time(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "interval_pl"
+            | "interval_mi"
+            | "interval_um"
+            | "interval_mul"
+            | "mul_d_interval"
+            | "interval_div"
+            | "timestamp_mi"
+            | "timestamptz_mi"
+            | "timestamp_pl_interval"
+            | "timestamp_mi_interval"
+            | "interval_pl_timestamp"
+            | "timestamptz_pl_interval"
+            | "timestamptz_mi_interval"
+            | "interval_pl_timestamptz"
+            | "date_pl_interval"
+            | "date_mi_interval"
+            | "interval_pl_date"
+            | "time_pl_interval"
+            | "time_mi_interval"
+            | "interval_pl_time"
+            | "time_mi_time"
+            | "datetime_pl"
+            | "timedate_pl"
+    )
 }
 
 #[cfg(test)]

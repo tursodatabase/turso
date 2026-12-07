@@ -1081,6 +1081,29 @@ impl WriteBaseline {
     }
 }
 
+/// The registers of a program that runs a subprogram, which the program lends
+/// to the subprogram for one step. A NEW or OLD column of a trigger, and a key
+/// of a foreign key action, is a register of the caller. The Param opcode of
+/// the subprogram reads it here, so the subprogram gets no copy of it.
+#[derive(Debug)]
+pub(crate) struct CallerRegisters {
+    registers: registers::Registers,
+    /// For each parameter of the subprogram, the caller register that holds
+    /// its value.
+    param_registers: crate::sync::Arc<[usize]>,
+}
+
+impl CallerRegisters {
+    /// The value of parameter `index` of the subprogram.
+    fn parameter(&self, index: NonZero<usize>) -> Value {
+        let register = *self
+            .param_registers
+            .get(index.get() - 1)
+            .expect("the caller gives a register for each parameter of a subprogram");
+        self.registers[register].get_value().clone()
+    }
+}
+
 pub struct ProgramState {
     /// Instructions left before the next interrupt/progress check of
     /// normal_step; reloaded with `check_interval` each time it reaches zero.
@@ -1126,6 +1149,9 @@ pub struct ProgramState {
     pub(crate) index_methods_finalized: bool,
     cursor_seqs: Vec<i64>,
     registers: registers::Registers,
+    /// The registers of the program that runs this program as a subprogram,
+    /// while the caller lends them for one step. None at all other times.
+    caller: Option<CallerRegisters>,
     /// Trace state: register snapshot for diffing.
     pre_op_registers: Option<Box<[String]>>,
     pub(crate) result_row: Option<Row>,
@@ -1340,6 +1366,7 @@ impl ProgramState {
             index_methods_finalized: false,
             cursor_seqs,
             registers,
+            caller: None,
             pre_op_registers: None,
             result_row: None,
             last_compare: None,
@@ -1454,6 +1481,32 @@ impl ProgramState {
         Ok(())
     }
 
+    /// Lends `registers`, the registers of the program that runs this program
+    /// as a subprogram, to this program for one step. `param_registers` has
+    /// the caller register of each parameter of this program.
+    pub(crate) fn lend_caller_registers(
+        &mut self,
+        registers: registers::Registers,
+        param_registers: crate::sync::Arc<[usize]>,
+    ) {
+        turso_assert!(
+            self.caller.is_none(),
+            "a subprogram already holds the registers of its caller"
+        );
+        self.caller = Some(CallerRegisters {
+            registers,
+            param_registers,
+        });
+    }
+
+    /// Gives back the registers that [Self::lend_caller_registers] lent.
+    pub(crate) fn take_caller_registers(&mut self) -> registers::Registers {
+        self.caller
+            .take()
+            .expect("the caller lent its registers for this step")
+            .registers
+    }
+
     pub fn clear_bindings(&mut self) {
         self.parameters.clear();
     }
@@ -1477,6 +1530,10 @@ impl ProgramState {
         turso_assert!(
             !self.is_active_read && !self.is_active_destroy,
             "resetting a statement still counted as an active reader"
+        );
+        turso_assert!(
+            self.caller.is_none(),
+            "resetting a subprogram that holds the registers of its caller"
         );
         self.io_completions = None;
         self.extension_state = crate::native_ext::ExtensionState::None;
@@ -2084,18 +2141,6 @@ impl ProgramState {
         self.bloom_filters.entry(cursor_id).or_default()
     }
 
-    /// Gets or creates a bloom filter with a specific capacity for the given cursor ID.
-    pub fn get_or_create_bloom_filter_with_capacity(
-        &mut self,
-        cursor_id: usize,
-        expected_items: u32,
-        false_positive_rate: f32,
-    ) -> &mut BloomFilter {
-        self.bloom_filters
-            .entry(cursor_id)
-            .or_insert_with(|| BloomFilter::with_capacity(expected_items, false_positive_rate))
-    }
-
     /// Gets an existing bloom filter for the given cursor ID.
     pub fn get_bloom_filter(&self, cursor_id: usize) -> Option<&BloomFilter> {
         self.bloom_filters.get(&cursor_id)
@@ -2104,16 +2149,6 @@ impl ProgramState {
     /// Gets a mutable reference to an existing bloom filter for the given cursor ID.
     pub fn get_bloom_filter_mut(&mut self, cursor_id: usize) -> Option<&mut BloomFilter> {
         self.bloom_filters.get_mut(&cursor_id)
-    }
-
-    /// Removes and drops the bloom filter for the given cursor ID.
-    pub fn remove_bloom_filter(&mut self, cursor_id: usize) {
-        self.bloom_filters.remove(&cursor_id);
-    }
-
-    /// Checks if a bloom filter exists for the given cursor ID.
-    pub fn has_bloom_filter(&self, cursor_id: usize) -> bool {
-        self.bloom_filters.contains_key(&cursor_id)
     }
 
     pub fn get_fk_immediate_violations_during_stmt(&self) -> isize {

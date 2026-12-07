@@ -10,11 +10,11 @@ use crate::{
     translate::{
         collate::{comparison_collation, in_list_collation, CollationSeq},
         expr::{
-            as_binary_components, bind_self_reference,
+            as_binary_components, bound_to_table,
             expr_contains_function_that_changes_within_statement, get_expr_affinity,
-            truth_test_rhs, unwrap_parens, walk_expr_mut, SelfReference, WalkControl,
+            truth_test_rhs, unwrap_parens, walk_expr_mut, WalkControl,
         },
-        expression_index::normalize_expr_for_index_matching,
+        expression_index::index_expression_position,
         plan::{
             is_non_null_literal, JoinInfo, JoinOrderMember, JoinOrigin, JoinedTable,
             NonFromClauseSubquery, Plan, QueryDestination, SubqueryState, TableReferences,
@@ -882,19 +882,23 @@ pub fn table_constraints_from_where_clause(
             {
                 continue;
             }
-            // Resolve the comparison affinity once per term per SQLite's
-            // `comparisonAffinity` (see `Constraint::comparison_affinity`)
-            // and propagate it to every constraint derived from this term.
-            let cmp_aff = operator
-                .as_ast_operator()
-                .filter(|op| op.is_comparison())
-                .map(|_| {
-                    comparison_affinity(
-                        lhs,
-                        rhs,
-                        &ExprContext::new(Some(table_references), resolver),
-                    )
-                });
+            // The comparison affinity of the term, per SQLite's
+            // `comparisonAffinity` (see `Constraint::comparison_affinity`).
+            // Each constraint derived from this term gets it. It is found
+            // only for a constraint, because most terms constrain no column
+            // of this table.
+            let cmp_aff = || {
+                operator
+                    .as_ast_operator()
+                    .filter(|op| op.is_comparison())
+                    .map(|_| {
+                        comparison_affinity(
+                            lhs,
+                            rhs,
+                            &ExprContext::new(Some(table_references), resolver),
+                        )
+                    })
+            };
             let cmp_collation = match operator.as_ast_operator() {
                 Some(op) if op.is_comparison() => {
                     Some(decide_once(&mut term_collations[i], || {
@@ -908,7 +912,6 @@ pub fn table_constraints_from_where_clause(
                 _ => None,
             };
             let is_op = matches!(operator.as_ast_operator(), Some(ast::Operator::Is));
-            let outer_join_compatible = can_use_before_null_extension(is_op);
             // See [Constraint::null_matching]. The constraining value sits
             // on the opposite side of the constrained column.
             let null_matching =
@@ -998,9 +1001,9 @@ pub fn table_constraints_from_where_clause(
                     lhs_mask,
                     selectivity,
                     usable: true,
-                    outer_join_compatible,
+                    outer_join_compatible: can_use_before_null_extension(is_op),
                     is_rowid,
-                    comparison_affinity: cmp_aff,
+                    comparison_affinity: cmp_aff(),
                     null_matching: null_matching(constraining),
                     collation: cmp_collation.clone(),
                     constraining_expr_changes_within_statement: changes_within_statement(
@@ -1037,12 +1040,6 @@ pub fn table_constraints_from_where_clause(
                 .unwrap_or(params.rows_per_table_fallback as u64)
                 as f64;
             let selectivity = estimate_in_selectivity(estimated_values, row_count, *not);
-            // SQLite's `comparisonAffinity` for IN-list (`x IN (lit, ...)`)
-            // is the LHS column's affinity; the RHS literals are not folded.
-            let cmp_aff = Some(get_expr_affinity(
-                lhs,
-                &ExprContext::new(Some(table_references), resolver),
-            ));
             let cmp_collation = Some(decide_once(&mut term_collations[i], || {
                 in_list_collation(
                     lhs,
@@ -1054,6 +1051,12 @@ pub fn table_constraints_from_where_clause(
             if let Some((table_col_pos, is_rowid)) =
                 in_operand_column(lhs, table_reference.internal_id, rowid_alias_column)
             {
+                // SQLite's `comparisonAffinity` for IN-list (`x IN (lit, ...)`)
+                // is the LHS column's affinity; the RHS literals are not folded.
+                let cmp_aff = Some(get_expr_affinity(
+                    lhs,
+                    &ExprContext::new(Some(table_references), resolver),
+                ));
                 cs.constraints.push(Constraint {
                     where_clause_pos: (i, BinaryExprSide::Rhs),
                     operator: ConstraintOperator::In {
@@ -1200,11 +1203,10 @@ pub fn table_constraints_from_where_clause(
         {
             if let Some(position_in_index) = match constraint.table_col_pos {
                 Some(pos) => index.column_table_pos_to_index_pos(pos),
-                None => constraint.expr.as_ref().and_then(|e| {
-                    let normalized =
-                        normalize_expr_for_index_matching(e, table_reference, table_references);
-                    index.expression_to_index_pos(&normalized)
-                }),
+                None => constraint
+                    .expr
+                    .as_ref()
+                    .and_then(|e| index_expression_position(index, e, table_reference)),
             } {
                 // An index seek compares keys with the index column's
                 // collation, so the index serves the term only when that
@@ -1234,7 +1236,6 @@ pub fn table_constraints_from_where_clause(
                                     index,
                                     table_reference,
                                     where_clause,
-                                    resolver,
                                 )
                                 .is_some())
                     }) {
@@ -1262,8 +1263,7 @@ pub fn table_constraints_from_where_clause(
         if let Some(idx) = &c.index {
             if idx.where_clause.is_some()
                 && c.refs.is_empty()
-                && partial_index_predicate_terms(idx, table_reference, where_clause, resolver)
-                    .is_none()
+                && partial_index_predicate_terms(idx, table_reference, where_clause).is_none()
             {
                 // A partial index with no column constraints can still drive a
                 // scan, but only if every conjunct of its WHERE clause is implied
@@ -1697,6 +1697,7 @@ fn iif_condition(expr: &ast::Expr) -> Option<&ast::Expr> {
             order_by: _order_by,
             within_group: _within_group,
             filter_over: _filter_over,
+            schema_expr: _schema_expr,
         } if matches!(
             Func::resolve_function(name.as_str(), args.len()),
             Ok(Some(Func::Scalar(ScalarFunc::Iif)))
@@ -1836,11 +1837,9 @@ pub(super) fn partial_index_predicate_terms(
     index: &Index,
     table_reference: &JoinedTable,
     query_where_clause: &[WhereTerm],
-    resolver: &Resolver,
 ) -> Option<SmallVec<[usize; 4]>> {
     let index_where = index
-        .where_clause
-        .as_ref()
+        .bound_where_clause()
         .expect("partial_index_predicate_terms requires a partial index");
     let usable_terms = || {
         query_where_clause
@@ -1852,30 +1851,7 @@ pub(super) fn partial_index_predicate_terms(
     // table reference so it can be compared symmetrically against bound query
     // WHERE terms. Each conjunct of the index WHERE must be implied by some
     // query WHERE term for the partial index to be safe to use.
-    let mut bound = (**index_where).clone();
-    // The rule for each place that binds an index expression or a partial
-    // index WHERE clause when it plans a statement: a bind error means that
-    // no query expression matches that expression. For a partial index WHERE
-    // clause, the partial index then cannot be used. For an index
-    // expression, only that column of the index matches nothing; the other
-    // columns of the index can still be used, as in SQLite. For example, with
-    // `CREATE INDEX i ON t(a, nosuchfn(b))`, `SELECT a FROM t WHERE a = 1`
-    // uses `COVERING INDEX i (a=?)`. CREATE INDEX bound the expression, so
-    // the bind fails here only for what this connection cannot bind, such as
-    // an unknown function. SQLite ignores an unknown function while it loads
-    // the schema (init.busy in resolve.c), and then no query expression is
-    // equal to the index expression (sqlite3ExprCompare,
-    // whereUsablePartialIndex). Writes to the table fail. The binder has no
-    // typed error for this, so every bind error follows the rule.
-    bind_self_reference(
-        &mut bound,
-        &table_reference.table,
-        table_reference.internal_id,
-        table_reference.namespace,
-        SelfReference::PartialIndexWhere,
-        resolver,
-    )
-    .ok()?;
+    let mut bound = bound_to_table(index_where, table_reference.internal_id);
     rewrite_between_exprs(&mut bound, None).ok()?;
     let mut index_conjuncts: Vec<ast::Expr> = Vec::new();
     break_predicate_at_and_boundaries(bound, &mut index_conjuncts);
@@ -1934,27 +1910,16 @@ pub(crate) fn partial_index(index: Option<&Arc<Index>>) -> Option<&Index> {
 /// first so that leaf comparisons can dispatch through the standard
 /// `estimate_selectivity` path — picking up ANALYZE stats when available.
 pub fn estimate_partial_index_where_selectivity(
-    where_expr: &ast::Expr,
+    index: &Index,
     table_reference: &JoinedTable,
     schema: &Schema,
     available_indexes: &AvailableIndexes,
     params: &CostModelParams,
-    resolver: &Resolver,
 ) -> f64 {
-    let mut bound = where_expr.clone();
-    // A bind error means that the partial index cannot be used (see
-    // partial_index_predicate_terms), so the estimate does not matter: assume
-    // every row.
-    let Ok(()) = bind_self_reference(
-        &mut bound,
-        &table_reference.table,
-        table_reference.internal_id,
-        table_reference.namespace,
-        SelfReference::PartialIndexWhere,
-        resolver,
-    ) else {
-        return 1.0;
-    };
+    let where_expr = index
+        .bound_where_clause()
+        .expect("estimate_partial_index_where_selectivity requires a partial index");
+    let bound = bound_to_table(where_expr, table_reference.internal_id);
     estimate_bound_expr_selectivity(&bound, table_reference, schema, available_indexes, params)
 }
 
@@ -2366,7 +2331,6 @@ pub(crate) fn summarize_binary_term_for_index(
         affinity,
         table_reference,
         query_where_clause,
-        resolver,
     );
     if constraint_refs.is_empty() {
         return None;
@@ -2432,7 +2396,6 @@ pub(crate) fn analyze_binary_term_for_index(
         affinity,
         table_reference,
         query_where_clause,
-        resolver,
     );
 
     // If no index can be used, this term is not indexable
@@ -2530,7 +2493,6 @@ fn find_best_index_for_constraint(
     affinity: Affinity,
     table_reference: &JoinedTable,
     query_where_clause: &[WhereTerm],
-    resolver: &Resolver,
 ) -> (Option<Arc<Index>>, Vec<RangeConstraintRef>) {
     // Handle implicit rowid (no alias column, table_col_pos is None)
     if is_rowid && table_col_pos.is_none() {
@@ -2571,7 +2533,6 @@ fn find_best_index_for_constraint(
                     index.as_ref(),
                     table_reference,
                     query_where_clause,
-                    resolver,
                 )
                 .is_none()
             {

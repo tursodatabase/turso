@@ -7,13 +7,13 @@ use turso_macros::spec;
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
     create_seek_range, ChainView, IndexKeyProbe, MVTableId, MvStore, MvccReadSnapshot, Row, RowID,
-    RowKey, RowVersions, SortableIndexKey,
+    RowKey, RowVersions, SortableIndexKey, TxSharedState,
 };
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
 use crate::mvcc::yield_points::inject_io_yield;
 use crate::storage::btree::{BTreeCursor, BTreeKey, CursorTrait};
-use crate::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use crate::sync::atomic::Ordering as AtomicOrdering;
 use crate::sync::Arc;
 use crate::translate::plan::IterationDirection;
 use crate::types::{
@@ -137,20 +137,21 @@ fn current_pos_is_only_row_of_seek_key(
     seek_key: &SeekKey<'_>,
     mv_cursor_type: &MvccCursorType,
 ) -> Result<bool> {
-    if !seek_key_names_one_row(seek_key, mv_cursor_type)? {
-        return Ok(false);
-    }
     Ok(match (current_row_id, seek_key, mv_cursor_type) {
         (RowKey::Int(current), SeekKey::TableRowId(target), MvccCursorType::Table) => {
             *current == *target
         }
         (RowKey::Record(current), SeekKey::IndexKey(target), MvccCursorType::Index(index_info)) => {
-            compare_immutable(
-                target.get_values_inline()?.iter(),
-                current.key.get_values_inline()?.iter(),
-                &index_info.key_info[..target.column_count()],
-            )
-            .is_eq()
+            // This is the check of `seek_key_names_one_row`. The seek key is decoded once
+            // for both checks, because each seek with an equality operator comes here.
+            let target_values = target.get_values_inline()?;
+            index_key_matches_at_most_one_row(&target_values, index_info)
+                && compare_immutable(
+                    target_values.iter(),
+                    current.key.get_values_inline()?.iter(),
+                    &index_info.key_info[..target.column_count()],
+                )
+                .is_eq()
         }
         _ => false,
     })
@@ -578,9 +579,10 @@ pub struct MvccLazyCursor<Clock: LogicalClock + 'static, A: ConcurrentAllocator 
     /// type, read before the MVCC peek was taken.
     /// See [`Self::mvcc_head_is_stale`].
     mvcc_peek_epoch: u64,
-    /// The write counter of the cursor's transaction. See [`Self::mvcc_head_is_stale`].
-    tx_writes: Arc<AtomicU64>,
-    /// The value of `tx_writes` before the MVCC peek was taken.
+    /// The write counter and the abort flag of the cursor's transaction. See
+    /// [`Self::mvcc_head_is_stale`] and [`Self::tx_should_abort`].
+    tx_shared: Arc<TxSharedState>,
+    /// The value of the write counter before the MVCC peek was taken.
     mvcc_peek_tx_writes: u64,
     /// The work counters of the statement that opened the cursor.
     /// See [`crate::vdbe::metrics::CursorWork`].
@@ -617,7 +619,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         // older snapshot. The WAL read mark keeps the pages readable; this keeps the in-memory
         // root_page -> table_id reverse lookup snapshot-consistent. See `retired_rootpages`.
         let snapshot = db.read_snapshot(tx_id)?;
-        let tx_writes = db.tx_writes(tx_id)?;
+        let tx_shared = db.tx_shared_state(tx_id)?;
         let table_id = if connection.experimental_mvcc_passive_checkpoint_enabled() {
             // Under PASSIVE checkpointing a transaction can capture a schema cookie older than
             // the drop committed within its own snapshot (the drop publishes its cookie after
@@ -657,7 +659,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             mvcc_range_end: None,
             index_shadow_scan: IndexShadowScan::default(),
             mvcc_peek_epoch: 0,
-            tx_writes,
+            tx_shared,
             mvcc_peek_tx_writes: 0,
             work: new_cursor_work_handle(),
         })
@@ -700,7 +702,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
 
     /// Returns the current row as an immutable record.
     pub fn current_row(&mut self) -> IOResultOr<Option<&crate::types::ImmutableRecord>> {
-        if self.db.tx_should_abort(self.tx_id) {
+        if self.tx_should_abort() {
             return Err(LimboError::CommitDependencyAborted.into());
         }
         if self.get_null_flag() {
@@ -764,6 +766,14 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             }
             CursorPosition::End => Ok(IOResult::Done(None)),
         }
+    }
+
+    /// [`MvStore::tx_should_abort`] for the transaction of the cursor. The flag of the
+    /// transaction only goes from false to true, so a false flag gives the same answer
+    /// without the lookup of the transaction. [`Self::current_row`] checks it for each row.
+    fn tx_should_abort(&self) -> bool {
+        self.tx_shared.abort_now.load(AtomicOrdering::Acquire)
+            && self.db.tx_should_abort(self.tx_id)
     }
 
     pub fn read_mvcc_current_row(&self) -> Result<Option<Row>> {
@@ -924,7 +934,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     /// Records the state of the MvStore before the MvStore head is positioned.
     fn note_mvcc_head_positioned(&mut self) {
         self.mvcc_peek_epoch = self.mvcc_rows_epoch();
-        self.mvcc_peek_tx_writes = self.tx_writes.load(AtomicOrdering::SeqCst);
+        self.mvcc_peek_tx_writes = self.tx_shared.writes.load(AtomicOrdering::SeqCst);
     }
 
     /// Whether the MvStore head can be stale: a write of the cursor's own transaction came
@@ -940,7 +950,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             // atomic load, so it is checked first.
             return false;
         }
-        if self.tx_writes.load(AtomicOrdering::SeqCst) != self.mvcc_peek_tx_writes {
+        if self.tx_shared.writes.load(AtomicOrdering::SeqCst) != self.mvcc_peek_tx_writes {
             return true;
         }
         self.mvcc_peek_epoch = epoch;
@@ -1212,7 +1222,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         let eq_bound = eq_bound.as_ref();
         let btree_key = Self::key_under_bound(&dual_peek.btree_peek, eq_bound);
         let btree_probe = match btree_key {
-            Some(RowKey::Record(key)) => Some(IndexKeyProbe::new(key)),
+            Some(RowKey::Record(key)) => Some(IndexKeyProbe::new(&**key)),
             _ => None,
         };
         // The order of the B-tree head relative to an entry that comes before it.
@@ -1512,7 +1522,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         self.table_iterator = None;
         self.index_iterator = None;
         self.mvcc_range_end.clone_from(&end);
-        fn range<K: Ord>(
+        fn range<K>(
             start: Bound<K>,
             end: Option<K>,
             dir: IterationDirection,
@@ -1548,14 +1558,20 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 ));
             }
             MvccCursorType::Index(_) => {
+                // The skip list compares each key on the search path and each key of the
+                // walk with a bound. A probe reads the first integer of the bound once.
                 let start = match start {
-                    Bound::Included(RowKey::Record(key)) => Bound::Included(key.as_ref().clone()),
-                    Bound::Excluded(RowKey::Record(key)) => Bound::Excluded(key.as_ref().clone()),
+                    Bound::Included(RowKey::Record(key)) => {
+                        Bound::Included(IndexKeyProbe::new(key))
+                    }
+                    Bound::Excluded(RowKey::Record(key)) => {
+                        Bound::Excluded(IndexKeyProbe::new(key))
+                    }
                     Bound::Unbounded => Bound::Unbounded,
                     _ => unreachable!("index keys are records"),
                 };
                 let end = end.map(|key| match key {
-                    RowKey::Record(key) => key.as_ref().clone(),
+                    RowKey::Record(key) => IndexKeyProbe::new(key),
                     RowKey::Int(_) => unreachable!("index keys are records"),
                 });
                 let range = range(start, end, dir);

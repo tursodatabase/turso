@@ -288,7 +288,6 @@ expect {
 expect @tursopg error {}
 
 # An untyped literal next to timestamptz + resolves to interval.
-@compat-gap "operator:timestamptz + interval"
 test timestamptz-plus-untyped-literal {
     CREATE TABLE t (ts timestamptz);
     INSERT INTO t VALUES ('2026-01-31 10:00Z');
@@ -297,8 +296,6 @@ test timestamptz-plus-untyped-literal {
 expect {
     2026-02-01 10:00:00+00
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 # PostgreSQL resolves the untyped literal of now() - '7 days' as timestamptz.
 @compat-gap "operator:timestamptz - timestamptz"
@@ -312,7 +309,6 @@ expect error {}
 @sqlstate 42883
 expect @tursopg error {}
 
-@compat-gap "operator:timestamptz - timestamptz"
 test timestamptz-minus-timestamptz {
     CREATE TABLE t (a timestamptz, b timestamptz);
     INSERT INTO t VALUES ('2026-01-01 10:00Z', '2026-01-03 12:30Z');
@@ -321,10 +317,7 @@ test timestamptz-minus-timestamptz {
 expect {
     2 days 02:30:00
 }
-@sqlstate 42883
-expect @tursopg error {}
 
-@compat-gap "operator:timestamp - timestamp"
 test timestamp-minus-timestamp {
     CREATE TABLE t (id int, ts timestamp);
     INSERT INTO t VALUES (1, '2026-01-31 10:20:30.5');
@@ -333,11 +326,8 @@ test timestamp-minus-timestamp {
 expect {
     30 days 10:20:30.5
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 # The common type of timestamptz and timestamp is timestamptz.
-@compat-gap "cast:timestamp -> timestamptz"
 test coalesce-timestamptz-timestamp {
     CREATE TABLE t (id int, tstz timestamptz, ts timestamp);
     INSERT INTO t VALUES (1, '2026-01-01 10:00+02', '2026-01-01 08:00'), (2, '2026-01-01 10:00Z', '2026-01-01 09:00');
@@ -347,12 +337,7 @@ expect {
     2026-01-01 08:00:00+00
     2026-01-01 10:00:00+00
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type timestamptz with type timestamp
-}
 
-@compat-gap "cast:timestamp -> timestamptz"
 test case-timestamptz-timestamp {
     CREATE TABLE t (id int, tstz timestamptz, ts timestamp);
     INSERT INTO t VALUES (1, '2026-01-01 10:00+02', '2026-01-01 08:00'), (2, '2026-01-01 10:00Z', '2026-01-01 09:00');
@@ -361,10 +346,6 @@ test case-timestamptz-timestamp {
 expect {
     2026-01-01 08:00:00+00
     2026-01-01 09:00:00+00
-}
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type timestamptz with type timestamp
 }
 
 test avg-timestamptz {
@@ -740,8 +721,7 @@ test cast-integer-to-date {
 expect error {}
 
 # PostgreSQL finds no common type for an integer and a timestamp in one VALUES
-# column; tursopg compares the timestamptz with the integer.
-@compat-gap "syntax:values"
+# column.
 test in-values-mixing-integer-and-timestamp {
     CREATE TABLE t (id int, ts timestamp, tz timestamptz);
     INSERT INTO t VALUES (1, '2024-01-05 00:00:00', '2024-01-05 00:00:00+00');
@@ -749,12 +729,9 @@ test in-values-mixing-integer-and-timestamp {
 }
 @sqlstate 42804
 expect error {}
-@sqlstate 42883
-expect @tursopg error {}
 
 # tursopg refuses at compile time with 0A000 because it cannot tell which types
 # have the operator.
-@compat-gap "operator:integer + interval"
 test integer-plus-interval-over-no-rows {
     CREATE TABLE t (i int);
     SELECT i + interval '1 day' FROM t;
@@ -762,10 +739,6 @@ test integer-plus-interval-over-no-rows {
 @sqlstate 42883
 expect error {
     operator does not exist: integer \+ interval
-}
-@sqlstate 0A000
-expect @tursopg error {
-    adding an interval is supported only for timestamp and timestamptz, not int4
 }
 
 # PostgreSQL compares a date with a timestamp as the timestamp at midnight of
@@ -832,3 +805,99 @@ test date-infinity {
 expect {
     infinity
 }
+
+test time-compared-with-date {
+    SELECT '10:00'::time = '2024-01-05'::date;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: time without time zone = date
+}
+
+test time-compared-with-timestamp {
+    SELECT '10:00'::time < '2024-01-05 10:00'::timestamp;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: time without time zone < timestamp without time zone
+}
+
+test time-minus-time {
+    SELECT '10:00'::time - '09:00'::time;
+}
+expect {
+    01:00:00
+}
+
+test sum-of-time {
+    SELECT sum('10:00'::time);
+}
+expect {
+    10:00:00
+}
+
+test avg-of-time {
+    SELECT avg('10:00'::time);
+}
+expect {
+    10:00:00
+}
+
+@compat-gap "type:time(2)"
+test time-with-a-precision {
+    SELECT '10:00:00.555555'::time(2)::text;
+}
+expect {
+    10:00:00.56
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a type modifier in a cast is not supported
+}
+
+@compat-gap "type:time"
+test time-input-with-a-zone-of-the-tz-database {
+    SELECT '10:00 Europe/Helsinki'::time;
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type time: "10:00 Europe/Helsinki"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    time zone "europe/helsinki" is not supported
+}
+
+# The frontend has no function for generate_series over timestamps with an
+# interval step, and core's would read the interval as a step of 1.
+@compat-gap "function:generate_series"
+test generate-series-of-timestamps-with-an-interval-step {
+    SELECT count(*) FROM generate_series(timestamp '2024-01-01', timestamp '2024-01-02', interval '1 hour');
+}
+expect {
+    25
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# The functions behind the operators of intervals are not callable by name:
+# only the operator gives their result a type.
+@compat-gap "function:timestamp_mi"
+test timestamp-mi-by-name {
+    SELECT timestamp_mi(timestamp '2024-01-02', timestamp '2024-01-01')::text;
+}
+expect {
+    1 day
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:interval_pl"
+test interval-pl-by-name {
+    SELECT interval_pl(interval '1 day', interval '1 day')::text;
+}
+expect {
+    2 days
+}
+@sqlstate 0A000
+expect @tursopg error {}

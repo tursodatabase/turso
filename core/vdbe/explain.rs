@@ -980,20 +980,6 @@ pub fn insn_to_row(
                 0,
                 format!("r[{value_reg}]"),
             ),
-            Insn::ArraySlice {
-                array_reg,
-                start_reg,
-                end_reg,
-                dest,
-            } => (
-                "ArraySlice",
-                *array_reg as i64,
-                *start_reg as i64,
-                *dest as i64,
-                Value::build_text(""),
-                0,
-                format!("end_reg=r[{end_reg}]"),
-            ),
             Insn::MakeRecord {
                 start_reg,
                 count,
@@ -1473,28 +1459,6 @@ pub fn insn_to_row(
                 0,
                 format!("accum=r[{}] dest=r[{}]", *acc_reg, *dest_reg),
             ),
-            Insn::AggContextLoad {
-                acc_reg,
-                payload_start_reg,
-                func,
-            } => (
-                "AggContextLoad",
-                *acc_reg as i64,
-                *payload_start_reg as i64,
-                0,
-                Value::build_text(func.as_str()),
-                0,
-                format!("accum=r[{}] state=r[{}..]", *acc_reg, *payload_start_reg),
-            ),
-            Insn::AggContextStore { acc_reg, payload_start_reg, func } => (
-                "AggContextStore",
-                *acc_reg as i64,
-                *payload_start_reg as i64,
-                0,
-                Value::build_text(func.as_str()),
-                0,
-                format!("accum=r[{}] state=r[{}..]", *acc_reg, *payload_start_reg),
-            ),
             Insn::IvmSumStep { data } => (
                 "IvmSumStep",
                 data.arg_reg as i64,
@@ -1685,7 +1649,7 @@ pub fn insn_to_row(
                         "r[{}]=func(r[{}..{}])",
                         dest,
                         start_reg,
-                        *start_reg as usize + func.arg_count - 1
+                        *start_reg as usize + func.arg_count as usize - 1
                     )
                 },
             ),
@@ -2295,6 +2259,15 @@ pub fn insn_to_row(
                 Value::build_text(""),
                 0,
                 format!("r[{}]=parameter({})", *dest, *index),
+            ),
+            Insn::Param { index, dest } => (
+                "Param",
+                usize::from(*index) as i64,
+                *dest as i64,
+                0,
+                Value::build_text(""),
+                0,
+                format!("r[{}]=caller_parameter({})", *dest, *index),
             ),
             Insn::ZeroOrNull { rg1, rg2, dest } => (
                 "ZeroOrNull",

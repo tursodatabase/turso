@@ -2,10 +2,7 @@
 //! functions' code.
 
 use crate::dialect::ScalarFuncContext;
-use crate::functions::datetime::{
-    exec_date, exec_datetime_full, exec_julianday, exec_strftime, exec_time, exec_timediff,
-    exec_unixepoch,
-};
+use crate::functions::datetime::exec_date_time_function;
 use crate::functions::math::{exec_gcd, exec_lcm};
 use crate::functions::printf::exec_printf;
 use crate::functions::string::{exec_lpad, exec_repeat, exec_rpad};
@@ -59,18 +56,14 @@ use crate::function::{AggFunc, Func, MathFunc, ScalarFunc, VectorFunc, WindowFun
 /// surface regardless of the frontend dialect.
 pub fn resolve_builtin_function(name: &str, arg_count: usize) -> crate::Result<Option<Func>> {
     let func = resolve_builtin_function_name(name, arg_count)?;
-    // Reject scalar calls whose argument count is not in `arities()`.
-    if let Some(Func::Scalar(srf)) = &func {
-        let arities = srf.arities();
-        if !arities.contains(&-1) && !arities.contains(&(arg_count as i32)) {
-            crate::bail_parse_error!("wrong number of arguments to function {}()", name)
-        }
+    if func.as_ref().is_some_and(|func| !func.takes(arg_count)) {
+        crate::bail_parse_error!("wrong number of arguments to function {}()", name)
     }
     Ok(func)
 }
 
 /// Resolves a built-in function by name without checking the argument count
-/// of scalar functions.
+/// of a function that is not an aggregate or a window function.
 pub(crate) fn resolve_builtin_function_name(
     name: &str,
     arg_count: usize,
@@ -113,7 +106,7 @@ pub(crate) fn resolve_builtin_function_name(
             }
             Ok(Some(Func::Agg(AggFunc::Min)))
         }
-        "nullif" if arg_count == 2 => Ok(Some(Func::Scalar(ScalarFunc::Nullif))),
+        "nullif" => Ok(Some(Func::Scalar(ScalarFunc::Nullif))),
         "string_agg" => {
             if arg_count != 2 {
                 crate::bail_parse_error!("wrong number of arguments to function {}()", name)
@@ -215,18 +208,8 @@ pub(crate) fn resolve_builtin_function_name(
         "json_group_object" => Ok(Some(Func::Agg(AggFunc::JsonGroupObject))),
         "char" | "chr" => Ok(Some(Func::Scalar(ScalarFunc::Char))),
         "coalesce" => Ok(Some(Func::Scalar(ScalarFunc::Coalesce))),
-        "concat" => {
-            if arg_count == 0 {
-                crate::bail_parse_error!("wrong number of arguments to function {}()", name)
-            }
-            Ok(Some(Func::Scalar(ScalarFunc::Concat)))
-        }
-        "concat_ws" => {
-            if arg_count < 2 {
-                crate::bail_parse_error!("wrong number of arguments to function {}()", name)
-            }
-            Ok(Some(Func::Scalar(ScalarFunc::ConcatWs)))
-        }
+        "concat" => Ok(Some(Func::Scalar(ScalarFunc::Concat))),
+        "concat_ws" => Ok(Some(Func::Scalar(ScalarFunc::ConcatWs))),
         "changes" => Ok(Some(Func::Scalar(ScalarFunc::Changes))),
         "total_changes" => Ok(Some(Func::Scalar(ScalarFunc::TotalChanges))),
         "glob" => Ok(Some(Func::Scalar(ScalarFunc::Glob))),
@@ -392,7 +375,6 @@ pub(crate) fn resolve_builtin_function_name(
         "fts_highlight" => Ok(Some(Func::Fts(FtsFunc::Highlight))),
         // Test type functions (for custom type system testing)
         "test_uint_encode" => Ok(Some(Func::Scalar(ScalarFunc::TestUintEncode))),
-        "test_uint_decode" => Ok(Some(Func::Scalar(ScalarFunc::TestUintDecode))),
         #[cfg(feature = "test_helper")]
         "test_nondet_counter" => Ok(Some(Func::Scalar(ScalarFunc::TestNondetCounter))),
         "string_reverse" | "reverse" => Ok(Some(Func::Scalar(ScalarFunc::StringReverse))),
@@ -426,6 +408,8 @@ pub(crate) fn resolve_builtin_function_name(
         "array_to_string" => Ok(Some(Func::Scalar(ScalarFunc::ArrayToString))),
         "array_overlap" | "array_overlaps" => Ok(Some(Func::Scalar(ScalarFunc::ArrayOverlap))),
         "array_contains_all" => Ok(Some(Func::Scalar(ScalarFunc::ArrayContainsAll))),
+        // Record construction (written by the binder for the row of a table)
+        "record" => Ok(Some(Func::Scalar(ScalarFunc::Record))),
         // Struct/Union functions
         "struct_pack" => Ok(Some(Func::Scalar(ScalarFunc::StructPack))),
         "struct_extract" => Ok(Some(Func::Scalar(ScalarFunc::StructExtractFunc))),
@@ -450,7 +434,10 @@ pub fn call_builtin_scalar(
 ) -> crate::Result<Value> {
     let connection = context.connection;
     match func {
-        ScalarFunc::Array | ScalarFunc::ArrayElement | ScalarFunc::ArraySetElement => {
+        ScalarFunc::Array
+        | ScalarFunc::ArrayElement
+        | ScalarFunc::ArraySetElement
+        | ScalarFunc::Record => {
             unreachable!("desugared to dedicated instructions, not Function")
         }
         ScalarFunc::Coalesce | ScalarFunc::IfNull | ScalarFunc::Iif => {
@@ -712,26 +699,26 @@ pub fn call_builtin_scalar(
                 length_value.map(|x| x.get_value()),
             )?)
         }
-        ScalarFunc::Date => Ok(exec_date(context.clock, registers_to_ref_values(args))),
-        ScalarFunc::Time => Ok(exec_time(context.clock, registers_to_ref_values(args))),
-        ScalarFunc::TimeDiff => {
-            if args.len() != 2 {
-                return Ok(Value::Null);
+        ScalarFunc::Date
+        | ScalarFunc::Time
+        | ScalarFunc::DateTime
+        | ScalarFunc::JulianDay
+        | ScalarFunc::UnixEpoch
+        | ScalarFunc::StrfTime
+        | ScalarFunc::TimeDiff => {
+            let (value, not_pure) =
+                exec_date_time_function(func, context.clock, registers_to_ref_values(args));
+            match context.pure_call {
+                // The text of SQLite's sqlite3NotPureFunc.
+                Some(place) if not_pure => Err(LimboError::SqlError(format!(
+                    "non-deterministic use of {func}() in {place}"
+                ))),
+                _ => Ok(value),
             }
-            Ok(exec_timediff(
-                context.clock,
-                [args[0].get_value(), args[1].get_value()],
-            ))
         }
         ScalarFunc::TotalChanges => Ok(Value::from_i64(
             connection.total_changes.load(Ordering::SeqCst),
         )),
-        ScalarFunc::DateTime => Ok(exec_datetime_full(
-            context.clock,
-            registers_to_ref_values(args),
-        )),
-        ScalarFunc::JulianDay => Ok(exec_julianday(context.clock, registers_to_ref_values(args))),
-        ScalarFunc::UnixEpoch => Ok(exec_unixepoch(context.clock, registers_to_ref_values(args))),
         ScalarFunc::SqliteVersion => Ok(Value::build_text(execute_sqlite_version())),
         ScalarFunc::SqliteSourceId => Ok(Value::build_text(format!(
             "{} {}",
@@ -746,7 +733,6 @@ pub fn call_builtin_scalar(
                 args[2].get_value(),
             )?)
         }
-        ScalarFunc::StrfTime => Ok(exec_strftime(context.clock, registers_to_ref_values(args))),
         ScalarFunc::Printf => exec_printf(args),
         ScalarFunc::TableColumnsJsonArray => {
             assert_eq!(args.len(), 1);
@@ -1006,13 +992,6 @@ pub fn call_builtin_scalar(
                         "test_uint_encode: unsupported type".to_string(),
                     ));
                 }
-            })
-        }
-        ScalarFunc::TestUintDecode => {
-            check_arg_count(args, 1)?;
-            Ok(match args[0].get_value() {
-                Value::Null => Value::Null,
-                other => other.clone(),
             })
         }
         ScalarFunc::StringReverse => {

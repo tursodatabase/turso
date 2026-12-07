@@ -100,6 +100,11 @@ pub fn demangle_name(supports_namespaces: bool, mangled: &str) -> (NamespaceId, 
     }
 }
 
+/// Whether `name` starts with the prefix of a mangled name.
+pub fn has_mangled_prefix(name: &str) -> bool {
+    name.starts_with(MANGLED_NAME_PREFIX)
+}
+
 /// Whether the engine stores an object under `name` for its own use or, in
 /// a database that supports namespaces, for a namespace, so that a
 /// user may not name an object so.
@@ -107,7 +112,7 @@ pub fn is_reserved_object_name(supports_namespaces: bool, name: &str) -> bool {
     crate::schema::RESERVED_TABLE_PREFIXES
         .iter()
         .any(|prefix| name.starts_with(prefix))
-        || (supports_namespaces && name.starts_with(MANGLED_NAME_PREFIX))
+        || (supports_namespaces && has_mangled_prefix(name))
 }
 
 /// A name that qualifies object names in SQL and the namespace it refers
@@ -313,10 +318,18 @@ impl Qualifiers {
 #[cfg(test)]
 mod tests {
     use super::{
-        demangle_name, is_reserved_object_name, mangle_name, NamespaceId, NamespaceRef, Qualifier,
-        Qualifiers,
+        demangle_name, has_mangled_prefix, is_reserved_object_name, mangle_name, NamespaceId,
+        NamespaceRef, Qualifier, Qualifiers,
     };
     use crate::{MAIN_DB_ID, TEMP_DB_ID};
+
+    #[test]
+    fn the_prefix_of_a_mangled_name_is_found_without_its_id() {
+        assert!(has_mangled_prefix("__turso_ns17_t"));
+        assert!(has_mangled_prefix("__turso_nst"));
+        assert!(!has_mangled_prefix("sqlite_t"));
+        assert!(!has_mangled_prefix("t"));
+    }
 
     #[test]
     fn the_root_of_a_database_is_namespace_zero_of_that_database() {

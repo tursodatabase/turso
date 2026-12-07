@@ -8,15 +8,10 @@ use crate::vtab::{VirtualTable, VirtualTableType};
 use turso_ext::VTabKind;
 
 /// Starts the schema of a database: the built-in catalog tables and, if
-/// `enable_custom_types`, the built-in types. A dialect adds its own tables
+/// `enable_custom_types`, the catalog of types. A dialect adds its own tables
 /// and types to the builder.
 pub fn schema_builder(enable_custom_types: bool) -> crate::Result<SchemaBuilder> {
-    let mut builder = SchemaBuilder::new()?.custom_types(enable_custom_types);
-    if enable_custom_types {
-        for ty in crate::types::builtin_types() {
-            builder = builder.builtin_type(ty.as_ref())?;
-        }
-    }
+    let builder = SchemaBuilder::new()?.custom_types(enable_custom_types);
     builtin_catalog(builder, enable_custom_types)
 }
 

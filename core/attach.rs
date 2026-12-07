@@ -10,7 +10,6 @@ use crate::storage::journal_mode;
 #[cfg(feature = "fs")]
 use crate::sync::atomic::Ordering;
 use crate::sync::Arc;
-use crate::translate::collate::CollationSeq;
 use crate::translate::{
     emitter::Resolver,
     expr::{sanitize_string, translate_expr},
@@ -123,11 +122,7 @@ pub fn translate_attach(
         constant_mask: 0,
         start_reg: crate::vdbe::insn::to_u32(arg_reg),
         dest: crate::vdbe::insn::to_u32(arg_reg + 3), // Result register (not used but required)
-        func: crate::function::FuncCtx {
-            func: Func::Scalar(ScalarFunc::Attach),
-            arg_count: 3,
-            collation: CollationSeq::BINARY,
-        },
+        func: crate::function::FuncCtx::new(Func::Scalar(ScalarFunc::Attach), 3),
     });
 
     Ok(())
@@ -187,11 +182,7 @@ pub fn translate_detach(
         constant_mask: 0,
         start_reg: crate::vdbe::insn::to_u32(arg_reg),
         dest: crate::vdbe::insn::to_u32(arg_reg + 1), // Result register (not used but required)
-        func: crate::function::FuncCtx {
-            func: Func::Scalar(ScalarFunc::Detach),
-            arg_count: 1,
-            collation: CollationSeq::BINARY,
-        },
+        func: crate::function::FuncCtx::new(Func::Scalar(ScalarFunc::Detach), 1),
     });
 
     Ok(())

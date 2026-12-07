@@ -836,6 +836,60 @@ fn foreign_key_references_table_of_schema(db: TempDatabase) {
     assert!(conn.execute("INSERT INTO app.children VALUES (2)").is_err());
 }
 
+#[turso_macros::test(mvcc)]
+fn foreign_key_to_a_uuid_key_of_another_schema_is_enforced(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.pragma_update("foreign_keys", "ON").unwrap();
+    conn.execute("CREATE SCHEMA auth").unwrap();
+    conn.execute("CREATE TABLE auth.users (id uuid PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE profiles (id uuid PRIMARY KEY REFERENCES auth.users (id))")
+        .unwrap();
+    conn.execute("INSERT INTO auth.users VALUES ('11111111-1111-1111-1111-111111111111')")
+        .unwrap();
+
+    conn.execute("INSERT INTO profiles VALUES ('11111111-1111-1111-1111-111111111111')")
+        .unwrap();
+    let no_parent = conn
+        .execute("INSERT INTO profiles VALUES ('22222222-2222-2222-2222-222222222222')")
+        .unwrap_err();
+    assert_eq!(no_parent.sqlstate, "23503");
+    let has_child = conn.execute("DELETE FROM auth.users").unwrap_err();
+    assert_eq!(has_child.sqlstate, "23503");
+}
+
+/// The foreign key check of CREATE TABLE runs before the check that each
+/// key names a column of the table. In PostgreSQL syntax a key can come
+/// before the columns, so it can name a column that the table does not have.
+#[turso_macros::test]
+fn foreign_key_to_a_table_with_a_key_on_a_missing_column_is_an_error(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE t (a int, UNIQUE (nosuch), b int REFERENCES t (a))",
+        "CREATE TABLE t (a int, b int, PRIMARY KEY (nosuch), c int REFERENCES t)",
+    ] {
+        assert!(conn.execute(sql).is_err(), "{sql} was accepted");
+    }
+}
+
+#[turso_macros::test]
+fn create_table_with_one_invalid_foreign_key_creates_nothing(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE p (id int PRIMARY KEY)").unwrap();
+    // GIVEN a valid foreign key and an invalid one WHEN CREATE TABLE runs THEN it fails on the invalid one
+    let error = conn
+        .execute("CREATE TABLE c (a int REFERENCES p (id), b int REFERENCES nosuch (id))")
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "42P01");
+    // THEN no table c exists, and the name is free
+    assert_eq!(
+        conn.execute("SELECT * FROM c").unwrap_err().sqlstate,
+        "42P01"
+    );
+    conn.execute("CREATE TABLE c (a int REFERENCES p (id))")
+        .unwrap();
+}
+
 #[turso_macros::test]
 fn renaming_a_column_updates_the_foreign_keys_of_that_table_only(db: TempDatabase) {
     let conn = db.connect_postgres();
@@ -4628,8 +4682,9 @@ fn test_postgres_unnamed_index_keeps_its_name_after_reprepare(db: TempDatabase) 
 fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabase) {
     let conn = db.connect_postgres();
     conn.execute("CREATE SCHEMA app").unwrap();
-    conn.execute("CREATE TABLE app.t1 (x int)").unwrap();
-    conn.execute("CREATE TABLE public.t2 (x int)").unwrap();
+    conn.execute("CREATE TABLE app.t1 (x int UNIQUE)").unwrap();
+    conn.execute("CREATE TABLE public.t2 (x int UNIQUE)")
+        .unwrap();
     // main names a database of the engine, not a schema.
     let error = conn
         .execute("CREATE TABLE main.t3 (x int)")
@@ -4655,11 +4710,11 @@ fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabas
         [
             (
                 "__turso_ns1_t2".to_string(),
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns1_t2 (x int)".to_string()
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns1_t2 (x int UNIQUE)".to_string()
             ),
             (
                 "__turso_ns2_t1".to_string(),
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2_t1 (x int)".to_string()
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2_t1 (x int UNIQUE)".to_string()
             ),
             (
                 "__turso_ns2_t4".to_string(),

@@ -3,7 +3,7 @@
 use super::{FormatName, RegisteredType};
 use crate::error::sqlstate_error;
 use turso_core::ast;
-use turso_core::types::{StorageClass, TextInput, Type};
+use turso_core::types::{Order, TextInput, Type};
 use turso_core::{LimboError, Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_TEXT_REPRESENTATION,
@@ -34,19 +34,8 @@ impl Type for Bytea {
         Some(|_, text| bytea_input(text))
     }
 
-    fn operators(&self) -> Vec<ast::TypeOperator> {
-        vec![ast::TypeOperator {
-            op: "<".to_string(),
-            func_name: None,
-        }]
-    }
-
-    fn stored_form_sorts_in_value_order(&self) -> bool {
-        true
-    }
-
-    fn reads_as(&self) -> Option<StorageClass> {
-        Some(StorageClass::Blob)
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 

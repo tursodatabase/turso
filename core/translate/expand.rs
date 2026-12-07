@@ -96,7 +96,7 @@ pub(super) fn expand_select(
     let from_scope = BindScope {
         ctes: scope.ctes,
         nested_from_clause: true,
-        ..scope.parent.copied().unwrap_or_default()
+        ..scope.parent.copied().unwrap_or_else(|| scope.root())
     };
     parse_from(
         from,
@@ -140,6 +140,12 @@ pub fn parse_from(
     let from_owned = unwrap_leading_from_groups(from_owned);
     let select_owned = from_owned.select;
     let joins_owned = from_owned.joins;
+    // Each item of the FROM clause adds one or more joined tables. Reserve
+    // them all at the start, because each growth of the list moves all the
+    // joined tables that it holds.
+    table_references
+        .joined_tables_mut()
+        .reserve(1 + joins_owned.len());
     let from_item_start = table_references.joined_tables().len();
     let has_right_or_full_join = any_right_or_full_join(&joins_owned);
     parse_from_clause_table(
@@ -639,7 +645,7 @@ fn plan_cte(
             resolver,
             program,
             outer_query_refs,
-            Some(&body_scope),
+            &body_scope.nested(),
             QueryDestination::placeholder_for_subquery(),
             connection,
         )
@@ -740,7 +746,7 @@ fn prepare_recursive_cte_plan(
         resolver,
         program,
         outer_query_refs,
-        Some(body_scope),
+        &body_scope.nested(),
         QueryDestination::placeholder_for_subquery(),
         connection,
         false,
@@ -764,7 +770,7 @@ fn prepare_recursive_cte_plan(
         resolver,
         program,
         outer_query_refs,
-        Some(body_scope),
+        &body_scope.nested(),
         QueryDestination::placeholder_for_subquery(),
         connection,
         false,
@@ -777,6 +783,7 @@ fn prepare_recursive_cte_plan(
         recursive_query?,
         input_table_id,
         recursive_compound_operator,
+        body_scope,
         resolver,
         program,
         connection,
@@ -912,6 +919,7 @@ fn finish_recursive_cte_plan(
     recursive_query: Plan,
     input_table_id: TableInternalId,
     recursive_compound_operator: ast::CompoundOperator,
+    body_scope: &BindScope,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
@@ -930,6 +938,7 @@ fn finish_recursive_cte_plan(
         &select.order_by,
         &initial_query,
         &recursive_query,
+        &body_scope.root(),
         resolver,
     )?;
     // The emitter of a recursive CTE has no place to evaluate a subquery.
@@ -942,7 +951,7 @@ fn finish_recursive_cte_plan(
         }
     }
     let (limit, offset) = select.limit.clone().map_or(Ok((None, None)), |limit| {
-        parse_limit(limit, &BindScope::default(), resolver, program, connection)
+        parse_limit(limit, &body_scope.root(), resolver, program, connection)
     })?;
 
     Ok(Plan::RecursiveCte(Box::new(
@@ -1205,7 +1214,7 @@ fn prepare_subquery_plan(
             resolver,
             program,
             table_references.outer_query_refs(),
-            Some(from_scope),
+            &from_scope.nested(),
             QueryDestination::placeholder_for_subquery(),
             connection,
         )
@@ -1232,10 +1241,9 @@ fn prepare_lateral_subquery_plan(
     let lateral_scope = BindScope {
         parent: Some(from_scope),
         lateral: true,
-        ctes: from_scope.ctes,
         query: Some(&tables_on_the_left),
         computes_aggregates: true,
-        ..BindScope::default()
+        ..from_scope.root()
     };
     let outer_query_refs = lateral_scope.flatten(table_references)?;
     let plan = bind_select_plan(
@@ -1243,7 +1251,7 @@ fn prepare_lateral_subquery_plan(
         resolver,
         program,
         &outer_query_refs,
-        Some(&lateral_scope),
+        &lateral_scope.nested(),
         QueryDestination::placeholder_for_subquery(),
         connection,
     )?;
@@ -1339,7 +1347,7 @@ fn parse_join_group_table(
         resolver,
         program,
         table_references.outer_query_refs(),
-        Some(from_scope),
+        &from_scope.nested(),
         QueryDestination::placeholder_for_subquery(),
         connection,
     )?;
@@ -1369,6 +1377,8 @@ fn add_join_group_table(
             plan: Box::new(subplan),
             columns,
             column_types,
+            // The source columns of the join keep the names.
+            renamed_columns: crate::alloc::vec![],
             parenthesized_join_columns: Some(join_columns),
             result_columns_start_reg: None,
             materialized_cursor_id: None,
@@ -1940,7 +1950,7 @@ fn parse_view_table(
                 resolver,
                 program,
                 table_references.outer_query_refs(),
-                None,
+                &BindScope::default(),
                 QueryDestination::placeholder_for_subquery(),
                 connection,
             )
@@ -2478,7 +2488,11 @@ pub(super) fn expand_star(
     resolver: &Resolver<'_>,
 ) -> crate::Result<()> {
     let tables = table_references.joined_tables();
-    let mut used_columns = Vec::new();
+    // Each column of each table adds at most one result column, and almost
+    // always one read. Reserve the space once, not once per doubling.
+    let column_count = tables.iter().map(|table| table.columns().len()).sum();
+    out_columns.reserve(column_count);
+    let mut used_columns = Vec::with_capacity(column_count);
     for (table_index, table) in tables.iter().enumerate() {
         // Semi/anti-join tables are internal (from EXISTS/NOT EXISTS unnesting)
         // and should not contribute columns to SELECT *.
@@ -2592,6 +2606,21 @@ fn expand_table_star(
     table_name: &str,
     long_names: bool,
 ) -> crate::Result<()> {
+    if !append_table_star(table_references, out_columns, table_name, long_names)? {
+        crate::bail_parse_error!("no such table: {}", table_name);
+    }
+    Ok(())
+}
+
+/// Appends the columns of `<table_name>.*` to `out_columns`, as
+/// [expand_table_star] does, and returns false when no table of the query
+/// has that name.
+pub(crate) fn append_table_star(
+    table_references: &mut TableReferences,
+    out_columns: &mut Vec<ResultColumn>,
+    table_name: &str,
+    long_names: bool,
+) -> crate::Result<bool> {
     let normalized_name = crate::util::normalize_ident(table_name);
     let tables = table_references.joined_tables();
 
@@ -2648,10 +2677,11 @@ fn expand_table_star(
         }
     }
     if matching_columns.is_empty() {
-        crate::bail_parse_error!("no such table: {}", table_name);
+        return Ok(false);
     }
 
-    let mut used_columns = Vec::new();
+    out_columns.reserve(matching_columns.len());
+    let mut used_columns = Vec::with_capacity(matching_columns.len());
     for (table_index, mut column_index) in matching_columns {
         let table = &tables[table_index];
         // SQLite cannot add a nameless column to a qualified star result.
@@ -2687,7 +2717,7 @@ fn expand_table_star(
     for (table_id, column_index) in used_columns {
         table_references.mark_column_used(table_id, column_index);
     }
-    Ok(())
+    Ok(true)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

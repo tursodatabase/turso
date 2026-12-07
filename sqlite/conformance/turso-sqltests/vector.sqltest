@@ -131,9 +131,10 @@ test vector-insert-double-quotes {
     );
     INSERT INTO vector_test (id, format, vec_data)
     VALUES (2, 'Bracketed_comma_separated', vector("[4.000000,5.000000,6.000000]"));
+    SELECT id, format, vector_extract(vec_data) from vector_test;
 }
-expect error {
-    .*no such column: \[4.000000,5.000000,6.000000\]
+expect {
+    2|Bracketed_comma_separated|[4,5,6]
 }
 
 test vector1bit-basic {

@@ -33,14 +33,11 @@ use std::iter::{FusedIterator, Peekable};
 use std::ops::Deref;
 use std::task::{Poll, Waker};
 
-mod builtin;
 mod custom_type;
 mod enum_type;
 
-pub(crate) use builtin::builtin_types;
 pub use custom_type::{
-    Conversion, ConversionFn, Representation, Subscript, TextInput, TextOutput, TextOutputFn, Type,
-    UserType,
+    Conversion, ConversionFn, Order, Subscript, TextInput, TextOutput, TextOutputFn, Type, UserType,
 };
 pub use enum_type::{
     alter_enum_values, enum_identity_of, resolve_enum_values, AlteredEnum, EnumValue, NewLabelId,

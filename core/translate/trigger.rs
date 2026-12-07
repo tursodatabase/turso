@@ -443,7 +443,7 @@ impl CrossDbCheckCtx<'_> {
                 | ast::Expr::Qualified(..)
                 | ast::Expr::Raise(..)
                 | ast::Expr::Unary(..)
-                | ast::Expr::Variable(..)
+                | ast::Expr::Parameter(..)
                 | ast::Expr::SubqueryResult { .. }
                 | ast::Expr::Default
                 | ast::Expr::Array { .. }

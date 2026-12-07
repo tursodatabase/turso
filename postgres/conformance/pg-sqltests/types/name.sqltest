@@ -136,7 +136,7 @@ test pg-cast-has-the-rows-of-name-and-text {
     SELECT count(*) FROM pg_cast WHERE castsource = 19 OR casttarget = 19;
 }
 expect {
-    2
+    6
 }
 
 test a-long-text-is-cut-before-it-is-compared-with-a-name {

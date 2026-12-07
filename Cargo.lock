@@ -7469,7 +7469,6 @@ name = "turso_pg_catalog"
 version = "0.9.0-pre.8"
 dependencies = [
  "ryu",
- "turso_core",
  "turso_pg_catalog_gen",
 ]
 

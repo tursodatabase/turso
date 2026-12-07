@@ -1,5 +1,6 @@
-//! PostgreSQL's date, timestamp and timestamp with time zone types. A date is
-//! stored as the number of days since 2000-01-01 and a timestamp as the number
+//! PostgreSQL's date, time, timestamp and timestamp with time zone types. A date is
+//! stored as the number of days since 2000-01-01, a time as the number of
+//! microseconds since midnight and a timestamp as the number
 //! of microseconds since 2000-01-01 00:00:00 UTC, so a stored value sorts as
 //! the values do. `infinity` and `-infinity` are the largest and the smallest
 //! integer.
@@ -7,26 +8,26 @@
 mod arithmetic;
 mod calendar;
 mod input;
+pub(super) mod interval;
 mod operators;
 mod zones;
 
 use super::{FormatName, RegisteredType};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 pub(crate) use arithmetic::{
-    date_out_of_range, date_to_timestamp, timestamp_from_unix, timestamp_out_of_range,
-    timestamp_plus_interval, timestamp_to_date, truncate_timestamp,
+    date_out_of_range, date_to_timestamp, time_out_of_range, timestamp_from_unix,
+    timestamp_out_of_range, timestamp_to_date, timestamp_to_time, truncate_timestamp,
 };
 use calendar::{
     days_to_tm, timestamp_to_tm, tm_to_days, tm_to_timestamp, Tm, DATE_NOBEGIN, DATE_NOEND,
     POSTGRES_EPOCH_JDATE, TIMESTAMP_NOBEGIN, TIMESTAMP_NOEND, UNIX_EPOCH_JDATE, USECS_PER_DAY,
+    USECS_PER_SEC,
 };
 use input::{DateTimeError, Decoded};
 pub(crate) use operators::{register_date_operator_functions, DateOperator};
 use std::sync::Arc;
 use turso_core::ast;
-use turso_core::types::{
-    Conversion, Representation, StorageClass, TextInput, TextOutput, TextOutputFn, Type,
-};
+use turso_core::types::{Conversion, Order, TextInput, TextOutput, TextOutputFn, Type};
 use turso_core::{Connection, Numeric, Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DATETIME_FIELD_OVERFLOW, SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -37,10 +38,11 @@ use turso_pg_parser::sqlstate::{
 const DATE_BUFFER_LEN: usize = 128 + 1;
 const TIMESTAMP_BUFFER_LEN: usize = 128 + 25;
 
-/// One of the types date, timestamp and timestamptz.
+/// One of the types date, time, timestamp and timestamptz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DateTime {
     Date,
+    Time,
     Timestamp,
     TimestampTz,
 }
@@ -49,6 +51,7 @@ impl DateTime {
     fn type_name(self) -> &'static str {
         match self {
             DateTime::Date => "date",
+            DateTime::Time => "time",
             DateTime::Timestamp => "timestamp",
             DateTime::TimestampTz => "timestamptz",
         }
@@ -57,6 +60,7 @@ impl DateTime {
     fn message_name(self) -> &'static str {
         match self {
             DateTime::Date => "date",
+            DateTime::Time => "time",
             DateTime::Timestamp => "timestamp",
             DateTime::TimestampTz => "timestamp with time zone",
         }
@@ -65,6 +69,7 @@ impl DateTime {
     fn read(self, connection: Option<&Arc<Connection>>, text: &str) -> Result<Value> {
         match self {
             DateTime::Date => date_input(connection, text),
+            DateTime::Time => time_input(connection, text),
             DateTime::Timestamp => timestamp_value(connection, text, DateTime::Timestamp),
             DateTime::TimestampTz => timestamp_value(connection, text, DateTime::TimestampTz),
         }
@@ -73,6 +78,7 @@ impl DateTime {
     fn output(self) -> TextOutputFn {
         match self {
             DateTime::Date => date_output,
+            DateTime::Time => time_output,
             DateTime::Timestamp => timestamp_output,
             DateTime::TimestampTz => timestamptz_output,
         }
@@ -98,6 +104,7 @@ impl Type for DateTime {
     fn input(&self) -> Option<TextInput> {
         let input: TextInput = match self {
             DateTime::Date => date_input,
+            DateTime::Time => time_input,
             DateTime::Timestamp => {
                 |connection, text| timestamp_value(connection, text, DateTime::Timestamp)
             }
@@ -115,28 +122,14 @@ impl Type for DateTime {
     fn encode(&self) -> Option<Conversion> {
         Some(Conversion::Function(match self {
             DateTime::Date => encode_date,
+            DateTime::Time => encode_time,
             DateTime::Timestamp => encode_timestamp,
             DateTime::TimestampTz => encode_timestamptz,
         }))
     }
 
-    fn representation(&self) -> Representation {
-        Representation::Encoded
-    }
-
-    fn operators(&self) -> Vec<ast::TypeOperator> {
-        vec![ast::TypeOperator {
-            op: "<".to_string(),
-            func_name: None,
-        }]
-    }
-
-    fn stored_form_sorts_in_value_order(&self) -> bool {
-        true
-    }
-
-    fn reads_as(&self) -> Option<StorageClass> {
-        Some(StorageClass::Integer)
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 
@@ -144,6 +137,7 @@ impl RegisteredType for DateTime {
     fn format_name(&self) -> FormatName {
         FormatName::Plain(match self {
             DateTime::Date => "date",
+            DateTime::Time => "time without time zone",
             DateTime::Timestamp => "timestamp without time zone",
             DateTime::TimestampTz => "timestamp with time zone",
         })
@@ -160,6 +154,12 @@ fn date_input(connection: Option<&Arc<Connection>>, text: &str) -> Result<Value>
         Decoded::Early => DATE_NOBEGIN,
     };
     Ok(Value::from_i64(i64::from(days)))
+}
+
+fn time_input(connection: Option<&Arc<Connection>>, text: &str) -> Result<Value> {
+    input::decode_time_of_day(text, TIMESTAMP_BUFFER_LEN, clock(connection))
+        .map(Value::from_i64)
+        .map_err(|error| parse_error(error, text, DateTime::Time))
 }
 
 fn timestamp_value(
@@ -251,6 +251,10 @@ fn encode_date(value: &Value, _params: &[Value]) -> Result<Value> {
     encode_value(DateTime::Date, value)
 }
 
+fn encode_time(value: &Value, _params: &[Value]) -> Result<Value> {
+    encode_value(DateTime::Time, value)
+}
+
 fn encode_timestamp(value: &Value, _params: &[Value]) -> Result<Value> {
     encode_value(DateTime::Timestamp, value)
 }
@@ -283,6 +287,25 @@ pub(crate) fn date_text(days: i32) -> String {
             text
         }
     }
+}
+
+/// The text of a time of day: `10:00:00.5`. A time is at most 24 hours.
+pub(crate) fn time_text(micros: i64) -> Option<String> {
+    if !(0..=USECS_PER_DAY).contains(&micros) {
+        return None;
+    }
+    let seconds = micros / USECS_PER_SEC;
+    let mut text = format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    );
+    let fraction = micros % USECS_PER_SEC;
+    if fraction != 0 {
+        text.push_str(format!(".{fraction:06}").trim_end_matches('0'));
+    }
+    Some(text)
 }
 
 /// The text of a timestamp in the ISO style: `2024-01-05 10:00:00.5`.
@@ -346,6 +369,11 @@ fn date_output(value: &Value) -> Result<String> {
         .map_err(|_| not_stored(value, DateTime::Date))
 }
 
+fn time_output(value: &Value) -> Result<String> {
+    time_text(stored_integer(value, DateTime::Time)?)
+        .ok_or_else(|| not_stored(value, DateTime::Time))
+}
+
 fn timestamp_output(value: &Value) -> Result<String> {
     timestamp_text(stored_integer(value, DateTime::Timestamp)?)
         .ok_or_else(|| not_stored(value, DateTime::Timestamp))
@@ -403,6 +431,42 @@ mod tests {
         );
         assert_eq!(stored(DateTime::Timestamp, "infinity"), Ok(i64::MAX));
         assert_eq!(stored(DateTime::TimestampTz, "-infinity"), Ok(i64::MIN));
+    }
+
+    #[test]
+    fn a_time_is_the_number_of_microseconds_since_midnight() {
+        assert_eq!(stored(DateTime::Time, "00:00"), Ok(0));
+        assert_eq!(stored(DateTime::Time, "10:30:15.5"), Ok(37_815_500_000));
+        assert_eq!(stored(DateTime::Time, "24:00"), Ok(USECS_PER_DAY));
+        assert_eq!(
+            stored(DateTime::Time, "2024-01-05 1:30 pm +05"),
+            stored(DateTime::Time, "13:30")
+        );
+        assert_eq!(
+            round_trip(DateTime::Time, "103015.25").as_deref(),
+            Ok("10:30:15.25")
+        );
+        assert_eq!(
+            round_trip(DateTime::Time, "24:00").as_deref(),
+            Ok("24:00:00")
+        );
+    }
+
+    #[test]
+    fn text_that_is_not_a_time_fails_as_in_postgresql() {
+        let sqlstate = |text: &str| match DateTime::Time.read(None, text) {
+            Err(turso_core::LimboError::Dialect(error)) => error.code,
+            other => panic!("{text}: {other:?}"),
+        };
+        for (text, expected) in [
+            ("2024-01-05", "22007"),
+            ("jan 10:00", "22007"),
+            ("infinity", "22007"),
+            ("24:00:01", "22008"),
+            ("10:00 +16", "22009"),
+        ] {
+            assert_eq!(sqlstate(text), expected, "{text}");
+        }
     }
 
     #[test]

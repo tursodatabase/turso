@@ -44,7 +44,10 @@ pub(super) fn do_emit_table_column(
     resolver: &Resolver,
 ) -> Result<()> {
     match column.generated_type() {
-        GeneratedType::Virtual { expr, .. } => {
+        GeneratedType::Virtual { .. } => {
+            let expr = column
+                .bound_generated_expr()
+                .expect("the column is generated");
             let end_column_emission = match self_table_context {
                 SelfTableContext::ForSelect { .. } => {
                     let end = program.allocate_label();

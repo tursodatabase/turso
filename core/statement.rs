@@ -191,11 +191,9 @@ pub enum ColumnTypeKind {
     /// A SQLite-style primitive type: `INTEGER`, `TEXT`, `REAL`, `BLOB`,
     /// `NUMERIC`, `ANY`. The declared name is itself the primitive.
     Builtin,
-    /// A user- or built-in custom type defined with
-    /// `CREATE TYPE name BASE primitive ENCODE ... DECODE ...`. Has an
-    /// underlying primitive (see `base_type`) and an encode/decode pipeline.
-    /// Built-in types like `uuid`, `boolean`, `numeric` register through
-    /// this path too.
+    /// A registered type such as `uuid`, `boolean` or `numeric`, or a type
+    /// defined with `CREATE TYPE name AS ENUM (...)`. Has an underlying
+    /// primitive (see `base_type`) and an encode pipeline.
     Custom,
     /// A domain defined with `CREATE DOMAIN name AS base [CHECK ...]`.
     /// Shares an underlying primitive with its base type but adds CHECK
@@ -930,6 +928,28 @@ impl Statement {
     pub fn step_with_waker(&mut self, waker: &Waker) -> Result<StepResult> {
         self._step(Some(waker))
             .map_err(|error| self.format_error(error))
+    }
+
+    /// Runs one step of this subprogram with `caller_registers`, the registers
+    /// of the program that runs it, lent to it. The subprogram reads its
+    /// parameters in these registers through `param_registers`, so the call
+    /// copies no parameters. Moving the registers moves one boxed slice. The
+    /// registers go back to the caller after the step, whatever its result:
+    /// after an IO yield, the statement of the caller can be reset or dropped,
+    /// and it must own its registers then.
+    pub(crate) fn step_subprogram_with_caller_registers(
+        &mut self,
+        caller_registers: &mut vdbe::registers::Registers,
+        param_registers: &crate::sync::Arc<[usize]>,
+    ) -> Result<StepResult> {
+        let no_registers = vdbe::registers::Registers::new(0, caller_registers.nan_policy());
+        self.state.lend_caller_registers(
+            std::mem::replace(caller_registers, no_registers),
+            crate::sync::Arc::clone(param_registers),
+        );
+        let result = self.step_subprogram();
+        *caller_registers = self.state.take_caller_registers();
+        result
     }
 
     /// Fast step for trigger/FK subprograms: skips reprepare checks, timeout

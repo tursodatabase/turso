@@ -592,7 +592,6 @@ pub(crate) fn emit_materialized_build_inputs(
             &spec.key_exprs,
             &spec.payload_columns,
             &build_inputs,
-            resolver,
         )?;
 
         // Make the materialization plan show up as a subtree in EXPLAIN QUERY PLAN output.
@@ -945,7 +944,6 @@ fn build_materialized_build_input_plan(
     key_exprs: &[Expr],
     payload_columns: &[MaterializedColumnRef],
     materialized_build_inputs: &HashMap<usize, MaterializedBuildInput>,
-    resolver: &Resolver,
 ) -> Result<SelectPlan> {
     // Build a materialization subplan that only includes the join prefix
     // (all tables prior to the probe + the build table). The resulting plan
@@ -1108,7 +1106,6 @@ fn build_materialized_build_input_plan(
                 joined_table,
                 &mut where_clause,
                 is_outer_join,
-                resolver,
             );
         }
     }

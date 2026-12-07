@@ -15,11 +15,10 @@
 //! The PostgreSQL opening functions create these tables before
 //! returning the database. Every user relation receives a row when created.
 //!
-//! Oids start at 16384, PostgreSQL's `FirstNormalObjectId`, and are never
-//! reused inside one database, even after the relation is dropped: the
-//! highest oid ever used is kept in `sqlite_sequence` under the catalog's
-//! own name, like an AUTOINCREMENT table's watermark. Row-level security
-//! policies take their oids from the same counter.
+//! Oids start at 16384, PostgreSQL's `FirstNormalObjectId`, and come from
+//! the counter of [`crate::oids`], so the oid of a dropped relation is not
+//! given again. Row-level security policies take their oids from the same
+//! counter.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -27,16 +26,13 @@ use std::sync::Arc;
 use turso_core::alloc::TryClone;
 use turso_core::ast;
 use turso_core::namespace::NamespaceId;
-use turso_core::schema::{
-    is_user_relation_name, BTreeTable, RelationKind, Schema, UniqueSet, SQLITE_SEQUENCE_TABLE_NAME,
-};
+use turso_core::schema::{is_user_relation_name, BTreeTable, RelationKind, Schema, UniqueSet};
 use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::security::roles::RoleId;
 use turso_core::{
-    emit_sqlite_sequence_row_read, emit_sqlite_sequence_row_write, AccessStatement, Catalog,
-    CatalogApply, CatalogCmd, CmdContext, CmdOrigin, CmpInsFlags, CollationSeq, Connection,
-    CreateTable, CursorType, DropColumn, Insn, LimboError, LoadStep, NewOwner, Numeric,
-    OwnerColumn, ProgramBuilder, RelationName, SqliteCatalog, Value,
+    AccessStatement, Catalog, CatalogApply, CatalogCmd, CmdContext, CmdOrigin, CmpInsFlags,
+    CollationSeq, Connection, CreateTable, DropColumn, Insn, LimboError, LoadStep, NewOwner,
+    Numeric, OwnerColumn, ProgramBuilder, RelationName, SqliteCatalog, Value,
 };
 
 use turso_core::MAIN_DB_ID;
@@ -52,6 +48,8 @@ use crate::catalog::{engine_role_by_name, role_oid, role_oid_by_name};
 use crate::catalog_writer::{CatalogWriter, Duplicates, RowRegs};
 use crate::descriptions::{emit_delete_comments, Dropped};
 use crate::error::{not_supported, sqlstate_error, sqlstate_error_with_hint};
+use crate::oids::emit_allocate_oid;
+pub(crate) use crate::oids::FIRST_NORMAL_OBJECT_ID;
 use crate::policies::{self, TablePolicies};
 use crate::roles::schema_roles;
 use crate::schema_init::{is_stored_catalog_table, TableInit};
@@ -59,10 +57,6 @@ use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state}
 use turso_core::security::policy::RowPolicy;
 
 pub(crate) const CLASSES_TABLE_NAME: &str = "__turso_internal_classes";
-
-/// PostgreSQL's `FirstNormalObjectId`: the first oid given to a user
-/// relation. Smaller oids belong to built-in catalog objects.
-pub(crate) const FIRST_NORMAL_OBJECT_ID: i64 = 16384;
 
 /// Persistent relation identity, ownership, privileges and policies. Public
 /// pg_class fields that follow from the schema are computed by the virtual table.
@@ -155,25 +149,9 @@ pub(crate) fn refuse_relations_without_class_table(schema: &Schema) -> turso_cor
     Ok(())
 }
 
-/// A database that the SQLite frontend made can have this table already.
-const CREATE_SEQUENCE_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS sqlite_sequence(name,seq)";
-
-/// Stores the highest oid ever used. No oid is used yet, so it is the one
-/// before [`FIRST_NORMAL_OBJECT_ID`].
-const INSERT_HIGHEST_OID_SQL: &str =
-    "INSERT INTO sqlite_sequence (name, seq) VALUES ('__turso_internal_classes', 16383)";
-
-// The statement above spells the oid so that it can be a constant.
-const _: () = assert!(FIRST_NORMAL_OBJECT_ID - 1 == 16383);
-
 pub(crate) const TABLE_INIT: TableInit = TableInit {
     table: CLASSES_TABLE_NAME,
-    statements: &[
-        CREATE_CLASSES_TABLE_SQL,
-        CREATE_CLASSES_NAME_INDEX_SQL,
-        CREATE_SEQUENCE_TABLE_SQL,
-        INSERT_HIGHEST_OID_SQL,
-    ],
+    statements: &[CREATE_CLASSES_TABLE_SQL, CREATE_CLASSES_NAME_INDEX_SQL],
 };
 
 /// PostgreSQL's `pg_class.relkind` letter for `kind`.
@@ -843,9 +821,8 @@ pub(crate) fn owned_sequences(
 /// inherits. A relation without a list has the default one, which gives the
 /// owner every privilege and no one else any. As in PostgreSQL, an owner
 /// that revoked a privilege from itself no longer has it. A table without a
-/// class row is one of the engine's own, such as `__turso_internal_authid` or
-/// `sqlite_sequence`, and only a superuser uses it, because nothing says who
-/// else may.
+/// class row is one of the engine's own, such as `__turso_internal_authid`,
+/// and only a superuser uses it, because nothing says who else may.
 pub(crate) fn role_has_privilege(
     schema: &Schema,
     namespace: NamespaceId,
@@ -907,12 +884,12 @@ impl Catalog for PostgresCatalog {
         SqliteCatalog.emit(program, ctx, cmd)?;
         match cmd {
             CatalogCmd::CreateTable(table) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, true)? {
+                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     emit_new_table_rows(program, &rows, table)?;
                 }
             }
             CatalogCmd::CreateIndex(index) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, true)? {
+                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     let table_oid = rows.oid_of(index.namespace, index.table);
                     rows.new_relation(
                         program,
@@ -928,12 +905,12 @@ impl Catalog for PostgresCatalog {
                 }
             }
             CatalogCmd::DropIndex(index) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, false)? {
+                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     rows.dropped_relation(program, index.namespace, index.name)?;
                 }
             }
             CatalogCmd::CreateSequence(sequence) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, true)? {
+                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     rows.new_relation(
                         program,
                         NewRelation::of_relation(
@@ -945,7 +922,7 @@ impl Catalog for PostgresCatalog {
                 }
             }
             CatalogCmd::DropSequence(sequence) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, false)? {
+                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     rows.dropped_relation(program, sequence.namespace, sequence.name)?;
                 }
             }
@@ -956,7 +933,7 @@ impl Catalog for PostgresCatalog {
                 }
                 // The class rows that go away with the table: its own and
                 // those of its indexes.
-                if let Some(rows) = ClassRowWriter::open(program, ctx, false)? {
+                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     let table_oid = rows.oid_of(table.namespace, table.name);
                     rows.dropped_relation(program, table.namespace, table.name)?;
                     for index in table.indexes {
@@ -966,7 +943,7 @@ impl Catalog for PostgresCatalog {
                 }
             }
             CatalogCmd::CreateView(view) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, true)? {
+                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     rows.new_relation(
                         program,
                         NewRelation {
@@ -981,7 +958,7 @@ impl Catalog for PostgresCatalog {
                 }
             }
             CatalogCmd::CreateMaterializedView(view) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, true)? {
+                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     rows.new_relation(
                         program,
                         NewRelation {
@@ -996,7 +973,7 @@ impl Catalog for PostgresCatalog {
                 }
             }
             CatalogCmd::DropView(view) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, false)? {
+                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     rows.dropped_relation(program, view.namespace, view.name)?;
                 }
             }
@@ -1006,7 +983,7 @@ impl Catalog for PostgresCatalog {
                     return Ok(());
                 }
                 // The automatic indexes get their new names with the table.
-                if let Some(rows) = ClassRowWriter::open(program, ctx, false)? {
+                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     rows.renamed_relation(
                         program,
                         table.namespace,
@@ -1061,10 +1038,10 @@ impl Catalog for PostgresCatalog {
                 }
             }
             CatalogCmd::DropType(ty) => {
-                let registered = ctx
-                    .schema
-                    .get_type_def_unchecked(ty.name)
-                    .map_or_else(|| ty.name.to_string(), |type_def| type_def.name.clone());
+                let registered = ctx.schema.get_type_def_unchecked(ty.name).map_or_else(
+                    || ty.name.to_string(),
+                    |type_def| type_def.stored_name().to_string(),
+                );
                 crate::enum_labels::emit_delete_enum_labels(program, ctx.schema, &registered)?;
             }
             // A trigger has no class row, and neither has a virtual table,
@@ -1128,7 +1105,7 @@ impl Catalog for PostgresCatalog {
                 owner: NewOwner::Column(_),
                 ..
             } if !writes_class_rows(ctx)? => Ok(()),
-            _ => translate_access_statement(program, ctx.schema, ctx.connection, statement),
+            _ => translate_access_statement(program, ctx, statement),
         }
     }
 
@@ -1403,7 +1380,7 @@ fn rename_owner_column(
     if old_name == new_name {
         return Ok(());
     }
-    if let Some(rows) = ClassRowWriter::open(program, ctx, false)? {
+    if let Some(rows) = ClassRowWriter::open(program, ctx)? {
         rows.renamed_owner_column(program, namespace, table, old_name, new_name);
     }
     Ok(())
@@ -1412,6 +1389,7 @@ fn rename_owner_column(
 /// Writes the class rows that one statement changes, with cursors that it
 /// opens once.
 struct ClassRowWriter<'a> {
+    ctx: &'a CmdContext<'a>,
     schema: &'a Schema,
     connection: &'a Arc<Connection>,
     cursors: ClassTableCursors,
@@ -1421,17 +1399,16 @@ impl<'a> ClassRowWriter<'a> {
     /// Opens the class table for the statement of `ctx`. None when the
     /// relations of the statement have no class rows, see
     /// [`writes_class_rows`], or the database has no class table.
-    /// `allocates_oids` says that the statement adds a class row.
     fn open(
         program: &mut ProgramBuilder,
-        ctx: &CmdContext<'a>,
-        allocates_oids: bool,
+        ctx: &'a CmdContext<'a>,
     ) -> turso_core::Result<Option<Self>> {
         if !writes_class_rows(ctx)? {
             return Ok(None);
         }
-        let cursors = open_class_table_for_writing(program, ctx.schema, allocates_oids)?;
+        let cursors = open_class_table_for_writing(program, ctx.schema)?;
         Ok(cursors.map(|cursors| Self {
+            ctx,
             schema: ctx.schema,
             connection: ctx.connection,
             cursors,
@@ -1465,7 +1442,7 @@ impl<'a> ClassRowWriter<'a> {
             .table
             .and_then(|table| relation_owner(self.schema, new.namespace, table))
             .unwrap_or_else(|| self.connection.current_role());
-        Ok(emit_class_row_insert(program, &self.cursors, new, owner))
+        emit_class_row_insert(program, self.ctx, &self.cursors, new, owner)
     }
 
     /// The oid of the class row of the relation that the schema calls
@@ -1631,12 +1608,11 @@ fn writes_class_rows(ctx: &CmdContext<'_>) -> turso_core::Result<bool> {
 /// (42501).
 pub(crate) fn translate_access_statement(
     program: &mut ProgramBuilder,
-    schema: &Schema,
-    connection: &Arc<Connection>,
+    ctx: &CmdContext<'_>,
     statement: &AccessStatement<'_>,
 ) -> turso_core::Result<()> {
-    let allocates_oids = matches!(statement, AccessStatement::CreatePolicy { .. });
-    let Some(cursors) = open_class_table_for_writing(program, schema, allocates_oids)? else {
+    let (schema, connection) = (ctx.schema, ctx.connection);
+    let Some(cursors) = open_class_table_for_writing(program, schema)? else {
         return match statement {
             AccessStatement::ChangeOwner {
                 owner: NewOwner::Column(_),
@@ -1881,6 +1857,7 @@ pub(crate) fn translate_access_statement(
             }
             emit_class_row_set_policies(
                 program,
+                ctx,
                 &cursors,
                 *namespace,
                 name,
@@ -1888,7 +1865,7 @@ pub(crate) fn translate_access_statement(
                     before_oid,
                     after_oid,
                 },
-            );
+            )?;
         }
         AccessStatement::DropPolicy {
             namespace,
@@ -1916,7 +1893,7 @@ pub(crate) fn translate_access_statement(
             } else {
                 StoredPolicies::Text(relpolicies.stored_text())
             };
-            emit_class_row_set_policies(program, &cursors, *namespace, name, stored);
+            emit_class_row_set_policies(program, ctx, &cursors, *namespace, name, stored)?;
         }
         AccessStatement::CreateRole { .. }
         | AccessStatement::DropRole { .. }
@@ -2024,50 +2001,22 @@ fn resolve_role(
 
 /// PostgreSQL's error for a role name that names no role.
 /// The cursors of one statement's class row writes: the classes table with
-/// its name index, and `sqlite_sequence`, which keeps the highest oid ever
-/// used under the classes table's own name.
+/// its name index.
 struct ClassTableCursors {
     writer: CatalogWriter,
-    /// Only opened when the statement inserts a row, which allocates an oid.
-    seq_cursor_id: Option<usize>,
-    seq_table: Option<Arc<BTreeTable>>,
 }
 
 /// Opens the classes table of the main database for writing, or returns None
 /// when the database has no catalog, which only happens outside the
 /// frontend's own open path, such as a core-level open for tests.
-/// `allocates_oids` also opens `sqlite_sequence`, which inserting a class
-/// row updates.
 fn open_class_table_for_writing(
     program: &mut ProgramBuilder,
     schema: &Schema,
-    allocates_oids: bool,
 ) -> turso_core::Result<Option<ClassTableCursors>> {
-    let Some(writer) = CatalogWriter::open_table(program, schema, CLASSES_TABLE_NAME, 1)? else {
-        return Ok(None);
-    };
-    let (seq_cursor_id, seq_table) = if allocates_oids {
-        let Some(seq_table) = schema.get_btree_table(NamespaceId::ROOT, SQLITE_SEQUENCE_TABLE_NAME)
-        else {
-            return Err(LimboError::Corrupt(format!(
-                "a database with {CLASSES_TABLE_NAME} has no {SQLITE_SEQUENCE_TABLE_NAME}"
-            )));
-        };
-        let seq_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(seq_table.clone()));
-        program.emit_insn(Insn::OpenRead {
-            cursor_id: seq_cursor_id,
-            root_page: seq_table.root_page,
-            db: MAIN_DB_ID,
-        });
-        (Some(seq_cursor_id), Some(seq_table))
-    } else {
-        (None, None)
-    };
-    Ok(Some(ClassTableCursors {
-        writer,
-        seq_cursor_id,
-        seq_table,
-    }))
+    Ok(
+        CatalogWriter::open_table(program, schema, CLASSES_TABLE_NAME, 1)?
+            .map(|writer| ClassTableCursors { writer }),
+    )
 }
 
 /// Inserts the class row of a new relation under the next oid, owned by
@@ -2075,21 +2024,16 @@ fn open_class_table_for_writing(
 /// row, and no register.
 fn emit_class_row_insert(
     program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
     cursors: &ClassTableCursors,
     new: NewRelation<'_>,
     owner: RoleId,
-) -> Option<usize> {
+) -> turso_core::Result<Option<usize>> {
     if !is_user_relation_name(new.kind, new.engine_name.unwrap_or(new.name)) {
-        return None;
+        return Ok(None);
     }
-    let oid_reg = emit_allocate_oid(program, cursors);
-
-    let row = cursors.writer.alloc_row(program);
-    program.emit_insn(Insn::Copy {
-        src_reg: oid_reg,
-        dst_reg: row.rowid,
-        extra_amount: 0,
-    });
+    let row = cursors.writer.alloc_row_with_oid(program, ctx)?;
+    let oid_reg = row.rowid;
     for (column, value) in new_class_values(&new, owner).into_iter().enumerate() {
         emit_class_value(program, value, row.column(column));
     }
@@ -2112,7 +2056,7 @@ fn emit_class_row_insert(
         engine_owner_reg,
         row.column(COLUMN_RELINDRELID),
     );
-    Some(oid_reg)
+    Ok(Some(oid_reg))
 }
 
 /// A value written into a column of a new class row.
@@ -2173,54 +2117,6 @@ fn emit_class_value(program: &mut ProgramBuilder, value: ClassValue, dest: usize
             extra_amount: 0,
         }),
     }
-}
-
-/// Puts the next oid in the returned register and records it as the
-/// highest oid ever used.
-fn emit_allocate_oid(program: &mut ProgramBuilder, cursors: &ClassTableCursors) -> usize {
-    let seq_cursor_id = cursors
-        .seq_cursor_id
-        .expect("the caller opened the cursors with allocates_oids");
-
-    // oid = max(largest oid in the table + 1, highest oid ever used + 1,
-    // FIRST_NORMAL_OBJECT_ID), so an oid is never reused even after the
-    // relation or policy with the largest oid is dropped.
-    let watermark_reg = emit_read_oid_watermark(program, seq_cursor_id);
-    let oid_reg = program.alloc_register();
-    program.emit_insn(Insn::NewRowid {
-        cursor: cursors.writer.table_cursor(),
-        rowid_reg: oid_reg,
-        prev_largest_reg: 0,
-    });
-    let floor_reg = program.alloc_register();
-    program.emit_insn(Insn::Integer {
-        value: FIRST_NORMAL_OBJECT_ID - 1,
-        dest: floor_reg,
-    });
-    program.emit_insn(Insn::MemMax {
-        dest_reg: watermark_reg,
-        src_reg: floor_reg,
-    });
-    program.emit_insn(Insn::AddImm {
-        register: watermark_reg,
-        value: 1,
-    });
-    program.emit_insn(Insn::MemMax {
-        dest_reg: oid_reg,
-        src_reg: watermark_reg,
-    });
-
-    emit_sqlite_sequence_row_write(
-        program,
-        cursors
-            .seq_table
-            .clone()
-            .expect("the caller opened the cursors with allocates_oids"),
-        MAIN_DB_ID,
-        CLASSES_TABLE_NAME,
-        oid_reg,
-    );
-    oid_reg
 }
 
 /// Makes column `column` of the table with oid `table_oid` the owner of
@@ -2440,11 +2336,12 @@ enum StoredPolicies {
 /// `stored`.
 fn emit_class_row_set_policies(
     program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
     cursors: &ClassTableCursors,
     namespace: NamespaceId,
     name: &str,
     stored: StoredPolicies,
-) {
+) -> turso_core::Result<()> {
     let policies_reg = program.alloc_register();
     match stored {
         StoredPolicies::None => {
@@ -2463,7 +2360,10 @@ fn emit_class_row_set_policies(
             before_oid,
             after_oid,
         } => {
-            let oid_reg = emit_allocate_oid(program, cursors);
+            // A policy is a value in the class row of its table, not a row
+            // of a catalog table, so it takes its oid from the counter
+            // directly.
+            let oid_reg = emit_allocate_oid(program, ctx)?;
             program.emit_insn(Insn::String8 {
                 value: before_oid,
                 dest: policies_reg,
@@ -2494,6 +2394,7 @@ fn emit_class_row_set_policies(
         name: name.to_string(),
     }
     .emit(program, policies_reg);
+    Ok(())
 }
 
 /// A class row that the statement inserted.
@@ -3023,25 +2924,6 @@ fn emit_class_row_update(
                 emit_class_value(program, value, row.column(column));
             }
         });
-}
-
-/// Reads the highest oid ever used from the `sqlite_sequence` row named
-/// after the classes table into the returned register: an integer, zero
-/// when the row does not exist.
-fn emit_read_oid_watermark(program: &mut ProgramBuilder, seq_cursor_id: usize) -> usize {
-    let name_reg = program.emit_string8_new_reg(CLASSES_TABLE_NAME.to_string());
-    let watermark_reg = program.alloc_register();
-    let rowid_reg = program.alloc_register();
-    // The name of the classes table is in lowercase, so it has one spelling.
-    emit_sqlite_sequence_row_read(
-        program,
-        seq_cursor_id,
-        name_reg,
-        None,
-        watermark_reg,
-        rowid_reg,
-    );
-    watermark_reg
 }
 
 #[cfg(test)]

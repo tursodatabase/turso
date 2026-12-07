@@ -4,17 +4,29 @@
 //! SQL and `sqlite_schema` rows are canonical SQLite text, parsed with the
 //! SQLite parser.
 
+mod typing;
+
 use std::{ops::Range, sync::Arc};
 use turso_core::dialect::{CastSource, TypeRef};
+use turso_core::schema::{ForeignKeyTargetProblem, TypeDef};
 use turso_core::{ast, Dialect, DialectChecks, Result};
 use turso_parser::{lexer::Lexer, parser::Parser, token::TokenType};
 
 pub use turso_core::dialect::{SQLITE_VERSION, SQLITE_VERSION_NUMBER};
+pub use typing::type_of as sqlite_type_of;
 
 /// The SQLite dialect.
 pub struct SqliteDialect;
 
 impl Dialect for SqliteDialect {
+    fn type_of(
+        &self,
+        expr: &turso_core::ast::Expr,
+        typer: &turso_core::dialect::ExprTyper,
+    ) -> turso_core::dialect::ExprType {
+        typing::type_of(expr, typer)
+    }
+
     fn name(&self) -> &'static str {
         "sqlite"
     }
@@ -64,6 +76,19 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
+    fn check_column_type(
+        &self,
+        _column: &str,
+        _type_def: &TypeDef,
+        _array_dimensions: u32,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_domain_base_type(&self, _type_def: &TypeDef) -> Result<()> {
+        Ok(())
+    }
+
     fn check_ctas_column_type(&self, _column: &str, _type_name: Option<&str>) -> Result<()> {
         Ok(())
     }
@@ -77,6 +102,15 @@ impl DialectChecks for SqliteDialect {
         _column_name: &str,
         _source: &dyn Fn() -> CastSource,
         _column_type: &TypeRef,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// SQLite accepts every foreign key target, without looking it up. A
+    /// write with foreign keys on then fails with "foreign key mismatch".
+    fn check_foreign_key_target<'a>(
+        &self,
+        _problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
     ) -> Result<()> {
         Ok(())
     }

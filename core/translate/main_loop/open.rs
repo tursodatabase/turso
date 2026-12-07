@@ -1,5 +1,8 @@
 use super::*;
-use crate::translate::main_loop::{conditions::LoopConditionEmitter, hash::HashProbeSetupEmitter};
+use crate::translate::main_loop::{
+    conditions::{place_terms, LoopConditionEmitter},
+    hash::HashProbeSetupEmitter,
+};
 use crate::translate::{
     main_loop::close::AutoIndexBuild,
     plan::{self, SubqueryEvalPhase},
@@ -63,6 +66,15 @@ impl OpenLoop {
         subqueries: &mut [NonFromClauseSubquery],
     ) -> Result<()> {
         let live_table_ids: HashSet<_> = join_order.iter().map(|member| member.table_id).collect();
+        // Each loop emits the terms of its own place, so the place of each
+        // term is found once for all the loops.
+        let placements = place_terms(
+            predicates,
+            join_order,
+            subqueries,
+            table_references,
+            &t_ctx.resolver,
+        );
         for (join_index, join) in join_order.iter().enumerate() {
             let joined_table_index = join.original_idx;
             let table = &table_references.joined_tables()[joined_table_index];
@@ -180,6 +192,7 @@ impl OpenLoop {
                 table_references,
                 join_order,
                 predicates,
+                &placements,
                 join_index,
                 condition_fail_target,
                 true,
@@ -250,6 +263,7 @@ impl OpenLoop {
                 table_references,
                 join_order,
                 predicates,
+                &placements,
                 join_index,
                 condition_fail_target,
                 from_outer_join,

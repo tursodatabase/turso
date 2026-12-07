@@ -57,6 +57,7 @@ pub(crate) fn add_aggregate(
             filter_over,
             order_by,
             within_group,
+            schema_expr: _schema_expr,
         } => (
             name,
             args.as_slice(),
@@ -65,9 +66,11 @@ pub(crate) fn add_aggregate(
             order_by.as_slice(),
             within_group.as_slice(),
         ),
-        Expr::FunctionCallStar { name, filter_over } => {
-            (name, &[][..], None, filter_over, &[][..], &[][..])
-        }
+        Expr::FunctionCallStar {
+            name,
+            filter_over,
+            schema_expr: _schema_expr,
+        } => (name, &[][..], None, filter_over, &[][..], &[][..]),
         _ => unreachable!("an aggregate call is a function call"),
     };
     let filter_expr = filter_over.filter_clause.as_deref().cloned();
@@ -124,6 +127,7 @@ pub(crate) fn link_window_function(
             filter_over,
             order_by,
             within_group,
+            schema_expr: _schema_expr,
         } => (
             name,
             args.len(),
@@ -132,9 +136,11 @@ pub(crate) fn link_window_function(
             order_by.as_slice(),
             within_group.as_slice(),
         ),
-        Expr::FunctionCallStar { name, filter_over } => {
-            (name, 0, None, filter_over, &[][..], &[][..])
-        }
+        Expr::FunctionCallStar {
+            name,
+            filter_over,
+            schema_expr: _schema_expr,
+        } => (name, 0, None, filter_over, &[][..], &[][..]),
         _ => return Ok(()),
     };
     if !within_group.is_empty() {
@@ -658,15 +664,15 @@ pub(crate) fn bind_join_conditions(
                     .map(|table| table.internal_id),
             );
         }
-        let (aliases, enclosing_queries) = clause_visibility(
+        let names = clause_visibility(
             resolver,
             ClauseKind::On,
             bare_name(&term.expr).is_some(),
             aliases,
         );
-        assert!(enclosing_queries, "ON is bound with the enclosing queries");
         let term_scope = BindScope {
-            aliases,
+            aliases: names.aliases,
+            hides_enclosing_queries: names.hides_enclosing_queries,
             hidden_tables: &hidden_tables,
             ..*scope
         };
@@ -929,7 +935,7 @@ fn between_may_stay_whole(start: &Expr, end: &Expr, resolver: Option<&Resolver<'
     let Some(resolver) = resolver else {
         return true;
     };
-    resolver.schema().type_registry.is_empty()
+    resolver.schema().type_registry().is_empty()
         || (is_literal_between_bound(start) && is_literal_between_bound(end))
 }
 
@@ -1456,10 +1462,9 @@ pub fn parse_limit(
     // Like SQLite, LIMIT and OFFSET cannot name any column or alias. A
     // subquery in them can read the CTEs of the query.
     let scope = BindScope {
-        ctes: scope.ctes,
         clause: SubqueryOrigin::SelectLimitOffset,
         query: scope.query,
-        ..BindScope::default()
+        ..scope.root()
     };
     for expr in std::iter::once(&mut limit.expr).chain(limit.offset.as_mut()) {
         bind_names_and_subqueries(expr, None, &scope, resolver, program, connection)?;

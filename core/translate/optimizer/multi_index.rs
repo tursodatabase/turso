@@ -21,8 +21,8 @@ use crate::translate::optimizer::constraints::{
     table_constraints_from_where_clause, Constraint, RangeConstraintRef, TableConstraints,
 };
 use crate::translate::optimizer::cost::{
-    estimate_cost_for_scan_or_seek, estimate_rows_per_seek, rows_per_leaf_page_for_index,
-    where_expr_steps, AnalyzeCtx, Cost, IndexInfo, RowCountEstimate,
+    estimate_rows_per_seek, estimate_seek_cost, rows_per_leaf_page_for_index, where_expr_steps,
+    AnalyzeCtx, Cost, IndexInfo, RowCountEstimate, TableRows,
 };
 use crate::translate::optimizer::cost_params::CostModelParams;
 use crate::translate::optimizer::AvailableIndexes;
@@ -331,7 +331,7 @@ pub(crate) struct MultiIndexSearch<'a, 'w> {
     pub params: &'a CostModelParams,
     pub resolver: &'a Resolver<'a>,
     pub input_cardinality: f64,
-    pub base_row_count: RowCountEstimate,
+    pub table_rows: TableRows,
     /// The parts of the planning that the join order search keeps for
     /// `rhs_table`, or `None` to do them again.
     pub work: Option<&'a MultiIndexTableWork<'w>>,
@@ -405,10 +405,11 @@ impl<'w> MultiIndexSearch<'_, 'w> {
         let Self {
             rhs_table,
             lhs_mask,
-            base_row_count,
+            table_rows,
             params,
             ..
         } = *self;
+        let base_row_count = table_rows.rows;
         let analyze_stats = self.analyze_stats;
         turso_debug_assert!(branch_can_seek(table_constraints));
         let mut chosen = ChosenBtreeCandidate::table_scan(base_row_count);
@@ -422,7 +423,7 @@ impl<'w> MultiIndexSearch<'_, 'w> {
             self.available_indexes,
             analyze_stats,
             1.0,
-            base_row_count,
+            table_rows,
             params,
             self.resolver,
             &mut chosen,
@@ -444,12 +445,13 @@ impl<'w> MultiIndexSearch<'_, 'w> {
                     index: chosen.index.as_ref(),
                     stats: analyze_stats,
                 };
-                let branch_cost = estimate_cost_for_scan_or_seek(
-                    Some(index_info),
+                let branch_cost = estimate_seek_cost(
+                    index_info,
                     &table_constraints.constraints,
                     &chosen.constraint_refs,
                     1.0,
                     base_row_count,
+                    table_rows.btree_depth,
                     false,
                     params,
                     Some(&analyze_ctx),
@@ -483,7 +485,7 @@ impl<'w> MultiIndexSearch<'_, 'w> {
             branch_terms,
             self.table_references,
             1.0,
-            base_row_count,
+            table_rows,
             params,
             in_seek_threshold,
             BranchReadMode::RowIdOnly,
@@ -543,12 +545,9 @@ impl<'w> MultiIndexSearch<'_, 'w> {
         }
         if let Some(index) = index {
             if index.where_clause.is_some() {
-                let Some(predicate_terms) = partial_index_predicate_terms(
-                    index,
-                    self.rhs_table,
-                    branch_terms,
-                    self.resolver,
-                ) else {
+                let Some(predicate_terms) =
+                    partial_index_predicate_terms(index, self.rhs_table, branch_terms)
+                else {
                     return Ok(None);
                 };
                 for idx in predicate_terms {
@@ -707,14 +706,14 @@ impl<'w> MultiIndexSearch<'_, 'w> {
             SetOperation::Union => estimate_multi_index_scan_cost(
                 &branch_costs,
                 &branch_rows,
-                self.base_row_count,
+                self.table_rows.rows,
                 self.input_cardinality,
                 params,
             ),
             SetOperation::Intersection { .. } => estimate_multi_index_intersection_cost(
                 &branch_costs,
                 &branch_rows,
-                self.base_row_count,
+                self.table_rows.rows,
                 self.input_cardinality,
                 params,
             ),
@@ -847,8 +846,7 @@ impl<'w> MultiIndexSearch<'_, 'w> {
                 // An unproven partial index cannot be the single-index alternative
                 // that suppresses intersection planning.
                 if index.where_clause.is_some()
-                    && partial_index_predicate_terms(index, table_reference, where_clause, resolver)
-                        .is_none()
+                    && partial_index_predicate_terms(index, table_reference, where_clause).is_none()
                 {
                     continue;
                 }
@@ -1098,10 +1096,11 @@ impl<'w> MultiIndexSearch<'_, 'w> {
         let Self {
             rhs_table,
             lhs_mask,
-            base_row_count,
+            table_rows,
             params,
             ..
         } = *self;
+        let base_row_count = table_rows.rows;
         let analyze_stats = self.analyze_stats;
         let analyze = || self.analyze_and_terms_for_multi_index();
         let computed_decomposition;
@@ -1151,12 +1150,13 @@ impl<'w> MultiIndexSearch<'_, 'w> {
                         constraints: constraints.clone(),
                         constraint_refs: b.constraint_refs.clone(),
                     },
-                    cost: estimate_cost_for_scan_or_seek(
-                        Some(index_info),
+                    cost: estimate_seek_cost(
+                        index_info,
                         &constraints,
                         &b.constraint_refs,
                         1.0,
                         base_row_count,
+                        table_rows.btree_depth,
                         false,
                         params,
                         Some(&analyze_ctx),
@@ -1220,7 +1220,7 @@ mod tests {
         translate::{
             optimizer::{
                 access_method::AccessMethodParams,
-                cost::{Cost, RowCountEstimate},
+                cost::{Cost, RowCountEstimate, TableRows},
                 cost_params::DEFAULT_PARAMS,
                 AvailableIndexes,
             },
@@ -1403,6 +1403,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             })]),
         );
 
@@ -1504,7 +1505,7 @@ mod tests {
             params: &DEFAULT_PARAMS,
             resolver: &Resolver::empty_for_tests(),
             input_cardinality: 1.0,
-            base_row_count,
+            table_rows: TableRows::new(base_row_count, &DEFAULT_PARAMS),
             work: None,
         }
         .consider_multi_index_union(Cost(f64::INFINITY))
@@ -1555,6 +1556,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             })]),
         );
 
@@ -1594,7 +1596,7 @@ mod tests {
             params: &DEFAULT_PARAMS,
             resolver: &Resolver::empty_for_tests(),
             input_cardinality: 1.0,
-            base_row_count,
+            table_rows: TableRows::new(base_row_count, &DEFAULT_PARAMS),
             work: None,
         }
         .consider_multi_index_intersection(Cost(f64::INFINITY))
@@ -1668,6 +1670,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             })]),
         );
 
@@ -1772,7 +1775,7 @@ mod tests {
             params: &DEFAULT_PARAMS,
             resolver: &Resolver::empty_for_tests(),
             input_cardinality: 1.0,
-            base_row_count,
+            table_rows: TableRows::new(base_row_count, &DEFAULT_PARAMS),
             work: None,
         }
         .consider_multi_index_union(Cost(f64::INFINITY))
@@ -1854,6 +1857,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             })]),
         );
 
@@ -1914,7 +1918,7 @@ mod tests {
             params: &DEFAULT_PARAMS,
             resolver: &Resolver::empty_for_tests(),
             input_cardinality: 1.0,
-            base_row_count,
+            table_rows: TableRows::new(base_row_count, &DEFAULT_PARAMS),
             work: None,
         }
         .consider_multi_index_union(Cost(f64::INFINITY))
@@ -1933,7 +1937,7 @@ mod tests {
             params: &DEFAULT_PARAMS,
             resolver: &Resolver::empty_for_tests(),
             input_cardinality: 1.0,
-            base_row_count,
+            table_rows: TableRows::new(base_row_count, &DEFAULT_PARAMS),
             work: None,
         }
         .consider_multi_index_union(Cost(f64::INFINITY))

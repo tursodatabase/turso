@@ -847,15 +847,12 @@ expect @tursopg {
 }
 
 # E-82: CREATE TYPE in a non-public schema
-@compat-gap "syntax:create-type"
 test create-type-in-a-non-public-schema {
     CREATE SCHEMA api;
     CREATE TYPE api.mood AS ENUM ('sad', 'happy');
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-85: table in a quoted non-ASCII schema
 @compat-gap "syntax:create-schema"
@@ -981,6 +978,24 @@ test create-table-in-pg-catalog {
 @sqlstate 42501
 expect error {}
 expect @tursopg {
+}
+
+# PostgreSQL skips CREATE TABLE IF NOT EXISTS when the table already exists,
+# before it resolves a regclass constant in a column default. tursopg resolves
+# regclass constants before it checks IF NOT EXISTS, so a name with no
+# relation still returns an error.
+@compat-gap "syntax:create-table"
+test create-table-if-not-exists-skips-unknown-regclass-default {
+    CREATE TABLE c (x int);
+    CREATE TABLE IF NOT EXISTS c (x regclass DEFAULT 'nosuch'::regclass);
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+@sqlstate 42P01
+expect @tursopg error {
+    relation "nosuch" does not exist
 }
 
 # E-98: pg_policies
@@ -1287,3 +1302,60 @@ test drop-domain-with-a-modifier-on-a-domain {
 expect error {}
 @sqlstate 0A000
 expect @tursopg error {}
+
+# DROP SCHEMA ... CASCADE drops the columns of other schemas that use its types
+@compat-gap "syntax:drop-schema"
+test drop-schema-cascade-with-a-type-that-a-column-of-another-schema-uses {
+    CREATE SCHEMA s;
+    CREATE TYPE s.color AS ENUM ('a');
+    CREATE TABLE public.t (c s.color);
+    DROP SCHEMA s CASCADE;
+    SELECT count(*) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+    WHERE c.relname = 't' AND a.attnum > 0 AND NOT a.attisdropped;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# DROP SCHEMA ... CASCADE drops the views of other schemas that cast to its types
+@compat-gap "syntax:drop-schema"
+test drop-schema-cascade-with-a-type-that-a-view-of-another-schema-uses {
+    CREATE SCHEMA s;
+    CREATE TYPE s.color AS ENUM ('a');
+    CREATE VIEW public.v AS SELECT 'a'::s.color AS c;
+    DROP SCHEMA s CASCADE;
+    SELECT count(*) FROM pg_views WHERE viewname = 'v';
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# A quoted type name keeps its case, so two names that differ in case are two types
+@compat-gap "syntax:create-type"
+test type-names-that-differ-in-case-are-two-types {
+    CREATE TYPE color AS ENUM ('a');
+    CREATE TYPE "Color" AS ENUM ('b');
+    SELECT count(*) FROM pg_type WHERE typtype = 'e';
+}
+expect {
+    2
+}
+@sqlstate 42710
+expect @tursopg error {}
+
+# A built-in type is a type of pg_catalog and no other schema
+@compat-gap "syntax:schema-qualified-type"
+test a-built-in-type-is-not-a-type-of-public {
+    SELECT 1::public.int4;
+}
+@sqlstate 42704
+expect error {
+    type "public.int4" does not exist
+}
+expect @tursopg {
+    1
+}

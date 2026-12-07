@@ -1,25 +1,25 @@
 use crate::alloc::{TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
-use crate::ast::{CompoundOperator, Expr, Literal, SortOrder};
+use crate::ast::{CompoundOperator, Expr, SortOrder};
 use crate::schema::ident::Ident;
 use crate::schema::{Index, IndexColumn, PseudoCursorType};
 use crate::sync::Arc;
 use crate::translate::collate::{compound_column_collation, CollationSeq};
 use crate::translate::emitter::{
+    emit_limit_counter, emit_offset_counter,
     select::{emit_materialized_build_inputs, emit_query},
     LimitCtx, Resolver, TranslateCtx,
 };
 use crate::translate::eqp::{EqpCompoundOp, EqpDetail, EqpSortMethod};
-use crate::translate::expr::translate_expr;
 use crate::translate::order_by::sorter_insert;
 use crate::translate::plan::{
     CompoundOrderByKey, EvalAt, Plan, QueryDestination, ResultSetColumn, SelectPlan, SubqueryOrigin,
 };
-use crate::translate::result_row::emit_columns_to_destination;
+use crate::translate::result_row::{emit_columns_to_destination, emit_offset};
 use crate::translate::subquery::emit_non_from_clause_subqueries_for_eval_at;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{Insn, SorterOpenData};
 use crate::vdbe::{BranchOffset, CursorID};
-use crate::{emit_explain, LimboError};
+use crate::{emit_explain, turso_assert, LimboError};
 use tracing::instrument;
 
 use tracing::Level;
@@ -51,12 +51,9 @@ pub fn emit_program_for_compound_select(
             program,
             left,
             right_most,
-            &emission.limit,
-            &emission.offset,
             &emission.right_most_ctx.resolver,
             &emission.collations,
-            emission.limit_ctx,
-            emission.offset_reg,
+            emission.compound_limit.as_ref(),
             emission.reg_result_cols_start,
         )
     })?;
@@ -67,11 +64,10 @@ pub fn emit_program_for_compound_select(
 /// the SELECTs of a compound query, and reads after them.
 struct CompoundSelectEmission<'a> {
     order_by: Option<Vec<CompoundOrderByKey>>,
-    limit: Option<Box<Expr>>,
-    offset: Option<Box<Expr>>,
     right_most_ctx: Box<TranslateCtx<'a>>,
-    limit_ctx: Option<LimitCtx>,
-    offset_reg: Option<usize>,
+    /// The LIMIT and OFFSET that the SELECTs apply, if the compound query has
+    /// no ORDER BY.
+    compound_limit: Option<CompoundLimit>,
     /// The destination of the compound query. With ORDER BY, the SELECTs
     /// write to a collection index, and the sorted rows go to this
     /// destination.
@@ -104,8 +100,6 @@ fn prepare_compound_select<'a>(
     };
     let has_order_by = order_by.is_some();
     let order_by_owned = order_by.clone();
-    let limit_owned = limit.clone();
-    let offset_owned = offset.clone();
     let right_most_ctx = TranslateCtx::new_boxed(
         program,
         resolver.fork_with_expr_cache(),
@@ -123,91 +117,21 @@ fn prepare_compound_select<'a>(
         |subquery| matches!(subquery.origin, SubqueryOrigin::SelectLimitOffset),
     )?;
 
-    // Each subselect shares the same limit_ctx and offset, because the LIMIT, OFFSET applies to
-    // the entire compound select, not just a single subselect.
-    // When ORDER BY is present, LIMIT/OFFSET apply to the final sorted output, not intermediate results.
-    let limit_ctx = if has_order_by {
-        None
-    } else {
-        limit_owned
-            .as_ref()
-            .map(|limit| {
-                let reg = program.alloc_register();
-                match limit.as_ref() {
-                    Expr::Literal(Literal::Numeric(n)) => {
-                        if let Ok(value) = n.parse::<i64>() {
-                            program.add_comment(program.offset(), "LIMIT counter");
-                            program.emit_insn(Insn::Integer { value, dest: reg });
-                        } else {
-                            let value = n
-                                .parse::<f64>()
-                                .map_err(|_| LimboError::ParseError("invalid limit".to_string()))?;
-                            program.emit_insn(Insn::Real { value, dest: reg });
-                            program.add_comment(program.offset(), "LIMIT counter");
-                            program.emit_insn(Insn::MustBeInt {
-                                reg,
-                                target_pc: None,
-                            });
-                        }
-                    }
-                    _ => {
-                        _ = translate_expr(program, None, limit, reg, &right_most_ctx.resolver)?;
-                        program.add_comment(program.offset(), "LIMIT counter");
-                        program.emit_insn(Insn::MustBeInt {
-                            reg,
-                            target_pc: None,
-                        });
-                    }
-                }
-                Ok::<_, LimboError>(LimitCtx::new_shared(reg))
-            })
-            .transpose()?
-    };
-    let offset_reg = if has_order_by {
-        None
-    } else {
-        offset_owned
-            .as_ref()
-            .map(|offset_expr| {
-                let reg = program.alloc_register();
-                match offset_expr.as_ref() {
-                    Expr::Literal(Literal::Numeric(n)) => {
-                        // Compile-time constant offset
-                        if let Ok(value) = n.parse::<i64>() {
-                            program.emit_insn(Insn::Integer { value, dest: reg });
-                        } else {
-                            let value = n.parse::<f64>().map_err(|_| {
-                                LimboError::ParseError("invalid offset".to_string())
-                            })?;
-                            program.emit_insn(Insn::Real { value, dest: reg });
-                        }
-                    }
-                    _ => {
-                        _ = translate_expr(
-                            program,
-                            None,
-                            offset_expr,
-                            reg,
-                            &right_most_ctx.resolver,
-                        )?;
-                    }
-                }
-                program.add_comment(program.offset(), "OFFSET counter");
-                program.emit_insn(Insn::MustBeInt {
-                    reg,
-                    target_pc: None,
-                });
-                let combined_reg = program.alloc_register();
-                program.add_comment(program.offset(), "OFFSET + LIMIT");
-                program.emit_insn(Insn::OffsetLimit {
-                    offset_reg: reg,
-                    combined_reg,
-                    limit_reg: limit_ctx.as_ref().unwrap().reg_limit,
-                });
-
-                Ok::<_, LimboError>(reg)
-            })
-            .transpose()?
+    // The terms share the counters of the LIMIT and OFFSET, because the LIMIT and OFFSET
+    // apply to the entire compound select, not just a single term. With ORDER BY, they
+    // apply to the sorted rows instead.
+    turso_assert!(
+        limit.is_some() || offset.is_none(),
+        "a compound SELECT has an OFFSET without a LIMIT"
+    );
+    let compound_limit = match limit {
+        Some(limit) if !has_order_by => Some(CompoundLimit::emit_counters(
+            program,
+            limit.clone(),
+            offset.clone(),
+            &right_most_ctx.resolver,
+        )?),
+        _ => None,
     };
 
     let real_query_destination = right_most.query_destination.clone();
@@ -273,11 +197,8 @@ fn prepare_compound_select<'a>(
     }
     Ok(Box::new(CompoundSelectEmission {
         order_by: order_by_owned,
-        limit: limit_owned,
-        offset: offset_owned,
         right_most_ctx,
-        limit_ctx,
-        offset_reg,
+        compound_limit,
         real_query_destination,
         num_result_cols,
         collations,
@@ -298,8 +219,6 @@ fn finish_compound_select(
 ) -> crate::Result<Option<usize>> {
     let CompoundSelectEmission {
         order_by: order_by_owned,
-        limit: limit_owned,
-        offset: offset_owned,
         right_most_ctx,
         real_query_destination,
         num_result_cols,
@@ -309,6 +228,15 @@ fn finish_compound_select(
         leftmost_result_columns,
         ..
     } = *emission;
+    let Plan::CompoundSelect {
+        right_most,
+        limit,
+        offset,
+        ..
+    } = plan
+    else {
+        unreachable!()
+    };
     program.pop_current_parent_explain();
 
     // Install the compound query's result columns. Emission of nested subqueries above may
@@ -328,8 +256,8 @@ fn finish_compound_select(
             collection_cursor_id,
             &collection_idx,
             num_result_cols,
-            limit_owned.as_deref(),
-            offset_owned.as_deref(),
+            limit.clone(),
+            offset.clone(),
             &real_query_destination,
             &right_most_ctx,
         )?;
@@ -342,9 +270,6 @@ fn finish_compound_select(
     // indexes. The compound plan's externally visible destination is
     // right_most's, and callers read it after emission (e.g. the scan opener
     // locating a coroutine's yield register), so put the real one back.
-    let Plan::CompoundSelect { right_most, .. } = plan else {
-        unreachable!()
-    };
     right_most.query_destination = real_query_destination;
 
     Ok(program.reg_result_cols_start)
@@ -373,13 +298,12 @@ enum CompoundArmRows {
 }
 
 /// A compound operator whose right term is emitted after all the terms on its left.
-struct CompoundArm {
+struct CompoundArm<'a> {
     op: EqpCompoundOp,
     /// The label after the bytecode of the operator.
     end_label: BranchOffset,
     /// The LIMIT and OFFSET that apply to the rows of the operator.
-    limit_ctx: Option<LimitCtx>,
-    offset_reg: Option<usize>,
+    limit: Option<&'a CompoundLimit>,
     rows: CompoundArmRows,
 }
 
@@ -389,35 +313,20 @@ struct CompoundArm {
 // be the sum of the term counts of the nested compounds. Thus a first loop sets the destinations
 // of the operators from the last to the first, the first term is emitted, and a second loop emits
 // the right term of each operator from the first to the last.
-#[allow(clippy::too_many_arguments)]
 fn emit_compound_select(
     program: &mut ProgramBuilder,
     left: &mut [(SelectPlan, CompoundOperator)],
     right_most: &mut SelectPlan,
-    limit: &Option<Box<Expr>>,
-    offset: &Option<Box<Expr>>,
     resolver: &Resolver,
     collations: &[CollationSeq],
-    mut limit_ctx: Option<LimitCtx>,
-    mut offset_reg: Option<usize>,
+    mut limit: Option<&CompoundLimit>,
     reg_result_cols_start: Option<usize>,
 ) -> crate::Result<()> {
-    let arms = prepare_compound_arms(
-        program,
-        left,
-        right_most,
-        collations,
-        &mut limit_ctx,
-        &mut offset_reg,
-    )?;
+    let arms = prepare_compound_arms(program, left, right_most, collations, &mut limit)?;
 
     let first_term_end = program.allocate_label();
-    if let Some(limit_ctx) = &limit_ctx {
-        program.emit_insn(Insn::IfNot {
-            reg: limit_ctx.reg_limit,
-            target_pc: first_term_end,
-            jump_if_null: false,
-        });
+    if let Some(limit) = limit {
+        limit.emit_jump_if_reached(program, first_term_end, false);
     }
     let first_term = match left.first_mut() {
         Some((first_term, _)) => first_term,
@@ -427,11 +336,8 @@ fn emit_compound_select(
         program,
         first_term,
         EqpCompoundOp::LeftMost,
-        limit,
-        offset,
         resolver,
-        limit_ctx,
-        offset_reg,
+        limit,
         reg_result_cols_start,
     )?;
     program.preassign_label_to_next_insn(first_term_end);
@@ -441,8 +347,6 @@ fn emit_compound_select(
         left,
         right_most,
         arms,
-        limit,
-        offset,
         resolver,
         reg_result_cols_start,
     )?;
@@ -457,23 +361,18 @@ fn emit_compound_select(
 /// compound SELECTs. This function is not inlined, so that its values are not
 /// in that frame while the first term is emitted.
 #[inline(never)]
-fn prepare_compound_arms(
+fn prepare_compound_arms<'a>(
     program: &mut ProgramBuilder,
     left: &mut [(SelectPlan, CompoundOperator)],
     right_most: &mut SelectPlan,
     collations: &[CollationSeq],
-    limit_ctx: &mut Option<LimitCtx>,
-    offset_reg: &mut Option<usize>,
-) -> crate::Result<crate::alloc::Vec<CompoundArm>> {
+    limit: &mut Option<&'a CompoundLimit>,
+) -> crate::Result<crate::alloc::Vec<CompoundArm<'a>>> {
     let mut arms = crate::alloc::Vec::try_with_capacity_ext(left.len())?;
     for term_idx in (1..=left.len()).rev() {
         let end_label = program.allocate_label();
-        if let Some(limit) = limit_ctx {
-            program.emit_insn(Insn::IfNot {
-                reg: limit.reg_limit,
-                target_pc: end_label,
-                jump_if_null: false,
-            });
+        if let Some(limit) = *limit {
+            limit.emit_jump_if_reached(program, end_label, false);
         }
         let (terms_before, terms_after) = left.split_at_mut(term_idx);
         let (plan, operator) = &mut terms_before[term_idx - 1];
@@ -500,11 +399,8 @@ fn prepare_compound_arms(
                     QueryDestination::EphemeralIndex { affinity_str, .. } => affinity_str.clone(),
                     _ => None,
                 };
-                let reused_index = destination_index_for_dedupe(
-                    &union_destination,
-                    collations,
-                    limit_ctx.is_some() || offset_reg.is_some(),
-                );
+                let reused_index =
+                    destination_index_for_dedupe(&union_destination, collations, limit.is_some());
                 let new_dedupe_index = reused_index.is_none();
                 let (cursor_id, index) = match reused_index {
                     Some(index) => index,
@@ -557,11 +453,8 @@ fn prepare_compound_arms(
             }
             CompoundOperator::Except => {
                 let except_destination = right.query_destination.clone();
-                let reused_index = destination_index_for_dedupe(
-                    &except_destination,
-                    collations,
-                    limit_ctx.is_some() || offset_reg.is_some(),
-                );
+                let reused_index =
+                    destination_index_for_dedupe(&except_destination, collations, limit.is_some());
                 let new_index = reused_index.is_none();
                 let (cursor_id, index) = match reused_index {
                     Some(index) => index,
@@ -590,15 +483,13 @@ fn prepare_compound_arms(
         arms.try_push(CompoundArm {
             op,
             end_label,
-            limit_ctx: *limit_ctx,
-            offset_reg: *offset_reg,
+            limit: *limit,
             rows,
         })?;
         // Only UNION ALL passes its LIMIT and OFFSET to the terms on its left. The other
         // operators apply them when they read their rows from their index.
         if op != EqpCompoundOp::UnionAll {
-            *limit_ctx = None;
-            *offset_reg = None;
+            *limit = None;
         }
     }
 
@@ -608,15 +499,12 @@ fn prepare_compound_arms(
 /// Emits the right term of each operator of a compound SELECT, from the first
 /// to the last. This function is not inlined, so that its values are not in
 /// the frame of [emit_compound_select] while the first term is emitted.
-#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn emit_compound_right_terms(
     program: &mut ProgramBuilder,
     left: &mut [(SelectPlan, CompoundOperator)],
     right_most: &mut SelectPlan,
     arms: crate::alloc::Vec<CompoundArm>,
-    limit: &Option<Box<Expr>>,
-    offset: &Option<Box<Expr>>,
     resolver: &Resolver,
     reg_result_cols_start: Option<usize>,
 ) -> crate::Result<()> {
@@ -628,22 +516,15 @@ fn emit_compound_right_terms(
         match arm.rows {
             CompoundArmRows::UnionAll => {
                 let label_next_select = program.allocate_label();
-                if let Some(limit_ctx) = arm.limit_ctx {
-                    program.emit_insn(Insn::IfNot {
-                        reg: limit_ctx.reg_limit,
-                        target_pc: label_next_select,
-                        jump_if_null: true,
-                    });
+                if let Some(limit) = arm.limit {
+                    limit.emit_jump_if_reached(program, label_next_select, true);
                 }
                 emit_compound_term(
                     program,
                     right,
                     arm.op,
-                    limit,
-                    offset,
                     resolver,
-                    arm.limit_ctx,
-                    arm.offset_reg,
+                    arm.limit,
                     reg_result_cols_start,
                 )?;
                 program.preassign_label_to_next_insn(label_next_select);
@@ -657,10 +538,7 @@ fn emit_compound_right_terms(
                     program,
                     right,
                     arm.op,
-                    limit,
-                    offset,
                     resolver,
-                    None,
                     None,
                     reg_result_cols_start,
                 )?;
@@ -669,8 +547,7 @@ fn emit_compound_right_terms(
                         program,
                         cursor_id,
                         &index,
-                        arm.limit_ctx,
-                        arm.offset_reg,
+                        arm.limit,
                         reg_result_cols_start,
                         &destination,
                     )?;
@@ -686,10 +563,7 @@ fn emit_compound_right_terms(
                     program,
                     right,
                     arm.op,
-                    limit,
-                    offset,
                     resolver,
-                    None,
                     None,
                     reg_result_cols_start,
                 )?;
@@ -698,8 +572,7 @@ fn emit_compound_right_terms(
                     left_cursor_id,
                     &left_index,
                     right_cursor_id,
-                    arm.limit_ctx,
-                    arm.offset_reg,
+                    arm.limit,
                     reg_result_cols_start,
                     &destination,
                 )?;
@@ -711,31 +584,18 @@ fn emit_compound_right_terms(
     Ok(())
 }
 
-/// Emits the query of one term of a compound SELECT. `limit_ctx` and `offset_reg` are the
-/// LIMIT and OFFSET of the compound when the term applies them itself.
-#[allow(clippy::too_many_arguments)]
+/// Emits the query of one term of a compound SELECT. `limit` is the LIMIT and OFFSET of the
+/// compound when the term applies them itself.
 fn emit_compound_term(
     program: &mut ProgramBuilder,
     term: &mut SelectPlan,
     op: EqpCompoundOp,
-    limit: &Option<Box<Expr>>,
-    offset: &Option<Box<Expr>>,
     resolver: &Resolver,
-    limit_ctx: Option<LimitCtx>,
-    offset_reg: Option<usize>,
+    limit: Option<&CompoundLimit>,
     reg_result_cols_start: Option<usize>,
 ) -> crate::Result<()> {
-    let mut term_ctx = prepare_compound_term(
-        program,
-        term,
-        op,
-        limit,
-        offset,
-        resolver,
-        limit_ctx,
-        offset_reg,
-        reg_result_cols_start,
-    )?;
+    let mut term_ctx =
+        prepare_compound_term(program, term, op, resolver, limit, reg_result_cols_start)?;
     emit_query(program, term, &mut term_ctx)?;
     program.pop_current_parent_explain();
     Ok(())
@@ -748,17 +608,13 @@ fn emit_compound_term(
 /// compound SELECTs. This function is not inlined, so that the forked
 /// [Resolver] and the other values that it makes are not in that frame while
 /// the term is emitted.
-#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn prepare_compound_term<'a>(
     program: &mut ProgramBuilder,
     term: &mut SelectPlan,
     op: EqpCompoundOp,
-    limit: &Option<Box<Expr>>,
-    offset: &Option<Box<Expr>>,
     resolver: &Resolver<'a>,
-    limit_ctx: Option<LimitCtx>,
-    offset_reg: Option<usize>,
+    limit: Option<&CompoundLimit>,
     reg_result_cols_start: Option<usize>,
 ) -> crate::Result<Box<TranslateCtx<'a>>> {
     let mut term_ctx = TranslateCtx::new_boxed(
@@ -768,13 +624,8 @@ fn prepare_compound_term<'a>(
         false,
     );
     term_ctx.reg_result_cols_start = reg_result_cols_start;
-    if let Some(limit_ctx) = limit_ctx {
-        term_ctx.limit_ctx = Some(limit_ctx);
-        term.limit.clone_from(limit);
-    }
-    if offset_reg.is_some() {
-        term.offset.clone_from(offset);
-        term_ctx.reg_offset = offset_reg;
+    if let Some(limit) = limit {
+        limit.apply_to_term(term, &mut term_ctx);
     }
     emit_explain!(
         program,
@@ -848,6 +699,7 @@ fn create_dedupe_index(
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        bound: None,
     });
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(dedupe_index.clone()));
     program.emit_insn(Insn::OpenEphemeral {
@@ -859,13 +711,11 @@ fn create_dedupe_index(
 
 /// Emits the bytecode for reading deduplicated rows from the ephemeral index created for
 /// UNION or EXCEPT operators.
-#[allow(clippy::too_many_arguments)]
 fn read_deduplicated_union_or_except_rows(
     program: &mut ProgramBuilder,
     dedupe_cursor_id: usize,
     dedupe_index: &Index,
-    limit_ctx: Option<LimitCtx>,
-    offset_reg: Option<usize>,
+    limit: Option<&CompoundLimit>,
     reg_result_cols_start: Option<usize>,
     query_destination: &QueryDestination,
 ) -> crate::Result<()> {
@@ -881,12 +731,8 @@ fn read_deduplicated_union_or_except_rows(
         pc_if_empty: label_dedupe_next,
     });
     program.preassign_label_to_next_insn(label_dedupe_loop_start);
-    if let Some(reg) = offset_reg {
-        program.emit_insn(Insn::IfPos {
-            reg,
-            target_pc: label_dedupe_next,
-            decrement_by: 1,
-        });
+    if let Some(limit) = limit {
+        limit.emit_offset_skip(program, label_dedupe_next);
     }
     for col_idx in 0..dedupe_index.columns.len() {
         program.emit_insn(Insn::Column {
@@ -903,11 +749,8 @@ fn read_deduplicated_union_or_except_rows(
         dedupe_index.columns.len(),
     )?;
 
-    if let Some(limit_ctx) = limit_ctx {
-        program.emit_insn(Insn::DecrJumpZero {
-            reg: limit_ctx.reg_limit,
-            target_pc: label_close,
-        })
+    if let Some(limit) = limit {
+        limit.emit_limit_decrement(program, label_close);
     }
     program.preassign_label_to_next_insn(label_dedupe_next);
     program.emit_insn(Insn::Next {
@@ -924,14 +767,12 @@ fn read_deduplicated_union_or_except_rows(
 }
 
 /// Emits the bytecode for reading rows from the intersection of two cursors.
-#[allow(clippy::too_many_arguments)]
 fn read_intersect_rows(
     program: &mut ProgramBuilder,
     left_cursor_id: usize,
     index: &Index,
     right_cursor_id: usize,
-    limit_ctx: Option<LimitCtx>,
-    offset_reg: Option<usize>,
+    limit: Option<&CompoundLimit>,
     reg_result_cols_start: Option<usize>,
     query_destination: &QueryDestination,
 ) -> crate::Result<()> {
@@ -955,12 +796,8 @@ fn read_intersect_rows(
         record_reg: row_content_reg,
         num_regs: 0,
     });
-    if let Some(reg) = offset_reg {
-        program.emit_insn(Insn::IfPos {
-            reg,
-            target_pc: label_next,
-            decrement_by: 1,
-        });
+    if let Some(limit) = limit {
+        limit.emit_offset_skip(program, label_next);
     }
     let column_count = index.columns.len();
     // When in coroutine mode, use the pre-allocated result column registers.
@@ -978,11 +815,8 @@ fn read_intersect_rows(
 
     emit_columns_to_destination(program, query_destination, cols_start_reg, column_count)?;
 
-    if let Some(limit_ctx) = limit_ctx {
-        program.emit_insn(Insn::DecrJumpZero {
-            reg: limit_ctx.reg_limit,
-            target_pc: label_close,
-        });
+    if let Some(limit) = limit {
+        limit.emit_limit_decrement(program, label_close);
     }
     program.preassign_label_to_next_insn(label_next);
     program.emit_insn(Insn::Next {
@@ -1052,6 +886,7 @@ fn create_collection_index(
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        bound: None,
     });
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(index.clone()));
     program.emit_insn(Insn::OpenEphemeral {
@@ -1089,8 +924,8 @@ fn emit_compound_order_by(
     collection_cursor_id: usize,
     collection_index: &Index,
     num_result_cols: usize,
-    limit: Option<&Expr>,
-    offset: Option<&Expr>,
+    limit: Option<Box<Expr>>,
+    offset: Option<Box<Expr>>,
     real_destination: &QueryDestination,
     right_most_ctx: &TranslateCtx,
 ) -> crate::Result<Option<usize>> {
@@ -1236,73 +1071,8 @@ fn emit_compound_order_by(
     });
 
     // Now emit LIMIT/OFFSET for the sorted output
-    let limit_ctx = limit
-        .map(|limit_expr| {
-            let reg = program.alloc_register();
-            match limit_expr {
-                Expr::Literal(Literal::Numeric(n)) => {
-                    if let Ok(value) = n.parse::<i64>() {
-                        program.add_comment(program.offset(), "LIMIT counter");
-                        program.emit_insn(Insn::Integer { value, dest: reg });
-                    } else {
-                        let value = n
-                            .parse::<f64>()
-                            .map_err(|_| LimboError::ParseError("invalid limit".to_string()))?;
-                        program.emit_insn(Insn::Real { value, dest: reg });
-                        program.add_comment(program.offset(), "LIMIT counter");
-                        program.emit_insn(Insn::MustBeInt {
-                            reg,
-                            target_pc: None,
-                        });
-                    }
-                }
-                _ => {
-                    _ = translate_expr(program, None, limit_expr, reg, &right_most_ctx.resolver)?;
-                    program.add_comment(program.offset(), "LIMIT counter");
-                    program.emit_insn(Insn::MustBeInt {
-                        reg,
-                        target_pc: None,
-                    });
-                }
-            }
-            Ok::<_, LimboError>(reg)
-        })
-        .transpose()?;
-
-    let offset_reg = offset
-        .map(|offset_expr| {
-            let reg = program.alloc_register();
-            match offset_expr {
-                Expr::Literal(Literal::Numeric(n)) => {
-                    if let Ok(value) = n.parse::<i64>() {
-                        program.emit_insn(Insn::Integer { value, dest: reg });
-                    } else {
-                        let value = n
-                            .parse::<f64>()
-                            .map_err(|_| LimboError::ParseError("invalid offset".to_string()))?;
-                        program.emit_insn(Insn::Real { value, dest: reg });
-                    }
-                }
-                _ => {
-                    _ = translate_expr(program, None, offset_expr, reg, &right_most_ctx.resolver)?;
-                }
-            }
-            program.add_comment(program.offset(), "OFFSET counter");
-            program.emit_insn(Insn::MustBeInt {
-                reg,
-                target_pc: None,
-            });
-            if let Some(limit_reg) = limit_ctx {
-                let combined_reg = program.alloc_register();
-                program.add_comment(program.offset(), "OFFSET + LIMIT");
-                program.emit_insn(Insn::OffsetLimit {
-                    offset_reg: reg,
-                    combined_reg,
-                    limit_reg,
-                });
-            }
-            Ok::<_, LimboError>(reg)
-        })
+    let limit = limit
+        .map(|limit| CompoundLimit::emit_counters(program, limit, offset, &right_most_ctx.resolver))
         .transpose()?;
 
     // Sort and emit results
@@ -1328,12 +1098,8 @@ fn emit_compound_order_by(
     let sort_loop_end = program.allocate_label();
 
     // Skip output entirely if LIMIT is 0
-    if let Some(limit_reg) = limit_ctx {
-        program.emit_insn(Insn::IfNot {
-            reg: limit_reg,
-            target_pc: sort_loop_end,
-            jump_if_null: false,
-        });
+    if let Some(limit) = &limit {
+        limit.emit_jump_if_reached(program, sort_loop_end, false);
     }
 
     program.emit_insn(Insn::SorterSort {
@@ -1344,12 +1110,8 @@ fn emit_compound_order_by(
     program.preassign_label_to_next_insn(sort_loop_start);
 
     // Apply OFFSET
-    if let Some(offset_r) = offset_reg {
-        program.emit_insn(Insn::IfPos {
-            reg: offset_r,
-            target_pc: sort_loop_next,
-            decrement_by: 1,
-        });
+    if let Some(limit) = &limit {
+        limit.emit_offset_skip(program, sort_loop_next);
     }
 
     program.emit_insn(Insn::SorterData {
@@ -1370,11 +1132,8 @@ fn emit_compound_order_by(
     emit_columns_to_destination(program, real_destination, result_start_reg, num_result_cols)?;
 
     // Apply LIMIT
-    if let Some(limit_reg) = limit_ctx {
-        program.emit_insn(Insn::DecrJumpZero {
-            reg: limit_reg,
-            target_pc: sort_loop_end,
-        });
+    if let Some(limit) = &limit {
+        limit.emit_limit_decrement(program, sort_loop_end);
     }
 
     program.preassign_label_to_next_insn(sort_loop_next);
@@ -1385,4 +1144,82 @@ fn emit_compound_order_by(
     program.preassign_label_to_next_insn(sort_loop_end);
 
     Ok(Some(result_start_reg))
+}
+
+/// The LIMIT and OFFSET of a compound SELECT, and the registers of their
+/// counters. Without ORDER BY, the terms and the operators that apply the
+/// LIMIT and OFFSET share these counters, which the compound sets one time.
+/// With ORDER BY, the loop that reads the sorted rows applies them.
+struct CompoundLimit {
+    limit: Box<Expr>,
+    reg_limit: usize,
+    /// The OFFSET and the register of its counter.
+    offset: Option<(Box<Expr>, usize)>,
+}
+
+impl CompoundLimit {
+    /// Emits the bytecode that sets the LIMIT and OFFSET counters.
+    fn emit_counters(
+        program: &mut ProgramBuilder,
+        limit: Box<Expr>,
+        offset: Option<Box<Expr>>,
+        resolver: &Resolver,
+    ) -> crate::Result<Self> {
+        let reg_limit = program.alloc_register();
+        emit_limit_counter(program, &limit, reg_limit, resolver)?;
+        let offset = match offset {
+            Some(offset) => {
+                let reg_offset = program.alloc_register();
+                emit_offset_counter(program, &offset, reg_offset, reg_limit, resolver)?;
+                Some((offset, reg_offset))
+            }
+            None => None,
+        };
+        Ok(Self {
+            limit,
+            reg_limit,
+            offset,
+        })
+    }
+
+    /// Emits a jump to `target` if the LIMIT counter is zero, because then the
+    /// compound has all its rows. `jump_if_null` is the operand of `IfNot`.
+    fn emit_jump_if_reached(
+        &self,
+        program: &mut ProgramBuilder,
+        target: BranchOffset,
+        jump_if_null: bool,
+    ) {
+        program.emit_insn(Insn::IfNot {
+            reg: self.reg_limit,
+            target_pc: target,
+            jump_if_null,
+        });
+    }
+
+    /// Makes a term apply the LIMIT and OFFSET with the counters of the compound.
+    fn apply_to_term(&self, term: &mut SelectPlan, term_ctx: &mut TranslateCtx) {
+        term_ctx.limit_ctx = Some(LimitCtx::new_shared(self.reg_limit));
+        term.limit = Some(self.limit.clone());
+        if let Some((offset, reg_offset)) = &self.offset {
+            term.offset = Some(offset.clone());
+            term_ctx.reg_offset = Some(*reg_offset);
+        }
+    }
+
+    /// Emits a jump to `target` that skips a row while the OFFSET counter is
+    /// more than zero, and decrements the counter.
+    fn emit_offset_skip(&self, program: &mut ProgramBuilder, target: BranchOffset) {
+        let reg_offset = self.offset.as_ref().map(|(_, reg_offset)| *reg_offset);
+        emit_offset(program, target, reg_offset);
+    }
+
+    /// Emits the decrement of the LIMIT counter after a row, and a jump to
+    /// `target` when the counter gets to zero.
+    fn emit_limit_decrement(&self, program: &mut ProgramBuilder, target: BranchOffset) {
+        program.emit_insn(Insn::DecrJumpZero {
+            reg: self.reg_limit,
+            target_pc: target,
+        });
+    }
 }

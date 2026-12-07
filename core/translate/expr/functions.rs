@@ -62,11 +62,7 @@ pub(super) fn translate_like_base(
                 constant_mask,
                 start_reg: crate::vdbe::insn::to_u32(start_reg),
                 dest: crate::vdbe::insn::to_u32(target_register),
-                func: FuncCtx {
-                    func: Func::Scalar(func),
-                    arg_count,
-                    collation: CollationSeq::BINARY,
-                },
+                func: FuncCtx::new(Func::Scalar(func), arg_count),
             });
         }
         #[cfg(all(feature = "fts", not(target_family = "wasm")))]
@@ -94,11 +90,7 @@ pub(super) fn translate_like_base(
                 constant_mask: 0,
                 start_reg: crate::vdbe::insn::to_u32(start_reg),
                 dest: crate::vdbe::insn::to_u32(target_register),
-                func: FuncCtx {
-                    func,
-                    arg_count,
-                    collation: CollationSeq::BINARY,
-                },
+                func: FuncCtx::new(func, arg_count),
             });
         }
     }

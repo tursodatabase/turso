@@ -306,15 +306,12 @@ test varchar-n-too-long {
 expect error {}
 
 # D-31: char(n) too long
-@compat-gap "type:bpchar"
 test char-n-too-long {
     CREATE TABLE t (s char(3));
     INSERT INTO t VALUES ('abcd');
 }
 @sqlstate 22001
 expect error {}
-@sqlstate 0A000
-expect @tursopg error {}
 
 # D-32: numeric(p,s) overflow
 test numeric-p-s-overflow {

@@ -86,11 +86,7 @@ fn emit_current_time_function(
 ) -> Result<usize> {
     emit_function_call(
         program,
-        FuncCtx {
-            func: Func::Scalar(func),
-            arg_count: 0,
-            collation: CollationSeq::BINARY,
-        },
+        FuncCtx::new(Func::Scalar(func), 0),
         &[],
         target_register,
     )?;
@@ -316,7 +312,6 @@ pub(crate) fn emit_returning_results<'a>(
     }
 
     let cache_state = seed_returning_row_image_in_cache(
-        program,
         table_references,
         reg_columns_start,
         rowid_reg,
@@ -392,7 +387,6 @@ pub(crate) struct ReturningRowImageCacheState {
 }
 
 pub(crate) fn seed_returning_row_image_in_cache<'a>(
-    program: &mut ProgramBuilder,
     table_references: &TableReferences,
     reg_columns_start: usize,
     rowid_reg: usize,
@@ -414,33 +408,16 @@ pub(crate) fn seed_returning_row_image_in_cache<'a>(
             table: table.internal_id,
         }),
         rowid_reg,
-        false,
     );
     for (i, column) in table.columns().iter().enumerate() {
-        let raw_reg = if column.is_rowid_alias() {
-            rowid_reg
-        } else {
-            reg_columns_start + layout.to_reg_offset(i)
-        };
-        // The write registers hold stored (encoded) values. Produce the
-        // user-facing value in a fresh register so RETURNING shows decoded
-        // results — this is a no-op for regular columns.
-        let decoded_reg = program.alloc_register();
-        emit_column_expression_form(
-            program,
-            raw_reg,
-            decoded_reg,
-            column,
-            table.table.is_strict(),
-            resolver,
-        )?;
+        let raw_reg = layout.column_register(reg_columns_start, rowid_reg, i, column);
         let expr = Expr::Column {
             database: None,
             table: table.internal_id,
             column: i,
             is_rowid_alias: column.is_rowid_alias(),
         };
-        resolver.cache_expr_reg(std::borrow::Cow::Owned(expr), decoded_reg, false);
+        resolver.cache_expr_reg(std::borrow::Cow::Owned(expr), raw_reg);
     }
 
     Ok(ReturningRowImageCacheState {

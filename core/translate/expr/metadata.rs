@@ -1,5 +1,4 @@
 use super::*;
-use crate::translate::expression_index::normalize_expr_for_index_matching;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ConditionMetadata {
@@ -7,6 +6,20 @@ pub struct ConditionMetadata {
     pub jump_target_when_true: BranchOffset,
     pub jump_target_when_false: BranchOffset,
     pub jump_target_when_null: BranchOffset,
+}
+
+impl ConditionMetadata {
+    /// Whether a NULL result takes the jump of the condition. It does when the
+    /// NULL target is the jump target, as with SQLite's SQLITE_JUMPIFNULL.
+    /// Otherwise a NULL result goes to the next instruction.
+    pub(super) fn null_jumps(&self) -> bool {
+        let jump_target = if self.jump_if_condition_is_true {
+            self.jump_target_when_true
+        } else {
+            self.jump_target_when_false
+        };
+        self.jump_target_when_null == jump_target
+    }
 }
 
 #[inline(never)]
@@ -232,13 +245,13 @@ pub(super) fn emit_cond_jump(
         program.emit_insn(Insn::If {
             reg,
             target_pc: cond_meta.jump_target_when_true,
-            jump_if_null: false,
+            jump_if_null: cond_meta.null_jumps(),
         });
     } else {
         program.emit_insn(Insn::IfNot {
             reg,
             target_pc: cond_meta.jump_target_when_false,
-            jump_if_null: true,
+            jump_if_null: cond_meta.null_jumps(),
         });
     }
 }
@@ -384,11 +397,10 @@ pub(super) fn try_emit_expression_index_value(
     if program.has_table_cursor_override(table.internal_id) {
         return Ok(false);
     }
-    let normalized = normalize_expr_for_index_matching(expr, table, referenced_tables);
     if !table
         .expression_index_usages
         .iter()
-        .any(|usage| exprs_are_equivalent(&usage.normalized_expr, &normalized))
+        .any(|usage| exprs_are_equivalent(&usage.expr, expr))
     {
         return Ok(false);
     }

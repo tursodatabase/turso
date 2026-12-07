@@ -54,7 +54,7 @@ pub fn where_node_steps(expr: &ast::Expr) -> usize {
         | ast::Expr::Name(_)
         | ast::Expr::Parenthesized(_)
         | ast::Expr::Qualified(..)
-        | ast::Expr::Variable(_)
+        | ast::Expr::Parameter(_)
         | ast::Expr::Default => 0,
         _ => 1,
     }
@@ -528,6 +528,30 @@ fn estimate_rows_from_analyze_stats(
     }
 }
 
+/// The row count estimate of a table, with the costs that depend only on it.
+///
+/// The join order search costs each table once for each set of tables that
+/// can come before it. The B-tree depth takes two logarithms and the sort cost
+/// one, so the search computes them once for each table.
+#[derive(Debug, Clone, Copy)]
+pub struct TableRows {
+    pub rows: RowCountEstimate,
+    /// [estimate_btree_depth] of `rows` and `rows_per_table_page`.
+    pub btree_depth: f64,
+    /// [estimate_sort_cpu_cost] of `rows`.
+    pub sort_cpu_cost: Cost,
+}
+
+impl TableRows {
+    pub fn new(rows: RowCountEstimate, params: &CostModelParams) -> Self {
+        Self {
+            rows,
+            btree_depth: estimate_btree_depth(*rows, params.rows_per_table_page),
+            sort_cpu_cost: estimate_sort_cpu_cost(*rows, params),
+        }
+    }
+}
+
 /// Estimate the cost of a scan or seek operation.
 #[expect(clippy::too_many_arguments)]
 pub fn estimate_cost_for_scan_or_seek(
@@ -540,14 +564,42 @@ pub fn estimate_cost_for_scan_or_seek(
     params: &CostModelParams,
     analyze_ctx: Option<&AnalyzeCtx>,
 ) -> Cost {
-    let base_row_count = *base_row_count;
-
     let Some(index_info) = index_info else {
         // Full table scan (no index)
-        return estimate_scan_cost(base_row_count, input_cardinality, params);
+        return estimate_scan_cost(*base_row_count, input_cardinality, params);
     };
+    let tree_depth = estimate_btree_depth(*base_row_count, params.rows_per_table_page);
+    estimate_seek_cost(
+        index_info,
+        constraints,
+        usable_constraint_refs,
+        input_cardinality,
+        base_row_count,
+        tree_depth,
+        is_index_ordered,
+        params,
+        analyze_ctx,
+    )
+}
 
-    let tree_depth = estimate_btree_depth(base_row_count, params.rows_per_table_page);
+/// [estimate_cost_for_scan_or_seek] with an index, where `tree_depth` is the
+/// [estimate_btree_depth] of `base_row_count` and `rows_per_table_page`.
+#[expect(clippy::too_many_arguments)]
+#[turso_macros::spec(
+    requires: tree_depth == estimate_btree_depth(*base_row_count, params.rows_per_table_page)
+)]
+pub(super) fn estimate_seek_cost(
+    index_info: IndexInfo,
+    constraints: &[Constraint],
+    usable_constraint_refs: &[RangeConstraintRef],
+    input_cardinality: f64,
+    base_row_count: RowCountEstimate,
+    tree_depth: f64,
+    is_index_ordered: bool,
+    params: &CostModelParams,
+    analyze_ctx: Option<&AnalyzeCtx>,
+) -> Cost {
+    let base_row_count = *base_row_count;
 
     if is_unique_point_lookup(index_info, usable_constraint_refs) {
         // Unique point lookup: 1 seek per input row, 1 row returned per seek

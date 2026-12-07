@@ -175,7 +175,7 @@ expect @tursopg error {
 }
 
 # C-13: time '12:34:56.789': raw value, inside json_build_object
-@compat-gap "type:time"
+@compat-gap "function:json_build_object"
 test time-with-milliseconds-raw-and-in-json-build-object {
     CREATE TABLE t (v time);
     INSERT INTO t VALUES ('12:34:56.789');
@@ -184,7 +184,7 @@ test time-with-milliseconds-raw-and-in-json-build-object {
 expect {
     12:34:56.789|{"v" : "12:34:56.789"}
 }
-@sqlstate 0A000
+@sqlstate 42883
 expect @tursopg error {}
 
 # C-14: timetz '12:34:56+02': raw value, inside json_build_object
@@ -240,7 +240,7 @@ expect {
 expect @tursopg error {}
 
 # C-18: interval '1 day 2 hours': raw value, inside json_build_object
-@compat-gap "type:interval"
+@compat-gap "function:json_build_object"
 test interval-raw-and-in-json-build-object {
     CREATE TABLE t (v interval);
     INSERT INTO t VALUES ('1 day 2 hours');
@@ -249,11 +249,11 @@ test interval-raw-and-in-json-build-object {
 expect {
     1 day 02:00:00|{"v" : "1 day 02:00:00"}
 }
-@sqlstate 0A000
+@sqlstate 42883
 expect @tursopg error {}
 
 # C-19: interval '90 minutes': raw value, inside json_build_object
-@compat-gap "type:interval"
+@compat-gap "function:json_build_object"
 test interval-90-minutes-raw-value-inside-json-build {
     CREATE TABLE t (v interval);
     INSERT INTO t VALUES ('90 minutes');
@@ -262,7 +262,7 @@ test interval-90-minutes-raw-value-inside-json-build {
 expect {
     01:30:00|{"v" : "01:30:00"}
 }
-@sqlstate 0A000
+@sqlstate 42883
 expect @tursopg error {}
 
 # C-20: json '{"b": 2,  "a":1}': raw value, inside json_build_object
@@ -385,7 +385,7 @@ expect {
 expect @tursopg error {}
 
 # C-29: char(3) 'ab': raw value, inside json_build_object
-@compat-gap "type:bpchar"
+@compat-gap "function:json_build_object"
 test char-3-ab-raw-value-inside-json-build-object {
     CREATE TABLE t (v char(3));
     INSERT INTO t VALUES ('ab');
@@ -394,7 +394,7 @@ test char-3-ab-raw-value-inside-json-build-object {
 expect {
     ab |{"v" : "ab "}
 }
-@sqlstate 0A000
+@sqlstate 42883
 expect @tursopg error {}
 
 # C-30: real 'NaN': raw value, inside json_build_object
@@ -483,18 +483,6 @@ expect {
     boolean|numeric|timestamp with time zone|jsonb|text[]
 }
 @sqlstate 42883
-expect @tursopg error {}
-
-# C-44: row_to_json of whole row
-@setup t_b_n_ts_j_jb_arr_u_with_rows
-@compat-gap "function:row_to_json"
-test row-to-json-of-whole-row {
-    SELECT row_to_json(t) FROM t;
-}
-expect {
-    {"b":true,"n":1.50,"ts":"2026-10-08T12:00:00+00:00","j":{"x": 1},"jb":{"y": 2},"arr":["a"],"u":"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"}
-}
-@sqlstate 42703
 expect @tursopg error {}
 
 # C-45: text[] output of an element with a newline

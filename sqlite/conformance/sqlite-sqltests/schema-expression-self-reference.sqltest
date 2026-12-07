@@ -472,10 +472,6 @@ expect error {
     non-deterministic functions prohibited in partial index WHERE clauses
 }
 
-# SQLite accepts this. Turso refuses every date and time call in a partial
-# index WHERE clause, because it cannot yet fail a call that reads the clock
-# as it runs.
-@skip-if sqlite "SQLite accepts the index; Turso refuses every date and time call in a partial index WHERE clause until it can fail the call at run time"
 test partial-index-date-const {
     CREATE TABLE u(x);
     CREATE TABLE t(a INT, b INT);
@@ -484,8 +480,8 @@ test partial-index-date-const {
     INSERT INTO t VALUES(3,4);
     SELECT count(*) FROM t;
 }
-expect error {
-    non-deterministic functions prohibited in partial index WHERE clauses
+expect {
+    2
 }
 
 test partial-index-other-col {

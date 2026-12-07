@@ -728,61 +728,6 @@ impl WriteSql for Stmt {
                             s.text(&identity.to_string())?;
                         }
                     }
-                    CreateTypeBody::CustomType {
-                        params,
-                        base,
-                        encode,
-                        coerce,
-                        decode,
-                        operators,
-                        default,
-                    } => {
-                        // Parameters
-                        if !params.is_empty() {
-                            s.punct("(")?;
-                            for (i, param) in params.iter().enumerate() {
-                                if i > 0 {
-                                    s.punct(",")?;
-                                }
-                                s.text(&param.name)?;
-                                if let Some(ref ty) = param.ty {
-                                    s.text(ty)?;
-                                }
-                            }
-                            s.punct(")")?;
-                        }
-                        // BASE
-                        s.text("BASE")?;
-                        s.text(base)?;
-                        // ENCODE
-                        if let Some(ref encode) = encode {
-                            s.text("ENCODE")?;
-                            encode.write_sql(s, context)?;
-                        }
-                        // COERCE
-                        if let Some(ref coerce) = coerce {
-                            s.text("COERCE")?;
-                            coerce.write_sql(s, context)?;
-                        }
-                        // DECODE
-                        if let Some(ref decode) = decode {
-                            s.text("DECODE")?;
-                            decode.write_sql(s, context)?;
-                        }
-                        // DEFAULT
-                        if let Some(ref default) = default {
-                            s.text("DEFAULT")?;
-                            default.write_sql(s, context)?;
-                        }
-                        // OPERATOR clauses
-                        for op in operators {
-                            s.text("OPERATOR")?;
-                            s.text(&format!("'{}'", op.op))?;
-                            if let Some(ref func_name) = op.func_name {
-                                s.text(func_name)?;
-                            }
-                        }
-                    }
                 }
                 Ok(())
             }
@@ -1081,6 +1026,7 @@ impl WriteSql for Expr {
                 order_by,
                 within_group,
                 filter_over,
+                schema_expr: _,
             } => {
                 name.write_sql(s, context)?;
                 s.punct("(")?;
@@ -1108,7 +1054,11 @@ impl WriteSql for Expr {
                 filter_over.write_sql(s, context)?;
                 Ok(())
             }
-            Self::FunctionCallStar { name, filter_over } => {
+            Self::FunctionCallStar {
+                name,
+                filter_over,
+                schema_expr: _,
+            } => {
                 name.write_sql(s, context)?;
                 s.punct("(")?;
                 s.punct("*")?;
@@ -1235,14 +1185,15 @@ impl WriteSql for Expr {
                 op.write_sql(s, context)?;
                 sub_expr.write_sql(s, context)
             }
-            Self::Variable(var) => {
-                if let Some(name) = var.name.as_deref() {
-                    return s.text(name);
+            Self::Parameter(parameter) => match &parameter.kind {
+                ParameterKind::Named(name) => s.text(name),
+                ParameterKind::Anonymous
+                | ParameterKind::Numbered
+                | ParameterKind::CallerColumn { .. } => {
+                    let indexed = format!("?{}", parameter.index.get());
+                    s.text(indexed.as_str())
                 }
-
-                let indexed = format!("?{}", var.index.get());
-                s.text(indexed.as_str())
-            }
+            },
             Self::Default => s.keyword("DEFAULT"),
             Self::Array { elements } => {
                 s.text("ARRAY")?;

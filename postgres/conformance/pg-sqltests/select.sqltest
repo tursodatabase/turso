@@ -519,16 +519,11 @@ test select-cast-text-that-is-not-a-boolean-to-domain-over-boolean-errors {
 }
 expect error {}
 
-@compat-gap "type:time"
 test select-cast-text-to-date-and-time {
     SELECT '2024-01-15 10:30:00'::date, CAST('2024-01-15 10:30:00' AS time);
 }
 expect {
     2024-01-15|10:30:00
-}
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
 }
 
 test select-cast-text-to-timestamp {
@@ -752,6 +747,12 @@ expect error {
 
 test select-internal-int8-out-of-range-function-is-not-callable {
     SELECT int8_out_of_range();
+}
+@sqlstate 42883
+expect error {}
+
+test select-internal-record-function-is-not-callable {
+    SELECT record('a', 1);
 }
 @sqlstate 42883
 expect error {}
@@ -1504,6 +1505,44 @@ expect {
     N
     2
     1
+}
+
+# max() of an indexed column reads the index from the end that has the largest
+# values. PostgreSQL's NULL order puts the NULLs at that end too.
+@setup null_order
+test max-of-an-indexed-column-skips-nulls {
+    CREATE INDEX vx ON v (x);
+    SELECT max(x) FROM v;
+    SELECT min(x) FROM v;
+}
+expect {
+    2
+    1
+}
+
+@setup null_order
+test max-of-a-column-with-a-descending-index-skips-nulls {
+    CREATE INDEX vx ON v (x DESC);
+    SELECT max(x) FROM v;
+    SELECT min(x) FROM v;
+}
+expect {
+    2
+    1
+}
+
+test max-after-an-equality-on-the-first-index-column-skips-nulls {
+    CREATE TABLE w (a int, b int);
+    INSERT INTO w VALUES (1, 1), (1, 7), (1, NULL), (2, NULL);
+    CREATE INDEX wab ON w (a, b);
+    SELECT max(b) FROM w WHERE a = 1;
+    SELECT (SELECT max(b) FROM w WHERE a = 1);
+    SELECT coalesce((SELECT max(b) FROM w WHERE a = 2)::text, 'N');
+}
+expect {
+    7
+    7
+    N
 }
 
 @setup null_order
@@ -2476,7 +2515,6 @@ expect error {
     invalid input syntax for type bigint: "abc"
 }
 
-@compat-gap "type:time"
 test where-on-indexed-time-and-date-columns-converts-the-literal {
     CREATE TABLE seek_m(x time PRIMARY KEY);
     INSERT INTO seek_m VALUES ('12:00');
@@ -2492,12 +2530,8 @@ expect {
     1
     0
 }
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
-}
 
-@compat-gap "type:time"
+@compat-gap "type:timetz"
 test where-in-on-indexed-columns-returns-a-row-once-for-two-spellings-of-its-value {
     CREATE TABLE in_spellings(id int, t time, tz timetz, ts timestamp, u uuid, b boolean);
     INSERT INTO in_spellings VALUES
@@ -2528,7 +2562,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "time" is not supported
+    type "timetz" is not supported
 }
 
 @compat-gap "syntax:RANGE offset over numeric"
@@ -2593,7 +2627,6 @@ expect {
 # A text compared with a time or timestamp takes the column's type first:
 # '10:00' is the time 10:00:00. Every query runs before and after the indexes
 # exist, so the expected rows are listed twice.
-@compat-gap "type:time"
 test compare-time-with-text-same-rows-with-and-without-index {
     CREATE TABLE cmp_time (id int PRIMARY KEY, tm time, ts timestamp);
     INSERT INTO cmp_time VALUES (1, '09:30', '2024-01-05 09:30'), (2, '10:00', '2024-01-05 10:00'), (3, '23:59:59', '2024-01-06 00:00'), (4, NULL, NULL);
@@ -2677,15 +2710,11 @@ expect {
     ts-lt|1
     ts-eq|2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
-}
 
 # x IN (a, b) is x = a OR x = b, so a text on the left of IN is read as a time
 # when it is compared with a time: '09:45' IN (tm) is '09:45:00' = tm. That
 # holds for a list and a subquery, correlated or not.
-@compat-gap "type:time"
+@compat-gap "operator:text = time"
 test compare-text-on-the-left-of-in-with-time {
     CREATE TABLE in_left_ev (id int PRIMARY KEY, tm time);
     INSERT INTO in_left_ev VALUES (1, '09:45:00'), (2, '10:00:00');
@@ -2717,12 +2746,11 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "time" is not supported
+    cannot compare type text with type time
 }
 
 # DELETE and UPDATE find their rows with the converted text, by a scan and
 # through an index.
-@compat-gap "type:time"
 test compare-time-with-text-delete-and-update {
     CREATE TABLE cmp_time_a (id int PRIMARY KEY, tm time);
     CREATE TABLE cmp_time_b (id int PRIMARY KEY, tm time);
@@ -2745,10 +2773,6 @@ expect {
     b|3|23:59:59
     b|4|
     b|20|10:00:00
-}
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
 }
 
 setup scalar_subquery {
@@ -3077,7 +3101,6 @@ expect error {
 
 # A text in a row value compared with a time is read as a time, component by
 # component, in a comparison, an IN list and a row subquery.
-@compat-gap "type:time"
 test row-constructor-compares-text-with-time {
     CREATE TABLE row_time (id int, tm time);
     INSERT INTO row_time VALUES (1, '09:30'), (2, '10:00');
@@ -3093,10 +3116,6 @@ expect {
     lt|2
     in|1
     subquery|2
-}
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
 }
 
 test order-by-expression-reads-the-input-column-not-the-output-name {

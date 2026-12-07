@@ -1,15 +1,13 @@
 use super::consolidate::{consolidate_delta, ConsolidatedDelta};
 use super::members::emit_exact_value_record;
-use super::output::{DeltaSource, EmittedNodeOutput, NodeOutput};
-use super::plan::OperatorStateDef;
+use super::operator_table_and_index;
+use super::output::{DeltaSource, EmittedNodeOutput, MaintenanceNode, NodeOutput};
 use super::source::materialize_delta_source;
 use super::stream::{
     btree_arrangement, open_ephemeral_delta, ArrangementHandle, ArrangementIdentityColumn,
     DeltaIdentity, EphemeralDelta,
 };
 use super::MaintenanceInput;
-use crate::incremental::dag;
-use crate::namespace::NamespaceId;
 use crate::schema::Schema;
 use crate::translate::collate::CollationSeq;
 use crate::turso_assert;
@@ -56,22 +54,12 @@ fn emit_output_arrangement(
         "output arrangement must publish its planned identity, values, and weight"
     );
 
-    let table = schema
-        .get_btree_table(NamespaceId::ROOT, arrangement_table_name)
-        .ok_or_else(|| {
-            LimboError::InternalError(format!(
-                "output arrangement {arrangement_table_name} of materialized view {view_name} not found"
-            ))
-        })?;
-    let index = schema
-        .get_indices(NamespaceId::ROOT, arrangement_table_name)
-        .next()
-        .cloned()
-        .ok_or_else(|| {
-            LimboError::InternalError(format!(
-                "output arrangement {arrangement_table_name} of materialized view {view_name} has no index"
-            ))
-        })?;
+    let (table, index) = operator_table_and_index(
+        schema,
+        "output arrangement",
+        arrangement_table_name,
+        view_name,
+    )?;
     // [identity.., values.., binding rowids.., mult, exact]
     let expected_columns = identity_width + input.width + extra_binding_rowid_width + 2;
     if table.columns().len() != expected_columns {
@@ -123,8 +111,6 @@ fn emit_output_arrangement(
     let output_record_start = program.alloc_registers(output.record_width());
     let output_values_start = output_record_start + output.value_start;
     let output_weight_reg = output_record_start + output.weight_column;
-    let output_record_reg = program.alloc_register();
-    let output_rowid_reg = program.alloc_register();
 
     let end_label = program.allocate_label();
     let loop_label = program.allocate_label();
@@ -383,25 +369,7 @@ fn emit_output_arrangement(
         dst_reg: output_weight_reg,
         extra_amount: 0,
     });
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(output_record_start),
-        count: to_u32(output.record_width()),
-        dest_reg: to_u32(output_record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-    program.emit_insn(Insn::NewRowid {
-        cursor: output.cursor_id,
-        rowid_reg: output_rowid_reg,
-        prev_largest_reg: 0,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: output.cursor_id,
-        key_reg: output_rowid_reg,
-        record_reg: output_record_reg,
-        flag: InsertFlags::new().is_ephemeral_table_insert(),
-        table_name: String::new(),
-    });
+    output.emit_append(program, output_record_start);
 
     program.preassign_label_to_next_insn(next_label);
     program.emit_insn(Insn::Next {
@@ -460,16 +428,16 @@ fn emit_output_arrangement(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn publish_node_output(
     program: &mut ProgramBuilder,
-    view_name: &str,
-    node_id: dag::NodeId,
+    node: MaintenanceNode,
     output: EmittedNodeOutput,
     maintenance_input: MaintenanceInput,
-    operator_state: &OperatorStateDef,
     schema: &Schema,
 ) -> Result<NodeOutput> {
+    let view_name = node.view_name;
+    let node_id = node.id();
+    let operator_state = node.state;
     let (delta, native_arrangement) = output.into_parts();
     let Some(arrangement_def) = &operator_state.arrangement_table else {
         return NodeOutput::new(node_id, delta, native_arrangement, &operator_state.output);

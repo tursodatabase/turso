@@ -31,11 +31,8 @@ use crate::{
             validate_function_tail, walk_expr, walk_expr_mut, NoConstantOptReason, SelfReference,
             WalkControl,
         },
-        expression_index::{expression_index_column_usage, single_table_column_usage},
-        plan::{
-            ColumnUsedMask, JoinInfo, JoinOrigin, JoinedTable, TableReferences, WhereTerm,
-            WhereTermOrigin,
-        },
+        expression_index::single_table_column_usage,
+        plan::{JoinInfo, JoinOrigin, JoinedTable, TableReferences, WhereTerm, WhereTermOrigin},
         planner::break_predicate_at_and_boundaries,
         roles,
         schema::emit_schema_cookie,
@@ -228,22 +225,12 @@ pub(crate) fn emit_row_checks<'a>(
     let btree = table
         .btree()
         .expect("row-level security checks rows of B-tree tables");
-    let mut read_columns = ColumnUsedMask::default();
-    for check in checks {
-        let mut expr = check.condition.expr.clone();
-        replace_scalar_selects(&mut expr);
-        let kind = SelfReference::RowSecurityPolicy;
-        let columns = expression_index_column_usage(&expr, kind, table, resolver)?;
-        read_columns.union_with(&columns)?;
-    }
     with_columns_in_registers(
         program,
         resolver,
-        &btree,
         rowid_reg,
         columns,
         table,
-        &read_columns,
         |program, resolver, _| {
             for check in checks {
                 let expr = bind_policy_expr(&check.condition.expr, table, resolver, program)?;
@@ -837,7 +824,7 @@ fn prepare_policy_expr(
             ast::Expr::Id(name) => {
                 *expr = policy_column(name, table)?;
             }
-            ast::Expr::Variable(_) => {
+            ast::Expr::Parameter(_) => {
                 bail_parse_error!("there is no parameter $1")
             }
             ast::Expr::FunctionCall {
@@ -847,6 +834,7 @@ fn prepare_policy_expr(
                 order_by,
                 within_group: _within_group,
                 filter_over,
+                schema_expr: _schema_expr,
             } => {
                 check_policy_function(name.as_str(), args.len(), resolver)?;
                 // Reject FILTER, OVER and ORDER BY on a scalar function now. Otherwise
@@ -862,6 +850,7 @@ fn prepare_policy_expr(
             ast::Expr::FunctionCallStar {
                 name,
                 filter_over: _filter_over,
+                schema_expr: _schema_expr,
             } => {
                 check_policy_function(name.as_str(), 0, resolver)?;
             }
@@ -992,6 +981,14 @@ mod tests {
     });
 
     impl Dialect for RowSecurityInSchemasWithState {
+        fn type_of(
+            &self,
+            expr: &crate::ast::Expr,
+            typer: &crate::dialect::ExprTyper,
+        ) -> crate::dialect::ExprType {
+            crate::translate::expr::expr_type::type_of_for_tests(expr, typer)
+        }
+
         fn name(&self) -> &'static str {
             "row-security-in-schemas-with-state"
         }

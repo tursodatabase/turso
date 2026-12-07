@@ -19,8 +19,8 @@
 //!
 //! [`dag::KeyColumn::ambiguous`]: crate::incremental::dag::KeyColumn::ambiguous
 
+use super::operator_table_and_index;
 use crate::function::{Func, FuncCtx, ScalarFunc};
-use crate::namespace::NamespaceId;
 use crate::schema::Schema;
 use crate::translate::collate::CollationSeq;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
@@ -49,22 +49,8 @@ impl MemberTable {
         view_name: &str,
         table_name: &str,
     ) -> Result<Self> {
-        let table = schema
-            .get_btree_table(NamespaceId::ROOT, table_name)
-            .ok_or_else(|| {
-                LimboError::InternalError(format!(
-                    "member table {table_name} of materialized view {view_name} not found"
-                ))
-            })?;
-        let index = schema
-            .get_indices(NamespaceId::ROOT, table_name)
-            .next()
-            .cloned()
-            .ok_or_else(|| {
-                LimboError::InternalError(format!(
-                    "member table {table_name} of materialized view {view_name} has no index"
-                ))
-            })?;
+        let (table, index) =
+            operator_table_and_index(schema, "member table", table_name, view_name)?;
         let key_width = table.columns().len() - 1;
         if index.columns.len() != key_width {
             return Err(LimboError::InternalError(format!(
@@ -142,11 +128,7 @@ pub(super) fn emit_member_columns(
             constant_mask: 0,
             start_reg: crate::vdbe::insn::to_u32(values_start + column),
             dest: crate::vdbe::insn::to_u32(dest + width + column),
-            func: FuncCtx {
-                func: Func::Scalar(ScalarFunc::Typeof),
-                arg_count: 1,
-                collation: CollationSeq::BINARY,
-            },
+            func: FuncCtx::new(Func::Scalar(ScalarFunc::Typeof), 1),
         });
     }
     emit_exact_value_record(program, values_start, width, dest + 2 * width);

@@ -4207,13 +4207,17 @@ impl BTreeCursor {
                         let max_local = payload_overflow_threshold_max(page_type, usable_space);
                         let min_local = payload_overflow_threshold_min(page_type, usable_space);
                         let cell_count = old_page_contents.cell_count();
+                        let cell_pointer_array_offset =
+                            old_page_contents.cell_pointer_array_offset();
                         debug_validate_cells!(&old_page_contents, usable_space);
                         for cell_idx in 0..cell_count {
+                            let cell_pointer = old_page_contents.read_u16_no_offset(
+                                cell_pointer_array_offset + cell_idx * CELL_PTR_SIZE_BYTES,
+                            );
                             let (cell_start, cell_len, _) = old_page_contents
-                                ._cell_get_raw_region_faster(
-                                    cell_idx,
+                                .cell_get_raw_region_at(
+                                    cell_pointer as usize,
                                     usable_space,
-                                    cell_count,
                                     max_local,
                                     min_local,
                                     page_type,
@@ -5886,12 +5890,20 @@ impl BTreeCursor {
                     match contents.is_leaf() {
                         //  For a leaf cell, clear the overflow pages associated with this cell
                         true => {
+                            // For a leaf cell without overflow pages, the
+                            // ClearOverflowPages and LoadPage states only
+                            // come back to ProcessPage. The loop stays in
+                            // ProcessPage, which moves to the next cell.
+                            let no_overflow = cell.first_overflow_page().is_none()
+                                && matches!(self.overflow_state, OverflowState::Start);
                             let destroy_info = self
                                 .state
                                 .mut_destroy_info()
                                 .expect("unable to get a mut reference to destroy state in cursor");
                             destroy_info.removed_entries += 1;
-                            destroy_info.state = DestroyState::ClearOverflowPages { cell };
+                            if !no_overflow {
+                                destroy_info.state = DestroyState::ClearOverflowPages { cell };
+                            }
                             continue;
                         }
                         //  For interior cells, check the type of cell to determine what to do
@@ -10433,19 +10445,45 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
         }
     }
 
-    // A small struct to hold cell metadata for sorting.
-    // Size: 2 + 2 + 8 = 12 bytes, with alignment likely 16 bytes.
+    /// The old offset, the size and the cell pointer index of a cell, in one
+    /// u64: bits 32..48 hold the old offset, bits 16..32 the size and bits
+    /// 0..16 the index. The order of two values is the order of their old
+    /// offsets, because two cells never have the same offset, so the sort
+    /// compares plain integers. A cell count is a u16 in the page header, so
+    /// each index fits in 16 bits.
     #[derive(Clone, Copy)]
-    struct CellInfo {
-        old_offset: u16,
-        size: u16,
-        pointer_index: usize,
+    struct CellInfo(u64);
+
+    impl CellInfo {
+        #[inline(always)]
+        fn new(old_offset: u16, size: u16, pointer_index: usize) -> Self {
+            Self(
+                (u64::from(old_offset) << 32)
+                    | (u64::from(size) << 16)
+                    | (pointer_index as u64 & 0xFFFF),
+            )
+        }
+
+        #[inline(always)]
+        fn old_offset(self) -> u16 {
+            (self.0 >> 32) as u16
+        }
+
+        #[inline(always)]
+        fn size(self) -> u16 {
+            (self.0 >> 16) as u16
+        }
+
+        #[inline(always)]
+        fn pointer_index(self) -> usize {
+            usize::from(self.0 as u16)
+        }
     }
 
-    // Use stack allocation for the common case (most pages have <256 cells).
+    // Use stack allocation for the common case (most pages have <512 cells).
     // This avoids heap allocation in the hot path.
-    // MAX_STACK_CELLS * 16 bytes = 4KB of stack space.
-    const MAX_STACK_CELLS: usize = 256;
+    // MAX_STACK_CELLS * 8 bytes = 4KB of stack space.
+    const MAX_STACK_CELLS: usize = 512;
 
     // Helper function to process cells and defragment the page.
     // This is generic over the slice type to work with both stack and heap storage.
@@ -10459,27 +10497,28 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
 
         // Move data and update pointers.
         let mut cbrk = usable_space;
-        for cell in cells.iter() {
-            cbrk -= cell.size as usize;
+        for &cell in cells.iter() {
+            let size = cell.size() as usize;
+            cbrk -= size;
             let new_offset = cbrk;
-            let old_offset = cell.old_offset as usize;
+            let old_offset = cell.old_offset() as usize;
 
             // Basic corruption check
             turso_assert!(
-                new_offset >= first_cell_content_byte && old_offset + cell.size as usize <= usable_space,
+                new_offset >= first_cell_content_byte && old_offset + size <= usable_space,
                 "corrupt page detected during defragmentation",
-                { "new_offset": new_offset, "first_cell_content_byte": first_cell_content_byte, "old_offset": old_offset, "cell_size": cell.size, "usable_space": usable_space }
+                { "new_offset": new_offset, "first_cell_content_byte": first_cell_content_byte, "old_offset": old_offset, "cell_size": size, "usable_space": usable_space }
             );
 
             // Move the cell data. `copy_within` is the idiomatic and safe
             // way to perform a `memmove` operation on a slice.
             if new_offset != old_offset {
-                let src_range = old_offset..(old_offset + cell.size as usize);
+                let src_range = old_offset..(old_offset + size);
                 buffer.copy_within(src_range, new_offset);
             }
 
             // Update the pointer in the cell pointer array to the new offset.
-            let pointer_location = cell_pointer_area_offset + (cell.pointer_index * 2);
+            let pointer_location = cell_pointer_area_offset + (cell.pointer_index() * 2);
             turso_assert!(
                 new_offset < PageSize::MAX as usize,
                 "new_offset exceeds PageSize::MAX",
@@ -10509,10 +10548,9 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
     let mut cells = SmallVec::<[CellInfo; MAX_STACK_CELLS]>::with_capacity(cell_count);
     for i in 0..cell_count {
         let pc = page.read_u16_no_offset(cell_offset + (i * 2));
-        let (_, size, _) = page._cell_get_raw_region_faster(
-            i,
+        let (_, size, _) = page.cell_get_raw_region_at(
+            pc as usize,
             usable_space,
-            cell_count,
             max_local,
             min_local,
             page_type,
@@ -10523,18 +10561,14 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
         }
         last_offset = pc;
 
-        cells.push(CellInfo {
-            old_offset: pc,
-            size: size as u16,
-            pointer_index: i,
-        });
+        cells.push(CellInfo::new(pc, size as u16, i));
     }
 
     // Sort once, descending by old physical offset — the order the copy
     // loop in `process_cells` needs. Using unstable sort is fine as the
     // original order doesn't matter.
     if !is_physically_sorted {
-        cells.sort_unstable_by(|a, b| b.old_offset.cmp(&a.old_offset));
+        cells.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     }
 
     // Cells below the pointer array or overlapping each other mean the
@@ -10546,14 +10580,14 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
     // in reverse checks the regions in ascending offset order.
     let first_allowed_cell_offset = cell_offset + 2 * cell_count;
     let mut previous_end = first_allowed_cell_offset;
-    for cell in cells.iter().rev() {
-        if (cell.old_offset as usize) < previous_end {
+    for &cell in cells.iter().rev() {
+        let old_offset = cell.old_offset() as usize;
+        if old_offset < previous_end {
             return Err(LimboError::Corrupt(format!(
-                "page has overlapping or misplaced cells at offset {}",
-                cell.old_offset
+                "page has overlapping or misplaced cells at offset {old_offset}"
             )));
         }
-        previous_end = cell.old_offset as usize + cell.size as usize;
+        previous_end = old_offset + cell.size() as usize;
     }
 
     process_cells(page, usable_space, &cells)?;
@@ -12468,6 +12502,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             };
             let num_columns = index_def.columns.len();
             let mut cursor =
@@ -12643,6 +12678,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             };
             let mut cursor =
                 BTreeCursor::new_index(pager.clone(), index_root_page, &index_def, 1).unwrap();
@@ -13046,6 +13082,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             };
             let mut cursor =
                 BTreeCursor::new_index(pager.clone(), index_root_page, &index_def, 1).unwrap();
@@ -14795,6 +14832,7 @@ mod tests {
             index_method: None,
             on_conflict: None,
             constraint_name: None,
+            bound: None,
         };
         let mut cursor = BTreeCursor::new_index(pager.clone(), root_page, &index, 1).unwrap();
         let registers = [Register::Value(Value::from_i64(10))];
@@ -15684,6 +15722,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             };
             let new_cursor = || {
                 let cursor =

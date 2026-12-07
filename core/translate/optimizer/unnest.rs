@@ -1201,6 +1201,7 @@ fn coalesce_with_zero(value: Expr, zero: &str) -> Expr {
             filter_clause: None,
             over_clause: None,
         },
+        schema_expr: Default::default(),
     }
 }
 

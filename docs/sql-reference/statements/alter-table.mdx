@@ -211,6 +211,8 @@ A column cannot be dropped if any of the following conditions are true:
 | The table has only one column | Cannot drop the last remaining column |
 | The column appears in a trigger or view | Cannot drop column referenced by trigger or view |
 
+When more than one view reads the column, the error names the first of them in the order of their rows in `sqlite_schema`.
+
 A `CHECK` or `REFERENCES` constraint in the definition of the dropped column is dropped with the column.
 
 ### Examples

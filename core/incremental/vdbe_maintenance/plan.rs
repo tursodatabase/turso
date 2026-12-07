@@ -93,7 +93,7 @@ fn validate_stream_expr(
                     return Ok(WalkControl::SkipChildren);
                 }
             }
-            ast::Expr::Variable(_) => {
+            ast::Expr::Parameter(_) => {
                 return Err(LimboError::ParseError(
                     "materialized views with bound parameters are not supported".to_string(),
                 ));
@@ -623,6 +623,7 @@ fn hidden_count_aggregate(resolver: &Resolver) -> Result<Vec<Aggregate>> {
             filter_clause: None,
             over_clause: None,
         },
+        schema_expr: Default::default(),
     };
     let mut aggregates = Vec::new();
     add_aggregate(&mut aggregates, &count_star, resolver)?;
@@ -2052,6 +2053,7 @@ mod tests {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         }
     }
 
@@ -2071,6 +2073,7 @@ mod tests {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         }
     }
 

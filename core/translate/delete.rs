@@ -99,6 +99,7 @@ pub fn plan_delete(
     truncate: bool,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
+    root: &BindScope,
 ) -> Result<Plan> {
     let (privilege, command) = if truncate {
         (ast::Privilege::Truncate, Command::Truncate)
@@ -125,7 +126,7 @@ pub fn plan_delete(
         .transpose()?;
     let scope = BindScope {
         ctes: cte_scope.as_ref(),
-        ..BindScope::default()
+        ..*root
     };
     let mut delete_plan = prepare_delete_plan(
         program,

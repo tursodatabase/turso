@@ -315,6 +315,11 @@ pub(crate) fn plan_bound_subqueries<'e>(
     table_references: &mut TableReferences,
     resolver: &Resolver,
 ) -> Result<()> {
+    // Only an expression that reads a subquery of `bound` or `planned` is
+    // changed. Without these subqueries, the walks of `exprs` have no effect.
+    if bound.is_empty() && planned.is_empty() {
+        return Ok(());
+    }
     let exprs: Vec<&mut ast::Expr> = exprs.collect();
     // The subqueries in the subqueries that `exprs` read are planned first, in
     // the order that they were bound, before the subqueries that contain
@@ -696,6 +701,7 @@ fn finish_in_subquery_plan(
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        bound: None,
     });
 
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(ephemeral_index.clone()));
@@ -869,12 +875,13 @@ pub fn plan_subqueries_from_returning(
 /// Binds and plans the subqueries in an expression that has no FROM clause,
 /// such as a trigger WHEN clause or a VACUUM INTO path, so there are no outer
 /// query references. Trigger NEW/OLD references should already be rewritten
-/// to Expr::Register.
+/// to Expr::Register. `root` is the scope that the expression starts from.
 #[turso_macros::trace_stack]
 pub fn plan_subqueries_in_expr_without_from_clause(
     program: &mut ProgramBuilder,
     non_from_clause_subqueries: &mut Vec<NonFromClauseSubquery>,
     expr: &mut ast::Expr,
+    root: &BindScope,
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
@@ -884,7 +891,7 @@ pub fn plan_subqueries_in_expr_without_from_clause(
         &mut TableReferences::new(vec![], vec![]),
         std::iter::once(expr),
         SubqueryOrigin::ExprWithoutFromClause,
-        &BindScope::default(),
+        root,
         resolver,
         connection,
     )
@@ -2504,9 +2511,12 @@ pub(crate) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Resul
     // evaluates those after the aggregation loop, in the output step). Mark it
     // so the emitter defers it, instead of taking an arbitrary row's NULL
     // during the scan.
-    for rc in plan.result_columns.iter_mut() {
-        if !rc.contains_aggregates && expr_reads_subquery(&rc.expr, &output_phase_subquery_ids) {
-            rc.contains_aggregates = true;
+    if !output_phase_subquery_ids.is_empty() {
+        for rc in plan.result_columns.iter_mut() {
+            if !rc.contains_aggregates && expr_reads_subquery(&rc.expr, &output_phase_subquery_ids)
+            {
+                rc.contains_aggregates = true;
+            }
         }
     }
 

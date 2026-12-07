@@ -126,6 +126,7 @@ pub fn create_dbsp_state_index(
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        bound: None,
     })
 }
 

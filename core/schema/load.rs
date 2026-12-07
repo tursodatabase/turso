@@ -622,7 +622,7 @@ impl LoadStep for ViewsAndIndexes {
             .take()
             .expect("views and indexes are built once");
         Schema::try_make_mut(&mut load.schema)?.populate_types_views_then_indices(
-            self.conn.db.dialect().as_ref(),
+            &self.conn.db.dialect(),
             &self.conn.syms.read(),
             &load.type_sqls,
             unbuilt,

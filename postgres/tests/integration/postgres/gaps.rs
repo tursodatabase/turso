@@ -86,18 +86,27 @@ fn gap_a_18_invalid_uuid_param_cast(db: TempDatabase) {
     assert_eq!(out, "ERROR 22P02");
 }
 
-// A-29 (S2): numeric $n param
-// tursopg: a numeric(p,s) cast of a param is not supported.
-// PostgreSQL: 12.35
+// A-29: numeric $n param
 #[turso_macros::test(views)]
-fn gap_a_29_tursopg_returns_wrong_result_numeric_n_param(db: TempDatabase) {
+fn gap_a_29_numeric_n_param(db: TempDatabase) {
     let out = GapCase {
-        sql: "SELECT $1::numeric(10,2)",
+        sql: "SELECT ($1::numeric(10,2))::text",
         params: &[P::Text("12.345")],
         ..GapCase::default()
     }
     .run(db);
-    assert_eq!(out, "ERROR 0A000");
+    assert_eq!(out, "12.35");
+}
+
+#[turso_macros::test(views)]
+fn numeric_n_param_without_a_precision(db: TempDatabase) {
+    let out = GapCase {
+        sql: "SELECT ($1::numeric)::text",
+        params: &[P::Text("12.345")],
+        ..GapCase::default()
+    }
+    .run(db);
+    assert_eq!(out, "12.345");
 }
 
 // A-33: timestamptz $n param with offset

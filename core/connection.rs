@@ -2847,7 +2847,7 @@ impl Connection {
 
             // The schema already holds every stored type.
             match schema.populate_types_views_then_indices(
-                self.dialect().as_ref(),
+                &self.dialect(),
                 &syms,
                 &[],
                 unbuilt,
@@ -3483,30 +3483,6 @@ impl Connection {
                 f(&schema)
             }
         }
-    }
-
-    /// Each type of the main database as `(name, is built-in, kind of value
-    /// it is declared to read as, kind of value its DECODE gives)`, with the
-    /// kinds in their debug form.
-    #[cfg(feature = "test_helper")]
-    pub fn type_read_kinds(&self) -> std::vec::Vec<(String, bool, String, String)> {
-        let syms = self.syms.read();
-        self.with_schema(MAIN_DB_ID, |schema| {
-            schema
-                .type_registry
-                .iter()
-                .map(|(name, type_def)| {
-                    let decoded =
-                        crate::translate::expr::expr_type::value_type(type_def, schema, &syms);
-                    (
-                        name.clone(),
-                        type_def.is_builtin,
-                        format!("{:?}", Some(type_def.value_type())),
-                        format!("{decoded:?}"),
-                    )
-                })
-                .collect()
-        })
     }
 
     /// Clone the shared schema for `database_id`, bypassing the connection-local cache.
@@ -5263,15 +5239,17 @@ impl SymbolTable {
         name: &str,
         arg_count: usize,
     ) -> Option<Arc<function::ExternalFunc>> {
+        self.function_named(name)
+            .filter(|func| func.func.matches_arg_count(arg_count))
+            .cloned()
+    }
+
+    /// The function with the name `name`, whatever number of arguments it
+    /// takes.
+    pub(crate) fn function_named(&self, name: &str) -> Option<&Arc<function::ExternalFunc>> {
         self.functions
             .get(name)
-            .cloned()
-            .or_else(|| {
-                self.functions
-                    .get(&crate::util::normalize_ident(name))
-                    .cloned()
-            })
-            .filter(|func| func.func.matches_arg_count(arg_count))
+            .or_else(|| self.functions.get(&crate::util::normalize_ident(name)))
     }
 
     pub fn resolve_collation(&self, name: &str) -> Option<TextCollation> {

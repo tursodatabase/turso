@@ -62,6 +62,11 @@ pub struct ScalarFuncContext<'a> {
     pub statement_times: &'a Cell<Option<StatementTimes>>,
     /// The collation of the call site, for functions that compare arguments.
     pub collation: &'a CollationSeq,
+    /// Set when the call is in a CHECK constraint, an index or a generated
+    /// column: the text that names that place. A date and time function then
+    /// fails when it reads the clock or the local time zone, as SQLite's
+    /// sqlite3NotPureFunc does.
+    pub pure_call: Option<&'static str>,
 }
 
 impl ScalarFuncContext<'_> {
@@ -256,8 +261,8 @@ pub trait Dialect: Send + Sync + 'static {
     }
 
     /// Starts the schema a database of this dialect has before its objects
-    /// are read from the file. The default has the catalog tables and
-    /// built-in types that every dialect has. A dialect with catalog tables
+    /// are read from the file. The default has the catalog tables that
+    /// every dialect has. A dialect with catalog tables
     /// of its own adds them to the default (constructed with
     /// [`crate::VirtualTable::new_internal`], which requires no connection).
     ///
@@ -315,7 +320,7 @@ pub trait Dialect: Send + Sync + 'static {
         Err(LimboError::ParseError(format!("no such function: {name}")))
     }
 
-    /// Whether this dialect needs the custom-type machinery (DECODE/ENCODE,
+    /// Whether this dialect needs the custom-type machinery (ENCODE,
     /// affinity metadata) regardless of the experimental database flag.
     /// A dialect whose type system leans on custom types (e.g. PostgreSQL)
     /// returns true so its databases never open with the machinery off.
@@ -696,9 +701,13 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
-    /// How an ORDER BY or DISTINCT ON term is matched to the output columns.
-    fn sort_term_matching(&self) -> SortTermMatching {
-        SortTermMatching::Sqlite
+    /// Whether each ORDER BY term of a SELECT DISTINCT must be a result
+    /// column.
+    ///
+    /// PostgreSQL raises SQLSTATE 42P10 (parse_clause.c,
+    /// transformDistinctClause). SQLite sorts by any expression.
+    fn distinct_order_by_must_be_result_column(&self) -> bool {
+        false
     }
 
     /// Whether integer division by zero raises an error.
@@ -784,9 +793,8 @@ pub trait Dialect: Send + Sync + 'static {
     /// Whether constraint errors report the values that broke the constraint.
     ///
     /// PostgreSQL shows them in the error DETAIL, so custom type and array
-    /// values are decoded before the error is raised. SQLite's messages name
-    /// only the columns, so no decode runs, and a DECODE that fails cannot
-    /// replace the constraint error.
+    /// values are written with their OUTPUT before the error is raised.
+    /// SQLite's messages name only the columns, so no OUTPUT runs.
     fn constraint_errors_show_values(&self) -> bool {
         false
     }
@@ -829,6 +837,12 @@ pub trait Dialect: Send + Sync + 'static {
         None
     }
 
+    /// The type of the expression `expr`. The answer is final: the dialect
+    /// has no type to fall back on, and types the sub-expressions of `expr`
+    /// itself through `typer`. `expr` has no parentheses, unary plus or
+    /// COLLATE around it.
+    fn type_of(&self, expr: &ast::Expr, typer: &ExprTyper) -> ExprType;
+
     /// Chooses the operator `op` for operands of the given types: one type
     /// for a prefix operator, two for the others. `op` is an arithmetic, bit
     /// or comparison operator, `||`, `~~` (LIKE), `@>` or `&&`. An error refuses the
@@ -842,13 +856,20 @@ pub trait Dialect: Send + Sync + 'static {
         Ok(OperatorChoice::LeftToTheEngine)
     }
 
-    /// The type that the results of a CASE have in common, which the CASE is
-    /// cast to. `results` gives the types of the results, and is only called by
-    /// a dialect that needs them. A NULL result has no type. `None` leaves the
-    /// type to the engine.
+    /// The type that the inputs of a construct that gives one value or one
+    /// column from several, have in common, which each input is cast to.
+    /// `construct` is the name of the construct as a dialect words it in an
+    /// error: `CASE`, `COALESCE`, `GREATEST`, `LEAST`, `UNION`, `INTERSECT` or
+    /// `EXCEPT`. `inputs` gives the types of the inputs, and is only called by
+    /// a dialect that needs them. The inputs are in the order of the construct,
+    /// but for a CASE, whose ELSE result comes first and then the THEN results,
+    /// as PostgreSQL lists them. A NULL input has no type. An error refuses
+    /// the inputs, as PostgreSQL does when they have no type in common. `None`
+    /// leaves the type to the engine.
     fn choose_common_type(
         &self,
-        _results: &dyn Fn() -> Vec<OperandType>,
+        _construct: &str,
+        _inputs: &dyn Fn() -> Vec<OperandType>,
     ) -> Result<Option<ast::Type>> {
         Ok(None)
     }
@@ -936,6 +957,12 @@ pub trait Dialect: Send + Sync + 'static {
     fn converts_values_before_not_null(&self) -> bool {
         false
     }
+
+    /// When CREATE TABLE refuses a foreign key that has a different number
+    /// of columns than the column list after `REFERENCES`.
+    fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck {
+        ForeignKeyColumnCountCheck::WhenParsed
+    }
 }
 
 /// The message of the default [Dialect::undefined_operator_error].
@@ -998,6 +1025,12 @@ pub struct OperatorFunction {
     pub result: ast::Type,
 }
 
+pub use crate::translate::alter::literal_default_value;
+pub use crate::translate::expr::expr_type::{
+    array_valued_type, cast_type, field_type, first_and_third_arguments, iif_values, is_domain,
+    same_type_def, without_domain, BuiltinType, ExprType, ExprTyper,
+};
+
 /// What a dialect decided for the call of a function.
 #[derive(Debug, Clone)]
 pub enum FunctionChoice {
@@ -1040,6 +1073,8 @@ pub enum OperandType {
         ty: EngineType,
         array_dimensions: u32,
     },
+    /// A record, such as the row of a table.
+    Record,
     /// FIXME(registered-types): Every value has a registered type, so this variant goes away.
     /// A value that nothing declares a type for: NULL, a subquery, or a value
     /// read from a column of a table that is not STRICT.
@@ -1104,6 +1139,11 @@ pub struct TypeRef {
     pub identity: TypeIdentity,
     /// 0 for a type that is not an array.
     pub array_dimensions: u32,
+    /// The modifiers of the type as they are written or declared, such as the
+    /// 3 of `varchar(3)` or the 10 and 2 of `numeric(10, 2)`. Core does not
+    /// interpret them. Empty for a type without modifiers, and for the type of
+    /// an expression.
+    pub modifiers: Vec<ast::Expr>,
 }
 
 /// How core knows a type.
@@ -1123,7 +1163,7 @@ impl TypeRef {
     /// written with.
     pub fn name(&self) -> &str {
         match &self.identity {
-            TypeIdentity::Registered(type_def) => &type_def.name,
+            TypeIdentity::Registered(type_def) => type_def.stored_name(),
             TypeIdentity::Name(name) => name,
         }
     }
@@ -1167,24 +1207,15 @@ pub struct Visibility {
 pub enum ResultAliases {
     /// Nowhere.
     None,
-    /// Only as a term that is only a name. A subquery in the clause cannot
-    /// name them.
+    /// Only as a term that is only a name, with a COLLATE counted as a part
+    /// of the term. A subquery in the clause cannot name them. In ORDER BY it
+    /// is an error when result columns with different expressions have the
+    /// name. This is PostgreSQL's findTargetlistEntrySQL92 (parse_clause.c).
     WholeTerm,
-    /// Anywhere in the clause, the subqueries in it included.
+    /// Anywhere in the clause, the subqueries in it included. In ORDER BY,
+    /// SQLite ignores a COLLATE around a name (resolveOrderGroupBy), and the
+    /// first result column with the name is used.
     AnyName,
-}
-
-/// How an ORDER BY or DISTINCT ON term is matched to the output columns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SortTermMatching {
-    /// A name anywhere in the term can be an output column name, and the first output
-    /// column with that name is used. A term that is only a name is an output column
-    /// name before it is a table column; in other terms a table column comes first.
-    Sqlite,
-    /// Only a term that is a bare name can be an output column name, and it is an error
-    /// when output columns with different expressions share that name. Every ORDER BY
-    /// term of a SELECT DISTINCT must be an output column.
-    Sql92,
 }
 
 /// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
@@ -1196,6 +1227,19 @@ pub enum DropColumnInTableForeignKey {
     Refuse,
     /// The constraint goes away with the column, as in PostgreSQL.
     DropConstraint,
+}
+
+/// When CREATE TABLE refuses a foreign key that has a different number of
+/// columns than the column list after `REFERENCES`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignKeyColumnCountCheck {
+    /// When the foreign key is parsed, before the referenced table is
+    /// looked up, as in SQLite.
+    WhenParsed,
+    /// As [crate::schema::ForeignKeyTargetProblem::ColumnCountMismatch], after the
+    /// referenced table, its columns and its unique key are looked up, as in
+    /// PostgreSQL.
+    AfterTargetLookup,
 }
 
 /// Refuses table SQL stored by the PostgreSQL frontend. The SQL comment that

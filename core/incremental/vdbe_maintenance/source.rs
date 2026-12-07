@@ -7,7 +7,7 @@ use crate::schema::{BTreeTable, Schema};
 use crate::sync::Arc;
 use crate::turso_assert;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
-use crate::vdbe::insn::{to_u32, InsertFlags, Insn};
+use crate::vdbe::insn::Insn;
 use crate::{LimboError, Result};
 
 pub(super) fn scan_node_output(
@@ -174,27 +174,7 @@ fn emit_base_scan_delta(
         }
     }
 
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(record_start),
-        count: to_u32(output.record_width()),
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-    let output_rowid_reg = program.alloc_register();
-    program.emit_insn(Insn::NewRowid {
-        cursor: output.cursor_id,
-        rowid_reg: output_rowid_reg,
-        prev_largest_reg: 0,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: output.cursor_id,
-        key_reg: output_rowid_reg,
-        record_reg,
-        flag: InsertFlags::new().is_ephemeral_table_insert(),
-        table_name: String::new(),
-    });
+    output.emit_append(program, record_start);
     program.emit_insn(Insn::Next {
         cursor_id: input_cursor_id,
         pc_if_next: loop_label,

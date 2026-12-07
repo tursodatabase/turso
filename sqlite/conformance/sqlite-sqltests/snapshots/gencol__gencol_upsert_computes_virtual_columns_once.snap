@@ -15,7 +15,7 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode         p1  p2  p3  p4  p5  comment
-   0  Init            0  69   0       0  Start at 69
+   0  Init            0  61   0       0  Start at 61
    1  OpenEphemeral   0   1   0       0  cursor=0 is_table=true
    2  OpenWrite       1   2   0       0  root=2; iDb=0
    3  Integer         1   2   0       0  r[2]=1
@@ -34,56 +34,48 @@ addr  opcode         p1  p2  p3  p4  p5  comment
   16  Multiply       10  11   6       0  r[6]=r[10]*r[11]
   17  NotExists       1  20   2       0
   18  Copy            2   1   0       0  r[1]=r[2]
-  19  Goto            0  32   0       0
+  19  Goto            0  28   0       0
   20  MakeRecord      3   2   7       0  r[7]=mkrec(r[3..4])
   21  Insert          1   7   2  t    8  intkey=r[2] data=r[7]
-  22  Copy            2  12   0       0  r[12]=r[2]
-  23  Copy            4  13   0       0  r[13]=r[4]
-  24  Copy            5  14   0       0  r[14]=r[5]
-  25  Copy            6  15   0       0  r[15]=r[6]
-  26  Copy           14  16   0       0  r[16]=r[14]
-  27  Copy           15  17   0       0  r[17]=r[15]
-  28  MakeRecord     16   2  18       0  r[18]=mkrec(r[16..17])
-  29  NewRowid        0  19   0       0  r[19]=rowid
-  30  Insert          0  18  19       4  intkey=r[19] data=r[18]
-  31  Goto            0  62   0       0
-  32  SeekRowid       1   1  62       0  if (r[1]!=cursor 1 for table t.rowid) goto 62
-  33  RowId           1  20   0       0  r[20]=t.rowid
-  34  Column          1   1  21       0  r[21]=t.b
-  35  Copy           20  24   0       0  r[24]=r[20]
-  36  Copy           21  25   0       0  r[25]=r[21]
-  37  Add            24  25  22       0  r[22]=r[24]+r[25]
-  38  Copy           22  26   0       0  r[26]=r[22]
-  39  Multiply       26  11  23       0  r[23]=r[26]*r[11]
-  40  Copy           20  27   3       0  r[27]=r[20]
-  41  Integer         1  31   0       0  r[31]=1
-  42  Add             4  31  28       0  r[28]=r[4]+r[31]
-  43  Affinity       27   2   0       0  r[27..29] = D, D
-  44  Copy            1  32   0       0  r[32]=r[1]
-  45  Copy           28  33   0       0  r[33]=r[28]
-  46  Add            32  33  29       0  r[29]=r[32]+r[33]
-  47  Copy           29  34   0       0  r[34]=r[29]
-  48  Multiply       34  11  30       0  r[30]=r[34]*r[11]
-  49  Null            0  27   0       0  r[27]=NULL
-  50  MakeRecord     27   2  35       0  r[35]=mkrec(r[27..28])
-  51  Insert          1  35   1  t    0  intkey=r[1] data=r[35]
-  52  Copy            1  36   0       0  r[36]=r[1]
-  53  Copy           28  37   0       0  r[37]=r[28]
-  54  Copy           29  38   0       0  r[38]=r[29]
-  55  Copy           30  39   0       0  r[39]=r[30]
-  56  Copy           38  40   0       0  r[40]=r[38]
-  57  Copy           39  41   0       0  r[41]=r[39]
-  58  MakeRecord     40   2  42       0  r[42]=mkrec(r[40..41])
-  59  NewRowid        0  43   0       0  r[43]=rowid
-  60  Insert          0  42  43       4  intkey=r[43] data=r[42]
-  61  Goto            0  62   0       0
-  62  Goto            0  63   0       0
-  63  FkCheck         0   0   0       0
-  64  Rewind          0  68   0       0  Rewind  ephemeral(t)
-  65    ColumnRange   0   0  44  2    0  r[44..45]=ephemeral(t).c..d
-  66    ResultRow    44   2   0       0  output=r[44..45]
-  67  Next            0  65   0       0
-  68  Halt            0   0   0       0
-  69  Transaction     0   2   1       0  iDb=0 tx_mode=Write
-  70  Integer         2  11   0       0  r[11]=2
-  71  Goto            0   1   0       0
+  22  Copy            5  12   0       0  r[12]=r[5]
+  23  Copy            6  13   0       0  r[13]=r[6]
+  24  MakeRecord     12   2  14       0  r[14]=mkrec(r[12..13])
+  25  NewRowid        0  15   0       0  r[15]=rowid
+  26  Insert          0  14  15       4  intkey=r[15] data=r[14]
+  27  Goto            0  54   0       0
+  28  SeekRowid       1   1  54       0  if (r[1]!=cursor 1 for table t.rowid) goto 54
+  29  RowId           1  16   0       0  r[16]=t.rowid
+  30  Column          1   1  17       0  r[17]=t.b
+  31  Copy           16  20   0       0  r[20]=r[16]
+  32  Copy           17  21   0       0  r[21]=r[17]
+  33  Add            20  21  18       0  r[18]=r[20]+r[21]
+  34  Copy           18  22   0       0  r[22]=r[18]
+  35  Multiply       22  11  19       0  r[19]=r[22]*r[11]
+  36  Copy           16  23   3       0  r[23]=r[16]
+  37  Integer         1  27   0       0  r[27]=1
+  38  Add             4  27  24       0  r[24]=r[4]+r[27]
+  39  Affinity       23   2   0       0  r[23..25] = D, D
+  40  Copy            1  28   0       0  r[28]=r[1]
+  41  Copy           24  29   0       0  r[29]=r[24]
+  42  Add            28  29  25       0  r[25]=r[28]+r[29]
+  43  Copy           25  30   0       0  r[30]=r[25]
+  44  Multiply       30  11  26       0  r[26]=r[30]*r[11]
+  45  Null            0  23   0       0  r[23]=NULL
+  46  MakeRecord     23   2  31       0  r[31]=mkrec(r[23..24])
+  47  Insert          1  31   1  t    0  intkey=r[1] data=r[31]
+  48  Copy           25  32   0       0  r[32]=r[25]
+  49  Copy           26  33   0       0  r[33]=r[26]
+  50  MakeRecord     32   2  34       0  r[34]=mkrec(r[32..33])
+  51  NewRowid        0  35   0       0  r[35]=rowid
+  52  Insert          0  34  35       4  intkey=r[35] data=r[34]
+  53  Goto            0  54   0       0
+  54  Goto            0  55   0       0
+  55  FkCheck         0   0   0       0
+  56  Rewind          0  60   0       0  Rewind  ephemeral(t)
+  57    ColumnRange   0   0  36  2    0  r[36..37]=ephemeral(t).c..d
+  58    ResultRow    36   2   0       0  output=r[36..37]
+  59  Next            0  57   0       0
+  60  Halt            0   0   0       0
+  61  Transaction     0   2   1       0  iDb=0 tx_mode=Write
+  62  Integer         2  11   0       0  r[11]=2
+  63  Goto            0   1   0       0

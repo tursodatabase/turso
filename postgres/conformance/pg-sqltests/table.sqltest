@@ -273,7 +273,6 @@ expect {
     1|2024-05-06
 }
 
-@compat-gap "type:time"
 test table-cast-timestamp-column-to-date-and-time {
     CREATE TABLE events (ts timestamp);
     INSERT INTO events VALUES ('2024-01-15 10:30:00');
@@ -281,10 +280,6 @@ test table-cast-timestamp-column-to-date-and-time {
 }
 expect {
     2024-01-15|10:30:00
-}
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
 }
 
 test table-check-on-smallint-column {

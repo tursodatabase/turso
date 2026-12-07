@@ -1865,3 +1865,136 @@ expect {
     1|2
     2|2
 }
+
+
+# The conflict target is bound like any other name of the statement
+# (upsert.c sqlite3UpsertAnalyzeTarget), so `rowid` names the rowid.
+@cross-check-integrity
+test upsert-target-rowid {
+    CREATE TABLE r(a INT, b INT);
+    INSERT INTO r VALUES (1, 2) ON CONFLICT(rowid) DO NOTHING;
+    INSERT INTO r(rowid, a, b) VALUES (1, 5, 6) ON CONFLICT(rowid) DO UPDATE SET b = excluded.b;
+    SELECT rowid, a, b FROM r;
+}
+expect {
+    1|1|6
+}
+
+@cross-check-integrity
+test upsert-target-unknown-qualifier {
+    CREATE TABLE q(a INT UNIQUE, b INT);
+    INSERT INTO q VALUES (1, 2);
+    INSERT INTO q VALUES (1, 3) ON CONFLICT(x.a) DO UPDATE SET b = 9;
+}
+expect error {
+    no such column: x\.a
+}
+
+# With an alias, the target names the table only by the alias.
+@cross-check-integrity
+test upsert-target-alias-qualifier {
+    CREATE TABLE q(a INT UNIQUE, b INT);
+    INSERT INTO q VALUES (1, 2);
+    INSERT INTO q AS x VALUES (1, 3) ON CONFLICT(x.a) DO UPDATE SET b = 9;
+    SELECT a, b FROM q;
+}
+expect {
+    1|9
+}
+
+@cross-check-integrity
+test upsert-target-table-name-hidden-by-alias {
+    CREATE TABLE q(a INT UNIQUE, b INT);
+    INSERT INTO q AS x VALUES (1, 3) ON CONFLICT(q.a) DO UPDATE SET b = 9;
+}
+expect error {
+    no such column: q\.a
+}
+
+@cross-check-integrity
+test upsert-target-no-such-column {
+    CREATE TABLE q(a INT UNIQUE, b INT);
+    INSERT INTO q VALUES (1, 3) ON CONFLICT(zz) DO NOTHING;
+}
+expect error {
+    no such column: zz
+}
+
+@cross-check-integrity
+test upsert-target-qualified-expression-index {
+    CREATE TABLE e(v TEXT, b INT);
+    CREATE UNIQUE INDEX e_lower ON e(lower(v));
+    INSERT INTO e VALUES ('A', 1);
+    INSERT INTO e VALUES ('a', 2) ON CONFLICT(lower(e.v)) DO UPDATE SET b = 9;
+    SELECT v, b FROM e;
+}
+expect {
+    A|9
+}
+
+@cross-check-integrity
+test upsert-target-qualified-partial-index-where {
+    CREATE TABLE p(a INT, b INT, c INT);
+    CREATE UNIQUE INDEX p_a ON p(a) WHERE b > 0;
+    INSERT INTO p VALUES (1, 1, 0);
+    INSERT INTO p VALUES (1, 1, 5) ON CONFLICT(p.a) WHERE p.b > 0 DO UPDATE SET c = excluded.c;
+    SELECT a, b, c FROM p;
+}
+expect {
+    1|1|5
+}
+
+# SQLite binds the names of a subquery in the target before it looks for an
+# index (upsert.c sqlite3UpsertAnalyzeTarget).
+@cross-check-integrity
+test upsert-target-subquery-no-such-column {
+    CREATE TABLE q(a INT UNIQUE, b INT);
+    INSERT INTO q VALUES (1, 2) ON CONFLICT((SELECT nosuch)) DO NOTHING;
+}
+expect error {
+    no such column: nosuch
+}
+
+@cross-check-integrity
+test upsert-target-where-subquery-no-such-column {
+    CREATE TABLE q(a INT UNIQUE, b INT);
+    INSERT INTO q VALUES (1, 2) ON CONFLICT(a) WHERE (SELECT nosuch) DO NOTHING;
+}
+expect error {
+    no such column: nosuch
+}
+
+# No index key has a subquery, so the target matches no index.
+@cross-check-integrity
+test upsert-target-subquery {
+    CREATE TABLE q(a INT UNIQUE, b INT);
+    INSERT INTO q VALUES (1, 2) ON CONFLICT((SELECT a)) DO NOTHING;
+}
+expect error {
+    ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
+}
+
+# The WHERE of the target is compared only with the WHERE of a partial index,
+# so a unique index without one matches.
+@cross-check-integrity
+test upsert-target-where-subquery {
+    CREATE TABLE q(a INT UNIQUE, b INT);
+    INSERT INTO q VALUES (1, 2);
+    INSERT INTO q VALUES (1, 3) ON CONFLICT(a) WHERE (SELECT 1) DO UPDATE SET b = excluded.b;
+    SELECT a, b FROM q;
+}
+expect {
+    1|3
+}
+
+# A subquery in the target can name the CTEs of the INSERT.
+@cross-check-integrity
+test upsert-target-where-subquery-cte {
+    CREATE TABLE q(a INT UNIQUE, b INT);
+    INSERT INTO q VALUES (1, 2);
+    WITH c(x) AS (SELECT 1) INSERT INTO q VALUES (1, 4) ON CONFLICT(a) WHERE (SELECT x FROM c) DO UPDATE SET b = excluded.b;
+    SELECT a, b FROM q;
+}
+expect {
+    1|4
+}

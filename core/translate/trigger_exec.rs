@@ -12,14 +12,13 @@ use crate::translate::subquery::{
 use crate::translate::{
     build_program,
     emitter::Resolver,
-    expr::{self, expr_type::column_custom_type_names, translate_expr, walk_expr_mut},
+    expr::{expr_type::column_custom_type_names, translate_expr, walk_expr_mut, BindScope},
     new_program_builder,
     planner::ROWID_STRS,
     translate_inner, ProgramBuilder, ProgramBuilderOpts,
 };
 use crate::turso_assert;
-use crate::util::normalize_ident;
-use crate::vdbe::builder::DmlRowForm;
+use crate::util::{normalize_ident, rewrite_from_clause_expressions, rewrite_select_expressions};
 use crate::vdbe::insn::{Insn, Subprogram};
 use crate::vdbe::BranchOffset;
 use crate::{bail_parse_error, QueryMode, Result};
@@ -41,18 +40,12 @@ pub struct TriggerContext {
     /// This is needed for UPSERT DO UPDATE triggers where SQLite requires
     /// that nested OR IGNORE/REPLACE clauses do not suppress errors.
     pub override_conflict: Option<ast::ResolveType>,
-    /// Which NEW registers hold stored values that the trigger must see
-    /// decoded. A BEFORE UPDATE row has the SET columns' values as written and
-    /// the other columns' stored values, so this is per column. OLD registers
-    /// are always read from the table and so always hold stored values.
-    pub new_form: DmlRowForm,
 }
 
 impl TriggerContext {
     pub fn new(
         table: Arc<BTreeTable>,
         new_registers: Option<Vec<usize>>,
-        new_form: DmlRowForm,
         old_registers: Option<Vec<usize>>,
     ) -> Self {
         Self {
@@ -60,7 +53,6 @@ impl TriggerContext {
             new_registers,
             old_registers,
             override_conflict: None,
-            new_form,
         }
     }
 
@@ -132,7 +124,8 @@ struct RowParams<'a> {
 
 /// Allocates parameter indices on demand for NEW/OLD column references.
 /// Only columns actually referenced in the trigger body get assigned a parameter,
-/// reducing bind_at calls from N (total columns) to K (referenced columns).
+/// so `Insn::Program` maps K caller registers (referenced columns), not N (all
+/// columns).
 #[derive(Debug)]
 struct ParamAllocator<'a> {
     new: Option<RowParams<'a>>,
@@ -197,7 +190,7 @@ struct TriggerSubprogramContext<'a> {
 /// The parameter that stands for NEW.x or OLD.x. It carries the custom type
 /// and the collation of column x, and marks the rowid and its INTEGER PRIMARY
 /// KEY alias, which have INTEGER affinity as in SQLite. None for the rowid.
-fn variable_from_parameter_index(
+fn parameter_from_index(
     index: NonZero<usize>,
     column: Option<(&Column, Option<&ast::Type>)>,
 ) -> Expr {
@@ -208,18 +201,18 @@ fn variable_from_parameter_index(
     match column {
         Some((column, custom_type)) => {
             let collation = column_collation(column).map(|collation| collation.name());
-            Expr::Variable(ast::Variable::for_column(
+            Expr::Parameter(ast::Parameter::for_column(
                 nz,
                 custom_type.cloned(),
                 collation.as_deref(),
                 column.is_rowid_alias(),
             ))
         }
-        None => Expr::Variable(ast::Variable::for_column(nz, None, None, true)),
+        None => Expr::Parameter(ast::Parameter::for_column(nz, None, None, true)),
     }
 }
 
-/// Rewrite NEW and OLD references in trigger expressions to use Variable instructions (parameters)
+/// Rewrite NEW and OLD references in trigger expressions to use parameters
 fn rewrite_trigger_expr_for_subprogram(
     expr: &mut ast::Expr,
     ctx: &TriggerSubprogramContext,
@@ -260,7 +253,7 @@ fn rewrite_upsert_exprs_for_subprogram(
     Ok(())
 }
 
-/// Convert TriggerCmd to Stmt, rewriting NEW/OLD to Variable expressions (for subprogram compilation)
+/// Convert TriggerCmd to Stmt, rewriting NEW/OLD to parameters (for subprogram compilation)
 ///
 /// It returns the statement in a [Box] and it is not inlined, so that the frames
 /// on the recursive path of nested programs keep only the [Box] (see
@@ -424,14 +417,14 @@ fn rewrite_trigger_expr_single_for_subprogram(
                 if let Some((idx, col_def)) = ctx.table.get_column(&col) {
                     // A rowid alias column reads the rowid parameter.
                     let column = (!col_def.is_rowid_alias()).then_some(idx);
-                    *e = variable_from_parameter_index(
+                    *e = parameter_from_index(
                         param_alloc.param(row, column),
                         Some((col_def, ctx.column_types[idx].as_deref())),
                     );
                     return Ok(());
                 }
                 if ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&col)) {
-                    *e = variable_from_parameter_index(param_alloc.param(row, None), None);
+                    *e = parameter_from_index(param_alloc.param(row, None), None);
                     return Ok(());
                 }
                 bail_parse_error!("no such column: {}.{}", ns, col);
@@ -494,8 +487,7 @@ fn execute_trigger_commands(
         resolver.name_of_namespace(namespace).map(ast::Name::exact)
     };
     // Parameter indices are allocated on demand during the AST rewrite.
-    // Only columns actually referenced in the trigger body get a parameter,
-    // reducing bind_at calls from N (all columns) to K (referenced columns).
+    // Only columns actually referenced in the trigger body get a parameter.
     let subprogram_ctx = TriggerSubprogramContext {
         param_alloc: RefCell::new(ParamAllocator::new(ctx)),
         table: ctx.table.clone(),
@@ -562,6 +554,7 @@ fn execute_trigger_commands(
                 &mut subprogram_builder,
                 connection,
                 "trigger subprogram",
+                &BindScope::default(),
             )?;
             body_may_abort |= subprogram_builder.may_abort();
             if matches!(
@@ -637,7 +630,7 @@ fn emit_trigger_program_call(
         std::mem::take(&mut subprogram_ctx.param_alloc.borrow_mut().param_registers);
 
     program.emit_insn(Insn::Program {
-        param_registers,
+        param_registers: param_registers.into(),
         program: Subprogram::PreparedProgram(built_subprogram.prepared().clone()),
         ignore_jump_target,
     });
@@ -849,17 +842,6 @@ pub fn fire_trigger(
     namespace: NamespaceRef,
     ignore_jump_target: BranchOffset,
 ) -> Result<()> {
-    // Decode custom type registers so trigger bodies see user-facing values,
-    // not raw encoded blobs from disk.
-    // - OLD registers always come from cursor reads → always encoded → always decode
-    // - NEW registers → decode the columns that `new_form` says hold stored values
-    //
-    // Column affinity for NEW registers is handled by the parent statement:
-    // - Non-STRICT tables: INSERT/UPDATE emit Insn::Affinity before any trigger fires
-    // - STRICT tables: no column affinity needed (apply_new_column_affinity was a no-op)
-    // So we can use the decoded registers directly, skipping N Copy + 1 Affinity per fire.
-    let ctx = &decode_trigger_registers(program, resolver, ctx)?;
-
     let saved_register_columns = std::mem::take(&mut resolver.register_columns);
     populate_trigger_register_columns(resolver, ctx);
     let result = (|| -> Result<()> {
@@ -942,6 +924,7 @@ fn emit_trigger_when_clause(
         program,
         &mut subqueries,
         &mut when_expr,
+        &BindScope::default(),
         resolver,
         connection,
     )?;
@@ -989,66 +972,6 @@ fn trigger_command_kind(command: &ast::TriggerCmd) -> &'static str {
     }
 }
 
-/// Decode encoded custom type registers in a TriggerContext.
-/// OLD registers are always decoded (they always come from cursor reads on disk).
-/// NEW registers are decoded where `ctx.new_form` says they hold stored values.
-fn decode_trigger_registers(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    ctx: &TriggerContext,
-) -> Result<TriggerContext> {
-    if !ctx.table.is_strict {
-        // Non-STRICT tables never have custom type encoding
-        return Ok(TriggerContext {
-            table: ctx.table.clone(),
-            new_registers: ctx.new_registers.clone(),
-            old_registers: ctx.old_registers.clone(),
-            override_conflict: ctx.override_conflict,
-            new_form: DmlRowForm::UserFacing,
-        });
-    }
-
-    let columns = ctx.table.columns();
-
-    let decoded_new = if let Some(new_regs) = &ctx.new_registers {
-        let rowid_reg = *new_regs.last().expect("NEW registers must include rowid");
-        Some(expr::emit_trigger_decode_registers(
-            program,
-            resolver,
-            columns,
-            &|i| new_regs[i],
-            &|i| ctx.new_form.holds_stored_value(i),
-            rowid_reg,
-            true, // is_strict
-        )?)
-    } else {
-        None
-    };
-
-    let decoded_old = if let Some(old_regs) = &ctx.old_registers {
-        let rowid_reg = *old_regs.last().expect("OLD registers must include rowid");
-        Some(expr::emit_trigger_decode_registers(
-            program,
-            resolver,
-            columns,
-            &|i| old_regs[i],
-            &|_| true,
-            rowid_reg,
-            true, // is_strict
-        )?)
-    } else {
-        None
-    };
-
-    Ok(TriggerContext {
-        table: ctx.table.clone(),
-        new_registers: decoded_new,
-        old_registers: decoded_old,
-        override_conflict: ctx.override_conflict,
-        new_form: DmlRowForm::UserFacing, // decoded now
-    })
-}
-
 fn populate_trigger_register_columns(resolver: &mut Resolver, ctx: &TriggerContext) {
     populate_trigger_row_register_columns(resolver, &ctx.table, ctx.new_registers.as_deref());
     populate_trigger_row_register_columns(resolver, &ctx.table, ctx.old_registers.as_deref());
@@ -1081,7 +1004,7 @@ fn populate_trigger_row_register_columns(
         .insert(rowid_register, RegisterColumn::rowid());
 }
 
-/// Rewrite NEW/OLD references in WHEN clause expressions (uses Register expressions, not Variable)
+/// Rewrite NEW/OLD references in WHEN clause expressions (uses Register expressions, not parameters)
 #[turso_macros::trace_stack]
 fn rewrite_trigger_expr_for_when_clause(
     expr: &mut ast::Expr,
@@ -1104,214 +1027,6 @@ fn rewrite_expressions_in_select_for_when_clause(
     rewrite_select_expressions(select, &mut |e: &mut ast::Expr| {
         rewrite_trigger_expr_single_for_when_clause(e, ctx, column_types, true)
     })
-}
-
-/// Rewrite all expressions in a SELECT tree, including CTEs, compounds, ORDER BY,
-/// LIMIT/OFFSET, FROM/JOIN subqueries, and window clauses.
-pub(crate) fn rewrite_select_expressions<F>(
-    select: &mut ast::Select,
-    rewrite_expr: &mut F,
-) -> Result<()>
-where
-    F: FnMut(&mut ast::Expr) -> Result<()>,
-{
-    // Rewrite WITH clause (CTEs)
-    if let Some(with_clause) = &mut select.with {
-        for cte in &mut with_clause.ctes {
-            rewrite_select_expressions(&mut cte.select, rewrite_expr)?;
-        }
-    }
-
-    rewrite_one_select_expressions(&mut select.body.select, rewrite_expr)?;
-
-    // Rewrite compound SELECT arms (UNION/EXCEPT/INTERSECT)
-    for compound in &mut select.body.compounds {
-        rewrite_one_select_expressions(&mut compound.select, rewrite_expr)?;
-    }
-
-    // Rewrite top-level ORDER BY
-    for sorted_col in &mut select.order_by {
-        rewrite_expression_tree(&mut sorted_col.expr, rewrite_expr)?;
-    }
-
-    // Rewrite top-level LIMIT/OFFSET
-    if let Some(limit) = &mut select.limit {
-        rewrite_expression_tree(&mut limit.expr, rewrite_expr)?;
-        if let Some(offset) = &mut limit.offset {
-            rewrite_expression_tree(offset, rewrite_expr)?;
-        }
-    }
-
-    Ok(())
-}
-
-fn rewrite_one_select_expressions<F>(
-    one_select: &mut ast::OneSelect,
-    rewrite_expr: &mut F,
-) -> Result<()>
-where
-    F: FnMut(&mut ast::Expr) -> Result<()>,
-{
-    match one_select {
-        ast::OneSelect::Select {
-            columns,
-            from,
-            where_clause,
-            group_by,
-            window_clause,
-            distinctness,
-        } => {
-            for expr in distinctness
-                .iter_mut()
-                .flat_map(|distinctness| distinctness.exprs_mut())
-            {
-                rewrite_expression_tree(expr, rewrite_expr)?;
-            }
-
-            for col in columns {
-                if let ast::ResultColumn::Expr(expr, alias) = col {
-                    let written_name = expr::column_reference_name(expr).cloned();
-                    rewrite_expression_tree(expr, rewrite_expr)?;
-                    // A FROM subquery names its column by the name of a column
-                    // reference as written, also after the rewrite replaced it.
-                    if let Some(name) = written_name {
-                        let has_alias = alias.as_ref().is_some_and(ast::As::is_explicit);
-                        if !has_alias && expr::column_reference_name(expr).is_none() {
-                            *alias = Some(ast::As::ReplacedColumnName(name));
-                        }
-                    }
-                }
-            }
-
-            if let Some(from_clause) = from {
-                rewrite_from_clause_expressions(from_clause, rewrite_expr)?;
-            }
-
-            if let Some(where_expr) = where_clause {
-                rewrite_expression_tree(where_expr, rewrite_expr)?;
-            }
-
-            if let Some(group_by) = group_by {
-                for expr in &mut group_by.exprs {
-                    rewrite_expression_tree(expr, rewrite_expr)?;
-                }
-                if let Some(having_expr) = &mut group_by.having {
-                    rewrite_expression_tree(having_expr, rewrite_expr)?;
-                }
-            }
-
-            for window_def in window_clause {
-                rewrite_window_expressions(&mut window_def.window, rewrite_expr)?;
-            }
-        }
-        ast::OneSelect::Values(values) => {
-            for row in values {
-                for expr in row {
-                    rewrite_expression_tree(expr, rewrite_expr)?;
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn rewrite_from_clause_expressions<F>(
-    from_clause: &mut ast::FromClause,
-    rewrite_expr: &mut F,
-) -> Result<()>
-where
-    F: FnMut(&mut ast::Expr) -> Result<()>,
-{
-    rewrite_select_table_expressions(&mut from_clause.select, rewrite_expr)?;
-
-    for join in &mut from_clause.joins {
-        rewrite_select_table_expressions(&mut join.table, rewrite_expr)?;
-        if let Some(ast::JoinConstraint::On(expr)) = &mut join.constraint {
-            rewrite_expression_tree(expr, rewrite_expr)?;
-        }
-    }
-
-    Ok(())
-}
-
-fn rewrite_select_table_expressions<F>(
-    select_table: &mut ast::SelectTable,
-    rewrite_expr: &mut F,
-) -> Result<()>
-where
-    F: FnMut(&mut ast::Expr) -> Result<()>,
-{
-    match select_table {
-        ast::SelectTable::Table(..) => {}
-        ast::SelectTable::TableCall(_, args, _) => {
-            for arg in args {
-                rewrite_expression_tree(arg, rewrite_expr)?;
-            }
-        }
-        ast::SelectTable::Select { select, .. } => {
-            rewrite_select_expressions(select, rewrite_expr)?;
-        }
-        ast::SelectTable::Sub(from_clause, _) => {
-            rewrite_from_clause_expressions(from_clause, rewrite_expr)?;
-        }
-    }
-    Ok(())
-}
-
-fn rewrite_window_expressions<F>(window: &mut ast::Window, rewrite_expr: &mut F) -> Result<()>
-where
-    F: FnMut(&mut ast::Expr) -> Result<()>,
-{
-    for expr in &mut window.partition_by {
-        rewrite_expression_tree(expr, rewrite_expr)?;
-    }
-
-    for sorted_col in &mut window.order_by {
-        rewrite_expression_tree(&mut sorted_col.expr, rewrite_expr)?;
-    }
-
-    if let Some(frame_clause) = &mut window.frame_clause {
-        rewrite_frame_bound_expressions(&mut frame_clause.start, rewrite_expr)?;
-        if let Some(end) = &mut frame_clause.end {
-            rewrite_frame_bound_expressions(end, rewrite_expr)?;
-        }
-    }
-
-    Ok(())
-}
-
-fn rewrite_frame_bound_expressions<F>(
-    frame_bound: &mut ast::FrameBound,
-    rewrite_expr: &mut F,
-) -> Result<()>
-where
-    F: FnMut(&mut ast::Expr) -> Result<()>,
-{
-    match frame_bound {
-        ast::FrameBound::Following(expr) | ast::FrameBound::Preceding(expr) => {
-            rewrite_expression_tree(expr, rewrite_expr)?;
-        }
-        ast::FrameBound::CurrentRow
-        | ast::FrameBound::UnboundedFollowing
-        | ast::FrameBound::UnboundedPreceding => {}
-    }
-    Ok(())
-}
-
-fn rewrite_expression_tree<F>(expr: &mut ast::Expr, rewrite_expr: &mut F) -> Result<()>
-where
-    F: FnMut(&mut ast::Expr) -> Result<()>,
-{
-    walk_expr_mut(
-        expr,
-        &mut |e: &mut ast::Expr| -> Result<expr::WalkControl> {
-            rewrite_expr(e)?;
-            Ok(WalkControl::Continue)
-        },
-    )?;
-
-    Ok(())
 }
 
 fn rewrite_trigger_expr_single_for_when_clause(

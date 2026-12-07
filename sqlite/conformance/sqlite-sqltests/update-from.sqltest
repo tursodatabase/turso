@@ -3419,3 +3419,17 @@ expect {
     5|131
     6|90
 }
+
+# A column that only a RETURNING subquery reads is not a column of the write-set
+# SELECT, so the SELECT can read the target through index t_a alone.
+setup update-from-returning-subquery-schema {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT);
+    CREATE INDEX t_a ON t(a);
+    CREATE TABLE s(id INTEGER PRIMARY KEY, x INT, y INT);
+}
+
+@skip-if mvcc "MVCC uses negative root page numbers, so the bytecode snapshot differs"
+@setup update-from-returning-subquery-schema
+snapshot update-from-returning-subquery-column-not-in-select {
+    UPDATE t SET b = 1 FROM s WHERE t.a > 0 RETURNING (SELECT t.c || 'z');
+}

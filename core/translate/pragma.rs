@@ -1861,13 +1861,13 @@ fn query_pragma(
         }
         PragmaName::ListTypes => {
             let base_reg = register;
-            program.alloc_registers(6); // 7 total (1 already allocated)
+            program.alloc_registers(5); // 6 total (1 already allocated)
 
-            // Built-in types: NULL parent, encode, coerce, decode, default, operators
+            // Built-in types: NULL parent, encode, coerce, default, operators
             for builtin in &["INTEGER", "REAL", "TEXT", "BLOB", "ANY"] {
                 program.emit_string8(builtin.to_string(), base_reg);
-                program.emit_null(base_reg + 1, Some(base_reg + 6));
-                program.emit_result_row(base_reg, 7);
+                program.emit_null(base_reg + 1, Some(base_reg + 5));
+                program.emit_result_row(base_reg, 6);
             }
 
             // Custom types from the type registry are only shown when strict mode is enabled
@@ -1875,16 +1875,16 @@ fn query_pragma(
             {
                 // Skip aliases where key != canonical name
                 let mut type_names: Vec<_> = schema
-                    .type_registry
+                    .type_registry()
                     .iter()
-                    .filter(|(key, td)| *key == &td.name.to_lowercase())
+                    .filter(|(key, td)| **key == td.registry_key())
                     .map(|(key, _)| key)
                     .collect();
                 type_names.sort();
                 for type_name in type_names {
-                    let type_def = &schema.type_registry[type_name];
+                    let type_def = &schema.type_registry()[type_name];
                     let display_name = if type_def.params().is_empty() {
-                        type_def.name.clone()
+                        type_def.display_name().to_string()
                     } else {
                         let params: Vec<String> = type_def
                             .params()
@@ -1894,14 +1894,13 @@ fn query_pragma(
                                 None => p.name.clone(),
                             })
                             .collect();
-                        format!("{}({})", type_def.name, params.join(", "))
+                        format!("{}({})", type_def.display_name(), params.join(", "))
                     };
                     program.emit_string8(display_name, base_reg);
                     program.emit_string8(type_def.base().to_string(), base_reg + 1);
                     let clauses = [
                         type_def.encode().map(ToString::to_string),
                         type_def.coerce().map(ToString::to_string),
-                        type_def.decode().map(ToString::to_string),
                         type_def.default_expr().map(ToString::to_string),
                     ];
                     for (i, clause) in clauses.into_iter().enumerate() {
@@ -1911,7 +1910,7 @@ fn query_pragma(
                         }
                     }
                     if type_def.operators().is_empty() {
-                        program.emit_null(base_reg + 6, None);
+                        program.emit_null(base_reg + 5, None);
                     } else {
                         let ops: Vec<String> = type_def
                             .operators()
@@ -1921,9 +1920,9 @@ fn query_pragma(
                                 None => format!("'{}'", op.op),
                             })
                             .collect();
-                        program.emit_string8(ops.join(", "), base_reg + 6);
+                        program.emit_string8(ops.join(", "), base_reg + 5);
                     }
-                    program.emit_result_row(base_reg, 7);
+                    program.emit_result_row(base_reg, 6);
                 }
             }
 
@@ -1955,10 +1954,7 @@ fn find_index_by_name(
     namespace: NamespaceId,
     index_name: &str,
 ) -> Result<Option<Arc<Index>>> {
-    if let Some(index) = schema
-        .indexes(namespace)
-        .find(|idx| idx.name.eq_ignore_ascii_case(index_name))
-    {
+    if let Some(index) = schema.get_index_by_name(namespace, index_name) {
         return Ok(Some(index.clone()));
     }
     let Some(table) = index_name

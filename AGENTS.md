@@ -36,6 +36,10 @@ A release build takes several times longer than a debug build and doubles the si
   .sqltest test.
 - Databases and sidecar files that older Turso versions wrote open in newer versions,
   except for files written by features listed in `docs/sql-reference/experimental-features.mdx`.
+- The PostgreSQL frontend and all PostgreSQL-specific code have no backward-compatibility
+  guarantee. A change can break databases, catalog tables, SQL behavior or APIs that only
+  the PostgreSQL frontend uses. Do not add migration code or compatibility shims for them,
+  and do not report such breaks as problems in reviews.
 - If a change alters SQL or CLI behavior that users can see, update the matching page in
   `docs/sql-reference/` in the same commit.
 - `bindings/rust` and `serverless/rust` have the same public API. When you change the API

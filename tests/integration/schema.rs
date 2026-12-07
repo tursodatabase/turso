@@ -5,7 +5,7 @@ use turso_core::ast::Cmd;
 use turso_core::ast::CreateTableBody;
 use turso_core::ast::SortOrder;
 use turso_core::ast::Stmt;
-use turso_core::dialect::Dialect;
+use turso_core::dialect::{Dialect, ForeignKeyColumnCountCheck};
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::*;
 use turso_core::sync::Arc;
@@ -53,7 +53,7 @@ fn test_column_definition_matches_create_table() -> Result<()> {
         else {
             panic!("expected CREATE TABLE: {sql}");
         };
-        let table = create_table("t", &body, 0, false)?;
+        let table = create_table("t", &body, 0, false, ForeignKeyColumnCountCheck::WhenParsed)?;
         let CreateTableBody::ColumnsAndConstraints { columns, .. } = body else {
             panic!("expected column definitions: {sql}");
         };
@@ -90,15 +90,9 @@ fn test_column_definition_matches_create_table() -> Result<()> {
             );
             match (actual.generated_type(), expected.generated_type()) {
                 (
-                    GeneratedType::Virtual {
-                        original_sql: actual,
-                        ..
-                    },
-                    GeneratedType::Virtual {
-                        original_sql: expected,
-                        ..
-                    },
-                ) => assert_eq!(actual, expected, "{sql}"),
+                    GeneratedType::Virtual { expr: actual, .. },
+                    GeneratedType::Virtual { expr: expected, .. },
+                ) => assert_eq!(actual.to_string(), expected.to_string(), "{sql}"),
                 (GeneratedType::NotGenerated, GeneratedType::NotGenerated) => {}
                 _ => panic!("generated column types differ: {sql}"),
             }

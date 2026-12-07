@@ -223,6 +223,99 @@ fn fail_rolls_back_base_rows_when_index_method_preparation_fails() {
     assert!(get_rows(&conn, "SELECT id FROM docs").is_empty());
 }
 
+/// A trigger program reads NEW in the registers of the statement that fires
+/// it, which lends them to the program for each step. After a yield inside
+/// the program, the statement must own its registers again, and the next step
+/// must lend them again.
+#[test]
+fn trigger_program_reads_new_after_a_yield_inside_it() {
+    let io = Arc::new(MemoryIO::new());
+    let db = Database::open_file(
+        io.clone(),
+        ":memory:trigger-program-yield",
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    // The cursor yield points are in the MVCC cursor.
+    conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT)")
+        .unwrap();
+    conn.execute("CREATE TABLE other(x INTEGER)").unwrap();
+    conn.execute("INSERT INTO other VALUES (1), (2), (3)")
+        .unwrap();
+    conn.execute("CREATE TABLE log(id INTEGER, a INTEGER, b TEXT, n INTEGER)")
+        .unwrap();
+    // The first cursor step of the INSERT is in the scan of `other`, so the
+    // yield comes inside the trigger program. The program reads NEW again
+    // after the yield: the values of a multi-row VALUES stay where they are,
+    // and do not move to the start of the program.
+    conn.execute(
+        "CREATE TRIGGER log_insert AFTER INSERT ON t BEGIN \
+         INSERT INTO log SELECT NEW.id, NEW.a, NEW.b, sum(x) FROM other; \
+         INSERT INTO log VALUES (NEW.id, NEW.a, NEW.b, -1), (NEW.id, NEW.a, NEW.b, -2); \
+         END",
+    )
+    .unwrap();
+
+    let injector = FixedYieldInjector::new([CursorYieldPoint::NextStart.point()]);
+    conn.set_yield_injector(Some(injector.clone()));
+    let mut stmt = conn
+        .prepare("INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y')")
+        .unwrap();
+    let mut yields = 0;
+    loop {
+        match stmt.step().unwrap() {
+            turso_core::StepResult::IO => io.step().unwrap(),
+            turso_core::StepResult::Yield => yields += 1,
+            turso_core::StepResult::Done => break,
+            other => panic!("unexpected step result: {other:?}"),
+        }
+    }
+    conn.set_yield_injector(None);
+    assert!(
+        yields > 0 && injector.remaining.lock().is_empty(),
+        "the injected yield never fired, so nothing was tested"
+    );
+
+    let row = |id: i64, a: i64, b: &str, n: i64| {
+        vec![
+            Value::from_i64(id),
+            Value::from_i64(a),
+            Value::build_text(b.to_string()),
+            Value::from_i64(n),
+        ]
+    };
+    assert_eq!(
+        get_rows(&conn, "SELECT id, a, b, n FROM log ORDER BY id, n"),
+        vec![
+            row(1, 10, "x", -2),
+            row(1, 10, "x", -1),
+            row(1, 10, "x", 6),
+            row(2, 20, "y", -2),
+            row(2, 20, "y", -1),
+            row(2, 20, "y", 6),
+        ]
+    );
+    assert_eq!(
+        get_rows(&conn, "SELECT id, a, b FROM t ORDER BY id"),
+        vec![
+            vec![
+                Value::from_i64(1),
+                Value::from_i64(10),
+                Value::build_text("x")
+            ],
+            vec![
+                Value::from_i64(2),
+                Value::from_i64(20),
+                Value::build_text("y")
+            ],
+        ]
+    );
+}
+
 /// Delegates to `MemoryIO` and counts every `step` / `wait_for_completion`
 /// made while the test is inside `Statement::step`: that is the engine
 /// pumping I/O synchronously instead of yielding it to the caller.

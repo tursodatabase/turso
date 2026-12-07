@@ -85,10 +85,8 @@ pub fn resolve_expr(
     expr: &ast::Expr,
     resolver: &Resolver,
 ) -> Result<usize> {
-    if let Some((reg, needs_decode)) = resolver.resolve_cached_expr_reg(expr) {
-        if !needs_decode {
-            return Ok(reg);
-        }
+    if let Some(reg) = resolver.resolve_cached_expr_reg(expr) {
+        return Ok(reg);
     }
     // As in SQLite, a constant that calls a function is not reused: the
     // translation of some functions depends on where they are called, such as
@@ -148,14 +146,11 @@ pub fn translate_expr(
     }
 
     if let Some(cached) = resolver.resolve_cached_expr_reg(expr) {
-        copy_cached_expr_reg(
-            program,
-            referenced_tables,
-            expr,
-            target_register,
-            resolver,
-            cached,
-        )?;
+        program.emit_insn(Insn::Copy {
+            src_reg: cached,
+            dst_reg: target_register,
+            extra_amount: 0,
+        });
     } else if !try_emit_expression_index_value_if_any(
         program,
         referenced_tables,
@@ -296,7 +291,7 @@ fn translate_expr_by_kind(
         ast::Expr::Unary(..) => {
             translate_unary_expr(program, referenced_tables, expr, target_register, resolver)
         }
-        ast::Expr::Variable(_) => translate_variable_expr(program, expr, target_register),
+        ast::Expr::Parameter(_) => translate_parameter_expr(program, expr, target_register),
         ast::Expr::Register { .. } => translate_register_expr(program, expr, target_register),
         // The value that the enclosing query computed for the aggregate. Like
         // SQLite (expr.c:5487, TK_AGG_FUNCTION), an aggregate whose query
@@ -310,14 +305,11 @@ fn translate_expr_by_kind(
                 };
                 crate::bail_parse_error!("misuse of aggregate: {}()", name.as_str());
             };
-            copy_cached_expr_reg(
-                program,
-                referenced_tables,
-                call,
-                target_register,
-                resolver,
-                cached,
-            )?;
+            program.emit_insn(Insn::Copy {
+                src_reg: cached,
+                dst_reg: target_register,
+                extra_amount: 0,
+            });
             Ok(target_register)
         }
         ast::Expr::Default => {
@@ -327,49 +319,6 @@ fn translate_expr_by_kind(
             unreachable!("Array and Subscript are desugared into function calls by the parser")
         }
     }
-}
-
-#[inline(never)]
-fn copy_cached_expr_reg(
-    program: &mut ProgramBuilder,
-    referenced_tables: Option<&TableReferences>,
-    expr: &ast::Expr,
-    target_register: usize,
-    resolver: &Resolver,
-    (reg, needs_decode): crate::translate::emitter::CachedExprRegHit,
-) -> Result<()> {
-    program.emit_insn(Insn::Copy {
-        src_reg: reg,
-        dst_reg: target_register,
-        extra_amount: 0,
-    });
-    // Hash join payloads store raw encoded values; apply DECODE for custom
-    // type columns so the result set contains human-readable text.
-    if needs_decode && program.flags.decodes_custom_type_columns() {
-        if let ast::Expr::Column {
-            table: table_ref_id,
-            column,
-            ..
-        } = expr
-        {
-            if let Some(referenced_tables) = referenced_tables {
-                if let Some((_, table)) = referenced_tables.find_table_by_internal_id(*table_ref_id)
-                {
-                    if let Some(col) = table.get_column_at(*column) {
-                        emit_column_expression_form(
-                            program,
-                            target_register,
-                            target_register,
-                            col,
-                            table.is_strict(),
-                            resolver,
-                        )?;
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Try to read the value of the expression from an expression index.
@@ -1085,7 +1034,7 @@ pub(crate) fn apply_dialect_cast(
     let Some(type_name) = type_name else {
         return Ok(CastDecision::EngineRules);
     };
-    use super::expr_type::{cast_source_of, type_ref_of_name};
+    use super::expr_type::{cast_source_of, type_ref_of_name, written_type_params};
     let source = || {
         cast_source_of(
             operand,
@@ -1096,6 +1045,10 @@ pub(crate) fn apply_dialect_cast(
     let target = type_ref_of_name(
         &crate::util::dequote(&type_name.name),
         type_name.array_dimensions,
+        written_type_params(type_name)
+            .into_iter()
+            .map(|param| *param)
+            .collect(),
         resolver.schema(),
     );
     resolver
@@ -1131,7 +1084,9 @@ fn emit_custom_type_cast(
     let is_domain = chain[0].is_domain;
     for type_def in chain {
         if let Some(cast) = type_def.cast() {
-            emit_conversion(program, type_def, "CAST", cast, reg, resolver)?;
+            emit_conversion_with_params(
+                program, type_def, "CAST", cast, reg, &ty_params, resolver,
+            )?;
         }
     }
     // The CAST first converts the value to the type's input type as a
@@ -1152,9 +1107,7 @@ fn emit_custom_type_cast(
         Coerce::WithArgs(&ty_params),
         resolver,
     )?;
-    emit_expression_form(program, &resolved, reg, resolver)?;
-    // The domain's CHECKs see the value after DECODE, as they do on a
-    // column of the domain.
+    // The domain's CHECKs see the value the column of the domain stores.
     if is_domain {
         emit_domain_cast_constraints(program, &resolved, type_name, reg, resolver)?;
     }
@@ -1242,6 +1195,7 @@ fn translate_function_call_expr(
         filter_over,
         order_by: _,
         within_group: _,
+        schema_expr,
     } = expr
     else {
         unreachable!("translate_function_call_expr expects Expr::FunctionCall");
@@ -1263,8 +1217,9 @@ fn translate_function_call_expr(
         CollationSeq::BINARY
     };
     let func_ctx = FuncCtx {
+        pure_call: schema_expr.0,
         func,
-        arg_count: args_count,
+        arg_count: crate::vdbe::insn::to_u32(args_count),
         collation,
     };
     // Most functions evaluate their arguments into consecutive registers and
@@ -1299,17 +1254,9 @@ fn translate_function_call_expr(
                     let env = TypeEnv::new(referenced_tables, resolver);
                     let written_types: Vec<ExprType> =
                         args.iter().map(|arg| type_of(arg, &env)).collect();
-                    if let Some(check) = external.func.check_argument_types() {
-                        // A domain is checked as its base type, as PostgreSQL resolves it.
-                        let names: Vec<String> = written_types
-                            .iter()
-                            .map(|ty| name_without_domains(ty.clone(), resolver.schema()))
-                            .collect();
-                        check(&names)?;
-                    }
                     written_types
                         .into_iter()
-                        .map(|ty| name_without_domains(ty, resolver.schema()))
+                        .map(|ty| argument_type_text(ty, resolver.schema()))
                         .collect()
                 }
                 _ => Vec::new(),
@@ -1329,7 +1276,7 @@ fn translate_function_call_expr(
             // Use shared function call helper
             let arg_registers: Vec<usize> = (regs..regs + total_count).collect();
             let func_ctx = FuncCtx {
-                arg_count: total_count,
+                arg_count: crate::vdbe::insn::to_u32(total_count),
                 ..func_ctx
             };
             emit_function_call(program, func_ctx, &arg_registers, target_register)?;
@@ -1886,7 +1833,6 @@ fn translate_function_call_expr(
                             "likelihood() function must have exactly 2 arguments",
                         );
                     }
-
                     translate_expr(
                         program,
                         referenced_tables,
@@ -1949,7 +1895,6 @@ fn translate_function_call_expr(
                 | ScalarFunc::GetByte
                 | ScalarFunc::SetByte
                 | ScalarFunc::TestUintEncode
-                | ScalarFunc::TestUintDecode
                 | ScalarFunc::StringReverse
                 | ScalarFunc::Gcd
                 | ScalarFunc::Lcm
@@ -1994,6 +1939,28 @@ fn translate_function_call_expr(
                     )?;
                     Ok(target_register)
                 }
+                ScalarFunc::Record => {
+                    // A record is stored as an array of the values of its
+                    // fields. The names of the fields are in its type.
+                    if args.len() % 2 != 0
+                        || args
+                            .chunks_exact(2)
+                            .any(|field| extract_string_literal(&field[0]).is_err())
+                    {
+                        crate::bail_parse_error!(
+                            "record() takes a name and a value for each field"
+                        );
+                    }
+                    let values: Vec<&Box<ast::Expr>> = args.iter().skip(1).step_by(2).collect();
+                    translate_variadic_insn!(
+                        program,
+                        referenced_tables,
+                        resolver,
+                        values,
+                        target_register,
+                        MakeArray
+                    )
+                }
                 ScalarFunc::StructPack => {
                     translate_variadic_insn!(
                         program,
@@ -2018,7 +1985,8 @@ fn translate_function_call_expr(
                     let Some((tag_index, variant)) = union_td.find_union_variant(&tag_name) else {
                         return Err(crate::LimboError::ParseError(format!(
                             "unknown variant '{}' in union type '{}'",
-                            tag_name, union_td.name
+                            tag_name,
+                            union_td.display_name()
                         )));
                     };
                     // If the variant's type is itself a union, set
@@ -2166,7 +2134,12 @@ fn translate_function_call_star_expr(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
-    let ast::Expr::FunctionCallStar { name, filter_over } = expr else {
+    let ast::Expr::FunctionCallStar {
+        name,
+        filter_over,
+        schema_expr,
+    } = expr
+    else {
         unreachable!("translate_function_call_star_expr expects Expr::FunctionCallStar");
     };
     // Handle func(*) syntax as a function call with 0 arguments
@@ -2251,6 +2224,7 @@ fn translate_function_call_star_expr(
         filter_over: filter_over.clone(),
         order_by: vec![],
         within_group: vec![],
+        schema_expr: *schema_expr,
     };
     translate_expr(
         program,
@@ -2337,23 +2311,11 @@ fn translate_self_table_column_expr(
                     crate::bail_parse_error!("column index out of bounds");
                 }
                 let src_reg = dml_ctx.to_column_reg(*column);
-                let table_column = &table.columns()[*column];
-                if dml_ctx.holds_stored_value(*column) {
-                    emit_column_expression_form(
-                        program,
-                        src_reg,
-                        target_register,
-                        table_column,
-                        table.is_strict,
-                        resolver,
-                    )?;
-                } else {
-                    program.emit_insn(Insn::Copy {
-                        src_reg,
-                        dst_reg: target_register,
-                        extra_amount: 0,
-                    });
-                }
+                program.emit_insn(Insn::Copy {
+                    src_reg,
+                    dst_reg: target_register,
+                    extra_amount: 0,
+                });
                 Ok(target_register)
             }
             None => {
@@ -2597,20 +2559,6 @@ fn translate_column_expr(
                         .is_some())
                 {
                     maybe_apply_affinity(column.ty(), target_register, program);
-                }
-
-                // Decode custom type columns (skipped when building ORDER BY sort keys
-                // for types without a `<` operator, so the sorter sorts on encoded values,
-                // and in statements that read stored values)
-                if program.flags.decodes_custom_type_columns() {
-                    emit_column_expression_form(
-                        program,
-                        target_register,
-                        target_register,
-                        column,
-                        table.is_strict(),
-                        resolver,
-                    )?;
                 }
             }
             Ok(target_register)
@@ -3227,19 +3175,36 @@ fn translate_unary_expr(
 }
 
 #[inline(never)]
-fn translate_variable_expr(
+fn translate_parameter_expr(
     program: &mut ProgramBuilder,
     expr: &ast::Expr,
     target_register: usize,
 ) -> Result<usize> {
-    let ast::Expr::Variable(variable) = expr else {
-        unreachable!("translate_variable_expr expects Expr::Variable");
+    let ast::Expr::Parameter(parameter) = expr else {
+        unreachable!("translate_parameter_expr expects Expr::Parameter");
     };
-    let index = program.register_variable(variable);
-    program.emit_insn(Insn::Variable {
-        index,
-        dest: target_register,
-    });
+    match &parameter.kind {
+        ast::ParameterKind::CallerColumn { .. } => {
+            // The caller gives the value, so the statement does not bind it.
+            let index = usize::try_from(parameter.index.get())
+                .ok()
+                .and_then(std::num::NonZeroUsize::new)
+                .expect("u32 parameter index must fit into usize");
+            program.emit_insn(Insn::Param {
+                index,
+                dest: target_register,
+            });
+        }
+        ast::ParameterKind::Anonymous
+        | ast::ParameterKind::Numbered
+        | ast::ParameterKind::Named(_) => {
+            let index = program.register_parameter(parameter);
+            program.emit_insn(Insn::Variable {
+                index,
+                dest: target_register,
+            });
+        }
+    }
     Ok(target_register)
 }
 

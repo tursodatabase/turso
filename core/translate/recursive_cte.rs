@@ -285,6 +285,7 @@ fn open_recursive_cte_cursors(
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             });
             let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(index.clone()));
             program.emit_insn(Insn::OpenEphemeral {
@@ -329,6 +330,7 @@ fn open_recursive_cte_cursors(
             index_method: None,
             on_conflict: None,
             constraint_name: None,
+            bound: None,
         });
         let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(seen_row_index.clone()));
         program.emit_insn(Insn::OpenEphemeral {

@@ -1,9 +1,9 @@
-use crate::alloc::TursoIteratorExt;
+use crate::alloc::{TursoFromIterator, TursoIteratorExt};
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
-    AccessStatement, AddColumn, AlterColumn, CatalogCmd, CmdContext, DropColumn,
-    DropColumnInTableForeignKey, NewOwner, RenameColumn, RenameTable, RewrittenTrigger,
-    RewrittenView, TempTriggerOfRenamedTable,
+    AccessStatement, AddColumn, AlterColumn, CatalogCmd, CmdContext, Dialect, DropColumn,
+    DropColumnInTableForeignKey, ForeignKeyColumnCountCheck, NewOwner, RenameColumn, RenameTable,
+    RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::RelationKind;
@@ -31,9 +31,9 @@ use crate::{
         collate::key_collation,
         emitter::{emit_check_constraints, gencol::compute_virtual_columns, Resolver},
         expr::{
-            bind_self_reference, bind_stored_self_reference, emit_stored_column,
-            expr_type::column_type, translate_expr_no_constant_opt, walk_expr, walk_expr_mut,
-            NoConstantOptReason, SelfReference, WalkControl,
+            bind_self_reference, emit_stored_column, expr_type::column_type,
+            translate_expr_no_constant_opt, walk_expr, walk_expr_mut, NoConstantOptReason,
+            SelfReference, WalkControl,
         },
         expression_index::single_table_column_usage,
         index::expression_type_ordering,
@@ -155,7 +155,7 @@ fn default_requires_empty_table(expr: &ast::Expr) -> bool {
     }
 }
 
-pub(crate) fn literal_default_value(literal: &ast::Literal) -> Result<Value> {
+pub fn literal_default_value(literal: &ast::Literal) -> Result<Value> {
     match literal {
         ast::Literal::Numeric(val) => parse_numeric_literal(val),
         ast::Literal::String(s) => Ok(Value::from_text(crate::translate::expr::sanitize_string(s))),
@@ -364,21 +364,7 @@ fn emit_column_constraints_validation(
 ) -> Result<()> {
     let database_id = namespace.database_id;
     let has_notnull = column.notnull();
-    let mut check_constraints: Vec<CheckConstraint> = constraints
-        .iter()
-        .filter_map(|c| {
-            if let ast::ColumnConstraint::Check { expr, source } = &c.constraint {
-                Some(CheckConstraint::new(
-                    c.name.as_ref(),
-                    expr,
-                    source.as_deref(),
-                    column.name.as_deref(),
-                ))
-            } else {
-                None
-            }
-        })
-        .collect();
+    let mut check_constraints = column_checks(column, constraints);
     if table.is_strict {
         let (_, domain_checks) = resolver.with_schema(database_id, |schema| {
             schema.column_domain_constraints(column)
@@ -410,6 +396,7 @@ fn emit_column_constraints_validation(
 
     let mut resolved_table = table.clone();
     resolved_table.prepare_generated_columns()?;
+    resolved_table.bind_expressions(namespace, resolver)?;
     let new_column_name = column
         .name
         .as_deref()
@@ -535,6 +522,8 @@ fn emit_column_constraints_validation(
             }],
             vec![],
         );
+        let check_constraints =
+            bind_column_checks(&resolved_table, check_constraints, namespace, resolver)?;
         let mut check_resolver = resolver.fork();
         let skip_row_label = program.allocate_label();
         let check_halt_on_error = program.constraint_halt_on_error(ast::ResolveType::Abort);
@@ -582,15 +571,6 @@ fn emit_column_constraints_validation(
 
     program.preassign_label_to_next_insn(skip_label);
     Ok(())
-}
-
-/// How ADD COLUMN checks a new virtual column of a STRICT table against the
-/// rows already in the table.
-enum VirtualColumnCheck {
-    /// The value must have this kind, as in a STRICT column of a plain type.
-    Kind(crate::types::ValueType),
-    /// The value must store as the column's custom or array type does.
-    Store,
 }
 
 pub fn translate_alter_table(
@@ -759,13 +739,10 @@ pub fn translate_alter_table(
             }
 
             let col_normalized = normalize_ident(column_name);
-            let self_table = Table::BTree(Arc::new(btree.clone()));
-            // Whether `expr`, an expression of the table, reads the dropped column.
-            let reads_dropped_column = |expr: &ast::Expr, kind| -> Result<bool> {
-                let mut expr = expr.clone();
-                bind_stored_self_reference(&mut expr, &self_table, namespace, kind, resolver)?;
-                Ok(single_table_column_usage(&expr)
-                    .is_some_and(|(_, columns)| columns.get(dropped_index)))
+            // Whether `expr`, a bound expression of the table, reads the dropped column.
+            let reads_dropped_column = |expr: &ast::Expr| {
+                single_table_column_usage(expr)
+                    .is_some_and(|(_, columns)| columns.get(dropped_index))
             };
             for index in table_indexes.iter() {
                 // Referenced in regular index
@@ -781,9 +758,9 @@ pub fn translate_alter_table(
                     )));
                 }
                 // Referenced in expression index
-                for idx_col in &index.columns {
-                    if let Some(expr) = &idx_col.expr {
-                        if reads_dropped_column(expr, SelfReference::IndexExpression)? {
+                for pos in 0..index.columns.len() {
+                    if let Some(expr) = index.index_column_expr(pos, btree.columns()) {
+                        if reads_dropped_column(expr) {
                             return Err(LimboError::ParseError(format!(
                                 "error in index {} after drop column: no such column: {column_name}",
                                 index.name.as_str()
@@ -792,8 +769,8 @@ pub fn translate_alter_table(
                     }
                 }
                 // Referenced in partial index
-                if let Some(where_clause) = &index.where_clause {
-                    if reads_dropped_column(where_clause, SelfReference::PartialIndexWhere)? {
+                if let Some(where_clause) = index.bound_where_clause() {
+                    if reads_dropped_column(where_clause) {
                         return Err(LimboError::ParseError(format!(
                             "cannot drop column \"{column_name}\": indexed"
                         )));
@@ -867,9 +844,7 @@ pub fn translate_alter_table(
                     // Constraint on the dropped column: removed below
                     continue;
                 }
-                if !name_means_rowid_after_drop
-                    && reads_dropped_column(&check.expr, SelfReference::Check)?
-                {
+                if !name_means_rowid_after_drop && reads_dropped_column(check.bound_expr()) {
                     return Err(LimboError::ParseError(format!(
                         "error in table {table_name} after drop column: no such column: {column_name}"
                     )));
@@ -1065,24 +1040,11 @@ pub fn translate_alter_table(
             });
             if is_generated {
                 for c in &col_def.constraints {
-                    match &c.constraint {
-                        ast::ColumnConstraint::Generated { expr, .. } => {
-                            // FIXME(pg-catalog): HACK. See refuse_timestamp_timestamptz_comparison_in_schema_expr.
-                            crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
-                                expr,
-                                &btree,
-                                namespace,
-                                SelfReference::GeneratedColumn,
-                                resolver,
-                            )?;
-                        }
-                        ast::ColumnConstraint::Default(_) => {
-                            return Err(LimboError::ParseError(format!(
-                                "generated column \"{}\" cannot have a DEFAULT value",
-                                col_def.col_name
-                            )));
-                        }
-                        _ => {}
+                    if let ast::ColumnConstraint::Default(_) = &c.constraint {
+                        return Err(LimboError::ParseError(format!(
+                            "generated column \"{}\" cannot have a DEFAULT value",
+                            col_def.col_name
+                        )));
                     }
                 }
             }
@@ -1116,7 +1078,7 @@ pub fn translate_alter_table(
                 ));
             }
 
-            check_column_type(&col_def, table_name, btree.is_strict, resolver.schema())?;
+            check_column_type(&col_def, table_name, btree.is_strict, &resolver.catalog)?;
             crate::translate::schema::check_default_type(&column, resolver)?;
             let default_type_mismatch = btree.is_strict && strict_default_type_mismatch(&column)?;
             if btree.is_strict {
@@ -1590,7 +1552,7 @@ pub fn translate_alter_table(
                             &definition,
                             table_name,
                             btree.is_strict,
-                            resolver.schema(),
+                            &resolver.catalog,
                         )?;
                         let replacement_column =
                             btree.column_for_alter(column_index, &definition, resolver.schema())?;
@@ -1714,24 +1676,15 @@ pub fn translate_alter_table(
                 let ty = column_type(column, table.is_strict, resolver.schema());
                 key_collation(column.text_collation(), &ty, resolver.schema())?;
                 table.prepare_generated_columns()?;
-                let self_table = Table::BTree(Arc::new(table.clone()));
-                for constraint in &definition.constraints {
-                    let (expr, kind) = match &constraint.constraint {
-                        ast::ColumnConstraint::Check { expr, .. } => (expr, SelfReference::Check),
-                        ast::ColumnConstraint::Generated { expr, .. } => {
-                            (expr, SelfReference::GeneratedColumn)
-                        }
-                        _ => continue,
-                    };
-                    bind_self_reference(
-                        &mut expr.as_ref().clone(),
-                        &self_table,
-                        TableInternalId::SELF_TABLE,
-                        namespace,
-                        kind,
-                        resolver,
-                    )?;
-                }
+                table.bind_expressions(namespace, resolver)?;
+                // Bind the new CHECK constraints now, so that their errors come
+                // before the key and index errors below.
+                bind_column_checks(
+                    &table,
+                    column_checks(replacement_column, &definition.constraints),
+                    namespace,
+                    resolver,
+                )?;
                 Some(table)
             } else {
                 None
@@ -1759,6 +1712,7 @@ pub fn translate_alter_table(
                     column_index,
                     resolver.schema(),
                     resolver.catalog.symbol_table,
+                    resolver.catalog.dialect.as_ref(),
                 )?;
             }
 
@@ -2050,6 +2004,53 @@ pub fn translate_alter_table(
     Ok(())
 }
 
+/// The CHECK constraints in `constraints`, the definition of `column`.
+fn column_checks(
+    column: &Column,
+    constraints: &[ast::NamedColumnConstraint],
+) -> Vec<CheckConstraint> {
+    constraints
+        .iter()
+        .filter_map(|c| {
+            if let ast::ColumnConstraint::Check { expr, source } = &c.constraint {
+                Some(CheckConstraint::new(
+                    c.name.as_ref(),
+                    expr,
+                    source.as_deref(),
+                    column.name.as_deref(),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Binds `checks`, the CHECK constraints of a column that ALTER TABLE adds or
+/// changes, to `table`. They are not in the schema yet, so this statement
+/// binds them with the binder of a table copy.
+fn bind_column_checks(
+    table: &BTreeTable,
+    checks: Vec<CheckConstraint>,
+    namespace: NamespaceRef,
+    resolver: &Resolver,
+) -> Result<crate::alloc::Vec<CheckConstraint>> {
+    let mut table = table.clone();
+    table.check_constraints.clear();
+    table.check_constraints.try_extend(checks)?;
+    table.bind_expressions(namespace, resolver)?;
+    Ok(table.check_constraints)
+}
+
+/// How ADD COLUMN checks a new virtual column of a STRICT table against the
+/// rows already in the table.
+enum VirtualColumnCheck {
+    /// The value must have this kind, as in a STRICT column of a plain type.
+    Kind(crate::types::ValueType),
+    /// The value must store as the column's custom or array type does.
+    Store,
+}
+
 /// Whether the dialect's cast on assignment changes the DEFAULT of `column`
 /// when a row stores it.
 fn dialect_converts_default(column: &Column, resolver: &Resolver) -> Result<bool> {
@@ -2171,6 +2172,8 @@ fn add_column_foreign_key(
         constraint,
         decl_order,
         supports_namespaces,
+        // ALTER TABLE does not check the referenced table and columns.
+        ForeignKeyColumnCountCheck::WhenParsed,
     )?;
     table.foreign_keys.push(Arc::new(fk));
     Ok(())
@@ -2226,18 +2229,15 @@ fn reject_change_of_indexed_column_order(
     column_index: usize,
     schema: &Schema,
     syms: &SymbolTable,
+    dialect: &dyn Dialect,
 ) -> Result<()> {
     let column_name = original_table.columns()[column_index]
         .name
         .as_deref()
         .expect("ALTER COLUMN target must be named");
     let new_column = &rewritten_table.columns()[column_index];
-    let new_column_name = new_column
-        .name
-        .as_deref()
-        .expect("ALTER COLUMN replacement must be named");
     for index in indexes {
-        for index_column in &index.columns {
+        for (pos, index_column) in index.columns.iter().enumerate() {
             let order_changes = if index_column.pos_in_table == column_index {
                 // After a reopen the index column takes the new column's
                 // order, unless the index names its own COLLATE, which a
@@ -2254,15 +2254,14 @@ fn reject_change_of_indexed_column_order(
                 }
             } else if index_column.pos_in_table == EXPR_INDEX_SENTINEL {
                 // An index expression sorts in the order of its type, which
-                // the column's new type can change, as for `x * 2`.
-                let expr = index_column
-                    .expr
-                    .as_ref()
+                // the column's new type can change, as for `x * 2`. The bound
+                // expression names columns by position, which ALTER COLUMN
+                // does not change.
+                let expr = index
+                    .bound_key_expr(pos)
                     .expect("expression index column must have an expression");
-                let mut renamed = expr.as_ref().clone();
-                rename_identifiers(&mut renamed, column_name, new_column_name);
-                expression_type_ordering(expr, original_table, schema, syms)?
-                    != expression_type_ordering(&renamed, rewritten_table, schema, syms)?
+                expression_type_ordering(expr, original_table, schema, syms, dialect)
+                    != expression_type_ordering(expr, rewritten_table, schema, syms, dialect)
             } else {
                 false
             };
@@ -2306,12 +2305,7 @@ fn indexes_affected_by_column_rewrite(
     Ok(indexes
         .iter()
         .filter(|index| {
-            index_references_rewritten_column(
-                index.as_ref(),
-                original_table,
-                &affected_columns,
-                &affected_names,
-            )
+            index_references_rewritten_column(index.as_ref(), &affected_columns, &affected_names)
         })
         .map(|index| {
             rewrite_index_for_column_rewrite(
@@ -2350,7 +2344,6 @@ fn affected_column_names(
 // `x NUMERIC -> y TEXT`, even though `x` is not part of the stored index key.
 fn index_references_rewritten_column(
     index: &Index,
-    table: &BTreeTable,
     affected_columns: &ColumnMask,
     affected_names: &HashSet<String>,
 ) -> bool {
@@ -2359,7 +2352,7 @@ fn index_references_rewritten_column(
             return true;
         }
         if let Some(expr) = &column.expr {
-            if expr_references_any_affected_column(expr, table, affected_names) {
+            if expr_references_any_affected_column(expr, affected_names) {
                 return true;
             }
         }
@@ -2368,15 +2361,11 @@ fn index_references_rewritten_column(
     index
         .where_clause
         .as_ref()
-        .is_some_and(|expr| expr_references_any_affected_column(expr, table, affected_names))
+        .is_some_and(|expr| expr_references_any_affected_column(expr, affected_names))
 }
 
-fn expr_references_any_affected_column(
-    expr: &ast::Expr,
-    table: &BTreeTable,
-    affected_names: &HashSet<String>,
-) -> bool {
-    collect_column_dependencies_of_expr(expr, table.columns())
+fn expr_references_any_affected_column(expr: &ast::Expr, affected_names: &HashSet<String>) -> bool {
+    collect_column_dependencies_of_expr(expr)
         .iter()
         .any(|name| affected_names.contains(name))
 }
@@ -2628,7 +2617,7 @@ fn emit_rewrite_table_rows(
 }
 
 /// Convert the stored value of the altered column the same way INSERT
-/// converts a new value: decode it with the old custom type (if any), check it
+/// converts a new value: check it
 /// against the new type, encode it with the new custom type (if any), and check
 /// the encoded value against the storage type. `value_source` is the source of
 /// the value before the conversion.
@@ -2647,14 +2636,6 @@ fn emit_strict_column_conversion(
     column_mask.set(column_index)?;
     let rewritten_table = Arc::new(rewritten_table.clone());
 
-    crate::translate::expr::emit_custom_type_decode_columns(
-        program,
-        resolver,
-        original_table.columns(),
-        start_reg,
-        Some(&column_mask),
-        layout,
-    )?;
     // An array converted to a column that is not an array becomes its text,
     // such as `{1,2}`. A column added by ADD COLUMN is not in the original table.
     let original_column = original_table

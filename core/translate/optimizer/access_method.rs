@@ -45,8 +45,8 @@ use super::{
     },
     cost::{
         estimate_btree_depth, estimate_cost_for_scan_or_seek, estimate_ephemeral_index_build_cost,
-        estimate_index_cost, estimate_rows_per_seek, estimate_scan_cost, estimate_sort_cpu_cost,
-        AnalyzeCtx, Cost, IndexInfo,
+        estimate_index_cost, estimate_rows_per_seek, estimate_scan_cost, estimate_seek_cost,
+        estimate_sort_cpu_cost, AnalyzeCtx, Cost, IndexInfo, TableRows,
     },
     join::JoinPlanningContext,
     multi_index::{MultiIndexBranchParams, MultiIndexSearch, MultiIndexTableWork},
@@ -260,7 +260,7 @@ pub(super) fn choose_best_btree_candidate(
     available_indexes: &AvailableIndexes,
     analyze_stats: &AnalyzeStats,
     input_cardinality: f64,
-    base_row_count: RowCountEstimate,
+    table_rows: TableRows,
     params: &CostModelParams,
     resolver: &Resolver,
     best_choice: &mut ChosenBtreeCandidate,
@@ -280,7 +280,7 @@ pub(super) fn choose_best_btree_candidate(
             &[],
             &[],
             input_cardinality,
-            base_row_count,
+            table_rows.rows,
             false,
             params,
             None,
@@ -290,7 +290,7 @@ pub(super) fn choose_best_btree_candidate(
     };
     *best_choice = ChosenBtreeCandidate {
         cost: best_cost,
-        ..ChosenBtreeCandidate::table_scan(base_row_count)
+        ..ChosenBtreeCandidate::table_scan(table_rows.rows)
     };
     // The residual selectivity of the best candidate. Only a tie of costs
     // reads it, so it is computed when a later candidate has the same cost,
@@ -367,7 +367,7 @@ pub(super) fn choose_best_btree_candidate(
                         &rhs_constraints.constraints,
                         order_target,
                         0,
-                        schema,
+                        resolver,
                     )
                 };
                 let forwards = consumption(IterationDirection::Forwards);
@@ -393,7 +393,7 @@ pub(super) fn choose_best_btree_candidate(
 
                 let satisfies_order = all_same_direction || all_opposite_direction;
                 if satisfies_order {
-                    let sort_cost_saved = estimate_sort_cpu_cost(*base_row_count, params);
+                    let sort_cost_saved = table_rows.sort_cpu_cost;
                     (
                         if all_same_direction {
                             IterationDirection::Forwards
@@ -423,35 +423,52 @@ pub(super) fn choose_best_btree_candidate(
         // values pass the index's WHERE clause. Discount the row count estimate
         // accordingly so the cost model recognizes the partial index as cheaper
         // than a full table scan.
-        let candidate_base_row_count = match candidate
+        let (candidate_base_row_count, tree_depth) = match candidate
             .index
             .as_ref()
-            .and_then(|idx| idx.where_clause.as_ref())
+            .filter(|index| index.where_clause.is_some())
         {
-            Some(where_expr) => {
+            Some(index) => {
                 let selectivity = super::constraints::estimate_partial_index_where_selectivity(
-                    where_expr.as_ref(),
+                    index,
                     rhs_table,
                     schema,
                     available_indexes,
                     params,
-                    resolver,
                 )
                 .clamp(1e-6, 1.0);
-                RowCountEstimate::AnalyzeStats((*base_row_count * selectivity).max(1.0))
+                let rows =
+                    RowCountEstimate::AnalyzeStats((*table_rows.rows * selectivity).max(1.0));
+                (
+                    rows,
+                    estimate_btree_depth(*rows, params.rows_per_table_page),
+                )
             }
-            None => base_row_count,
+            None => (table_rows.rows, table_rows.btree_depth),
         };
-        let cost = estimate_cost_for_scan_or_seek(
-            index_info,
-            &rhs_constraints.constraints,
-            &usable_constraint_refs,
-            input_cardinality,
-            candidate_base_row_count,
-            is_index_ordered,
-            params,
-            Some(&analyze_ctx),
-        );
+        let cost = match index_info {
+            Some(index_info) => estimate_seek_cost(
+                index_info,
+                &rhs_constraints.constraints,
+                &usable_constraint_refs,
+                input_cardinality,
+                candidate_base_row_count,
+                tree_depth,
+                is_index_ordered,
+                params,
+                Some(&analyze_ctx),
+            ),
+            None => estimate_cost_for_scan_or_seek(
+                None,
+                &rhs_constraints.constraints,
+                &usable_constraint_refs,
+                input_cardinality,
+                candidate_base_row_count,
+                is_index_ordered,
+                params,
+                Some(&analyze_ctx),
+            ),
+        };
 
         // Only apply the order bonus when this candidate satisfies order but
         // the current best does not. When both satisfy order, switching saves
@@ -592,9 +609,8 @@ fn consume_partial_index_predicate_terms(
     index: &Index,
     rhs_table: &JoinedTable,
     where_clause: &[WhereTerm],
-    resolver: &Resolver,
 ) -> Result<()> {
-    let predicate_terms = partial_index_predicate_terms(index, rhs_table, where_clause, resolver)
+    let predicate_terms = partial_index_predicate_terms(index, rhs_table, where_clause)
         .expect("selected partial index predicate must be implied by query");
     for term_idx in predicate_terms {
         consumed.set(term_idx)?;
@@ -620,7 +636,7 @@ pub(super) fn choose_best_in_seek_candidate(
     where_clause: &[WhereTerm],
     table_references: &TableReferences,
     input_cardinality: f64,
-    base_row_count: RowCountEstimate,
+    table_rows: TableRows,
     params: &CostModelParams,
     best_cost: Cost,
     read_mode: BranchReadMode,
@@ -634,8 +650,8 @@ pub(super) fn choose_best_in_seek_candidate(
         return Ok(None);
     }
 
-    let base = *base_row_count;
-    let tree_depth = estimate_btree_depth(base, params.rows_per_table_page);
+    let base = *table_rows.rows;
+    let tree_depth = table_rows.btree_depth;
     let mut best_in_seek = None;
     let mut best_in_seek_cost = best_cost;
     let may_null_extend = table_references.outer_join_may_null_extend(rhs_table.internal_id);
@@ -778,7 +794,7 @@ fn consider_in_seek_access_method(
     where_clause: &[WhereTerm],
     table_references: &TableReferences,
     input_cardinality: f64,
-    base_row_count: RowCountEstimate,
+    table_rows: TableRows,
     params: &CostModelParams,
     best_cost: Cost,
 ) -> Result<Option<AccessMethod>> {
@@ -789,7 +805,7 @@ fn consider_in_seek_access_method(
         where_clause,
         table_references,
         input_cardinality,
-        base_row_count,
+        table_rows,
         params,
         best_cost,
         BranchReadMode::FullRow,
@@ -872,10 +888,11 @@ pub fn find_best_access_method_for_join_order<'a>(
     schema: &Schema,
     analyze_stats: &AnalyzeStats,
     input_cardinality: f64,
-    base_row_count: RowCountEstimate,
+    table_rows: TableRows,
     params: &CostModelParams,
     multi_index_work: Option<&MultiIndexTableWork<'a>>,
 ) -> Result<Option<AccessMethod>> {
+    let base_row_count = table_rows.rows;
     match &rhs_table.table {
         Table::BTree(_) => find_best_access_method_for_btree(
             rhs_table,
@@ -892,7 +909,7 @@ pub fn find_best_access_method_for_join_order<'a>(
             schema,
             analyze_stats,
             input_cardinality,
-            base_row_count,
+            table_rows,
             params,
             planning_context.resolver,
             multi_index_work,
@@ -915,7 +932,6 @@ pub fn find_best_access_method_for_join_order<'a>(
             join_order,
             planning_context,
             ready_where,
-            schema,
             input_cardinality,
             base_row_count,
             params,
@@ -955,11 +971,12 @@ fn find_best_access_method_for_btree<'a>(
     schema: &Schema,
     analyze_stats: &AnalyzeStats,
     input_cardinality: f64,
-    base_row_count: RowCountEstimate,
+    table_rows: TableRows,
     params: &CostModelParams,
     resolver: &Resolver,
     multi_index_work: Option<&MultiIndexTableWork<'a>>,
 ) -> Result<Option<AccessMethod>> {
+    let base_row_count = table_rows.rows;
     let rhs_table_idx = join_order.last().unwrap().original_idx;
     let mut best = ChosenBtreeCandidate::table_scan(base_row_count);
     if !choose_best_btree_candidate(
@@ -972,7 +989,7 @@ fn find_best_access_method_for_btree<'a>(
         available_indexes,
         analyze_stats,
         input_cardinality,
-        base_row_count,
+        table_rows,
         params,
         resolver,
         &mut best,
@@ -1025,7 +1042,6 @@ fn find_best_access_method_for_btree<'a>(
             index,
             rhs_table,
             where_clause,
-            resolver,
         )?;
     }
     let mut best_access_method = AccessMethod {
@@ -1153,7 +1169,7 @@ fn find_best_access_method_for_btree<'a>(
             where_clause,
             table_references,
             input_cardinality,
-            base_row_count,
+            table_rows,
             params,
             best_cost_with_filters,
         )? {
@@ -1165,7 +1181,6 @@ fn find_best_access_method_for_btree<'a>(
                         index,
                         rhs_table,
                         where_clause,
-                        resolver,
                     )?;
                 }
             }
@@ -1199,7 +1214,7 @@ fn find_best_access_method_for_btree<'a>(
             params,
             resolver,
             input_cardinality,
-            base_row_count,
+            table_rows,
             work: multi_index_work,
         };
         if let Some(multi_idx_method) =
@@ -1901,7 +1916,7 @@ fn intrinsic_subquery_scan_direction(
     subquery: &FromClauseSubquery,
     maybe_order_target: Option<&OrderTarget>,
     table_materialization_required: bool,
-    schema: &Schema,
+    resolver: &Resolver,
 ) -> Option<IterationDirection> {
     let order_target = maybe_order_target?;
     let cols = &order_target.columns;
@@ -1911,7 +1926,7 @@ fn intrinsic_subquery_scan_direction(
         subquery,
         IterationDirection::Forwards,
         cols,
-        schema,
+        resolver,
     ) == cols.len();
     if matches_forwards {
         return Some(IterationDirection::Forwards);
@@ -1923,7 +1938,7 @@ fn intrinsic_subquery_scan_direction(
             subquery,
             IterationDirection::Backwards,
             cols,
-            schema,
+            resolver,
         ) == cols.len();
     matches_backwards.then_some(IterationDirection::Backwards)
 }
@@ -1942,7 +1957,6 @@ fn find_best_access_method_for_subquery(
     join_order: &[JoinOrderMember],
     planning_context: JoinPlanningContext<'_>,
     ready_where: &[(usize, usize)],
-    schema: &Schema,
     input_cardinality: f64,
     base_row_count: RowCountEstimate,
     params: &CostModelParams,
@@ -2063,7 +2077,7 @@ fn find_best_access_method_for_subquery(
             subquery,
             maybe_order_target,
             table_materialization_required,
-            schema,
+            planning_context.resolver,
         ) {
             return Ok(Some(AccessMethod {
                 cost: scan_cost,
@@ -2156,7 +2170,7 @@ fn find_best_access_method_for_subquery(
             &usable_constraint_refs,
             &rhs_constraints.constraints,
             maybe_order_target,
-            schema,
+            planning_context.resolver,
             base_row_count,
             params,
         );
@@ -2325,6 +2339,7 @@ fn materialized_subquery_ephemeral_index(
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        bound: None,
     }))
 }
 
@@ -2340,7 +2355,7 @@ fn materialized_subquery_order_properties(
     constraint_refs: &[RangeConstraintRef],
     constraints: &[Constraint],
     maybe_order_target: Option<&OrderTarget>,
-    schema: &Schema,
+    resolver: &Resolver,
     base_row_count: RowCountEstimate,
     params: &CostModelParams,
 ) -> (IterationDirection, bool, Cost) {
@@ -2358,7 +2373,7 @@ fn materialized_subquery_order_properties(
         constraints,
         order_target,
         0,
-        schema,
+        resolver,
     )
     .consumed
         == order_target.columns.len();
@@ -2370,7 +2385,7 @@ fn materialized_subquery_order_properties(
         constraints,
         order_target,
         0,
-        schema,
+        resolver,
     )
     .consumed
         == order_target.columns.len();

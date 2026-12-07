@@ -16,9 +16,10 @@ pub(crate) fn object_name(
     unqualified_name(&names, allowed_schema)
         .cloned()
         .ok_or_else(|| match names.as_slice() {
-            [schema, _] => ParseError::SchemaQualifiedName {
+            [schema, name] => ParseError::SchemaQualifiedName {
                 kind: kind.to_string(),
                 schema: schema.clone(),
+                name: name.clone(),
             },
             _ => ParseError::not_supported(format!("a schema-qualified {kind} name")),
         })
@@ -53,6 +54,17 @@ pub(crate) fn unqualified_name(
     }
 }
 
+/// What the name of an object of a namespace starts with in stored text.
+const MANGLED_NAME_PREFIX: &str = "__turso_ns";
+
+pub(crate) fn is_mangled_name(name: &str) -> bool {
+    name.starts_with(MANGLED_NAME_PREFIX)
+}
+
+pub(crate) fn strip_mangled_prefix(name: &str) -> Option<&str> {
+    name.strip_prefix(MANGLED_NAME_PREFIX)
+}
+
 pub(crate) fn is_pg_catalog(schema: &str) -> bool {
     schema == "pg_catalog"
 }
@@ -67,7 +79,7 @@ pub(crate) fn is_default_schema(schema: &str) -> bool {
 /// The schema that a qualifier written in a statement names. PostgreSQL has
 /// no schema called main or temp: those name databases of the engine, and
 /// an object stored under them would be in no schema the catalogs show.
-pub(crate) fn schema_qualifier(schema: &str) -> Result<&str, ParseError> {
+pub fn schema_qualifier(schema: &str) -> Result<&str, ParseError> {
     if schema.eq_ignore_ascii_case("main") || schema.eq_ignore_ascii_case("temp") {
         return Err(ParseError::sqlstate(
             SQLSTATE_INVALID_SCHEMA_NAME,

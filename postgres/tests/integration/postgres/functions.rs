@@ -570,7 +570,10 @@ fn test_pg_derived_result_column_names(db: TempDatabase) {
         ("SELECT CASE WHEN true THEN 1 ELSE 1::int END", "case"),
         ("SELECT CASE WHEN true THEN 1 END::text", "text"),
         ("SELECT CASE WHEN true THEN 1 ELSE 1::int END::text", "text"),
-        ("SELECT CASE WHEN true THEN 1 ELSE now() END::text", "now"),
+        (
+            "SELECT CASE WHEN true THEN now() ELSE now() END::text",
+            "now",
+        ),
         (
             "SELECT CASE WHEN true THEN 1 ELSE CASE WHEN true THEN 1 ELSE abs(1) END END",
             "abs",
@@ -667,7 +670,7 @@ fn test_pg_native_function_signatures_and_catalogs(db: TempDatabase) {
     );
     let rows = conn
         .prepare(
-            "SELECT proname, pronargs, provolatile FROM pg_proc WHERE proname IN \
+            "SELECT proname, pronargs, provolatile::text FROM pg_proc WHERE proname IN \
          ('format_type', 'pg_get_constraintdef', 'quote_ident', 'now') ORDER BY proname, pronargs",
         )
         .unwrap()

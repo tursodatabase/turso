@@ -87,12 +87,12 @@ fn expression_type(ty: &ExprType, schema: &Schema) -> Option<ColumnTypeInfo> {
         _ => None,
     };
     if let Some(type_def) = custom_type {
-        let (base_type, kind) = custom_type_info(&type_def.name, true, schema);
+        let (base_type, kind) = custom_type_info(type_def.stored_name(), true, schema);
         return Some(ColumnTypeInfo {
-            declared_name: type_def.name.clone(),
+            declared_name: type_def.stored_name().to_string(),
             array_dimensions,
             base_type,
-            output: schema.type_output(&type_def.name, true),
+            output: schema.type_output(type_def.stored_name(), true),
             kind,
         });
     }
@@ -104,6 +104,7 @@ fn expression_type(ty: &ExprType, schema: &Schema) -> Option<ColumnTypeInfo> {
         | ExprType::Unknown
         | ExprType::NotKnownYet
         | ExprType::RowValue
+        | ExprType::Record { .. }
         | ExprType::Array { .. } => return None,
     };
     Some(ColumnTypeInfo {

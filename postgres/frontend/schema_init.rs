@@ -7,7 +7,7 @@ use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::Result;
 
-use crate::{auth_members, catalog_table, classes, roles};
+use crate::{auth_members, catalog_table, classes, oids, roles};
 
 /// The statements that create `table`. They run when the database has no
 /// such table.
@@ -18,7 +18,8 @@ pub(crate) struct TableInit {
 
 /// Every table of the frontend, in the order in which they are created.
 /// The stored tables of the catalog tables come after them.
-static TABLE_INITS: [TableInit; 3] = [
+static TABLE_INITS: [TableInit; 4] = [
+    oids::TABLE_INIT,
     classes::TABLE_INIT,
     roles::TABLE_INIT,
     auth_members::TABLE_INIT,

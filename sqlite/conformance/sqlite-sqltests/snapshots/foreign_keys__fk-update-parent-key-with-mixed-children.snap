@@ -111,7 +111,7 @@ addr  opcode               p1  p2  p3  p4                 p5  comment
    1      OpenEphemeral     0   1   0                      0  cursor=0 is_table=true
    2      OpenRead          1   5   0  k(2,B,B)            0  table=child_cascade, root=5, iDb=0
    3      Rewind            1  11   0                      0  Rewind table child_cascade
-   4      Variable          1   3   0                      0  r[3]=parameter(1)
+   4      Param             1   3   0                      0  r[3]=caller_parameter(1)
    5      Column            1   1   4                      0  r[4]=child_cascade.pk
    6      Ne                3   4  10  Binary              0  if r[3]!=r[4] goto 10
    7      RowId             1   1   0                      0  r[1]=child_cascade.rowid
@@ -123,7 +123,7 @@ addr  opcode               p1  p2  p3  p4                 p5  comment
   13    RowId               0   6   0                      0  r[6]=ephemeral(ephemeral_scratch).rowid
   14    NotExists           1  43   6                      0
   15    Null                0   7   0                      0  r[7]=NULL
-  16    Variable            2   8   0                      0  r[8]=parameter(2)
+  16    Param               2   8   0                      0  r[8]=caller_parameter(2)
   17    Affinity            7   2   0                      0  r[7..9] = D, D
   18    RowId               1   9   0                      0  r[9]=child_cascade.rowid
   19    FkIfZero           30   0   0                      0

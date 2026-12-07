@@ -1,6 +1,7 @@
 //! The decisions of a dialect to accept or refuse a statement.
 
 use super::{CastSource, TypeRef};
+use crate::schema::{ForeignKeyTargetProblem, TypeDef};
 use crate::Result;
 
 /// Decisions of a dialect to accept or refuse a statement that the engine
@@ -23,6 +24,22 @@ pub trait DialectChecks {
     /// the PostgreSQL frontend would have relations missing from its
     /// relation catalog.
     fn check_capture_data_changes(&self) -> Result<()>;
+
+    /// Refuses the registered type `type_def`, with `array_dimensions` array
+    /// dimensions, as the declared type of the column `column` of a table. It
+    /// runs after the statement is known to create the column.
+    ///
+    /// PostgreSQL refuses a pseudo-type such as void or anyelement, which
+    /// types an expression and never a column. SQLite registers no such type.
+    fn check_column_type(
+        &self,
+        column: &str,
+        type_def: &TypeDef,
+        array_dimensions: u32,
+    ) -> Result<()>;
+
+    /// Refuses the registered type `type_def` as the base type of a domain.
+    fn check_domain_base_type(&self, type_def: &TypeDef) -> Result<()>;
 
     /// Checks the type of a result column of CREATE TABLE AS or SELECT INTO
     /// before the table is created. `type_name` is the custom type of the
@@ -52,5 +69,19 @@ pub trait DialectChecks {
         column_name: &str,
         source: &dyn Fn() -> CastSource,
         column_type: &TypeRef,
+    ) -> Result<()>;
+
+    /// Refuses a foreign key of a new table whose target cannot be its
+    /// parent key. `problem` finds what is wrong with the table or columns
+    /// that the foreign key references, or None when nothing is. It looks
+    /// the target up in the schema, so a dialect that accepts every target
+    /// does not call it.
+    ///
+    /// PostgreSQL refuses such a foreign key. SQLite accepts it and reports
+    /// "foreign key mismatch" when a statement that writes the table runs
+    /// with foreign keys on.
+    fn check_foreign_key_target<'a>(
+        &self,
+        problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
     ) -> Result<()>;
 }

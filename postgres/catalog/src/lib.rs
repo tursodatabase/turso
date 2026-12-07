@@ -28,16 +28,17 @@
 //! types and the value of each type.
 //!
 //! The tables are generated from `upstream/postgres.bki`, which
-//! PostgreSQL's own build script produced, so the rows and their oids are
-//! PostgreSQL's. `upstream/README.md` says where the file comes from and
-//! how to update it. A test fails when `src/generated.rs` is not what the
-//! generator writes from that file.
+//! PostgreSQL's own build script produced, and from `upstream/initdb.bki`,
+//! which has the rows of a cluster that PostgreSQL's `initdb` made, so the
+//! rows and their oids are PostgreSQL's. `upstream/README.md` says where
+//! the files come from and how to update them. A test fails when
+//! `src/generated.rs` is not what the generator writes from those files.
 //!
 //! These rows say what PostgreSQL has, not what Turso implements: `pg_proc`
 //! lists every built-in function of PostgreSQL.
 //!
-//! `PG_CLASS`, `PG_ATTRIBUTE` and `PG_DATABASE` are empty although
-//! PostgreSQL has rows in them. The documentation of each says why.
+//! `PG_STATISTIC` and `PG_REWRITE` are empty although PostgreSQL has rows
+//! in them. The documentation of each says why.
 
 /// The identifier of a row of a system catalog.
 pub type Oid = u32;
@@ -47,21 +48,28 @@ pub type Oid = u32;
 mod generated;
 mod builtin_catalog;
 mod builtin_rows;
+#[cfg(test)]
+mod cell;
 mod float_out;
 mod text_out;
 
-pub use builtin_catalog::{BuiltinCatalog, BuiltinRows, CatalogTable};
+pub use builtin_catalog::{BuiltinCatalog, BuiltinRows, CatalogTable, RowSink};
 pub use float_out::{float4_text, float8_text, float_numeric_text};
 pub use generated::*;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cell::Cell;
 
     #[test]
     fn the_generated_file_is_what_the_generator_writes() {
-        let expected =
-            turso_pg_catalog_gen::generate(include_str!("../upstream/postgres.bki")).unwrap();
+        let expected = turso_pg_catalog_gen::generate(
+            include_str!("../upstream/postgres.bki"),
+            include_str!("../upstream/system_functions.sql"),
+            include_str!("../upstream/initdb.bki"),
+        )
+        .unwrap();
         assert!(
             expected == include_str!("generated.rs"),
             "src/generated.rs is out of date: run `cargo run -p turso_pg_catalog_gen`"
@@ -138,20 +146,18 @@ mod tests {
     }
 
     /// The value of `value` in the form of the generator.
-    fn sql_value(value: &turso_core::Value) -> turso_pg_catalog_gen::SqlValue {
-        use turso_core::{Numeric, Value};
+    fn sql_value(value: &Cell) -> turso_pg_catalog_gen::SqlValue {
         use turso_pg_catalog_gen::SqlValue;
         match value {
-            Value::Null => SqlValue::Null,
-            Value::Numeric(Numeric::Integer(integer)) => SqlValue::Integer(*integer),
-            Value::Numeric(Numeric::Float(real)) => SqlValue::Real(f64::from(*real)),
-            Value::Text(text) => SqlValue::Text(text.as_str().to_string()),
-            Value::Blob(_) => panic!("a built-in row writes no blob"),
+            Cell::Null => SqlValue::Null,
+            Cell::Integer(integer) => SqlValue::Integer(*integer),
+            Cell::Real(real) => SqlValue::Real(*real),
+            Cell::Text(text) => SqlValue::Text(text.clone()),
         }
     }
 
     /// The built-in rows of `table`, as they write themselves.
-    fn catalog_rows(table: &BuiltinCatalog) -> Vec<Vec<turso_core::Value>> {
+    fn catalog_rows(table: &BuiltinCatalog) -> Vec<Vec<Cell>> {
         (0..table.rows.len())
             .map(|index| {
                 let mut row = Vec::new();
@@ -197,8 +203,12 @@ mod tests {
     /// from, for every row of every catalog.
     #[test]
     fn each_catalog_writes_the_values_of_the_generator() {
-        let expected =
-            turso_pg_catalog_gen::builtin_values(include_str!("../upstream/postgres.bki")).unwrap();
+        let expected = turso_pg_catalog_gen::builtin_values(
+            include_str!("../upstream/postgres.bki"),
+            include_str!("../upstream/system_functions.sql"),
+            include_str!("../upstream/initdb.bki"),
+        )
+        .unwrap();
         assert_eq!(expected.len(), BUILTIN_CATALOGS.len());
         for ((name, expected_rows), table) in expected.iter().zip(&BUILTIN_CATALOGS) {
             assert_eq!(name, table.name);
@@ -295,7 +305,6 @@ mod tests {
 
     #[test]
     fn known_builtin_rows_have_their_values() {
-        use turso_core::Value;
         let table = |name: &str| BUILTIN_CATALOGS.iter().find(|t| t.name == name).unwrap();
         let row = |name: &str, rowid: i64| {
             let table = table(name);
@@ -303,8 +312,8 @@ mod tests {
             table.rows.row(table.rows.find(rowid).unwrap(), &mut row);
             row
         };
-        let text = |text: &str| Value::from_text(text.to_string());
-        let int = Value::from_i64;
+        let text = |text: &str| Cell::text(text);
+        let int = Cell::Integer;
 
         let bool_type = row("pg_type", 16);
         assert_eq!(bool_type[1], text("bool"));
@@ -318,7 +327,7 @@ mod tests {
         assert_eq!(bool_type[column("pg_type", "typbyval")], int(1));
         assert_eq!(bool_type[column("pg_type", "typcategory")], text("B"));
         assert_eq!(bool_type[column("pg_type", "typinput")], int(1242));
-        assert_eq!(bool_type[column("pg_type", "typacl")], Value::Null);
+        assert_eq!(bool_type[column("pg_type", "typacl")], Cell::Null);
 
         assert_eq!(
             row("pg_cast", 10000),
@@ -337,7 +346,7 @@ mod tests {
         );
         assert_eq!(
             regexp_replace[column("pg_proc", "procost")],
-            Value::from_f64(1.0)
+            Cell::Real(1.0)
         );
         // A function without arguments has an empty oidvector.
         let now = row("pg_proc", 1299);
@@ -349,6 +358,15 @@ mod tests {
         assert_eq!(int4_eq[column("pg_operator", "oprname")], text("="));
         assert_eq!(int4_eq[column("pg_operator", "oprleft")], int(23));
         assert_eq!(int4_eq[column("pg_operator", "oprcode")], int(65));
+    }
+
+    #[test]
+    fn a_function_with_defaults_has_them() {
+        let make_interval = PgProc::by_oid(3464).unwrap();
+        assert_eq!(make_interval.proname, "make_interval");
+        assert_eq!(make_interval.pronargdefaults, 7);
+        assert_eq!(make_interval.proargdefaults, Some("0, 0, 0, 0, 0, 0, 0.0"));
+        assert_eq!(PgProc::by_oid(1299).unwrap().proargdefaults, None);
     }
 
     #[test]
@@ -386,10 +404,27 @@ mod tests {
 
     #[test]
     fn a_catalog_whose_rows_are_left_out_is_empty() {
-        assert!(PG_CLASS.is_empty());
-        assert!(PG_ATTRIBUTE.is_empty());
-        assert!(PG_DATABASE.is_empty());
-        assert_eq!(PgClass::by_oid(1259), None);
+        assert!(PG_STATISTIC.is_empty());
+        assert!(PG_REWRITE.is_empty());
+    }
+
+    #[test]
+    fn the_rows_are_those_of_a_database_that_initdb_made() {
+        // The bootstrap has rows for only four catalogs in pg_class.
+        // `initdb` makes the rows of the other catalogs, of their indexes
+        // and of the system views.
+        assert_eq!(PgClass::by_oid(1259).unwrap().relname, "pg_class");
+        assert_eq!(PgClass::by_oid(2615).unwrap().relname, "pg_namespace");
+        assert!(PG_ATTRIBUTE
+            .iter()
+            .any(|column| column.attrelid == 2615 && column.attname == "nspname"));
+        // `initdb` grants the privileges on public and creates
+        // information_schema after the bootstrap.
+        assert!(PgNamespace::by_oid(2200).unwrap().nspacl.is_some());
+        assert!(PG_NAMESPACE
+            .iter()
+            .any(|schema| schema.nspname == "information_schema"));
+        assert_eq!(PG_DATABASE.len(), 3);
     }
 
     #[test]

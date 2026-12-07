@@ -1,15 +1,16 @@
 use super::*;
 use crate::alloc::TursoIteratorExt;
+use crate::function::Deterministic;
 use crate::namespace::NamespaceRef;
 use crate::schema::{
     SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME, TEMP_SCHEMA_TABLE_NAME_ALT,
 };
 use crate::translate::catalog::CatalogContext;
-use crate::translate::expand::{expand_star, CteScope};
+use crate::translate::expand::{append_table_star, expand_star, CteScope};
 use crate::translate::plan::{
-    is_schema_table, merge_columns, resolve_unqualified_column_except, unqualified_column_sources,
-    ColumnLookup, ColumnUsedMask, NonFromClauseSubquery, OuterQueryReference, ResolvedColumn,
-    SubqueryOrigin,
+    alias_or_stored_name, is_schema_table, merge_columns, resolve_unqualified_column_except,
+    unqualified_column_sources, ColumnLookup, ColumnUsedMask, NonFromClauseSubquery,
+    OuterQueryReference, ResolvedColumn, SubqueryOrigin,
 };
 use crate::translate::planner::{add_aggregate, link_window_function};
 use crate::translate::select::aggregate_call_name;
@@ -160,6 +161,16 @@ impl QueryBindContext {
     }
 }
 
+/// How SQLite's sqlite3NotPureFunc names `kind`, the place of a call that
+/// reads the clock or the local time zone.
+pub(crate) fn pure_call_place(kind: ast::SchemaExprKind) -> &'static str {
+    match kind {
+        ast::SchemaExprKind::Check => "a CHECK constraint",
+        ast::SchemaExprKind::GeneratedColumn => "a generated column",
+        ast::SchemaExprKind::IndexExpression | ast::SchemaExprKind::PartialIndexWhere => "an index",
+    }
+}
+
 /// The kind of schema expression that [bind_self_reference] binds. It is the
 /// `type` of SQLite's sqlite3ResolveSelfReference, and decides what the
 /// expression cannot have (resolve.c notValidImpl).
@@ -175,6 +186,18 @@ pub(crate) enum SelfReference {
 }
 
 impl SelfReference {
+    /// The kind that a function call in the expression records. A row
+    /// security policy has none: PostgreSQL decides what a policy can call.
+    fn schema_expr_kind(self) -> Option<ast::SchemaExprKind> {
+        match self {
+            Self::Check => Some(ast::SchemaExprKind::Check),
+            Self::PartialIndexWhere => Some(ast::SchemaExprKind::PartialIndexWhere),
+            Self::IndexExpression => Some(ast::SchemaExprKind::IndexExpression),
+            Self::GeneratedColumn => Some(ast::SchemaExprKind::GeneratedColumn),
+            Self::RowSecurityPolicy => None,
+        }
+    }
+
     /// Whether the expression can name the rowid. As in SQLite's lookupName,
     /// an index expression and a generated column cannot.
     fn names_rowid(self) -> bool {
@@ -270,6 +293,27 @@ impl<'a> BindScope<'a> {
 }
 
 impl BindScope<'_> {
+    /// The scope of the clause without its clause-specific fields: what a
+    /// name in any clause of a query here can find besides the tables of the
+    /// query. These are the CTEs of the WITH clauses around it. A statement
+    /// entry point takes such a scope, and a scope that starts again in the
+    /// middle of a statement starts from it.
+    pub(crate) fn root(&self) -> BindScope<'_> {
+        BindScope {
+            ctes: self.ctes,
+            ..BindScope::default()
+        }
+    }
+
+    /// The scope that a query in this clause starts from: its parent is this
+    /// clause.
+    pub(crate) fn nested(&self) -> BindScope<'_> {
+        BindScope {
+            parent: Some(self),
+            ..self.root()
+        }
+    }
+
     /// A copy of this scope that differs only in its clause, which is
     /// `clause`.
     pub(crate) fn in_clause(self, clause: SubqueryOrigin) -> Self {
@@ -492,6 +536,23 @@ pub(crate) fn bind_stored_self_reference(
     )
 }
 
+/// A copy of `expr`, a schema expression that is bound to
+/// [TableInternalId::SELF_TABLE], with its columns bound to `internal_id`: the
+/// table of the statement that evaluates the expression.
+pub(crate) fn bound_to_table(expr: &ast::Expr, internal_id: TableInternalId) -> ast::Expr {
+    let mut expr = expr.clone();
+    walk_expr_mut(&mut expr, &mut |e: &mut Expr| -> Result<WalkControl> {
+        if let Expr::Column { table, .. } | Expr::RowId { table, .. } = e {
+            if table.is_self_table() {
+                *table = internal_id;
+            }
+        }
+        Ok(WalkControl::Continue)
+    })
+    .expect("the closure does not fail");
+    expr
+}
+
 fn bind_self_reference_of(
     expr: &mut ast::Expr,
     table: &Table,
@@ -549,12 +610,18 @@ fn bind_self_reference_of(
         Ok(WalkControl::Continue)
     })?;
     bind_names(expr, Some(&mut tables), &scope, resolver, None)?;
-    match place {
-        Some(place) if qualified => {
-            crate::bail_parse_error!("the \".\" operator prohibited in {place}")
-        }
-        _ => Ok(()),
+    if let Some(place) = place.filter(|_| qualified) {
+        crate::bail_parse_error!("the \".\" operator prohibited in {place}")
     }
+    // PostgreSQL checks each generated column after it binds the names of
+    // that column. It checks the expressions of an index only after it binds
+    // the names of all of them, so CREATE INDEX does that check.
+    if let (SelfReference::GeneratedColumn, Some(table)) = (kind, table.btree()) {
+        crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
+            expr, &table, kind, resolver,
+        )?;
+    }
+    Ok(())
 }
 
 #[turso_macros::trace_stack]
@@ -678,18 +745,27 @@ fn bind_call(
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    // A call in the stored schema is checked by check_schema_expr_node only,
-    // as SQLite checks it while init.busy is set.
-    let mut error = if scope.stored_schema {
-        None
-    } else {
-        function_call_error(expr, resolver)
-    };
+    // The arguments are not bound yet, so a table name is still an Id.
+    bind_row_arguments(expr, binding.tables.as_deref_mut(), scope, resolver)?;
+    let mut error = function_call_error(expr, scope.stored_schema, resolver);
     if let (None, Some(kind)) = (&error, scope.self_reference) {
         error = check_schema_expr_node(expr, kind, scope.stored_schema, resolver).err();
     }
     if error.is_none() {
         error = expand_star_arguments(expr, &mut binding.tables, resolver).err();
+    }
+    // SQLite's resolveExprStep records the kind in op2 of a TK_FUNCTION node
+    // (NC_SelfRef). Translation reads it, so each emitter of a schema
+    // expression does not have to say the kind again.
+    if let Some(kind) = scope
+        .self_reference
+        .and_then(SelfReference::schema_expr_kind)
+    {
+        if let Expr::FunctionCall { schema_expr, .. } | Expr::FunctionCallStar { schema_expr, .. } =
+            expr
+        {
+            *schema_expr = ast::SchemaExprCall(Some(kind));
+        }
     }
     let window = error.is_none() && is_window_function_call(expr, resolver);
     let aggregate = match error {
@@ -1467,7 +1543,12 @@ fn expand_star_arguments(
     referenced_tables: &mut Option<&mut TableReferences>,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    let Expr::FunctionCallStar { name, filter_over } = expr else {
+    let Expr::FunctionCallStar {
+        name,
+        filter_over,
+        schema_expr,
+    } = expr
+    else {
         return Ok(());
     };
     // For functions that need star expansion (json_object, jsonb_object),
@@ -1506,6 +1587,7 @@ fn expand_star_arguments(
                         filter_over: filter_over.clone(),
                         order_by: vec![],
                         within_group: vec![],
+                        schema_expr: *schema_expr,
                     };
                 }
             }
@@ -1520,7 +1602,14 @@ fn expand_star_arguments(
 /// between 0.0 and 1.0. SQLite reports these when it resolves
 /// names (resolve.c:1109, resolveExprStep for TK_FUNCTION), so also in an
 /// expression that is never evaluated, such as a result column of EXISTS.
-fn function_call_error(expr: &Expr, resolver: &Resolver<'_>) -> Option<LimboError> {
+/// In the stored schema (`stored_schema`), a function that does not exist
+/// is not an error, as in SQLite while init.busy is set, but FILTER, OVER and
+/// ORDER BY on it are.
+fn function_call_error(
+    expr: &Expr,
+    stored_schema: bool,
+    resolver: &Resolver<'_>,
+) -> Option<LimboError> {
     let (name, args, filter_over, has_order_by, within_group) = match expr {
         Expr::FunctionCall {
             name,
@@ -1529,6 +1618,7 @@ fn function_call_error(expr: &Expr, resolver: &Resolver<'_>) -> Option<LimboErro
             order_by,
             within_group,
             distinctness: _distinctness,
+            schema_expr: _schema_expr,
         } => (
             name,
             args.as_slice(),
@@ -1536,7 +1626,11 @@ fn function_call_error(expr: &Expr, resolver: &Resolver<'_>) -> Option<LimboErro
             !order_by.is_empty(),
             !within_group.is_empty(),
         ),
-        Expr::FunctionCallStar { name, filter_over } => (name, &[][..], filter_over, false, false),
+        Expr::FunctionCallStar {
+            name,
+            filter_over,
+            schema_expr: _schema_expr,
+        } => (name, &[][..], filter_over, false, false),
         _ => return None,
     };
     if let Err(error) = validate_function_tail(
@@ -1569,18 +1663,33 @@ fn function_call_error(expr: &Expr, resolver: &Resolver<'_>) -> Option<LimboErro
         {
             None
         }
+        Ok(None) if stored_schema => refused_clause(
+            None,
+            filter_over.filter_clause.is_some(),
+            filter_over.over_clause.is_some(),
+            has_order_by,
+        )
+        .map(|clause| LimboError::InvalidFunctionType {
+            name: name.as_str().to_string(),
+            clause,
+        }),
         Ok(None) => Some(LimboError::ParseError(format!(
             "no such function: {}",
             name.as_str()
         ))),
-        Ok(Some(Func::Scalar(ScalarFunc::Likelihood))) if !is_probability(&args[1]) => {
-            Some(LimboError::ParseError(
-                "second argument to likelihood() must be a constant between 0.0 and 1.0"
-                    .to_string(),
-            ))
-        }
+        Ok(Some(Func::Scalar(ScalarFunc::Likelihood))) => likelihood_probability_error(&args[1]),
         Ok(Some(_)) => None,
     }
+}
+
+/// The error for `probability`, the second argument of likelihood(), when it
+/// is not a constant between 0.0 and 1.0.
+fn likelihood_probability_error(probability: &Expr) -> Option<LimboError> {
+    (!is_probability(probability)).then(|| {
+        LimboError::ParseError(
+            "second argument to likelihood() must be a constant between 0.0 and 1.0".to_string(),
+        )
+    })
 }
 
 /// Whether `expr` is a constant that SQLite's exprProbability accepts: a
@@ -1615,20 +1724,20 @@ fn check_schema_expr_node(
             return Ok(());
         }
     }
-    not_valid_in_schema(expr, kind, &|name, argc| match resolver
-        .catalog
-        .resolve_function(name, argc)?
-    {
-        Some(func) => Ok(Some(func)),
-        None if stored_schema => Ok(None),
-        None => crate::bail_parse_error!("no such function: {name}"),
+    let expr: &Expr = expr;
+    not_valid_in_schema(expr, kind, &|name, argc| {
+        let func = resolver.catalog.resolve_function(name, argc)?;
+        if func.is_none() && !stored_schema {
+            crate::bail_parse_error!("no such function: {name}");
+        }
+        Ok(func)
     })
 }
 
 /// Refuses `expr`, one node of a schema expression of `kind`, as SQLite's
 /// notValidImpl does. `resolve_function` finds a called function; a function
 /// that it does not find is not refused here.
-pub(crate) fn not_valid_in_schema(
+fn not_valid_in_schema(
     expr: &Expr,
     kind: SelfReference,
     resolve_function: &dyn Fn(&str, usize) -> Result<Option<Func>>,
@@ -1646,7 +1755,7 @@ pub(crate) fn not_valid_in_schema(
         Expr::Subquery(_) | Expr::Exists(_) | Expr::InSelect { .. } | Expr::InTable { .. } => {
             crate::bail_parse_error!("subqueries prohibited in {place}")
         }
-        Expr::Variable(_) => crate::bail_parse_error!("parameters prohibited in {place}"),
+        Expr::Parameter(_) => crate::bail_parse_error!("parameters prohibited in {place}"),
         Expr::Literal(
             ast::Literal::CurrentDate | ast::Literal::CurrentTime | ast::Literal::CurrentTimestamp,
         ) if deterministic_only => {
@@ -1659,10 +1768,12 @@ pub(crate) fn not_valid_in_schema(
             order_by: _order_by,
             within_group: _within_group,
             filter_over: _filter_over,
+            schema_expr: _schema_expr,
         } => (name, args.as_slice()),
         Expr::FunctionCallStar {
             name,
             filter_over: _filter_over,
+            schema_expr: _schema_expr,
         } => (name, &[][..]),
         _ => return Ok(()),
     };
@@ -1670,9 +1781,13 @@ pub(crate) fn not_valid_in_schema(
         return Ok(());
     };
     // An aggregate or a window function is refused as a misuse when it is bound.
+    // SQLite marks the date and time functions SQLITE_FUNC_CONSTANT (PURE_DATE in
+    // date.c), so resolve.c accepts them here. A call fails only when it reads
+    // the clock or the time zone at run time (sqlite3NotPureFunc).
     if deterministic_only
         && !matches!(func, Func::Agg(_) | Func::Window(_))
-        && !crate::schema::is_deterministic_schema_function_call(&func, args)
+        && !func.is_deterministic()
+        && !matches!(func, Func::Scalar(scalar) if scalar.is_date_time_function())
     {
         crate::bail_parse_error!("non-deterministic functions prohibited in {place}");
     }
@@ -1691,6 +1806,7 @@ fn is_window_function_call(expr: &Expr, resolver: &Resolver<'_>) -> bool {
             distinctness: _distinctness,
             order_by: _order_by,
             within_group: _within_group,
+            schema_expr: _schema_expr,
         } => {
             filter_over.over_clause.is_some()
                 || matches!(
@@ -1698,7 +1814,11 @@ fn is_window_function_call(expr: &Expr, resolver: &Resolver<'_>) -> bool {
                     Ok(Some(Func::Window(_)))
                 )
         }
-        Expr::FunctionCallStar { name, filter_over } => {
+        Expr::FunctionCallStar {
+            name,
+            filter_over,
+            schema_expr: _schema_expr,
+        } => {
             filter_over.over_clause.is_some()
                 || matches!(
                     resolver.resolve_function(name.as_str(), 0),
@@ -1729,6 +1849,7 @@ fn function_call_parts(expr: &mut Expr) -> (CallParts<'_>, Option<&mut ast::Over
             within_group,
             name: _name,
             distinctness: _distinctness,
+            schema_expr: _schema_expr,
         } => (
             args.as_mut_slice(),
             filter_over,
@@ -1738,6 +1859,7 @@ fn function_call_parts(expr: &mut Expr) -> (CallParts<'_>, Option<&mut ast::Over
         Expr::FunctionCallStar {
             filter_over,
             name: _name,
+            schema_expr: _schema_expr,
         } => (&mut [][..], filter_over, &mut [][..], &mut [][..]),
         _ => unreachable!("not a function call: {expr:?}"),
     };
@@ -1973,10 +2095,11 @@ fn bind_subquery(
         resolver,
         program,
         &outer_query_refs,
-        Some(&BindScope {
+        &BindScope {
             subquery_reads_aggregate: Some(&reads),
             ..*scope
-        }),
+        }
+        .nested(),
         query_destination,
         connection,
         false,
@@ -2206,6 +2329,199 @@ pub(crate) fn for_each_outer_read(
     Ok(())
 }
 
+/// Replaces each argument of the function call `expr` that names the row of
+/// a table with a record of the columns of the row. Only a function that
+/// takes records has such arguments. For any other function the name of a
+/// table is not a value, as in SQLite.
+fn bind_row_arguments(
+    expr: &mut ast::Expr,
+    tables: Option<&mut TableReferences>,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let ast::Expr::FunctionCall { name, args, .. } = expr else {
+        return Ok(());
+    };
+    let Some(tables) = tables else {
+        return Ok(());
+    };
+    // The number of arguments does not count: a call with a wrong number
+    // fails as a call of the function, not as a name that is not a column.
+    let takes_records = resolver
+        .catalog
+        .symbol_table
+        .function_named(name.as_str())
+        .is_some_and(|function| function.func.takes_records());
+    if !takes_records {
+        return Ok(());
+    }
+    for arg in args.iter_mut() {
+        if let Some(record) = record_of_named_row(arg, tables, scope)? {
+            **arg = record;
+        }
+    }
+    Ok(())
+}
+
+/// A record of the row that `arg` names: the row of table `t` for `t.*`, and
+/// for `t` when no column of the query has that name. A table of the query is
+/// found as `SELECT t.*` finds it, so a name that two tables have is
+/// ambiguous. The tables of the queries around it come after. The record is
+/// NULL when an outer join left the row out.
+fn record_of_named_row(
+    arg: &ast::Expr,
+    tables: &mut TableReferences,
+    scope: &BindScope<'_>,
+) -> Result<Option<ast::Expr>> {
+    let (identifier, is_star) = match arg {
+        Expr::Qualified(table, column) if column.as_str() == "*" => (table, true),
+        Expr::Id(table) => (table, false),
+        _ => return Ok(None),
+    };
+    let identifier = normalize_ident(identifier.as_str());
+    let excluded = scope.hidden_tables;
+    if !is_star
+        && (resolve_unqualified_column_except(tables.joined_tables(), &identifier, excluded)?
+            .is_some()
+            || resolve_unqualified_outer_name(tables, scope, &identifier)?.is_some())
+    {
+        return Ok(None);
+    }
+    let excluded_has_name = tables
+        .joined_tables()
+        .iter()
+        .any(|table| excluded.contains(&table.internal_id) && table.identifier == identifier);
+    let mut star = Vec::new();
+    if !excluded_has_name && append_table_star(tables, &mut star, &identifier, false)? {
+        let Some(table) = tables
+            .joined_tables()
+            .iter()
+            .find(|table| alias_or_stored_name(table) == identifier)
+        else {
+            crate::bail_parse_error!(
+                "the row of a table inside a parenthesized join is not supported"
+            );
+        };
+        let missing_row_marker = if tables.outer_join_may_null_extend(table.internal_id) {
+            Some(missing_row_marker(&table.table, table.internal_id)?)
+        } else {
+            None
+        };
+        let fields = star.into_iter().map(|column| {
+            let ast::ResultColumn::Expr(expr, Some(ast::As::As(name))) = column else {
+                unreachable!("a column of a qualified star has a name");
+            };
+            // A subquery renames the later of two columns with the same
+            // name. The field has the name that the query gave the column.
+            let name = name_in_query(&table.table, name.as_str())
+                .unwrap_or_else(|| name.as_str().to_string());
+            (name, expr)
+        });
+        return Ok(Some(record_of_row(fields, missing_row_marker)));
+    }
+    let Some(outer) = tables
+        .outer_query_refs()
+        .iter()
+        .find(|table| table.identifier == identifier)
+    else {
+        if is_star {
+            crate::bail_parse_error!("no such table: {}", identifier);
+        }
+        return Ok(None);
+    };
+    let (internal_id, table) = (outer.internal_id, outer.table.clone());
+    let missing_row_marker = if outer.outer_join_may_null_extend {
+        tables.mark_rowid_referenced(internal_id);
+        Some(missing_row_marker(&table, internal_id)?)
+    } else {
+        None
+    };
+    let mut fields = Vec::new();
+    for (index, column) in table.columns().iter().enumerate() {
+        if column.hidden() {
+            continue;
+        }
+        let name = table
+            .column_name_in_query(index)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("column{}", index + 1));
+        fields.push((
+            name,
+            Box::new(Expr::Column {
+                database: None,
+                table: internal_id,
+                column: index,
+                is_rowid_alias: column.is_rowid_alias(),
+            }),
+        ));
+        tables.mark_column_used(internal_id, index);
+    }
+    Ok(Some(record_of_row(fields, missing_row_marker)))
+}
+
+/// The name that the query gave the column of `table` that has the name
+/// `name`. None when `table` has no column of that name.
+fn name_in_query(table: &Table, name: &str) -> Option<String> {
+    let index = table
+        .columns()
+        .iter()
+        .position(|column| column.name.as_deref() == Some(name))?;
+    table.column_name_in_query(index).map(str::to_string)
+}
+
+/// An expression that is NULL exactly when an outer join left out the row of
+/// `table`: its rowid. A subquery, a view and a table without a rowid have
+/// nothing that tells a missing row from a row of NULLs.
+fn missing_row_marker(table: &Table, internal_id: TableInternalId) -> Result<ast::Expr> {
+    match table {
+        Table::BTree(btree) if btree.has_rowid => Ok(Expr::RowId {
+            database: None,
+            table: internal_id,
+        }),
+        _ => crate::bail_parse_error!(
+            "the row of a subquery, a view or a table without a rowid that an outer join can \
+             leave out is not supported"
+        ),
+    }
+}
+
+/// A record with a field for each name and value of `fields`, which are the
+/// columns of a row. With a `missing_row_marker`, the record is NULL when the
+/// marker is NULL.
+pub(crate) fn record_of_row(
+    fields: impl IntoIterator<Item = (String, Box<ast::Expr>)>,
+    missing_row_marker: Option<ast::Expr>,
+) -> ast::Expr {
+    let args = fields
+        .into_iter()
+        .flat_map(|(name, value)| {
+            let name = format!("'{}'", name.replace('\'', "''"));
+            [Box::new(Expr::Literal(ast::Literal::String(name))), value]
+        })
+        .collect();
+    let record = Expr::FunctionCall {
+        name: ast::Name::exact("record".to_string()),
+        distinctness: None,
+        args,
+        order_by: vec![],
+        within_group: vec![],
+        filter_over: ast::FunctionTail {
+            filter_clause: None,
+            over_clause: None,
+        },
+        // bind_call records the kind when it binds this call.
+        schema_expr: Default::default(),
+    };
+    match missing_row_marker {
+        Some(marker) => Expr::Case {
+            base: None,
+            when_then_pairs: vec![(Box::new(Expr::NotNull(Box::new(marker))), Box::new(record))],
+            else_expr: None,
+        },
+        None => record,
+    }
+}
+
 /// Fails when `expr` uses an operator that no function of its operands' types
 /// runs, such as `d * 2` for a date d, applies a COLLATE to a type that takes
 /// none, or compares two types with different orders. This runs on every
@@ -2220,7 +2536,7 @@ fn check_custom_types(
     // Only custom types and arrays refuse an operator, a COLLATE or a
     // comparison. Without custom types enabled there are neither: the type
     // registry is empty and arrays are refused.
-    if resolver.schema().type_registry.is_empty() {
+    if resolver.schema().type_registry().is_empty() {
         return Ok(());
     }
     let context = ExprContext::new(tables, resolver);
@@ -2249,24 +2565,22 @@ pub(crate) fn validate_function_tail(
     if !has_order_by && !has_filter && !has_over {
         return Ok(());
     }
-    // SQLite refuses ORDER BY together with OVER when it parses the call. In
-    // the other calls it reports OVER first, then FILTER, then ORDER BY.
-    let error = || LimboError::InvalidFunctionType {
+    let error = |clause| LimboError::InvalidFunctionType {
         name: name.to_string(),
-        clause: if has_over && !has_order_by {
-            AggregateClause::Over
-        } else if has_filter && !has_over {
-            AggregateClause::Filter
-        } else {
-            AggregateClause::OrderBy
-        },
+        clause,
+    };
+    let refused = |func: &Func| {
+        error(
+            refused_clause(Some(func), has_filter, has_over, has_order_by)
+                .expect("the call has a clause"),
+        )
     };
     let func = match resolver.resolve_function(name, arg_count) {
         Ok(func) => func,
         // SQLite reports OVER on a scalar function before a wrong argument count.
         Err(err) if has_over => {
             match crate::functions::builtin::resolve_builtin_function_name(name, arg_count) {
-                Ok(Some(Func::Scalar(_))) => return Err(error()),
+                Ok(Some(func @ Func::Scalar(_))) => return Err(refused(&func)),
                 _ => return Err(err),
             }
         }
@@ -2274,15 +2588,46 @@ pub(crate) fn validate_function_tail(
     };
     match func {
         Some(Func::Agg(_) | Func::Window(_)) => Ok(()),
-        // SQLite refuses ORDER BY together with OVER when it parses the call,
-        // before it looks the function up.
-        None if has_order_by && has_over => {
-            crate::bail_parse_error!("ORDER BY may not be used with non-aggregate {name}()")
-        }
-        None => Ok(()),
+        // A function that does not exist fails later with "no such
+        // function", unless the parser already refuses the call.
+        None => clause_refused_by_parser(has_over, has_order_by)
+            .map_or(Ok(()), |clause| Err(error(clause))),
         Some(Func::External(func)) if func.func.is_aggregate() => Ok(()),
-        _ => Err(error()),
+        Some(func) => Err(refused(&func)),
     }
+}
+
+/// The clause that SQLite reports on a call that has FILTER (`has_filter`),
+/// OVER (`has_over`) or ORDER BY (`has_order_by`) when the function is not an
+/// aggregate or a window function. `func` is the function, or None when
+/// SQLite does not find it. None when the call has none of these clauses.
+fn refused_clause(
+    func: Option<&Func>,
+    has_filter: bool,
+    has_over: bool,
+    has_order_by: bool,
+) -> Option<AggregateClause> {
+    // In the calls that the parser does not refuse, SQLite reports OVER
+    // first, then FILTER, then ORDER BY. A call with FILTER or OVER is
+    // EP_WinFunc, and a function that SQLite does not find has no window form
+    // to check, so OVER on it is reported as FILTER.
+    if let Some(clause) = clause_refused_by_parser(has_over, has_order_by) {
+        Some(clause)
+    } else if has_over && func.is_some() {
+        Some(AggregateClause::Over)
+    } else if has_filter || has_over {
+        Some(AggregateClause::Filter)
+    } else if has_order_by {
+        Some(AggregateClause::OrderBy)
+    } else {
+        None
+    }
+}
+
+/// The clause that SQLite refuses when it parses a call, before it looks the
+/// function up: ORDER BY together with OVER (`has_over`, `has_order_by`).
+fn clause_refused_by_parser(has_over: bool, has_order_by: bool) -> Option<AggregateClause> {
+    (has_over && has_order_by).then_some(AggregateClause::OrderBy)
 }
 
 /// The clause where an alias of an enclosing query was found, and the number
@@ -2798,7 +3143,7 @@ pub(super) fn resolve_typedef_from_column(
             database: _database,
             is_rowid_alias: _is_rowid_alias,
         } => resolve_column_type_str(*table, *column, referenced_tables, resolver)?,
-        ast::Expr::Variable(var) => var.custom_type.as_ref()?.name.clone(),
+        ast::Expr::Parameter(parameter) => parameter.custom_type()?.name.clone(),
         _ => return None,
     };
     let td = resolver.schema().get_type_def_unchecked(&ty_str)?;
@@ -2838,6 +3183,7 @@ pub(super) fn resolve_struct_from_expr(
             order_by: _order_by,
             within_group: _within_group,
             filter_over: _filter_over,
+            schema_expr: _schema_expr,
         } => {
             let normalized = crate::util::normalize_ident(name.as_str());
             match normalized.as_str() {
@@ -2965,17 +3311,17 @@ pub(super) fn make_field_access_expr(
             crate::bail_parse_error!(
                 "no such field '{}' in struct type '{}'",
                 field_name,
-                td.name
+                td.display_name()
             );
         }
         if td.is_union() {
             crate::bail_parse_error!(
                 "no such variant '{}' in union type '{}'",
                 field_name,
-                td.name
+                td.display_name()
             );
         }
-        crate::bail_parse_error!("type '{}' is not a struct or union type", td.name);
+        crate::bail_parse_error!("type '{}' is not a struct or union type", td.display_name());
     };
     Ok(Expr::FieldAccess {
         base: Box::new(Expr::Column {
@@ -3084,6 +3430,10 @@ pub(super) fn validate_custom_type_function_call(
         | "array_position" | "array_slice" | "string_to_array" | "array_to_string"
         | "array_overlap" | "array_contains_all" => {
             resolver.require_custom_types("Array features")?;
+        }
+        // Records
+        "record" => {
+            resolver.require_custom_types("Record features")?;
         }
         // Structs
         "struct_pack" => {

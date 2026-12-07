@@ -148,13 +148,9 @@ fn find_index_target(
     resolver: &CatalogContext,
 ) -> Option<AnalyzeTarget> {
     resolver.with_schema(namespace.database_id, |schema| {
-        schema.indexes(namespace.id).find_map(|index| {
-            if !index.name.eq_ignore_ascii_case(name) {
-                return None;
-            }
-            let table = schema.get_btree_table(namespace.id, &index.table_name)?;
-            Some((table, Some(index.clone())))
-        })
+        let index = schema.get_index_by_name(namespace.id, name)?;
+        let table = schema.get_btree_table(namespace.id, &index.table_name)?;
+        Some((table, Some(index.clone())))
     })
 }
 
@@ -538,11 +534,7 @@ fn emit_index_stats(
         constant_mask: 0,
         start_reg: crate::vdbe::insn::to_u32(reg_chng),
         dest: crate::vdbe::insn::to_u32(reg_accum),
-        func: FuncCtx {
-            func: Func::Scalar(ScalarFunc::StatInit),
-            arg_count: 1,
-            collation: CollationSeq::BINARY,
-        },
+        func: FuncCtx::new(Func::Scalar(ScalarFunc::StatInit), 1),
     });
 
     // Labels for control flow
@@ -627,11 +619,7 @@ fn emit_index_stats(
         constant_mask: 0,
         start_reg: crate::vdbe::insn::to_u32(reg_accum),
         dest: crate::vdbe::insn::to_u32(reg_accum),
-        func: FuncCtx {
-            func: Func::Scalar(ScalarFunc::StatPush),
-            arg_count: 2,
-            collation: CollationSeq::BINARY,
-        },
+        func: FuncCtx::new(Func::Scalar(ScalarFunc::StatPush), 2),
     });
 
     // Next iteration
@@ -648,11 +636,7 @@ fn emit_index_stats(
         constant_mask: 0,
         start_reg: crate::vdbe::insn::to_u32(reg_accum),
         dest: crate::vdbe::insn::to_u32(reg_stat),
-        func: FuncCtx {
-            func: Func::Scalar(ScalarFunc::StatGet),
-            arg_count: 1,
-            collation: CollationSeq::BINARY,
-        },
+        func: FuncCtx::new(Func::Scalar(ScalarFunc::StatGet), 1),
     });
 
     // Skip insert if stat is NULL (empty index)
