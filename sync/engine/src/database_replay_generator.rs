@@ -718,7 +718,8 @@ impl DatabaseReplayGenerator {
     }
 
     /// Execute a DDL statement idempotently: CREATE TABLE for an existing table
-    /// drops the generated columns that it removes or changes and adds the
+    /// drops the generated columns that it removes or changes, changes the
+    /// declared type of the regular columns to the remote type, and adds the
     /// columns that are missing, named schema objects are skipped when already
     /// present, and `ALTER TABLE ADD COLUMN` only adds missing columns. Falls
     /// back to direct execution for other DDL.
@@ -766,6 +767,28 @@ impl DatabaseReplayGenerator {
                         changed_columns,
                         remote_columns,
                     )?;
+                    // give the regular columns the declared type of the remote column
+                    for local_column in &local_columns {
+                        let Some(remote_column) = remote_columns.iter().find(|column| {
+                            column
+                                .col_name
+                                .as_str()
+                                .eq_ignore_ascii_case(local_column.col_name.as_str())
+                        }) else {
+                            continue;
+                        };
+                        if is_generated(local_column)
+                            || is_generated(remote_column)
+                            || same_type(local_column, remote_column)
+                        {
+                            continue;
+                        }
+                        let alter_column = format!(
+                            "ALTER TABLE {tbl_name} ALTER COLUMN {} TO {remote_column}",
+                            local_column.col_name
+                        );
+                        self.execute_ddl(&alter_column)?;
+                    }
                     // add the missing remote columns
                     for column in remote_columns {
                         if has_column(&local_columns, column.col_name.as_str()) {

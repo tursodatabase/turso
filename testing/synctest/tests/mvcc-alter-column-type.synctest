@@ -1,0 +1,35 @@
+# The server changes the declared type of a column with ALTER COLUMN. The pull must change the
+# local column too. Otherwise a later pull that drops a column of a generated column fails with
+# "the column created_timestamp has another type in the remote table".
+test mvcc-alter-column-type-then-drop-gencol-input {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE core (id STRING PRIMARY KEY, row_number INTEGER NOT NULL DEFAULT 0, created_timestamp INTEGER NOT NULL, "c-A" varchar, system_search_representation TEXT GENERATED ALWAYS AS ("c-A"));
+    server exec INSERT INTO core (id, created_timestamp, "c-A") VALUES ('r1', 10, 'a');
+    a init
+    server exec ALTER TABLE core ALTER COLUMN created_timestamp TO created_timestamp TIMESTAMP NOT NULL;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT sql FROM sqlite_schema WHERE name = 'core';
+    expect {
+        CREATE TABLE core (id STRING PRIMARY KEY, row_number INTEGER NOT NULL DEFAULT 0, created_timestamp TIMESTAMP NOT NULL, "c-A" varchar, system_search_representation TEXT GENERATED ALWAYS AS ("c-A"))
+    }
+    server exec BEGIN;
+    server exec ALTER TABLE core DROP COLUMN system_search_representation;
+    server exec ALTER TABLE core DROP COLUMN "c-A";
+    server exec ALTER TABLE core ADD COLUMN system_search_representation TEXT GENERATED ALWAYS AS (NULL);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT sql FROM sqlite_schema WHERE name = 'core';
+    expect {
+        CREATE TABLE core (id STRING PRIMARY KEY, row_number INTEGER NOT NULL DEFAULT 0, created_timestamp TIMESTAMP NOT NULL, system_search_representation TEXT GENERATED ALWAYS AS (NULL))
+    }
+    a exec SELECT id, created_timestamp, system_search_representation FROM core;
+    expect {
+        r1|10|
+    }
+}
