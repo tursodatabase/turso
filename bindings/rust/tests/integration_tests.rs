@@ -824,6 +824,70 @@ async fn test_encryption() {
 }
 
 #[tokio::test]
+async fn test_encryption_with_pragmas() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let db_file = temp_dir.path().join("test-pragma-encrypted.db");
+    let db_file = db_file.to_str().unwrap();
+    let hexkey = "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327";
+
+    // 1. Encrypt a new database with the PRAGMAs and insert data
+    {
+        let db = Builder::new_local(db_file)
+            .experimental_encryption(true)
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute("PRAGMA cipher = 'aegis256'", ())
+            .await
+            .unwrap();
+        conn.execute(&format!("PRAGMA hexkey = '{hexkey}'"), ())
+            .await
+            .unwrap();
+        conn.execute("CREATE TABLE test (value TEXT)", ())
+            .await
+            .unwrap();
+        conn.execute("INSERT INTO test VALUES ('secret_data')", ())
+            .await
+            .unwrap();
+        // The database object has no key, so it cannot make another
+        // connection to the encrypted database.
+        assert!(db.connect().is_err());
+        let mut rows = conn
+            .query("PRAGMA wal_checkpoint(TRUNCATE)", ())
+            .await
+            .unwrap();
+        while rows.next().await.unwrap().is_some() {}
+    }
+
+    // 2. The data is encrypted on disk
+    let content = std::fs::read(db_file).unwrap();
+    assert!(content.starts_with(b"Turso"));
+    assert!(!content.windows(11).any(|w| w == b"secret_data"));
+
+    // 3. An open without the cipher and key fails, and an open with them reads
+    let keyless = Builder::new_local(db_file)
+        .experimental_encryption(true)
+        .build()
+        .await;
+    assert!(keyless.is_err());
+    let db = Builder::new_local(db_file)
+        .experimental_encryption(true)
+        .with_encryption(EncryptionOpts {
+            hexkey: hexkey.to_string(),
+            cipher: "aegis256".to_string(),
+        })
+        .build()
+        .await
+        .unwrap();
+    let conn = db.connect().unwrap();
+    let mut rows = conn.query("SELECT value FROM test", ()).await.unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(row.get::<String>(0).unwrap(), "secret_data");
+    assert!(rows.next().await.unwrap().is_none());
+}
+
+#[tokio::test]
 /// This results in a panic if the query isn't correctly reset
 async fn test_query_without_reset_does_not_panic() {
     let tempfile = tempfile::NamedTempFile::new().unwrap();
