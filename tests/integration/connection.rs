@@ -283,6 +283,35 @@ fn test_prepared_statement_reprepares_after_automatic_index_pragma() {
 }
 
 #[test]
+fn test_prepared_select_sees_column_added_by_another_connection() {
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("main.db");
+    let conn1 = open_connection(&db_path);
+    conn1.execute("CREATE TABLE t(x)").unwrap();
+    conn1.execute("INSERT INTO t VALUES (1)").unwrap();
+    let conn2 = open_connection(&db_path);
+
+    // Two runs: the second one takes the schema cookie from the pager's cache.
+    let mut stmt = conn1.prepare("SELECT * FROM t").unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            vec![vec![Value::from_i64(1)]]
+        );
+        stmt.reset().unwrap();
+    }
+
+    conn2
+        .execute("ALTER TABLE t ADD COLUMN y DEFAULT 7")
+        .unwrap();
+
+    let expected = vec![vec![Value::from_i64(1), Value::from_i64(7)]];
+    assert_eq!(stmt.run_collect_rows().unwrap(), expected);
+    let mut fresh = conn1.prepare("SELECT * FROM t").unwrap();
+    assert_eq!(fresh.run_collect_rows().unwrap(), expected);
+}
+
+#[test]
 fn test_prepared_insert_checks_constraints_after_ignore_check_constraints_off() {
     let temp_dir = TempDir::new().unwrap();
     let db_path = temp_dir.path().join("main.db");
