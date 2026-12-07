@@ -735,8 +735,15 @@ struct SpillState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DistinctKeyPlace {
-    InBuffer,
-    OnDisk { offset: u64, len: usize },
+    /// The key is in the partition buffer, at `index` when the packed place
+    /// has room for the index.
+    InBuffer {
+        index: Option<usize>,
+    },
+    OnDisk {
+        offset: u64,
+        len: usize,
+    },
     OnDiskWithoutOffset,
     SharedByDifferentKeys,
 }
@@ -749,10 +756,19 @@ impl PackedDistinctKeyPlace {
     const IN_BUFFER: u64 = u64::MAX;
     const SHARED_BY_DIFFERENT_KEYS: u64 = u64::MAX - 1;
     const ON_DISK_WITHOUT_OFFSET: u64 = u64::MAX - 2;
+    /// The packed place of a key at index 0 of the buffer. A key at index i
+    /// is at this value plus i, below the three values above. A key on disk
+    /// has an offset below 2^40 - 1, so its packed place is below this value.
+    const IN_BUFFER_AT_INDEX_0: u64 = u64::MAX - ((1 << Self::LEN_BITS) - 1);
 
     fn new(place: DistinctKeyPlace) -> Self {
         match place {
-            DistinctKeyPlace::InBuffer => Self(Self::IN_BUFFER),
+            DistinctKeyPlace::InBuffer { index: Some(index) }
+                if (index as u64) < Self::ON_DISK_WITHOUT_OFFSET - Self::IN_BUFFER_AT_INDEX_0 =>
+            {
+                Self(Self::IN_BUFFER_AT_INDEX_0 + index as u64)
+            }
+            DistinctKeyPlace::InBuffer { .. } => Self(Self::IN_BUFFER),
             DistinctKeyPlace::SharedByDifferentKeys => Self(Self::SHARED_BY_DIFFERENT_KEYS),
             DistinctKeyPlace::OnDiskWithoutOffset => Self(Self::ON_DISK_WITHOUT_OFFSET),
             DistinctKeyPlace::OnDisk { offset, len } => {
@@ -769,9 +785,12 @@ impl PackedDistinctKeyPlace {
 
     fn get(self) -> DistinctKeyPlace {
         match self.0 {
-            Self::IN_BUFFER => DistinctKeyPlace::InBuffer,
+            Self::IN_BUFFER => DistinctKeyPlace::InBuffer { index: None },
             Self::SHARED_BY_DIFFERENT_KEYS => DistinctKeyPlace::SharedByDifferentKeys,
             Self::ON_DISK_WITHOUT_OFFSET => DistinctKeyPlace::OnDiskWithoutOffset,
+            packed if packed >= Self::IN_BUFFER_AT_INDEX_0 => DistinctKeyPlace::InBuffer {
+                index: Some((packed - Self::IN_BUFFER_AT_INDEX_0) as usize),
+            },
             packed => DistinctKeyPlace::OnDisk {
                 offset: packed >> Self::LEN_BITS,
                 len: (packed & ((1u64 << Self::LEN_BITS) - 1)) as usize,
@@ -1317,19 +1336,6 @@ impl HashTable {
 
         if self.spill_state.is_some() {
             let partition_idx = self.partition_index(hash);
-            // Check partition buffer for duplicates
-            let has_buffer_dup = {
-                let spill_state = self.spill_state.as_ref().expect("spill state exists");
-                let buffer = &spill_state.partition_buffers[partition_idx];
-                buffer.entries.iter().any(|entry| {
-                    entry.hash == hash
-                        && keys_equal_distinct(&entry.key_values, key_refs, &self.collations)
-                })
-            };
-            if has_buffer_dup {
-                return Ok(IOResult::Done(false));
-            }
-
             let place = self
                 .spill_state
                 .as_ref()
@@ -1337,8 +1343,49 @@ impl HashTable {
                 .distinct_key_places[partition_idx]
                 .get(&hash)
                 .map(|place| place.get());
+            // Check partition buffer for duplicates. Each entry of the buffer
+            // has the place InBuffer or SharedByDifferentKeys, so the buffer has
+            // no key with this hash when the place is another one. InBuffer
+            // means that the buffer has one key with this hash, and its index
+            // says where.
+            let has_buffer_dup = {
+                let spill_state = self.spill_state.as_ref().expect("spill state exists");
+                let buffer = &spill_state.partition_buffers[partition_idx];
+                let is_dup = |entry: &HashEntry| {
+                    entry.hash == hash
+                        && keys_equal_distinct(&entry.key_values, key_refs, &self.collations)
+                };
+                match place {
+                    Some(DistinctKeyPlace::InBuffer { index: Some(index) }) => {
+                        let entry = &buffer.entries[index];
+                        crate::turso_debug_assert!(
+                            entry.hash == hash,
+                            "the index of a buffered DISTINCT key points to an entry with its hash"
+                        );
+                        is_dup(entry)
+                    }
+                    Some(
+                        DistinctKeyPlace::InBuffer { index: None }
+                        | DistinctKeyPlace::SharedByDifferentKeys,
+                    ) => buffer.entries.iter().any(is_dup),
+                    None
+                    | Some(
+                        DistinctKeyPlace::OnDisk { .. } | DistinctKeyPlace::OnDiskWithoutOffset,
+                    ) => {
+                        crate::turso_debug_assert!(
+                            !buffer.entries.iter().any(|entry| entry.hash == hash),
+                            "a buffered DISTINCT key has the place InBuffer or SharedByDifferentKeys"
+                        );
+                        false
+                    }
+                }
+            };
+            if has_buffer_dup {
+                return Ok(IOResult::Done(false));
+            }
+
             let has_spilled_dup = match place {
-                None | Some(DistinctKeyPlace::InBuffer) => false,
+                None | Some(DistinctKeyPlace::InBuffer { .. }) => false,
                 Some(DistinctKeyPlace::OnDisk { offset, len }) => {
                     return_if_io!(self.spilled_key_equals(
                         offset,
@@ -1371,13 +1418,16 @@ impl HashTable {
 
             {
                 let spill_state = self.spill_state.as_mut().expect("spill state exists");
-                spill_state.partition_buffers[partition_idx].insert(HashEntry::new(
+                let buffer = &mut spill_state.partition_buffers[partition_idx];
+                buffer.insert(HashEntry::new(
                     hash,
                     key_values.iter().cloned().try_collect()?,
                     0,
                 ))?;
                 let new_place = match place {
-                    None => DistinctKeyPlace::InBuffer,
+                    None => DistinctKeyPlace::InBuffer {
+                        index: Some(buffer.entries.len() - 1),
+                    },
                     Some(_) => DistinctKeyPlace::SharedByDifferentKeys,
                 };
                 spill_state.distinct_key_places[partition_idx]
@@ -1589,9 +1639,9 @@ impl HashTable {
     fn record_distinct_key_places(&mut self) -> Result<()> {
         let spill_state = self.spill_state.as_mut().expect("spill state must exist");
         for (partition_idx, buffer) in spill_state.partition_buffers.iter().enumerate() {
-            for entry in &buffer.entries {
+            for (index, entry) in buffer.entries.iter().enumerate() {
                 let place = match spill_state.distinct_key_places[partition_idx].get(&entry.hash) {
-                    None => DistinctKeyPlace::InBuffer,
+                    None => DistinctKeyPlace::InBuffer { index: Some(index) },
                     Some(_) => DistinctKeyPlace::SharedByDifferentKeys,
                 };
                 spill_state.distinct_key_places[partition_idx]
@@ -3123,7 +3173,7 @@ fn record_distinct_key_on_disk(
         ),
         "a buffered DISTINCT key cannot share its hash with a key already on disk"
     );
-    if place.get() == DistinctKeyPlace::InBuffer {
+    if matches!(place.get(), DistinctKeyPlace::InBuffer { .. }) {
         *place = PackedDistinctKeyPlace::new(DistinctKeyPlace::OnDisk { offset, len });
     }
 }
@@ -4180,6 +4230,9 @@ mod hashtests {
                 &mut metrics
             ));
         }
+        // Only the keys on disk get the place: a key in a buffer always has
+        // the place InBuffer or SharedByDifferentKeys.
+        let mut keys_on_disk = 0;
         for map in ht
             .spill_state
             .as_mut()
@@ -4188,9 +4241,13 @@ mod hashtests {
             .iter_mut()
         {
             for stored_place in map.values_mut() {
-                *stored_place = PackedDistinctKeyPlace::new(place);
+                if matches!(stored_place.get(), DistinctKeyPlace::OnDisk { .. }) {
+                    *stored_place = PackedDistinctKeyPlace::new(place);
+                    keys_on_disk += 1;
+                }
             }
         }
+        assert!(keys_on_disk > 0, "some keys should be on disk");
 
         for key in (0..2048).rev() {
             assert!(
@@ -4213,8 +4270,14 @@ mod hashtests {
     fn test_packed_distinct_key_place_keeps_every_place() {
         let largest_offset = (1u64 << 40) - 2;
         let largest_len = (1usize << 24) - 1;
+        let largest_index = (1usize << 24) - 4;
         for place in [
-            DistinctKeyPlace::InBuffer,
+            DistinctKeyPlace::InBuffer { index: None },
+            DistinctKeyPlace::InBuffer { index: Some(0) },
+            DistinctKeyPlace::InBuffer { index: Some(12345) },
+            DistinctKeyPlace::InBuffer {
+                index: Some(largest_index),
+            },
             DistinctKeyPlace::SharedByDifferentKeys,
             DistinctKeyPlace::OnDiskWithoutOffset,
             DistinctKeyPlace::OnDisk { offset: 0, len: 0 },
@@ -4229,6 +4292,79 @@ mod hashtests {
         ] {
             assert_eq!(PackedDistinctKeyPlace::new(place).get(), place);
         }
+    }
+
+    #[test]
+    fn test_packed_distinct_key_place_without_room_for_buffer_index() {
+        for index in [(1usize << 24) - 3, 1usize << 24, usize::MAX] {
+            assert_eq!(
+                PackedDistinctKeyPlace::new(DistinctKeyPlace::InBuffer { index: Some(index) })
+                    .get(),
+                DistinctKeyPlace::InBuffer { index: None }
+            );
+        }
+    }
+
+    /// Each key in a partition buffer of a spilled DISTINCT table has the place
+    /// InBuffer with its index in the buffer, or SharedByDifferentKeys. The
+    /// duplicate check of insert_distinct reads only that entry of the buffer.
+    #[test]
+    fn test_insert_distinct_places_point_to_buffered_keys() {
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            initial_buckets: 4,
+            mem_budget: 4 * 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Default,
+            track_matched: false,
+            partition_count: Some(4),
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        let mut metrics = HashJoinMetrics::default();
+
+        // Each key twice in a row, then all keys again: a duplicate of a key
+        // in a buffer and a duplicate of a key on disk.
+        for key in 0..2048 {
+            assert!(insert_distinct_text(
+                &mut ht,
+                &format!("key{key}"),
+                &mut metrics
+            ));
+            assert!(!insert_distinct_text(
+                &mut ht,
+                &format!("key{key}"),
+                &mut metrics
+            ));
+        }
+        assert!(ht.has_spilled());
+
+        let spill_state = ht.spill_state.as_ref().unwrap();
+        let mut buffered_keys = 0;
+        for (buffer, places) in spill_state
+            .partition_buffers
+            .iter()
+            .zip(&spill_state.distinct_key_places)
+        {
+            for (index, entry) in buffer.entries.iter().enumerate() {
+                let place = places[&entry.hash].get();
+                assert!(
+                    place == DistinctKeyPlace::InBuffer { index: Some(index) }
+                        || place == DistinctKeyPlace::SharedByDifferentKeys,
+                    "entry {index} of a buffer has the place {place:?}"
+                );
+                buffered_keys += 1;
+            }
+        }
+        assert!(buffered_keys > 0, "some keys should still be in buffers");
+
+        for key in 0..2048 {
+            assert!(
+                !insert_distinct_text(&mut ht, &format!("key{key}"), &mut metrics),
+                "key{key} inserted twice"
+            );
+        }
+        assert!(insert_distinct_text(&mut ht, "new key", &mut metrics));
     }
 
     #[test]
