@@ -33,7 +33,7 @@ use crate::{
 };
 
 /// Valid ways to refer to the rowid of a btree table.
-pub const ROWID_STRS: [&str; 3] = ["rowid", "_rowid_", "oid"];
+pub use turso_binder::ROWID_STRS;
 
 /// Adds the aggregate call `expr`, which has no OVER clause, to `aggs` unless
 /// an equivalent call is there, as SQLite's analyzeAggregate adds it to the

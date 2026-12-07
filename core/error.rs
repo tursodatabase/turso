@@ -336,6 +336,12 @@ impl From<Box<LimboError>> for LimboError {
     }
 }
 
+impl From<turso_binder::NameError> for LimboError {
+    fn from(error: turso_binder::NameError) -> Self {
+        LimboError::ParseError(error.to_string())
+    }
+}
+
 impl From<crate::ast::error::Error> for LimboError {
     fn from(err: crate::ast::error::Error) -> Self {
         LimboError::LexerError(Box::new(err))

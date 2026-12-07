@@ -4,6 +4,7 @@
 resolver = "2"
 members = [
     "ast",
+    "binder",
     "bindings/java",
     "bindings/javascript",
     "bindings/javascript/sync",
@@ -134,6 +135,7 @@ turso_sync_sdk_kit = { path = "sync/sdk-kit", version = "0.9.0-pre.8" }
 limbo_completion = { path = "extensions/completion", version = "0.9.0-pre.8" }
 limbo_csv = { path = "extensions/csv", version = "0.9.0-pre.8" }
 turso_ast = { path = "ast", version = "0.9.0-pre.8" }
+turso_binder = { path = "binder", version = "0.9.0-pre.8" }
 turso_core = { path = "core", version = "0.9.0-pre.8" }
 turso_sync_engine = { path = "sync/engine", version = "0.9.0-pre.8" }
 turso_ext = { path = "extensions/core", version = "0.9.0-pre.8" }

@@ -1,0 +1,9 @@
+mod join;
+mod resolve;
+
+pub use join::{JoinInfo, JoinType};
+pub use resolve::{
+    left_using_column_sources, merge_columns, resolve_unqualified_column_except,
+    unqualified_column_sources, ColumnLookup, NameError, NameSource, ResolvedColumn,
+    UnqualifiedColumnSources, ROWID_STRS,
+};

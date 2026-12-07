@@ -1435,120 +1435,28 @@ pub(crate) fn is_schema_table(table: &Table) -> bool {
     matches!(table, Table::BTree(btree) if btree.root_page == 1)
 }
 
-/// The type of join between two tables.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JoinType {
-    Inner,
-    LeftOuter,
-    RightOuter,
-    FullOuter,
-    /// Semi-join: keep outer row if inner match found (EXISTS).
-    Semi,
-    /// Anti-join: keep outer row if NO inner match found (NOT EXISTS).
-    Anti,
-}
+pub use turso_binder::{JoinInfo, JoinType};
 
-impl JoinType {
-    /// Convert parser join flags into the join type used after name binding.
-    ///
-    /// The parser keeps SQLite's accepted spellings as flags. For example,
-    /// `LEFT RIGHT JOIN` means FULL JOIN.
-    pub fn from_join_operator(operator: &ast::JoinOperator) -> Self {
-        let ast::JoinOperator::TypedJoin(Some(join_type)) = operator else {
-            return Self::Inner;
-        };
-        let has_left = join_type.contains(ast::JoinType::LEFT);
-        let has_right = join_type.contains(ast::JoinType::RIGHT);
-        if has_left && has_right {
-            Self::FullOuter
-        } else if has_right {
-            Self::RightOuter
-        } else if has_left {
-            Self::LeftOuter
-        } else {
-            Self::Inner
-        }
+pub use turso_binder::{
+    left_using_column_sources, unqualified_column_sources, ColumnLookup, ResolvedColumn,
+};
+
+impl turso_binder::NameSource for JoinedTable {
+    fn internal_id(&self) -> TableInternalId {
+        self.internal_id
     }
 
-    /// Return true when this join keeps unmatched rows from its right side.
-    pub fn keeps_right_rows(self) -> bool {
-        matches!(self, Self::RightOuter | Self::FullOuter)
-    }
-}
-
-/// Join information for a table reference.
-#[derive(Debug, Clone)]
-pub struct JoinInfo {
-    /// The type of join.
-    pub join_type: JoinType,
-    /// The USING clause for the join, if any. NATURAL JOIN is transformed into USING (col1, col2, ...).
-    pub using: Vec<ast::Name>,
-    /// When true, the optimizer must not reorder this table relative to its
-    /// neighbors. Set for CROSS JOIN to match SQLite semantics.
-    pub no_reorder: bool,
-    pub lateral: bool,
-}
-
-impl JoinInfo {
-    pub fn merges_column(&self, column_name: &str) -> bool {
-        self.using
-            .iter()
-            .any(|name| name.as_str().eq_ignore_ascii_case(column_name))
+    fn join_info(&self) -> Option<&JoinInfo> {
+        self.join_info.as_ref()
     }
 
-    /// Whether this is an OUTER JOIN (LEFT, RIGHT or FULL).
-    pub fn is_outer(&self) -> bool {
-        matches!(
-            self.join_type,
-            JoinType::LeftOuter | JoinType::RightOuter | JoinType::FullOuter
-        )
+    fn lookup_column(&self, name: &str, include_rowid_names: bool) -> ColumnLookup {
+        lookup_unqualified_column(&self.table, name, include_rowid_names)
     }
 
-    /// Whether this join keeps unmatched rows from the left side.
-    pub fn keeps_left_rows(&self) -> bool {
-        matches!(self.join_type, JoinType::LeftOuter | JoinType::FullOuter)
+    fn is_rowid_alias(&self, column_index: usize) -> bool {
+        self.table.columns()[column_index].is_rowid_alias()
     }
-
-    /// Whether this join keeps unmatched rows from the right side.
-    pub fn keeps_right_rows(&self) -> bool {
-        self.join_type.keeps_right_rows()
-    }
-
-    /// Whether this is a FULL OUTER JOIN.
-    pub fn is_full_outer(&self) -> bool {
-        self.join_type == JoinType::FullOuter
-    }
-
-    /// Whether this is a semi-join (EXISTS).
-    pub fn is_semi(&self) -> bool {
-        self.join_type == JoinType::Semi
-    }
-
-    /// Whether this is an anti-join (NOT EXISTS).
-    pub fn is_anti(&self) -> bool {
-        self.join_type == JoinType::Anti
-    }
-
-    /// Whether this is a semi-join or anti-join (EXISTS/NOT EXISTS).
-    pub fn is_semi_or_anti(&self) -> bool {
-        matches!(self.join_type, JoinType::Semi | JoinType::Anti)
-    }
-
-    /// Whether the optimizer must preserve this table's position in the join order.
-    pub fn is_ordering_constrained(&self) -> bool {
-        self.is_outer() || self.is_semi_or_anti() || self.no_reorder || self.lateral
-    }
-}
-
-/// A bound column and all table columns that can supply its value.
-///
-/// The source list lets the planner keep each required table column available.
-/// This is necessary when FULL JOIN produces a value from several sources.
-pub struct ResolvedColumn {
-    /// The expression that returns the visible column value.
-    pub expr: Expr,
-    /// The table columns that the expression reads.
-    pub source_columns: SmallVec<[(TableInternalId, usize); 4]>,
 }
 
 /// Bind an unqualified column with SQLite's left-to-right USING rules.
@@ -1566,205 +1474,24 @@ pub fn resolve_unqualified_column_except(
     column_name: &str,
     excluded: &[TableInternalId],
 ) -> Result<Option<ResolvedColumn>> {
-    let lookup = |table: &JoinedTable, include_rowid_names: bool| {
-        if excluded.contains(&table.internal_id) {
-            return ColumnLookup::Missing;
-        }
-        lookup_unqualified_column(&table.table, column_name, include_rowid_names)
-    };
-    let has_declared_column = crate::translate::planner::ROWID_STRS
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(column_name))
-        && tables
-            .iter()
-            .any(|table| !matches!(lookup(table, false), ColumnLookup::Missing));
-    let found = unqualified_column_sources(
+    Ok(turso_binder::resolve_unqualified_column_except(
         tables,
         column_name,
-        |table| table.join_info.as_ref(),
-        |table| lookup(table, !has_declared_column),
-    );
-    if found.ambiguous {
-        crate::bail_parse_error!("ambiguous column name: {}", column_name);
-    }
-    // With no match, the binder must still try rowid names and outer query scopes.
-    Ok((!found.sources.is_empty()).then(|| {
-        merge_columns(
-            found
-                .sources
-                .into_iter()
-                .map(|(table_index, column_index)| {
-                    let table = &tables[table_index];
-                    (table.internal_id, &table.table, column_index)
-                }),
-        )
-    }))
-}
-
-/// The FROM sources that supply an unqualified column.
-pub struct UnqualifiedColumnSources {
-    /// `(source index, column index)` pairs, first source first. Empty when no
-    /// source has the column.
-    pub sources: SmallVec<[(usize, usize); 4]>,
-    /// Whether the name is ambiguous. `sources` then holds the copies found
-    /// before the ambiguity.
-    pub ambiguous: bool,
-}
-
-/// The result of looking up an unqualified column name in one FROM source.
-pub enum ColumnLookup {
-    Found(usize),
-    Missing,
-    /// The source has more than one column with this name. A parenthesized
-    /// join can keep a copy of the name from each joined table.
-    Ambiguous,
-}
-
-/// Find the FROM sources that supply an unqualified column, from left to right.
-///
-/// INNER and LEFT JOIN USING keep the copy found so far. RIGHT JOIN USING
-/// replaces it, because the left copy is NULL in an unmatched right row. FULL
-/// JOIN USING adds a fallback, because either copy can be NULL.
-///
-/// As in SQLite, an ambiguous name is only ambiguous if no later RIGHT JOIN
-/// replaces it with USING:
-///
-/// ```sql
-/// SELECT a FROM (SELECT 1 AS a, 2 AS a) AS s RIGHT JOIN t3 USING(a); -- t3.a
-/// SELECT a FROM (SELECT 1 AS a, 2 AS a) AS s, t3;  -- ambiguous column name: a
-/// ```
-///
-/// Query binding and view metadata both use this, so their results agree.
-pub fn unqualified_column_sources<'a, S>(
-    sources: &'a [S],
-    column_name: &str,
-    join_info: impl Fn(&'a S) -> Option<&'a JoinInfo>,
-    lookup: impl Fn(&'a S) -> ColumnLookup,
-) -> UnqualifiedColumnSources {
-    let mut found = SmallVec::new();
-    let mut ambiguous = false;
-    for (source_index, source) in sources.iter().enumerate() {
-        let already_found = !found.is_empty() || ambiguous;
-        let using_join_type = join_info(source)
-            .filter(|join_info| join_info.merges_column(column_name))
-            .map(|join_info| join_info.join_type);
-        if already_found && matches!(using_join_type, Some(JoinType::Inner | JoinType::LeftOuter)) {
-            continue;
-        }
-        let column_index = match lookup(source) {
-            ColumnLookup::Found(column_index) => column_index,
-            ColumnLookup::Missing => continue,
-            ColumnLookup::Ambiguous => {
-                ambiguous = true;
-                continue;
-            }
-        };
-
-        if !already_found {
-            found.push((source_index, column_index));
-            continue;
-        }
-
-        match using_join_type {
-            // A repeated name is valid only when this source merged it with USING.
-            None => ambiguous = true,
-            Some(JoinType::RightOuter) => {
-                found.clear();
-                ambiguous = false;
-                found.push((source_index, column_index));
-            }
-            Some(JoinType::FullOuter) => found.push((source_index, column_index)),
-            Some(JoinType::Inner | JoinType::LeftOuter | JoinType::Semi | JoinType::Anti) => {}
-        }
-    }
-    UnqualifiedColumnSources {
-        sources: found,
-        ambiguous,
-    }
-}
-
-/// Find the earlier FROM sources that a USING or NATURAL join compares with.
-///
-/// Returns `(source index, column index)` pairs; an empty list means no
-/// earlier source has the column. Without a RIGHT or FULL JOIN in the FROM
-/// list, SQLite compares only the first copy. With one, every copy after the
-/// first must have been merged by an earlier USING, as in
-/// `sqlite3ProcessJoin` (select.c):
-///
-/// ```sql
-/// SELECT * FROM t1 JOIN t2 USING(a) JOIN t3 USING(a) RIGHT JOIN t4 ON 1;  -- ok
-/// SELECT * FROM t1 JOIN t2 ON 1 JOIN t3 USING(a) RIGHT JOIN t4 ON 1;
-/// -- ambiguous reference to a in USING()
-/// ```
-///
-/// The planner and view metadata both use this, so they report the same errors.
-pub fn left_using_column_sources<'a, S>(
-    sources: &'a [S],
-    column_name: &str,
-    has_right_or_full_join: bool,
-    join_info: impl Fn(&'a S) -> Option<&'a JoinInfo>,
-    column_index: impl Fn(&'a S) -> Option<usize>,
-) -> Result<SmallVec<[(usize, usize); 4]>> {
-    let mut found = SmallVec::<[(usize, usize); 4]>::new();
-    for (source_index, source) in sources.iter().enumerate() {
-        let Some(column_index) = column_index(source) else {
-            continue;
-        };
-        if !found.is_empty() && !has_right_or_full_join {
-            break;
-        }
-        if !found.is_empty()
-            && !join_info(source).is_some_and(|join_info| join_info.merges_column(column_name))
-        {
-            crate::bail_parse_error!("ambiguous reference to {} in USING()", column_name);
-        }
-        found.push((source_index, column_index));
-    }
-    Ok(found)
+        excluded,
+    )?)
 }
 
 /// Build the value of a USING column from the table columns that can supply it.
-///
-/// One source gives a plain column. Several sources give an
-/// [Expr::MergedColumn], which returns the first non-NULL source value.
 pub fn merge_columns<'a>(
     sources: impl IntoIterator<Item = (TableInternalId, &'a Table, usize)>,
 ) -> ResolvedColumn {
-    let column_expr =
-        |table_id: TableInternalId, table: &Table, column_index: usize| Expr::Column {
-            database: None,
-            table: table_id,
-            column: column_index,
-            is_rowid_alias: table.columns()[column_index].is_rowid_alias(),
-        };
-    let mut sources = sources.into_iter();
-    let (table_id, table, column_index) = sources
-        .next()
-        .expect("a merged column has at least one source");
-    let mut source_columns = SmallVec::new();
-    source_columns.push((table_id, column_index));
-    let first = column_expr(table_id, table, column_index);
-    // Almost all columns have one source, and their value is the plain column.
-    // Return it without the Vec and the Box of a merged column.
-    let Some((table_id, table, column_index)) = sources.next() else {
-        return ResolvedColumn {
-            expr: first,
-            source_columns,
-        };
-    };
-    source_columns.push((table_id, column_index));
-    let mut expressions = vec![
-        Box::new(first),
-        Box::new(column_expr(table_id, table, column_index)),
-    ];
-    for (table_id, table, column_index) in sources {
-        expressions.push(Box::new(column_expr(table_id, table, column_index)));
-        source_columns.push((table_id, column_index));
-    }
-    ResolvedColumn {
-        expr: Expr::MergedColumn(expressions),
-        source_columns,
-    }
+    turso_binder::merge_columns(sources.into_iter().map(|(table_id, table, column_index)| {
+        (
+            table_id,
+            column_index,
+            table.columns()[column_index].is_rowid_alias(),
+        )
+    }))
 }
 
 /// The separate read that finds the unmatched right rows of a RIGHT or FULL JOIN.

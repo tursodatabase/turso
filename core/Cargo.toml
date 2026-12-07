@@ -113,6 +113,7 @@ rand = { workspace = true }
 libm = "0.2"
 turso_macros = { workspace = true }
 turso_ast = { workspace = true }
+turso_binder = { workspace = true }
 miette = { workspace = true }
 strum = { workspace = true }
 parking_lot = { workspace = true, features = ["arc_lock"] }
