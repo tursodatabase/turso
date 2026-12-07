@@ -7,7 +7,7 @@ use turso_core::ast;
 use turso_core::schema::{
     OperatorArg, OperatorSignature, RangeOffsets, BINARY_OPERATORS, PREFIX_OPERATORS,
 };
-use turso_core::types::{Conversion, Order, TextInput, Type};
+use turso_core::types::{Conversion, Order, StrictType, TextInput, Type};
 use turso_core::{Numeric, Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
@@ -238,8 +238,8 @@ impl Type for IntegerType {
         }]
     }
 
-    fn base(&self) -> &str {
-        "integer"
+    fn stored_as(&self) -> StrictType {
+        StrictType::INTEGER
     }
 
     fn coerce(&self) -> Option<Conversion> {

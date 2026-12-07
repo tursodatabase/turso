@@ -2,7 +2,7 @@
 
 use super::{type_param, FormatName, RegisteredType};
 use turso_core::ast;
-use turso_core::types::{Order, TextInput, Type};
+use turso_core::types::{Order, StrictType, TextInput, Type};
 use turso_core::Value;
 
 /// Text of any length.
@@ -24,8 +24,8 @@ impl Type for Text {
         vec![type_param("value", "text")]
     }
 
-    fn base(&self) -> &str {
-        "text"
+    fn stored_as(&self) -> StrictType {
+        StrictType::TEXT
     }
 
     fn input(&self) -> Option<TextInput> {

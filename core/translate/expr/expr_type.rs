@@ -977,7 +977,12 @@ pub(crate) fn stored_value_type(type_def: &TypeDef, schema: &Schema) -> Option<B
 /// STRICT column, so None for ANY and for a name a STRICT column can't be
 /// declared with.
 pub(crate) fn primitive_value_type(primitive: &str) -> Option<BuiltinType> {
-    match StrictType::named(primitive)? {
+    stored_value_type_of(StrictType::named(primitive)?)
+}
+
+/// The kind of value a column stored as `strict_type` holds. None for ANY.
+pub(crate) fn stored_value_type_of(strict_type: StrictType) -> Option<BuiltinType> {
+    match strict_type {
         StrictType::Stores(StorageClass::Integer) => Some(BuiltinType::Integer),
         StrictType::Stores(StorageClass::Real) => Some(BuiltinType::Real),
         StrictType::Stores(StorageClass::Text) => Some(BuiltinType::Text),

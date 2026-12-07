@@ -2,7 +2,7 @@
 
 use super::{FormatName, RegisteredType};
 use turso_core::ast;
-use turso_core::types::{Conversion, Order, Subscript, TextInput, Type};
+use turso_core::types::{Conversion, Order, StrictType, Subscript, TextInput, Type};
 use turso_core::{Result, Value};
 use turso_pg_parser::translator::clip_to_identifier_length;
 
@@ -26,8 +26,8 @@ impl Type for Name {
         }]
     }
 
-    fn base(&self) -> &str {
-        "text"
+    fn stored_as(&self) -> StrictType {
+        StrictType::TEXT
     }
 
     fn input(&self) -> Option<TextInput> {

@@ -4,7 +4,7 @@ use super::{FormatName, RegisteredType};
 use crate::error::sqlstate_error;
 use crate::functions::{invalid_json, jsonb_text};
 use turso_core::ast;
-use turso_core::types::{Conversion, Order, TextInput, Type};
+use turso_core::types::{Conversion, Order, StrictType, TextInput, Type};
 use turso_core::{LimboError, Result, Value};
 use turso_pg_parser::sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED;
 
@@ -27,8 +27,8 @@ impl Type for Json {
         }]
     }
 
-    fn base(&self) -> &str {
-        "text"
+    fn stored_as(&self) -> StrictType {
+        StrictType::TEXT
     }
 
     fn input(&self) -> Option<TextInput> {
@@ -109,8 +109,8 @@ impl Type for Jsonb {
         }]
     }
 
-    fn base(&self) -> &str {
-        "text"
+    fn stored_as(&self) -> StrictType {
+        StrictType::TEXT
     }
 
     fn input(&self) -> Option<TextInput> {

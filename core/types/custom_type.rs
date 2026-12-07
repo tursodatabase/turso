@@ -5,7 +5,7 @@
 //! CREATE TYPE, which is [`UserType`]. The schema keeps a
 //! [`TypeDef`](crate::schema::TypeDef) for each registered type.
 
-use super::EnumValue;
+use super::{EnumValue, StrictType};
 use crate::ast;
 use crate::schema::{OperatorSignature, RangeOffsets};
 use crate::type_ordering::TypeOrdering;
@@ -152,9 +152,8 @@ pub trait Type: Debug + Send + Sync {
     /// parameters a column gives after the type name.
     fn params(&self) -> Vec<ast::TypeParam>;
 
-    /// The SQLite type that holds the stored form: integer, real, text or
-    /// blob.
-    fn base(&self) -> &str;
+    /// The class of value that holds the stored form.
+    fn stored_as(&self) -> StrictType;
 
     /// INPUT: reads text as a value that a column of the type takes, as the
     /// input function of a PostgreSQL type does (`typinput` in pg_type). A
@@ -293,7 +292,6 @@ pub trait Type: Debug + Send + Sync {
 pub struct UserType {
     pub name: String,
     pub params: Vec<ast::TypeParam>,
-    pub base: String,
     pub encode: Option<Box<ast::Expr>>,
     pub coerce: Option<Box<ast::Expr>>,
     pub operators: Vec<ast::TypeOperator>,
@@ -322,7 +320,6 @@ impl UserType {
                 name: "value".to_string(),
                 ty: Some("any".to_string()),
             }],
-            base: "integer".to_string(),
             encode: Some(Box::new(super::enum_type::enum_encode(
                 &crate::schema::type_key::display_name_of_key(&crate::util::dequote(name)),
                 &values,
@@ -346,8 +343,8 @@ impl Type for UserType {
         self.params.clone()
     }
 
-    fn base(&self) -> &str {
-        &self.base
+    fn stored_as(&self) -> StrictType {
+        StrictType::INTEGER
     }
 
     fn encode(&self) -> Option<Conversion> {
@@ -390,7 +387,7 @@ impl Type for UserType {
 
     /// A user type takes a COLLATE when its values are text.
     fn accepts_collate(&self) -> bool {
-        self.base.eq_ignore_ascii_case("text")
+        self.stored_as() == StrictType::TEXT
     }
 }
 

@@ -27,7 +27,7 @@ use input::{DateTimeError, Decoded};
 pub(crate) use operators::{register_date_operator_functions, DateOperator};
 use std::sync::Arc;
 use turso_core::ast;
-use turso_core::types::{Conversion, Order, TextInput, TextOutput, TextOutputFn, Type};
+use turso_core::types::{Conversion, Order, StrictType, TextInput, TextOutput, TextOutputFn, Type};
 use turso_core::{Connection, Numeric, Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DATETIME_FIELD_OVERFLOW, SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -97,8 +97,8 @@ impl Type for DateTime {
         }]
     }
 
-    fn base(&self) -> &str {
-        "integer"
+    fn stored_as(&self) -> StrictType {
+        StrictType::INTEGER
     }
 
     fn input(&self) -> Option<TextInput> {

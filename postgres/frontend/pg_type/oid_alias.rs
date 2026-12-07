@@ -6,7 +6,7 @@ use super::regtype::regtype_oid_of_text;
 use super::{FormatName, RegisteredType};
 use std::sync::Arc;
 use turso_core::ast;
-use turso_core::types::{Conversion, Order, TextInput, Type};
+use turso_core::types::{Conversion, Order, StrictType, TextInput, Type};
 use turso_core::{Connection, LimboError, Result, Value};
 
 /// An oid alias value is the oid of the object, stored as that integer.
@@ -50,8 +50,8 @@ impl Type for OidAlias {
         }]
     }
 
-    fn base(&self) -> &str {
-        "integer"
+    fn stored_as(&self) -> StrictType {
+        StrictType::INTEGER
     }
 
     fn input(&self) -> Option<TextInput> {

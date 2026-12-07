@@ -3,7 +3,7 @@
 use super::{is_c_space, FormatName, RegisteredType};
 use crate::error::sqlstate_error;
 use turso_core::ast;
-use turso_core::types::{Conversion, Order, TextInput, TextOutput, Type};
+use turso_core::types::{Conversion, Order, StrictType, TextInput, TextOutput, Type};
 use turso_core::{Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION,
@@ -53,8 +53,8 @@ impl Type for MacAddress {
         }]
     }
 
-    fn base(&self) -> &str {
-        "blob"
+    fn stored_as(&self) -> StrictType {
+        StrictType::BLOB
     }
 
     fn input(&self) -> Option<TextInput> {

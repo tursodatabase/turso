@@ -3,7 +3,7 @@
 use super::{FormatName, RegisteredType};
 use crate::error::sqlstate_error;
 use turso_core::ast;
-use turso_core::types::{Order, TextInput, Type};
+use turso_core::types::{Order, StrictType, TextInput, Type};
 use turso_core::{LimboError, Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_TEXT_REPRESENTATION,
@@ -26,8 +26,8 @@ impl Type for Bytea {
         }]
     }
 
-    fn base(&self) -> &str {
-        "blob"
+    fn stored_as(&self) -> StrictType {
+        StrictType::BLOB
     }
 
     fn input(&self) -> Option<TextInput> {

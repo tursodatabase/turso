@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use turso_core::ast;
 use turso_core::type_ordering::{OrderingDef, TypeOrdering};
-use turso_core::types::{Order, TextInput, Type};
+use turso_core::types::{Order, StrictType, TextInput, Type};
 use turso_core::{Value, ValueRef};
 
 /// Text that is padded with spaces to `maxlen` characters. A column declared
@@ -35,8 +35,8 @@ impl Type for BpChar {
         vec![type_param("value", "text"), type_param("maxlen", "integer")]
     }
 
-    fn base(&self) -> &str {
-        "text"
+    fn stored_as(&self) -> StrictType {
+        StrictType::TEXT
     }
 
     fn input(&self) -> Option<TextInput> {

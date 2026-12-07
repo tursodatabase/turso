@@ -140,7 +140,7 @@ use crate::sync::Arc;
 use crate::sync::Mutex;
 use crate::translate::collate::{key_collation, CollationSeq, TextCollation};
 use crate::translate::expr::expr_type::{
-    column_type, primitive_value_type, stored_value_type, BuiltinType, ExprType,
+    column_type, stored_value_type, stored_value_type_of, BuiltinType, ExprType,
 };
 use crate::translate::plan::{BitSet, ColumnMask, Plan};
 use crate::util::{
@@ -737,11 +737,11 @@ impl TypeDef {
     /// The definition of the built-in type `ty`: a type that is written in
     /// Rust and that every database of the dialect has.
     pub fn builtin(ty: &dyn crate::types::Type) -> crate::Result<Self> {
-        let Some(stored) = primitive_value_type(ty.base()) else {
+        let Some(stored) = stored_value_type_of(ty.stored_as()) else {
             return Err(crate::LimboError::InternalError(format!(
-                "built-in type {} has BASE {}",
+                "built-in type {} is stored as {}",
                 ty.name(),
-                ty.base()
+                ty.stored_as().name()
             )));
         };
         if ty.can_be_rowid_alias() && !(stored == BuiltinType::Integer && ty.encode().is_none()) {
@@ -888,7 +888,7 @@ impl TypeDef {
             domain_checks: std::vec::Vec::new(),
             kind: TypeDefKind::Custom {
                 params: ty.params(),
-                base: ty.base().to_string(),
+                base: ty.stored_as().name().to_lowercase(),
                 encode: ty.encode(),
                 coerce: ty.coerce(),
                 cast: ty.cast(),
@@ -949,6 +949,7 @@ impl TypeDef {
         }
     }
 
+    /// FIXME(pg-catalog): This is how `check_comparable` lets `text` compare with the types that have an implicit cast to it, such as name and bpchar. A lookup of the operator in pg_operator, which the dialect already does after this check, replaces it.
     /// Whether this is a built-in type that takes the plain type of its own
     /// name, as the registered `text` takes TEXT. It is the type that a
     /// plain value of that storage class has.
@@ -2397,35 +2398,23 @@ impl Schema {
     pub fn plain_value_type(&self, type_name: &str, value_type: &str) -> Result<StrictType> {
         let mut input_type = value_type.to_string();
         let mut seen = vec![type_name.to_lowercase()];
-        loop {
-            if self.names_its_own_storage_class(&input_type) {
-                break;
-            }
+        while let Some(next) = self
+            .resolve_type_unchecked(&input_type)?
+            .filter(ResolvedType::is_domain)
+        {
             if seen.contains(&input_type.to_lowercase()) {
                 return Err(LimboError::ParseError(format!(
                     "the value types of type {type_name} lead back to type {input_type}"
                 )));
             }
-            match self.resolve_type_unchecked(&input_type)? {
-                Some(next) => {
-                    seen.push(input_type.to_lowercase());
-                    input_type = next.input_type().to_string();
-                }
-                None => break,
-            }
+            seen.push(input_type.to_lowercase());
+            input_type = next.input_type().to_string();
         }
         StrictType::named(&input_type).ok_or_else(|| {
             LimboError::ParseError(format!(
                 "type {type_name} takes values of type {input_type}, which is not INTEGER, REAL, TEXT, BLOB, ANY or a custom type"
             ))
         })
-    }
-
-    /// Whether `type_name` is a built-in type that takes the plain type of
-    /// its own name, as the registered `text` takes TEXT.
-    fn names_its_own_storage_class(&self, type_name: &str) -> bool {
-        self.get_type_def_unchecked(type_name)
-            .is_some_and(|type_def| type_def.is_storage_class_type())
     }
 
     /// `type_def` itself, or the type a domain is based on: a domain stores,
@@ -2565,11 +2554,10 @@ impl Schema {
             match self.type_registry.get(&current) {
                 Some(td) => {
                     chain.try_push(Arc::clone(td))?;
-                    let base = type_registry_key(td.base());
-                    if td.is_storage_class_type() {
+                    current = type_registry_key(td.base());
+                    if !td.is_domain {
                         return Ok((current, chain));
                     }
-                    current = base;
                 }
                 None => {
                     // current is not in the registry — it's a primitive
@@ -9611,8 +9599,8 @@ mod tests {
             }]
         }
 
-        fn base(&self) -> &str {
-            "text"
+        fn stored_as(&self) -> StrictType {
+            StrictType::TEXT
         }
 
         fn order(&self) -> crate::types::Order {

@@ -4,7 +4,7 @@ use super::{FormatName, RegisteredType};
 use crate::error::sqlstate_error;
 use turso_core::ast;
 use turso_core::type_ordering::TypeOrdering;
-use turso_core::types::{Conversion, Order, TextInput, Type};
+use turso_core::types::{Conversion, Order, StrictType, TextInput, Type};
 use turso_core::{ArrayValue, Numeric, Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_CANNOT_COERCE, SQLSTATE_INVALID_TEXT_REPRESENTATION,
@@ -170,8 +170,8 @@ impl Type for Vector {
         }]
     }
 
-    fn base(&self) -> &str {
-        "blob"
+    fn stored_as(&self) -> StrictType {
+        StrictType::BLOB
     }
 
     fn input(&self) -> Option<TextInput> {

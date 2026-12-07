@@ -68,6 +68,11 @@ pub enum StrictType {
 }
 
 impl StrictType {
+    pub const INTEGER: Self = Self::Stores(StorageClass::Integer);
+    pub const REAL: Self = Self::Stores(StorageClass::Real);
+    pub const TEXT: Self = Self::Stores(StorageClass::Text);
+    pub const BLOB: Self = Self::Stores(StorageClass::Blob);
+
     /// The STRICT column type named `type_name`, which may be quoted as a
     /// whole like `"INT"`. None for a name a STRICT table refuses, such as
     /// FLOAT.

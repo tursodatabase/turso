@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use turso_core::ast;
 use turso_core::type_ordering::{OrderingDef, TypeOrdering};
-use turso_core::types::{Conversion, Order, TextInput, TextOutput, TextOutputFn, Type};
+use turso_core::types::{Conversion, Order, StrictType, TextInput, TextOutput, TextOutputFn, Type};
 use turso_core::{Result, Value, ValueRef};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_BINARY_REPRESENTATION,
@@ -55,8 +55,8 @@ impl Type for Network {
         }]
     }
 
-    fn base(&self) -> &str {
-        "blob"
+    fn stored_as(&self) -> StrictType {
+        StrictType::BLOB
     }
 
     fn input(&self) -> Option<TextInput> {

@@ -19,6 +19,7 @@ use turso_core::types::Conversion;
 use turso_core::types::EnumValue;
 use turso_core::types::IOResultOr;
 use turso_core::types::Order;
+use turso_core::types::StrictType;
 use turso_core::types::Type;
 use turso_core::vdbe::Register;
 use turso_core::ConnectOpts;
@@ -1698,8 +1699,8 @@ impl Type for Truth {
         vec![value_param("integer")]
     }
 
-    fn base(&self) -> &str {
-        "integer"
+    fn stored_as(&self) -> StrictType {
+        StrictType::INTEGER
     }
 
     fn is_type_of_conditions(&self) -> bool {
@@ -1724,8 +1725,8 @@ impl Type for Verdict {
         vec![value_param("integer")]
     }
 
-    fn base(&self) -> &str {
-        "integer"
+    fn stored_as(&self) -> StrictType {
+        StrictType::INTEGER
     }
 
     fn is_type_of_conditions(&self) -> bool {
@@ -1751,8 +1752,8 @@ impl Type for EncodedRowid {
         vec![value_param("integer")]
     }
 
-    fn base(&self) -> &str {
-        "integer"
+    fn stored_as(&self) -> StrictType {
+        StrictType::INTEGER
     }
 
     fn encode(&self) -> Option<Conversion> {
@@ -2271,8 +2272,8 @@ impl Type for Labelled {
         vec![value_param("text")]
     }
 
-    fn base(&self) -> &str {
-        "integer"
+    fn stored_as(&self) -> StrictType {
+        StrictType::INTEGER
     }
 
     fn encode(&self) -> Option<Conversion> {
@@ -2492,8 +2493,8 @@ impl Type for Loud {
         vec![value_param("text")]
     }
 
-    fn base(&self) -> &str {
-        "text"
+    fn stored_as(&self) -> StrictType {
+        StrictType::TEXT
     }
 
     fn encode(&self) -> Option<Conversion> {

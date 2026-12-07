@@ -4,7 +4,7 @@ use super::{type_param, FormatName, RegisteredType};
 use turso_core::ast;
 use turso_core::schema::{OperatorArg, OperatorSignature, RangeOffsets};
 use turso_core::type_ordering::TypeOrdering;
-use turso_core::types::{Order, TextInput, TextOutput, Type};
+use turso_core::types::{Order, StrictType, TextInput, TextOutput, Type};
 use turso_core::{
     fit_stored_numeric, format_numeric_text, stored_numeric_from_text, stored_numeric_text,
     LimboError, Numeric, Result, Value,
@@ -46,8 +46,8 @@ impl Type for NumericType {
         ]
     }
 
-    fn base(&self) -> &str {
-        "blob"
+    fn stored_as(&self) -> StrictType {
+        StrictType::BLOB
     }
 
     fn input(&self) -> Option<TextInput> {
