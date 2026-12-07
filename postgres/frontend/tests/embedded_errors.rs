@@ -675,6 +675,37 @@ fn foreign_key_restrict_reports_restrict_violation() {
 }
 
 #[test]
+fn foreign_key_restrict_applies_only_to_its_own_action() {
+    for (actions, sql) in [
+        (
+            "ON DELETE RESTRICT ON UPDATE NO ACTION",
+            "UPDATE parent SET id = 2",
+        ),
+        (
+            "ON DELETE NO ACTION ON UPDATE RESTRICT",
+            "DELETE FROM parent",
+        ),
+    ] {
+        let (_io, conn) = pg_connection_with_fk();
+        conn.execute("CREATE TABLE parent (id INT PRIMARY KEY)")
+            .unwrap();
+        conn.execute(format!(
+            "CREATE TABLE child (pid INT REFERENCES parent(id) {actions})"
+        ))
+        .unwrap();
+        conn.execute("INSERT INTO parent VALUES (1)").unwrap();
+        conn.execute("INSERT INTO child VALUES (1)").unwrap();
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "23503", "{actions}: {sql}");
+        assert_eq!(
+            constraint_violation(&e).detail.as_deref(),
+            Some("Key (id)=(1) is still referenced from table \"child\"."),
+            "{actions}: {sql}"
+        );
+    }
+}
+
+#[test]
 fn foreign_key_restrict_reports_a_row_that_references_its_own_old_key() {
     let (_io, conn) = pg_connection_with_fk();
     conn.execute(

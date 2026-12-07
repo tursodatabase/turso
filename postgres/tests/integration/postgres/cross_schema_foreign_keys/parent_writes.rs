@@ -84,8 +84,18 @@ fn delete_of_a_public_row_that_a_table_of_a_schema_references_fails(db: TempData
         .execute("DELETE FROM customers WHERE id = 1")
         .unwrap_err();
 
-    // THEN: the delete fails and the customer stays.
+    // THEN: the delete fails, names the child table by its bare name, and
+    // the customer stays.
     assert_eq!(error.sqlstate, "23503");
+    assert_eq!(
+        error.message,
+        r#"update or delete on table "customers" violates foreign key constraint "orders_customer_id_fkey" on table "orders""#
+    );
+    assert_eq!(
+        error.detail.as_deref(),
+        Some(r#"Key (id)=(1) is still referenced from table "orders"."#)
+    );
+    assert_eq!(error.table_name.as_deref(), Some("orders"));
     assert_eq!(rows(&conn, "SELECT id FROM customers"), "1");
 }
 
