@@ -1898,12 +1898,7 @@ pub fn translate_create_table(
                 resolver,
                 database_id,
                 sqlite_schema_cursor_id,
-                &autoinc_seq_name,
-                1,        // start
-                1,        // increment
-                1,        // min
-                i64::MAX, // max
-                false,    // cycle
+                &crate::schema::Sequence::autoincrement(autoinc_seq_name),
             )?;
         }
     }

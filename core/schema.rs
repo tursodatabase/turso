@@ -1247,6 +1247,19 @@ impl Sequence {
             cycle,
         })
     }
+
+    /// The sequence that CREATE TABLE makes for an AUTOINCREMENT column. It
+    /// counts up from 1 to `i64::MAX`, and it does not cycle.
+    pub fn autoincrement(name: String) -> Self {
+        Self {
+            name,
+            start_value: 1,
+            increment_by: 1,
+            min_value: 1,
+            max_value: i64::MAX,
+            cycle: false,
+        }
+    }
 }
 
 /// Type of schema object for conflict checking
@@ -4772,15 +4785,7 @@ impl Schema {
                             .sequences
                             .entry(normalize_ident(rules, &seq_name))
                         {
-                            let seq = Sequence::new(
-                                seq_name.clone(),
-                                Some(1),
-                                Some(1),
-                                None,
-                                None,
-                                false,
-                            )?;
-                            e.insert(Arc::new(seq));
+                            e.insert(Arc::new(Sequence::autoincrement(seq_name)));
                         }
                     }
                 }
