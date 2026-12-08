@@ -36,10 +36,11 @@ fn builtin_catalog(
     }
 
     #[cfg(feature = "json")]
-    {
-        builder = builder
-            .internal_vtab(crate::json::vtab::JsonVirtualTable::json_each())?
-            .internal_vtab(crate::json::vtab::JsonVirtualTable::json_tree())?;
+    for (name, table) in json_tables()? {
+        builder = builder.table(
+            crate::util::normalize_ident(rules, name),
+            with_rules(table, rules),
+        );
     }
     #[cfg(feature = "cli_only")]
     {
@@ -86,8 +87,33 @@ fn pragma_tables() -> crate::Result<&'static [(String, Arc<Table>)]> {
     Ok(TABLES.get_or_init(|| tables))
 }
 
-/// The pragma table `table`, with `rules` to compare the names of its
-/// columns. Schemas with the rules that the shared tables have share them.
+/// The `json_each` and `json_tree` tables, by name. Like the pragma tables,
+/// they hold no state of a database, so every schema shares them.
+#[cfg(feature = "json")]
+fn json_tables() -> crate::Result<&'static [(String, Arc<Table>)]> {
+    // Built once per process: each build parses the column definitions of
+    // the tables, and each database kept its own copy of them.
+    static TABLES: OnceLock<Vec<(String, Arc<Table>)>> = OnceLock::new();
+    if let Some(tables) = TABLES.get() {
+        return Ok(tables);
+    }
+    let tables = [
+        crate::json::vtab::JsonVirtualTable::json_each(),
+        crate::json::vtab::JsonVirtualTable::json_tree(),
+    ]
+    .into_iter()
+    .map(|table| {
+        let vtab = VirtualTable::wrap_internal_table(table, SqliteIdentRules::get())?;
+        Ok((vtab.name.clone(), Arc::new(Table::Virtual(vtab))))
+    })
+    .collect::<crate::Result<Vec<_>>>()?;
+    // Threads that race here build the same tables. The first one wins.
+    Ok(TABLES.get_or_init(|| tables))
+}
+
+/// The shared pragma or JSON table `table`, with `rules` to compare the names
+/// of its columns. Schemas with the rules that the shared tables have share
+/// them.
 fn with_rules(table: &Arc<Table>, rules: &'static dyn IdentRules) -> Arc<Table> {
     let Table::Virtual(vtab) = table.as_ref() else {
         return Arc::clone(table);
