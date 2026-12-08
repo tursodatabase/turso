@@ -71,6 +71,10 @@ PRAGMA max_page_count;
 PRAGMA max_page_count = 1000000;
 ```
 
+As in SQLite, the value must be a whole integer, decimal or hexadecimal. A value that
+is not an integer, or that is negative, keeps the current maximum. A value larger
+than 4294967294 sets 4294967294.
+
 ### freelist_count
 
 Returns the number of unused pages in the database file.
@@ -396,8 +400,11 @@ PRAGMA synchronous = FULL;   -- fsync after every transaction (safest)
 ```
 
 Turso accepts `OFF`, `NORMAL`, and `FULL`, by name or by number (`0`, `1`, `2`).
-Anything else becomes `FULL`. `PRAGMA synchronous;` returns the number of the mode
-you set.
+As in SQLite, `NO`, `FALSE` and `OFF` are `OFF`, and `YES`, `TRUE` and `ON` are
+`NORMAL`. A value that starts with a digit is read as an integer, and its value modulo
+256 counts. Because SQLite wraps the level at 8, `7` and `8` are `OFF` and `9` is
+`NORMAL`. Any other value becomes `FULL`, where SQLite sets `NORMAL`.
+`PRAGMA synchronous;` returns the number of the mode you set.
 
 With `NORMAL`, a commit does not fsync the WAL. The fsyncs happen at checkpoint
 time instead.
@@ -415,6 +422,10 @@ PRAGMA temp_store = 0;    -- DEFAULT
 PRAGMA temp_store = 1;    -- FILE
 PRAGMA temp_store = 2;    -- MEMORY
 ```
+
+As in SQLite, the names `DEFAULT`, `FILE` and `MEMORY` are also accepted. A value
+that starts with `0`, `1` or `2` reads as that number, so `'1x'` is `FILE`. Any
+other value reads as `DEFAULT`.
 
 ### busy_timeout
 

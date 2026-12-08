@@ -153,3 +153,91 @@ expect {
     0
     0
 }
+
+# synchronous reads its value with the rules of SQLite's getSafetyLevel(): a
+# value that starts with a digit counts by the low byte of its sqlite3Atoi()
+# value, and the level wraps at 8. The words on and yes are NORMAL.
+test pragma-synchronous-values {
+    PRAGMA synchronous = +0;
+    PRAGMA synchronous;
+    PRAGMA synchronous = yes;
+    PRAGMA synchronous;
+    PRAGMA synchronous = no;
+    PRAGMA synchronous;
+    PRAGMA synchronous = '1x';
+    PRAGMA synchronous;
+    PRAGMA synchronous = 7;
+    PRAGMA synchronous;
+    PRAGMA synchronous = 9;
+    PRAGMA synchronous;
+    PRAGMA synchronous = full;
+    PRAGMA synchronous;
+    PRAGMA synchronous = 256;
+    PRAGMA synchronous;
+}
+expect {
+    0
+    1
+    0
+    1
+    0
+    1
+    2
+    0
+}
+
+# temp_store reads only the first digit of its value, and a value that is not
+# a mode reads as DEFAULT.
+test pragma-temp-store-values {
+    PRAGMA temp_store = +2;
+    PRAGMA temp_store;
+    PRAGMA temp_store = abc;
+    PRAGMA temp_store;
+    PRAGMA temp_store = '1x';
+    PRAGMA temp_store;
+    PRAGMA temp_store = 3;
+    PRAGMA temp_store;
+}
+expect {
+    2
+    0
+    1
+    0
+}
+
+# max_page_count reads its value with the rules of SQLite's
+# sqlite3DecOrHexToI64(). A value that is not an integer, or that is negative,
+# keeps the current maximum, and a large value is clamped.
+test pragma-max-page-count-values {
+    PRAGMA max_page_count = '100';
+    PRAGMA max_page_count = '100x';
+    PRAGMA max_page_count = -5;
+    PRAGMA max_page_count = ' 200 ';
+    PRAGMA max_page_count = 1e3;
+    PRAGMA max_page_count = 99999999999;
+}
+expect {
+    100
+    100
+    100
+    200
+    200
+    4294967294
+}
+
+# sqlite3DecOrHexToI64() reads the leading signs, spaces, tabs, newlines and
+# digits and one byte after them, and allows SQLite's spaces around the
+# number. The quoted values below hold a carriage return, a vertical tab and
+# a form feed.
+test pragma-max-page-count-control-spaces {
+    PRAGMA max_page_count = '300';
+    PRAGMA max_page_count = '7junk';
+    PRAGMA max_page_count = '8';
+    PRAGMA max_page_count = '9';
+}
+expect {
+    300
+    7
+    8
+    8
+}
