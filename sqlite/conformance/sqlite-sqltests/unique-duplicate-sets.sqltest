@@ -1,0 +1,121 @@
+# CREATE TABLE makes one automatic index for two UNIQUE or PRIMARY KEY
+# constraints that have the same columns, as SQLite does in
+# sqlite3CreateIndex. Two constraints are the same only when each column
+# also has the same collation: the COLLATE of the constraint, else the
+# collation of the column. When the kept constraint has no ON CONFLICT
+# clause, it uses the clause of the dropped one.
+
+@database :memory:
+
+@cross-check-integrity
+test unique-sets-with-different-collations-make-two-indexes {
+    CREATE TABLE t(a TEXT, UNIQUE(a), UNIQUE(a COLLATE NOCASE));
+    INSERT INTO t VALUES ('A');
+    INSERT OR IGNORE INTO t VALUES ('a');
+    SELECT a FROM t;
+    SELECT name FROM sqlite_schema WHERE type = 'index' ORDER BY name;
+}
+expect {
+    A
+    sqlite_autoindex_t_1
+    sqlite_autoindex_t_2
+}
+
+test unique-set-with-nocase-collation-is-enforced {
+    CREATE TABLE t(a TEXT, UNIQUE(a), UNIQUE(a COLLATE NOCASE));
+    INSERT INTO t VALUES ('A');
+    INSERT INTO t VALUES ('a');
+}
+expect error {
+    UNIQUE constraint failed: t.a
+}
+
+@cross-check-integrity
+test unique-sets-compare-the-collation-of-the-column {
+    CREATE TABLE t(a TEXT COLLATE NOCASE, UNIQUE(a), UNIQUE(a COLLATE BINARY));
+    INSERT INTO t VALUES ('A');
+    INSERT OR IGNORE INTO t VALUES ('a');
+    SELECT a FROM t;
+    SELECT name FROM sqlite_schema WHERE type = 'index' ORDER BY name;
+}
+expect {
+    A
+    sqlite_autoindex_t_1
+    sqlite_autoindex_t_2
+}
+
+test unique-sets-with-the-same-effective-collation-make-one-index {
+    CREATE TABLE t1(a TEXT COLLATE NOCASE UNIQUE, UNIQUE(a));
+    CREATE TABLE t2(a TEXT UNIQUE COLLATE NOCASE, UNIQUE(a COLLATE nocase));
+    SELECT name FROM sqlite_schema WHERE type = 'index' ORDER BY name;
+}
+expect {
+    sqlite_autoindex_t1_1
+    sqlite_autoindex_t2_1
+}
+
+test composite-unique-sets-with-different-collations-make-two-indexes {
+    CREATE TABLE t(a, b, UNIQUE(a, b), UNIQUE(a, b COLLATE NOCASE));
+    SELECT name FROM sqlite_schema WHERE type = 'index' ORDER BY name;
+}
+expect {
+    sqlite_autoindex_t_1
+    sqlite_autoindex_t_2
+}
+
+@cross-check-integrity
+test unique-sets-with-different-collations-keep-their-own-on-conflict {
+    CREATE TABLE t(a TEXT, UNIQUE(a) ON CONFLICT IGNORE, UNIQUE(a COLLATE NOCASE) ON CONFLICT REPLACE);
+    INSERT INTO t VALUES ('A');
+    INSERT INTO t VALUES ('A');
+    INSERT INTO t VALUES ('a');
+    SELECT a FROM t;
+}
+expect {
+    a
+}
+
+@cross-check-integrity
+test dropped-unique-set-gives-its-on-conflict-to-the-kept-set {
+    CREATE TABLE t(a INT, UNIQUE(a), UNIQUE(a) ON CONFLICT IGNORE);
+    INSERT INTO t VALUES (1);
+    INSERT INTO t VALUES (1);
+    SELECT count(*) FROM t;
+}
+expect {
+    1
+}
+
+@cross-check-integrity
+test dropped-composite-unique-set-gives-its-on-conflict-to-the-kept-set {
+    CREATE TABLE t(a INT, b INT, UNIQUE(a, b), UNIQUE(a DESC, b) ON CONFLICT IGNORE);
+    INSERT INTO t VALUES (1, 2);
+    INSERT INTO t VALUES (1, 2);
+    SELECT count(*) FROM t;
+}
+expect {
+    1
+}
+
+@cross-check-integrity
+test dropped-primary-key-gives-its-on-conflict-to-the-kept-unique-set {
+    CREATE TABLE t(a INT UNIQUE, b, PRIMARY KEY(a) ON CONFLICT REPLACE);
+    INSERT INTO t VALUES (1, 'x');
+    INSERT INTO t VALUES (1, 'y');
+    SELECT a, b FROM t;
+    SELECT name, origin FROM pragma_index_list('t');
+}
+expect {
+    1|y
+    sqlite_autoindex_t_1|pk
+}
+
+test kept-unique-set-keeps-its-own-on-conflict {
+    CREATE TABLE t(a TEXT, UNIQUE(a) ON CONFLICT IGNORE, UNIQUE(a));
+    INSERT INTO t VALUES ('A');
+    INSERT INTO t VALUES ('A');
+    SELECT count(*) FROM t;
+}
+expect {
+    1
+}
