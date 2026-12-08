@@ -768,3 +768,203 @@ expect {
     p|2|n
     pu|0|n
 }
+
+# A foreign key depends on its referenced table and on the index in
+# conindid. DROP without CASCADE refuses to drop them while the foreign key
+# exists.
+
+test fk-drop-index-of-foreign-key {
+    CREATE TABLE p (id int, u int);
+    CREATE UNIQUE INDEX pu ON p (u);
+    CREATE TABLE c (b int REFERENCES p (u));
+    DROP INDEX pu;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index pu because other objects depend on it
+}
+
+test fk-drop-index-if-exists-of-foreign-key {
+    CREATE TABLE p (id int, u int);
+    CREATE UNIQUE INDEX pu ON p (u);
+    CREATE TABLE c (b int REFERENCES p (u));
+    DROP INDEX IF EXISTS pu;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index pu because other objects depend on it
+}
+
+test fk-drop-index-of-foreign-key-in-other-schema {
+    CREATE SCHEMA s;
+    CREATE TABLE s.p (id int, u int);
+    CREATE UNIQUE INDEX pu ON s.p (u);
+    CREATE TABLE c (b int REFERENCES s.p (u));
+    DROP INDEX s.pu;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index s.pu because other objects depend on it
+}
+
+test fk-drop-index-of-self-referencing-foreign-key {
+    CREATE TABLE t (id int, u int, r int);
+    CREATE UNIQUE INDEX tu ON t (u);
+    ALTER TABLE t ADD FOREIGN KEY (r) REFERENCES t (u);
+    DROP INDEX tu;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index tu because other objects depend on it
+}
+
+# Only the index in conindid is a dependency. Another index with the same
+# columns can be dropped.
+test fk-drop-older-of-two-indexes-of-foreign-key {
+    CREATE TABLE p (id int, u int);
+    CREATE UNIQUE INDEX z ON p (u);
+    CREATE UNIQUE INDEX a ON p (u);
+    CREATE TABLE c (b int REFERENCES p (u));
+    DROP INDEX z;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index z because other objects depend on it
+}
+
+test fk-drop-newer-of-two-indexes-of-foreign-key {
+    CREATE TABLE p (id int, u int);
+    CREATE UNIQUE INDEX z ON p (u);
+    CREATE UNIQUE INDEX a ON p (u);
+    CREATE TABLE c (b int REFERENCES p (u));
+    DROP INDEX a;
+    SELECT conindid::regclass::text FROM pg_constraint WHERE contype = 'f';
+}
+expect {
+    z
+}
+
+test fk-drop-unique-index-when-foreign-key-uses-primary-key {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE UNIQUE INDEX pid ON p (id);
+    CREATE TABLE c (b int REFERENCES p);
+    CREATE TABLE d (b int REFERENCES p (id));
+    DROP INDEX pid;
+    SELECT conrelid::regclass::text, conindid::regclass::text FROM pg_constraint
+    WHERE contype = 'f' ORDER BY 1;
+}
+expect {
+    c|p_pkey
+    d|p_pkey
+}
+
+test fk-drop-index-after-drop-of-child {
+    CREATE TABLE p (id int, u int);
+    CREATE UNIQUE INDEX pu ON p (u);
+    CREATE TABLE c (b int REFERENCES p (u));
+    DROP TABLE c;
+    DROP INDEX pu;
+    SELECT count(*) FROM pg_class WHERE relname = 'pu';
+}
+expect {
+    0
+}
+
+test fk-drop-referenced-table {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (b int REFERENCES p);
+    DROP TABLE p;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop table p because other objects depend on it
+}
+
+test fk-drop-table-referenced-from-other-schema {
+    CREATE SCHEMA s;
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE s.c (b int REFERENCES p);
+    DROP TABLE p;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop table p because other objects depend on it
+}
+
+test fk-drop-table-referenced-by-added-foreign-key {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (b int);
+    ALTER TABLE c ADD CONSTRAINT f FOREIGN KEY (b) REFERENCES p;
+    DROP TABLE p;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop table p because other objects depend on it
+}
+
+test fk-drop-self-referencing-table {
+    CREATE TABLE t (id int PRIMARY KEY, parent int REFERENCES t);
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    DROP TABLE t;
+    SELECT count(*) FROM pg_class WHERE relname = 't';
+}
+expect {
+    0
+}
+
+test fk-drop-parent-and-child-in-one-statement {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (b int REFERENCES p);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    DROP TABLE p, c;
+    SELECT count(*) FROM pg_class WHERE relname IN ('p', 'c');
+}
+expect {
+    0
+}
+
+test fk-drop-child-and-parent-in-one-statement {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (b int REFERENCES p);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    DROP TABLE c, p;
+    SELECT count(*) FROM pg_class WHERE relname IN ('p', 'c');
+}
+expect {
+    0
+}
+
+test fk-drop-two-tables-that-reference-each-other {
+    CREATE TABLE p (id int PRIMARY KEY, cid int);
+    CREATE TABLE c (id int PRIMARY KEY, pid int REFERENCES p);
+    ALTER TABLE p ADD FOREIGN KEY (cid) REFERENCES c;
+    DROP TABLE p, c;
+    SELECT count(*) FROM pg_class WHERE relname IN ('p', 'c');
+}
+expect {
+    0
+}
+
+test fk-drop-referenced-table-and-other-table {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE x (id int);
+    CREATE TABLE c (b int REFERENCES p);
+    DROP TABLE x, p;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop desired object\(s\) because other objects depend on them
+}
+
+test fk-drop-referenced-table-and-one-of-its-children {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (b int REFERENCES p);
+    CREATE TABLE d (b int REFERENCES p);
+    DROP TABLE p, c;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop desired object\(s\) because other objects depend on them
+}
