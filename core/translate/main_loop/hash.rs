@@ -10,6 +10,9 @@ use crate::translate::plan::ColumnUsedMask;
 /// Payload layout metadata recorded during hash-build planning or reuse.
 pub(super) struct HashBuildPayloadInfo {
     pub payload_columns: Vec<MaterializedColumnRef>,
+    /// Indexes into `payload_columns` of the values whose text subtype the hash
+    /// table stores after the payload values. See [payload_subtype_indexes].
+    pub payload_subtypes: Vec<usize>,
     pub key_affinities: String,
     pub use_bloom_filter: bool,
     pub bloom_filter_cursor_id: CursorID,
@@ -19,6 +22,7 @@ pub(super) struct HashBuildPayloadInfo {
 /// Static configuration for a fresh hash-table build.
 struct HashBuildConfig {
     payload_columns: Vec<MaterializedColumnRef>,
+    payload_subtypes: Vec<usize>,
     payload_signature_columns: ColumnUsedMask,
     key_affinities: String,
     collations: Vec<CollationSeq>,
@@ -147,6 +151,11 @@ impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
                     (payload_columns, payload_signature_columns, false)
                 }
             };
+        let payload_subtypes = if uses_materialized_keys_and_payload {
+            Vec::new()
+        } else {
+            payload_subtype_indexes(build_table, &payload_signature_columns)?
+        };
 
         let bloom_filter_cursor_id = if uses_materialized_keys_and_payload {
             materialized_cursor_id.expect("materialized input cursor is required")
@@ -174,6 +183,7 @@ impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
         {
             return Ok(HashBuildPlan::Reuse(HashBuildPayloadInfo {
                 payload_columns,
+                payload_subtypes,
                 key_affinities,
                 use_bloom_filter,
                 bloom_filter_cursor_id,
@@ -191,6 +201,7 @@ impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
             planner: self,
             config: HashBuildConfig {
                 payload_columns,
+                payload_subtypes,
                 payload_signature_columns,
                 key_affinities,
                 collations,
@@ -202,6 +213,31 @@ impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
             },
         })))
     }
+}
+
+/// Indexes into the payload of the build table's virtual generated columns.
+///
+/// The hash table stores the payload values as a record, and a record has no
+/// place for a text subtype. A stored column has no subtype to lose, because it
+/// is read from a record too. A virtual generated column is computed by the
+/// build, and can give JSON text (`b AS (json_array(a))`). The probe side must
+/// still see JSON there, as it does when it reads the column from the table.
+fn payload_subtype_indexes(
+    build_table: &JoinedTable,
+    payload_signature_columns: &ColumnUsedMask,
+) -> Result<Vec<usize>> {
+    let columns = build_table.columns();
+    Ok(payload_signature_columns
+        .iter()
+        .enumerate()
+        .filter(|(_, col_idx)| {
+            matches!(
+                columns.get(*col_idx).map(|c| c.generated_type()),
+                Some(GeneratedType::Virtual { .. })
+            )
+        })
+        .map(|(i, _)| i)
+        .try_collect()?)
 }
 
 impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
@@ -340,8 +376,9 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
         }
 
         let num_payload = config.payload_columns.len();
+        let num_payload_regs = num_payload + config.payload_subtypes.len();
         let (payload_start_reg, mut payload_info) = if num_payload > 0 {
-            let payload_reg = planner.program.alloc_registers(num_payload);
+            let payload_reg = planner.program.alloc_registers(num_payload_regs);
             for (i, col_idx) in config.payload_signature_columns.iter().enumerate() {
                 match build_table
                     .columns()
@@ -388,10 +425,19 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
                     ),
                 };
             }
+            // Save the subtype of each virtual generated column after the payload
+            // values. The probe side puts it back after it reads a row.
+            for (j, &i) in config.payload_subtypes.iter().enumerate() {
+                planner.program.emit_insn(Insn::GetSubtype {
+                    src_reg: payload_reg + i,
+                    dest_reg: payload_reg + num_payload + j,
+                });
+            }
             (
                 Some(payload_reg),
                 HashBuildPayloadInfo {
                     payload_columns: config.payload_columns.clone(),
+                    payload_subtypes: config.payload_subtypes.clone(),
                     key_affinities: config.key_affinities.clone(),
                     use_bloom_filter: false,
                     bloom_filter_cursor_id: config.bloom_filter_cursor_id,
@@ -403,6 +449,7 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
                 None,
                 HashBuildPayloadInfo {
                     payload_columns: vec![],
+                    payload_subtypes: vec![],
                     key_affinities: config.key_affinities.clone(),
                     use_bloom_filter: false,
                     bloom_filter_cursor_id: config.bloom_filter_cursor_id,
@@ -426,7 +473,7 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
                 mem_budget: planner.hash_join_op.mem_budget,
                 collations: config.collations,
                 payload_start_reg,
-                num_payload,
+                num_payload: num_payload_regs,
                 track_matched: planner.hash_join_op.join_type.keeps_unmatched_build_rows(),
             }),
         });
@@ -683,7 +730,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
             });
         }
 
-        let num_payload = payload_info.payload_columns.len();
+        let num_payload = payload_info.payload_columns.len() + payload_info.payload_subtypes.len();
         let payload_dest_reg = if num_payload > 0 {
             Some(self.program.alloc_registers(num_payload))
         } else {
@@ -738,6 +785,13 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
 
         let match_found_label = self.program.allocate_label();
         self.program.preassign_label_to_next_insn(match_found_label);
+        // HashNext and the grace loop also jump here after they load a row.
+        emit_payload_subtype_restore(
+            self.program,
+            payload_dest_reg,
+            payload_info.payload_columns.len(),
+            &payload_info.payload_subtypes,
+        );
         let hash_next_label = self.program.allocate_label();
 
         Ok(ProbeSetupState {
@@ -786,6 +840,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
                 match_reg,
                 payload_start_reg: payload_dest_reg,
                 payload_columns: payload_info.payload_columns,
+                payload_subtypes: payload_info.payload_subtypes,
                 build_table_cursor_id,
                 join_type: self.hash_join_op.join_type,
                 inner_loop_gosub_reg: None,
@@ -925,7 +980,8 @@ impl<'a, 'plan> HashProbeCloseEmitter<'a, 'plan> {
         let match_found_label = self.hash_ctx.labels.match_found;
         let hash_next_label = self.hash_ctx.labels.next;
         let payload_dest_reg = self.hash_ctx.payload_start_reg;
-        let num_payload = self.hash_ctx.payload_columns.len();
+        let num_payload =
+            self.hash_ctx.payload_columns.len() + self.hash_ctx.payload_subtypes.len();
         let check_outer_label = self.hash_ctx.labels.check_outer;
         let join_type = self.hash_ctx.join_type;
         let inner_loop_gosub_reg = self.hash_ctx.inner_loop_gosub_reg;
@@ -1102,6 +1158,7 @@ pub(super) fn emit_hash_join_unmatched_build_rows<'a>(
     let match_reg = hash_ctx.match_reg;
     let payload_dest_reg = hash_ctx.payload_start_reg;
     let num_payload = hash_ctx.payload_columns.len();
+    let num_payload_regs = num_payload + hash_ctx.payload_subtypes.len();
     let build_table_cursor_id = hash_ctx.build_table_cursor_id;
     let done_unmatched = program.allocate_label();
 
@@ -1114,12 +1171,18 @@ pub(super) fn emit_hash_join_unmatched_build_rows<'a>(
         dest_reg: match_reg,
         target_pc: done_unmatched,
         payload_dest_reg,
-        num_payload,
+        num_payload: num_payload_regs,
     });
 
     let unmatched_loop = program.allocate_label();
     let label_next_unmatched = program.allocate_label();
     program.preassign_label_to_next_insn(unmatched_loop);
+    emit_payload_subtype_restore(
+        program,
+        payload_dest_reg,
+        num_payload,
+        &hash_ctx.payload_subtypes,
+    );
 
     if let Some(cursor_id) = build_table_cursor_id {
         program.emit_insn(Insn::SeekRowid {
@@ -1149,7 +1212,7 @@ pub(super) fn emit_hash_join_unmatched_build_rows<'a>(
         dest_reg: match_reg,
         target_pc: done_unmatched,
         payload_dest_reg,
-        num_payload,
+        num_payload: num_payload_regs,
     });
     program.emit_insn(Insn::Goto {
         target_pc: unmatched_loop,
@@ -1197,6 +1260,7 @@ impl GraceHashLoop {
         let match_found_label = hash_ctx.labels.match_found;
         let payload_dest_reg = hash_ctx.payload_start_reg;
         let num_payload = hash_ctx.payload_columns.len();
+        let num_payload_regs = num_payload + hash_ctx.payload_subtypes.len();
         let is_full_outer = hash_join_op.join_type == HashJoinType::FullOuter;
 
         let grace_done = program.allocate_label();
@@ -1270,7 +1334,7 @@ impl GraceHashLoop {
             target_pc: grace_outer_check,
             deferred_target_pc: grace_probe_top,
             payload_dest_reg: payload_dest_reg.map(to_u32),
-            num_payload: to_u32(num_payload),
+            num_payload: to_u32(num_payload_regs),
             probe_rowid_reg: None, // grace-only: HashGraceLoadPartition already loaded this partition
         });
 
@@ -1300,7 +1364,7 @@ impl GraceHashLoop {
             dest_reg: match_reg,
             target_pc: grace_outer_check,
             payload_dest_reg,
-            num_payload,
+            num_payload: num_payload_regs,
         });
         // Another match found, loop back to shared body
         program.emit_insn(Insn::Goto {
@@ -1380,10 +1444,16 @@ impl GraceHashLoop {
                     dest_reg: match_reg,
                     target_pc: done_grace_unmatched,
                     payload_dest_reg,
-                    num_payload,
+                    num_payload: num_payload_regs,
                 });
 
                 program.preassign_label_to_next_insn(grace_unmatched_loop);
+                emit_payload_subtype_restore(
+                    program,
+                    payload_dest_reg,
+                    num_payload,
+                    &hash_ctx.payload_subtypes,
+                );
 
                 if let Some(cursor_id) = hash_ctx.build_table_cursor_id {
                     program.emit_insn(Insn::SeekRowid {
@@ -1413,7 +1483,7 @@ impl GraceHashLoop {
                     dest_reg: match_reg,
                     target_pc: done_grace_unmatched,
                     payload_dest_reg,
-                    num_payload,
+                    num_payload: num_payload_regs,
                 });
                 program.emit_insn(Insn::Goto {
                     target_pc: grace_unmatched_loop,
@@ -1457,4 +1527,28 @@ fn emit_grace_probe_seek(
         src_reg: probe_rowid_reg,
         target_pc: grace_probe_top,
     });
+}
+
+/// Puts back the text subtypes that the hash build saved after the payload
+/// values (see [payload_subtype_indexes]). Must run after every instruction
+/// that loads a hash table row into the payload registers.
+fn emit_payload_subtype_restore(
+    program: &mut ProgramBuilder,
+    payload_start_reg: Option<usize>,
+    num_payload: usize,
+    payload_subtypes: &[usize],
+) {
+    let Some(payload_reg) = payload_start_reg else {
+        turso_assert!(
+            payload_subtypes.is_empty(),
+            "hash join saves subtypes without a payload"
+        );
+        return;
+    };
+    for (j, &i) in payload_subtypes.iter().enumerate() {
+        program.emit_insn(Insn::SetSubtype {
+            subtype_reg: payload_reg + num_payload + j,
+            dest_reg: payload_reg + i,
+        });
+    }
 }
