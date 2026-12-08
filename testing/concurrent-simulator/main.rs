@@ -105,6 +105,9 @@ struct Args {
     /// is suspended (the checkpoint must be rejected).
     #[arg(long)]
     checkpoint_probe_probability: Option<f64>,
+    /// Probability of dropping a statement that is suspended mid-execution.
+    #[arg(long)]
+    statement_drop_probability: Option<f64>,
     /// Stream multiprocess operation/lifecycle history as JSONL for deterministic debugging
     #[arg(long)]
     history_output: Option<PathBuf>,
@@ -463,6 +466,13 @@ fn run_inprocess(args: &Args, seed: u64, swarm: Option<&SwarmConfig>) -> anyhow:
         );
     }
 
+    if whopper.stats.dropped_statements > 0 {
+        println!(
+            "\n{} suspended statements dropped",
+            whopper.stats.dropped_statements
+        );
+    }
+
     if whopper.stats.scan_checks > 0 {
         println!(
             "\n{} scan_sim access path comparisons",
@@ -674,6 +684,9 @@ fn build_inprocess_opts(
         if let Some(probability) = args.checkpoint_probe_probability {
             opts.checkpoint_probe_probability = probability;
         }
+        if let Some(probability) = args.statement_drop_probability {
+            opts.statement_drop_probability = probability;
+        }
         if let Some(threshold) = args.mvcc_checkpoint_threshold {
             opts.disable_mvcc_auto_checkpoint = false;
             opts.mvcc_checkpoint_threshold = Some(threshold);
@@ -715,6 +728,10 @@ fn build_inprocess_opts(
         .with_allocation_fault_probability(args.allocation_fault_probability);
     let opts = match args.checkpoint_probe_probability {
         Some(probability) => opts.with_checkpoint_probe_probability(probability),
+        None => opts,
+    };
+    let opts = match args.statement_drop_probability {
+        Some(probability) => opts.with_statement_drop_probability(probability),
         None => opts,
     };
 
