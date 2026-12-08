@@ -514,6 +514,7 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         || msg.starts_with("cannot index an expression of enum type ")
         || msg.contains(" cannot be a key: the elements of an array of an enum type")
         || msg == turso_core::REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED
+        || is_refused_trigger_assignment(msg)
     {
         SQLSTATE_FEATURE_NOT_SUPPORTED
     } else if (msg.starts_with("cannot drop column") && msg.contains(": referenced in VIEW "))
@@ -615,6 +616,14 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
     } else {
         SQLSTATE_SYNTAX_ERROR
     }
+}
+
+/// Whether a parse error refuses an assignment to NEW that PostgreSQL runs:
+/// in a trigger that is not a BEFORE INSERT or UPDATE trigger, or to the
+/// rowid or a generated column.
+fn is_refused_trigger_assignment(msg: &str) -> bool {
+    (msg.starts_with("only a BEFORE INSERT") && msg.contains(" trigger can set NEW."))
+        || msg.starts_with("a trigger cannot set the ")
 }
 
 /// Whether a parse error reports that an object already exists, for example

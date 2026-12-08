@@ -70,10 +70,6 @@ const CONSTRAINT_OID_START: i64 = 1 << 30;
 pub struct PostgresDialect;
 
 impl Dialect for PostgresDialect {
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
-    }
-
     fn type_of(
         &self,
         expr: &turso_core::ast::Expr,
@@ -129,6 +125,18 @@ impl Dialect for PostgresDialect {
         let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
         let cmd = parser.next_cmd()?;
         Ok((cmd, parser.offset()))
+    }
+
+    // See the feature test_assign of turso_pg_parser.
+    #[cfg(feature = "test_assign")]
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        Some(turso_pg_parser::translator::TEST_ASSIGN_FUNCTION)
+    }
+
+    // Only a test build has the marker function.
+    #[cfg(not(feature = "test_assign"))]
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        None
     }
 
     fn parse_internal_column_definition(
@@ -650,6 +658,15 @@ impl Dialect for PostgresDialect {
 
     fn generates_integer_primary_keys(&self) -> bool {
         false
+    }
+
+    // FIXME(pg-identifiers): PostgreSQL fires the triggers of an event in the
+    // byte order of their names: `tgname` has the collation C, so `"B"` and
+    // `"Z_"` run before `a`. The schema keeps a quoted name of tursopg in
+    // lowercase, so `"B"` runs after `a`. A schema that keeps the case of a
+    // quoted name, as PostgreSQL does, makes this order the same.
+    fn fires_triggers_in_name_order(&self) -> bool {
+        true
     }
 
     /// FIXME(registered-types): Core types the columns of the new table with the storage types of the engine. A column of a type that converts values is refused here. A copy of a smallint, integer, bigint or varchar(n) column is accepted, because its values stay what they are, but it is a plain column: it loses the range or length check, and a copied key is not described as its type. A CREATE TABLE AS that gives each column the registered type of its expression replaces this.

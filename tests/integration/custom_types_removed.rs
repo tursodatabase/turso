@@ -9,6 +9,10 @@ use turso_sqlite::SqliteDialect;
 struct CustomTypesDialect;
 
 impl Dialect for CustomTypesDialect {
+    fn fires_triggers_in_name_order(&self) -> bool {
+        false
+    }
+
     fn trigger_assign_function(&self) -> Option<&'static str> {
         None
     }

@@ -966,6 +966,10 @@ mod tests {
     });
 
     impl Dialect for RowSecurityInSchemasWithState {
+        fn fires_triggers_in_name_order(&self) -> bool {
+            false
+        }
+
         fn trigger_assign_function(&self) -> Option<&'static str> {
             None
         }

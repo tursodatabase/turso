@@ -876,6 +876,10 @@ fn blob_boundary_read_write_sweep() {
 struct SecretTableDialect;
 
 impl Dialect for SecretTableDialect {
+    fn fires_triggers_in_name_order(&self) -> bool {
+        false
+    }
+
     fn trigger_assign_function(&self) -> Option<&'static str> {
         None
     }

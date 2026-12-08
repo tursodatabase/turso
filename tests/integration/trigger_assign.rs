@@ -16,6 +16,10 @@ use turso_sqlite::SqliteDialect;
 struct AssignDialect;
 
 impl Dialect for AssignDialect {
+    fn fires_triggers_in_name_order(&self) -> bool {
+        false
+    }
+
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
         false
     }
