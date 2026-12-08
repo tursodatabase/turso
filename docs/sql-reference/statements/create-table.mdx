@@ -272,7 +272,7 @@ CREATE TABLE assignments (
 );
 ```
 
-In the PostgreSQL frontend, a `UNIQUE` constraint that names a column twice fails with SQLSTATE `42701`, as in PostgreSQL.
+In the PostgreSQL frontend, a `PRIMARY KEY` or `UNIQUE` table constraint is checked as in PostgreSQL: a column named twice fails with SQLSTATE `42701`, a column the table does not have with `42703`, and a system column such as `ctid` with `0A000`. `CREATE TABLE IF NOT EXISTS` on a table that exists skips the statement before the last two checks, as in PostgreSQL; the check for a repeated column runs first, so that statement still fails with `42701`.
 
 ### Sort Order and NULL Placement in Table Constraints
 

@@ -32,6 +32,7 @@ use turso_core::{
 use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::{CatalogTable, PgDescription, PgEnum};
+use turso_pg_parser::functions::is_system_column;
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::sqlstate::{
     SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
@@ -908,6 +909,54 @@ impl DialectChecks for PostgresDialect {
             None,
         ))
     }
+
+    fn check_table_keys(
+        &self,
+        _table: &str,
+        columns: &[ast::ColumnDefinition],
+        constraints: &[ast::NamedTableConstraint],
+    ) -> Result<()> {
+        let column_names: Vec<&str> = columns.iter().map(|c| c.col_name.as_str()).collect();
+        for constraint in constraints {
+            let keys = match &constraint.constraint {
+                ast::TableConstraint::PrimaryKey { columns, .. }
+                | ast::TableConstraint::Unique { columns, .. } => columns,
+                _ => continue,
+            };
+            check_key_columns(keys, &column_names)?;
+        }
+        Ok(())
+    }
+}
+
+/// Refuses a PRIMARY KEY or UNIQUE table constraint that names a column the table
+/// does not have, or names a system column. PostgreSQL (transformIndexConstraint)
+/// checks that each key column exists, in order. A system column such as ctid
+/// passes that check there and is refused later, when the index is built, so it
+/// is refused here after the loop. A column named twice is refused earlier, by the
+/// translator of the session, so that a table an older version stored still loads.
+fn check_key_columns(keys: &[ast::SortedColumn], column_names: &[&str]) -> Result<()> {
+    let names = keys.iter().filter_map(|key| match key.expr.as_ref() {
+        ast::Expr::Id(name) => Some(name.as_str()),
+        _ => None,
+    });
+    for name in names.clone() {
+        if !column_names.contains(&name) && !is_system_column(name) {
+            return Err(sqlstate_error(
+                SQLSTATE_UNDEFINED_COLUMN,
+                format!("column \"{name}\" named in key does not exist"),
+                None,
+            ));
+        }
+    }
+    if names.clone().any(is_system_column) {
+        return Err(sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "index creation on system columns is not supported",
+            None,
+        ));
+    }
+    Ok(())
 }
 
 pub fn encode_pg_schema_sql(sql: &str) -> String {
