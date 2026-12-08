@@ -1,19 +1,23 @@
-//! Assignments to NEW in BEFORE INSERT triggers. No SQL syntax makes an
+//! Assignments to NEW in BEFORE INSERT and UPDATE triggers. No SQL syntax makes an
 //! assignment, so these tests use a dialect where the trigger command
 //! `SELECT test_assign('column', value)` sets `NEW.column`, as PL/pgSQL
 //! `NEW.column := value` will.
 
 use crate::common::{limbo_exec_rows, TempDatabase};
 use std::sync::Arc;
-use turso_core::ast::{Cmd, ColumnDefinition, CreateTableBody, QualifiedName, Stmt};
+use turso_core::ast::{Cmd, ColumnDefinition, CreateTableBody, QualifiedName, Stmt, TypeParam};
 use turso_core::dialect::Dialect;
-use turso_core::schema::BTreeTable;
-use turso_core::{Connection, DialectChecks, Func, Result};
+use turso_core::schema::{BTreeTable, SchemaBuilder};
+use turso_core::types::{Conversion, Order, Type};
+use turso_core::{Connection, DialectChecks, Func, Result, Value};
 use turso_sqlite::SqliteDialect;
 
 /// The SQLite dialect, with the trigger command
 /// `SELECT test_assign('column', value)` read as `NEW.column := value`.
-struct AssignDialect;
+struct AssignDialect {
+    /// Whether the dialect has custom types, which CREATE TYPE makes.
+    custom_types: bool,
+}
 
 impl Dialect for AssignDialect {
     fn fires_triggers_in_name_order(&self) -> bool {
@@ -29,7 +33,25 @@ impl Dialect for AssignDialect {
     }
 
     fn name(&self) -> &'static str {
-        "test-assign"
+        if self.custom_types {
+            "test-assign-custom-types"
+        } else {
+            "test-assign"
+        }
+    }
+
+    fn requires_custom_types(&self) -> bool {
+        self.custom_types
+    }
+
+    fn schema_builder(&self, enable_custom_types: bool) -> Result<SchemaBuilder> {
+        let builder =
+            turso_core::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)?;
+        if self.custom_types {
+            builder.builtin_type(&Shout)
+        } else {
+            Ok(builder)
+        }
     }
 
     fn type_of(
@@ -94,9 +116,44 @@ impl Dialect for AssignDialect {
     }
 }
 
+/// Text that a column stores in upper case: its ENCODE changes the value.
+/// CREATE TYPE cannot give a type its own ENCODE, so the dialect adds this
+/// type.
+#[derive(Debug)]
+struct Shout;
+
+impl Type for Shout {
+    fn name(&self) -> &str {
+        "shout"
+    }
+
+    fn params(&self) -> Vec<TypeParam> {
+        vec![TypeParam {
+            name: "value".to_string(),
+            ty: Some("text".to_string()),
+        }]
+    }
+
+    fn base(&self) -> &str {
+        "text"
+    }
+
+    fn encode(&self) -> Option<Conversion> {
+        Some(Conversion::Function(|value, _params| {
+            Ok(Value::build_text(value.to_string().to_uppercase()))
+        }))
+    }
+
+    fn order(&self) -> Order {
+        Order::Stored
+    }
+}
+
 fn open(mvcc: bool) -> TempDatabase {
     TempDatabase::builder()
-        .with_dialect(Arc::new(AssignDialect))
+        .with_dialect(Arc::new(AssignDialect {
+            custom_types: false,
+        }))
         .with_mvcc(mvcc)
         .build()
 }
@@ -474,15 +531,19 @@ fn create_trigger_refuses_unsupported_assignments() {
     for (sql, message) in [
         (
             "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT test_assign('a', 1); END",
-            "only a BEFORE INSERT trigger can set NEW.a",
+            "only a BEFORE INSERT or UPDATE trigger can set NEW.a",
         ),
         (
-            "CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN SELECT test_assign('a', 1); END",
-            "only a BEFORE INSERT trigger can set NEW.a",
+            "CREATE TRIGGER tr AFTER UPDATE ON t BEGIN SELECT test_assign('a', 1); END",
+            "only a BEFORE INSERT or UPDATE trigger can set NEW.a",
         ),
         (
             "CREATE TRIGGER tr BEFORE DELETE ON t BEGIN SELECT test_assign('a', 1); END",
-            "only a BEFORE INSERT trigger can set NEW.a",
+            "only a BEFORE INSERT or UPDATE trigger can set NEW.a",
+        ),
+        (
+            "CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN SELECT test_assign('id', 1); END",
+            "a trigger cannot set the rowid NEW.id",
         ),
         (
             "CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT test_assign('nope', 1); END",
@@ -533,7 +594,9 @@ fn assignment_survives_reopen() {
     drop(db);
     let db = TempDatabase::builder()
         .with_db_path(&path)
-        .with_dialect(Arc::new(AssignDialect))
+        .with_dialect(Arc::new(AssignDialect {
+            custom_types: false,
+        }))
         .build();
     let conn = db.connect_limbo();
     conn.execute("INSERT INTO t(a) VALUES (1)").unwrap();
@@ -581,4 +644,470 @@ fn alter_table_updates_assigned_values() {
         rows(&conn, "SELECT c, b FROM u ORDER BY c"),
         ["10|10", "20|21"]
     );
+}
+
+/// A BEFORE UPDATE trigger sets a column that SET does not change, and a
+/// column that SET changes. The trigger reads OLD and NEW. The test_assign
+/// function of the sqltests reads only NEW, and the sqltests of tursopg do
+/// not run in MVCC mode, so this is not a sqltest.
+#[test]
+fn update_trigger_sets_columns() {
+    for mvcc in [false, true] {
+        let db = open(mvcc);
+        let conn = db.connect_limbo();
+        conn.execute(
+            "CREATE TABLE t(a, b, c);
+             INSERT INTO t VALUES (1, 0, 'x'), (2, 0, 'y');
+             CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN
+               SELECT test_assign('b', NEW.a * 10);
+               SELECT test_assign('c', OLD.c || NEW.c);
+             END;
+             UPDATE t SET a = a + 1, c = 'z';",
+        )
+        .unwrap();
+        assert_eq!(
+            rows(&conn, "SELECT a, b, c FROM t ORDER BY a"),
+            ["2|20|'xz'", "3|30|'yz'"],
+            "mvcc: {mvcc}"
+        );
+    }
+}
+
+/// The statement changes the indexes of a column that only a trigger
+/// changes, and checks its UNIQUE constraint. The sqltests test the same in
+/// tursopg, but not in MVCC mode and not with PRAGMA integrity_check.
+#[test]
+fn update_trigger_changes_indexes_of_set_column() {
+    for mvcc in [false, true] {
+        let db = open(mvcc);
+        let conn = db.connect_limbo();
+        conn.execute(
+            "CREATE TABLE t(a, b, c);
+             CREATE INDEX t_b ON t(b);
+             CREATE UNIQUE INDEX t_c ON t(c);
+             INSERT INTO t VALUES (1, 0, 1), (2, 0, 2);
+             CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN
+               SELECT test_assign('b', NEW.a * 10);
+               SELECT test_assign('c', NEW.a + 100);
+             END;
+             UPDATE t SET a = a + 1;",
+        )
+        .unwrap();
+        assert_eq!(
+            rows(&conn, "SELECT a FROM t WHERE b = 20"),
+            ["2"],
+            "mvcc: {mvcc}"
+        );
+        assert_eq!(
+            rows(&conn, "SELECT a FROM t WHERE c = 103"),
+            ["3"],
+            "mvcc: {mvcc}"
+        );
+        assert_eq!(rows(&conn, "SELECT count(*) FROM t WHERE b = 0"), ["0"]);
+        assert_eq!(
+            rows(&conn, "PRAGMA integrity_check"),
+            ["'ok'"],
+            "mvcc: {mvcc}"
+        );
+
+        conn.execute(
+            "CREATE TRIGGER same_c BEFORE UPDATE ON t BEGIN
+               SELECT test_assign('c', 7);
+             END;",
+        )
+        .unwrap();
+        assert!(error(&conn, "UPDATE t SET a = a + 1").contains("UNIQUE constraint failed: t.c"));
+        assert_eq!(
+            rows(&conn, "SELECT a, b, c FROM t ORDER BY a"),
+            ["2|20|102", "3|30|103"],
+            "mvcc: {mvcc}"
+        );
+    }
+}
+
+/// The AFTER triggers read the row after the BEFORE triggers. tursopg
+/// cannot make an AFTER trigger, so this is not a sqltest.
+#[test]
+fn update_after_trigger_sees_set_column() {
+    let db = open(false);
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a, b);
+         CREATE TABLE log(old_b, new_b);
+         INSERT INTO t VALUES (1, 'given');
+         CREATE TRIGGER set_b BEFORE UPDATE ON t BEGIN
+           SELECT test_assign('b', 'set');
+         END;
+         CREATE TRIGGER log_b AFTER UPDATE ON t BEGIN
+           INSERT INTO log VALUES (OLD.b, NEW.b);
+         END;
+         UPDATE t SET a = 2;",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&conn, "SELECT old_b, new_b FROM log"),
+        ["'given'|'set'"]
+    );
+}
+
+/// The foreign keys check a child key that a trigger sets, and act on a
+/// parent key that a trigger changes. tursopg does not enforce foreign keys
+/// yet, so this is not a sqltest.
+#[test]
+fn update_foreign_keys_read_set_column() {
+    let db = open(false);
+    let conn = db.connect_limbo();
+    conn.execute(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE parent(k UNIQUE);
+         CREATE TABLE child(k REFERENCES parent(k), n);
+         INSERT INTO parent VALUES (10), (20);
+         INSERT INTO child VALUES (10, 0);
+         CREATE TRIGGER child_k BEFORE UPDATE ON child BEGIN
+           SELECT test_assign('k', NEW.n);
+         END;",
+    )
+    .unwrap();
+    conn.execute("UPDATE child SET n = 20").unwrap();
+    assert_eq!(rows(&conn, "SELECT k FROM child"), ["20"]);
+    assert!(error(&conn, "UPDATE child SET n = 30").contains("FOREIGN KEY constraint failed"));
+    assert_eq!(rows(&conn, "SELECT k, n FROM child"), ["20|20"]);
+
+    conn.execute(
+        "CREATE TABLE cascade_parent(k UNIQUE, n);
+         CREATE TABLE cascade_child(k REFERENCES cascade_parent(k) ON UPDATE CASCADE);
+         INSERT INTO cascade_parent VALUES (10, 0);
+         INSERT INTO cascade_child VALUES (10);
+         CREATE TRIGGER cascade_parent_k BEFORE UPDATE ON cascade_parent BEGIN
+           SELECT test_assign('k', NEW.n);
+         END;
+         UPDATE cascade_parent SET n = 100;",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT k FROM cascade_parent"), ["100"]);
+    assert_eq!(rows(&conn, "SELECT k FROM cascade_child"), ["100"]);
+}
+
+/// CDC records the value that a trigger sets as a change of the column.
+/// PostgreSQL has no CDC, so this is not a sqltest.
+#[test]
+fn update_cdc_records_set_column() {
+    let db = open(false);
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a, b);
+         INSERT INTO t VALUES (1, 0);
+         CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN
+           SELECT test_assign('b', NEW.a * 10);
+         END;
+         PRAGMA capture_data_changes_conn('full');
+         UPDATE t SET a = 2;",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT bin_record_json_object(table_columns_json_array('t'), after), \
+                    bin_record_json_object('[\"a_changed\", \"b_changed\", \"a\", \"b\"]', updates) \
+             FROM turso_cdc WHERE change_type = 0"
+        ),
+        [r#"'{"a":2,"b":20}'|'{"a_changed":1,"b_changed":1,"a":2,"b":20}'"#]
+    );
+}
+
+/// Before the BEFORE INSERT triggers, INSERT computes the generated columns
+/// in the form that a read of the row gives, as UPDATE does, so a trigger
+/// reads a generated column of a custom type after its ENCODE. The test needs
+/// a type whose ENCODE changes the value, and only a test dialect can make
+/// one, so this is not a sqltest.
+#[test]
+fn insert_trigger_reads_encoded_generated_columns() {
+    let db = TempDatabase::builder()
+        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
+        .build();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER,
+           g shout AS ('v' || b) STORED, h shout AS ('w' || b)) STRICT;
+         CREATE TABLE log(g, h);
+         CREATE TRIGGER tr BEFORE INSERT ON t BEGIN
+           INSERT INTO log VALUES (NEW.g, NEW.h);
+         END;
+         INSERT INTO t(a, b) VALUES (1, 1);",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT g, h FROM log"), ["'V1'|'W1'"]);
+    assert_eq!(rows(&conn, "SELECT a, b, g, h FROM t"), ["1|1|'V1'|'W1'"]);
+}
+
+/// The statement ENCODEs the value that a trigger sets in a column of a
+/// custom type. When the trigger does not set the column, the register keeps
+/// the stored value, which ENCODE keeps as it is. The trigger of tursopg
+/// cannot have a WHEN clause, so this is not a sqltest.
+#[test]
+fn update_trigger_sets_custom_type_column() {
+    let db = TempDatabase::builder()
+        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
+        .build();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a INTEGER, name shout) STRICT;
+         CREATE TABLE log(name);
+         INSERT INTO t VALUES (1, 'x');
+         CREATE TRIGGER tr BEFORE UPDATE ON t WHEN NEW.a < 3 BEGIN
+           INSERT INTO log VALUES (NEW.name);
+           SELECT test_assign('name', 'y' || NEW.a);
+         END;
+         UPDATE t SET a = 2;",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT name FROM log"), ["'X'"]);
+    assert_eq!(rows(&conn, "SELECT a, name FROM t"), ["2|'Y2'"]);
+    conn.execute("UPDATE t SET a = 3").unwrap();
+    assert_eq!(rows(&conn, "SELECT a, name FROM t"), ["3|'Y2'"]);
+}
+
+/// The DO UPDATE of an upsert reads the row again after the BEFORE UPDATE
+/// triggers, which can change it in the table, and checks the row after
+/// that. The CHECK fails for the row before the trigger. The table stores
+/// the value of a column with a custom type as ENCODE gives it, and the
+/// ENCODE of the full row keeps that value.
+#[test]
+fn upsert_reads_custom_type_column_that_before_trigger_changes() {
+    let db = TempDatabase::builder()
+        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
+        .build();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER, name shout,
+           CHECK (b < 5 OR name = 'Y')) STRICT;
+         INSERT INTO t VALUES (1, 1, 'x');
+         CREATE TRIGGER tr BEFORE UPDATE OF b ON t BEGIN
+           UPDATE t SET name = 'y' WHERE a = NEW.a;
+         END;
+         INSERT INTO t VALUES (1, 2, 'z') ON CONFLICT (a) DO UPDATE SET b = 10;",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT a, b, name FROM t"), ["1|10|'Y'"]);
+}
+
+/// Before the BEFORE UPDATE triggers, the DO UPDATE computes the generated
+/// columns in the form that a read of the row gives, as UPDATE does, so a
+/// trigger reads a generated column of a custom type after its ENCODE. The
+/// test needs a type whose ENCODE changes the value, and only a test dialect
+/// can make one, so this is not a sqltest.
+#[test]
+fn upsert_trigger_reads_encoded_generated_columns() {
+    let db = TempDatabase::builder()
+        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
+        .build();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER,
+           g shout AS ('v' || b) STORED, h shout AS ('w' || b)) STRICT;
+         CREATE TABLE log(g, h);
+         INSERT INTO t(a, b) VALUES (1, 1);
+         CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN
+           INSERT INTO log VALUES (NEW.g, NEW.h);
+         END;
+         UPDATE t SET b = 10;
+         INSERT INTO t(a, b) VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = 20;",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&conn, "SELECT g, h FROM log"),
+        ["'V10'|'W10'", "'V20'|'W20'"]
+    );
+    assert_eq!(
+        rows(&conn, "SELECT a, b, g, h FROM t"),
+        ["1|20|'V20'|'W20'"]
+    );
+}
+
+/// The DO UPDATE of an upsert runs the BEFORE UPDATE triggers. A trigger
+/// sets a SET column and a column that SET does not change, and the statement
+/// changes the index and checks the constraints of the row after the
+/// triggers.
+#[test]
+fn upsert_update_trigger_sets_columns() {
+    for mvcc in [false, true] {
+        let db = open(mvcc);
+        let conn = db.connect_limbo();
+        conn.execute(
+            "CREATE TABLE t(a PRIMARY KEY, b, c NOT NULL, d CHECK (d >= 0));
+             CREATE INDEX t_c ON t(c);
+             INSERT INTO t VALUES (1, 'x', 0, 0);
+             CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN
+               SELECT test_assign('b', NEW.b || '!');
+               SELECT test_assign('c', NEW.a * 10);
+             END;
+             INSERT INTO t VALUES (1, 'y', 5, 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b;",
+        )
+        .unwrap();
+        assert_eq!(
+            rows(&conn, "SELECT a, b, c FROM t"),
+            ["1|'y!'|10"],
+            "mvcc: {mvcc}"
+        );
+        assert_eq!(
+            rows(&conn, "SELECT a FROM t WHERE c = 10"),
+            ["1"],
+            "mvcc: {mvcc}"
+        );
+        assert_eq!(
+            rows(&conn, "PRAGMA integrity_check"),
+            ["'ok'"],
+            "mvcc: {mvcc}"
+        );
+
+        conn.execute(
+            "DROP TRIGGER tr;
+             CREATE TRIGGER clear_c BEFORE UPDATE ON t BEGIN
+               SELECT test_assign('c', NULL);
+             END;",
+        )
+        .unwrap();
+        assert!(
+            error(
+                &conn,
+                "INSERT INTO t VALUES (1, 'z', 5, 0) ON CONFLICT (a) DO UPDATE SET b = 'z'"
+            )
+            .contains("NOT NULL constraint failed: t.c"),
+            "mvcc: {mvcc}"
+        );
+        conn.execute(
+            "DROP TRIGGER clear_c;
+             CREATE TRIGGER negative_d BEFORE UPDATE ON t BEGIN
+               SELECT test_assign('d', -1);
+             END;",
+        )
+        .unwrap();
+        assert!(
+            error(
+                &conn,
+                "INSERT INTO t VALUES (1, 'z', 5, 0) ON CONFLICT (a) DO UPDATE SET b = 'z'"
+            )
+            .contains("CHECK constraint failed"),
+            "mvcc: {mvcc}"
+        );
+        assert_eq!(
+            rows(&conn, "SELECT a, b, c, d FROM t"),
+            ["1|'y!'|10|0"],
+            "mvcc: {mvcc}"
+        );
+
+        // The checks read the values that the trigger sets, not the SET
+        // values that fail them.
+        conn.execute(
+            "DROP TRIGGER negative_d;
+             CREATE TRIGGER repair BEFORE UPDATE ON t BEGIN
+               SELECT test_assign('c', 20);
+               SELECT test_assign('d', 3);
+             END;
+             INSERT INTO t VALUES (1, 'z', 5, 0)
+               ON CONFLICT (a) DO UPDATE SET c = NULL, d = -1;",
+        )
+        .unwrap();
+        assert_eq!(
+            rows(&conn, "SELECT a, b, c, d FROM t"),
+            ["1|'y!'|20|3"],
+            "mvcc: {mvcc}"
+        );
+        assert_eq!(
+            rows(&conn, "SELECT a FROM t WHERE c = 20"),
+            ["1"],
+            "mvcc: {mvcc}"
+        );
+    }
+}
+
+/// The foreign keys of the DO UPDATE check a child key that a trigger sets,
+/// and act on a parent key that a trigger changes.
+#[test]
+fn upsert_foreign_keys_read_set_column() {
+    let db = open(false);
+    let conn = db.connect_limbo();
+    conn.execute(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE parent(k UNIQUE);
+         CREATE TABLE child(id INTEGER PRIMARY KEY, k REFERENCES parent(k), n);
+         INSERT INTO parent VALUES (10), (20);
+         INSERT INTO child VALUES (1, 10, 0);
+         CREATE TRIGGER child_k BEFORE UPDATE ON child BEGIN
+           SELECT test_assign('k', NEW.n);
+         END;",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO child VALUES (1, 10, 20) ON CONFLICT (id) DO UPDATE SET n = excluded.n",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT k FROM child"), ["20"]);
+    assert!(error(
+        &conn,
+        "INSERT INTO child VALUES (1, 10, 30) ON CONFLICT (id) DO UPDATE SET n = excluded.n"
+    )
+    .contains("FOREIGN KEY constraint failed"));
+    assert_eq!(rows(&conn, "SELECT k, n FROM child"), ["20|20"]);
+
+    conn.execute(
+        "CREATE TABLE cascade_parent(id INTEGER PRIMARY KEY, k UNIQUE, n);
+         CREATE TABLE cascade_child(k REFERENCES cascade_parent(k) ON UPDATE CASCADE);
+         INSERT INTO cascade_parent VALUES (1, 10, 0);
+         INSERT INTO cascade_child VALUES (10);
+         CREATE TRIGGER cascade_parent_k BEFORE UPDATE ON cascade_parent BEGIN
+           SELECT test_assign('k', NEW.n);
+         END;
+         INSERT INTO cascade_parent VALUES (1, 99, 100)
+           ON CONFLICT (id) DO UPDATE SET n = excluded.n;",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT k FROM cascade_parent"), ["100"]);
+    assert_eq!(rows(&conn, "SELECT k FROM cascade_child"), ["100"]);
+}
+
+/// When a trigger sets a column that has a custom type, the DO UPDATE
+/// computes the generated columns from the column as a read of the row gives
+/// it: after ENCODE.
+#[test]
+fn upsert_generated_column_reads_custom_type_column_that_trigger_sets() {
+    let db = TempDatabase::builder()
+        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
+        .build();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, name shout, n INTEGER,
+           g TEXT AS (name || '!') STORED) STRICT;
+         INSERT INTO t(a, name, n) VALUES (1, 'x', 0);
+         CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN
+           SELECT test_assign('name', 'y');
+         END;
+         INSERT INTO t(a, name, n) VALUES (1, 'z', 2) ON CONFLICT (a) DO UPDATE SET n = excluded.n;",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT name, n, g FROM t"), ["'Y'|2|'Y!'"]);
+}
+
+/// A column with a custom type holds its stored value in the row of the DO
+/// UPDATE, and the trigger reads that value. The DO UPDATE ENCODEs the value
+/// that the trigger sets.
+#[test]
+fn upsert_update_trigger_sets_custom_type_column() {
+    let db = TempDatabase::builder()
+        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
+        .build();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, name shout, n INTEGER) STRICT;
+         CREATE TABLE log(name);
+         INSERT INTO t VALUES (1, 'x', 0);
+         CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN
+           INSERT INTO log VALUES (NEW.name);
+           SELECT test_assign('name', 'y' || NEW.n);
+         END;
+         INSERT INTO t VALUES (1, 'z', 2) ON CONFLICT (a) DO UPDATE SET n = excluded.n;",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT name FROM log"), ["'X'"]);
+    assert_eq!(rows(&conn, "SELECT a, name, n FROM t"), ["1|'Y2'|2"]);
 }

@@ -1,4 +1,4 @@
-# BEFORE INSERT triggers that assign to NEW.
+# BEFORE INSERT and BEFORE UPDATE triggers that assign to NEW.
 #
 # tursopg has no trigger functions yet. A test build of tursopg creates a
 # trigger that executes test_assign('column', 'expression', ...): for each
@@ -208,9 +208,10 @@ test assignment-to-missing-column-fails {
 expect error {
 }
 
-# tursopg can make a test_assign trigger only BEFORE INSERT. PostgreSQL also
-# runs it AFTER INSERT, AFTER UPDATE and BEFORE DELETE. The assignment of an
-# AFTER trigger changes nothing, and BEFORE DELETE deletes the row.
+# tursopg can make a test_assign trigger only BEFORE INSERT and BEFORE
+# UPDATE. PostgreSQL also runs it AFTER INSERT, AFTER UPDATE and BEFORE
+# DELETE. The assignment of an AFTER trigger changes nothing, and BEFORE
+# DELETE deletes the row.
 @setup test_assign
 @compat-gap "syntax:create-trigger"
 test after-insert-trigger-with-assignment {
@@ -256,6 +257,479 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
+}
+
+@setup test_assign
+test update-trigger-sets-column {
+    CREATE TABLE t (a int, b int, c text);
+    INSERT INTO t VALUES (1, 0, 'x'), (2, 0, 'y');
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a * 10');
+    UPDATE t SET a = a + 1;
+    SELECT a, b, c FROM t ORDER BY a;
+}
+expect {
+    2|20|x
+    3|30|y
+}
+
+# The trigger changes the value of a SET column. The SET value is a
+# constant, and the assignment for a row does not change it for the next
+# rows.
+@setup test_assign
+test update-trigger-changes-set-value {
+    CREATE TABLE t (a int, c text);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y');
+    CREATE TRIGGER t_mark_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', 'new.c || ''!''');
+    UPDATE t SET c = 'z';
+    SELECT a, c FROM t ORDER BY a;
+}
+expect {
+    1|z!
+    2|z!
+}
+
+@setup test_assign
+test update-index-reads-assignment {
+    CREATE TABLE t (a int, b int);
+    CREATE INDEX t_b ON t (b);
+    INSERT INTO t VALUES (1, 0), (2, 0);
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a * 10');
+    UPDATE t SET a = a + 1;
+    SELECT a FROM t WHERE b = 20;
+    SELECT count(*) FROM t WHERE b = 0;
+}
+expect {
+    2
+    0
+}
+
+# UPDATE OF picks the triggers from the SET columns.
+@setup test_assign
+test update-of-reads-set-columns {
+    CREATE TABLE t (a int, b int, c text);
+    INSERT INTO t VALUES (1, 0, 'x');
+    CREATE TRIGGER t_set_b BEFORE UPDATE OF a ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a * 10');
+    UPDATE t SET c = 'y';
+    SELECT a, b, c FROM t;
+    UPDATE t SET a = 5;
+    SELECT a, b, c FROM t;
+}
+expect {
+    1|0|y
+    5|50|y
+}
+
+# UPDATE OF picks the triggers from the SET columns, not from the columns
+# that a BEFORE trigger sets: t_b_mark_c does not fire.
+@setup test_assign
+test update-of-ignores-assigned-columns {
+    CREATE TABLE t (a int, b int, c text);
+    INSERT INTO t VALUES (1, 0, 'x');
+    CREATE TRIGGER t_a_set_b BEFORE UPDATE OF a ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a * 10');
+    CREATE TRIGGER t_b_mark_c BEFORE UPDATE OF b ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', '''fired''');
+    UPDATE t SET a = 2;
+    SELECT a, b, c FROM t;
+}
+expect {
+    2|20|x
+}
+
+# NOT NULL reads the row after the BEFORE triggers, so a trigger can replace
+# a NULL that SET gives.
+@setup test_assign
+test update-not-null-reads-assignment {
+    CREATE TABLE t (a int, b int NOT NULL);
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER t_fix_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'coalesce(new.b, 5)');
+    UPDATE t SET a = 3, b = NULL;
+    SELECT a, b FROM t;
+}
+expect {
+    3|5
+}
+
+# CHECK reads the row after the BEFORE triggers.
+@setup test_assign
+test update-check-reads-assignment {
+    CREATE TABLE t (a int, c int CHECK (c > 0));
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER t_set_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', 'new.a');
+    UPDATE t SET a = 3;
+    SELECT a, c FROM t;
+}
+expect {
+    3|3
+}
+
+@setup test_assign
+test update-check-refuses-assignment {
+    CREATE TABLE t (a int, c int CHECK (c > 0));
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER t_set_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', 'new.a');
+    UPDATE t SET a = -1;
+}
+@sqlstate 23514
+expect error {
+}
+
+# A stored generated column reads the value that a trigger sets.
+@setup test_assign
+test update-generated-column-reads-assignment {
+    CREATE TABLE t (a int, b int, s int GENERATED ALWAYS AS (b + 1) STORED);
+    INSERT INTO t (a, b) VALUES (1, 1);
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a * 10');
+    UPDATE t SET a = 2;
+    SELECT a, b, s FROM t;
+}
+expect {
+    2|20|21
+}
+
+# tursopg stores a date as a number, and the trigger reads that stored
+# value. The statement converts the value that a trigger sets to the stored
+# form. When the trigger sets the value that it read, the value does not
+# change.
+@setup test_assign
+test update-trigger-sets-date-column {
+    CREATE TABLE t (a int, d date);
+    INSERT INTO t VALUES (1, '2026-01-01');
+    CREATE TRIGGER t_set_d BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('d', 'CASE WHEN new.a < 3 THEN ''2026-01-02''::date ELSE new.d END');
+    UPDATE t SET a = 2;
+    SELECT a, d FROM t;
+    UPDATE t SET a = 3;
+    SELECT a, d FROM t;
+}
+expect {
+    2|2026-01-02
+    3|2026-01-02
+}
+
+# The statement converts a SET value from the type of its expression once,
+# before the BEFORE triggers run, also when a trigger sets the column.
+@setup test_assign
+test update-converts-set-date-once {
+    CREATE TABLE t (a int, d date, b text);
+    INSERT INTO t VALUES (1, NULL, NULL);
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '''z''');
+    UPDATE t SET d = '2026-1-2';
+    SELECT a, d, b FROM t;
+}
+expect {
+    1|2026-01-02|z
+}
+
+@setup test_assign
+test update-converts-set-date-that-trigger-sets-once {
+    CREATE TABLE t (a int, d date);
+    INSERT INTO t VALUES (1, NULL);
+    CREATE TRIGGER t_set_d BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('d', 'new.d + 1');
+    UPDATE t SET d = '2026-01-02';
+    SELECT a, d FROM t;
+}
+expect {
+    1|2026-01-03
+}
+
+@setup test_assign
+test update-returning-reads-assignment {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 0);
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a * 10');
+    UPDATE t SET a = 2 RETURNING a, b;
+}
+expect {
+    2|20
+}
+
+@setup test_assign
+test update-not-null-refuses-assignment {
+    CREATE TABLE t (a int, b int NOT NULL);
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER t_clear_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'NULL');
+    UPDATE t SET a = 2;
+}
+@sqlstate 23502
+expect error {
+}
+
+@setup test_assign
+test update-unique-refuses-assignment {
+    CREATE TABLE t (a int, b int UNIQUE);
+    INSERT INTO t VALUES (1, 1), (2, 2);
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '7');
+    UPDATE t SET a = a + 1;
+}
+@sqlstate 23505
+expect error {
+}
+
+# The trigger reads and sets a numeric value, which the table stores as a
+# blob.
+@setup test_assign
+test update-trigger-sets-numeric-column {
+    CREATE TABLE t (a int, n numeric(10, 2));
+    INSERT INTO t VALUES (1, 1.50);
+    CREATE TRIGGER t_add_a BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('n', 'new.n + new.a');
+    UPDATE t SET a = 2;
+    SELECT a, n FROM t;
+}
+expect {
+    2|3.50
+}
+
+@setup test_assign
+test update-triggers-run-in-name-order {
+    CREATE TABLE t (a int, b text);
+    INSERT INTO t VALUES (1, '');
+    CREATE TRIGGER t_a BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.b || ''a''');
+    CREATE TRIGGER t_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.b || ''b''');
+    UPDATE t SET a = 2;
+    SELECT b FROM t;
+}
+expect {
+    ab
+}
+
+# The DO UPDATE of an upsert runs the BEFORE UPDATE triggers, and writes the
+# value that a trigger sets in place of the SET value.
+@setup test_assign
+test upsert-runs-update-trigger-that-sets-column {
+    CREATE TABLE t (a int PRIMARY KEY, b int);
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '5');
+    INSERT INTO t VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET b = 9;
+    INSERT INTO t VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = 9;
+    SELECT a, b FROM t;
+}
+expect {
+    1|5
+}
+
+# The trigger reads and sets a numeric column that the DO UPDATE does not
+# change, which tursopg stores in another form than the trigger reads.
+@setup test_assign
+test upsert-trigger-sets-numeric-column {
+    CREATE TABLE t (a int PRIMARY KEY, n numeric(10, 2));
+    INSERT INTO t VALUES (1, 1.50);
+    CREATE TRIGGER t_add_one BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('n', 'new.n + 1');
+    INSERT INTO t VALUES (1, 9) ON CONFLICT (a) DO UPDATE SET a = excluded.a;
+    SELECT a, n FROM t;
+}
+expect {
+    1|2.50
+}
+
+# The DO UPDATE applies the type modifier to a SET value before the BEFORE
+# triggers run, as UPDATE does: the trigger reads 1.56, not 1.555.
+@setup test_assign
+test upsert-trigger-reads-rounded-numeric {
+    CREATE TABLE t (a int PRIMARY KEY, n numeric(10, 2));
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER t_double_n BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('n', 'new.n * 2');
+    INSERT INTO t VALUES (1, 9) ON CONFLICT (a) DO UPDATE SET n = 1.555;
+    SELECT n FROM t;
+}
+expect {
+    3.12
+}
+
+# The checks of the DO UPDATE read the value that the trigger sets, not the
+# SET value.
+@setup test_assign
+test upsert-not-null-reads-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b int NOT NULL);
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '5');
+    INSERT INTO t VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = NULL;
+    SELECT a, b FROM t;
+}
+expect {
+    1|5
+}
+
+@setup test_assign
+test upsert-check-refuses-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b int CHECK (b < 10));
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '50');
+    INSERT INTO t VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = 5;
+}
+@sqlstate 23514
+expect error {
+}
+
+# NOT NULL refuses a NULL that the trigger sets in a column that the DO
+# UPDATE does not change.
+@setup test_assign
+test upsert-not-null-refuses-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b text, c int NOT NULL);
+    INSERT INTO t VALUES (1, 'x', 0);
+    CREATE TRIGGER t_clear_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', 'NULL');
+    INSERT INTO t VALUES (1, 'y', 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b;
+}
+@sqlstate 23502
+expect error {
+}
+
+# A unique index reads the value that the trigger sets, also a partial one,
+# so a duplicate of another row fails.
+@setup test_assign
+test upsert-unique-index-refuses-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b text, u int UNIQUE);
+    INSERT INTO t VALUES (1, 'x', 1), (2, 'y', 2);
+    CREATE TRIGGER t_set_u BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('u', '2');
+    INSERT INTO t VALUES (1, 'z', 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b;
+}
+@sqlstate 23505
+expect error {
+}
+
+@setup test_assign
+test upsert-partial-unique-index-refuses-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b text, c int);
+    CREATE UNIQUE INDEX t_c_pos ON t (c) WHERE c > 0;
+    INSERT INTO t VALUES (1, 'x', 0), (2, 'y', 5);
+    CREATE TRIGGER t_set_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', '5');
+    INSERT INTO t VALUES (1, 'z', 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b;
+}
+@sqlstate 23505
+expect error {
+}
+
+# The row enters a partial index when the value that the trigger sets meets
+# the condition of the index. An expression index reads that value too.
+@setup test_assign
+test upsert-partial-index-reads-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b text, c int);
+    CREATE INDEX t_c_pos ON t (c) WHERE c > 0;
+    INSERT INTO t VALUES (1, 'x', 0);
+    CREATE TRIGGER t_set_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', '5');
+    INSERT INTO t VALUES (1, 'y', 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b;
+    SELECT a, b, c FROM t WHERE c > 0;
+    SELECT count(*) FROM t WHERE c = 5;
+}
+expect {
+    1|y|5
+    1
+}
+
+@setup test_assign
+test upsert-expression-index-reads-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b text, c int);
+    CREATE INDEX t_c2 ON t ((c * 2));
+    INSERT INTO t VALUES (1, 'x', 0);
+    CREATE TRIGGER t_set_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', '7');
+    INSERT INTO t VALUES (1, 'y', 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b;
+    SELECT a, b, c FROM t WHERE c * 2 = 14;
+    SELECT count(*) FROM t WHERE c * 2 = 0;
+}
+expect {
+    1|y|7
+    0
+}
+
+# A stored generated column, RETURNING and a later trigger read the value
+# that the trigger sets.
+@setup test_assign
+test upsert-generated-column-reads-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b text, c int, g int GENERATED ALWAYS AS (c * 2) STORED);
+    INSERT INTO t (a, b, c) VALUES (1, 'x', 0);
+    CREATE TRIGGER t_set_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', '7');
+    INSERT INTO t (a, b, c) VALUES (1, 'y', 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b;
+    SELECT a, b, c, g FROM t;
+}
+expect {
+    1|y|7|14
+}
+
+@setup test_assign
+test upsert-returning-reads-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b text, c int);
+    INSERT INTO t VALUES (1, 'x', 0);
+    CREATE TRIGGER t_set_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', '7');
+    INSERT INTO t VALUES (1, 'y', 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b RETURNING a, b, c;
+}
+expect {
+    1|y|7
+}
+
+@setup test_assign
+test upsert-later-trigger-reads-assignment {
+    CREATE TABLE t (a int PRIMARY KEY, b text, c int, d int);
+    INSERT INTO t VALUES (1, 'x', 0, 0);
+    CREATE TRIGGER t1 BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', '7');
+    CREATE TRIGGER t2 BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('d', 'new.c + 1');
+    INSERT INTO t VALUES (1, 'y', 0, 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b;
+    SELECT a, b, c, d FROM t;
+}
+expect {
+    1|y|7|8
+}
+
+# The DO UPDATE fires the trigger once for each row that conflicts. A row
+# that does not conflict is inserted without the UPDATE trigger.
+@setup test_assign
+test upsert-trigger-runs-for-each-conflicting-row {
+    CREATE TABLE t (a int PRIMARY KEY, b text, c int);
+    INSERT INTO t VALUES (1, 'x', 0), (2, 'y', 0);
+    CREATE TRIGGER t_set_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', 'new.a * 10');
+    INSERT INTO t VALUES (1, 'p', 0), (2, 'q', 0), (3, 'r', 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b;
+    SELECT a, b, c FROM t ORDER BY a;
+}
+expect {
+    1|p|10
+    2|q|20
+    3|r|0
+}
+
+# The WHERE of the DO UPDATE reads the row in the table, before the trigger
+# runs. When it is false, the trigger does not run.
+@setup test_assign
+test upsert-where-reads-row-before-trigger {
+    CREATE TABLE t (a int PRIMARY KEY, b text, c int);
+    INSERT INTO t VALUES (1, 'x', 0);
+    CREATE TRIGGER t_add_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', 'new.c + 7');
+    INSERT INTO t VALUES (1, 'y', 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b WHERE t.c = 0;
+    INSERT INTO t VALUES (1, 'z', 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b WHERE t.c = 0;
+    SELECT a, b, c FROM t;
+}
+expect {
+    1|y|7
+}
+
+# Row-level security checks the row with the value that the trigger sets.
+# PostgreSQL roles belong to the whole server, so the role and the table
+# have names of their own.
+@setup test_assign
+test upsert-row-security-reads-assignment {
+    CREATE ROLE ta_alice_1;
+    CREATE TABLE ta_docs_1 (id int PRIMARY KEY, n int);
+    INSERT INTO ta_docs_1 VALUES (1, 1);
+    CREATE TRIGGER ta_docs_1_set_n BEFORE UPDATE ON ta_docs_1 FOR EACH ROW EXECUTE FUNCTION test_assign('n', '50');
+    ALTER TABLE ta_docs_1 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY read ON ta_docs_1 FOR SELECT USING (true);
+    CREATE POLICY anything ON ta_docs_1 FOR INSERT WITH CHECK (true);
+    CREATE POLICY small ON ta_docs_1 FOR UPDATE USING (true) WITH CHECK (n < 10);
+    GRANT SELECT, INSERT, UPDATE ON ta_docs_1 TO ta_alice_1;
+    SET ROLE ta_alice_1;
+    INSERT INTO ta_docs_1 VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = 5;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy for table "ta_docs_1"
+}
+
+# The SET value is rounded to the scale of its numeric column before the
+# BEFORE triggers run, so the trigger reads 1.56 and not 1.555.
+@setup test_assign
+test update-trigger-reads-rounded-numeric {
+    CREATE TABLE t (a int, n numeric(10, 2));
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER t_double_n BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('n', 'new.n * 2');
+    UPDATE t SET n = 1.555;
+    SELECT n FROM t;
+}
+expect {
+    3.12
 }
 
 # tursopg cannot set the rowid of a row in a trigger. PostgreSQL sets the key.
@@ -306,4 +780,640 @@ expect {
 }
 @sqlstate 42P01
 expect @tursopg error {
+}
+
+# PostgreSQL applies the type modifier of the elements of an array column
+# before the BEFORE triggers run. In tursopg, NEW keeps the text of an array
+# that the statement gives (see the FIXME in emit_stored_values), so the type
+# modifier applies after the triggers, and a trigger can replace an element
+# that is too long.
+@setup test_assign
+@compat-gap "type:_varchar"
+test insert-checks-array-element-length-before-trigger {
+    CREATE TABLE t (a int, v varchar(3)[]);
+    CREATE TRIGGER t_cut_v BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('v', 'ARRAY[''ab'']');
+    INSERT INTO t VALUES (1, ARRAY['abcdef']);
+    SELECT a, v FROM t;
+}
+@sqlstate 22001
+expect error {
+}
+expect @tursopg {
+    1|{ab}
+}
+
+@setup test_assign
+@compat-gap "type:_varchar"
+test update-checks-array-element-length-before-trigger {
+    CREATE TABLE t (a int, v varchar(3)[]);
+    INSERT INTO t VALUES (1, ARRAY['a']);
+    CREATE TRIGGER t_cut_v BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('v', 'ARRAY[''ab'']');
+    UPDATE t SET v = ARRAY['abcdef'];
+    SELECT a, v FROM t;
+}
+@sqlstate 22001
+expect error {
+}
+expect @tursopg {
+    1|{ab}
+}
+
+@setup test_assign
+@compat-gap "type:_varchar"
+test trigger-reads-array-element-after-type-modifier {
+    CREATE TABLE t (a int, v varchar(3)[], seen text);
+    CREATE TRIGGER t_copy_v BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('seen', '''['' || new.v[1] || '']''');
+    INSERT INTO t VALUES (1, ARRAY['ab   '], '');
+    SELECT seen FROM t;
+}
+expect {
+    [ab ]
+}
+expect @tursopg {
+    [ab   ]
+}
+
+# A trigger reads an array of NEW as text, also an array whose elements have
+# a type modifier.
+@setup test_assign
+test trigger-reads-array-with-type-modifier-as-text {
+    CREATE TABLE t (k int, v varchar(3)[], b text, f boolean);
+    CREATE TRIGGER t_set BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.v::text', 'f', 'new.v = ''{abc,d}''');
+    INSERT INTO t VALUES (1, '{abc,d}', NULL, NULL);
+    SELECT v, b, f FROM t;
+}
+expect {
+    {abc,d}|{abc,d}|t
+}
+
+# NEW holds the stored value of each column, also of a column that the
+# statement or an assignment gives, so a trigger reads a value as a query
+# reads it from the table.
+@setup test_assign
+test trigger-reads-enum-as-text {
+    CREATE TYPE mood AS ENUM ('1', 'x');
+    CREATE TABLE t (a mood, b text);
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a::text');
+    INSERT INTO t (a) VALUES ('x');
+    SELECT a, b FROM t;
+}
+expect {
+    x|x
+}
+
+@setup test_assign
+test trigger-reads-set-enum-as-text {
+    CREATE TYPE mood AS ENUM ('1', 'x');
+    CREATE TABLE t (a mood, b text);
+    INSERT INTO t VALUES ('1', NULL);
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a::text');
+    UPDATE t SET a = 'x';
+    SELECT a, b FROM t;
+}
+expect {
+    x|x
+}
+
+@setup test_assign
+test trigger-reads-assigned-enum-as-text {
+    CREATE TYPE mood AS ENUM ('1', 'x');
+    CREATE TABLE t (a mood, b text);
+    CREATE TRIGGER t_set BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('a', '''x''', 'b', 'new.a::text');
+    INSERT INTO t (a) VALUES ('1');
+    SELECT a, b FROM t;
+}
+expect {
+    x|x
+}
+
+# An array whose elements have no type modifier keeps the value that the
+# statement gives, because a read of a stored array through text gives the
+# bytes of the stored record. A trigger reads the array as text.
+@setup test_assign
+test trigger-reads-array-as-text {
+    CREATE TABLE t (a int[], b text);
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a::text');
+    INSERT INTO t (a) VALUES ('{1,2}');
+    SELECT b FROM t;
+}
+expect {
+    {1,2}
+}
+
+@setup test_assign
+test trigger-reads-set-array-as-text {
+    CREATE TABLE t (a int[], b text);
+    INSERT INTO t VALUES ('{7}', NULL);
+    CREATE TRIGGER t_set_b BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a::text');
+    UPDATE t SET a = '{1,2}';
+    SELECT b FROM t;
+}
+expect {
+    {1,2}
+}
+
+# A value that the type of its column refuses fails before the triggers run,
+# so a trigger cannot replace it.
+@setup test_assign
+test insert-checks-enum-label-before-trigger {
+    CREATE TYPE mood AS ENUM ('1', 'x');
+    CREATE TABLE t (a mood);
+    CREATE TRIGGER t_set_a BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('a', '''x''');
+    INSERT INTO t (a) VALUES ('y');
+}
+@sqlstate 22P02
+expect error {
+}
+
+# A stored generated column reads a date that a trigger sets in a column
+# that SET does not change.
+@setup test_assign
+test update-generated-column-reads-date-that-trigger-sets {
+    CREATE TABLE t (id int primary key, a int, d date, g date GENERATED ALWAYS AS (d + 1) STORED);
+    INSERT INTO t (id, a, d) VALUES (1, 0, '2024-01-02');
+    CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('d', '''2025-05-05''');
+    UPDATE t SET a = 1;
+    SELECT id, d, g FROM t;
+}
+expect {
+    1|2025-05-05|2025-05-06
+}
+
+@setup test_assign
+test update-generated-column-reads-timestamp-that-trigger-sets {
+    CREATE TABLE t (id int primary key, a int, ts timestamp, g timestamp GENERATED ALWAYS AS (ts + interval '1 hour') STORED);
+    INSERT INTO t (id, a, ts) VALUES (1, 0, '2024-01-02 00:00:00');
+    CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('ts', '''2025-01-01 10:00:00''');
+    UPDATE t SET a = 1;
+    SELECT id, ts, g FROM t;
+}
+expect {
+    1|2025-01-01 10:00:00|2025-01-01 11:00:00
+}
+
+# An assignment converts its value to the type of its column as PL/pgSQL
+# does: with an implicit or an assignment cast when one exists, and else
+# through text, and then with the type modifier of the column. tursopg
+# converts an assigned value as a value of an unknown type, and it does not
+# apply the type modifier. The gap tests below record what this changes.
+
+# The row that a BEFORE INSERT trigger reads has the types of the columns, as
+# the row that the statement writes: 2.6 becomes 3 in an int column.
+@setup test_assign
+test insert-trigger-reads-rounded-integer {
+    CREATE TABLE t (a int, b int);
+    CREATE TRIGGER t_set_a BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('a', 'new.b * 10');
+    INSERT INTO t VALUES (1, 2.6);
+    SELECT a, b FROM t;
+}
+expect {
+    30|3
+}
+
+@setup test_assign
+test insert-trigger-reads-rounded-numeric {
+    CREATE TABLE t (a int, n numeric(10, 2));
+    CREATE TRIGGER t_double_n BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('n', 'new.n * 2');
+    INSERT INTO t VALUES (1, 1.555);
+    SELECT n FROM t;
+}
+expect {
+    3.12
+}
+
+# An assignment applies the type modifier too, so the next assignment reads
+# the rounded value.
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-rounds-numeric {
+    CREATE TABLE t (a int, n numeric(10, 2), m numeric(10, 2));
+    CREATE TRIGGER t_set BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('n', '1.555', 'm', 'new.n * 2');
+    INSERT INTO t (a) VALUES (1);
+    SELECT n, m FROM t;
+}
+expect {
+    1.56|3.12
+}
+expect @tursopg {
+    1.555|3.110
+}
+
+# An assignment applies the length of a varchar(n) column, so a trigger
+# cannot store a value that is too long.
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-checks-varchar-length {
+    CREATE TABLE t (a int, v varchar(3));
+    CREATE TRIGGER t_set_v BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('v', 'new.a::text || ''bcdef''');
+    INSERT INTO t (a) VALUES (1);
+    SELECT a, v FROM t;
+}
+@sqlstate 22001
+expect error {
+}
+expect @tursopg {
+    1|1bcdef
+}
+
+# An assignment converts a value from the type of its expression, so an
+# integer becomes a numeric before the type modifier applies.
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-converts-integer-to-numeric {
+    CREATE TABLE t (a int, n numeric(10, 2), m numeric(10, 2));
+    CREATE TRIGGER t_set_n BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('n', '5');
+    CREATE TRIGGER t_set_m BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('m', 'new.a * 3');
+    INSERT INTO t (a) VALUES (1);
+    UPDATE t SET a = 2;
+    SELECT a, n, m FROM t;
+}
+expect {
+    2|5.00|6.00
+}
+@sqlstate 23000
+expect @tursopg error {
+}
+
+# The type of a scalar subquery is known only after planning. An assignment
+# converts its value from that type, as INSERT does: an enum gives its label
+# and a date gives its text.
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-converts-scalar-subquery-of-enum {
+    CREATE TYPE mood AS ENUM ('sad', 'happy');
+    CREATE TABLE t (id int, m mood, c text);
+    CREATE TRIGGER t_set_c BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', '(SELECT new.m)');
+    INSERT INTO t (id, m) VALUES (1, 'happy');
+    SELECT id, m, c FROM t;
+}
+expect {
+    1|happy|happy
+}
+expect @tursopg {
+    1|happy|16385
+}
+
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-converts-scalar-subquery-of-date {
+    CREATE TABLE o (d date);
+    INSERT INTO o VALUES ('2025-01-02');
+    CREATE TABLE t (id int, c text, ts timestamp, n int);
+    CREATE TRIGGER t_set BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', '(SELECT d FROM o)', 'ts', '(SELECT max(d) FROM o)', 'n', '(SELECT count(*) FROM o)');
+    INSERT INTO t (id) VALUES (1);
+    SELECT id, c, ts, n FROM t;
+}
+expect {
+    1|2025-01-02|2025-01-02 00:00:00|1
+}
+expect @tursopg {
+    1|9133|2000-01-01 00:00:00.009133|1
+}
+
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test update-assignment-converts-scalar-subquery {
+    CREATE TYPE mood AS ENUM ('sad', 'happy');
+    CREATE TABLE o (d date);
+    INSERT INTO o VALUES ('2025-01-02');
+    CREATE TABLE t (id int, m mood, c text, e text);
+    INSERT INTO t (id, m) VALUES (1, 'sad');
+    CREATE TRIGGER t_set BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', '(SELECT new.m)', 'e', 'coalesce((SELECT d FROM o), current_date)');
+    UPDATE t SET m = 'happy';
+    SELECT id, m, c, e FROM t;
+}
+expect {
+    1|happy|happy|2025-01-02
+}
+expect @tursopg {
+    1|happy|16385|9133
+}
+
+# PL/pgSQL converts a value that has no assignment cast to the type of its
+# column through text, so the input of the column type reads a text. An
+# INSERT refuses the same text in an int column.
+@setup test_assign
+test assignment-converts-text-to-integer {
+    CREATE TABLE t (s text, b int);
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.s');
+    INSERT INTO t (s) VALUES ('12');
+    SELECT s, b FROM t;
+}
+expect {
+    12|12
+}
+
+@setup test_assign
+test assignment-converts-text-to-date {
+    CREATE TABLE t (s text, d date);
+    INSERT INTO t VALUES ('2024-01-02', NULL);
+    CREATE TRIGGER t_set_d BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('d', 'new.s');
+    UPDATE t SET s = '2025-03-04';
+    SELECT s, d FROM t;
+}
+expect {
+    2025-03-04|2025-03-04
+}
+
+# The input of bytea reads the hex or the escape format of the bytes in a
+# text. tursopg does not convert an assigned text to bytea, and bytea refuses
+# a text value. An INSERT converts a string literal with the input of bytea.
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-converts-text-to-bytea {
+    CREATE TABLE t (s text, c bytea);
+    CREATE TRIGGER t_set_c BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', 'new.s');
+    INSERT INTO t (s) VALUES ('\x0102');
+    SELECT s, c FROM t;
+}
+expect {
+    \x0102|\x0102
+}
+@sqlstate 23000
+expect @tursopg error {
+}
+
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-converts-string-literal-to-bytea {
+    CREATE TABLE t (a int, c bytea);
+    INSERT INTO t VALUES (1, NULL);
+    CREATE TRIGGER t_set_c BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', '''\x0102''');
+    UPDATE t SET a = 2;
+    SELECT a, c FROM t;
+}
+expect {
+    2|\x0102
+}
+@sqlstate 23000
+expect @tursopg error {
+}
+
+# The type modifier applies after the input of the type.
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-converts-text-to-numeric-with-scale {
+    CREATE TABLE t (s text, n numeric(10, 2));
+    CREATE TRIGGER t_set_n BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('n', 'new.s');
+    INSERT INTO t (s) VALUES ('1.555');
+    SELECT n FROM t;
+}
+expect {
+    1.56
+}
+@sqlstate 23000
+expect @tursopg error {
+}
+
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-of-text-fails-input-of-type {
+    CREATE TABLE t (s text, b int);
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.s');
+    INSERT INTO t (s) VALUES ('abc');
+}
+@sqlstate 22P02
+expect error {
+}
+@sqlstate 23000
+expect @tursopg error {
+}
+
+# PL/pgSQL also converts a value of another type through text: the output
+# function of its type writes the value, and the input function of the
+# column type reads it. The explicit cast of int4 to bool is not used, so 2
+# fails where `2::boolean` gives true.
+@setup test_assign
+test assignment-converts-integer-to-boolean-through-text {
+    CREATE TABLE t (a int, f boolean);
+    CREATE TRIGGER t_set_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('f', 'new.a');
+    INSERT INTO t (a) VALUES (1), (0);
+    SELECT a, f FROM t ORDER BY a;
+}
+expect {
+    0|f
+    1|t
+}
+
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-of-integer-fails-input-of-boolean {
+    CREATE TABLE t (a int, f boolean);
+    CREATE TRIGGER t_set_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('f', 'new.a');
+    INSERT INTO t (a) VALUES (2);
+}
+@sqlstate 22P02
+expect error {
+}
+@sqlstate 42804
+expect @tursopg error {
+}
+
+@setup test_assign
+test assignment-converts-integer-to-jsonb-through-text {
+    CREATE TABLE t (a int, j jsonb);
+    CREATE TRIGGER t_set_j BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('j', 'new.a * 2');
+    INSERT INTO t (a) VALUES (5);
+    SELECT a, j FROM t;
+}
+expect {
+    5|10
+}
+
+@setup test_assign
+test assignment-converts-jsonb-to-integer-through-text {
+    CREATE TABLE t (j jsonb, b int);
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.j');
+    INSERT INTO t (j) VALUES ('5');
+    SELECT j, b FROM t;
+}
+expect {
+    5|5
+}
+
+# PL/pgSQL converts an enum through its label. NEW holds the stored id of
+# the enum, which tursopg converts as a value of an unknown type.
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-converts-enum-to-text {
+    CREATE TYPE mood AS ENUM ('1', 'x');
+    CREATE TABLE t (a mood, b text);
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a');
+    INSERT INTO t (a) VALUES ('x');
+    SELECT a, b FROM t;
+}
+expect {
+    x|x
+}
+expect @tursopg {
+    x|16385
+}
+
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-converts-enum-to-integer-through-text {
+    CREATE TYPE mood AS ENUM ('1', 'x');
+    CREATE TABLE t (a mood, c int);
+    CREATE TRIGGER t_set_c BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('c', 'new.a');
+    INSERT INTO t (a) VALUES ('1');
+    SELECT a, c FROM t;
+}
+expect {
+    1|1
+}
+expect @tursopg {
+    1|16384
+}
+
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-converts-stored-enum-through-text {
+    CREATE TYPE mood AS ENUM ('1', 'x');
+    CREATE TABLE t (k int, a mood, b text, c int);
+    INSERT INTO t VALUES (1, '1', NULL, NULL);
+    CREATE TRIGGER t_set BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a', 'c', 'new.a');
+    UPDATE t SET k = 2;
+    SELECT k, a, b, c FROM t;
+}
+expect {
+    2|1|1|1
+}
+expect @tursopg {
+    2|1|16384|16384
+}
+
+# PL/pgSQL converts a value of another type to an enum through text too: the
+# output of the integer 1 is the label '1'.
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-converts-integer-to-enum-through-text {
+    CREATE TYPE mood AS ENUM ('1', 'x');
+    CREATE TABLE t (i int, a mood);
+    CREATE TRIGGER t_set_a BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('a', 'new.i');
+    INSERT INTO t (i) VALUES (1);
+    SELECT i, a FROM t;
+}
+expect {
+    1|1
+}
+@sqlstate 22P02
+expect @tursopg error {
+}
+
+# The input of the enum refuses a text that is not a label.
+@setup test_assign
+test assignment-of-integer-that-is-not-an-enum-label-fails {
+    CREATE TYPE mood AS ENUM ('1', 'x');
+    CREATE TABLE t (i int, a mood);
+    CREATE TRIGGER t_set_a BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('a', 'new.i');
+    INSERT INTO t (i) VALUES (2);
+}
+@sqlstate 22P02
+expect error {
+}
+
+# A SET value that is too long for its column fails before the trigger runs,
+# so the trigger cannot make it shorter.
+@setup test_assign
+test update-checks-length-before-trigger {
+    CREATE TABLE t (a int, v varchar(3));
+    INSERT INTO t VALUES (1, 'a');
+    CREATE TRIGGER t_cut_v BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('v', 'substr(new.v, 1, 2)');
+    UPDATE t SET v = 'abcdef';
+}
+@sqlstate 22001
+expect error {
+}
+
+# A varchar(3) value that is too long only by spaces at its end loses the
+# extra spaces before the trigger runs, so the trigger reads 'ab '.
+@setup test_assign
+test update-drops-extra-trailing-spaces-before-trigger {
+    CREATE TABLE t (a int, w varchar(3));
+    INSERT INTO t VALUES (1, 'ab');
+    CREATE TRIGGER t_cut_w BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('w', 'substr(new.w, 1, 2)');
+    UPDATE t SET w = 'ab  ';
+    SELECT a, w FROM t;
+}
+expect {
+    1|ab
+}
+
+@setup test_assign
+test insert-drops-extra-trailing-spaces-before-trigger {
+    CREATE TABLE t (a int, w varchar(3));
+    CREATE TRIGGER t_cut_w BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('w', 'substr(new.w, 1, 2)');
+    INSERT INTO t VALUES (1, 'abc  ');
+    SELECT a, w FROM t;
+}
+expect {
+    1|ab
+}
+
+# The assignment applies the type modifier of the column to the value that
+# the trigger sets, also in a SET column.
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test update-rounds-numeric-that-trigger-sets {
+    CREATE TABLE t (a int, n numeric(5, 1));
+    INSERT INTO t VALUES (1, 1);
+    CREATE TRIGGER t_add_n BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('n', 'new.n + 0.05');
+    UPDATE t SET n = 7;
+    SELECT a, n FROM t;
+}
+expect {
+    1|7.1
+}
+expect @tursopg {
+    1|7.05
+}
+
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test update-checks-length-of-value-that-trigger-sets {
+    CREATE TABLE t (a int, v varchar(3));
+    INSERT INTO t VALUES (1, 'a');
+    CREATE TRIGGER t_set_v BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('v', '''abcdef''');
+    UPDATE t SET v = 'b';
+    SELECT a, v FROM t;
+}
+@sqlstate 22001
+expect error {
+}
+expect @tursopg {
+    1|abcdef
+}
+
+# PostgreSQL applies the type modifier of a column to the value that a
+# trigger sets in it, also when SET does not change the column.
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test update-assignment-rounds-numeric-outside-set {
+    CREATE TABLE u (id int primary key, a int, n numeric(10,2), v varchar(3));
+    CREATE TRIGGER tu BEFORE UPDATE ON u FOR EACH ROW EXECUTE FUNCTION test_assign('n', '3.333');
+    INSERT INTO u VALUES (1, 3, 0, 'x');
+    UPDATE u SET a = 1;
+    SELECT id, n FROM u;
+}
+expect {
+    1|3.33
+}
+expect @tursopg {
+    1|3.333
+}
+
+@setup test_assign
+@compat-gap "syntax:plpgsql-assignment"
+test update-assignment-checks-varchar-length-outside-set {
+    CREATE TABLE u (id int primary key, a int, n numeric(10,2), v varchar(3));
+    CREATE TRIGGER tu BEFORE UPDATE ON u FOR EACH ROW EXECUTE FUNCTION test_assign('v', '''abcdef''');
+    INSERT INTO u VALUES (1, 3, 0, 'x');
+    UPDATE u SET a = 1;
+    SELECT id, v FROM u;
+}
+@sqlstate 22001
+expect error {
+}
+expect @tursopg {
+    1|abcdef
 }

@@ -1,5 +1,7 @@
 use super::gencol::{compute_generated_columns, emit_row_from_cursor, sets_custom_type_column};
-use super::new_values::{emit_input_conversion, StatementValues};
+use super::new_values::{
+    emit_generated_column_type_check, emit_input_conversion, emit_stored_values, StatementValues,
+};
 use super::TranslateCtx;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ast::{ResolveType, TriggerEvent, TriggerTime};
@@ -113,6 +115,7 @@ pub fn emit_program_for_update(
         &update_loop.set_value_sources,
         plan.cdc_update_alter_statement.as_deref(),
         &plan.indexes_to_update,
+        &plan.columns_modified_by_triggers,
         plan.returning.as_ref(),
         update_loop.temp_cursor_id,
         &mut update_loop.t_ctx,
@@ -759,6 +762,7 @@ fn emit_update_column_values<'a>(
     skip_set_clauses: bool,
     skip_row_label: BranchOffset,
     skip_notnull_checks: bool,
+    columns_modified_by_triggers: &ColumnMask,
 ) -> crate::Result<bool> {
     let mut table_column_was_read = false;
     if let Some(expr) = set_clauses
@@ -787,6 +791,11 @@ fn emit_update_column_values<'a>(
         let target_reg = column_ctx.layout.to_register(column_ctx.start, idx);
 
         if table_column.is_generated() && column_ctx.affected_columns.get(idx) {
+            continue;
+        }
+        // After the BEFORE triggers, a column that a trigger sets keeps the
+        // value that the trigger gave it.
+        if skip_set_clauses && columns_modified_by_triggers.get(idx) {
             continue;
         }
         let update_expr = set_clauses
@@ -874,6 +883,15 @@ fn emit_update_column_values<'a>(
                             target_reg,
                             &t_ctx.resolver,
                             NoConstantOptReason::CustomTypeEncode,
+                        )
+                    } else if columns_modified_by_triggers.get(idx) {
+                        translate_expr_no_constant_opt(
+                            program,
+                            Some(table_references),
+                            expr,
+                            target_reg,
+                            &t_ctx.resolver,
+                            NoConstantOptReason::TriggerAssignment,
                         )
                     } else {
                         translate_expr(
@@ -974,10 +992,14 @@ fn emit_update_column_values<'a>(
                 }
             }
 
+            // emit_cdc_updates_of_computed_columns records a column that a
+            // trigger sets.
             if let Some(CdcUpdateRegisters {
                 change_flag,
                 new_value,
-            }) = column_ctx.cdc_update_registers(idx, table_column)
+            }) = column_ctx
+                .cdc_update_registers(idx, table_column)
+                .filter(|_| !columns_modified_by_triggers.get(idx))
             {
                 program.emit_bool(false, change_flag);
                 program.mark_last_insn_constant();
@@ -1080,6 +1102,7 @@ fn emit_update_insns<'a>(
     set_value_sources: &[crate::dialect::CastSource],
     cdc_update_alter_statement: Option<&str>,
     indexes_to_update: &[Arc<Index>],
+    columns_modified_by_triggers: &ColumnMask,
     returning: Option<&'a Vec<ResultSetColumn>>,
     temp_cursor_id: Option<usize>,
     t_ctx: &mut TranslateCtx<'a>,
@@ -1201,11 +1224,21 @@ fn emit_update_insns<'a>(
         .try_collect()?;
     // The SET values hold the user's values and get ENCODEd, unless the
     // statement writes stored values, as an ON UPDATE CASCADE action does.
-    let user_value_columns = if program.flags.writes_stored_values() {
+    let set_user_value_columns = if program.flags.writes_stored_values() {
         ColumnMask::default()
     } else {
         updated_column_indices.clone()
     };
+    // A column that a BEFORE trigger sets in NEW also gets ENCODEd after the
+    // triggers, because the trigger writes a value that is not encoded. If the
+    // trigger does not set the column, the register keeps the stored value.
+    // ENCODE keeps a stored value as it is, as `UPDATE t SET c = c` needs.
+    let mut user_value_columns = set_user_value_columns.clone();
+    user_value_columns.union_with(columns_modified_by_triggers)?;
+    // The columns that the row changes: the SET columns, and the columns that
+    // BEFORE triggers set.
+    let mut changed_columns = updated_column_indices;
+    changed_columns.union_with(columns_modified_by_triggers)?;
     let updated_column_names: Vec<_> = set_clauses
         .iter()
         .flat_map(|set_clause| set_clause.column_names.iter().cloned())
@@ -1293,14 +1326,14 @@ fn emit_update_insns<'a>(
     let start = if is_virtual_table { beg + 2 } else { beg + 1 };
     let target_btree = target_table.table.btree();
     let affected_columns = match target_btree.as_deref() {
-        Some(table) => table.columns_affected_by_update(&updated_column_indices)?,
-        None => updated_column_indices.clone(),
+        Some(table) => table.columns_affected_by_update(&changed_columns)?,
+        None => changed_columns.clone(),
     };
     let affected_parent_fks = match (connection.foreign_keys_enabled(), target_btree.as_deref()) {
         (true, Some(table)) => affected_parent_fks_for_update(
             &t_ctx.resolver,
             table,
-            &updated_column_indices,
+            &changed_columns,
             update_namespace,
         )?,
         _ => crate::alloc::vec![],
@@ -1365,6 +1398,7 @@ fn emit_update_insns<'a>(
         skip_set_clauses,
         skip_row_label,
         has_before_triggers || notnull_checks_follow_type_check,
+        columns_modified_by_triggers,
     )?;
 
     // For non-STRICT tables, apply column affinity to the NEW values early.
@@ -1439,22 +1473,32 @@ fn emit_update_insns<'a>(
                     &btree_table,
                     start,
                     &layout,
-                    StatementValues::Only(&user_value_columns),
+                    StatementValues::Only(&set_user_value_columns),
                     set_value_sources,
+                )?;
+                emit_stored_values(
+                    program,
+                    &t_ctx.resolver,
+                    &btree_table,
+                    start,
+                    &layout,
+                    StatementValues::Only(&set_user_value_columns),
                 )?;
                 // NEW row values are already in 'start' registers.
                 // If the rowid is being updated (INTEGER PRIMARY KEY in SET clause),
                 // use the new rowid register; otherwise use the current rowid (beg).
                 let new_rowid_reg = effective_rowid_reg;
 
-                // Compute virtual columns for NEW values
+                // Compute virtual columns for NEW values. emit_stored_values
+                // made the SET values stored values, so the row holds stored
+                // values only.
                 if let Table::BTree(ref btree) = target_table.table {
                     let new_ctx = DmlColumnContext::layout(
                         columns,
                         start,
                         new_rowid_reg,
                         layout.clone(),
-                        DmlRowForm::StoredExceptUpdated(user_value_columns.clone()),
+                        DmlRowForm::Stored,
                     );
                     compute_generated_columns(
                         program,
@@ -1464,6 +1508,7 @@ fn emit_update_insns<'a>(
                         btree,
                     )?;
                 }
+                emit_generated_column_type_check(program, &t_ctx.resolver, &btree_table, start)?;
 
                 let new_registers = (0..col_len)
                     .map(|i| layout.to_register(start, i))
@@ -1555,6 +1600,7 @@ fn emit_update_insns<'a>(
             skip_set_clauses,
             skip_row_label,
             false,
+            columns_modified_by_triggers,
         )?;
 
         // Now emit NOT NULL checks for SET clause columns that were deferred
@@ -1593,9 +1639,21 @@ fn emit_update_insns<'a>(
             .insert(effective_rowid_reg, RegisterColumn::rowid());
     }
 
-    let update_affects_virtual_columns = affected_columns.count() > updated_column_indices.count();
+    let update_affects_virtual_columns = affected_columns.count() > changed_columns.count();
     let has_returning = returning.as_ref().is_some_and(|r| !r.is_empty());
     if let Table::BTree(ref btree) = target_table.table {
+        // With BEFORE triggers, the SET values were converted from their
+        // sources before the triggers ran, and an assignment of a trigger
+        // converts the value that it sets. A second conversion from the
+        // source would read a converted value as a value of the source type:
+        // a date that the first conversion made from a text would be read as
+        // a text. So here the values have no known source, and this only
+        // checks their types.
+        let sources = if has_before_triggers {
+            &[][..]
+        } else {
+            set_value_sources
+        };
         emit_input_conversion(
             program,
             &t_ctx.resolver,
@@ -1603,7 +1661,7 @@ fn emit_update_insns<'a>(
             start,
             &layout,
             StatementValues::Only(&user_value_columns),
-            set_value_sources,
+            sources,
         )?;
         if notnull_checks_follow_type_check {
             // Before the generated columns are computed again below, so that
@@ -1691,7 +1749,12 @@ fn emit_update_insns<'a>(
         t_ctx,
         |column| column.is_generated() && !computes_generated_columns_after_encode,
     )?;
-    emit_cdc_updates_of_generated_columns(program, &target_table, &column_ctx);
+    emit_cdc_updates_of_computed_columns(
+        program,
+        &target_table,
+        &column_ctx,
+        columns_modified_by_triggers,
+    );
 
     // Non-REPLACE PK constraint check. Must run BEFORE the index preflight so that
     // PK ABORT/FAIL/ROLLBACK fires before an index IGNORE can silently skip the row.
@@ -1799,6 +1862,7 @@ fn emit_update_insns<'a>(
                 table_reference: BTreeTable::type_check_table_ref(
                     &btree_table,
                     t_ctx.resolver.schema(),
+                    None,
                 ),
             });
 
@@ -2956,14 +3020,19 @@ fn emit_unique_conflict_halt(
     Ok(())
 }
 
-/// Record in CDC the new values of the stored generated columns the UPDATE changes.
-fn emit_cdc_updates_of_generated_columns(
+/// Record in CDC the new values of the columns that the UPDATE computes after
+/// the SET values: the stored generated columns that it changes, and the
+/// columns that BEFORE triggers set.
+fn emit_cdc_updates_of_computed_columns(
     program: &mut ProgramBuilder,
     target_table: &JoinedTable,
     column_ctx: &UpdateColumnCtx<'_>,
+    columns_modified_by_triggers: &ColumnMask,
 ) {
     for (idx, table_column) in target_table.table.columns().iter().enumerate() {
-        if !table_column.is_generated() || !column_ctx.affected_columns.get(idx) {
+        let is_affected_generated_column =
+            table_column.is_generated() && column_ctx.affected_columns.get(idx);
+        if !is_affected_generated_column && !columns_modified_by_triggers.get(idx) {
             continue;
         }
         if let Some(CdcUpdateRegisters {

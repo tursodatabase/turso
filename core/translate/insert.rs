@@ -9,7 +9,9 @@ use crate::security::permission::Object;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::delete::emit_replace_delete;
 use crate::translate::emitter::gencol;
-use crate::translate::emitter::new_values::{emit_input_conversion, StatementValues};
+use crate::translate::emitter::new_values::{
+    emit_generated_column_type_check, emit_input_conversion, emit_stored_values, StatementValues,
+};
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::{roles, row_security};
 use crate::turso_debug_assert;
@@ -652,8 +654,22 @@ pub fn translate_insert(
             StatementValues::of_insert(program),
             &value_sources,
         )?;
+        emit_stored_values(
+            program,
+            resolver,
+            ctx.table,
+            insertion.first_col_register(),
+            &ctx.table.column_layout()?,
+            StatementValues::of_insert(program),
+        )?;
         let new_registers =
             emit_row_for_before_triggers(program, resolver, &insertion, &btree_table, new_key_reg)?;
+        emit_generated_column_type_check(
+            program,
+            resolver,
+            ctx.table,
+            insertion.first_col_register(),
+        )?;
         // Determine the conflict resolution to propagate to triggers:
         // 1. If there's already an override from UPSERT DO UPDATE context, use it (forces ABORT)
         // 2. If the INSERT uses an explicit ON CONFLICT clause, propagate it to
@@ -774,7 +790,7 @@ pub fn translate_insert(
     let maybe_type_check_table = ctx
         .table
         .is_strict
-        .then(|| BTreeTable::type_check_table_ref(ctx.table, resolver.schema()));
+        .then(|| BTreeTable::type_check_table_ref(ctx.table, resolver.schema(), None));
     let has_custom_type = |column: &Column| {
         resolver
             .schema()
@@ -1226,6 +1242,9 @@ fn emit_row_for_before_triggers(
         })
         .collect();
     if insertion.has_generated_columns() {
+        // emit_stored_values made the given values stored values, so the
+        // generated columns are computed in the stored form too, as in UPDATE
+        // and ON CONFLICT DO UPDATE.
         let dml_ctx = DmlColumnContext::from_column_reg_mapping(
             insertion
                 .col_mappings
@@ -1233,7 +1252,7 @@ fn emit_row_for_before_triggers(
                 .map(|mapping| mapping.column)
                 .zip(new_registers.iter().copied()),
             None,
-            DmlRowForm::UserFacing,
+            DmlRowForm::Stored,
         );
         compute_generated_columns(
             program,

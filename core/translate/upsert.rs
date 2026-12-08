@@ -9,7 +9,9 @@ use crate::ast::{self, TriggerEvent, TriggerTime, Upsert};
 use super::emitter::gencol::{
     compute_generated_columns, emit_row_from_cursor, sets_custom_type_column,
 };
-use super::emitter::new_values::{emit_input_conversion, StatementValues};
+use super::emitter::new_values::{
+    emit_generated_column_type_check, emit_input_conversion, emit_stored_values, StatementValues,
+};
 use super::insert::column_default_expr;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::error::{SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_ERROR};
@@ -31,7 +33,8 @@ use crate::translate::insert::{
 use crate::translate::plan::ColumnMask;
 use crate::translate::row_security::{emit_row_checks, UpsertRowChecks};
 use crate::translate::trigger_exec::{
-    fire_trigger, get_triggers_including_temp, has_triggers_including_temp, TriggerContext,
+    columns_modified_by_triggers, fire_trigger, get_triggers_including_temp,
+    has_triggers_including_temp, TriggerContext,
 };
 use crate::translate::update::{bind_set_expr, rowid_name_column_index, split_update_set_values};
 use crate::vdbe::insn::{to_u32, CmpInsFlags, ConstraintInfo};
@@ -606,6 +609,26 @@ pub fn emit_upsert(
     let converts_values_before_not_null =
         resolver.catalog.dialect.converts_values_before_not_null();
     let key_may_be_generated = resolver.catalog.dialect.generates_integer_primary_keys();
+    let upsert_namespace: NamespaceRef = ctx.namespace;
+    let upsert_database_id = upsert_namespace.database_id;
+    let table_btree = table.btree();
+    let relevant_before_update_triggers = match table_btree.as_deref() {
+        Some(btree_table) => get_triggers_including_temp(
+            resolver,
+            upsert_namespace,
+            TriggerEvent::Update,
+            TriggerTime::Before,
+            Some(set_column_names),
+            btree_table,
+            connection,
+        ),
+        None => Vec::new(),
+    };
+    // As in SQLite and PostgreSQL, the BEFORE UPDATE triggers fire before the
+    // checks of the new row, so the NOT NULL checks of the SET values wait for
+    // them.
+    let defers_notnull_checks =
+        converts_values_before_not_null || !relevant_before_update_triggers.is_empty();
     let mut new_rowid_reg: Option<usize> = None;
     with_rows_in_registers(
         program,
@@ -661,7 +684,7 @@ pub fn emit_upsert(
                 translate_result?;
                 // A key is checked here in every dialect: the rowid is read from this
                 // register right below, and a NULL must fail as a NULL.
-                if !converts_values_before_not_null || col.is_rowid_alias() {
+                if !defers_notnull_checks || col.is_rowid_alias() {
                     emit_set_value_notnull_check(
                         program,
                         table,
@@ -711,7 +734,168 @@ pub fn emit_upsert(
             &sources,
         )?;
     }
-    if converts_values_before_not_null {
+    let updated_positions: ColumnMask = set_pairs
+        .iter()
+        .map(|(col_idx, _)| *col_idx)
+        .try_collect()?;
+    // The columns that the BEFORE triggers set in NEW. The row changes them as
+    // it changes the SET columns.
+    let modified_by_triggers = match table_btree.as_deref() {
+        Some(btree_table) => columns_modified_by_triggers(
+            &relevant_before_update_triggers,
+            btree_table,
+            resolver.catalog.dialect.as_ref(),
+        )?,
+        None => ColumnMask::default(),
+    };
+    let mut changed_positions = updated_positions.clone();
+    changed_positions.union_with(&modified_by_triggers)?;
+
+    // Fire BEFORE UPDATE triggers. They read and change the row before its
+    // checks, as in SQLite and PostgreSQL.
+    let preserved_old_registers: Option<Vec<usize>> = if let Some(btree_table) = &table_btree {
+        // OLD row values are in current_start registers
+        let old_registers: Vec<usize> = (0..num_cols)
+            .map(|i| layout.to_register(current_start, i))
+            .chain(std::iter::once(ctx.conflict_rowid_reg))
+            .collect();
+        if !relevant_before_update_triggers.is_empty() {
+            // NEW row values are in new_start registers. As in UPDATE, the row
+            // holds stored values only: emit_stored_values runs the ENCODE of
+            // the SET values, and the other columns hold the values read from
+            // the table. So the generated columns are computed in the stored
+            // form too, and a trigger reads each column of NEW as a read of
+            // the row gives it. The ENCODE of the full row after the checks
+            // below keeps a stored value as it is.
+            emit_stored_values(
+                program,
+                resolver,
+                btree_table,
+                new_start,
+                &layout,
+                StatementValues::Only(&updated_positions),
+            )?;
+            compute_new_row_generated_columns(
+                program,
+                ctx,
+                new_start,
+                new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg),
+                &layout,
+                DmlRowForm::Stored,
+                resolver,
+            )?;
+            emit_generated_column_type_check(program, resolver, btree_table, new_start)?;
+            let new_rowid_for_trigger = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
+            let new_registers: Vec<usize> = (0..num_cols)
+                .map(|i| layout.to_register(new_start, i))
+                .chain(std::iter::once(new_rowid_for_trigger))
+                .collect();
+
+            // In UPSERT DO UPDATE context, trigger's INSERT/UPDATE OR IGNORE/REPLACE
+            // clauses should not suppress errors. Override conflict resolution to Abort.
+            let trigger_ctx = TriggerContext::new(
+                btree_table.clone(),
+                Some(new_registers),
+                Some(old_registers.clone()),
+            )
+            .with_override_conflict(ast::ResolveType::Abort);
+
+            for trigger in relevant_before_update_triggers {
+                fire_trigger(
+                    program,
+                    resolver,
+                    trigger,
+                    &trigger_ctx,
+                    connection,
+                    upsert_namespace,
+                    ctx.loop_labels.row_done,
+                )?;
+            }
+
+            // BEFORE UPDATE triggers may have altered the btree, need to re-seek
+            program.emit_insn(Insn::NotExists {
+                cursor: ctx.cursor_id,
+                rowid_reg: ctx.conflict_rowid_reg,
+                target_pc: ctx.loop_labels.row_done,
+            });
+
+            // The triggers may also have changed this row, so re-read it:
+            // index deletion must use the row as it is on disk now, or the
+            // trigger's index entries are left behind (#8744).
+            if let Some(before) = before_start {
+                let before_regs: Vec<usize> = (0..num_cols)
+                    .map(|i| layout.to_register(before, i))
+                    .collect();
+                emit_row_from_cursor(program, ctx.table, ctx.cursor_id, &before_regs, resolver)?;
+            }
+
+            // Same for the NEW image: like SQLite, columns not in the SET list
+            // must keep the values the triggers wrote, while SET columns keep
+            // their values computed from the pre-trigger row. Virtual columns
+            // are recomputed from the refreshed base columns, below. A column
+            // that a trigger sets keeps the value that the trigger gave it.
+            for (i, column) in table.columns().iter().enumerate() {
+                if changed_positions.get(i) || column.is_virtual_generated() {
+                    continue;
+                }
+                emit_table_column(
+                    program,
+                    ctx.cursor_id,
+                    table_ref_id,
+                    table_references,
+                    column,
+                    i,
+                    layout.to_register(new_start, i),
+                    resolver,
+                )?;
+            }
+            let has_relevant_after_triggers = has_triggers_including_temp(
+                resolver,
+                upsert_namespace,
+                TriggerEvent::Update,
+                Some(set_column_names),
+                btree_table,
+                connection,
+            );
+            if has_relevant_after_triggers {
+                // Preserve OLD registers for AFTER triggers
+                let preserved: Vec<usize> = old_registers
+                    .iter()
+                    .map(|old_reg| {
+                        let preserved_reg = program.alloc_register();
+                        program.emit_insn(Insn::Copy {
+                            src_reg: *old_reg,
+                            dst_reg: preserved_reg,
+                            extra_amount: 0,
+                        });
+                        preserved_reg
+                    })
+                    .collect();
+                Some(preserved)
+            } else {
+                None
+            }
+        } else {
+            // Check if we need to preserve for AFTER triggers
+            let has_relevant_after_triggers = has_triggers_including_temp(
+                resolver,
+                upsert_namespace,
+                TriggerEvent::Update,
+                Some(set_column_names),
+                btree_table,
+                connection,
+            );
+            if has_relevant_after_triggers {
+                Some(old_registers)
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if defers_notnull_checks {
         for (col_idx, _) in set_pairs.iter().filter(|(idx, _)| *idx != ROWID_SENTINEL) {
             let col = &table.columns()[*col_idx];
             if col.is_rowid_alias() {
@@ -727,10 +911,25 @@ pub fn emit_upsert(
                 constraint_on_error,
             );
         }
+        // The values that the triggers set in the columns that SET does not
+        // change. A trigger cannot set the rowid.
+        for index in modified_by_triggers.iter() {
+            if !updated_positions.get(index) {
+                emit_set_value_notnull_check(
+                    program,
+                    table,
+                    &table.columns()[index],
+                    layout.to_register(new_start, index),
+                    key_may_be_generated,
+                    constraint_on_error,
+                );
+            }
+        }
     }
 
-    // Recompute generated columns for the new row after SET clauses have modified base columns.
-    // This must happen before CHECK constraints, triggers, and index updates.
+    // Compute the generated columns of the new row from the SET values and from the
+    // columns that the BEFORE triggers changed. This must happen before CHECK
+    // constraints and index updates.
     compute_new_row_generated_columns(
         program,
         ctx,
@@ -740,14 +939,11 @@ pub fn emit_upsert(
         DmlRowForm::UserFacing,
         resolver,
     )?;
-    let updated_positions: ColumnMask = set_pairs
-        .iter()
-        .map(|(col_idx, _)| *col_idx)
-        .try_collect()?;
-    // When a SET column has a custom type, the generated columns are computed again
-    // after ENCODE, below, and their NOT NULL checks wait for these values.
+    // When the row changes a column that has a custom type, the generated columns
+    // are computed again after ENCODE, below, and their NOT NULL checks wait for
+    // these values.
     let computes_generated_columns_after_encode = table.btree().is_some_and(|bt| {
-        bt.is_strict && sets_custom_type_column(&bt, &updated_positions, resolver)
+        bt.is_strict && sets_custom_type_column(&bt, &changed_positions, resolver)
     });
     emit_generated_column_notnull_checks(
         program,
@@ -798,7 +994,7 @@ pub fn emit_upsert(
                 start_reg: new_start,
                 count: bt.columns().len(),
                 check_generated: true,
-                table_reference: BTreeTable::type_check_table_ref(&bt, resolver.schema()),
+                table_reference: BTreeTable::type_check_table_ref(&bt, resolver.schema(), None),
             });
 
             if computes_generated_columns_after_encode {
@@ -844,164 +1040,16 @@ pub fn emit_upsert(
         )?;
     }
 
-    let (directly_changed_cols, rowid_changed) = collect_changed_cols(table, set_pairs);
+    let (mut directly_changed_cols, rowid_changed) = collect_changed_cols(table, set_pairs);
+    directly_changed_cols.union_with(&modified_by_triggers)?;
 
-    // Fire BEFORE UPDATE triggers
-    let upsert_namespace: NamespaceRef = ctx.namespace;
-    let upsert_database_id = upsert_namespace.database_id;
-    let table_btree = table.btree();
     let affected_parent_fks = match (connection.foreign_keys_enabled(), table_btree.as_deref()) {
         (true, Some(table)) => {
-            affected_parent_fks_for_update(resolver, table, &updated_positions, upsert_namespace)?
+            affected_parent_fks_for_update(resolver, table, &changed_positions, upsert_namespace)?
         }
         _ => crate::alloc::vec![],
     };
     let has_parent_fk_actions = has_post_update_fk_steps(resolver, &affected_parent_fks);
-    let preserved_old_registers: Option<Vec<usize>> = if let Some(btree_table) = table_btree {
-        let relevant_before_update_triggers = get_triggers_including_temp(
-            resolver,
-            upsert_namespace,
-            TriggerEvent::Update,
-            TriggerTime::Before,
-            Some(set_column_names),
-            &btree_table,
-            connection,
-        );
-        // OLD row values are in current_start registers
-        let old_registers: Vec<usize> = (0..num_cols)
-            .map(|i| layout.to_register(current_start, i))
-            .chain(std::iter::once(ctx.conflict_rowid_reg))
-            .collect();
-        if !relevant_before_update_triggers.is_empty() {
-            // NEW row values are in new_start registers. At this point they are
-            // encoded (post-encode for STRICT custom types), so fire_trigger's
-            // decode_trigger_registers decodes them.
-            let new_rowid_for_trigger = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
-            let new_registers: Vec<usize> = (0..num_cols)
-                .map(|i| layout.to_register(new_start, i))
-                .chain(std::iter::once(new_rowid_for_trigger))
-                .collect();
-
-            // In UPSERT DO UPDATE context, trigger's INSERT/UPDATE OR IGNORE/REPLACE
-            // clauses should not suppress errors. Override conflict resolution to Abort.
-            let trigger_ctx = TriggerContext::new(
-                btree_table.clone(),
-                Some(new_registers),
-                Some(old_registers.clone()),
-            )
-            .with_override_conflict(ast::ResolveType::Abort);
-
-            for trigger in relevant_before_update_triggers {
-                fire_trigger(
-                    program,
-                    resolver,
-                    trigger,
-                    &trigger_ctx,
-                    connection,
-                    upsert_namespace,
-                    ctx.loop_labels.row_done,
-                )?;
-            }
-
-            // BEFORE UPDATE triggers may have altered the btree, need to re-seek
-            program.emit_insn(Insn::NotExists {
-                cursor: ctx.cursor_id,
-                rowid_reg: ctx.conflict_rowid_reg,
-                target_pc: ctx.loop_labels.row_done,
-            });
-
-            // The triggers may also have changed this row, so re-read it:
-            // index deletion must use the row as it is on disk now, or the
-            // trigger's index entries are left behind (#8744).
-            if let Some(before) = before_start {
-                let before_regs: Vec<usize> = (0..num_cols)
-                    .map(|i| layout.to_register(before, i))
-                    .collect();
-                emit_row_from_cursor(program, ctx.table, ctx.cursor_id, &before_regs, resolver)?;
-            }
-
-            // Same for the NEW image: like SQLite, columns not in the SET list
-            // must keep the values the triggers wrote, while SET columns keep
-            // their values computed from the pre-trigger row. Virtual columns
-            // are recomputed from the refreshed base columns.
-            for (i, column) in table.columns().iter().enumerate() {
-                if updated_positions.get(i) || column.is_virtual_generated() {
-                    continue;
-                }
-                emit_table_column(
-                    program,
-                    ctx.cursor_id,
-                    table_ref_id,
-                    table_references,
-                    column,
-                    i,
-                    layout.to_register(new_start, i),
-                    resolver,
-                )?;
-            }
-            compute_new_row_generated_columns(
-                program,
-                ctx,
-                new_start,
-                new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg),
-                &layout,
-                DmlRowForm::Stored,
-                resolver,
-            )?;
-            emit_generated_column_notnull_checks(
-                program,
-                ctx,
-                new_start,
-                &layout,
-                constraint_on_error,
-                |_| true,
-            );
-
-            let has_relevant_after_triggers = has_triggers_including_temp(
-                resolver,
-                upsert_namespace,
-                TriggerEvent::Update,
-                Some(set_column_names),
-                &btree_table,
-                connection,
-            );
-            if has_relevant_after_triggers {
-                // Preserve OLD registers for AFTER triggers
-                let preserved: Vec<usize> = old_registers
-                    .iter()
-                    .map(|old_reg| {
-                        let preserved_reg = program.alloc_register();
-                        program.emit_insn(Insn::Copy {
-                            src_reg: *old_reg,
-                            dst_reg: preserved_reg,
-                            extra_amount: 0,
-                        });
-                        preserved_reg
-                    })
-                    .collect();
-                Some(preserved)
-            } else {
-                None
-            }
-        } else {
-            // Check if we need to preserve for AFTER triggers
-            let has_relevant_after_triggers = has_triggers_including_temp(
-                resolver,
-                upsert_namespace,
-                TriggerEvent::Update,
-                Some(set_column_names),
-                &btree_table,
-                connection,
-            );
-            if has_relevant_after_triggers {
-                Some(old_registers)
-            } else {
-                None
-            }
-        }
-    } else {
-        None
-    };
     let rowid_alias_idx = table.columns().iter().position(|c| c.is_rowid_alias());
     if let Some(bt) = table.btree() {
         if connection.foreign_keys_enabled() {
