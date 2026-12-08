@@ -19,6 +19,29 @@ expect {
     0
 }
 
+test a-second-subscript-of-an-array-of-one-dimension-is-null {
+    SELECT (ARRAY['\x0209'::bytea])[1][1] IS NULL, (ARRAY[1,2])[1][1] IS NULL;
+}
+expect {
+    t|t
+}
+
+test a-parenthesized-chain-is-one-subscript {
+    CREATE TABLE src (a int[]);
+    INSERT INTO src VALUES ('{{repeat:1:{}}{{repeat:1:{}}1,2},{{repeat:1:{}}3,4}}');
+    SELECT (a[2][1]), (a)[2][1], a[2][1] FROM src;
+}
+expect {
+    3|3|3
+}
+
+test a-chain-in-a-constructor-is-one-subscript {
+    SELECT (ARRAY[ARRAY[1,2],ARRAY[3,4]])[2][1], (ARRAY[ARRAY[1,2],ARRAY[3,4]])[2][2];
+}
+expect {
+    3|4
+}
+
 test an-array-of-a-null-array-is-empty {
     SELECT ARRAY[NULL::int[]];
 }

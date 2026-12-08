@@ -3091,6 +3091,7 @@ pub fn op_array_element(
             array_reg,
             index_reg,
             dest,
+            inner,
             subscript: type_subscript,
         },
         insn
@@ -3112,6 +3113,8 @@ pub fn op_array_element(
 
     let result = match arr_val {
         Value::Blob(blob) => match ArrayView::parse(blob) {
+            Ok(view) if view.dimensions() > 1 && !*inner => Value::Null,
+            Ok(view) if view.dimensions() == 1 && *inner => Value::Null,
             Ok(view) => match view.position_of(*subscript) {
                 Some(position) => view
                     .elements()

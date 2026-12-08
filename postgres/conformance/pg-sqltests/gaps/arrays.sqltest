@@ -82,6 +82,42 @@ expect @tursopg {
 
 }
 
+# PostgreSQL refuses to subscript a value that is not an array: `(a[2])[1]` of a
+# column of integer arrays subscripts an integer. tursopg gives NULL.
+@compat-gap "syntax:subscript of a value that is not an array"
+test subscript-of-a-subscript-of-an-array-of-one-dimension {
+    CREATE TABLE src (a int[]);
+    INSERT INTO src VALUES ('{{repeat:1:{}}1,2,3}');
+    SELECT (a[2])[1] FROM src;
+}
+@sqlstate 42804
+expect error {}
+expect @tursopg {
+
+}
+
+@compat-gap "syntax:subscript of a value that is not an array"
+test subscript-of-a-subscript-of-an-array-of-two-dimensions {
+    CREATE TABLE src (a int[]);
+    INSERT INTO src VALUES ('{{repeat:1:{}}{{repeat:1:{}}1,2},{{repeat:1:{}}3,4}}');
+    SELECT (a[2])[1] FROM src;
+}
+@sqlstate 42804
+expect error {}
+expect @tursopg {
+
+}
+
+@compat-gap "syntax:subscript of a value that is not an array"
+test subscript-of-an-integer {
+    SELECT (1)[1];
+}
+@sqlstate 42804
+expect error {}
+expect @tursopg {
+
+}
+
 # An array of more than one dimension is an array of arrays in a record.
 test ragged-array-is-refused {
     SELECT array_length(ARRAY[ARRAY[1,2],ARRAY[3]], 2);

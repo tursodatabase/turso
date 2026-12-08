@@ -812,6 +812,7 @@ pub fn insn_to_row(
                 array_reg,
                 index_reg,
                 dest,
+                inner: _,
                 subscript,
             } => (
                 "ArrayElement",

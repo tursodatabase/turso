@@ -1022,6 +1022,45 @@ fn is_array_element_call(expr: &ast::Expr) -> bool {
     )
 }
 
+/// `array[i]`. A chain `array[i][j]` is one subscript of an array of more dimensions, so every
+/// call but the outermost gives the inner array. `inner` says that the call is not the outermost.
+fn translate_array_element(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+    args: &[Box<ast::Expr>],
+    dest: usize,
+    inner: bool,
+) -> Result<usize> {
+    let subscript = subscript_of_type(referenced_tables, resolver, &args[0]);
+    let array_reg = program.alloc_register();
+    match args[0].as_ref() {
+        ast::Expr::FunctionCall { args: chained, .. } if is_array_element_call(&args[0]) => {
+            translate_array_element(
+                program,
+                referenced_tables,
+                resolver,
+                chained,
+                array_reg,
+                true,
+            )?;
+        }
+        array => {
+            translate_expr(program, referenced_tables, array, array_reg, resolver)?;
+        }
+    }
+    let index_reg = program.alloc_register();
+    translate_expr(program, referenced_tables, &args[1], index_reg, resolver)?;
+    program.emit_insn(Insn::ArrayElement {
+        array_reg,
+        index_reg,
+        dest,
+        inner,
+        subscript,
+    });
+    Ok(dest)
+}
+
 /// Whether the operands of `ARRAY[args]` are arrays.
 fn array_constructor_of_arrays(
     referenced_tables: Option<&TableReferences>,
@@ -1418,12 +1457,14 @@ fn translate_function_call_expr(
                         elements_are_arrays,
                     )
                 }
-                ScalarFunc::ArrayElement => {
-                    let subscript = subscript_of_type(referenced_tables, resolver, &args[0]);
-                    translate_fixed_insn!(program, referenced_tables, resolver, args, target_register,
-                                [array_reg <- 0, index_reg <- 1],
-                                Insn::ArrayElement { array_reg, index_reg, dest: target_register, subscript })
-                }
+                ScalarFunc::ArrayElement => translate_array_element(
+                    program,
+                    referenced_tables,
+                    resolver,
+                    args,
+                    target_register,
+                    false,
+                ),
                 ScalarFunc::ArraySetElement => {
                     translate_fixed_insn!(program, referenced_tables, resolver, args, target_register,
                                 [array_reg <- 0, index_reg <- 1, value_reg <- 2],

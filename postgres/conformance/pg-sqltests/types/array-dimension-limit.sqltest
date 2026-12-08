@@ -46,3 +46,30 @@ test a-six-dimensional-array-with-bounds-prints-them {
 expect {
     [2:2][1:1][1:1][1:1][1:1][0:1]={{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
 }
+
+test six-subscripts-read-an-element-of-a-six-dimensional-array {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a[1][1][1][1][1][2] FROM t;
+}
+expect {
+    2
+}
+
+test five-subscripts-of-a-six-dimensional-array-are-null {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a[1][1][1][1][1] IS NULL FROM t;
+}
+expect {
+    t
+}
+
+test unnest-lists-the-elements-of-a-six-dimensional-array {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT count(*), sum(x) FROM t, unnest(a) AS x;
+}
+expect {
+    2|3
+}

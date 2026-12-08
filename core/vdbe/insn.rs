@@ -1124,11 +1124,14 @@ pub enum Insn {
     },
 
     /// Access element at index from a record-format array BLOB.
-    /// If array is NULL or index out of bounds, dest = NULL.
+    /// If array is NULL or index out of bounds, dest = NULL. An array of more than one dimension
+    /// gives NULL for one subscript, as PostgreSQL does, unless `inner` says that the caller
+    /// subscripts the result again: then it gives the inner array.
     ArrayElement {
         array_reg: usize,
         index_reg: usize,
         dest: usize,
+        inner: bool,
         /// The subscripts of the type of the operand, when it is a text of a type that has them.
         subscript: Option<crate::types::Subscript>,
     },

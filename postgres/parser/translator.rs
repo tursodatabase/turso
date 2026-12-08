@@ -4463,6 +4463,12 @@ impl PostgreSQLTranslator {
                     .as_ref()
                     .ok_or_else(|| ParseError::internal_error("AIndirection missing arg"))?;
                 let mut expr = self.translate_expr(arg)?;
+                if matches!(
+                    arg.node,
+                    Some(pg_query::protobuf::node::Node::AIndirection(_))
+                ) {
+                    expr = ast::Expr::Parenthesized(vec![Box::new(expr)]);
+                }
                 // Each indirection step is either an index (AIndices) or a field name (String)
                 for step in &indirection.indirection {
                     match &step.node {

@@ -15,6 +15,12 @@ pub fn array_values_from_any(arr: &Value) -> Option<Vec<Value>> {
     array_from_any(arr).map(|array| array.elements)
 }
 
+/// The elements of the array `arr` that are not arrays, in the order it is written, whatever its
+/// dimensions. None if the value is not an array.
+pub fn array_leaves(arr: &Value) -> Option<Vec<Value>> {
+    array_from_any(arr)?.leaves().ok()
+}
+
 /// [array_values_from_any] with the lower bound of the array.
 pub(crate) fn array_from_any(arr: &Value) -> Option<ArrayValue> {
     match arr {

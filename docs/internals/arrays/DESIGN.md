@@ -126,6 +126,20 @@ The rules are those of PostgreSQL:
   `i32::MAX` or more, and `array_prepend` fails for an array that starts at
   `i32::MIN`.
 
+## Arrays of more than one dimension
+
+The functions and operators follow PostgreSQL on an array of more than one
+dimension. What an operand is comes from its stored dimensions, never from the
+bytes of its elements.
+
+- One subscript of an array of more than one dimension is NULL. A chain
+  `a[i][j]` is one subscript of the array, so only its last call reads an
+  element, and a call that another follows gives the inner array, or NULL for an
+  array of one dimension. A parenthesized `(a[i])[j]` is not a chain: it
+  subscripts the element `a[i]`, which PostgreSQL refuses unless the element is
+  an array. tursopg gives NULL for it. `unnest` and `array_to_string` list the
+  leaves.
+
 ## Comparison, ordering and hashing
 
 Arrays compare element by element, then by length, then by lower bound, as
