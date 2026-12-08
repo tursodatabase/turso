@@ -11,6 +11,7 @@ use crate::{
 use turso_macros::spec;
 
 use super::pager::PageRef;
+use cache_map::PageCacheMap;
 
 #[cfg(not(target_family = "wasm"))]
 const DEFAULT_PAGE_CACHE_SIZE_IN_PAGES: usize = 2000;
@@ -103,7 +104,7 @@ pub struct PageCache {
     /// Capacity in pages
     capacity: usize,
     /// Map of Key -> pointer to entry in the queue
-    map: HashMap<PageCacheKey, *mut PageCacheEntry>,
+    map: PageCacheMap,
     /// The eviction queue (intrusive doubly-linked list)
     queue: LinkedList<EntryAdapter>,
     /// Clock hand cursor for SIEVE eviction (pointer to an entry in the queue, or null)
@@ -168,7 +169,7 @@ impl PageCache {
         let spill_threshold = (capacity * DEFAULT_SPILL_THRESHOLD_PERCENT) / 100;
         Self {
             capacity,
-            map: HashMap::default(),
+            map: PageCacheMap::default(),
             queue: LinkedList::new(EntryAdapter::new()),
             clock_hand: std::ptr::null_mut(),
             spill_threshold: spill_threshold.max(1),
@@ -854,7 +855,9 @@ impl PageCache {
         Ok(())
     }
 
-    /// Removes all pages from the cache with pgno greater than max_page_num
+    /// Removes all pages from the cache with pgno greater than max_page_num.
+    /// If a page cannot be removed, it returns the error, and a later call
+    /// removes the pages that remain.
     #[spec(
         maintains: [
             self.counters_ok(),
@@ -865,15 +868,10 @@ impl PageCache {
         ],
     )]
     pub fn truncate(&mut self, max_page_num: usize) -> Result<(), CacheError> {
-        for key in self
-            .map
-            .keys()
-            .filter(|k| k.0 > max_page_num)
-            .copied()
-            .collect::<Vec<_>>()
-        {
+        for key in self.map.keys_above(max_page_num) {
             self.delete(key)?;
         }
+        self.map.lower_max_pgno(max_page_num);
         Ok(())
     }
 
@@ -887,32 +885,31 @@ impl PageCache {
         ],
         ensures: [
             self.spec_cache_integrity_ok(),
-            |out| out.is_err() || self.map.values().all(|&entry_ptr| {
-            let page = unsafe { &(*entry_ptr).page };
-            page.is_dirty() || !page.has_wal_tag() || page.wal_tag_pair().0 <= max_frame
-        }),
+            |out| out.is_err() || self.clean_pages_after_wal_frame(max_frame).next().is_none(),
         ],
     )]
     pub fn delete_clean_pages_after_wal_frame(&mut self, max_frame: u64) -> Result<(), CacheError> {
         for key in self
-            .map
-            .iter()
-            .filter_map(|(key, &entry_ptr)| {
-                let entry = unsafe { &*entry_ptr };
-                let page = &entry.page;
-                if !page.is_dirty() && page.has_wal_tag() {
-                    let (frame, _) = page.wal_tag_pair();
-                    if frame > max_frame {
-                        return Some(*key);
-                    }
-                }
-                None
-            })
+            .clean_pages_after_wal_frame(max_frame)
+            .map(|(key, _)| key)
             .collect::<Vec<_>>()
         {
             self.delete(key)?;
         }
         Ok(())
+    }
+
+    /// Returns the clean cached pages, with their keys, that hold a WAL frame
+    /// above `max_frame`.
+    pub(crate) fn clean_pages_after_wal_frame(
+        &self,
+        max_frame: u64,
+    ) -> impl Iterator<Item = (PageCacheKey, &PageRef)> {
+        self.map.iter().filter_map(move |(&key, &entry_ptr)| {
+            let page = unsafe { &(*entry_ptr).page };
+            (!page.is_dirty() && page.has_wal_tag() && page.wal_tag_pair().0 > max_frame)
+                .then_some((key, page))
+        })
     }
 
     /// Removes every page whose contents a rolled-back write transaction may
@@ -1030,9 +1027,16 @@ impl PageCache {
         assert_eq!(map_len, queue_len, "map and queue length mismatch");
         assert_eq!(map_len, seen_keys.len(), "duplicate keys in queue");
 
-        // Verify all map entries are in queue
+        // Verify all map entries are in queue and at or below the page number
+        // bound of the map
+        let max_pgno = self.map.max_pgno();
         for &key in self.map.keys() {
             assert!(seen_keys.contains(&key), "map key not in queue");
+            assert!(
+                key.0 <= max_pgno,
+                "map key {} exceeds max_pgno {max_pgno}",
+                key.0,
+            );
         }
 
         // Verify clock hand
@@ -1049,8 +1053,9 @@ impl PageCache {
     }
 
     /// Returns true if `map` and `queue` hold the same entries, each key maps to
-    /// its own entry, and `clock_hand` points at one of them (or is null when the
-    /// cache is empty). It does not allocate, so specs can call it on hot paths.
+    /// its own entry, no key is above the page number bound of `map`, and
+    /// `clock_hand` points at one of the entries (or is null when the cache is
+    /// empty). It does not allocate, so specs can call it on hot paths.
     /// The aretta-books differential-testing harness reads it through
     /// `expose_pub` as `inspect_cache_integrity_ok` (accessor A-04). NEVER use in
     /// production.
@@ -1060,9 +1065,13 @@ impl PageCache {
         aristo::instrument::expose_pub(as = "inspect_cache_integrity_ok")
     )]
     fn cache_integrity_ok(&self) -> bool {
+        let max_pgno = self.map.max_pgno();
         let mut queue_len = 0;
         for entry in self.queue.iter() {
             queue_len += 1;
+            if entry.key.0 > max_pgno {
+                return false;
+            }
             let entry_ptr = entry as *const PageCacheEntry as *mut PageCacheEntry;
             if self.map.get(&entry.key) != Some(&entry_ptr) {
                 return false;
@@ -1149,6 +1158,86 @@ impl PageCache {
 impl Default for PageCache {
     fn default() -> Self {
         PageCache::new(DEFAULT_PAGE_CACHE_SIZE_IN_PAGES)
+    }
+}
+
+mod cache_map {
+    use super::{HashMap, PageCacheEntry, PageCacheKey};
+    use std::ops::Deref;
+    use turso_macros::spec;
+
+    /// The map of `PageCache` from key to queue entry. It keeps an upper bound
+    /// on the page numbers of its keys, so `PageCache::truncate` can skip the
+    /// map, or look up only the page numbers above the new size, instead of a
+    /// walk over all entries. The fields are private to this module, so each
+    /// change to the map goes through a method that keeps the bound.
+    #[derive(Default)]
+    pub(super) struct PageCacheMap {
+        entries: HashMap<PageCacheKey, *mut PageCacheEntry>,
+        /// No key has a page number above `max_pgno`. A removal does not lower
+        /// it, so it can be above every key.
+        max_pgno: usize,
+    }
+
+    /// Reads go to the inner map. There is no `DerefMut`, so changes must use
+    /// the methods of `PageCacheMap`, which keep the bound.
+    impl Deref for PageCacheMap {
+        type Target = HashMap<PageCacheKey, *mut PageCacheEntry>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.entries
+        }
+    }
+
+    impl PageCacheMap {
+        pub(super) fn insert(&mut self, key: PageCacheKey, entry_ptr: *mut PageCacheEntry) {
+            self.entries.insert(key, entry_ptr);
+            self.max_pgno = self.max_pgno.max(key.0);
+        }
+
+        pub(super) fn remove(&mut self, key: &PageCacheKey) {
+            self.entries.remove(key);
+        }
+
+        pub(super) fn clear(&mut self) {
+            self.entries.clear();
+            self.max_pgno = 0;
+        }
+
+        /// Returns the keys with a page number above `pgno`.
+        pub(super) fn keys_above(&self, pgno: usize) -> Vec<PageCacheKey> {
+            if self.max_pgno <= pgno {
+                return Vec::new();
+            }
+            let candidates = self.max_pgno - pgno;
+            // One lookup costs about as much as one or two steps of a walk over
+            // all entries. Look up each candidate page number only when there
+            // are at most half as many candidates as entries.
+            if candidates <= self.entries.len() / 2 {
+                ((pgno + 1)..=self.max_pgno)
+                    .map(PageCacheKey)
+                    .filter(|key| self.entries.contains_key(key))
+                    .collect()
+            } else {
+                self.entries
+                    .keys()
+                    .filter(|key| key.0 > pgno)
+                    .copied()
+                    .collect()
+            }
+        }
+
+        /// Lowers the bound to `pgno`. The caller must first remove each key
+        /// above `pgno`.
+        #[spec(requires: self.entries.keys().all(|key| key.0 <= pgno))]
+        pub(super) fn lower_max_pgno(&mut self, pgno: usize) {
+            self.max_pgno = self.max_pgno.min(pgno);
+        }
+
+        #[cfg(any(test, feature = "aristo-instr", anodized_panic))]
+        pub(super) fn max_pgno(&self) -> usize {
+            self.max_pgno
+        }
     }
 }
 
@@ -1706,6 +1795,76 @@ mod tests {
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.capacity(), 10);
         cache.verify_cache_integrity();
+    }
+
+    /// After a truncate the cache holds exactly the pages that it held at or
+    /// below the new size. Random inserts, deletes and truncates of page
+    /// numbers 1..=64 make truncate both look up page numbers and walk the map.
+    #[test]
+    fn truncate_keeps_exactly_the_pages_at_or_below_the_size() {
+        const MAX_PGNO: usize = 64;
+        for seed in 0..64 {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            // Room for every page number, so no insert evicts a page.
+            let mut cache = PageCache::new_with_spill(MAX_PGNO, true);
+            let mut model = std::collections::BTreeSet::new();
+            for _ in 0..500 {
+                let pgno = (rng.next_u64() % MAX_PGNO as u64) as usize + 1;
+                match rng.next_u64() % 4 {
+                    0 | 1 => {
+                        if model.insert(pgno) {
+                            let _ = insert_page(&mut cache, pgno);
+                        }
+                    }
+                    2 => {
+                        cache.delete(create_key(pgno)).unwrap();
+                        model.remove(&pgno);
+                    }
+                    _ => {
+                        cache.truncate(pgno).unwrap();
+                        model.retain(|&cached| cached <= pgno);
+                    }
+                }
+                for pgno in 1..=MAX_PGNO {
+                    assert_eq!(
+                        cache.contains_key(&create_key(pgno)),
+                        model.contains(&pgno),
+                        "seed {seed}, page {pgno}"
+                    );
+                }
+                cache.verify_cache_integrity();
+            }
+        }
+    }
+
+    /// A truncate that stops at a dirty page removes the pages that remain
+    /// when it runs again after the page is clean.
+    #[test]
+    fn truncate_after_a_failed_truncate_removes_the_remaining_pages() {
+        // Three pages above the size make truncate look up page numbers, and
+        // eighteen pages make it walk the map.
+        for size in [17, 2] {
+            let mut cache = PageCache::new_with_spill(20, true);
+            for pgno in 1..20 {
+                let _ = insert_page(&mut cache, pgno);
+            }
+            let dirty_page = page_with_content(20);
+            dirty_page.set_dirty();
+            cache.insert(create_key(20), dirty_page.clone()).unwrap();
+
+            assert_eq!(cache.truncate(size), Err(CacheError::Dirty { pgno: 20 }));
+            dirty_page.clear_dirty();
+            cache.truncate(size).unwrap();
+
+            for pgno in 1..=20 {
+                assert_eq!(
+                    cache.contains_key(&create_key(pgno)),
+                    pgno <= size,
+                    "size {size}, page {pgno}"
+                );
+            }
+            cache.verify_cache_integrity();
+        }
     }
 
     #[test]
