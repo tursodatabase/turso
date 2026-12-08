@@ -1353,24 +1353,17 @@ fn validate_planned_node(
 }
 
 /// Whether `expr` can give a different value in a later statement than it gave
-/// when a row was added to the view: a non-deterministic function, or
-/// `CURRENT_DATE`, `CURRENT_TIME` or `CURRENT_TIMESTAMP`. Those literals are
-/// fixed within one statement, so the shared helper treats them as
-/// deterministic, but a view keeps its rows across statements.
+/// when a row was added to the view: a non-deterministic function,
+/// `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP` or a keyword of the dialect.
+/// Those literals are fixed within one statement, so the shared helper
+/// treats them as deterministic, but a view keeps its rows across statements.
 fn changes_between_statements(expr: &ast::Expr, resolver: &Resolver) -> Result<bool> {
     if expr_is_nondeterministic(expr, resolver)? {
         return Ok(true);
     }
     let mut found = false;
     crate::util::walk_expr_with_subqueries(expr, &mut |node| -> Result<WalkControl> {
-        if matches!(
-            node,
-            ast::Expr::Literal(
-                ast::Literal::CurrentDate
-                    | ast::Literal::CurrentTime
-                    | ast::Literal::CurrentTimestamp
-            )
-        ) {
+        if matches!(node, ast::Expr::Literal(literal) if literal.varies_between_statements()) {
             found = true;
         }
         Ok(WalkControl::Continue)

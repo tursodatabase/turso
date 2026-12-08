@@ -1708,9 +1708,7 @@ fn not_valid_in_schema(
             crate::bail_parse_error!("subqueries prohibited in {place}")
         }
         Expr::Parameter(_) => crate::bail_parse_error!("parameters prohibited in {place}"),
-        Expr::Literal(
-            ast::Literal::CurrentDate | ast::Literal::CurrentTime | ast::Literal::CurrentTimestamp,
-        ) if deterministic_only => {
+        Expr::Literal(literal) if deterministic_only && literal.varies_between_statements() => {
             crate::bail_parse_error!("non-deterministic functions prohibited in {place}")
         }
         Expr::FunctionCall {

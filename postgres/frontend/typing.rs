@@ -9,6 +9,7 @@ use turso_core::function::{AggFunc, Func, ResultType, ReturnType, ScalarFunc, Wi
 use turso_core::schema::{Schema, TypeDef};
 use turso_core::sync::Arc;
 use turso_core::{Numeric, Value};
+use turso_pg_parser::role_keyword::RoleKeyword;
 
 /// The type of `expr`. `expr` has no parentheses, unary plus or COLLATE around it.
 pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
@@ -159,6 +160,15 @@ fn literal_type(literal: &ast::Literal, typer: &ExprTyper) -> ExprType {
         },
         ast::Literal::CurrentDate => registered(typer, "date"),
         ast::Literal::CurrentTimestamp => registered(typer, "timestamptz"),
+        // FIXME(pg-aggregate-argument-cast): PostgreSQL gives a role keyword
+        // the type name (transformSQLValueFunction in parse_expr.c). tursopg
+        // gives it text, the type that the functions that ran these keywords
+        // returned, because a call that casts an argument of type name to
+        // text fails inside an aggregate, such as sum(length(n)) for a name
+        // column. The type name replaces text when that call works.
+        ast::Literal::Keyword(word) if RoleKeyword::from_word(word).is_some() => {
+            ExprType::Builtin(BuiltinType::Text)
+        }
         ast::Literal::CurrentTime | ast::Literal::Keyword(_) => ExprType::Unknown,
     }
 }

@@ -44,6 +44,9 @@ use turso_ext::ResultCode;
 use turso_ext::VTabKind;
 use turso_sqlite::SqliteDialect;
 
+/// The keyword of [TestDialect] that stands for a value.
+const TEST_KEYWORD: &str = "TEST_ANSWER";
+
 /// A dialect that counts schema-row parses and strips a `/* test */ `
 /// marker before delegating to SQLite parsing, mirroring how a frontend
 /// dialect recognizes its own stored text and falls back to SQLite for
@@ -65,6 +68,10 @@ impl Dialect for TestDialect {
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn is_value_keyword(&self, word: &str) -> bool {
+        word == TEST_KEYWORD
     }
 
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
@@ -118,7 +125,25 @@ impl Dialect for TestDialect {
             let (cmd, offset) = SqliteDialect.parse_internal(sql)?;
             Ok((cmd, "test: ".len() + offset))
         } else {
-            SqliteDialect.parse_internal(sql)
+            let (mut cmd, offset) = SqliteDialect.parse_internal(sql)?;
+            // TEST_ANSWER is a keyword of this dialect. In a SELECT, the
+            // unquoted word becomes a keyword literal.
+            if let Some(Cmd::Stmt(Stmt::Select(select))) = &mut cmd {
+                turso_core::rewrite_select_expressions(select, &mut |expr| {
+                    turso_core::walk_expr_mut(expr, &mut |node| {
+                        if matches!(node, turso_core::ast::Expr::Id(name)
+                            if !name.quoted() && name.as_str().eq_ignore_ascii_case(TEST_KEYWORD))
+                        {
+                            *node = turso_core::ast::Expr::Literal(
+                                turso_core::ast::Literal::Keyword(TEST_KEYWORD.to_string()),
+                            );
+                        }
+                        Ok(turso_core::WalkControl::Continue)
+                    })?;
+                    Ok(())
+                })?;
+            }
+            Ok((cmd, offset))
         }
     }
 
@@ -163,6 +188,10 @@ impl Dialect for TestDialect {
         name: &str,
         args: &[Value],
     ) -> Result<Value> {
+        if name == TEST_KEYWORD {
+            assert!(args.is_empty());
+            return Ok(Value::Numeric(Numeric::Integer(42)));
+        }
         assert_eq!(name, "test_add_one");
         let Value::Numeric(Numeric::Integer(v)) = args[0] else {
             return Err(LimboError::InvalidArgument(
@@ -200,6 +229,10 @@ impl Dialect for StrictTestDialect {
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn is_value_keyword(&self, _word: &str) -> bool {
+        false
     }
 
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
@@ -620,6 +653,10 @@ impl Dialect for NoFunctionsDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
+    fn is_value_keyword(&self, _word: &str) -> bool {
+        false
+    }
+
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
         false
     }
@@ -715,6 +752,10 @@ impl Dialect for ShoutingUpperDialect {
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn is_value_keyword(&self, _word: &str) -> bool {
+        false
     }
 
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
@@ -846,6 +887,10 @@ impl Dialect for NoMinusForTextDialect {
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn is_value_keyword(&self, _word: &str) -> bool {
+        false
     }
 
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
@@ -1274,6 +1319,35 @@ fn dialect_scalar_function_resolves_and_executes() {
 }
 
 #[test]
+fn dialect_gives_the_value_of_its_keyword() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = open_db(&io, "dialect-keyword.db", Arc::new(TestDialect::default())).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t(a)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+
+    let rows = conn
+        .prepare("SELECT a + test_answer FROM t WHERE test_answer = 42 ORDER BY a")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Numeric(Numeric::Integer(43))],
+            vec![Value::Numeric(Numeric::Integer(44))]
+        ]
+    );
+
+    // The keyword is not a function of the dialect.
+    let err = conn.prepare("SELECT test_answer()").unwrap_err();
+    assert!(err.to_string().contains("no such function"));
+    conn.close().unwrap();
+}
+
+#[test]
 fn dialect_function_alias_preserves_outer_join() {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
     let db = open_db(
@@ -1686,6 +1760,10 @@ impl Dialect for NamespacesAndOwnBuilderDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
+    fn is_value_keyword(&self, _word: &str) -> bool {
+        false
+    }
+
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
         false
     }
@@ -1895,6 +1973,10 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn is_value_keyword(&self, _word: &str) -> bool {
+        false
     }
 
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
@@ -2236,6 +2318,10 @@ impl Dialect for DialectThatKeepsNan {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
+    fn is_value_keyword(&self, _word: &str) -> bool {
+        false
+    }
+
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
         false
     }
@@ -2447,6 +2533,10 @@ impl Dialect for LabelledDialect {
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn is_value_keyword(&self, _word: &str) -> bool {
+        false
     }
 
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {

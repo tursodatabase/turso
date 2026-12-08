@@ -1136,12 +1136,9 @@ fn is_constant_frame_offset(expr: &Expr, resolver: &Resolver<'_>) -> Result<bool
     walk_expr(expr, &mut |node| {
         if matches!(
             node,
-            Expr::FunctionCall { .. }
-                | Expr::FunctionCallStar { .. }
-                | Expr::Literal(
-                    Literal::CurrentDate | Literal::CurrentTime | Literal::CurrentTimestamp
-                )
-        ) {
+            Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. }
+        ) || matches!(node, Expr::Literal(literal) if literal.varies_between_statements())
+        {
             allowed = false;
             return Ok(WalkControl::SkipChildren);
         }

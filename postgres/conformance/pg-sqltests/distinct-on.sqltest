@@ -746,11 +746,9 @@ expect {
     2|t
 }
 
-# current_role and user are SQL value functions, which have no row in
-# pg_proc. PostgreSQL treats each SQL value function as stable. tursopg
-# translates them to calls of functions that it does not know to be stable.
+# current_role and user are keywords, which have no row in pg_proc. Each
+# gives the same value for the whole statement.
 @setup rows
-@compat-gap "syntax:distinct-on"
 test sql-value-function-in-the-select-list {
     SELECT DISTINCT ON (a) a, current_role = current_user, user = session_user
     FROM t WHERE a < 3 ORDER BY a, b;
@@ -758,9 +756,6 @@ test sql-value-function-in-the-select-list {
 expect {
     1|t|t
     2|t|t
-}
-@sqlstate 0A000
-expect @tursopg error {
 }
 
 @setup rows

@@ -307,6 +307,14 @@ pub trait Dialect: Send + Sync + 'static {
     /// or compute the call several times where one value is expected.
     fn is_stable_function(&self, func: &Func) -> bool;
 
+    /// Whether `word` is a keyword of the dialect that stands for a value
+    /// in an expression. The value is fixed while a statement runs and can
+    /// be different in the next statement. The engine gets the value when
+    /// the statement runs: it calls [Dialect::exec_scalar_function] with
+    /// the word as the name and no arguments. A keyword literal with a
+    /// word that the dialect does not know is an error in an expression.
+    fn is_value_keyword(&self, word: &str) -> bool;
+
     /// Run built-in scalar function `func` on the registers that hold its
     /// arguments.
     ///

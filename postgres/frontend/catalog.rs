@@ -33,6 +33,7 @@ use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::{CatalogTable, PgDescription, PgEnum};
 use turso_pg_parser::quote_identifier;
+use turso_pg_parser::role_keyword::RoleKeyword;
 use turso_pg_parser::sqlstate::{
     SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
     SQLSTATE_INVALID_FOREIGN_KEY, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_OBJECT,
@@ -123,7 +124,10 @@ impl Dialect for PostgresDialect {
 
     fn parse_internal(&self, sql: &str) -> Result<(Option<turso_core::ast::Cmd>, usize)> {
         let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
-        let cmd = parser.next_cmd()?;
+        let mut cmd = parser.next_cmd()?;
+        if let Some(turso_core::ast::Cmd::Stmt(stmt)) = &mut cmd {
+            crate::role_keywords::restore_in_stmt(stmt)?;
+        }
         Ok((cmd, parser.offset()))
     }
 
@@ -143,7 +147,10 @@ impl Dialect for PostgresDialect {
         &self,
         sql: &str,
     ) -> Result<turso_core::ast::ColumnDefinition> {
-        Ok(turso_parser::parser::Parser::new(sql.as_bytes()).parse_column_definition(true)?)
+        let mut column =
+            turso_parser::parser::Parser::new(sql.as_bytes()).parse_column_definition(true)?;
+        crate::role_keywords::restore_in_column(&mut column)?;
+        Ok(column)
     }
 
     fn parameter_marker_ranges(&self, sql: &str) -> Result<Vec<std::ops::Range<usize>>> {
@@ -308,6 +315,27 @@ impl Dialect for PostgresDialect {
         let options = crate::functions::register_functions(options);
         let options = crate::auth_functions::register_functions(options);
         register_catalog_modules(options)
+    }
+
+    fn exec_scalar_function(
+        &self,
+        conn: &Connection,
+        name: &str,
+        _args: &[Value],
+    ) -> Result<Value> {
+        // The engine gets the value of a role keyword as from a function of
+        // the dialect that has the name of the keyword. CURRENT_USER, CURRENT_ROLE and USER
+        // are the same value in PostgreSQL.
+        let Some(keyword) = RoleKeyword::from_word(name) else {
+            return Err(LimboError::ParseError(format!("no such function: {name}")));
+        };
+        Ok(Value::build_text(crate::functions::role_keyword_name(
+            conn, keyword,
+        )?))
+    }
+
+    fn is_value_keyword(&self, word: &str) -> bool {
+        RoleKeyword::from_word(word).is_some()
     }
 
     fn is_stable_function(&self, func: &Func) -> bool {
@@ -5763,12 +5791,15 @@ fn render_expr(conn: &Connection, expr: &ast::Expr) -> String {
                 *collation = ast::Name::from_string("\"C\"");
             }
         }
+        // The word of a role keyword literal is the form that the engine
+        // stores. PostgreSQL prints the keyword.
+        if let ast::Expr::Literal(ast::Literal::Keyword(word)) = expr {
+            if let Some(keyword) = RoleKeyword::from_word(word) {
+                *word = keyword.as_str().to_string();
+            }
+        }
         if let ast::Expr::FunctionCall { name, args, .. } = expr {
-            if args.is_empty() {
-                if let Some(keyword) = turso_pg_parser::translator::role_keyword(name.as_str()) {
-                    *expr = ast::Expr::Id(ast::Name::from_string(keyword));
-                }
-            } else if args.len() > 1 {
+            if args.len() > 1 {
                 let pg_name = match name.as_str().to_ascii_uppercase().as_str() {
                     "MAX" => Some("greatest"),
                     "MIN" => Some("least"),
@@ -5781,7 +5812,7 @@ fn render_expr(conn: &Connection, expr: &ast::Expr) -> String {
         }
         Ok(WalkControl::Continue)
     })
-    .expect("rewriting role functions and collations does not fail");
+    .expect("rewriting keywords, functions and collations does not fail");
     expr.to_string()
 }
 

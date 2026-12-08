@@ -11,6 +11,7 @@ use crate::names::{
     schema_qualifier, strip_mangled_prefix, unqualified_name,
 };
 use crate::policy_condition::written_condition;
+use crate::role_keyword::RoleKeyword;
 use crate::sqlstate::{
     SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DUPLICATE_COLUMN, SQLSTATE_DUPLICATE_OBJECT,
     SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_GROUPING_ERROR, SQLSTATE_INVALID_COLUMN_REFERENCE,
@@ -4359,13 +4360,16 @@ impl PostgreSQLTranslator {
                             array_dimensions: 0,
                         }),
                     }),
-                    // Each role keyword is stored as a call to the function
-                    // of the same name, so that the catalogs can show the
-                    // keyword that was written.
-                    Ok(SqlValueFunctionOp::SvfopCurrentUser) => Ok(role_function("current_user")),
-                    Ok(SqlValueFunctionOp::SvfopCurrentRole) => Ok(role_function("current_role")),
-                    Ok(SqlValueFunctionOp::SvfopUser) => Ok(role_function("user")),
-                    Ok(SqlValueFunctionOp::SvfopSessionUser) => Ok(role_function("session_user")),
+                    Ok(SqlValueFunctionOp::SvfopCurrentUser) => {
+                        Ok(RoleKeyword::CurrentUser.literal())
+                    }
+                    Ok(SqlValueFunctionOp::SvfopCurrentRole) => {
+                        Ok(RoleKeyword::CurrentRole.literal())
+                    }
+                    Ok(SqlValueFunctionOp::SvfopUser) => Ok(RoleKeyword::User.literal()),
+                    Ok(SqlValueFunctionOp::SvfopSessionUser) => {
+                        Ok(RoleKeyword::SessionUser.literal())
+                    }
                     // The bare keywords route through the frontend scalars so both
                     // syntaxes share one implementation and agree with pg_catalog.
                     Ok(SqlValueFunctionOp::SvfopCurrentSchema) => Ok(ast::Expr::FunctionCall {
@@ -8265,41 +8269,6 @@ fn role_option_keyword(elem: &pg_query::protobuf::DefElem) -> String {
     } else {
         format!("NO{keyword}")
     }
-}
-
-/// The functions that the role keywords `CURRENT_USER`, `CURRENT_ROLE`,
-/// `USER` and `SESSION_USER` are stored as, with their keywords.
-const ROLE_KEYWORD_FUNCTIONS: [(&str, &str); 4] = [
-    ("current_user", "CURRENT_USER"),
-    ("current_role", "CURRENT_ROLE"),
-    ("user", "USER"),
-    ("session_user", "SESSION_USER"),
-];
-
-fn role_function(name: &str) -> ast::Expr {
-    debug_assert!(ROLE_KEYWORD_FUNCTIONS
-        .iter()
-        .any(|(function, _)| *function == name));
-    ast::Expr::FunctionCall {
-        name: ast::Name::from_string(name),
-        distinctness: None,
-        args: vec![],
-        order_by: vec![],
-        within_group: vec![],
-        filter_over: ast::FunctionTail {
-            filter_clause: None,
-            over_clause: None,
-        },
-        schema_expr: Default::default(),
-    }
-}
-
-/// The role keyword that a call to `function_name` was written as.
-pub fn role_keyword(function_name: &str) -> Option<&'static str> {
-    ROLE_KEYWORD_FUNCTIONS
-        .iter()
-        .find(|(function, _)| function.eq_ignore_ascii_case(function_name))
-        .map(|(_, keyword)| *keyword)
 }
 
 /// `DROP POLICY name ON table`. A policy has no schema of its own; its name

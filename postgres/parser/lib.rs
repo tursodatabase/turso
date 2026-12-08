@@ -9,6 +9,7 @@ mod identifier_list;
 mod names;
 mod policy_condition;
 pub mod prepared;
+pub mod role_keyword;
 pub use names::schema_qualifier;
 use pg_query::NodeEnum;
 pub use pg_query::ParseResult;

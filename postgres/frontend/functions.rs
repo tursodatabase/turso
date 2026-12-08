@@ -21,6 +21,7 @@ use turso_core::{
 };
 pub(crate) use turso_pg_catalog::{float4_text, float8_text, float_numeric_text};
 use turso_pg_parser::datetime_unit::DatetimeUnit;
+use turso_pg_parser::role_keyword::RoleKeyword;
 use turso_pg_parser::sqlstate::{
     SQLSTATE_ARRAY_SUBSCRIPT_ERROR, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR,
     SQLSTATE_INVALID_ESCAPE_SEQUENCE, SQLSTATE_INVALID_PARAMETER_VALUE,
@@ -410,11 +411,11 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         "current_schemas"(FunctionArity::Exact(1), false) => {
             exec_current_schemas(connection, args[0].get_value())?
         },
-        "current_user" | "current_role" | "user"(FunctionArity::Exact(0), false) => {
-            role_name(connection, connection.current_role())?
+        "current_user"(FunctionArity::Exact(0), false) => {
+            role_keyword_name(connection, RoleKeyword::CurrentUser)?
         },
         "session_user"(FunctionArity::Exact(0), false) => {
-            role_name(connection, connection.session_role())?
+            role_keyword_name(connection, RoleKeyword::SessionUser)?
         },
         "pg_backend_pid"(FunctionArity::Exact(0), true) => std::process::id() as i64,
         // Temporary pg_dump compatibility: true, not the actual recovery state.
@@ -939,6 +940,18 @@ fn exec_pg_limit_value(args: &[Register]) -> Result<Option<i64>> {
         ));
     }
     Ok(Some(value))
+}
+
+/// The name of the role that `keyword` stands for. CURRENT_USER, CURRENT_ROLE
+/// and USER are the same role in PostgreSQL.
+pub(crate) fn role_keyword_name(conn: &Connection, keyword: RoleKeyword) -> Result<String> {
+    let role = match keyword {
+        RoleKeyword::CurrentUser | RoleKeyword::CurrentRole | RoleKeyword::User => {
+            conn.current_role()
+        }
+        RoleKeyword::SessionUser => conn.session_role(),
+    };
+    role_name(conn, role)
 }
 
 fn role_name(conn: &Connection, role: RoleId) -> Result<String> {
