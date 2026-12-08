@@ -1,0 +1,33 @@
+@database :temp:
+@skip-file-if sqlite "MVCC is not supported in SQLite"
+
+# Each AUTOINCREMENT insert writes the sqlite_sequence row of its table. The
+# row keeps its rowid, as in SQLite. A new rowid for each insert leaves a
+# deleted key in MVCC, and each later scan of sqlite_sequence in the same
+# transaction must skip all of them (issue #9509).
+test mvcc-autoincrement-keeps-sqlite-sequence-rowid {
+    PRAGMA journal_mode='MVCC';
+    CREATE TABLE a(id INTEGER PRIMARY KEY AUTOINCREMENT, v);
+    CREATE TABLE b(id INTEGER PRIMARY KEY AUTOINCREMENT, v);
+    INSERT INTO a(v) VALUES (1);
+    INSERT INTO b(v) VALUES (1);
+    BEGIN;
+    INSERT INTO a(v) VALUES (2);
+    INSERT INTO a(v) VALUES (3);
+    INSERT INTO b(v) VALUES (2);
+    INSERT INTO a VALUES (10, 4);
+    COMMIT;
+    INSERT INTO a(v) VALUES (5);
+    SELECT rowid, name, seq FROM sqlite_sequence ORDER BY rowid;
+    SELECT id FROM a ORDER BY id;
+}
+expect {
+    mvcc
+    1|a|11
+    2|b|2
+    1
+    2
+    3
+    10
+    11
+}

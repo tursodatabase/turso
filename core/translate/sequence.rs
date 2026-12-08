@@ -912,7 +912,7 @@ pub fn emit_sqlite_sequence_row_read(
 
 /// Emits the bytecode that makes `value_reg` the `seq` of the
 /// `sqlite_sequence` row named `name`, by deleting the rows of that name
-/// and inserting one. `sseq_table` is the `sqlite_sequence` table of
+/// and inserting one with the rowid of the first deleted row. `sseq_table` is the `sqlite_sequence` table of
 /// database `database_id`. The write counts neither for `changes()` nor
 /// for `last_insert_rowid()`.
 pub fn emit_sqlite_sequence_row_write(
@@ -954,8 +954,16 @@ fn emit_sqlite_sequence_row_write_of_table(
     });
 
     let name_reg = program.emit_string8_new_reg(name.to_string());
+    let rowid_reg = program.alloc_register();
+    program.emit_insn(Insn::Null {
+        dest: rowid_reg,
+        dest_end: None,
+    });
 
-    // Delete every existing row matching `name` or `normalized_name`.
+    // Delete every existing row matching `name` or `normalized_name`, and
+    // keep the rowid of the first row named `name` for the new row, as SQLite
+    // does. A new rowid for each write leaves a deleted key in MVCC, and each
+    // later scan of the table in the same transaction must skip all of them.
     let insert_label = program.allocate_label();
     let loop_top_label = program.allocate_label();
     let skip_delete_label = program.allocate_label();
@@ -981,6 +989,14 @@ fn emit_sqlite_sequence_row_write_of_table(
         flags: CmpInsFlags::default().jump_if_null(),
         collation: CollationSeq::for_internal_values(),
     });
+    program.emit_insn(Insn::NotNull {
+        reg: rowid_reg,
+        target_pc: delete_label,
+    });
+    program.emit_insn(Insn::RowId {
+        cursor_id: sseq_cursor,
+        dest: rowid_reg,
+    });
     program.preassign_label_to_next_insn(delete_label);
     program.emit_insn(Insn::Delete {
         cursor_id: sseq_cursor,
@@ -997,7 +1013,8 @@ fn emit_sqlite_sequence_row_write_of_table(
     });
     program.preassign_label_to_next_insn(insert_label);
 
-    // Insert the new (name, seq) row with an auto-allocated rowid.
+    // Insert the new (name, seq) row with the kept rowid, or with a new
+    // rowid when there was no row.
     let col_base = program.alloc_registers(2);
     program.emit_insn(Insn::Copy {
         src_reg: name_reg,
@@ -1017,12 +1034,17 @@ fn emit_sqlite_sequence_row_write_of_table(
         index_name: None,
         affinity_str: None,
     });
-    let rowid_reg = program.alloc_register();
+    let have_rowid_label = program.allocate_label();
+    program.emit_insn(Insn::NotNull {
+        reg: rowid_reg,
+        target_pc: have_rowid_label,
+    });
     program.emit_insn(Insn::NewRowid {
         cursor: sseq_cursor,
         rowid_reg,
         prev_largest_reg: 0,
     });
+    program.preassign_label_to_next_insn(have_rowid_label);
     program.emit_insn(Insn::Insert {
         cursor: sseq_cursor,
         key_reg: rowid_reg,
