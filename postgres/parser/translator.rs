@@ -632,8 +632,8 @@ impl PostgreSQLTranslator {
                         }
                         ConstrType::ConstrForeign => {
                             let fk = extract_foreign_key(constraint)?;
-                            table_constraints
-                                .push(self.pg_fk_to_table_constraint(&fk, &constraint.fk_attrs)?);
+                            let columns = extract_key_columns(&constraint.fk_attrs)?;
+                            table_constraints.push(self.pg_fk_to_table_constraint(&fk, &columns));
                         }
                         ConstrType::ConstrCheck => {
                             if let Some(ref raw_expr) = constraint.raw_expr {
@@ -1198,29 +1198,28 @@ impl PostgreSQLTranslator {
         }
     }
 
-    /// Convert a PgForeignKey to a table-level FOREIGN KEY constraint.
+    /// Convert a PgForeignKey on the child columns `columns` to a table-level
+    /// FOREIGN KEY constraint.
     fn pg_fk_to_table_constraint(
         &self,
         fk: &PgForeignKey,
-        fk_attr_nodes: &[pg_query::protobuf::Node],
-    ) -> Result<ast::NamedTableConstraint, ParseError> {
-        let columns = extract_key_columns(fk_attr_nodes)?
-            .into_iter()
-            .map(|c| ast::IndexedColumn {
-                col_name: exact_name(c),
-                collation_name: None,
-                order: None,
-            })
-            .collect();
-
-        Ok(ast::NamedTableConstraint {
+        columns: &[String],
+    ) -> ast::NamedTableConstraint {
+        ast::NamedTableConstraint {
             name: fk.name.clone().map(exact_name),
             constraint: ast::TableConstraint::ForeignKey {
-                columns,
+                columns: columns
+                    .iter()
+                    .map(|c| ast::IndexedColumn {
+                        col_name: exact_name(c.clone()),
+                        collation_name: None,
+                        order: None,
+                    })
+                    .collect(),
                 clause: self.pg_fk_to_fk_clause(fk),
                 defer_clause: None,
             },
-        })
+        }
     }
 
     fn translate_transaction(
@@ -1579,7 +1578,7 @@ impl PostgreSQLTranslator {
             ConstrType::ConstrForeign => {
                 let fk = extract_foreign_key(constraint)?;
                 foreign_key_columns = extract_key_columns(&constraint.fk_attrs)?;
-                let named = self.pg_fk_to_table_constraint(&fk, &constraint.fk_attrs)?;
+                let named = self.pg_fk_to_table_constraint(&fk, &foreign_key_columns);
                 (
                     named.constraint,
                     Some(foreign_key_columns.join("_")),
