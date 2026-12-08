@@ -629,12 +629,12 @@ mod raw_pg {
     use std::io::{Read, Write};
     use std::net::TcpStream;
 
-    pub struct RawPg {
+    pub(crate) struct RawPg {
         stream: TcpStream,
     }
 
     #[derive(Debug)]
-    pub enum Msg {
+    pub(crate) enum Msg {
         ParseComplete,
         BindComplete,
         DataRow,
@@ -647,7 +647,7 @@ mod raw_pg {
     }
 
     impl RawPg {
-        pub fn connect(host: &str, port: u16, user: &str, database: &str) -> Self {
+        pub(crate) fn connect(host: &str, port: u16, user: &str, database: &str) -> Self {
             let mut stream = TcpStream::connect((host, port)).unwrap();
             let mut params = Vec::new();
             params.extend_from_slice(&196608i32.to_be_bytes());
@@ -671,7 +671,7 @@ mod raw_pg {
             pg
         }
 
-        pub fn send(&mut self, tag: u8, body: &[u8]) {
+        fn send(&mut self, tag: u8, body: &[u8]) {
             self.stream.write_all(&[tag]).unwrap();
             self.stream
                 .write_all(&((body.len() + 4) as i32).to_be_bytes())
@@ -680,7 +680,7 @@ mod raw_pg {
             self.stream.flush().unwrap();
         }
 
-        pub fn parse(&mut self, name: &str, sql: &str) {
+        pub(crate) fn parse(&mut self, name: &str, sql: &str) {
             let mut b = Vec::new();
             b.extend_from_slice(name.as_bytes());
             b.push(0);
@@ -690,7 +690,7 @@ mod raw_pg {
             self.send(b'P', &b);
         }
 
-        pub fn bind(&mut self, portal: &str, stmt: &str) {
+        pub(crate) fn bind(&mut self, portal: &str, stmt: &str) {
             let mut b = Vec::new();
             b.extend_from_slice(portal.as_bytes());
             b.push(0);
@@ -702,7 +702,7 @@ mod raw_pg {
             self.send(b'B', &b);
         }
 
-        pub fn execute(&mut self, portal: &str, max_rows: i32) {
+        pub(crate) fn execute(&mut self, portal: &str, max_rows: i32) {
             let mut b = Vec::new();
             b.extend_from_slice(portal.as_bytes());
             b.push(0);
@@ -710,15 +710,15 @@ mod raw_pg {
             self.send(b'E', &b);
         }
 
-        pub fn flush(&mut self) {
+        pub(crate) fn flush(&mut self) {
             self.send(b'H', &[]);
         }
 
-        pub fn sync(&mut self) {
+        pub(crate) fn sync(&mut self) {
             self.send(b'S', &[]);
         }
 
-        pub fn read(&mut self) -> Msg {
+        pub(crate) fn read(&mut self) -> Msg {
             let mut header = [0u8; 5];
             self.stream.read_exact(&mut header).unwrap();
             let len = u32::from_be_bytes(header[1..5].try_into().unwrap()) as usize;
@@ -759,7 +759,7 @@ mod raw_pg {
         }
 
         /// Reads until the next CommandComplete, PortalSuspended, or Error.
-        pub fn read_outcome(&mut self) -> Msg {
+        pub(crate) fn read_outcome(&mut self) -> Msg {
             loop {
                 match self.read() {
                     Msg::CommandComplete(t) => return Msg::CommandComplete(t),
