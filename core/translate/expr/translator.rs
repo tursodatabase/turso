@@ -276,7 +276,17 @@ fn translate_expr_by_kind(
             )?;
             Ok(target_register)
         }
-        ast::Expr::Literal(lit) => emit_literal(program, lit, target_register),
+        ast::Expr::Literal(lit) | ast::Expr::TypedConst { value: lit, .. } => {
+            emit_literal(program, lit, target_register)
+        }
+        ast::Expr::TypedCall { function, args, .. } => translate_typed_call(
+            program,
+            referenced_tables,
+            *function,
+            args,
+            target_register,
+            resolver,
+        ),
         ast::Expr::Name(_) => {
             crate::bail_parse_error!("ast::Expr::Name is not supported in this position")
         }
@@ -3352,5 +3362,49 @@ fn translate_merged_column(
         }
     }
     program.preassign_label_to_next_insn(end_label);
+    Ok(target_register)
+}
+
+/// Emits a typed call. The function is found by its id, not its name, so a
+/// built-in function with the same name can't run.
+fn translate_typed_call(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    function: ast::FunctionId,
+    args: &[Box<ast::Expr>],
+    target_register: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    // The typer types all nodes of an expression or none. An untyped argument
+    // means a rewrite broke that. A register holds a value that a statement
+    // assigns to a column. Its type is the dialect type of the expression that
+    // computed the value (dialect_assignment_cast).
+    turso_assert!(
+        args.iter().all(|arg| matches!(
+            arg.as_ref(),
+            ast::Expr::TypedConst { .. }
+                | ast::Expr::TypedCall { .. }
+                | ast::Expr::Column { .. }
+                | ast::Expr::Register { .. }
+        )),
+        "a typed call has an untyped argument"
+    );
+    let func = resolver.resolve_function_id(function, args.len())?;
+    let start = program.alloc_registers(args.len());
+    for (i, arg) in args.iter().enumerate() {
+        translate_expr(program, referenced_tables, arg, start + i, resolver)?;
+    }
+    let func_ctx = FuncCtx {
+        pure_call: None,
+        func,
+        arg_count: crate::vdbe::insn::to_u32(args.len()),
+        // FIXME(pg-collation): BINARY works only because typed calls are
+        // integer functions. PostgreSQL passes the input collation
+        // (FuncExpr.inputcollid). Typed calls must carry it before text
+        // functions are typed.
+        collation: CollationSeq::BINARY,
+    };
+    let arg_registers: Vec<usize> = (start..start + args.len()).collect();
+    emit_function_call(program, func_ctx, &arg_registers, target_register)?;
     Ok(target_register)
 }

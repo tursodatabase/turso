@@ -509,6 +509,7 @@ pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
         | Expr::FieldAccess { .. }
         | Expr::FunctionCall { .. }
         | Expr::FunctionCallStar { .. }
+        | Expr::TypedCall { .. }
         | Expr::Id(_)
         | Expr::InList { .. }
         | Expr::InSelect { .. }
@@ -516,6 +517,7 @@ pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
         | Expr::IsNull(_)
         | Expr::Like { .. }
         | Expr::Literal(_)
+        | Expr::TypedConst { .. }
         | Expr::MergedColumn(_)
         | Expr::Name(_)
         | Expr::NotNull(_)

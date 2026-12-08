@@ -492,6 +492,45 @@ impl std::fmt::Display for TableInternalId {
     }
 }
 
+/// A dialect's type id (a pg_type oid in PostgreSQL). The engine only stores
+/// and compares it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TypeId(pub u32);
+
+/// A type modifier (PostgreSQL's typmod), such as the length in `varchar(5)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TypeMod(pub i32);
+
+impl TypeMod {
+    /// No modifier (-1 in PostgreSQL).
+    pub const NONE: TypeMod = TypeMod(-1);
+}
+
+/// A type and its modifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DialectType {
+    pub id: TypeId,
+    pub modifier: TypeMod,
+}
+
+/// A dialect's function id (a pg_proc oid in PostgreSQL). A typed call runs
+/// the function that the dialect registered under this id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FunctionId(pub u32);
+
+/// What the engine tells a dialect while the dialect types a bound expression.
+pub trait TypingContext {
+    /// The type of this column, or None if the engine doesn't know it.
+    fn column_type(&self, table: TableInternalId, column: usize) -> Option<DialectType>;
+
+    /// Whether the engine can run `function` with `arg_count` arguments.
+    fn has_function(&self, function: FunctionId, arg_count: usize) -> bool;
+}
+
 /// SQL expression
 /// Pre-resolved field/variant index for FieldAccess expressions.
 /// Populated during binding so that translation can emit instructions directly.
@@ -730,6 +769,17 @@ pub enum Expr {
         base: Box<Expr>,
         /// index expression
         index: Box<Expr>,
+    },
+    /// A constant typed by the dialect (PostgreSQL's Const). Not SQL syntax.
+    TypedConst { value: Literal, ty: DialectType },
+    /// A function call chosen by the dialect (PostgreSQL's OpExpr or FuncExpr).
+    /// Operators and casts are calls too. Not SQL syntax. The arguments are
+    /// typed nodes or columns.
+    TypedCall {
+        function: FunctionId,
+        args: Vec<Box<Expr>>,
+        /// The result type. PostgreSQL keeps no modifier for it.
+        result: TypeId,
     },
 }
 

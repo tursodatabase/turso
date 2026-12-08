@@ -58,6 +58,10 @@ pub fn as_binary_components(
             ConstraintOperator::Like { not: *not },
             rhs.as_ref(),
         ))),
+        // FIXME(pg-catalog): a typed comparison gives no index constraint,
+        // because the engine can't ask the dialect which comparison a function
+        // is. PostgreSQL looks it up in pg_amop (`<` on int4 is btree strategy
+        // 1).
         _ => Ok(None),
     }
 }

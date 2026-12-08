@@ -15,6 +15,8 @@ use turso_pg_parser::role_keyword::RoleKeyword;
 pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
     match expr {
         ast::Expr::Literal(literal) => literal_type(literal, typer),
+        ast::Expr::TypedConst { ty, .. } => registered_type_of(ty.id, typer),
+        ast::Expr::TypedCall { result, .. } => registered_type_of(*result, typer),
         ast::Expr::Column { table, column, .. } => typer
             .column_reference_type(*table, *column)
             .unwrap_or_else(|| typer.affinity_type(expr)),
@@ -171,6 +173,13 @@ fn literal_type(literal: &ast::Literal, typer: &ExprTyper) -> ExprType {
         }
         ast::Literal::CurrentTime | ast::Literal::Keyword(_) => ExprType::Unknown,
     }
+}
+
+/// The engine's type for the type `ty` that the typer gave: the type that the
+/// schema registers under the `typname` of its pg_type row.
+fn registered_type_of(ty: ast::TypeId, typer: &ExprTyper) -> ExprType {
+    let row = turso_pg_catalog::PgType::by_oid(ty.0).expect("the typer gives only pg_type oids");
+    registered(typer, row.typname)
 }
 
 fn registered(typer: &ExprTyper, name: &str) -> ExprType {

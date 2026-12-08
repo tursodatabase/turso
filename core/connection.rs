@@ -5266,6 +5266,9 @@ pub type StepResult = vdbe::StepResult;
 #[derive(Default)]
 pub struct SymbolTable {
     pub functions: HashMap<String, Arc<function::ExternalFunc>>,
+    /// The functions that typed calls run, by the id the dialect registered
+    /// them with. A call by name does not find them.
+    pub functions_by_id: HashMap<ast::FunctionId, Arc<function::ExternalFunc>>,
     /// Custom collations by normalized name.
     pub collations: HashMap<String, Arc<function::ExternalCollation>>,
     pub vtabs: HashMap<String, Arc<VirtualTable>>,
@@ -5281,6 +5284,7 @@ impl std::fmt::Debug for SymbolTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SymbolTable")
             .field("functions", &self.functions)
+            .field("functions_by_id", &self.functions_by_id)
             .field("collations", &self.collations)
             .finish()
     }
@@ -5312,6 +5316,7 @@ impl SymbolTable {
     pub fn new() -> Self {
         Self {
             functions: HashMap::default(),
+            functions_by_id: HashMap::default(),
             collations: HashMap::default(),
             vtabs: HashMap::default(),
             vtab_modules: HashMap::default(),
@@ -5325,6 +5330,18 @@ impl SymbolTable {
         arg_count: usize,
     ) -> Option<Arc<function::ExternalFunc>> {
         self.function_named(name)
+            .filter(|func| func.func.matches_arg_count(arg_count))
+            .cloned()
+    }
+
+    /// The function registered under `id` that takes `arg_count` arguments.
+    pub fn resolve_function_id(
+        &self,
+        id: ast::FunctionId,
+        arg_count: usize,
+    ) -> Option<Arc<function::ExternalFunc>> {
+        self.functions_by_id
+            .get(&id)
             .filter(|func| func.func.matches_arg_count(arg_count))
             .cloned()
     }
@@ -5346,6 +5363,9 @@ impl SymbolTable {
     pub fn extend(&mut self, other: &SymbolTable) {
         for (name, func) in &other.functions {
             self.functions.insert(name.clone(), func.clone());
+        }
+        for (id, func) in &other.functions_by_id {
+            self.functions_by_id.insert(*id, func.clone());
         }
         for (name, collation) in &other.collations {
             self.collations.insert(name.clone(), collation.clone());

@@ -2588,6 +2588,15 @@ fn where_term_rejects_null_row(
         | ast::Expr::FunctionCallStar { .. }
         | ast::Expr::Like { .. } => false,
 
+        // FIXME(pg-catalog): assumed to prove nothing. A strict function
+        // (pg_proc.proisstrict), such as int4pl, returns NULL for a NULL input,
+        // so one rejecting argument would be enough.
+        ast::Expr::TypedCall {
+            function: _function,
+            args: _args,
+            result: _result,
+        } => false,
+
         // Both arms must reject on their own: `x OR y` can be TRUE through
         // the other arm, and under a NOT so can `x AND y`. (Top-level WHERE
         // terms are already split on AND, so an AND here sits under a NOT or
@@ -4295,6 +4304,7 @@ impl Optimizable for ast::Expr {
             Expr::Exists(..) => false,
             Expr::FunctionCall { .. } => false,
             Expr::FunctionCallStar { .. } => false,
+            Expr::TypedCall { .. } => false,
             // A merged USING column is NULL when all of its source columns are NULL.
             Expr::MergedColumn(_) => false,
             Expr::Id(..) => panic!("Do not call is_nonnull before Id has been rewritten as Column"),
@@ -4326,7 +4336,7 @@ impl Optimizable for ast::Expr {
                         .as_ref()
                         .is_none_or(|escape| escape.is_nonnull(properties, types))
             }
-            Expr::Literal(literal) => match literal {
+            Expr::Literal(literal) | Expr::TypedConst { value: literal, .. } => match literal {
                 ast::Literal::Numeric(_) => true,
                 ast::Literal::String(_) => true,
                 ast::Literal::Blob(_) => true,
@@ -4419,6 +4429,15 @@ impl Optimizable for ast::Expr {
                 same_for_whole_statement && args.iter().all(|arg| arg.is_constant(resolver))
             }
             Expr::FunctionCallStar { .. } => false,
+            // FIXME(pg-catalog): volatility comes from the flags registered
+            // with the name. PostgreSQL keeps it in pg_proc.provolatile; read
+            // it by id.
+            Expr::TypedCall { function, args, .. } => {
+                resolver
+                    .resolve_function_id(*function, args.len())
+                    .is_ok_and(|func| func.is_deterministic())
+                    && args.iter().all(|arg| arg.is_constant(resolver))
+            }
             // A merged USING column reads table columns, so its value changes from row to row.
             Expr::MergedColumn(_) => false,
             Expr::Id(_) => true,
@@ -4442,7 +4461,7 @@ impl Optimizable for ast::Expr {
                         .as_ref()
                         .is_none_or(|escape| escape.is_constant(resolver))
             }
-            Expr::Literal(_) => true,
+            Expr::Literal(_) | Expr::TypedConst { .. } => true,
             Expr::Name(_) => false,
             Expr::NotNull(expr) => expr.is_constant(resolver),
             Expr::Parenthesized(exprs) => exprs.iter().all(|expr| expr.is_constant(resolver)),
@@ -4464,6 +4483,12 @@ impl Optimizable for ast::Expr {
     /// Returns true if the expression is a constant expression that, when evaluated as a condition, is always true or false
     fn check_always_true_or_false(&self) -> Result<Option<AlwaysTrueOrFalse>> {
         match self {
+            // The engine doesn't know the dialect's truth rules, so typed
+            // values are tested at run time.
+            // FIXME(pg-const-fold): PostgreSQL folds constant expressions of
+            // immutable functions before planning (eval_const_expressions).
+            // Typed calls are not folded.
+            Self::TypedConst { .. } | Self::TypedCall { .. } => Ok(None),
             Self::Literal(lit) => match lit {
                 ast::Literal::Numeric(b) => {
                     if let Ok(int_value) = b.parse::<i64>() {

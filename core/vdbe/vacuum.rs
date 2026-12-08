@@ -440,6 +440,12 @@ pub(crate) fn mirror_symbols(source: &Connection, target: &Connection) {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone())),
     );
+    target_syms.functions_by_id.extend(
+        source_syms
+            .functions_by_id
+            .iter()
+            .map(|(id, func)| (*id, func.clone())),
+    );
     target_syms.vtab_modules.extend(
         source_syms
             .vtab_modules

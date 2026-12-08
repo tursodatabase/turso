@@ -995,10 +995,12 @@ pub(crate) fn check_expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -
         | Expr::Exists(_)
         | Expr::FieldAccess { .. }
         | Expr::FunctionCallStar { .. }
+        | Expr::TypedCall { .. }
         | Expr::Id(_)
         | Expr::IsNull(_)
         | Expr::Like { .. }
         | Expr::Literal(_)
+        | Expr::TypedConst { .. }
         | Expr::MergedColumn(_)
         | Expr::Name(_)
         | Expr::NotNull(_)
@@ -1506,7 +1508,9 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         | Expr::NotNull(expr)
         | Expr::Unary(_, expr) => f(expr),
         Expr::FieldAccess { base, .. } => f(base),
-        Expr::FunctionCall { args, .. } => args.iter().for_each(|arg| f(arg)),
+        Expr::FunctionCall { args, .. } | Expr::TypedCall { args, .. } => {
+            args.iter().for_each(|arg| f(arg))
+        }
         Expr::AggregateOfEnclosingQuery { call, .. } => f(call),
         Expr::InList { lhs, rhs, .. } => {
             f(lhs);
@@ -1548,6 +1552,7 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         | Expr::FunctionCallStar { .. }
         | Expr::Id(_)
         | Expr::Literal(_)
+        | Expr::TypedConst { .. }
         | Expr::Name(_)
         | Expr::Qualified(..)
         | Expr::Subquery(_)

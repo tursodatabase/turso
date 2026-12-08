@@ -1300,6 +1300,9 @@ pub fn parse_limit(
         query: scope.query,
         ..scope.root()
     };
+    // FIXME(pg-catalog): PostgreSQL converts LIMIT and OFFSET to int8
+    // (transformLimitClause). A typed LIMIT keeps the type of its expression
+    // here. The counter holds a 64-bit integer, so the value is the same.
     for expr in std::iter::once(&mut limit.expr).chain(limit.offset.as_mut()) {
         bind_names_and_subqueries(expr, None, &scope, resolver, program, connection)?;
     }

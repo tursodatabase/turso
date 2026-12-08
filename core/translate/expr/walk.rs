@@ -115,6 +115,11 @@ macro_rules! define_walk_expr {
                                     stack.push(WalkItem::Expr(arg));
                                 }
                             }
+                            ast::Expr::TypedCall { args, .. } => {
+                                for arg in args.$iter().rev() {
+                                    stack.push(WalkItem::Expr(arg));
+                                }
+                            }
                             ast::Expr::FunctionCallStar { filter_over, .. } => {
                                 if let Some(over_clause) = &$($mut)? filter_over.over_clause {
                                     push_over_clause_walk_items(&mut stack, over_clause);
@@ -179,6 +184,7 @@ macro_rules! define_walk_expr {
                             | ast::Expr::Column { .. }
                             | ast::Expr::RowId { .. }
                             | ast::Expr::Literal(_)
+                            | ast::Expr::TypedConst { .. }
                             | ast::Expr::DoublyQualified(..)
                             | ast::Expr::Name(_)
                             | ast::Expr::Qualified(..)
@@ -325,6 +331,11 @@ fn for_each_child_mut(
                 over_clause(over, visit)?;
             }
         }
+        ast::Expr::TypedCall { args, .. } => {
+            for arg in args.iter_mut() {
+                visit(arg)?;
+            }
+        }
         ast::Expr::FunctionCallStar { filter_over, .. } => {
             if let Some(filter_clause) = &mut filter_over.filter_clause {
                 visit(filter_clause)?;
@@ -381,6 +392,7 @@ fn for_each_child_mut(
         | ast::Expr::Column { .. }
         | ast::Expr::RowId { .. }
         | ast::Expr::Literal(_)
+        | ast::Expr::TypedConst { .. }
         | ast::Expr::DoublyQualified(..)
         | ast::Expr::Name(_)
         | ast::Expr::Qualified(..)
@@ -456,6 +468,10 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
             expr,
             ast::Expr::FunctionCall { .. }
                 | ast::Expr::FunctionCallStar { .. }
+                // FIXME(pg-catalog): every typed call is assumed to fail on
+                // some input. PostgreSQL marks functions that never do as
+                // leakproof (pg_proc.proleakproof): int4eq is, int4pl is not.
+                | ast::Expr::TypedCall { .. }
                 | ast::Expr::Like { .. }
                 | ast::Expr::Raise(_, _)
                 | ast::Expr::Binary(
@@ -560,6 +576,11 @@ pub(super) fn expr_contains_function(
                 filter_over: _filter_over,
                 schema_expr: _schema_expr,
             } => resolver.resolve_function(name.as_str(), 0)?,
+            ast::Expr::TypedCall {
+                function,
+                args,
+                result: _result,
+            } => Some(resolver.resolve_function_id(*function, args.len())?),
             _ => None,
         };
 
