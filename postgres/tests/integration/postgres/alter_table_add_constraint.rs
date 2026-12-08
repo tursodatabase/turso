@@ -8,9 +8,7 @@
 //! The other tests are in
 //! `conformance/pg-sqltests/alter-table-add-constraint.sqltest`.
 
-use super::cross_schema_foreign_keys::{
-    connect_with_foreign_keys, rows, switch_to_mvcc_journal_mode,
-};
+use super::cross_schema_foreign_keys::{rows, switch_to_mvcc_journal_mode};
 use super::descriptions::integrity_check;
 use crate::common::TempDatabase;
 use turso_pg::Connection;
@@ -519,10 +517,10 @@ fn check_cast_to_a_type_of_a_schema_when_prepared_again(db: TempDatabase, mvcc: 
     assert_eq!(error.sqlstate, "23514");
 }
 
-/// A connection that checks foreign keys, in MVCC mode if `mvcc` is true.
+/// A connection in MVCC mode if `mvcc` is true.
 fn connect(db: &TempDatabase, mvcc: bool) -> Connection {
     if mvcc {
         switch_to_mvcc_journal_mode(db);
     }
-    connect_with_foreign_keys(db)
+    db.connect_postgres()
 }

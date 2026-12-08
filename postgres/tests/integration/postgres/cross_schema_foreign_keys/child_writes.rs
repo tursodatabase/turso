@@ -1,7 +1,7 @@
 //! Inserts and updates of the child table, whose parent table is in another
 //! schema.
 
-use super::{connect_to_users_and_profiles, connect_with_foreign_keys, rows};
+use super::{connect_to_users_and_profiles, rows};
 use crate::common::TempDatabase;
 use std::num::NonZero;
 use turso_core::Value;
@@ -216,7 +216,7 @@ fn insert_on_conflict_do_nothing_checks_a_row_without_a_conflict(db: TempDatabas
 fn default_of_a_foreign_key_column_is_checked_in_the_other_schema(db: TempDatabase) {
     // GIVEN: projects in `public` whose `tenant_id` has the default 1 and
     // references `org.tenants`, which is empty.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA org;
          CREATE TABLE org.tenants (id int PRIMARY KEY);
