@@ -296,7 +296,7 @@ pub fn translate_insert(
         crate::bail_parse_error!("unsafe use of virtual table \"{}\"", tbl_name.name.as_str());
     }
     validate(table_name.as_str(), resolver, &table, namespace, connection)?;
-    let lowercase_name = table.legacy_name();
+    let lowercase_name = table.legacy_name_ref();
     roles::check_write_privileges(
         resolver,
         connection,
@@ -2109,12 +2109,15 @@ fn check_upsert_privileges(
     resolver: &Resolver,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    let target = &table_references.joined_tables()[0];
-    let name = target.table.legacy_name();
-    let object = || Object::Table(name.clone());
     let updates = upsert_actions
         .iter()
         .any(|(_, _, upsert)| matches!(upsert.do_clause, ast::UpsertDo::Set { .. }));
+    if !updates && !reads_columns {
+        return Ok(());
+    }
+    let target = &table_references.joined_tables()[0];
+    let name = target.table.legacy_name_ref();
+    let object = || Object::Table(name.to_string());
     if updates {
         roles::check_privilege(
             resolver,

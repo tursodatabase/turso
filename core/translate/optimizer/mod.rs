@@ -110,7 +110,7 @@ impl AvailableIndexes {
                 let indexes: VecDeque<_> =
                     resolver.with_schema(jt.namespace.database_id, |schema| {
                         schema
-                            .indices_including_backing(jt.namespace.id, &jt.table.legacy_name())
+                            .indices_including_backing(jt.namespace.id, &jt.table.legacy_name_ref())
                             .cloned()
                             .collect()
                     });
@@ -323,7 +323,7 @@ fn index_method_indexes(table: &JoinedTable, resolver: &Resolver) -> Vec<Arc<Ind
     }
     resolver.with_schema(table.namespace.database_id, |schema| {
         schema
-            .indices_including_backing(table.namespace.id, &table.table.legacy_name())
+            .indices_including_backing(table.namespace.id, &table.table.legacy_name_ref())
             .filter(|index| index.index_method.is_some() && !index.is_backing_btree_index())
             .cloned()
             .collect()
@@ -1286,7 +1286,7 @@ fn distinct_is_redundant(plan: &SelectPlan, resolver: &Resolver) -> Result<bool>
     }
     Ok(resolver.with_schema(table.namespace.database_id, |schema| {
         schema
-            .indices_including_backing(table.namespace.id, &table.table.legacy_name())
+            .indices_including_backing(table.namespace.id, &table.table.legacy_name_ref())
             .any(|index| {
                 index.unique
                     && index.where_clause.is_none()

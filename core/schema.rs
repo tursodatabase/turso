@@ -5976,10 +5976,16 @@ impl Table {
     /// Messages and instructions still have this name. Each call
     /// allocates, so do not add one: use `name`.
     pub fn legacy_name(&self) -> String {
+        self.legacy_name_ref().into_owned()
+    }
+
+    /// [`Self::legacy_name`], without a copy when the name already has that
+    /// form.
+    pub fn legacy_name_ref(&self) -> Cow<'_, str> {
         match self {
-            Self::BTree(table) => table.name.key(),
+            Self::BTree(table) => table.name.rules().key(table.name.as_str()),
             Self::Virtual(_) | Self::FromClauseSubquery(_) | Self::RecursiveCteInput(_) => {
-                self.name().to_string()
+                Cow::Borrowed(self.name())
             }
         }
     }
