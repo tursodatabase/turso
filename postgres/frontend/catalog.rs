@@ -1490,31 +1490,36 @@ impl SnapshotRows for PgClassTable {
 /// The `(oid, name)` of each schema that `pg_namespace` lists: the built-in
 /// schemas in the order of their oids, then the schemas that the database
 /// stores in the order of their names.
-fn schema_names(conn: &Connection) -> Vec<(i64, String)> {
-    let mut names: Vec<_> = builtin_schema_names().collect();
+fn schema_names(conn: &Connection) -> impl Iterator<Item = (i64, String)> {
     let schema = conn.current_schema();
-    // `public` is a namespace of core and a built-in schema, so it is in
-    // `names` already.
+    // The built-in `public` is a namespace of core and a built-in schema,
+    // so the built-in schemas have it already.
     let mut stored: Vec<_> = schema
         .namespaces()
         .filter(|(id, _)| *id != crate::namespaces::PUBLIC_NAMESPACE)
         .map(|(id, name)| (name.to_string(), id))
         .collect();
     stored.sort();
-    names.extend(
+    builtin_schema_names(&schema).chain(
         stored
             .into_iter()
             .map(|(name, id)| (namespace_oid(id), name)),
-    );
-    names
+    )
 }
 
-/// The `(oid, name)` of each built-in row of `pg_namespace`. `public` is one
-/// of them.
-fn builtin_schema_names() -> impl Iterator<Item = (i64, String)> {
+/// The `(oid, name)` of each built-in schema that the database has: those
+/// that `initdb` of PostgreSQL makes, without `public` after a statement
+/// dropped it.
+fn builtin_schema_names(schema: &Schema) -> impl Iterator<Item = (i64, String)> + use<> {
+    // The namespace 2200 has no name after DROP SCHEMA public, also when a
+    // statement created another schema with that name.
+    let has_public = schema
+        .namespace_name(crate::namespaces::PUBLIC_NAMESPACE)
+        .is_some();
     turso_pg_catalog::PG_NAMESPACE
         .iter()
         .map(|schema| (i64::from(schema.oid), schema.nspname.to_string()))
+        .filter(move |(oid, _)| has_public || *oid != crate::namespaces::PUBLIC_NAMESPACE_OID)
 }
 
 const BUILTIN_SCHEMA_NAMES: [&str; 3] = ["pg_catalog", "pg_toast", "information_schema"];
@@ -1559,7 +1564,6 @@ impl SnapshotRows for SchemataTable {
     fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
         let db_name = db_name_from_path(conn.db_file_path());
         schema_names(conn)
-            .into_iter()
             .map(|(_, name)| {
                 vec![
                     Value::build_text(db_name.clone()),
@@ -1623,7 +1627,7 @@ fn column_index<T: SnapshotRows>(name: &str) -> usize {
 }
 
 fn namespace_names(conn: &Connection) -> HashMap<i64, String> {
-    schema_names(conn).into_iter().collect()
+    schema_names(conn).collect()
 }
 
 fn information_schema_relations(conn: &Connection) -> Vec<InformationSchemaRelation> {

@@ -313,56 +313,129 @@ fn open_without_mvcc(path: &Path) -> Arc<Connection> {
         .unwrap()
 }
 
-/// `public` is a built-in row of `pg_namespace`, so no statement drops it
-/// and the database has it when it is opened again.
-#[turso_macros::test(mvcc)]
-fn public_is_not_dropped_and_no_row_stores_it(db: TempDatabase) {
-    let conn = db.connect_postgres();
-    let public = Some(Qualifier::in_main("public", NamespaceId::new(2200)));
-    assert_eq!(conn.inner().qualifier("public"), public);
-    for sql in ["DROP SCHEMA public", "DROP SCHEMA public CASCADE"] {
-        let error = conn.execute(sql).unwrap_err().to_string();
-        assert!(
-            error.contains("DROP SCHEMA public is not supported"),
-            "{sql}: {error}"
-        );
-    }
-    // Core refuses it too, for a caller that does not go through the
-    // frontend.
-    let error = conn
+/// The number of tombstones of the built-in rows of `pg_namespace`.
+fn namespace_tombstones(conn: &turso_pg::Connection) -> i64 {
+    let rows = conn
         .inner()
-        .drop_namespace("public")
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("every database has it"), "{error}");
-    assert_eq!(conn.inner().qualifier("public"), public);
-    let error = conn
-        .execute("CREATE SCHEMA public")
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("already exists"), "{error}");
+        .prepare_engine_schema_statement(
+            "SELECT count(*) FROM __turso_internal_pg_tombstones WHERE catalog = 2615",
+        )
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    rows[0][0].as_int().unwrap()
+}
+
+/// The number of rows of the stored table of `pg_namespace`. The statements
+/// of the engine read the stored table alone.
+fn stored_schemas(conn: &turso_pg::Connection) -> i64 {
+    let rows = conn
+        .inner()
+        .prepare_engine_schema_statement("SELECT count(*) FROM pg_namespace")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    rows[0][0].as_int().unwrap()
+}
+
+/// `public` is a built-in row of `pg_namespace`. DROP SCHEMA public writes
+/// a tombstone for the row, so the schema stays dropped when the database
+/// is opened again. CREATE SCHEMA public then stores a row with a new oid,
+/// as PostgreSQL does.
+#[turso_macros::test(mvcc)]
+fn drop_schema_public_writes_a_tombstone_and_a_new_public_has_a_new_oid(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    let public_rows = |conn: &turso_pg::Connection| {
+        pg_query_i64(
+            conn,
+            "SELECT count(*) FROM pg_namespace WHERE nspname = 'public'",
+        )
+    };
+    let builtin = Some(Qualifier::in_main("public", NamespaceId::new(2200)));
+    assert_eq!(conn.inner().qualifier("public"), builtin);
+    assert_eq!(public_rows(&conn), 1);
+    assert_eq!(stored_schemas(&conn), 0);
+
+    // A rollback takes the tombstone away with the rest of the statement.
+    conn.execute("BEGIN").unwrap();
+    conn.execute("DROP SCHEMA public").unwrap();
+    assert_eq!(conn.inner().qualifier("public"), None);
+    conn.execute("ROLLBACK").unwrap();
+    assert_eq!(conn.inner().qualifier("public"), builtin);
+    assert_eq!(namespace_tombstones(&conn), 0);
+    assert_eq!(public_rows(&conn), 1);
+
+    conn.execute("CREATE TABLE t (x int)").unwrap();
+    conn.execute("DROP SCHEMA public CASCADE").unwrap();
+    assert_eq!(conn.inner().qualifier("public"), None);
+    assert_eq!(public_rows(&conn), 0);
+    assert_eq!(namespace_tombstones(&conn), 1);
+    assert_eq!(stored_schemas(&conn), 0);
+    // PostgreSQL deletes the initial privileges of the schema with it.
+    assert_eq!(
+        pg_query_i64(
+            &conn,
+            "SELECT count(*) FROM pg_init_privs WHERE objoid = 2200"
+        ),
+        0
+    );
+    let error = conn.execute("DROP SCHEMA public").unwrap_err().to_string();
+    assert!(error.contains("does not exist"), "{error}");
 
     let path = db.path.clone();
     drop(conn);
     drop(db);
     let db = reopen(&path);
     let conn = db.connect_postgres();
-    assert_eq!(conn.inner().qualifier("public"), public);
-    assert_eq!(
-        pg_query_i64(
-            &conn,
-            "SELECT count(*) FROM pg_namespace WHERE nspname = 'public'"
-        ),
-        1
+    assert_eq!(conn.inner().qualifier("public"), None);
+    assert_eq!(public_rows(&conn), 0);
+
+    conn.execute("CREATE SCHEMA public").unwrap();
+    let oid = pg_query_i64(
+        &conn,
+        "SELECT oid FROM pg_namespace WHERE nspname = 'public'",
     );
-    // The statements of the engine read the stored table alone.
-    let stored = conn
-        .inner()
-        .prepare_engine_schema_statement("SELECT count(*) FROM pg_namespace")
-        .unwrap()
-        .run_collect_rows()
-        .unwrap();
-    assert_eq!(stored, [[turso_core::Value::from_i64(0)]]);
+    // The oid is from the counter of the database, not the oid of the
+    // built-in row.
+    assert!(oid >= 16384, "{oid}");
+    let created = Some(Qualifier::in_main(
+        "public",
+        NamespaceId::new(u32::try_from(oid).unwrap()),
+    ));
+    assert_eq!(conn.inner().qualifier("public"), created);
+    assert_eq!(stored_schemas(&conn), 1);
+    conn.execute("CREATE TABLE t (x int)").unwrap();
+
+    drop(conn);
+    drop(db);
+    let db = reopen(&path);
+    let conn = db.connect_postgres();
+    assert_eq!(conn.inner().qualifier("public"), created);
+    assert_eq!(public_rows(&conn), 1);
+    assert_eq!(namespace_tombstones(&conn), 1);
+
+    // The new `public` has a stored row, and its drop deletes that row.
+    conn.execute("DROP SCHEMA public CASCADE").unwrap();
+    assert_eq!(stored_schemas(&conn), 0);
+    assert_eq!(namespace_tombstones(&conn), 1);
+    assert_eq!(public_rows(&conn), 0);
+}
+
+/// A caller that does not go through the frontend drops `public` with the
+/// statement of core, which writes the tombstone too.
+#[turso_macros::test(mvcc)]
+fn core_drops_public_with_a_tombstone(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.inner().drop_namespace("public").unwrap();
+    assert_eq!(conn.inner().qualifier("public"), None);
+    assert_eq!(namespace_tombstones(&conn), 1);
+
+    let path = db.path.clone();
+    drop(conn);
+    drop(db);
+    let db = reopen(&path);
+    let conn = db.connect_postgres();
+    assert_eq!(conn.inner().qualifier("public"), None);
 }
 
 #[test]
@@ -562,6 +635,44 @@ fn a_namespace_is_created_and_dropped_after_another_connection_changes_the_schem
     assert_eq!(other.qualifier("shop"), None);
 }
 
+/// Opens `path` with the PostgreSQL dialect through the engine alone, as a
+/// program that embeds it does, without the open functions of the frontend.
+fn open_through_the_engine(path: &Path, mvcc: bool) -> Arc<Connection> {
+    let db = turso_core::Database::open(
+        Arc::new(turso_core::PlatformIO::new().unwrap()),
+        path.to_str().unwrap(),
+        turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
+            .db_opts(turso_core::DatabaseOpts::new().with_mvcc(mvcc)),
+    )
+    .unwrap();
+    db.connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
+        .unwrap()
+}
+
+/// A program that embeds the engine with the PostgreSQL dialect, without
+/// the open functions of the frontend, gets no stored table of
+/// `pg_namespace` and no tombstone table. The database has the default
+/// namespace `public`, and no schema can be created or dropped.
+#[test]
+fn a_database_without_the_stored_schemas_has_only_public() {
+    for mvcc in [false, true] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("main.db");
+        let conn = open_through_the_engine(&path, mvcc);
+        let public = Some(Qualifier::in_main("public", NamespaceId::new(2200)));
+        assert_eq!(conn.qualifier("public"), public, "mvcc={mvcc}");
+        conn.execute("CREATE TABLE public.t(x INTEGER); INSERT INTO public.t VALUES(7)")
+            .unwrap();
+        assert!(conn.create_namespace("app").is_err(), "mvcc={mvcc}");
+        assert!(conn.drop_namespace("public").is_err(), "mvcc={mvcc}");
+        drop(conn);
+
+        let conn = open_through_the_engine(&path, mvcc);
+        assert_eq!(conn.qualifier("public"), public, "mvcc={mvcc}");
+        assert_eq!(query_i64(&conn, "SELECT x FROM public.t"), 7, "mvcc={mvcc}");
+    }
+}
+
 /// A read-only open creates no table. In a database without the stored
 /// table of `pg_namespace`, CREATE SCHEMA fails as a statement that writes
 /// in a read-only database, and not as a corrupt database.
@@ -588,6 +699,8 @@ fn a_read_only_database_without_the_stored_schemas_refuses_create_schema() {
     let conn = turso_pg::PgConnection::connect(&db).unwrap();
 
     let error = conn.execute("CREATE SCHEMA app").unwrap_err();
+    assert_eq!(error.sqlstate, "25006", "{error}");
+    let error = conn.execute("DROP SCHEMA public").unwrap_err();
     assert_eq!(error.sqlstate, "25006", "{error}");
 }
 

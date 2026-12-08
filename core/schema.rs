@@ -1457,8 +1457,7 @@ impl SchemaBuilder {
         self
     }
 
-    /// The namespaces that every database has, with their ids. No
-    /// statement drops them.
+    /// The namespaces that a new database has, with their ids.
     pub(crate) fn default_namespaces(
         mut self,
         namespaces: &'static [(NamespaceId, &'static str)],
@@ -1670,18 +1669,23 @@ impl Schema {
 
     /// Records the names of the default namespaces and of the namespaces
     /// of the `(id, name)` rows that the catalog of the dialect stores, and
-    /// builds the materialized views that waited for them. A schema that
-    /// does not support namespaces has none.
+    /// builds the materialized views that waited for them. `dropped` has
+    /// the ids of the default namespaces that the catalog records as
+    /// dropped: they get no name. A schema that does not support namespaces
+    /// has none.
     pub fn load_namespace_names(
         &mut self,
         dialect: &dyn crate::dialect::Dialect,
+        dropped: &[NamespaceId],
         rows: &[(i64, String)],
     ) -> Result<()> {
         if !self.supports_namespaces {
             return Ok(());
         }
         for (id, name) in self.default_namespaces {
-            self.name_namespace(*id, name);
+            if !dropped.contains(id) {
+                self.name_namespace(*id, name);
+            }
         }
         for (id, name) in rows {
             let id = u32::try_from(*id)

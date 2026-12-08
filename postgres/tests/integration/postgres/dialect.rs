@@ -1034,25 +1034,38 @@ fn test_postgres_drop_schema_cascade_drops_tables_that_reference_each_other(db: 
 }
 
 #[turso_macros::test]
-fn test_postgres_drop_schema_public_cascade_is_refused(db: TempDatabase) {
+fn test_postgres_drop_schema_public_cascade(db: TempDatabase) {
     let conn = db.connect_postgres();
+
+    // Create some tables in public schema
     conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+        .unwrap();
+    conn.execute("CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT)")
         .unwrap();
     conn.execute("INSERT INTO users VALUES (1, 'alice')")
         .unwrap();
 
-    // public is a built-in schema, and tursopg does not drop it.
+    // DROP SCHEMA public CASCADE should drop all user tables
+    conn.execute("DROP SCHEMA public CASCADE").unwrap();
+
+    // Tables should be gone
+    let result = conn.query("SELECT * FROM users");
+    assert!(result.is_err());
+    let result = conn.query("SELECT * FROM posts");
+    assert!(result.is_err());
+
+    // public is gone like any other schema, so nothing on the search path
+    // exists to create in until it is recreated.
     let error = conn
-        .execute("DROP SCHEMA public CASCADE")
+        .execute("CREATE TABLE newtable (id INTEGER PRIMARY KEY)")
         .unwrap_err()
         .to_string();
-    assert!(
-        error.contains("DROP SCHEMA public is not supported"),
-        "{error}"
-    );
-
-    // The statement dropped nothing.
-    let mut rows = conn.query("SELECT id FROM users").unwrap().unwrap();
+    assert!(error.contains("no schema has been selected"), "{error}");
+    conn.execute("CREATE SCHEMA public").unwrap();
+    conn.execute("CREATE TABLE newtable (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO newtable VALUES (1)").unwrap();
+    let mut rows = conn.query("SELECT id FROM newtable").unwrap().unwrap();
     let StepResult::Row = rows.step().unwrap() else {
         panic!("expected row");
     };

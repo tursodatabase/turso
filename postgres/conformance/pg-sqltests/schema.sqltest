@@ -22,8 +22,6 @@ expect error {
     because other objects depend on it
 }
 
-# tursopg does not drop public, which is a built-in row of pg_namespace.
-@compat-gap "syntax:drop-schema"
 test drop-schema-public-with-only-views-errors {
     CREATE VIEW v AS SELECT 1 AS x;
     DROP SCHEMA public;
@@ -31,10 +29,6 @@ test drop-schema-public-with-only-views-errors {
 @sqlstate 2BP01
 expect error {
     because other objects depend on it
-}
-@sqlstate 0A000
-expect @tursopg error {
-    DROP SCHEMA public is not supported
 }
 
 test drop-schema-cascade-drops-its-objects {
@@ -55,8 +49,6 @@ expect {
     0
 }
 
-# tursopg does not drop public, which is a built-in row of pg_namespace.
-@compat-gap "syntax:drop-schema"
 test drop-schema-public-cascade-drops-its-objects {
     CREATE TABLE t (x int);
     CREATE VIEW v AS SELECT x FROM t;
@@ -70,10 +62,6 @@ test drop-schema-public-cascade-drops-its-objects {
 }
 expect {
     0
-}
-@sqlstate 0A000
-expect @tursopg error {
-    DROP SCHEMA public is not supported
 }
 
 test create-schema-creates-its-elements-in-the-new-schema {
@@ -586,4 +574,49 @@ test create-schema-if-not-exists-information-schema-adds-no-row {
 }
 expect {
     1
+}
+
+test drop-schema-pg-catalog-is-refused {
+    DROP SCHEMA pg_catalog CASCADE;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop schema pg_catalog because it is required by the database system
+}
+
+test drop-schema-if-exists-pg-toast-is-refused {
+    DROP SCHEMA IF EXISTS pg_toast;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop schema pg_toast because it is required by the database system
+}
+
+# PostgreSQL drops information_schema with its views.
+@compat-gap "syntax:drop-schema"
+test drop-schema-information-schema-cascade {
+    DROP SCHEMA information_schema CASCADE;
+    SELECT count(*) FROM pg_namespace WHERE nspname = 'information_schema';
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP SCHEMA information_schema is not supported
+}
+
+# PostgreSQL gives the schema a new oid, and deletes the initial privileges
+# of the schema that initdb made.
+test drop-schema-public-and-create-schema-public-gives-a-new-oid {
+    DROP SCHEMA public;
+    SELECT count(*) FROM pg_namespace WHERE nspname = 'public';
+    CREATE SCHEMA public;
+    SELECT oid = 2200, oid >= 16384 FROM pg_namespace WHERE nspname = 'public';
+    SELECT count(*) FROM pg_init_privs WHERE objoid = 2200;
+}
+expect {
+    0
+    f|t
+    0
 }

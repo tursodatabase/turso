@@ -2821,12 +2821,6 @@ fn drop_schema_commands(
         }
         return Err(undefined_schema(&name));
     }
-    // `public` is a built-in row of pg_namespace, and only stored rows can
-    // be deleted. PostgreSQL drops it like any other schema.
-    if name == "public" {
-        return Err(not_supported("DROP SCHEMA public"));
-    }
-
     let objects = schema_objects(conn, &name)?;
     if !stmt.cascade && !objects.is_empty() {
         return Err(sqlstate_error(
@@ -3530,7 +3524,7 @@ mod tests {
     }
 
     #[test]
-    fn drop_schema_public_is_refused_and_drops_nothing() {
+    fn a_dropped_public_schema_stays_dropped_for_later_connections() {
         let db = open_database_with_io(
             Arc::new(MemoryIO::new()),
             ":memory:",
@@ -3540,14 +3534,17 @@ mod tests {
         .unwrap();
         let conn = PgConnection::connect(&db).unwrap();
         conn.execute("CREATE TABLE t (x int)").unwrap();
-        for sql in ["DROP SCHEMA public", "DROP SCHEMA public CASCADE"] {
-            let error = conn.execute(sql).unwrap_err();
-            assert_eq!(error.sqlstate, "0A000", "{sql}");
-        }
+        conn.execute("DROP SCHEMA public CASCADE").unwrap();
 
         let later = PgConnection::connect(&db).unwrap();
-        assert!(later.inner().qualifier("public").is_some());
-        later.execute("INSERT INTO t VALUES (1)").unwrap();
+        assert!(later.inner().qualifier("public").is_none());
+        let error = later
+            .execute("CREATE TABLE t (x int)")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no schema has been selected"), "{error}");
+        later.execute("CREATE SCHEMA public").unwrap();
+        later.execute("CREATE TABLE t (x int)").unwrap();
     }
 
     #[test]

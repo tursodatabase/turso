@@ -15,8 +15,8 @@
 //! deletes its comments in its own bytecode, and one that drops a schema is
 //! followed by an engine statement that does.
 //!
-//! A statement does not change a built-in comment: `COMMENT ON` a built-in
-//! object, such as the schema `public`, is refused. Objects that users
+//! A statement changes the built-in comment of the schema `public` alone:
+//! `COMMENT ON` another built-in object is refused. Objects that users
 //! create have oids from `FirstNormalObjectId` on, so their comments never
 //! have the key of a built-in comment.
 
