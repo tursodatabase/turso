@@ -100,3 +100,10 @@ test an-array-of-two-dimensions-is-stored-in-a-one-dimensional-column {
 expect {
     {{repeat:1:{}}{1,2},{3,4}}
 }
+
+test text-that-is-not-an-array-is-malformed {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('abc');
+}
+@sqlstate 22P02
+expect error {}

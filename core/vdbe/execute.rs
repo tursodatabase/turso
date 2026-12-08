@@ -2892,7 +2892,15 @@ pub fn op_array_encode(
     // Extract elements from either blob (MakeArray) or text (JSON literal)
     let raw_array = match val {
         Value::Blob(b) => ArrayValue::decode(b).ok(),
-        Value::Text(text) => parse_text_array_value(text.as_str()),
+        Value::Text(text) => match parse_text_array_value(text.as_str()) {
+            Some(array) => Some(array),
+            None => {
+                return crate::error::cold_return(Err(LimboError::MalformedArrayLiteral(
+                    text.as_str().to_string(),
+                )
+                .into()));
+            }
+        },
         _ => None,
     };
     let Some(raw_array) = raw_array else {

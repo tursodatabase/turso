@@ -232,6 +232,9 @@ pub enum LimboError {
     /// A function that does not search or change an array of more than one dimension: 0A000.
     #[error("{0}")]
     ArrayDimensionsUnsupported(String),
+    /// A text that is not the text of an array.
+    #[error("malformed array literal: \"{0}\"")]
+    MalformedArrayLiteral(String),
     /// An array has a bound that does not fit its 32-bit subscripts.
     #[error("array {which} bound is too large: {bound}")]
     ArrayBoundTooLarge { which: &'static str, bound: i64 },
