@@ -216,9 +216,11 @@ impl InitLoop {
                                         .collect()
                                 });
                         for index in &indices {
-                            if table.op.index().is_some_and(|table_index| {
-                                table_index.name.eq_ignore_ascii_case(index.name.as_str())
-                            }) {
+                            if table
+                                .op
+                                .index()
+                                .is_some_and(|table_index| table_index.name.is(index.name.as_str()))
+                            {
                                 continue;
                             }
                             let cursor_id = program.alloc_cursor_index(
@@ -335,7 +337,7 @@ impl InitLoop {
                                         });
                                 for index in &indices {
                                     if table.op.index().is_some_and(|table_index| {
-                                        table_index.name.eq_ignore_ascii_case(index.name.as_str())
+                                        table_index.name.is(index.name.as_str())
                                     }) {
                                         continue;
                                     }
@@ -438,9 +440,11 @@ impl InitLoop {
                                         .collect()
                                 });
                         for index in &indices {
-                            if table.op.index().is_some_and(|table_index| {
-                                table_index.name.eq_ignore_ascii_case(index.name.as_str())
-                            }) {
+                            if table
+                                .op
+                                .index()
+                                .is_some_and(|table_index| table_index.name.is(index.name.as_str()))
+                            {
                                 continue;
                             }
                             let cursor_id = program.alloc_cursor_index(
@@ -603,7 +607,7 @@ fn right_join_metadata(
     };
     let key_len = key_columns.len();
     let matched_rows_index = Arc::new(Index {
-        name: Ident::new(format!(
+        name: Ident::internal(format!(
             "right_join_matches_{}",
             usize::from(table.internal_id)
         )),

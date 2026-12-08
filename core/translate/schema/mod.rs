@@ -695,11 +695,11 @@ fn validate(
                 }
             }
             for j in &columns[(i + 1)..] {
-                if col_i
-                    .col_name
-                    .as_str()
-                    .eq_ignore_ascii_case(j.col_name.as_str())
-                {
+                if crate::schema::ident::same(
+                    resolver.schema().ident_rules(),
+                    col_i.col_name.as_str(),
+                    j.col_name.as_str(),
+                ) {
                     bail_parse_error!("duplicate column name: {}", j.col_name.as_str());
                 }
             }
@@ -715,6 +715,7 @@ fn validate(
             body,
             0,
             resolver.dialect.supports_namespaces(),
+            resolver.schema().ident_rules(),
             resolver.dialect.foreign_key_column_count_check(),
         )?;
         // As in SQLite's sqlite3EndTable, the CHECK constraints are bound
@@ -847,8 +848,8 @@ fn foreign_key_target_problem<'a>(
     use ForeignKeyTargetProblem::*;
     let schema = binder.catalog.schema();
     let parent_table = fk.parent_table.as_str();
-    let references_itself = fk.parent_namespace == namespace.id
-        && fk.parent_table.eq_ignore_ascii_case(table.name.as_str());
+    let references_itself =
+        fk.parent_namespace == namespace.id && fk.parent_table.is(table.name.as_str());
     let existing_parent;
     let parent = if references_itself {
         table
@@ -1158,7 +1159,7 @@ fn derive_ctas_schema(
                 .map_or_else(|| col.expr.to_string(), String::from)
         })
         .collect();
-    crate::translate::plan::make_column_names_unique(&mut names);
+    crate::translate::plan::make_column_names_unique(resolver.schema().ident_rules(), &mut names);
 
     let mut sql_parts = Vec::with_capacity(result_columns.len());
     let mut col_defs = Vec::with_capacity(result_columns.len());
@@ -1329,6 +1330,7 @@ fn emit_ctas_insert(
         body,
         0,
         resolver.catalog.dialect.supports_namespaces(),
+        resolver.schema().ident_rules(),
         // CREATE TABLE AS has no foreign keys.
         ForeignKeyColumnCountCheck::WhenParsed,
     )?);
@@ -1445,7 +1447,8 @@ pub fn translate_create_table(
     let database_id = namespace.database_id;
     let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
     program.begin_write_on_database(database_id, schema_cookie)?;
-    let normalized_tbl_name = normalize_ident(tbl_name.name.as_str());
+    let normalized_tbl_name =
+        normalize_ident(resolver.schema().ident_rules(), tbl_name.name.as_str());
     let mangled_tbl_name = resolver.mangle_name(namespace, &normalized_tbl_name);
 
     if !connection.experimental_custom_types_enabled() {
@@ -1677,6 +1680,7 @@ pub fn translate_create_table(
         &body,
         0,
         resolver.catalog.dialect.supports_namespaces(),
+        resolver.schema().ident_rules(),
         resolver.catalog.dialect.foreign_key_column_count_check(),
     )?;
     // The schema of the table's database does the same when it loads the
@@ -1886,7 +1890,7 @@ pub fn translate_create_schema(
     if !resolver.catalog.dialect.supports_namespaces() {
         bail_parse_error!("CREATE SCHEMA is not supported");
     }
-    let normalized_name = normalize_ident(name.as_str());
+    let normalized_name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
     if resolver
         .catalog
         .namespace_database_id(&normalized_name)
@@ -1933,7 +1937,7 @@ pub fn translate_drop_schema(
     if !resolver.catalog.dialect.supports_namespaces() {
         bail_parse_error!("DROP SCHEMA is not supported");
     }
-    let normalized_name = normalize_ident(name.as_str());
+    let normalized_name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
     let Some(id) = resolver.with_schema(MAIN_DB_ID, |s| s.namespace_named(&normalized_name)) else {
         bail_parse_error!("no such schema: {normalized_name}");
     };
@@ -1987,10 +1991,7 @@ fn collect_autoindexes(
         }
         let col_name = &us.columns.first().unwrap().name;
         let Some((_pos, col)) = table.get_column(col_name) else {
-            bail_parse_error!(
-                "Column {col_name} not found in table {}",
-                table.name.to_ascii_lowercase()
-            );
+            bail_parse_error!("Column {col_name} not found in table {}", table.name.key());
         };
 
         let needs_index = if us.is_primary_key {
@@ -2220,7 +2221,10 @@ pub fn translate_drop_table(
         );
     };
     let database_id = namespace.database_id;
-    let mangled_name = resolver.mangle_name(namespace, &normalize_ident(name));
+    let mangled_name = resolver.mangle_name(
+        namespace,
+        &normalize_ident(resolver.schema().ident_rules(), name),
+    );
 
     let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
     program.begin_write_on_database(database_id, schema_cookie)?;
@@ -2239,13 +2243,13 @@ pub fn translate_drop_table(
         resolver,
         connection,
         namespace,
-        &normalize_ident(name),
+        &normalize_ident(resolver.schema().ident_rules(), name),
     );
     let owned_sequences = if table.btree().is_some() && namespace.database_id == MAIN_DB_ID {
         resolver.catalog.dialect.owned_sequences(
             resolver.schema(),
             namespace.id,
-            &normalize_ident(name),
+            &normalize_ident(resolver.schema().ident_rules(), name),
             None,
         )
     } else {
@@ -2256,7 +2260,7 @@ pub fn translate_drop_table(
         connection,
         namespace,
         &owned_sequences,
-        DroppedWithSequences::Table(&normalize_ident(name)),
+        DroppedWithSequences::Table(&normalize_ident(resolver.schema().ident_rules(), name)),
     )? {
         dependents.push(usage);
     }
@@ -2269,7 +2273,7 @@ pub fn translate_drop_table(
                         connection,
                         schema,
                         namespace.id,
-                        &normalize_ident(name),
+                        &normalize_ident(resolver.schema().ident_rules(), name),
                     )
                 })
             ),
@@ -2295,7 +2299,7 @@ pub fn translate_drop_table(
     // bytecode.
     let scratch_reg = program.alloc_register();
     let table_name_and_root_page_register = program.alloc_register();
-    let normalized_name = normalize_ident(name);
+    let normalized_name = normalize_ident(resolver.schema().ident_rules(), name);
     let indices: Vec<_> = resolver.with_schema(database_id, |s| {
         s.get_indices(namespace.id, tbl_name.name.as_str())
             .chain(s.get_unowned_backing_btrees(namespace.id, tbl_name.name.as_str()))
@@ -2392,6 +2396,7 @@ pub fn translate_drop_table(
             ColDef::default(),
         )]?;
         let simple_table_rc = Arc::new(BTreeTable::new(
+            resolver.schema().ident_rules(),
             0, // root_page, not relevant for ephemeral table definition
             "ephemeral_scratch".to_string(),
             crate::alloc::vec![],
@@ -2581,7 +2586,7 @@ pub fn translate_drop_table(
             rhs: dropped_table_name_reg,
             target_pc: continue_loop_label,
             flags: CmpInsFlags::default().jump_if_null(),
-            collation: CollationSeq::NOCASE,
+            collation: resolver.schema().ident_rules().collation(),
         });
 
         program.emit_insn(Insn::Delete {
@@ -2660,7 +2665,7 @@ pub fn translate_drop_table(
             rhs: dropped_name_reg,
             target_pc: continue_ver_label,
             flags: CmpInsFlags::default(),
-            collation: CollationSeq::NOCASE,
+            collation: resolver.schema().ident_rules().collation(),
         });
 
         if let (Some(index), Some(cursor_id)) = (&version_index, ver_index_cursor_id) {
@@ -2789,7 +2794,7 @@ pub(crate) fn find_object_using_sequence(
             && matches!(
                 dropped,
                 DroppedWithSequences::Column { table: dropped_table, column: dropped_column }
-                    if dropped_table == table_name && dropped_column.eq_ignore_ascii_case(column)
+                    if dropped_table == table_name && crate::schema::ident::same(resolver.schema().ident_rules(), dropped_column, column)
             )
     };
     let is_dropped = |database_id: usize, owner_namespace: NamespaceId, owner: &SchemaExprOwner| {
@@ -2812,7 +2817,7 @@ pub(crate) fn find_object_using_sequence(
                         is_dropped_column(owner_namespace, &table.legacy_name(), column)
                             && check_expr_references_column(
                                 &constraint.expr,
-                                &normalize_ident(column),
+                                &normalize_ident(resolver.schema().ident_rules(), column),
                             )
                     })
             }
@@ -3025,7 +3030,7 @@ pub fn translate_create_type(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
 ) -> Result<()> {
-    let normalized_name = normalize_ident(type_name);
+    let normalized_name = normalize_ident(resolver.schema().ident_rules(), type_name);
     let shown = display_name_of_key(&normalized_name);
 
     // Reject names that shadow SQLite base types
@@ -3283,7 +3288,7 @@ pub fn translate_create_domain(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
 ) -> Result<()> {
-    let normalized_name = normalize_ident(domain_name);
+    let normalized_name = normalize_ident(resolver.schema().ident_rules(), domain_name);
     let shown = display_name_of_key(&normalized_name);
 
     // Reject names that shadow SQLite base types
@@ -3308,7 +3313,7 @@ pub fn translate_create_domain(
     }
     check_name_not_cast_to("domain", &normalized_name, resolver)?;
 
-    let base_normalized = normalize_ident(base_type);
+    let base_normalized = normalize_ident(resolver.schema().ident_rules(), base_type);
     if let Some(base_type_def) = resolver.schema().get_type_def_unchecked(&base_normalized) {
         resolver
             .catalog
@@ -3425,7 +3430,7 @@ pub fn translate_alter_type(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
 ) -> Result<()> {
-    let normalized_name = normalize_ident(type_name);
+    let normalized_name = normalize_ident(resolver.schema().ident_rules(), type_name);
     let shown = display_name_of_key(&normalized_name);
     let Some(type_def) = resolver.schema().get_type_def_unchecked(&normalized_name) else {
         bail_parse_error!("no such type: {shown}");
@@ -3514,7 +3519,7 @@ pub fn translate_drop_type(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
 ) -> Result<()> {
-    let normalized_name = normalize_ident(type_name);
+    let normalized_name = normalize_ident(resolver.schema().ident_rules(), type_name);
     let shown = display_name_of_key(&normalized_name);
     let kind = if is_domain_drop { "domain" } else { "type" };
 

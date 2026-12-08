@@ -149,7 +149,7 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
         } => {
             let (namespace, class) = find_relation(conn, &schema, schema_name.as_deref(), table)?;
             let stored_table = match class.relkind {
-                RelationKind::Table => schema.get_btree_table(namespace, &table.to_lowercase()),
+                RelationKind::Table => schema.get_btree_table(namespace, table),
                 _ => None,
             };
             let Some(stored_table) = stored_table else {
@@ -173,12 +173,11 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
             })
         }
         PgCommentObject::Schema(name) => {
-            let folded_name = name.to_lowercase();
             let Some(namespace) = conn
-                .qualifier(&folded_name)
+                .qualifier(name)
                 .filter(|namespace| !namespace.is_database())
             else {
-                if crate::catalog::namespace_exists(conn, &folded_name) {
+                if crate::catalog::namespace_exists(conn, name) {
                     return Err(not_supported(format!("COMMENT ON SCHEMA {name}")));
                 }
                 return Err(crate::session::undefined_schema(name));
@@ -209,12 +208,11 @@ fn find_relation<'a>(
     name: &str,
 ) -> Result<(NamespaceId, &'a RelationClass)> {
     if let Some(schema_name) = schema_name {
-        if !crate::catalog::namespace_exists(conn, &schema_name.to_lowercase()) {
+        if !crate::catalog::namespace_exists(conn, schema_name) {
             return Err(crate::session::undefined_schema(schema_name));
         }
     }
     let classes = class_catalog(schema);
-    let folded_name = name.to_lowercase();
     let namespaces: Vec<NamespaceId> = relation_lookup_namespaces(conn, schema_name)
         .into_iter()
         .filter(|namespace| namespace.database_id() == MAIN_DB_ID)
@@ -222,12 +220,12 @@ fn find_relation<'a>(
         .collect();
     namespaces
         .iter()
-        .find_map(|namespace| Some((*namespace, classes?.get_by_name(*namespace, &folded_name)?)))
+        .find_map(|namespace| Some((*namespace, classes?.get_by_name(*namespace, name)?)))
         .ok_or_else(|| {
             if is_catalog_relation(schema_name, name) {
                 return not_supported("COMMENT ON a system catalog relation");
             }
-            if is_constraint_index(schema, &namespaces, &folded_name) {
+            if is_constraint_index(schema, &namespaces, name) {
                 return not_supported("COMMENT ON the index of a constraint");
             }
             let name = match schema_name {
@@ -243,7 +241,7 @@ fn find_relation<'a>(
 }
 
 fn is_catalog_relation(schema_name: Option<&str>, name: &str) -> bool {
-    match schema_name.map(str::to_lowercase).as_deref() {
+    match schema_name {
         Some("information_schema") => true,
         Some("pg_catalog") | None => is_catalog_table_name(name),
         Some(_) => false,
@@ -259,7 +257,7 @@ fn is_constraint_index(schema: &Schema, namespaces: &[NamespaceId], name: &str) 
     classes.classes().any(|class| {
         class.relkind == RelationKind::Index
             && namespaces.contains(&class.relnamespace)
-            && class.relname.eq_ignore_ascii_case(name)
+            && class.relname == name
     })
 }
 

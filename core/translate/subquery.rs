@@ -689,7 +689,7 @@ fn finish_in_subquery_plan(
 
     let ephemeral_index = Arc::new(Index {
         columns,
-        name: Ident::new(format!("ephemeral_index_where_sub_{subquery_id}")),
+        name: Ident::internal(format!("ephemeral_index_where_sub_{subquery_id}")),
         table_name: String::new(),
         ephemeral: true,
         has_rowid: false,
@@ -2028,6 +2028,7 @@ fn emit_materialized_subquery_table(
     // needs the subquery's column layout so later Column opcodes can read
     // materialized rows through the normal table-cursor path.
     let ephemeral_table = Arc::new(BTreeTable::new(
+        program.ident_rules(),
         0,
         String::new(),
         crate::alloc::vec![],

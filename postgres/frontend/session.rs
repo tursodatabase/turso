@@ -1624,9 +1624,12 @@ fn prepare_create_table_target_check(
         return Ok(None);
     };
     let database = database_of(conn, &namespace);
+    let name_collation = conn.with_schema(namespace.database_id(), |schema| {
+        schema.ident_rules().collation().name()
+    });
     let mut stmt = conn.prepare_sqlite(format!(
         "SELECT EXISTS (SELECT 1 FROM \"{database}\".sqlite_schema \
-         WHERE type IN ('table', 'view') AND name COLLATE NOCASE = ?1)"
+         WHERE type IN ('table', 'view') AND name COLLATE {name_collation} = ?1)"
     ))?;
     stmt.bind_at(
         NonZero::new(1).unwrap(),
@@ -1681,7 +1684,7 @@ fn name_foreign_key_tables<'a>(
             Some(schema) => {
                 // Refuses main and temp, which name databases of the engine.
                 turso_pg_parser::schema_qualifier(schema).map_err(sql_parse_error)?;
-                conn.qualifier(&schema.to_lowercase())
+                conn.qualifier(schema)
                     .ok_or_else(|| undefined_schema(schema))?
             }
             None => foreign_key_table_namespace(conn, name, created.as_ref())?,
@@ -1761,7 +1764,7 @@ fn created_table(
 ) -> Option<(Qualifier, String)> {
     let (schema, name) = turso_pg_parser::create_table_name(parse_result)?;
     let schema = match schema {
-        Some(schema) => schema.to_lowercase(),
+        Some(schema) => schema,
         None => current_schema(conn)?,
     };
     Some((conn.qualifier(&schema)?, name))
@@ -2027,7 +2030,7 @@ pub(crate) fn relation_lookup_namespaces(
     schema: Option<&str>,
 ) -> Vec<Qualifier> {
     match schema {
-        Some(schema) => conn.qualifier(&schema.to_lowercase()).into_iter().collect(),
+        Some(schema) => conn.qualifier(schema).into_iter().collect(),
         None => {
             let has_temp = conn
                 .list_all_databases()
@@ -2302,7 +2305,7 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
             Object::Database(catalog::db_name_from_path(conn.db_file_path())),
         ),
         FrontendStmt::DropSchema(stmt) => {
-            PermissionDenied::owner(Action::Drop, Object::Schema(stmt.name.to_lowercase()))
+            PermissionDenied::owner(Action::Drop, Object::Schema(stmt.name.clone()))
         }
         FrontendStmt::CopyFrom(stmt) => {
             PermissionDenied::privilege(Action::Read, Object::File(stmt.filename.clone()))
@@ -2330,7 +2333,7 @@ fn grant_commands(conn: &Arc<Connection>, stmt: &PgGrantStmt) -> Result<Vec<Defe
             let mut relations = Vec::new();
             for schema in schemas {
                 check_schema_exists(conn, schema)?;
-                let schema = schema.to_lowercase();
+                let schema = schema.clone();
                 // The catalog views are not listed among the schema's
                 // objects. A GRANT on them changes nothing, since every role
                 // reads them, but a REVOKE would leave every role reading
@@ -2651,7 +2654,7 @@ fn create_schema_commands(
     conn: &Arc<Connection>,
     stmt: &PgCreateSchemaStmt,
 ) -> Result<Vec<DeferredStatement>> {
-    let name = stmt.name.to_lowercase();
+    let name = stmt.name.clone();
     if conn.qualifier(&name).is_some() {
         if stmt.if_not_exists {
             return Ok(Vec::new());
@@ -2698,7 +2701,7 @@ fn drop_schema_commands(
     conn: &Arc<Connection>,
     stmt: &PgDropSchemaStmt,
 ) -> Result<Vec<DeferredStatement>> {
-    let name = stmt.name.to_lowercase();
+    let name = stmt.name.clone();
     if !schema_exists(conn, &name) {
         if stmt.if_exists {
             return Ok(Vec::new());
@@ -2855,9 +2858,8 @@ fn find_relation(conn: &Arc<Connection>, name: &[String]) -> Option<Relation> {
         _ => return None,
     };
     let namespace = namespace_with_relation(conn, schema_name, relation)?;
-    // Relations are stored under their names in ASCII lower case.
     (namespace.database_id() == turso_core::MAIN_DB_ID)
-        .then(|| (namespace.target.id, relation.to_ascii_lowercase()))
+        .then(|| (namespace.target.id, relation.to_string()))
 }
 
 /// The first namespace that has a table, view or materialized view named
@@ -2887,7 +2889,7 @@ fn foreign_key_from_outside(schema: &Schema, dropped: &[Relation]) -> Option<(St
     let is_dropped = |namespace: NamespaceId, name: &str| {
         dropped
             .iter()
-            .any(|relation| relation.0 == namespace && relation.1.eq_ignore_ascii_case(name))
+            .any(|relation| relation.0 == namespace && relation.1 == name)
     };
     schema.namespace_ids().find_map(|namespace| {
         schema
@@ -2900,10 +2902,7 @@ fn foreign_key_from_outside(schema: &Schema, dropped: &[Relation]) -> Option<(St
                     .iter()
                     .find(|fk| is_dropped(fk.parent_namespace, fk.parent_table.as_str()))?
                     .clone();
-                Some((
-                    table.legacy_name(),
-                    foreign_key.parent_table.to_ascii_lowercase(),
-                ))
+                Some((table.legacy_name(), foreign_key.parent_table.key()))
             })
     })
 }
@@ -3224,7 +3223,7 @@ fn prepare_copy_columns(
                 namespace.database_id() == turso_core::MAIN_DB_ID
                     && conn
                         .current_schema()
-                        .has_table(namespace.target.id, &table_name.to_lowercase())
+                        .has_table(namespace.target.id, table_name)
             })
             .map(|namespace| namespace.name),
     };

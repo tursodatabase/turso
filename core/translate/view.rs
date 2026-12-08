@@ -79,7 +79,8 @@ pub fn translate_create_materialized_view(
     let database_id = namespace.database_id;
     let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
     program.begin_write_on_database(database_id, schema_cookie)?;
-    let normalized_view_name = normalize_ident(view_name.name.as_str());
+    let normalized_view_name =
+        normalize_ident(resolver.schema().ident_rules(), view_name.name.as_str());
 
     if schema::relation_name_is_taken(resolver, namespace, &normalized_view_name, if_not_exists)? {
         return Ok(());
@@ -165,6 +166,7 @@ pub fn translate_create_materialized_view(
 
     // Create a proper BTreeTable for the cursor with the actual view columns
     let view_table = Arc::new(BTreeTable::new(
+        resolver.schema().ident_rules(),
         0, // root_page, will be set to actual root page after creation
         normalized_view_name.clone(),
         crate::alloc::vec![], // primary_key_columns — materialized views use implicit rowid
@@ -367,7 +369,8 @@ pub fn translate_create_view(
     let database_id = namespace.database_id;
     let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
     program.begin_write_on_database(database_id, schema_cookie)?;
-    let normalized_view_name = normalize_ident(view_name.name.as_str());
+    let normalized_view_name =
+        normalize_ident(resolver.schema().ident_rules(), view_name.name.as_str());
 
     if schema::relation_name_is_taken(resolver, namespace, &normalized_view_name, if_not_exists)? {
         return Ok(());
@@ -462,7 +465,8 @@ pub fn translate_drop_view(
 ) -> Result<()> {
     // Unqualified names search the temp schema first, then main, then
     // attached databases, so DROP VIEW finds temp views like SQLite does.
-    let normalized_view_name = normalize_ident(view_name.name.as_str());
+    let normalized_view_name =
+        normalize_ident(resolver.schema().ident_rules(), view_name.name.as_str());
     let Some(namespace) = resolver.find_existing_table(view_name)? else {
         if if_exists {
             return Ok(());
@@ -835,12 +839,17 @@ pub(crate) fn describe_dependent(
 /// reading that table when the search path changes. A name that no schema
 /// has a table for is left as written.
 pub(crate) fn bind_table_names(select: &mut ast::Select, resolver: &Resolver) {
-    for (qualifier, table) in referenced_tables(select) {
+    for (qualifier, table) in referenced_tables(resolver.schema().ident_rules(), select) {
         if qualifier.is_some() {
             continue;
         }
         if let Some(schema_name) = schema_with_table(resolver, &table) {
-            qualify_select_table_refs(select, &table, &schema_name);
+            qualify_select_table_refs(
+                resolver.schema().ident_rules(),
+                select,
+                &table,
+                &schema_name,
+            );
         }
     }
 }

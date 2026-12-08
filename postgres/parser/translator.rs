@@ -220,7 +220,7 @@ impl PostgreSQLTranslator {
     /// and are passed through as-is. Other information_schema names are mapped
     /// to SQLite equivalents.
     fn map_table_name(&self, table_name: &str) -> String {
-        match table_name.to_lowercase().as_str() {
+        match table_name {
             // These have virtual table implementations in pg_catalog.rs - pass through
             "pg_class"
             | "pg_namespace"
@@ -1089,7 +1089,7 @@ impl PostgreSQLTranslator {
             distinctness: None,
             args: vec![Box::new(ast::Expr::Literal(ast::Literal::String(format!(
                 "'{}'",
-                sequence.replace('\'', "''")
+                crate::sequence_name_text(&sequence).replace('\'', "''")
             ))))],
             order_by: vec![],
             within_group: vec![],
@@ -2750,7 +2750,7 @@ impl PostgreSQLTranslator {
             } else {
                 res_target.name.clone()
             };
-            if !names.insert(name.to_lowercase()) {
+            if !names.insert(name.clone()) {
                 return false;
             }
         }
@@ -7069,11 +7069,7 @@ fn identity_sequence_name(
 /// `<table>_<column>_seq`, the name PostgreSQL gives the sequence of a serial
 /// or identity column when nothing else has it.
 fn default_serial_sequence_name(tbl_name: &ast::QualifiedName, column: &str) -> String {
-    format!(
-        "{}_{}_seq",
-        tbl_name.name.as_str().to_lowercase(),
-        column.to_lowercase()
-    )
+    format!("{}_{}_seq", tbl_name.name.as_str(), column)
 }
 
 /// The namespace of the sequences of the serial columns of table `tbl_name`:
@@ -7289,7 +7285,7 @@ fn reject_duplicate_columns<'a>(
 ) -> Result<(), ParseError> {
     let mut seen = std::collections::HashSet::new();
     for name in names {
-        if !seen.insert(name.to_lowercase()) {
+        if !seen.insert(name.to_string()) {
             return Err(ParseError::sqlstate(
                 sqlstate,
                 format!("column \"{name}\" specified more than once in {what}"),
@@ -10409,10 +10405,8 @@ pub fn try_extract_copy_from(
     };
     let table_name = relation.relname.clone();
     let schema_name = if relation.schemaname.is_empty()
-        || matches!(
-            relation.schemaname.to_lowercase().as_str(),
-            "public" | "pg_catalog"
-        ) {
+        || matches!(relation.schemaname.as_str(), "public" | "pg_catalog")
+    {
         None
     } else {
         Some(relation.schemaname.clone())

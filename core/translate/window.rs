@@ -769,7 +769,7 @@ fn allocate_window_minmax(
             .expect("min/max window calls must have one argument");
         let collation = ExprContext::new(Some(table_references), resolver).expr_collation(arg)?;
         let index = Arc::new(Index {
-            name: Ident::new(format!(
+            name: Ident::internal(format!(
                 "window_minmax_{}_{}",
                 program.offset().as_offset_int(),
                 i
@@ -1260,6 +1260,7 @@ impl EmitWindow {
 
         // An ephemeral table used to buffer rows for the current frame
         let buffer_table = Arc::new(BTreeTable::new(
+            program.ident_rules(),
             0,
             // TODO: Generating the name this way may cause collisions with real tables in the
             //  attached database. Other ephemeral tables are created similarly, so it's left
@@ -1471,7 +1472,7 @@ impl EmitWindow {
             },
             src_column_count,
             expressions_referencing_subquery,
-            buffer_table_name: buffer_table.name.to_ascii_lowercase(),
+            buffer_table_name: buffer_table.name.key(),
             minmax,
         }));
 

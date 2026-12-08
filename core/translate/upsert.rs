@@ -187,7 +187,10 @@ pub fn resolve_upsert_target(
         vec![JoinedTable {
             op: Operation::default_scan_for(table),
             table: table.clone(),
-            identifier: normalize_ident(alias.map_or(table.name(), |alias| alias.as_str())),
+            identifier: normalize_ident(
+                resolver.schema().ident_rules(),
+                alias.map_or(table.name(), |alias| alias.as_str()),
+            ),
             has_alias: alias.is_some(),
             internal_id: ast::TableInternalId::SELF_TABLE,
             unmatched_right_rows_plan: None,
@@ -272,14 +275,15 @@ pub fn resolve_upsert_target(
             let key = idx.bound_key_expr(pos);
             let key_collation = ic.collation.to_string();
             let is_key = |(target, collation): &(&ast::Expr, Option<&str>)| {
-                collation.is_none_or(|c| c.eq_ignore_ascii_case(&key_collation))
-                    && match &key {
-                        Some(key) => exprs_are_equivalent_as_written(target, key),
-                        None => matches!(
-                            target,
-                            ast::Expr::Column { column, .. } if *column == ic.pos_in_table
-                        ),
-                    }
+                collation.is_none_or(|c| {
+                    crate::schema::ident::same(table.ident_rules(), c, &key_collation)
+                }) && match &key {
+                    Some(key) => exprs_are_equivalent_as_written(target, key),
+                    None => matches!(
+                        target,
+                        ast::Expr::Column { column, .. } if *column == ic.pos_in_table
+                    ),
+                }
             };
             if !targets.iter().any(is_key) {
                 continue 'indexes;
@@ -336,7 +340,7 @@ pub fn bind_do_update(
     let mut tables = insert_tables.clone();
     let target = &mut tables.joined_tables_mut()[0];
     if let Some(alias) = table_alias {
-        target.identifier = normalize_ident(alias);
+        target.identifier = normalize_ident(resolver.schema().ident_rules(), alias);
         target.has_alias = true;
     }
     let namespace = target.namespace;
@@ -765,7 +769,7 @@ pub fn emit_upsert(
                 bt.columns(),
                 new_start,
                 None,
-                &bt.name.to_ascii_lowercase(),
+                &bt.name.key(),
                 &layout,
             )?;
 
@@ -1795,11 +1799,12 @@ fn collect_set_clauses_for_upsert(
     set_items: &[ast::Set],
     resolver: &Resolver,
 ) -> crate::Result<Vec<(usize, Box<ast::Expr>)>> {
+    let rules = resolver.schema().ident_rules();
     let lookup: HashMap<String, usize> = table
         .columns()
         .iter()
         .enumerate()
-        .filter_map(|(i, c)| c.name.as_ref().map(|n| (n.to_lowercase(), i)))
+        .filter_map(|(i, c)| c.name.as_ref().map(|n| (rules.key(n).into_owned(), i)))
         .collect();
 
     let mut out: Vec<(usize, Box<ast::Expr>)> = vec![];
@@ -1808,7 +1813,7 @@ fn collect_set_clauses_for_upsert(
         let values = split_update_set_values(set.expr.as_ref().clone(), set.col_names.len())?;
         for (cn, e) in set.col_names.iter().zip(values) {
             let mut e = Box::new(e);
-            let ident = normalize_ident(cn.as_str());
+            let ident = normalize_ident(resolver.schema().ident_rules(), cn.as_str());
             let idx = match lookup.get(&ident) {
                 Some(idx) => {
                     let col = &table.columns()[*idx];

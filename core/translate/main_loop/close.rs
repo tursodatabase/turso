@@ -367,7 +367,7 @@ fn emit_unmatched_right_rows(
     for index in unmatched_indexes {
         if unmatched_index_cursors
             .iter()
-            .any(|(other_index, _)| other_index.name.eq_ignore_ascii_case(index.name.as_str()))
+            .any(|(other_index, _)| other_index.name.is(index.name.as_str()))
         {
             continue;
         }
@@ -381,7 +381,7 @@ fn emit_unmatched_right_rows(
     let index_cursor_id = unmatched_rows_operation.index().map(|index| {
         unmatched_index_cursors
             .iter()
-            .find(|(candidate, _)| candidate.name.eq_ignore_ascii_case(index.name.as_str()))
+            .find(|(candidate, _)| candidate.name.is(index.name.as_str()))
             .map(|(_, cursor_id)| *cursor_id)
             .expect("the unmatched-right index must have a cursor")
     });

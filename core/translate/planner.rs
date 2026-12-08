@@ -186,9 +186,14 @@ pub(crate) fn link_window_function(
         // named window is a candidate here, and a missing base is an error
         // — unlike WINDOW-clause chaining, which only sees earlier defs.
         let over_effective: std::borrow::Cow<'_, ast::Over> = match over_clause {
-            ast::Over::Window(window) if window.base.is_some() => std::borrow::Cow::Owned(
-                ast::Over::Window(chain_inline_window_base(window, named_windows, windows)?),
-            ),
+            ast::Over::Window(window) if window.base.is_some() => {
+                std::borrow::Cow::Owned(ast::Over::Window(chain_inline_window_base(
+                    resolver.schema().ident_rules(),
+                    window,
+                    named_windows,
+                    windows,
+                )?))
+            }
             _ => std::borrow::Cow::Borrowed(over_clause),
         };
         let over_clause: &ast::Over = &over_effective;
@@ -217,7 +222,8 @@ pub(crate) fn link_window_function(
                     // Named windows store their FRAME clause on the
                     // `NamedWindowDef`. Look it up and validate the
                     // clause as this function's user_frame.
-                    let window_name = normalize_ident(name.as_str());
+                    let window_name =
+                        normalize_ident(resolver.schema().ident_rules(), name.as_str());
                     let def = named_windows
                         .iter()
                         .rfind(|d| d.name == window_name)
@@ -246,7 +252,13 @@ pub(crate) fn link_window_function(
             }
         };
         let effective_frame = resolve_effective_frame(&func, user_frame)?;
-        let window = resolve_window(windows, named_windows, over_clause, effective_frame)?;
+        let window = resolve_window(
+            resolver.schema().ident_rules(),
+            windows,
+            named_windows,
+            over_clause,
+            effective_frame,
+        )?;
         // Two equivalent window expressions can share one `WindowFunction`
         // entry unless they contain nondeterministic calls like `random()`,
         // which SQLite evaluates separately at each SQL occurrence.
@@ -360,12 +372,13 @@ fn resolve_effective_frame(
 /// The result inherits the base's PARTITION BY (and its ORDER BY when the
 /// spec has none), keeps its own frame clause, and drops the base ref.
 fn chain_inline_window_base(
+    rules: &dyn crate::schema::ident::IdentRules,
     window: &ast::Window,
     named_windows: &[crate::translate::plan::NamedWindowDef],
     windows: &[Window],
 ) -> Result<ast::Window> {
     let base = window.base.as_ref().expect("caller checked base.is_some()");
-    let base_name = normalize_ident(base.as_str());
+    let base_name = normalize_ident(rules, base.as_str());
     let Some(base_def) = named_windows.iter().rfind(|d| d.name == base_name) else {
         crate::bail_parse_error!("no such window: {}", base_name);
     };
@@ -410,6 +423,7 @@ fn chain_inline_window_base(
 }
 
 fn resolve_window<'a>(
+    rules: &dyn crate::schema::ident::IdentRules,
     windows: &'a mut Vec<Window>,
     named_windows: &mut [crate::translate::plan::NamedWindowDef],
     over_clause: &Over,
@@ -424,7 +438,7 @@ fn resolve_window<'a>(
             Ok(windows.last_mut().expect("just pushed, so must exist"))
         }
         Over::Name(name) => {
-            let window_name = normalize_ident(name.as_str());
+            let window_name = normalize_ident(rules, name.as_str());
             // Reuse an existing resolved entry with the same name AND
             // frame so functions sharing one coerced frame fold into one
             // ephemeral-table pass. SQLite uses the most recent
@@ -515,7 +529,7 @@ fn build_ordered_set_aggregate(
     within_group: &[ast::SortedColumn],
     filter_over: &ast::FunctionTail,
 ) -> Result<OrderedSetAggregate> {
-    let Some(func) = ordered_set_agg_func(&normalize_ident(name.as_str())) else {
+    let Some(func) = ordered_set_agg_func(&crate::util::fold_ascii_case(name.as_str())) else {
         crate::bail_parse_error!(
             "WITHIN GROUP is not supported for function {}()",
             name.as_str()

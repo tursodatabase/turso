@@ -319,6 +319,11 @@ pub(crate) fn emit_delete_sequence_backing_table_row(
     program.preassign_label_to_next_insn(end_loop_label);
 }
 
+/// The collation that compares the names in the rows of the schema table.
+fn name_collation(ctx: &CmdContext<'_>) -> CollationSeq {
+    ctx.resolver.schema().ident_rules().collation()
+}
+
 /// Deletes the row of an index.
 fn emit_delete_index_row(
     program: &mut ProgramBuilder,
@@ -378,7 +383,7 @@ fn emit_delete_index_row(
         rhs: dest_reg,
         target_pc: next_label,
         flags: CmpInsFlags::default(),
-        collation: CollationSeq::NOCASE,
+        collation: name_collation(ctx),
     });
 
     // read type of table
@@ -504,7 +509,7 @@ fn emit_delete_rows_of_table(
         rhs: table_reg,
         target_pc: next_label,
         flags: crate::vdbe::insn::CmpInsFlags::default(),
-        collation: crate::translate::collate::CollationSeq::NOCASE,
+        collation: name_collation(ctx),
     });
     program.emit_insn(Insn::RowId {
         cursor_id: sqlite_schema_cursor_id_0,
@@ -643,7 +648,7 @@ fn emit_delete_temp_triggers_on_table(
                     rhs: *name_reg,
                     target_pc: temp_delete_label,
                     flags: crate::vdbe::insn::CmpInsFlags::default(),
-                    collation: crate::translate::collate::CollationSeq::NOCASE,
+                    collation: name_collation(ctx),
                 });
             }
             // No name matched — skip the delete.
@@ -808,7 +813,7 @@ fn emit_drop_view_row(
         rhs: view_name_reg,
         target_pc: skip_delete_label,
         flags: CmpInsFlags::default(),
-        collation: CollationSeq::NOCASE,
+        collation: name_collation(ctx),
     });
     program.emit_insn(Insn::RowId {
         cursor_id: sqlite_schema_cursor_id,
@@ -936,7 +941,7 @@ fn emit_delete_trigger_row(
         rhs: trigger_name_str_reg,
         target_pc: skip_non_trigger_label,
         flags: CmpInsFlags::default(),
-        collation: CollationSeq::NOCASE,
+        collation: name_collation(ctx),
     });
 
     program.emit_insn(Insn::Delete {

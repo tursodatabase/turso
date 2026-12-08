@@ -211,7 +211,7 @@ impl RelationClass {
     fn is_owned_by_column(&self, column: &str) -> bool {
         self.relownedbycolumn
             .as_deref()
-            .is_some_and(|owner| owner.eq_ignore_ascii_case(column))
+            .is_some_and(|owner| owner == column)
     }
 }
 
@@ -337,7 +337,7 @@ impl ClassCatalog {
                             .index_columns
                             .get(&(class.relnamespace, name.clone()))
                             .ok_or_else(invalid)?;
-                        if table_name.as_str() != table.name.to_ascii_lowercase() {
+                        if table_name.as_str() != table.name.key() {
                             return Err(invalid());
                         }
                         *count
@@ -437,7 +437,7 @@ impl ClassCatalog {
     /// The row of the relation that the engine's schema calls `name`.
     pub(crate) fn get_by_name(&self, namespace: NamespaceId, name: &str) -> Option<&RelationClass> {
         self.oids_by_engine_name
-            .get(&(namespace, name.to_ascii_lowercase()))
+            .get(&(namespace, name.to_string()))
             .and_then(|oid| self.by_oid.get(oid))
     }
 
@@ -570,7 +570,7 @@ impl RelationSchemas {
                     .filter(move |index| !is_stored_catalog_table(ns, &index.table_name))
                     .map(move |index| {
                         (
-                            (ns, index.name.to_ascii_lowercase()),
+                            (ns, index.name.key()),
                             (index.table_name.clone(), index.columns.len()),
                         )
                     })
@@ -2020,6 +2020,7 @@ fn resolve_role(
 /// its name index.
 struct ClassTableCursors {
     writer: CatalogWriter,
+    name_collation: CollationSeq,
 }
 
 /// Opens the classes table of the main database for writing, or returns None
@@ -2030,8 +2031,12 @@ fn open_class_table_for_writing(
     schema: &Schema,
 ) -> turso_core::Result<Option<ClassTableCursors>> {
     Ok(
-        CatalogWriter::open_table(program, schema, CLASSES_TABLE_NAME, 1)?
-            .map(|writer| ClassTableCursors { writer }),
+        CatalogWriter::open_table(program, schema, CLASSES_TABLE_NAME, 1)?.map(|writer| {
+            ClassTableCursors {
+                writer,
+                name_collation: schema.ident_rules().collation(),
+            }
+        }),
     )
 }
 
@@ -2216,10 +2221,7 @@ fn emit_class_row_rename(
             row,
             vec![
                 (COLUMN_RELNAME, ClassValue::Text(new_name.to_string())),
-                (
-                    COLUMN_RELENGINENAME,
-                    ClassValue::Text(new_name.to_ascii_lowercase()),
-                ),
+                (COLUMN_RELENGINENAME, ClassValue::Text(new_name.to_string())),
             ],
         );
     });
@@ -2511,7 +2513,7 @@ impl ClassRenamed {
     fn apply_to(&self, classes: &mut ClassCatalog, _values: &[Value]) -> turso_core::Result<()> {
         if let Some(mut class) = classes.remove(self.namespace, &self.old_name) {
             class.relname.clone_from(&self.new_name);
-            class.engine_name = Some(self.new_name.to_ascii_lowercase());
+            class.engine_name = Some(self.new_name.clone());
             classes.add(class);
         }
         Ok(())
@@ -2869,7 +2871,7 @@ fn emit_find_class_row_by(
                 rhs: name_reg,
                 target_pc: next,
                 flags: CmpInsFlags::default().jump_if_null(),
-                collation: CollationSeq::NOCASE,
+                collation: cursors.name_collation.clone(),
             });
         }
         ClassKey::RowidPrimaryKeyIndexOf(table_oid) => {

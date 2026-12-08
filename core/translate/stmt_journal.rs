@@ -271,12 +271,7 @@ pub(crate) fn set_update_stmt_journal_flags(
         &btree_table,
         connection,
     );
-    let has_fks = table_has_fks(
-        connection,
-        resolver,
-        namespace,
-        &btree_table.name.to_ascii_lowercase(),
-    );
+    let has_fks = table_has_fks(connection, resolver, namespace, &btree_table.name.key());
 
     let or_conflict = plan.or_conflict.unwrap_or(ResolveType::Abort);
     let has_statement_conflict = plan.or_conflict.is_some();
@@ -393,7 +388,7 @@ pub(crate) fn set_delete_stmt_journal_flags(
         connection,
         resolver,
         target_table.namespace,
-        &btree_table.name.to_ascii_lowercase(),
+        &btree_table.name.key(),
     );
 
     // After rowset rewriting (for triggers/safety), the target table op is reset to a

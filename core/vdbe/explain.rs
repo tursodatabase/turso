@@ -79,12 +79,12 @@ pub fn insn_to_row(
     let get_table_or_index_name = |cursor_id: usize| -> String {
         let cursor_type = &program.cursor_ref[cursor_id].1;
         let name = match cursor_type {
-            CursorType::BTreeTable(table) => table.name.to_ascii_lowercase(),
+            CursorType::BTreeTable(table) => table.name.key(),
             CursorType::BTreeIndex(index) => index.name.as_str().to_string(),
             CursorType::IndexMethod(descriptor) => descriptor.definition().index_name.to_string(),
             CursorType::Pseudo(_) => "pseudo".to_string(),
             CursorType::VirtualTable(virtual_table) => virtual_table.name.clone(),
-            CursorType::MaterializedView(table, _) => table.name.to_ascii_lowercase(),
+            CursorType::MaterializedView(table, _) => table.name.key(),
             CursorType::ViewDelta { view_name, .. } => view_name.clone(),
             CursorType::Sorter => "sorter".to_string(),
         };

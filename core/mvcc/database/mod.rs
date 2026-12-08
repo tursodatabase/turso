@@ -4958,7 +4958,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
     ) {
         for vtab in table_valued_functions {
-            let normalized_name = crate::util::normalize_ident(&vtab.name);
+            let normalized_name = crate::util::normalize_ident(schema.ident_rules(), &vtab.name);
             if !schema.has_table(NamespaceId::ROOT, &normalized_name) {
                 schema.insert_table(
                     NamespaceId::ROOT,
@@ -5368,7 +5368,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         loop {
             match st {
                 InitMetadataTableState::Start => {
-                    let stmt = connection.prepare(format!(
+                    let stmt = connection.prepare_sqlite(format!(
                         "CREATE TABLE IF NOT EXISTS {MVCC_META_TABLE_NAME}(k TEXT, v INTEGER NOT NULL)"
                     ))?;
                     *st = InitMetadataTableState::CreateTable {
@@ -5377,7 +5377,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 }
                 InitMetadataTableState::CreateTable { stmt } => {
                     return_if_io!(stmt.run_ignore_rows_nonblock());
-                    let stmt = connection.prepare(format!(
+                    let stmt = connection.prepare_sqlite(format!(
                         "INSERT OR IGNORE INTO {MVCC_META_TABLE_NAME}(rowid, k, v) VALUES (1, '{MVCC_META_KEY_PERSISTENT_TX_TS_MAX}', 0)"
                     ))?;
                     *st = InitMetadataTableState::Insert {
@@ -7075,6 +7075,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     pub fn register_sequence_allocation(
         &self,
+        rules: &dyn crate::schema::ident::IdentRules,
         tx_id: TxID,
         sequence_name: &str,
         sequence_value: i64,
@@ -7090,7 +7091,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             "sequence allocation must be registered while the transaction is active or preparing"
         );
 
-        let sequence_name = crate::util::normalize_ident(sequence_name);
+        let sequence_name = crate::util::normalize_ident(rules, sequence_name);
         let mut allocations = self.sequence_allocations.lock();
         let tx_allocations = allocations.entry(sequence_name).or_default();
         tx_allocations
@@ -7100,8 +7101,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         Ok(())
     }
 
-    pub fn set_sequence_watermark(&self, sequence_name: &str, watermark: i64) {
-        let sequence_name = crate::util::normalize_ident(sequence_name);
+    pub fn set_sequence_watermark(
+        &self,
+        rules: &dyn crate::schema::ident::IdentRules,
+        sequence_name: &str,
+        watermark: i64,
+    ) {
+        let sequence_name = crate::util::normalize_ident(rules, sequence_name);
         self.sequence_watermarks
             .lock()
             .insert(sequence_name, watermark);
@@ -7112,8 +7118,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Readers can safely consume rows with sequence values less than this
     /// watermark. The value is the minimum of the current sequence boundary and
     /// any lower value already allocated by an active transaction.
-    pub fn sequence_watermark(&self, sequence_name: &str) -> Option<i64> {
-        let sequence_name = crate::util::normalize_ident(sequence_name);
+    pub fn sequence_watermark(
+        &self,
+        rules: &dyn crate::schema::ident::IdentRules,
+        sequence_name: &str,
+    ) -> Option<i64> {
+        let sequence_name = crate::util::normalize_ident(rules, sequence_name);
         let mut allocations = self.sequence_allocations.lock();
         let mut remove_allocations = false;
         let active_watermark = {
@@ -10610,7 +10620,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             let attached_resolver = |alias: &str| -> Option<usize> {
                 connection
                     .current_qualifiers()
-                    .database_id(&crate::util::normalize_ident(alias))
+                    .database_id(&crate::util::normalize_ident(
+                        connection.ident_rules(),
+                        alias,
+                    ))
             };
             fresh.handle_schema_row(
                 row.row_type,

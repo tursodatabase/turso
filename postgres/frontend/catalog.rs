@@ -151,13 +151,19 @@ impl Dialect for PostgresDialect {
             else {
                 unreachable!("canonical_table_sql_ast returned a non-CREATE TABLE statement");
             };
-            let table = BTreeTable::from_create_table_ast(&tbl_name, &body, root_page, true)?;
+            let table = BTreeTable::from_create_table_ast(
+                &tbl_name,
+                &body,
+                root_page,
+                true,
+                self.ident_rules(),
+            )?;
             if !table.has_rowid {
                 return Err(sqlstate_error(
                     SQLSTATE_FEATURE_NOT_SUPPORTED,
                     format!(
                         "PostgreSQL does not support WITHOUT ROWID table '{}'",
-                        table.name.to_ascii_lowercase()
+                        table.name.key()
                     ),
                     None,
                 ));
@@ -173,7 +179,13 @@ impl Dialect for PostgresDialect {
             .map_err(sql_parse_error)?;
         match stmt {
             turso_core::ast::Stmt::CreateTable { tbl_name, body, .. } => {
-                let table = BTreeTable::from_create_table_ast(&tbl_name, &body, root_page, true)?;
+                let table = BTreeTable::from_create_table_ast(
+                    &tbl_name,
+                    &body,
+                    root_page,
+                    true,
+                    self.ident_rules(),
+                )?;
                 Ok(table)
             }
             _ => Err(sqlstate_error(
@@ -272,7 +284,8 @@ impl Dialect for PostgresDialect {
         &self,
         enable_custom_types: bool,
     ) -> Result<turso_core::schema::SchemaBuilder> {
-        let builder = turso_core::schema::builtin::schema_builder(enable_custom_types)?;
+        let builder =
+            turso_core::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)?;
         if !enable_custom_types {
             return Ok(builder);
         }
@@ -515,6 +528,10 @@ impl Dialect for PostgresDialect {
     // trigger events for each statement would replace this.
     fn checks_restrict_before_actions(&self) -> bool {
         true
+    }
+
+    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
+        crate::identifiers::PostgresIdentRules::get()
     }
 
     fn relation_names_unique_across_kinds(&self) -> bool {
@@ -3493,7 +3510,7 @@ impl SnapshotRows for PgConstraintTable {
                     .join(" ");
 
                 let confrelid = tbl_oid_map
-                    .get(&(fk.parent_namespace, fk.parent_table.to_ascii_lowercase()))
+                    .get(&(fk.parent_namespace, fk.parent_table.key()))
                     .copied()
                     .unwrap_or(0);
 
@@ -5372,9 +5389,7 @@ impl VirtualTableCursor for PgGetTableDefCursor {
             .run_with_row_callback_nonblock(|row| {
                 if let (Value::Text(name), Value::Text(sql)) = (row.get_value(0), row.get_value(1))
                 {
-                    // The row keeps the case that CREATE TABLE gave the
-                    // name. The lookup uses the normalized name.
-                    sql_map.insert(name.as_str().to_ascii_lowercase(), sql.as_str().to_string());
+                    sql_map.insert(name.as_str().to_string(), sql.as_str().to_string());
                 }
                 Ok(())
             })?
@@ -5513,12 +5528,8 @@ pub(crate) fn pg_get_constraintdef(conn: &Connection, target_oid: i64) -> Option
                         fk.parent_columns.iter().map(String::as_str),
                     )
                 };
-                let parent_name = relation_name(
-                    conn,
-                    &schema,
-                    fk.parent_namespace,
-                    &fk.parent_table.to_ascii_lowercase(),
-                );
+                let parent_name =
+                    relation_name(conn, &schema, fk.parent_namespace, &fk.parent_table.key());
                 let mut def =
                     format!("FOREIGN KEY ({child_cols}) REFERENCES {parent_name}({parent_cols})");
                 let on_update = ref_act_to_char(&fk.on_update);
@@ -5607,12 +5618,7 @@ fn visible_relation_oid(conn: &Connection, schema: &Schema, name: &str) -> Optio
 
 /// Whether the relation of `class` has the name `name`.
 fn is_named(class: &crate::classes::RelationClass, name: &str) -> bool {
-    // FIXME(pg-identifiers): The engine folds the name of a sequence to
-    // lowercase, so pg_class shows `ss` for `CREATE SEQUENCE "Ss"`, and the
-    // name written is not known. A sequence is found by its name in any case.
-    // PostgreSQL compares every name exactly.
     class.relname == name
-        || (class.relkind == RelationKind::Sequence && class.relname == name.to_ascii_lowercase())
 }
 
 fn constraint_column_list<'a>(
@@ -5794,7 +5800,7 @@ fn catalog_indexes(conn: &Connection, schema: &Schema) -> Vec<CatalogIndex> {
             };
             let index = schema
                 .get_indices(namespace, &table_name)
-                .find(|index| index.name.eq_ignore_ascii_case(engine_name))
+                .find(|index| index.name.is(engine_name))
                 .expect("every index class row has an index in the schema");
             let for_constraint = index
                 .name
@@ -5887,7 +5893,7 @@ pub(crate) fn unique_set_is_primary_key(table: &BTreeTable, set: &UniqueSet) -> 
             .columns
             .iter()
             .zip(&table.primary_key_columns)
-            .all(|(column, (name, _))| column.name.eq_ignore_ascii_case(name))
+            .all(|(column, (name, _))| column.name.as_str() == name)
 }
 
 // TODO: Fix tests to use correct API

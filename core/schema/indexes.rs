@@ -2,6 +2,7 @@
 
 use crate::alloc::*;
 use crate::ast::ResolveType;
+use crate::schema::ident::{same, IdentRules};
 use crate::schema::Index;
 use crate::util::normalize_ident;
 use crate::{turso_assert, turso_debug_assert};
@@ -43,14 +44,13 @@ impl NamespaceIndexes {
     }
 
     /// The index named `name`, in any case of ASCII letters.
-    pub fn by_name(&self, name: &str) -> Option<&Arc<Index>> {
-        let name = normalize_ident(name);
+    pub fn by_name(&self, rules: &dyn IdentRules, name: &str) -> Option<&Arc<Index>> {
+        let name = normalize_ident(rules, name);
         let table_name = self.table_by_index_name.get(&name)?;
-        let index = self.by_table.get(table_name).and_then(|indexes| {
-            indexes
-                .iter()
-                .find(|index| index.name.eq_ignore_ascii_case(&name))
-        });
+        let index = self
+            .by_table
+            .get(table_name)
+            .and_then(|indexes| indexes.iter().find(|index| same(rules, &index.name, &name)));
         turso_assert!(
             index.is_some(),
             "the index name map names a table that does not have the index",
@@ -65,7 +65,7 @@ impl NamespaceIndexes {
     pub fn insert(&mut self, table_name: String, index: Arc<Index>) {
         let previous = self
             .table_by_index_name
-            .insert(normalize_ident(index.name.as_str()), table_name.clone());
+            .insert(index.name.key(), table_name.clone());
         turso_assert!(
             previous.is_none(),
             "two indexes of one namespace have the same name",
@@ -104,10 +104,10 @@ impl NamespaceIndexes {
 
     /// Removes the index named `index_name` from the indexes of the table
     /// with lookup name `table_name`. The table has the index.
-    pub fn remove(&mut self, table_name: &str, index_name: &str) {
+    pub fn remove(&mut self, rules: &dyn IdentRules, table_name: &str, index_name: &str) {
         let removed = self
             .table_by_index_name
-            .remove(&normalize_ident(index_name));
+            .remove(&normalize_ident(rules, index_name));
         turso_assert!(
             removed.as_deref() == Some(table_name),
             "the index to remove is not an index of its table",
@@ -116,7 +116,7 @@ impl NamespaceIndexes {
         self.by_table
             .get_mut(table_name)
             .expect("Must have the index")
-            .retain(|other| !other.name.eq_ignore_ascii_case(index_name));
+            .retain(|other| !same(rules, &other.name, index_name));
     }
 
     /// Takes every index of the table with lookup name `table_name` out of
@@ -124,8 +124,7 @@ impl NamespaceIndexes {
     pub fn take_table(&mut self, table_name: &str) -> Option<VecDeque<Arc<Index>>> {
         let indexes = self.by_table.remove(table_name)?;
         for index in &indexes {
-            self.table_by_index_name
-                .remove(&normalize_ident(index.name.as_str()));
+            self.table_by_index_name.remove(&index.name.key());
         }
         self.debug_assert_maps_agree();
         Some(indexes)
@@ -154,8 +153,7 @@ impl NamespaceIndexes {
             for (table_name, indexes) in &self.by_table {
                 for index in indexes {
                     assert_eq!(
-                        self.table_by_index_name
-                            .get(&normalize_ident(index.name.as_str())),
+                        self.table_by_index_name.get(&index.name.key()),
                         Some(table_name),
                         "the index name map does not name the table of index {}",
                         index.name.as_str()

@@ -533,7 +533,7 @@ pub fn translate_insert(
     if !result_columns.is_empty() {
         ctx.returning_buffer = Some(ReturningBufferCtx::open(
             program,
-            &btree_table.name.to_ascii_lowercase(),
+            &btree_table.name.key(),
             &result_columns,
             &table_references,
         )?);
@@ -694,7 +694,7 @@ pub fn translate_insert(
             // strictly greater. The helper is a no-op when the explicit
             // rowid is already <= current watermark.
             let seq_name = crate::schema::autoincrement_sequence_name(
-                &resolver.mangle_name(ctx.namespace, &ctx.table.name.to_ascii_lowercase()),
+                &resolver.mangle_name(ctx.namespace, &ctx.table.name.key()),
             );
             let seq = resolver
                 .with_schema(ctx.namespace.database_id, |s| {
@@ -703,7 +703,7 @@ pub fn translate_insert(
                 .ok_or_else(|| {
                     crate::LimboError::InternalError(format!(
                         "missing implicit sequence for AUTOINCREMENT table \"{}\"",
-                        ctx.table.name.to_ascii_lowercase()
+                        ctx.table.name.key()
                     ))
                 })?;
             crate::translate::sequence::emit_disk_advance_past(
@@ -779,12 +779,7 @@ pub fn translate_insert(
     if let Some(type_check_table) = &maybe_type_check_table {
         if !program.flags.writes_stored_values() {
             // Encode values for columns with custom types.
-            emit_custom_type_encode(
-                program,
-                resolver,
-                &insertion,
-                &ctx.table.name.to_ascii_lowercase(),
-            )?;
+            emit_custom_type_encode(program, resolver, &insertion, &ctx.table.name.key())?;
         }
 
         // Post-encode TypeCheck: validate that encode produced the correct storage type (BASE).
@@ -1012,7 +1007,7 @@ pub fn translate_insert(
         flag: insert_flags,
         // Runtime change attribution must use the resolved table identity,
         // not the SQL token spelling (`"t"`, `[t]`, aliases, case, ...).
-        table_name: btree_table.name.to_ascii_lowercase(),
+        table_name: btree_table.name.key(),
     });
     emit_remember_written_rowid(program, &ctx, insertion.key_register());
 
@@ -1309,7 +1304,7 @@ pub(crate) fn emit_remember_written_rowid(
         flag: InsertFlags::new()
             .require_seek()
             .is_ephemeral_table_insert(),
-        table_name: ctx.table.name.to_ascii_lowercase(),
+        table_name: ctx.table.name.key(),
     });
 }
 
@@ -1421,7 +1416,7 @@ fn any_trigger_inserts_into(
             .flat_map(|trigger| trigger.commands.iter())
             .any(|command| {
                 matches!(command, ast::TriggerCmd::Insert { tbl_name, .. }
-                    if normalize_ident(tbl_name.as_str()).eq_ignore_ascii_case(table_name))
+                    if crate::schema::ident::same(resolver.schema().ident_rules(), normalize_ident(resolver.schema().ident_rules(), tbl_name.as_str()), table_name))
             })
     };
     resolver.with_schema(namespace.database_id, |schema| {
@@ -1612,7 +1607,7 @@ fn emit_rowid_generation(
 ) -> Result<()> {
     if ctx.table.has_autoincrement && is_mvcc {
         let seq_name = crate::schema::autoincrement_sequence_name(
-            &resolver.mangle_name(ctx.namespace, &ctx.table.name.to_ascii_lowercase()),
+            &resolver.mangle_name(ctx.namespace, &ctx.table.name.key()),
         );
         let seq = resolver
             .with_schema(ctx.namespace.database_id, |s| {
@@ -1621,7 +1616,7 @@ fn emit_rowid_generation(
             .ok_or_else(|| {
                 crate::LimboError::InternalError(format!(
                     "missing implicit sequence for AUTOINCREMENT table \"{}\"",
-                    ctx.table.name.to_ascii_lowercase()
+                    ctx.table.name.key()
                 ))
             })?;
         crate::translate::sequence::emit_disk_read_nextval(
@@ -1826,8 +1821,7 @@ fn open_autoincrement_state(
     // statement wrote it, as in SQLite. The read of an existing row replaces
     // this name with the name that the row has.
     let table_name = resolver.mangle_name(ctx.namespace, ctx.table.name.as_str());
-    let normalized_table_name =
-        resolver.mangle_name(ctx.namespace, &ctx.table.name.to_ascii_lowercase());
+    let normalized_table_name = resolver.mangle_name(ctx.namespace, &ctx.table.name.key());
     let table_name_reg = program.emit_string8_new_reg(table_name.clone());
     // An older Turso version wrote the row with the normalized name.
     let normalized_table_name_reg = (normalized_table_name != table_name)
@@ -1931,7 +1925,7 @@ fn emit_notnulls(
                         program,
                         column_mapping.column,
                         default_expr,
-                        &ctx.table.name.to_ascii_lowercase(),
+                        &ctx.table.name.key(),
                         crate::translate::expr::DefaultTarget::Row {
                             table: ctx.table,
                             start_reg: insertion.first_col_register(),
@@ -2217,7 +2211,7 @@ fn insert_target_column<'a>(
             .nth(position);
     }
     columns.get(position).and_then(|name| {
-        let name = crate::util::normalize_ident(name.as_str());
+        let name = crate::util::normalize_ident(table.ident_rules(), name.as_str());
         table.get_column_by_name(&name).map(|(_, col)| col)
     })
 }
@@ -2623,7 +2617,11 @@ impl<'a> Insertion<'a> {
     }
 
     /// Returns the column mapping for a given column name.
-    pub fn get_col_mapping_by_name(&self, name: &str) -> Option<&ColMapping<'a>> {
+    pub fn get_col_mapping_by_name(
+        &self,
+        rules: &dyn crate::schema::ident::IdentRules,
+        name: &str,
+    ) -> Option<&ColMapping<'a>> {
         if let InsertionKey::RowidAlias(mapping) = &self.key {
             // If the key is a rowid alias, a NULL is emitted as the column value,
             // so we need to return the key mapping instead so that the non-NULL rowid is used
@@ -2632,7 +2630,7 @@ impl<'a> Insertion<'a> {
                 .column
                 .name
                 .as_ref()
-                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                .is_some_and(|n| crate::schema::ident::same(rules, n, name))
             {
                 return Some(mapping);
             }
@@ -2641,7 +2639,7 @@ impl<'a> Insertion<'a> {
             col.column
                 .name
                 .as_ref()
-                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                .is_some_and(|n| crate::schema::ident::same(rules, n, name))
         })
     }
 }
@@ -2775,7 +2773,7 @@ fn build_insertion<'a>(
         // Case 2: Columns specified - map named columns to their values
         // Map each named column to its value index
         for (value_index, column_name) in columns.iter().enumerate() {
-            let column_name = normalize_ident(column_name.as_str());
+            let column_name = normalize_ident(program.ident_rules(), column_name.as_str());
             if let Some((idx_in_table, col_in_table)) = table.get_column_by_name(&column_name) {
                 // Generated columns cannot be written to directly
                 col_in_table.ensure_not_generated("INSERT into", &column_name)?;
@@ -2787,7 +2785,7 @@ fn build_insertion<'a>(
                 }
             } else if !ROWID_STRS
                 .iter()
-                .any(|s| s.eq_ignore_ascii_case(&column_name))
+                .any(|s| crate::schema::ident::same(table.ident_rules(), s, &column_name))
             {
                 crate::bail_parse_error!(
                     "table {} has no column named {}",
@@ -2857,10 +2855,12 @@ fn rowid_value_index(table: &Table, columns: &[ast::Name]) -> Option<usize> {
             .position(|c| c.is_rowid_alias())
     } else {
         columns.iter().rposition(|name| {
-            let name = normalize_ident(name.as_str());
+            let name = normalize_ident(table.ident_rules(), name.as_str());
             match table.get_column_by_name(&name) {
                 Some((_, column)) => column.is_rowid_alias(),
-                None => ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&name)),
+                None => ROWID_STRS
+                    .iter()
+                    .any(|s| crate::schema::ident::same(table.ident_rules(), s, &name)),
             }
         })
     }
@@ -3101,14 +3101,14 @@ fn emit_pk_uniqueness_check(
             .iter()
             .map(|(name, _)| {
                 let col = insertion
-                    .get_col_mapping_by_name(name)
+                    .get_col_mapping_by_name(ctx.table.name.rules(), name)
                     .unwrap_or_else(|| panic!("primary key column missing from insertion: {name}"));
                 col.column.affinity().aff_mask()
             })
             .collect::<String>();
         for (i, (name, _)) in ctx.table.primary_key_columns.iter().enumerate() {
             let src_reg = insertion
-                .get_col_mapping_by_name(name)
+                .get_col_mapping_by_name(ctx.table.name.rules(), name)
                 .unwrap_or_else(|| panic!("primary key column missing from insertion: {name}"))
                 .register;
             program.emit_insn(Insn::Copy {
@@ -3799,7 +3799,7 @@ fn plan_insert_returning(
     let mut table_references = TableReferences::new(
         vec![JoinedTable {
             table: table.clone(),
-            identifier: normalize_ident(table_name),
+            identifier: normalize_ident(resolver.schema().ident_rules(), table_name),
             has_alias: false,
             internal_id: program.table_reference_counter.next(),
             op: Operation::default_scan_for(table),
@@ -4017,6 +4017,7 @@ fn insert_select_temp_table(
         })
         .try_collect()?;
     Ok(Arc::new(BTreeTable::new(
+        table.ident_rules(),
         0,
         table.legacy_name(),
         crate::alloc::vec![],
@@ -4071,7 +4072,7 @@ fn emit_index_column_value_for_insert(
             dest_reg,
         )?;
     } else {
-        let Some(cm) = insertion.get_col_mapping_by_name(&idx_col.name) else {
+        let Some(cm) = insertion.get_col_mapping_by_name(table.name.rules(), &idx_col.name) else {
             return Err(LimboError::PlanningError(
                 "Column not found in INSERT".to_string(),
             ));
@@ -4553,12 +4554,12 @@ fn build_parent_key_image_for_insert(
             insertion.key_register()
         } else {
             insertion
-                .get_col_mapping_by_name(pname)
+                .get_col_mapping_by_name(parent_table.name.rules(), pname)
                 .ok_or_else(|| {
                     crate::LimboError::PlanningError(format!(
                         "Column '{}' not present in INSERT image for parent {}",
                         pname,
-                        parent_table.name.to_ascii_lowercase()
+                        parent_table.name.key()
                     ))
                 })?
                 .register
@@ -4694,7 +4695,7 @@ fn emit_custom_type_encode(
         .iter()
         .map(|m| m.column.clone())
         .collect();
-    let layout = ColumnLayout::from_columns(&columns)?;
+    let layout = ColumnLayout::from_columns(resolver.schema().ident_rules(), &columns)?;
     let stored_columns = ColumnMask::try_from_iter(
         columns
             .iter()

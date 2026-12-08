@@ -785,7 +785,7 @@ impl<'a> Resolver<'a> {
             .catalog
             .symbol_table
             .table_overlays
-            .get(&normalize_ident(table_name))?;
+            .get(&normalize_ident(self.schema().ident_rules(), table_name))?;
         self.with_schema(namespace.database_id, |schema| {
             schema.get_btree_table(namespace.id, table_name)
         })?;
@@ -2426,7 +2426,7 @@ pub(crate) fn emit_check_constraints<'a>(
                 halt_on_error,
                 skip_row_label,
                 referenced_tables,
-                &table.name.to_ascii_lowercase(),
+                &table.name.key(),
                 stored_column_mappings,
             )
         },

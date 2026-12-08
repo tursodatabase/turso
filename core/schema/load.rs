@@ -300,7 +300,7 @@ impl LoadStep for SchemaRows {
         let attached_database_id = |name: &str| -> Option<usize> {
             self.conn
                 .qualifiers
-                .database_id(&crate::util::normalize_ident(name))
+                .database_id(&crate::util::normalize_ident(self.conn.ident_rules(), name))
         };
         let ty = row.get::<&str>(0)?;
         let name = row.get::<&str>(1)?;
@@ -404,7 +404,8 @@ impl LoadStep for Sequences {
             "the statement before must be read to its end"
         );
         while let Some((backing_table_name, mangled_name)) = backing_tables.get(self.current) {
-            let normalized = crate::util::normalize_ident(mangled_name);
+            let normalized =
+                crate::util::normalize_ident(load.schema().ident_rules(), mangled_name);
             let (namespace, sequence_name) = load.schema().demangle_name(&normalized);
             if load.schema().has_sequence(namespace, sequence_name) {
                 self.current += 1;
@@ -439,7 +440,7 @@ impl LoadStep for Sequences {
             .as_ref()
             .expect("set by the first call of next_query");
         let (backing_table_name, mangled_name) = &backing_tables[self.current];
-        let normalized = crate::util::normalize_ident(mangled_name);
+        let normalized = crate::util::normalize_ident(load.schema().ident_rules(), mangled_name);
         match std::mem::replace(&mut self.read, SequenceRead::NotStarted) {
             SequenceRead::Descriptor { row } => {
                 let (_, sequence_name) = load.schema().demangle_name(&normalized);
@@ -454,7 +455,11 @@ impl LoadStep for Sequences {
                 let watermark =
                     Connection::sequence_watermark_from_row(backing_table_name, &sequence, row)?;
                 if let Some(mv_store) = self.conn.db.get_mv_store().as_ref() {
-                    mv_store.set_sequence_watermark(&normalized, watermark);
+                    mv_store.set_sequence_watermark(
+                        self.conn.ident_rules(),
+                        &normalized,
+                        watermark,
+                    );
                 }
                 load.schema_mut()?
                     .insert_sequence_under_mangled_name(&normalized, Arc::new(sequence));
@@ -780,9 +785,12 @@ mod tests {
             schema.dialect_schema = Some(Arc::new("loaded before the reload"));
         })
         .unwrap();
-        let mut fresh = crate::schema::builtin::schema_builder(false)
-            .unwrap()
-            .build();
+        let mut fresh = crate::schema::builtin::schema_builder(
+            crate::schema::ident::SqliteIdentRules::get(),
+            false,
+        )
+        .unwrap()
+        .build();
         fresh.schema_version = conn.schema.read().schema_version;
         let seen = Arc::new(Mutex::new(None));
         let mut loader = SchemaLoader::new(

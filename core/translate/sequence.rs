@@ -1082,7 +1082,7 @@ pub fn translate_create_sequence(
     let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
     program.begin_write_on_database(database_id, schema_cookie)?;
 
-    let normalized_name = normalize_ident(seq_name.name.as_str());
+    let normalized_name = normalize_ident(resolver.schema().ident_rules(), seq_name.name.as_str());
     let mangled_seq_name = resolver.mangle_name(namespace, &normalized_name);
 
     // `__turso_internal_autoincrement_<table>` is reserved for the
@@ -1277,7 +1277,7 @@ pub fn translate_drop_sequence(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
 ) -> Result<()> {
-    let normalized_name = normalize_ident(seq_name.name.as_str());
+    let normalized_name = normalize_ident(resolver.schema().ident_rules(), seq_name.name.as_str());
     let Some(namespace) = sequence_namespace(seq_name, resolver)? else {
         if if_exists {
             return Ok(());
@@ -1539,7 +1539,7 @@ pub(crate) fn sequence_namespace(
     seq_name: &ast::QualifiedName,
     resolver: &Resolver,
 ) -> Result<Option<NamespaceRef>> {
-    let normalized_name = normalize_ident(seq_name.name.as_str());
+    let normalized_name = normalize_ident(resolver.schema().ident_rules(), seq_name.name.as_str());
     let namespace = if seq_name.namespace.is_some() {
         resolver.resolve_namespace(seq_name)?
     } else {
@@ -1568,7 +1568,7 @@ pub fn translate_alter_sequence_owned_by(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
 ) -> Result<()> {
-    let normalized_name = normalize_ident(seq_name.name.as_str());
+    let normalized_name = normalize_ident(resolver.schema().ident_rules(), seq_name.name.as_str());
     let Some(namespace) = sequence_namespace(seq_name, resolver)? else {
         bail_parse_error!("sequence \"{normalized_name}\" does not exist");
     };
@@ -1577,7 +1577,8 @@ pub fn translate_alter_sequence_owned_by(
     }
     let owner_column = match owner {
         Some((table_name, column)) => {
-            let normalized_table = normalize_ident(table_name.name.as_str());
+            let normalized_table =
+                normalize_ident(resolver.schema().ident_rules(), table_name.name.as_str());
             // The lookup names a namespace even when no table has the name,
             // so the table is looked up there before the namespace is trusted.
             let table_namespace = resolver.find_existing_table(table_name)?;
@@ -1657,7 +1658,7 @@ fn is_identity_sequence(resolver: &Resolver, namespace: NamespaceRef, sequence: 
                                 .owned_sequences(
                                     schema,
                                     namespace.id,
-                                    &table.name.to_ascii_lowercase(),
+                                    &table.name.key(),
                                     Some(column_name),
                                 )
                                 .iter()
@@ -1675,16 +1676,21 @@ pub(crate) fn resolve_sequence_name(
     name: &str,
     resolver: &Resolver,
 ) -> Option<(NamespaceRef, String)> {
-    if let Some((schema_name, bare_name)) = name.split_once('.') {
-        let namespace = resolver.namespace_named(&normalize_ident(schema_name))?;
-        let bare_name = normalize_ident(bare_name);
+    let rules = resolver.schema().ident_rules();
+    let names = rules.names_in_text(name)?;
+    if let [schema_name, bare_name] = names.as_slice() {
+        let namespace = resolver.namespace_named(&normalize_ident(rules, schema_name))?;
+        let bare_name = normalize_ident(rules, bare_name);
         return resolver
             .with_schema(namespace.database_id, |schema| {
                 schema.get_sequence(namespace.id, &bare_name).is_some()
             })
             .then_some((namespace, bare_name));
     }
-    let bare_name = normalize_ident(name);
+    let [bare_name] = names.as_slice() else {
+        return None;
+    };
+    let bare_name = normalize_ident(rules, bare_name);
     resolver
         .sequence_of_mangled_name(&bare_name)
         .or_else(|| Some((resolver.find_existing_sequence(&bare_name)?, bare_name)))

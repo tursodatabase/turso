@@ -517,7 +517,7 @@ fn estimate_rows_from_analyze_stats(
     let table_stats = ctx
         .stats
         .table_stats(ctx.rhs_table.namespace.id, ctx.rhs_table.table.name())?;
-    let idx_stats = table_stats.index_stat(index.name.as_str())?;
+    let idx_stats = table_stats.index_stat(&index.name)?;
 
     if eq_prefix_len <= idx_stats.avg_rows_per_distinct_prefix.len() {
         Some(idx_stats.avg_rows_per_distinct_prefix[eq_prefix_len - 1] as f64)

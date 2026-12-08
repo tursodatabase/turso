@@ -347,6 +347,7 @@ pub(super) fn scratch_table(name: &str, num_columns: usize) -> Result<BTreeTable
         .map(|i| Column::new_default_text(Some(format!("c{i}")), String::new(), None))
         .try_collect()?;
     Ok(BTreeTable::new(
+        crate::schema::ident::SqliteIdentRules::get(),
         0,
         name.to_string(),
         crate::alloc::vec![],
@@ -375,6 +376,7 @@ pub(super) fn synthesized_view_table(
         None,
     ))?;
     Ok(BTreeTable::new(
+        crate::schema::ident::SqliteIdentRules::get(),
         root_page,
         view_name.to_string(),
         crate::alloc::vec![],

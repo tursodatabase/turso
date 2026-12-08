@@ -313,6 +313,15 @@ pub fn quote_identifier(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
+/// The name of a sequence, `name` or `schema.name`, written so that
+/// `regclass` reads it back: each part is quoted where it needs quotes.
+pub fn sequence_name_text(sequence: &str) -> String {
+    match sequence.split_once('.') {
+        Some((schema, name)) => format!("{}.{}", quote_identifier(schema), quote_identifier(name)),
+        None => quote_identifier(sequence),
+    }
+}
+
 /// `sql` with `schema` in front of the name that starts at byte
 /// offset `location`.
 pub fn qualify_name_at(sql: &str, location: usize, schema: &str) -> String {
@@ -376,12 +385,7 @@ pub fn write_out_serial_column(
         };
         let start = identity.location as usize;
         let end = identity_constraint_end(sql, start)?;
-        let name = match sequence.split_once('.') {
-            Some((schema, name)) => {
-                format!("{}.{}", quote_identifier(schema), quote_identifier(name))
-            }
-            None => quote_identifier(sequence),
-        };
+        let name = sequence_name_text(sequence);
         return Ok(format!(
             "{}GENERATED {kind} AS IDENTITY (SEQUENCE NAME {name}){}",
             &sql[..start],
@@ -408,7 +412,7 @@ pub fn write_out_serial_column(
     };
     let location = type_name.location as usize;
     let end = qualified_name_end(sql, location)?;
-    let sequence = sequence.replace('\'', "''");
+    let sequence = sequence_name_text(sequence).replace('\'', "''");
     Ok(format!(
         "{}{integer_type} NOT NULL DEFAULT nextval('{sequence}'){}",
         &sql[..location],

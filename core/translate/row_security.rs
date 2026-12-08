@@ -368,7 +368,7 @@ fn policy_for(
     table_name: &str,
     command: Command,
 ) -> Policy {
-    let table_name = normalize_ident(table_name);
+    let table_name = normalize_ident(schema.ident_rules(), table_name);
     if bypass_rls
         || !dialect.table_rls_enabled(schema, namespace, &table_name)
         || dialect
@@ -582,7 +582,7 @@ pub(crate) fn translate_set_row_security(
     translate_access_statement(
         &AccessStatement::SetRowSecurity {
             namespace: namespace.id,
-            name: &table.name.to_ascii_lowercase(),
+            name: &table.name.key(),
             enabled,
         },
         resolver,
@@ -632,7 +632,7 @@ pub(crate) fn translate_create_policy(
     translate_access_statement(
         &AccessStatement::CreatePolicy {
             namespace: namespace.id,
-            name: &table.name.to_ascii_lowercase(),
+            name: &table.name.key(),
             policy: &stored,
         },
         resolver,
@@ -667,7 +667,7 @@ pub(crate) fn translate_drop_policy(
     translate_access_statement(
         &AccessStatement::DropPolicy {
             namespace: namespace.id,
-            name: &table.name.to_ascii_lowercase(),
+            name: &table.name.key(),
             policy_name: policy_name.as_str(),
             if_exists,
         },
@@ -688,8 +688,8 @@ pub(crate) fn reject_change_of_policy_column(
     if namespace.database_id != MAIN_DB_ID {
         return Ok(());
     }
-    let table_name = normalize_ident(table_name);
-    let column_name = normalize_ident(column_name);
+    let table_name = normalize_ident(resolver.schema().ident_rules(), table_name);
+    let column_name = normalize_ident(resolver.schema().ident_rules(), column_name);
     let schema = resolver.schema();
     let Some(table) = schema.get_btree_table(namespace.id, &table_name) else {
         return Ok(());
@@ -733,7 +733,10 @@ fn row_security_table(
     resolver: &Resolver,
 ) -> Result<(NamespaceRef, Arc<BTreeTable>)> {
     let namespace = resolver.resolve_existing_table(qualified_name)?;
-    let table_name = normalize_ident(qualified_name.name.as_str());
+    let table_name = normalize_ident(
+        resolver.schema().ident_rules(),
+        qualified_name.name.as_str(),
+    );
     if namespace.database_id != MAIN_DB_ID {
         bail_parse_error!("row-level security is only supported for tables in the main database");
     }
@@ -790,7 +793,7 @@ fn prepare_policy_expr(
     table: &BTreeTable,
     resolver: &Resolver,
 ) -> Result<()> {
-    let table_name = table.name.to_ascii_lowercase();
+    let table_name = table.name.key();
     walk_expr_mut(expr, &mut |expr: &mut ast::Expr| {
         match expr {
             ast::Expr::Subquery(select) => {
@@ -804,7 +807,9 @@ fn prepare_policy_expr(
                 bail_parse_error!("subqueries in policies are not supported")
             }
             ast::Expr::Qualified(qualifier, name) => {
-                if normalize_ident(qualifier.as_str()) != table_name {
+                if normalize_ident(resolver.schema().ident_rules(), qualifier.as_str())
+                    != table_name
+                {
                     bail_parse_error!(
                         "a policy of table \"{table_name}\" can only refer to the columns of that table"
                     );
@@ -812,8 +817,12 @@ fn prepare_policy_expr(
                 *expr = policy_column(name, table)?;
             }
             ast::Expr::DoublyQualified(schema, qualifier, name) => {
-                if resolver.namespace_named(&normalize_ident(schema.as_str())) != Some(namespace)
-                    || normalize_ident(qualifier.as_str()) != table_name
+                if resolver.namespace_named(&normalize_ident(
+                    resolver.schema().ident_rules(),
+                    schema.as_str(),
+                )) != Some(namespace)
+                    || normalize_ident(resolver.schema().ident_rules(), qualifier.as_str())
+                        != table_name
                 {
                     bail_parse_error!(
                         "a policy of table \"{table_name}\" can only refer to the columns of that table"
@@ -981,6 +990,10 @@ mod tests {
     });
 
     impl Dialect for RowSecurityInSchemasWithState {
+        fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
+            crate::schema::ident::SqliteIdentRules::get()
+        }
+
         fn type_of(
             &self,
             expr: &crate::ast::Expr,

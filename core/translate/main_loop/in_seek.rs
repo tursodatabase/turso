@@ -150,7 +150,7 @@ pub(super) fn open_in_seek_source_cursor(
                 .and_then(|idx| idx.columns.first())
                 .map_or(CollationSeq::BINARY, |c| c.collation.clone());
             let ephemeral_index = Arc::new(Index {
-                name: Ident::new(String::new()),
+                name: Ident::internal(String::new()),
                 table_name: String::new(),
                 root_page: 0,
                 columns: crate::alloc::try_vec![IndexColumn {

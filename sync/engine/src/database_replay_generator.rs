@@ -1306,7 +1306,12 @@ fn columns_read_by(column: &turso_core::ast::ColumnDefinition) -> Vec<String> {
             turso_core::ast::ColumnConstraint::Generated { expr, .. } => Some(expr),
             _ => None,
         })
-        .flat_map(|expr| turso_core::schema::collect_column_dependencies_of_expr(expr))
+        .flat_map(|expr| {
+            turso_core::schema::collect_column_dependencies_of_expr(
+                turso_core::schema::ident::SqliteIdentRules::get(),
+                expr,
+            )
+        })
         .collect()
 }
 

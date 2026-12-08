@@ -130,6 +130,7 @@ impl dyn Dialect {
     pub fn new_schema(&self, enable_custom_types: bool) -> Result<Schema> {
         Ok(self
             .schema_builder(enable_custom_types)?
+            .ident_rules(self.ident_rules())
             .supports_namespaces(self.supports_namespaces())
             .default_namespaces(self.default_namespaces())
             .foreign_key_order(self.foreign_key_order())
@@ -269,7 +270,7 @@ pub trait Dialect: Send + Sync + 'static {
     ///
     /// [`Dialect::new_schema`] finishes the schema.
     fn schema_builder(&self, enable_custom_types: bool) -> Result<SchemaBuilder> {
-        crate::schema::builtin::schema_builder(enable_custom_types)
+        crate::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)
     }
 
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
@@ -398,6 +399,9 @@ pub trait Dialect: Send + Sync + 'static {
     fn returning_uses_table_name(&self) -> bool {
         true
     }
+
+    /// The rules that say when two names are the same name.
+    fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules;
 
     /// Whether a sequence named without a schema in an expression stored in
     /// the schema is bound to the schema it is found in when the expression

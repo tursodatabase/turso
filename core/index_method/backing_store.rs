@@ -445,7 +445,7 @@ impl NestedDdl {
     /// statement covers it. A subtransaction here fails with DatabaseBusy.
     fn prepare(connection: &Arc<Connection>, sql: String) -> Result<crate::Statement> {
         connection.start_nested();
-        let statement = connection.prepare(sql);
+        let statement = connection.prepare_sqlite(sql);
         connection.end_nested();
         let statement = statement?;
         statement

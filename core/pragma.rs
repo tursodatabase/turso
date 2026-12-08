@@ -473,7 +473,7 @@ impl PragmaVirtualTableCursor {
             | "foreign_key_check" => false,
             _ => return None,
         };
-        let name = normalize_ident(name);
+        let name = normalize_ident(self.conn.ident_rules(), name);
         let has_object = |namespace: &crate::Qualifier| {
             let id = namespace.target.id;
             self.conn.with_schema(namespace.database_id(), |schema| {

@@ -53,7 +53,14 @@ fn test_column_definition_matches_create_table() -> Result<()> {
         else {
             panic!("expected CREATE TABLE: {sql}");
         };
-        let table = create_table("t", &body, 0, false, ForeignKeyColumnCountCheck::WhenParsed)?;
+        let table = create_table(
+            "t",
+            &body,
+            0,
+            false,
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            ForeignKeyColumnCountCheck::WhenParsed,
+        )?;
         let CreateTableBody::ColumnsAndConstraints { columns, .. } = body else {
             panic!("expected column definitions: {sql}");
         };
@@ -344,7 +351,7 @@ fn a_foreign_key_finds_its_parent_in_the_parent_namespace() {
         .unwrap();
     assert_eq!(children.len(), 1);
     assert_eq!(children[0].child_namespace, other);
-    assert_eq!(children[0].child_table.name.to_ascii_lowercase(), "c");
+    assert_eq!(children[0].child_table.name.key(), "c");
     assert!(schema.any_resolved_fks_referencing(NamespaceId::ROOT, "p"));
 
     assert!(schema

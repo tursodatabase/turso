@@ -106,6 +106,7 @@ pub fn translate(
         new_program_builder(&connection, StatementAllocationSite::ProgramBuilder, || {
             ProgramBuilder::new(
                 query_mode,
+                schema.ident_rules(),
                 capture_data_changes_info,
                 // These options will be extended whithin each translate program
                 ProgramBuilderOpts::new(1, 32, 2),
@@ -996,8 +997,12 @@ mod tests {
 
     #[test]
     fn view_expansion_restores_context_after_errors() {
-        let mut program =
-            ProgramBuilder::new(QueryMode::Normal, None, ProgramBuilderOpts::new(0, 0, 0));
+        let mut program = ProgramBuilder::new(
+            QueryMode::Normal,
+            crate::schema::ident::SqliteIdentRules::get(),
+            None,
+            ProgramBuilderOpts::new(0, 0, 0),
+        );
 
         let result = program.with_view_expansion(0, "v", |program| {
             // The same view name in another schema is not a circular reference.
@@ -1084,6 +1089,7 @@ mod tests {
             .unwrap();
         // CREATE TABLE sqlite_sequence(name)
         let malformed_seq = BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             3,
             SQLITE_SEQUENCE_TABLE_NAME.to_string(),
             crate::alloc::vec![],
@@ -1194,6 +1200,7 @@ mod tests {
         );
         let v = Column::new_default_text(Some("v".to_string()), "TEXT".to_string(), None);
         BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             2,
             "t".to_string(),
             crate::alloc::vec![("id".to_string(), ast::SortOrder::Asc)],

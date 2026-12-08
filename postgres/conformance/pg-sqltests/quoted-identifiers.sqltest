@@ -1,0 +1,320 @@
+# A name in double quotes keeps its case, so two names that differ only in case are two names.
+
+@database :memory:
+
+test schemas-that-differ-in-case-are-two-schemas {
+    CREATE SCHEMA "Api";
+    CREATE SCHEMA api;
+    CREATE TABLE "Api".t (id int);
+    CREATE TABLE api.t (id int, extra text);
+    INSERT INTO "Api".t VALUES (1);
+    INSERT INTO api.t VALUES (2, 'x');
+    SELECT 'upper', id FROM "Api".t UNION ALL SELECT 'lower', id FROM api.t ORDER BY 1;
+}
+expect {
+    lower|2
+    upper|1
+}
+
+test tables-that-differ-in-case-are-two-tables {
+    CREATE TABLE "T" (id int);
+    CREATE TABLE t (id int, n int);
+    INSERT INTO "T" VALUES (1);
+    INSERT INTO t VALUES (2, 3);
+    SELECT n FROM t;
+}
+expect {
+    3
+}
+
+test an-unquoted-name-does-not-find-a-quoted-table {
+    CREATE TABLE "Mixed" (id int);
+    SELECT * FROM mixed;
+}
+@sqlstate 42P01
+expect error {}
+
+test columns-that-differ-in-case-are-two-columns {
+    CREATE TABLE c ("A" int, a int);
+    INSERT INTO c VALUES (1, 2);
+    SELECT "A", a FROM c;
+}
+expect {
+    1|2
+}
+
+test indexes-that-differ-in-case-are-two-indexes {
+    CREATE TABLE ix (a int);
+    CREATE INDEX "I" ON ix (a);
+    CREATE INDEX i ON ix (a);
+    SELECT count(*) FROM pg_class WHERE relname IN ('I', 'i');
+}
+expect {
+    2
+}
+
+test sequences-that-differ-in-case-are-two-sequences {
+    CREATE SEQUENCE "S";
+    CREATE SEQUENCE s;
+    SELECT count(*) FROM pg_class WHERE relname IN ('S', 's');
+}
+expect {
+    2
+}
+
+test dropping-a-table-keeps-the-table-that-differs-in-case {
+    CREATE TABLE "Foo" (id int);
+    CREATE TABLE foo (id int);
+    INSERT INTO "Foo" VALUES (1);
+    DROP TABLE foo;
+    SELECT id FROM "Foo";
+}
+expect {
+    1
+}
+
+test altering-a-table-keeps-the-table-that-differs-in-case {
+    CREATE TABLE "Foo" (id int);
+    CREATE TABLE foo (id int);
+    ALTER TABLE foo ADD COLUMN extra int;
+    INSERT INTO "Foo" VALUES (1);
+    SELECT * FROM "Foo";
+}
+expect {
+    1
+}
+
+test renaming-a-table-keeps-the-table-that-differs-in-case {
+    CREATE TABLE "Foo" (id int);
+    CREATE TABLE foo (id int, n int);
+    ALTER TABLE foo RENAME TO bar;
+    INSERT INTO "Foo" VALUES (1);
+    SELECT * FROM "Foo";
+}
+expect {
+    1
+}
+
+test dropping-a-schema-keeps-the-schema-that-differs-in-case {
+    CREATE SCHEMA "Api";
+    CREATE SCHEMA api;
+    CREATE TABLE "Api".t (id int);
+    INSERT INTO "Api".t VALUES (1);
+    DROP SCHEMA api;
+    SELECT id FROM "Api".t;
+}
+expect {
+    1
+}
+
+test the-sequence-of-a-serial-column-keeps-the-case-of-its-names {
+    CREATE TABLE "Foo" ("Id" serial);
+    SELECT relname FROM pg_class WHERE relkind = 'S';
+}
+expect {
+    Foo_Id_seq
+}
+
+test renaming-a-column-keeps-the-column-that-differs-in-case {
+    CREATE TABLE rc ("A" int, a int);
+    CREATE VIEW rcv AS SELECT "A", a FROM rc;
+    INSERT INTO rc VALUES (1, 2);
+    ALTER TABLE rc RENAME COLUMN "A" TO b;
+    SELECT b, a FROM rc;
+    SELECT * FROM rcv;
+}
+expect {
+    1|2
+    1|2
+}
+
+test dropping-an-index-keeps-the-index-that-differs-in-case {
+    CREATE TABLE di (a int);
+    CREATE INDEX "Ix" ON di (a);
+    CREATE INDEX ix ON di (a);
+    DROP INDEX "Ix";
+    DROP INDEX ix;
+    SELECT count(*) FROM pg_class WHERE relname IN ('Ix', 'ix');
+}
+expect {
+    0
+}
+
+test a-generated-column-reads-the-column-that-differs-in-case {
+    CREATE TABLE gc ("X" int, x int, y int GENERATED ALWAYS AS (x + 1) STORED);
+    INSERT INTO gc ("X", x) VALUES (10, 1);
+    SELECT y FROM gc;
+}
+expect {
+    2
+}
+
+test a-foreign-key-names-the-column-that-differs-in-case {
+    CREATE TABLE fp ("K" int PRIMARY KEY, k int UNIQUE);
+    CREATE TABLE fc (r int REFERENCES fp (k));
+    INSERT INTO fp VALUES (1, 2);
+    INSERT INTO fc VALUES (2);
+    SELECT r FROM fc;
+}
+expect {
+    2
+}
+
+test update-sets-a-column-with-an-upper-case-letter {
+    CREATE TABLE us ("A" int, b int);
+    INSERT INTO us VALUES (1, 2);
+    UPDATE us SET "A" = 5;
+    INSERT INTO us VALUES (1, 3) ON CONFLICT DO NOTHING;
+    SELECT "A", b FROM us ORDER BY b;
+}
+expect {
+    5|2
+    1|3
+}
+
+test upsert-sets-a-column-with-an-upper-case-letter {
+    CREATE TABLE up (id int PRIMARY KEY, "V" int);
+    INSERT INTO up VALUES (1, 1);
+    INSERT INTO up VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET "V" = 9;
+    SELECT "V" FROM up;
+}
+expect {
+    9
+}
+
+test a-type-in-a-schema-with-an-upper-case-letter {
+    CREATE SCHEMA "Api";
+    CREATE TYPE "Api".mood AS ENUM ('a', 'b');
+    CREATE TABLE "Api".ty (id int, m "Api".mood);
+    INSERT INTO "Api".ty VALUES (1, 'a');
+    SELECT * FROM "Api".ty;
+}
+expect {
+    1|a
+}
+
+test nextval-reads-its-text-as-a-name {
+    CREATE SEQUENCE "S";
+    CREATE SEQUENCE s;
+    CREATE SEQUENCE MySeq;
+    SELECT nextval('S');
+    SELECT nextval('s');
+    SELECT nextval('"S"');
+    SELECT nextval('MySeq');
+}
+expect {
+    1
+    2
+    1
+    1
+}
+
+test nextval-reads-a-quoted-schema-in-its-text {
+    CREATE SCHEMA "Api";
+    CREATE SEQUENCE "Api".s;
+    SELECT nextval('"Api".s');
+}
+expect {
+    1
+}
+
+test columns-of-a-subquery-keep-the-columns-that-differ-in-case {
+    CREATE TABLE sq (a int, "A" int);
+    INSERT INTO sq VALUES (1, 2);
+    CREATE VIEW sqv AS SELECT a, "A" FROM sq;
+    SELECT a, "A" FROM (SELECT a, "A" FROM sq) q;
+    WITH w AS (SELECT a, "A" FROM sq) SELECT a, "A" FROM w;
+    SELECT a, "A" FROM sqv;
+}
+expect {
+    1|2
+    1|2
+    1|2
+}
+
+test a-star-in-a-subquery-keeps-the-columns-that-differ-in-case {
+    CREATE TABLE "T" ("X" int, x int);
+    INSERT INTO "T" VALUES (1, 2);
+    SELECT x FROM (SELECT * FROM "T") s;
+}
+expect {
+    2
+}
+
+test a-schema-called-information-schema-in-upper-case-is-not-the-catalog {
+    CREATE TABLE "Information_Schema".x (a int);
+}
+@sqlstate 3F000
+expect error {}
+
+test a-serial-column-of-a-table-that-needs-quotes {
+    CREATE TABLE "R" (id serial, v int);
+    INSERT INTO "R" (v) VALUES (1);
+    INSERT INTO "R" (v) VALUES (2);
+    SELECT * FROM "R" ORDER BY id;
+}
+expect {
+    1|1
+    2|2
+}
+
+test a-serial-column-whose-name-needs-quotes {
+    CREATE TABLE sc ("Id" serial, "a b" bigserial);
+    INSERT INTO sc DEFAULT VALUES;
+    SELECT "Id", "a b" FROM sc;
+}
+expect {
+    1|1
+}
+
+test a-serial-column-next-to-a-table-that-differs-in-case {
+    CREATE TABLE "R2" (id serial);
+    CREATE TABLE r2 (id serial);
+    INSERT INTO "R2" DEFAULT VALUES;
+    INSERT INTO "R2" DEFAULT VALUES;
+    INSERT INTO r2 DEFAULT VALUES;
+    SELECT (SELECT max(id) FROM "R2"), (SELECT max(id) FROM r2);
+}
+expect {
+    2|1
+}
+
+test an-identity-column-of-a-table-that-needs-quotes {
+    CREATE TABLE "Q" (id int GENERATED ALWAYS AS IDENTITY, v int);
+    INSERT INTO "Q" (v) VALUES (5);
+    SELECT * FROM "Q";
+}
+expect {
+    1|5
+}
+
+test a-default-reads-a-quoted-sequence {
+    CREATE SEQUENCE "S2";
+    CREATE TABLE ds (id int DEFAULT nextval('"S2"'));
+    INSERT INTO ds DEFAULT VALUES;
+    SELECT id FROM ds;
+}
+expect {
+    1
+}
+
+test a-column-of-a-user-table-next-to-a-catalog-column-in-upper-case {
+    CREATE TABLE u ("RELNAME" text);
+    INSERT INTO u VALUES ('mine');
+    SELECT "RELNAME" FROM u, pg_class WHERE pg_class.relname = 'u';
+}
+expect {
+    mine
+}
+
+test a-catalog-column-needs-its-exact-case {
+    SELECT "RELNAME" FROM pg_class;
+}
+@sqlstate 42703
+expect error {}
+
+test a-catalog-alias-needs-its-exact-case {
+    SELECT "C".relname FROM pg_class c;
+}
+@sqlstate 42P01
+expect error {}

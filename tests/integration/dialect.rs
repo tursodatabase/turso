@@ -55,6 +55,10 @@ struct TestDialect {
 }
 
 impl Dialect for TestDialect {
+    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
+        turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
     fn type_of(
         &self,
         expr: &turso_core::ast::Expr,
@@ -174,6 +178,10 @@ impl StrictTestDialect {
 }
 
 impl Dialect for StrictTestDialect {
+    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
+        turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
     fn type_of(
         &self,
         expr: &turso_core::ast::Expr,
@@ -576,6 +584,10 @@ fn create_table_stores_dialect_formatted_sql() {
 struct NoFunctionsDialect;
 
 impl Dialect for NoFunctionsDialect {
+    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
+        turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
     fn type_of(
         &self,
         expr: &turso_core::ast::Expr,
@@ -657,6 +669,10 @@ impl Dialect for NoFunctionsDialect {
 struct ShoutingUpperDialect;
 
 impl Dialect for ShoutingUpperDialect {
+    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
+        turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
     fn type_of(
         &self,
         expr: &turso_core::ast::Expr,
@@ -772,6 +788,10 @@ fn dialect_owns_builtin_scalar_function_behavior() {
 struct NoMinusForTextDialect;
 
 impl Dialect for NoMinusForTextDialect {
+    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
+        turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
     fn type_of(
         &self,
         expr: &turso_core::ast::Expr,
@@ -792,7 +812,8 @@ impl Dialect for NoMinusForTextDialect {
         &self,
         enable_custom_types: bool,
     ) -> Result<turso_core::schema::SchemaBuilder> {
-        turso_core::schema::builtin::schema_builder(enable_custom_types)?.builtin_type(&Loud)
+        turso_core::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)?
+            .builtin_type(&Loud)
     }
 
     fn parse_internal(
@@ -1593,6 +1614,10 @@ fn schema_of_a_dialect_that_adds_to_the_builder_keeps_its_namespace_support() {
 struct NamespacesAndOwnBuilderDialect;
 
 impl Dialect for NamespacesAndOwnBuilderDialect {
+    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
+        turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
     fn type_of(
         &self,
         expr: &turso_core::ast::Expr,
@@ -1646,16 +1671,19 @@ impl Dialect for NamespacesAndOwnBuilderDialect {
         &self,
         enable_custom_types: bool,
     ) -> Result<turso_core::schema::SchemaBuilder> {
-        turso_core::schema::builtin::schema_builder(enable_custom_types)
+        turso_core::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)
     }
 }
 
 #[test]
 fn schema_has_at_most_one_type_of_conditions() {
     let builder = || {
-        turso_core::schema::builtin::schema_builder(true)
-            .unwrap()
-            .builtin_type(&Truth)
+        turso_core::schema::builtin::schema_builder(
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            true,
+        )
+        .unwrap()
+        .builtin_type(&Truth)
     };
     assert!(builder().unwrap().builtin_type(&Truth).is_ok());
     let Err(error) = builder().unwrap().builtin_type(&Verdict) else {
@@ -1671,10 +1699,12 @@ fn schema_has_at_most_one_type_of_conditions() {
 
 #[test]
 fn a_type_with_an_encode_cannot_be_a_rowid_alias() {
-    let Err(error) = turso_core::schema::builtin::schema_builder(true)
-        .unwrap()
-        .builtin_type(&EncodedRowid)
-    else {
+    let Err(error) = turso_core::schema::builtin::schema_builder(
+        turso_core::schema::ident::SqliteIdentRules::get(),
+        true,
+    )
+    .unwrap()
+    .builtin_type(&EncodedRowid) else {
         panic!("a rowid alias type with an ENCODE was accepted");
     };
     assert!(
@@ -1783,6 +1813,10 @@ struct DialectWithCatalog<C> {
 }
 
 impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
+    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
+        turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
     fn type_of(
         &self,
         expr: &turso_core::ast::Expr,
@@ -2106,6 +2140,10 @@ fn the_catalog_gets_a_new_schema_and_a_dropped_schema() {
 struct DialectThatKeepsNan;
 
 impl Dialect for DialectThatKeepsNan {
+    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
+        turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
     fn type_of(
         &self,
         expr: &turso_core::ast::Expr,
@@ -2303,6 +2341,10 @@ impl Type for Labelled {
 struct LabelledDialect(TypeOrdering);
 
 impl Dialect for LabelledDialect {
+    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
+        turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
     fn type_of(
         &self,
         expr: &turso_core::ast::Expr,
@@ -2356,7 +2398,7 @@ impl Dialect for LabelledDialect {
         &self,
         enable_custom_types: bool,
     ) -> Result<turso_core::schema::SchemaBuilder> {
-        turso_core::schema::builtin::schema_builder(enable_custom_types)?
+        turso_core::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)?
             .builtin_type(&Labelled(self.0.clone()))
     }
 }

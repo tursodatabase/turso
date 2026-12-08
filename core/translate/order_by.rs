@@ -163,7 +163,7 @@ impl EmitOrderBy {
                 ))?;
             }
             let index = Arc::new(Index {
-                name: Ident::new(index_name),
+                name: Ident::internal(index_name),
                 table_name: String::new(),
                 ephemeral: true,
                 root_page: 0,

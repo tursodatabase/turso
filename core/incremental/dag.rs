@@ -464,6 +464,7 @@ mod tests {
     fn scan(name: &str, id: usize) -> OpNode {
         OpNode::Scan {
             table: Arc::new(BTreeTable::new(
+                crate::schema::ident::SqliteIdentRules::get(),
                 id as i64 + 1,
                 name.to_string(),
                 crate::alloc::vec![],

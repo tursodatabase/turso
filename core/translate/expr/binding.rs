@@ -342,9 +342,9 @@ pub(super) fn resolve_qualified_on_ref(
     normalized_id: &str,
 ) -> Result<Option<QualifiedMatch>> {
     if let Some(col_idx) = table.columns().iter().position(|c| {
-        c.name
-            .as_ref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(normalized_id))
+        c.name.as_ref().is_some_and(|name| {
+            crate::schema::ident::same(table.ident_rules(), name, normalized_id)
+        })
     }) {
         let col = table.columns().get(col_idx).unwrap();
         return Ok(Some(QualifiedMatch::Column {
@@ -842,7 +842,7 @@ fn bind_named_window(
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    let name = normalize_ident(name.as_str());
+    let name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
     // The terms are taken out of the list while they are bound, so that no
     // borrow of `windows` is held during the binding.
     let Some(mut bound) = windows
@@ -1056,9 +1056,13 @@ fn bind_node(
             let Some(referenced_tables) = referenced_tables else {
                 crate::bail_parse_error!("no such column: {}", id.as_str());
             };
-            let normalized_id = normalize_ident(id.as_str());
+            let normalized_id = normalize_ident(resolver.schema().ident_rules(), id.as_str());
 
-            let alias = find_result_column_by_alias(scope.aliases, &normalized_id);
+            let alias = find_result_column_by_alias(
+                resolver.schema().ident_rules(),
+                scope.aliases,
+                &normalized_id,
+            );
             if alias.is_none() || !scope.aliases_before_columns {
                 let joined_tables = referenced_tables.joined_tables();
                 // First check joined tables
@@ -1208,8 +1212,9 @@ fn bind_node(
             let Some(referenced_tables) = referenced_tables else {
                 crate::bail_parse_error!("no such column: {}.{}", tbl.as_str(), id.as_str());
             };
-            let normalized_table_name = normalize_ident(tbl.as_str());
-            let normalized_id = normalize_ident(id.as_str());
+            let normalized_table_name =
+                normalize_ident(resolver.schema().ident_rules(), tbl.as_str());
+            let normalized_id = normalize_ident(resolver.schema().ident_rules(), id.as_str());
 
             let qualified_match = resolve_qualified_name(
                 referenced_tables,
@@ -1236,7 +1241,7 @@ fn bind_node(
                 // We do NOT reject ambiguous schemas at CREATE TABLE time because
                 // the combinatorial explosion (CREATE TYPE, CREATE TABLE, ALTER TABLE)
                 // makes that impractical. Deterministic precedence is sufficient.
-                let field_name = normalize_ident(id.as_str());
+                let field_name = normalize_ident(resolver.schema().ident_rules(), id.as_str());
                 if let Some(m) = find_custom_type_column(
                     referenced_tables,
                     &normalized_table_name,
@@ -1299,7 +1304,8 @@ fn bind_node(
                     col_name_str
                 );
             };
-            let normalized_col_name = normalize_ident(&col_name_str);
+            let normalized_col_name =
+                normalize_ident(resolver.schema().ident_rules(), &col_name_str);
 
             // DoublyQualified: `a.b.c` — DuckDB-style precedence:
             //   1. a=database, b=table, c=column     (tried first)
@@ -1366,15 +1372,20 @@ fn bind_node(
 
                 if let Some(table) = table {
                     let col_idx = table.columns().iter().position(|c| {
-                        c.name
-                            .as_ref()
-                            .is_some_and(|name| name.eq_ignore_ascii_case(&normalized_col_name))
+                        c.name.as_ref().is_some_and(|name| {
+                            crate::schema::ident::same(
+                                resolver.schema().ident_rules(),
+                                name,
+                                &normalized_col_name,
+                            )
+                        })
                     });
 
                     if let Some(col_idx) = col_idx {
                         let col = table.columns().get(col_idx).unwrap();
                         let is_rowid_alias = col.is_rowid_alias();
-                        let normalized_tbl_name = normalize_ident(&tbl_name_str);
+                        let normalized_tbl_name =
+                            normalize_ident(resolver.schema().ident_rules(), &tbl_name_str);
                         let matching_tbl = referenced_tables
                             .find_table_and_internal_id_by_identifier(&normalized_tbl_name)
                             .filter(|(tbl_id, _)| !excluded.contains(tbl_id));
@@ -1400,17 +1411,23 @@ fn bind_node(
             }
             if !resolved_as_db_table_col {
                 // db.table.column failed — try table.column.field for struct/union
-                let normalized_tbl_name = normalize_ident(&db_name_str);
-                let normalized_col = normalize_ident(&tbl_name_str);
-                let field_name = normalize_ident(&col_name_str);
+                let normalized_tbl_name =
+                    normalize_ident(resolver.schema().ident_rules(), &db_name_str);
+                let normalized_col =
+                    normalize_ident(resolver.schema().ident_rules(), &tbl_name_str);
+                let field_name = normalize_ident(resolver.schema().ident_rules(), &col_name_str);
                 let matching_tbl = referenced_tables
                     .find_table_and_internal_id_by_identifier(&normalized_tbl_name)
                     .filter(|(tbl_id, _)| !excluded.contains(tbl_id));
                 if let Some((tbl_id, tbl)) = matching_tbl {
                     let col_idx = tbl.columns().iter().position(|c| {
-                        c.name
-                            .as_ref()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(&normalized_col))
+                        c.name.as_ref().is_some_and(|n| {
+                            crate::schema::ident::same(
+                                resolver.schema().ident_rules(),
+                                n,
+                                &normalized_col,
+                            )
+                        })
                     });
                     if let Some(col_idx) = col_idx {
                         let col = &tbl.columns()[col_idx];
@@ -1441,9 +1458,9 @@ fn bind_node(
                 // Handles:
                 //   data.telegram.chat_id — UNION column, variant with struct type
                 //   data.sub.a            — STRUCT column, struct-typed field, sub-field
-                let col_name_norm = normalize_ident(&db_name_str);
-                let mid_name = normalize_ident(&tbl_name_str);
-                let leaf_field = normalize_ident(&col_name_str);
+                let col_name_norm = normalize_ident(resolver.schema().ident_rules(), &db_name_str);
+                let mid_name = normalize_ident(resolver.schema().ident_rules(), &tbl_name_str);
+                let leaf_field = normalize_ident(resolver.schema().ident_rules(), &col_name_str);
                 if let Some((nested_expr, tbl_id, col_idx)) = try_resolve_nested_field_access(
                     referenced_tables,
                     &col_name_norm,
@@ -2308,7 +2325,7 @@ fn record_of_named_row(
         Expr::Id(table) => (table, false),
         _ => return Ok(None),
     };
-    let identifier = normalize_ident(identifier.as_str());
+    let identifier = normalize_ident(tables.ident_rules(), identifier.as_str());
     let excluded = scope.hidden_tables;
     if !is_star
         && (resolve_unqualified_column_except(tables.joined_tables(), &identifier, excluded)?
@@ -2322,7 +2339,9 @@ fn record_of_named_row(
         .iter()
         .any(|table| excluded.contains(&table.internal_id) && table.identifier == identifier);
     let mut star = Vec::new();
-    if !excluded_has_name && append_table_star(tables, &mut star, &identifier, false)? {
+    if !excluded_has_name
+        && append_table_star(tables.ident_rules(), tables, &mut star, &identifier, false)?
+    {
         let Some(table) = tables
             .joined_tables()
             .iter()
@@ -2583,7 +2602,7 @@ fn resolve_unqualified_outer_name<'s>(
     let outer_refs = table_references.outer_query_refs();
     let is_rowid_name = crate::translate::planner::ROWID_STRS
         .iter()
-        .any(|name| name.eq_ignore_ascii_case(column_name));
+        .any(|name| crate::schema::ident::same(table_references.ident_rules(), name, column_name));
     let deepest_table = outer_refs.iter().map(|r| r.scope_depth).max();
     let queries_named = scope.queries_named();
     let mut enclosing_clause = scope.parent;
@@ -2604,6 +2623,7 @@ fn resolve_unqualified_outer_name<'s>(
                 )
             });
         let found = unqualified_column_sources(
+            table_references.ident_rules(),
             &tables,
             column_name,
             |outer_ref| outer_ref.join_info.as_ref(),
@@ -2624,7 +2644,11 @@ fn resolve_unqualified_outer_name<'s>(
             return Ok(Some((column, None)));
         }
         if let Some(clause) = enclosing_clause {
-            if let Some(result_column) = find_result_column_by_alias(clause.aliases, column_name) {
+            if let Some(result_column) = find_result_column_by_alias(
+                table_references.ident_rules(),
+                clause.aliases,
+                column_name,
+            ) {
                 let value =
                     outer_result_column_value(table_references, result_column, column_name)?;
                 return Ok(Some((value, Some((clause, scope_depth + 1)))));
@@ -2696,6 +2720,7 @@ fn outer_result_column_value(
 
 /// The first result column whose alias is `name`.
 fn find_result_column_by_alias<'a>(
+    rules: &dyn crate::schema::ident::IdentRules,
     result_columns: &'a [ResultSetColumn],
     name: &str,
 ) -> Option<&'a ResultSetColumn> {
@@ -2703,7 +2728,7 @@ fn find_result_column_by_alias<'a>(
         result_column
             .alias
             .as_ref()
-            .is_some_and(|alias| alias.eq_ignore_ascii_case(name))
+            .is_some_and(|alias| crate::schema::ident::same(rules, alias, name))
     })
 }
 
@@ -2746,7 +2771,9 @@ pub(in crate::translate) fn lookup_unqualified_column(
         };
     };
     let candidates = join_columns.iter().enumerate().filter(|(_, join_column)| {
-        join_column.source.matches_column_name(column_name)
+        join_column
+            .source
+            .matches_column_name(table.ident_rules(), column_name)
             && if join_column.source.is_rowid() {
                 include_rowid
             } else {
@@ -2803,10 +2830,9 @@ fn resolve_qualified_name(
                 table_found = true;
                 if found.is_some() {
                     let duplicate_is_merged = matches!(column, QualifiedMatch::Column { .. })
-                        && joined_table
-                            .join_info
-                            .as_ref()
-                            .is_some_and(|join| join.merges_column(column_name));
+                        && joined_table.join_info.as_ref().is_some_and(|join| {
+                            join.merges_column(joined_table.table.ident_rules(), column_name)
+                        });
                     if !duplicate_is_merged {
                         return Ok(QualifiedNameMatch::Ambiguous);
                     }
@@ -2903,16 +2929,16 @@ fn qualifier_names_table(
     has_database_qualifier: bool,
 ) -> bool {
     if has_alias || !is_schema_table(table) {
-        return table_reference_name.eq_ignore_ascii_case(table_name);
+        return crate::schema::ident::same(table.ident_rules(), table_reference_name, table_name);
     }
     let main_names = [SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT];
     let temp_names = [TEMP_SCHEMA_TABLE_NAME, TEMP_SCHEMA_TABLE_NAME_ALT];
     let names_main_table = main_names
         .iter()
-        .any(|name| name.eq_ignore_ascii_case(table_name));
+        .any(|name| crate::schema::ident::same(table.ident_rules(), name, table_name));
     let names_temp_table = temp_names
         .iter()
-        .any(|name| name.eq_ignore_ascii_case(table_name));
+        .any(|name| crate::schema::ident::same(table.ident_rules(), name, table_name));
     if table_database_id == crate::TEMP_DB_ID {
         names_temp_table || (has_database_qualifier && names_main_table)
     } else {
@@ -2942,7 +2968,7 @@ fn outer_ref_merges_column(outer_ref: &OuterQueryReference, column_index: usize)
     outer_ref.table.columns()[column_index]
         .name
         .as_deref()
-        .is_some_and(|name| join_info.merges_column(name))
+        .is_some_and(|name| join_info.merges_column(outer_ref.table.ident_rules(), name))
 }
 
 /// Match a qualified name against one table reference.
@@ -2961,11 +2987,18 @@ fn match_qualified_name_in_table(
         let mut table_columns = join_columns
             .iter()
             .enumerate()
-            .filter(|(_, join_column)| join_column.source.matches_table(database_id, table_name))
+            .filter(|(_, join_column)| {
+                join_column
+                    .source
+                    .matches_table(table.ident_rules(), database_id, table_name)
+            })
             .peekable();
         let table_found = table_columns.peek().is_some();
-        let candidates = table_columns
-            .filter(|(_, join_column)| join_column.source.matches_column_name(column_name));
+        let candidates = table_columns.filter(|(_, join_column)| {
+            join_column
+                .source
+                .matches_column_name(table.ident_rules(), column_name)
+        });
         let Ok(column) = pick_parenthesized_join_column(candidates) else {
             return Ok(QualifiedTableMatch::Ambiguous);
         };
@@ -3115,7 +3148,8 @@ pub(super) fn resolve_struct_from_expr(
             filter_over: _filter_over,
             schema_expr: _schema_expr,
         } => {
-            let normalized = crate::util::normalize_ident(name.as_str());
+            let normalized =
+                crate::util::normalize_ident(resolver.schema().ident_rules(), name.as_str());
             match normalized.as_str() {
                 // union_extract(col, 'tag') → variant's type
                 "union_extract" if args.len() == 2 => {
@@ -3197,9 +3231,9 @@ pub(super) fn find_custom_type_column<'a>(
         }
         let cols = joined_table.table.columns();
         if let Some(col_idx) = cols.iter().position(|c| {
-            c.name
-                .as_ref()
-                .is_some_and(|n| n.eq_ignore_ascii_case(col_name))
+            c.name.as_ref().is_some_and(|n| {
+                crate::schema::ident::same(resolver.schema().ident_rules(), n, col_name)
+            })
         }) {
             let col = &cols[col_idx];
             let type_def = resolver.schema().get_type_def_unchecked(&col.ty_str);
@@ -3352,7 +3386,7 @@ pub(super) fn validate_custom_type_function_call(
     args: &[Box<ast::Expr>],
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    let normalized = crate::util::normalize_ident(name);
+    let normalized = crate::util::normalize_ident(resolver.schema().ident_rules(), name);
     match normalized.as_str() {
         // Arrays
         "array" | "array_element" | "array_set_element" | "array_length" | "cardinality"
