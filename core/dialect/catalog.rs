@@ -354,6 +354,9 @@ pub struct CreateIndex<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct DropIndex<'a> {
     pub namespace: NamespaceId,
+    /// The name of the index in `namespace`. The name of an automatic index
+    /// (`sqlite_autoindex_<table>_<n>`) has the mangled name of its table in
+    /// it, and is the name of its row in `sqlite_schema`.
     pub name: &'a str,
 }
 
