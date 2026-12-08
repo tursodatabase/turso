@@ -119,10 +119,7 @@ pub(crate) async fn run_stmt_ignore_rows<Ctx>(
     Ok(())
 }
 
-pub(crate) async fn exec_stmt<Ctx>(
-    coro: &Coro<Ctx>,
-    stmt: &mut turso_core::Statement,
-) -> Result<()> {
+async fn exec_stmt<Ctx>(coro: &Coro<Ctx>, stmt: &mut turso_core::Statement) -> Result<()> {
     if run_stmt_once(coro, stmt).await?.is_some() {
         panic!("statement should not return any rows");
     }
@@ -591,17 +588,17 @@ impl std::fmt::Debug for DatabaseReplaySessionOpts {
     }
 }
 
-pub(crate) struct CachedStmt {
+struct CachedStmt {
     stmt: turso_core::Statement,
     info: ReplayInfo,
 }
 
 pub struct DatabaseReplaySession {
     pub(crate) conn: Arc<turso_core::Connection>,
-    pub(crate) cached_delete_stmt: HashMap<(String, bool), CachedStmt>,
-    pub(crate) cached_insert_stmt: HashMap<(String, usize), CachedStmt>,
-    pub(crate) cached_update_stmt: HashMap<(String, Vec<bool>), CachedStmt>,
-    pub(crate) in_txn: bool,
+    cached_delete_stmt: HashMap<(String, bool), CachedStmt>,
+    cached_insert_stmt: HashMap<(String, usize), CachedStmt>,
+    cached_update_stmt: HashMap<(String, Vec<bool>), CachedStmt>,
+    in_txn: bool,
     pub(crate) generator: DatabaseReplayGenerator,
 }
 
