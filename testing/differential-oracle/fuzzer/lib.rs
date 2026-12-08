@@ -7,6 +7,7 @@ pub mod generate;
 pub mod ivm;
 pub mod memory;
 pub mod oracle;
+pub mod pg;
 pub mod printf_gen;
 pub mod runner;
 pub mod schema;

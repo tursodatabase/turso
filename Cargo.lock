@@ -1810,6 +1810,8 @@ dependencies = [
  "tracing-subscriber",
  "turso_core",
  "turso_parser",
+ "turso_pg",
+ "turso_pg_client",
  "turso_sqlite",
 ]
 
