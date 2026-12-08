@@ -3054,26 +3054,14 @@ fn find_table_access_plan(
         )
     });
     let subquery_calls = count_subquery_calls_for_plan(
+        &planning_context,
         &best_plan,
         &access_methods_arena,
         &constraints_per_table,
-        table_references.joined_tables(),
-        where_clause,
-        subqueries,
         initial_input_cardinality,
-        params,
     )?;
-    let unmatched_right_rows_plans = plan_unmatched_right_rows(
-        resolver,
-        table_references,
-        where_clause,
-        subqueries,
-        &base_table_rows,
-        &best_plan,
-        available_indexes,
-        schema,
-        params,
-    )?;
+    let unmatched_right_rows_plans =
+        plan_unmatched_right_rows(&planning_context, &base_table_rows, &best_plan)?;
 
     Ok(Some(TableAccessPlan {
         access_methods: access_methods_arena,
@@ -3092,18 +3080,21 @@ fn find_table_access_plan(
 /// SQLite plans this read as a new query over one table. The read uses only
 /// WHERE terms whose source tables are available. It does not use ON terms
 /// because those terms decide which right rows match.
-#[expect(clippy::too_many_arguments)]
 fn plan_unmatched_right_rows(
-    resolver: &Resolver,
-    table_references: &TableReferences,
-    where_clause: &[WhereTerm],
-    subqueries: &[NonFromClauseSubquery],
+    planning_context: &JoinPlanningContext,
     base_table_rows: &[RowCountEstimate],
     best_plan: &JoinN,
-    available_indexes: &AvailableIndexes,
-    schema: &Schema,
-    params: &cost_params::CostModelParams,
 ) -> Result<Vec<Option<UnmatchedRightRowsPlan>>> {
+    let JoinPlanningContext {
+        resolver,
+        schema,
+        available_indexes,
+        table_references,
+        subqueries,
+        where_clause,
+        params,
+        ..
+    } = *planning_context;
     let table_numbers = best_plan.table_numbers().collect::<Vec<_>>();
     let mut plans = vec![None; table_references.joined_tables().len()];
 
@@ -3231,14 +3222,9 @@ fn plan_unmatched_right_rows(
                 cost_limit: None,
                 // In SQLite, `WHERE_RIGHT_JOIN` mode disables automatic indexes.
                 allow_automatic_index: false,
-                resolver,
-                schema,
-                analyze_stats: &schema.analyze_stats,
-                available_indexes,
                 table_references: &tables_for_unmatched_rows,
-                subqueries,
                 where_clause: &where_clause_for_unmatched_rows,
-                params,
+                ..*planning_context
             },
             rhs_table: unmatched_table,
             rhs_constraints: &constraints_for_unmatched_rows,

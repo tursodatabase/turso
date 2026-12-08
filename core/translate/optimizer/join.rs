@@ -75,37 +75,38 @@ const MAX_MATERIALIZED_BUILD_ROWS: f64 = 200_000.0;
 ///
 /// Some callers skip a term because they need the count before that term runs.
 fn constraint_output_multipliers(
+    planning_context: &JoinPlanningContext,
     rhs_constraints: &TableConstraints,
     lhs_mask: &TableMask,
     rhs_self_mask: TableMask,
     consumed_where_terms: &BitSet<usize>,
     skipped_where_terms: &BitSet<usize>,
-    where_clause: &[WhereTerm],
-    params: &CostModelParams,
 ) -> f64 {
     constraint_output_multipliers_for(
+        planning_context,
         rhs_constraints,
         lhs_mask,
         rhs_self_mask,
         consumed_where_terms,
         skipped_where_terms,
-        where_clause,
-        params,
         |_| true,
     )
 }
 
-#[expect(clippy::too_many_arguments)]
 fn constraint_output_multipliers_for(
+    planning_context: &JoinPlanningContext,
     rhs_constraints: &TableConstraints,
     lhs_mask: &TableMask,
     rhs_self_mask: TableMask,
     consumed_where_terms: &BitSet<usize>,
     skipped_where_terms: &BitSet<usize>,
-    where_clause: &[WhereTerm],
-    params: &CostModelParams,
     include: impl Fn(&super::constraints::Constraint) -> bool,
 ) -> f64 {
+    let JoinPlanningContext {
+        where_clause,
+        params,
+        ..
+    } = *planning_context;
     let mut multiplier = 1.0;
     let mut bounds: SmallVec<[(Option<usize>, bool, bool); 4]> = SmallVec::new();
 
@@ -157,17 +158,16 @@ fn constraint_output_multipliers_for(
 }
 
 /// Return the row count after one table and its ready filters.
-#[expect(clippy::too_many_arguments)]
 fn rows_after_join(
+    planning_context: &JoinPlanningContext,
     input_cardinality: f64,
     method: &AccessMethod,
     rhs_constraints: &TableConstraints,
     lhs_mask: &TableMask,
     rhs_mask: TableMask,
     rhs_table: &JoinedTable,
-    where_clause: &[WhereTerm],
-    params: &CostModelParams,
 ) -> f64 {
+    let where_clause = planning_context.where_clause;
     if rhs_table
         .join_info
         .as_ref()
@@ -181,13 +181,12 @@ fn rows_after_join(
         .is_some_and(|join_info| join_info.is_outer());
     if !is_outer_join {
         let remaining_filter_selectivity = constraint_output_multipliers(
+            planning_context,
             rhs_constraints,
             lhs_mask,
             rhs_mask,
             &method.consumed_where_terms,
             &Default::default(),
-            where_clause,
-            params,
         );
         return input_cardinality
             * method.estimated_rows_per_outer_row
@@ -201,13 +200,12 @@ fn rows_after_join(
             == Some(JoinOrigin::Outer(rhs_table.internal_id))
     };
     let on_selectivity = constraint_output_multipliers_for(
+        planning_context,
         rhs_constraints,
         lhs_mask,
         rhs_mask.clone(),
         &method.consumed_where_terms,
         &Default::default(),
-        where_clause,
-        params,
         is_on_term,
     );
     let matching_rows_per_input = method.estimated_rows_per_outer_row * on_selectivity;
@@ -239,13 +237,12 @@ fn rows_after_join(
             && selects_unmatched_rows(constraint)
     });
     let where_selectivity = constraint_output_multipliers_for(
+        planning_context,
         rhs_constraints,
         lhs_mask,
         rhs_mask,
         &method.consumed_where_terms,
         &Default::default(),
-        where_clause,
-        params,
         |constraint| !is_on_term(constraint) && !selects_unmatched_rows(constraint),
     );
     let rows_per_input = if selects_only_unmatched_rows {
@@ -257,19 +254,21 @@ fn rows_after_join(
 }
 
 /// Count calls to each subquery when all of its outer tables have been read.
-#[expect(clippy::too_many_arguments)]
 fn count_subquery_calls_after_join(
-    subqueries: &[NonFromClauseSubquery],
-    joined_tables: &[JoinedTable],
+    planning_context: &JoinPlanningContext,
     prior_tables: &TableMask,
     new_table_number: usize,
     outer_rows: f64,
     method: &AccessMethod,
     new_table_constraints: &TableConstraints,
     new_table_mask: TableMask,
-    where_clause: &[WhereTerm],
-    params: &CostModelParams,
 ) -> Result<SmallVec<[(TableInternalId, f64); 2]>> {
+    let JoinPlanningContext {
+        table_references,
+        subqueries,
+        where_clause,
+        ..
+    } = *planning_context;
     let mut current_tables = prior_tables.clone();
     current_tables.set(new_table_number)?;
 
@@ -285,7 +284,8 @@ fn count_subquery_calls_after_join(
         };
         let mut required_tables = TableMask::default();
         for table_id in inner_plan.used_outer_query_ref_ids() {
-            let Some(table_number) = joined_tables
+            let Some(table_number) = table_references
+                .joined_tables()
                 .iter()
                 .position(|table| table.internal_id == table_id)
             else {
@@ -311,13 +311,12 @@ fn count_subquery_calls_after_join(
             Default::default()
         };
         let multiplier = constraint_output_multipliers(
+            planning_context,
             new_table_constraints,
             prior_tables,
             new_table_mask.clone(),
             &method.consumed_where_terms,
             &skipped_where_terms,
-            where_clause,
-            params,
         );
         let rows = rows_before_filters * multiplier;
         subquery_calls.push((subquery.internal_id, rows.max(1.0)));
@@ -334,17 +333,20 @@ pub(super) struct CorrelatedSubqueryEstimate {
 }
 
 /// Count subquery calls for the chosen join plan.
-#[expect(clippy::too_many_arguments)]
 pub(super) fn count_subquery_calls_for_plan(
+    planning_context: &JoinPlanningContext,
     plan: &JoinN,
     access_methods: &[AccessMethod],
     constraints: &[TableConstraints],
-    joined_tables: &[JoinedTable],
-    where_clause: &[WhereTerm],
-    subqueries: &[NonFromClauseSubquery],
     initial_input_cardinality: f64,
-    params: &CostModelParams,
 ) -> Result<SmallVec<[CorrelatedSubqueryEstimate; 2]>> {
+    let JoinPlanningContext {
+        table_references,
+        subqueries,
+        where_clause,
+        ..
+    } = *planning_context;
+    let joined_tables = table_references.joined_tables();
     if !subqueries.iter().any(|subquery| subquery.correlated) {
         return Ok(SmallVec::new());
     }
@@ -358,16 +360,13 @@ pub(super) fn count_subquery_calls_for_plan(
         let mut table_mask = TableMask::default();
         table_mask.set(*table_number)?;
         let calls = count_subquery_calls_after_join(
-            subqueries,
-            joined_tables,
+            planning_context,
             &prior_tables,
             *table_number,
             input_cardinality,
             method,
             &constraints[*table_number],
             table_mask.clone(),
-            where_clause,
-            params,
         )?;
         for (subquery_id, calls) in calls {
             let mut estimate = CorrelatedSubqueryEstimate {
@@ -423,14 +422,13 @@ pub(super) fn count_subquery_calls_for_plan(
             estimates.push(estimate);
         }
         input_cardinality = rows_after_join(
+            planning_context,
             input_cardinality,
             method,
             &constraints[*table_number],
             &prior_tables,
             table_mask,
             &joined_tables[*table_number],
-            where_clause,
-            params,
         );
         prior_tables.set(*table_number)?;
     }
@@ -1196,14 +1194,13 @@ fn join_lhs_and_rhs(
     // access path did not already consume.
     //
     let output_cardinality = rows_after_join(
+        planning_context,
         input_cardinality,
         &best_access_method,
         rhs_constraints,
         lhs_mask,
         rhs_self_mask,
         &joined_tables[rhs_table_number],
-        where_clause,
-        params,
     );
 
     access_methods_arena.push(best_access_method);
