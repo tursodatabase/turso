@@ -56,8 +56,6 @@ pub(crate) const PG_DATABASE_OWNER_OID: i64 = 6171;
 pub(crate) const PG_DATABASE_OWNER_NAME: &str = "pg_database_owner";
 /// pg_depend uses column zero for a whole object; table columns are numbered from one.
 const WHOLE_OBJECT_COLUMN_NUMBER: i64 = 0;
-/// Catalog BOOLEAN values are stored as integers; one means true.
-const CATALOG_BOOLEAN_TRUE: i64 = 1;
 
 /// The name prefix of a table's automatic indexes.
 const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";
@@ -4401,7 +4399,6 @@ struct ConstraintRow<'a> {
 struct IndexRow {
     oid: i64,
     table_oid: i64,
-    is_unique: bool,
     column_numbers: Option<String>,
 }
 
@@ -4499,26 +4496,20 @@ impl SnapshotRows for PgDependTable {
                 ));
             }
             if constraint.referenced_table_oid != PG_INVALID_OID {
-                let referenced_columns =
-                    catalog_column_numbers(constraint.referenced_column_numbers);
                 // Foreign keys have normal dependencies on their referenced columns.
-                for &column_number in &referenced_columns {
+                for column_number in catalog_column_numbers(constraint.referenced_column_numbers) {
                     rows.push(dependency_row(
                         ObjectAddress::whole::<PgConstraintTable>(constraint.oid),
                         ObjectAddress::column(constraint.referenced_table_oid, column_number),
                         DependencyKind::Normal,
                     ));
                 }
-                // Also report a normal dependency on a matching unique index for the referenced key.
-                if let Some(index) = indexes.clone().find(|index| {
-                    index.table_oid == constraint.referenced_table_oid
-                        && index.is_unique
-                        && catalog_column_numbers(index.column_numbers.as_deref())
-                            == referenced_columns
-                }) {
+                // A foreign key has a normal dependency on the index of its
+                // referenced key, which pg_constraint gives in conindid.
+                if constraint.index_oid != PG_INVALID_OID {
                     rows.push(dependency_row(
                         ObjectAddress::whole::<PgConstraintTable>(constraint.oid),
-                        ObjectAddress::whole::<PgClassTable>(index.oid),
+                        ObjectAddress::whole::<PgClassTable>(constraint.index_oid),
                         DependencyKind::Normal,
                     ));
                 }
@@ -4889,7 +4880,6 @@ impl IndexRow {
     // Zero-based positions in PgIndexTable's SQL column order.
     const OID_COLUMN: usize = 0;
     const TABLE_OID_COLUMN: usize = 1;
-    const IS_UNIQUE_COLUMN: usize = 4;
     const COLUMN_NUMBERS_COLUMN: usize = 15;
 
     fn from_row(row: &[Value]) -> Self {
@@ -4900,10 +4890,6 @@ impl IndexRow {
             table_oid: row[Self::TABLE_OID_COLUMN]
                 .as_int()
                 .expect("catalog OIDs are integers"),
-            is_unique: row[Self::IS_UNIQUE_COLUMN]
-                .as_int()
-                .expect("catalog index uniqueness is an integer")
-                == CATALOG_BOOLEAN_TRUE,
             column_numbers: catalog_vector_text(&row[Self::COLUMN_NUMBERS_COLUMN]),
         }
     }
