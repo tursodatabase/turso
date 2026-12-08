@@ -5,7 +5,7 @@ use std::{
     ops::Deref,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex, Once, RwLock, Weak,
+        Arc, Mutex, Once, PoisonError, RwLock, Weak,
     },
     task::Waker,
     time::Duration,
@@ -1435,12 +1435,13 @@ impl TursoConnection {
         // Statement → Program → Arc<Connection> → Arc<Database>.
         // Without this, un-finalized statements keep the Database alive in
         // DATABASE_MANAGER, causing stale databases after file renames.
-        let mut stmts = self.stmts.lock().unwrap();
+        // A query that panicked leaves these locks poisoned; the connection still closes.
+        let mut stmts = self.stmts.lock().unwrap_or_else(PoisonError::into_inner);
         for (_id, weak) in stmts.drain() {
             if let Some(handle) = weak.upgrade() {
                 // Setting to None drops the turso_core::Statement,
                 // releasing Arc<Connection> → Arc<Database>.
-                *handle.lock().unwrap() = None;
+                *handle.lock().unwrap_or_else(PoisonError::into_inner) = None;
             }
         }
         self.connection.close()?;
@@ -1563,8 +1564,17 @@ pub struct TursoStatement {
 
 impl Drop for TursoStatement {
     fn drop(&mut self) {
-        self.stmts.lock().unwrap().remove(&self.stmt_id);
-        let statement = self.handle.lock().unwrap().take();
+        // A query that panicked leaves these locks poisoned. A panic in a destructor aborts
+        // the process, so the statement is dropped from the poisoned locks too.
+        self.stmts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.stmt_id);
+        let statement = self
+            .handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         if let Some(statement) = statement {
             self.concurrent_guard.drop_statement(statement);
         }
@@ -1874,7 +1884,7 @@ mod tests {
     use std::{
         ffi::{c_char, c_void},
         mem::MaybeUninit,
-        sync::Arc,
+        sync::{Arc, PoisonError},
     };
     use turso_core::{
         LimboError, PageCodec, PageCodecContext, PageCodecHeaderInfo, PageCodecId, Value,
@@ -3212,5 +3222,83 @@ mod tests {
             assert!(matches!(result, Err(TursoError::Busy(_))), "{end}");
         }
         assert_eq!(count_rows(&other), Value::from_i64(2));
+    }
+
+    #[test]
+    pub fn test_statement_drop_while_a_query_panic_unwinds() {
+        let db = TursoDatabase::new(config_with_features(None));
+        assert!(!db.open().unwrap().is_io());
+        let conn = db.connect().unwrap();
+        let mut stmt = conn.prepare_single("SELECT 1").unwrap();
+        assert_eq!(stmt.step(None).unwrap(), TursoStatusCode::Row);
+        let stmt_id = stmt.stmt_id;
+        let stmts = stmt.stmts.clone();
+
+        // The panic poisons the handle, and then drops the statement while it unwinds. A
+        // second panic in the destructor would abort the test binary.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _handle = stmt.handle.lock().unwrap();
+            panic!("a query panics");
+        }));
+        assert!(result.is_err());
+        assert!(!stmts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&stmt_id));
+    }
+
+    #[test]
+    pub fn test_connection_close_after_a_panic_poisoned_a_statement() {
+        let db = TursoDatabase::new(config_with_features(None));
+        assert!(!db.open().unwrap().is_io());
+        let conn = db.connect().unwrap();
+        let stmt = conn.prepare_single("SELECT 1").unwrap();
+        let handle = stmt.handle.clone();
+        let _ = std::thread::spawn(move || {
+            let _handle = handle.lock().unwrap();
+            panic!("a query panics");
+        })
+        .join();
+        assert!(stmt.handle.is_poisoned());
+
+        conn.close().unwrap();
+        assert!(stmt
+            .handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none());
+    }
+
+    #[test]
+    pub fn test_statement_drop_after_a_panic_poisoned_its_locks() {
+        let db = TursoDatabase::new(config_with_features(None));
+        assert!(!db.open().unwrap().is_io());
+        let conn = db.connect().unwrap();
+        let stmt = conn.prepare_single("SELECT 1").unwrap();
+        let stmt_id = stmt.stmt_id;
+
+        // A panic while the statement's locks are held poisons them, as a query that
+        // panics does.
+        let handle = stmt.handle.clone();
+        let stmts = stmt.stmts.clone();
+        let guard = stmt.concurrent_guard.clone();
+        let _ = std::thread::spawn(move || {
+            let _handle = handle.lock().unwrap();
+            let _stmts = stmts.lock().unwrap();
+            let _deferred = guard.deferred_drops.lock().unwrap();
+            panic!("poison the statement's locks");
+        })
+        .join();
+        assert!(stmt.handle.is_poisoned());
+        assert!(stmt.stmts.is_poisoned());
+        assert!(stmt.concurrent_guard.deferred_drops.is_poisoned());
+
+        // A panic in a destructor aborts the process, so the drop must not panic.
+        let stmts = stmt.stmts.clone();
+        drop(stmt);
+        assert!(!stmts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&stmt_id));
     }
 }
