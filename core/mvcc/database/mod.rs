@@ -2135,6 +2135,20 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             .map(|entry| entry.value())
     }
 
+    /// Returns true if the transaction changed the schema: a DDL statement set
+    /// the flag, or the schema cookie of the transaction differs from the
+    /// published header. Call it before the header of the transaction is
+    /// published.
+    fn schema_did_change(&self, tx: &Transaction<A>) -> bool {
+        self.did_commit_schema_change
+            || self
+                .header
+                .read()
+                .as_ref()
+                .map(|header| header.schema_cookie.get())
+                != Some(tx.header.read().schema_cookie.get())
+    }
+
     fn release_group_claim(&mut self) {
         if let Some(mut batch) = self.group_batch.take() {
             if let Some(advanced) = batch.advanced_through {
@@ -2199,10 +2213,18 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 }
             }
             if !matches!(self.state, CommitState::Checkpoint { .. }) {
+                // Read the schema cookie before `cleanup_dropped_commit`
+                // publishes this transaction's header.
+                let schema_did_change = self
+                    .tx_entry
+                    .as_ref()
+                    .filter(|entry| !entry.is_removed())
+                    .is_some_and(|entry| self.schema_did_change(entry.value()));
                 self.mvcc_store.cleanup_dropped_commit(
                     self.tx_id,
                     self.connection.as_ref(),
                     self.db_id,
+                    schema_did_change,
                 );
             }
         }
@@ -3927,21 +3949,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                         .mark_durable(self.commit_coordinator.written_through());
                 }
                 let tx_header = *tx_unlocked.header.read();
-                let schema_did_change = self.did_commit_schema_change
-                    || self
-                        .header
-                        .read()
-                        .as_ref()
-                        .map(|header| header.schema_cookie.get())
-                        != Some(tx_header.schema_cookie.get());
-                self.did_commit_schema_change = schema_did_change;
-                if schema_did_change {
-                    if self.db_id == crate::MAIN_DB_ID {
-                        let schema = self.connection.schema.read().clone();
-                        self.connection.db.update_schema_if_newer(schema);
-                    } else {
-                        self.connection.publish_database_schema(self.db_id);
-                    }
+                self.did_commit_schema_change = self.schema_did_change(tx_unlocked);
+                if self.did_commit_schema_change {
+                    publish_committed_schema(&self.connection, self.db_id);
                 }
                 // Guard the global_header write against out-of-order
                 // completion. An exclusive tx can bypass `pager_commit_lock`
@@ -7516,7 +7526,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             )
     }
 
-    fn cleanup_dropped_commit(&self, tx_id: TxID, connection: &Connection, db_id: usize) {
+    fn cleanup_dropped_commit(
+        &self,
+        tx_id: TxID,
+        connection: &Connection,
+        db_id: usize,
+        schema_did_change: bool,
+    ) {
         let tx_state = self.txs.get(&tx_id).map(|tx| {
             let tx = tx.value();
             match tx.state.load() {
@@ -7545,10 +7561,23 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 // visibility/conflict checks would find versions pointing at a
                 // removed TxID (https://github.com/tursodatabase/turso/issues/7477).
                 self.rewrite_live_versions_for_committed_tx(tx_id, end_ts);
+                // Do what EndCommitLogicalLog and FinalizeCommit do for a
+                // schema change, in the same order: publish the schema before
+                // the header, and move the schema-change watermark before the
+                // exclusive slot is released. Otherwise other connections see
+                // the new schema cookie but not the new schema, and each of
+                // their writes fails with SchemaUpdated.
+                if schema_did_change {
+                    publish_committed_schema(connection, db_id);
+                }
                 if let Some(tx) = self.txs.get(&tx_id) {
                     self.notify_committed_dependents(tx.value());
                     self.unlock_commit_lock_if_held(tx.value());
                     self.publish_committed_tx(tx.value(), end_ts);
+                }
+                if schema_did_change {
+                    self.last_committed_schema_change_ts
+                        .fetch_max(end_ts, Ordering::AcqRel);
                 }
                 if self.is_exclusive_tx(&tx_id) {
                     self.release_exclusive_tx(&tx_id);
@@ -10917,6 +10946,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         } else {
             false
         }
+    }
+}
+
+/// Makes the schema of the connection, which holds the changes of a committed
+/// transaction, the shared schema of database `db_id`.
+fn publish_committed_schema(connection: &Connection, db_id: usize) {
+    if db_id == crate::MAIN_DB_ID {
+        let schema = connection.schema.read().clone();
+        connection.db.update_schema_if_newer(schema);
+    } else {
+        connection.publish_database_schema(db_id);
     }
 }
 

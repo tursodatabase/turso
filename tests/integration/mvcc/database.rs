@@ -14059,6 +14059,49 @@ fn edge_walk_sees_own_write_made_at_yield() {
     assert_eq!(ids, (1..=20).rev().collect::<Vec<_>>());
 }
 
+/// A COMMIT that is dropped after its log record is written is committed by
+/// `cleanup_dropped_commit`. If the transaction changed the schema, all
+/// connections must see the new schema, and writes must not fail with
+/// `SchemaUpdated` until a restart.
+#[test]
+fn dropped_ddl_commit_after_log_write_publishes_schema() {
+    use CommitYieldPoint::*;
+    let mut failures = Vec::new();
+    for point in [
+        LogRecordMarkedWritten,
+        BeforeGlobalHeaderUpdate,
+        BeforeFinishCommittedTx,
+    ] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let conn = db.connect();
+        conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+            .unwrap();
+        let other = db.connect();
+        conn.execute("BEGIN").unwrap();
+        conn.execute("CREATE TABLE u (y)").unwrap();
+        let injector = FixedYieldInjector::new([point.point()]);
+        conn.set_yield_injector(Some(injector.clone()));
+        let mut commit = conn.prepare("COMMIT").unwrap();
+        while !injector.is_empty() {
+            assert!(
+                matches!(commit.step().unwrap(), StepResult::Yield | StepResult::IO),
+                "COMMIT finished without reaching {point:?}"
+            );
+        }
+        conn.set_yield_injector(None);
+        drop(commit);
+        let fresh = db.connect();
+        for (name, c) in [("fresh", &fresh), ("other", &other), ("own", &conn)] {
+            for sql in ["INSERT INTO u VALUES (1)", "INSERT INTO t VALUES (NULL)"] {
+                if let Err(e) = c.execute(sql) {
+                    failures.push(format!("{point:?}: {name}: {sql}: {e:?}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// Regression for #8447: `SAVEPOINT s; INSERT ...; COMMIT` where the COMMIT
 /// yields, then `ROLLBACK TO s` on the same connection. The rollback succeeded
 /// and undid the rows in memory after the commit had built its log record, so
