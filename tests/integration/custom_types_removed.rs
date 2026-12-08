@@ -58,6 +58,16 @@ impl Dialect for CustomTypesDialect {
         turso_core::dialect::DropColumnInConstraint::Refuse
     }
 
+    fn column_dependents(
+        &self,
+        _schema: &turso_core::schema::Schema,
+        _namespace: turso_core::namespace::NamespaceId,
+        _table: &turso_core::schema::BTreeTable,
+        _column_index: usize,
+    ) -> turso_core::Result<Vec<turso_core::ColumnDependent>> {
+        Ok(Vec::new())
+    }
+
     fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
         SqliteDialect.parse_internal(sql)
     }

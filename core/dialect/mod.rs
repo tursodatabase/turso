@@ -28,12 +28,12 @@ pub use crate::functions::builtin::{
 pub use crate::translate::schema::SqliteCatalog;
 pub use catalog::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
-    CatalogCmd, CmdContext, CmdOrigin, CreateIndex, CreateMaterializedView, CreateSchema,
-    CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable,
-    Dependent, DependentObject, DropColumn, DropIndex, DropSchema, DropSequence, DropTable,
-    DropTrigger, DropType, DropView, EnumLabelChange, NewOwner, OwnerColumn, RelationName,
-    RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, TableText,
-    TempTriggerOfRenamedTable,
+    CatalogCmd, CmdContext, CmdOrigin, ColumnDependent, CreateIndex, CreateMaterializedView,
+    CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView,
+    CreateVirtualTable, Dependent, DependentObject, DropColumn, DropIndex, DropSchema,
+    DropSequence, DropTable, DropTrigger, DropType, DropView, EnumLabelChange, NewOwner,
+    OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView,
+    TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::DialectChecks;
 
@@ -422,6 +422,23 @@ pub trait Dialect: Send + Sync + 'static {
         let _ = (connection, schema, namespace);
         name.to_string()
     }
+
+    /// The objects that depend on the column at `column_index` of `table`,
+    /// a table of `namespace`, and that ALTER TABLE DROP COLUMN without
+    /// CASCADE refuses to leave without it. The constraints and indexes of
+    /// the table itself are not among them: [Self::drop_column_in_constraint]
+    /// decides those. Views are not among them either: the DropColumn
+    /// instruction finds them when it runs.
+    ///
+    /// SQLite records no dependencies. A generated column that uses the
+    /// column makes the drop fail when SQLite parses the changed table.
+    fn column_dependents(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &crate::schema::BTreeTable,
+        column_index: usize,
+    ) -> Result<Vec<ColumnDependent>>;
 
     /// The objects that depend on the table or view `name` of `namespace`,
     /// directly or through other objects, which DROP without CASCADE refuses

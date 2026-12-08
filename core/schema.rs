@@ -7222,6 +7222,20 @@ impl BTreeTable {
         Ok(affected)
     }
 
+    /// The positions of the generated columns that use the column at
+    /// `column_index`, directly or through other generated columns, in the
+    /// order of the columns of the table.
+    pub fn generated_columns_using(&self, column_index: usize) -> Result<Vec<usize>> {
+        let affected = self.columns_affected_by_update([column_index])?;
+        let mut using = Vec::new();
+        for index in &affected {
+            if index != column_index && self.columns[index].is_generated() {
+                using.try_push(index)?;
+            }
+        }
+        Ok(using)
+    }
+
     pub(crate) fn dependencies_of_columns(
         &self,
         targets: impl IntoIterator<Item = usize>,
@@ -9972,6 +9986,16 @@ mod tests {
 
         fn drop_column_in_constraint(&self) -> crate::dialect::DropColumnInConstraint {
             crate::dialect::DropColumnInConstraint::Refuse
+        }
+
+        fn column_dependents(
+            &self,
+            _schema: &crate::schema::Schema,
+            _namespace: crate::namespace::NamespaceId,
+            _table: &crate::schema::BTreeTable,
+            _column_index: usize,
+        ) -> crate::Result<Vec<crate::ColumnDependent>> {
+            Ok(Vec::new())
         }
     }
 

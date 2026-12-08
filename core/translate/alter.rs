@@ -654,6 +654,23 @@ pub fn translate_alter_table(
                 LimboError::ParseError(format!("no such column: \"{column_name}\""))
             })?;
 
+            let column_dependents = resolver.catalog.dialect.column_dependents(
+                resolver.schema(),
+                namespace.id,
+                &btree,
+                dropped_index,
+            )?;
+            if !column_dependents.is_empty() {
+                return Err(refuse_drop_of_used_column(
+                    connection,
+                    resolver,
+                    namespace,
+                    &btree,
+                    dropped_index,
+                    &column_dependents,
+                ));
+            }
+
             // Column cannot be dropped if:
             // The column is a PRIMARY KEY or part of one.
             // The column has a UNIQUE constraint.
@@ -817,16 +834,10 @@ pub fn translate_alter_table(
                 !of_dropped_column && !dropped_with_column
             });
 
-            // Check if any generated column depends on the dropped column
-            {
-                let affected = btree.columns_affected_by_update([dropped_index])?;
-                for idx in &affected {
-                    if idx != dropped_index && btree.columns()[idx].is_generated() {
-                        return Err(LimboError::ParseError(format!(
-                            "error in table {table_name} after drop column: no such column: {column_name}"
-                        )));
-                    }
-                }
+            if !btree.generated_columns_using(dropped_index)?.is_empty() {
+                return Err(LimboError::ParseError(format!(
+                    "error in table {table_name} after drop column: no such column: {column_name}"
+                )));
             }
 
             // References in VIEWs are checked in the VDBE layer op_drop_column instruction.
@@ -1971,6 +1982,50 @@ pub fn translate_alter_table(
     };
 
     Ok(())
+}
+
+/// The error of ALTER TABLE DROP COLUMN of the column at `dropped_index` of
+/// `table` when `dependents` use the column, as PostgreSQL describes it.
+fn refuse_drop_of_used_column(
+    connection: &Arc<crate::Connection>,
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    table: &BTreeTable,
+    dropped_index: usize,
+    dependents: &[crate::dialect::ColumnDependent],
+) -> LimboError {
+    let dialect = connection.dialect();
+    resolver.with_schema(namespace.database_id, |schema| {
+        let table_name = |table_namespace: NamespaceId, name: &str| {
+            dialect.relation_name_in_messages(connection, schema, table_namespace, name)
+        };
+        let column = table.columns()[dropped_index]
+            .name
+            .as_deref()
+            .expect("a dropped column has a name");
+        let dropped = format!(
+            "column {column} of table {}",
+            table_name(namespace.id, &table.name.key())
+        );
+        let described = dependents
+            .iter()
+            .map(|dependent| match dependent {
+                crate::dialect::ColumnDependent::GeneratedColumn { column: generated } => format!(
+                    "column {generated} of table {} depends on {dropped}",
+                    table_name(namespace.id, &table.name.key())
+                ),
+                crate::dialect::ColumnDependent::ForeignKey {
+                    namespace,
+                    table,
+                    name,
+                } => format!(
+                    "constraint {name} on table {} depends on {dropped}",
+                    table_name(*namespace, table)
+                ),
+            })
+            .collect();
+        LimboError::dependent_objects(dropped, described)
+    })
 }
 
 /// Translates `ALTER TABLE ... ADD CONSTRAINT` of a UNIQUE, FOREIGN KEY or

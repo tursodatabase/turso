@@ -308,6 +308,23 @@ pub enum DependentObject {
     },
 }
 
+/// An object that depends on a column of a table, which ALTER TABLE DROP
+/// COLUMN without CASCADE refuses to leave without it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColumnDependent {
+    /// A generated column of the same table whose expression uses the
+    /// column, directly or through another generated column.
+    GeneratedColumn { column: String },
+    /// A foreign key whose parent columns include the column. `table` is
+    /// the child table, and `name` is the name of the constraint in error
+    /// messages.
+    ForeignKey {
+        namespace: NamespaceId,
+        table: String,
+        name: String,
+    },
+}
+
 /// An index of a PRIMARY KEY or UNIQUE constraint, with the register that
 /// holds its root page.
 #[derive(Debug, Clone)]

@@ -75,6 +75,17 @@ impl Dialect for SqliteDialect {
     fn drop_column_in_constraint(&self) -> turso_core::dialect::DropColumnInConstraint {
         turso_core::dialect::DropColumnInConstraint::Refuse
     }
+
+    /// SQLite records no dependencies.
+    fn column_dependents(
+        &self,
+        _schema: &turso_core::schema::Schema,
+        _namespace: turso_core::namespace::NamespaceId,
+        _table: &turso_core::schema::BTreeTable,
+        _column_index: usize,
+    ) -> turso_core::Result<Vec<turso_core::ColumnDependent>> {
+        Ok(Vec::new())
+    }
 }
 
 /// SQLite accepts each of these statements.
