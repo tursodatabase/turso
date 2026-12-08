@@ -313,13 +313,15 @@ pub fn quote_identifier(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
-/// The name of a sequence, `name` or `schema.name`, written so that
-/// `regclass` reads it back: each part is quoted where it needs quotes.
-pub fn sequence_name_text(sequence: &str) -> String {
-    match sequence.split_once('.') {
-        Some((schema, name)) => format!("{}.{}", quote_identifier(schema), quote_identifier(name)),
-        None => quote_identifier(sequence),
-    }
+/// The name of a sequence, as its `parts` (`[name]` or `[schema, name]`),
+/// written so that `regclass` reads it back: each part is quoted where it
+/// needs quotes. A dot inside a part stays inside it.
+pub fn sequence_name_text(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .map(|part| quote_identifier(part))
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 /// `sql` with `schema` in front of the name that starts at byte
@@ -339,7 +341,7 @@ pub fn name_create_index(sql: &str, location: usize, name: &str) -> String {
 }
 
 /// `sql`, a CREATE TABLE statement, with its serial or identity column
-/// `column` written out with its sequence `sequence`, the name the stored
+/// `column` written out with its sequence `sequence`, the parts of the name the stored
 /// text gives it. A serial column becomes what `serial` stands for: the
 /// integer type, NOT NULL and a DEFAULT of `nextval` of `sequence`. An
 /// identity column keeps its kind and gets a `SEQUENCE NAME` option. A table
@@ -348,7 +350,7 @@ pub fn name_create_index(sql: &str, location: usize, name: &str) -> String {
 pub fn write_out_serial_column(
     sql: &str,
     column: &str,
-    sequence: &str,
+    sequence: &[&str],
 ) -> Result<String, ParseError> {
     use pg_query::protobuf::node::Node;
     use pg_query::NodeRef;

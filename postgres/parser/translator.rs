@@ -1073,10 +1073,11 @@ impl PostgreSQLTranslator {
         // mangled name, and the sequence's mangled name is that name with
         // the same suffix, so the default names the sequence that way.
         let sequence = if bare_table_name(tbl_name.name.as_str()) != tbl_name.name.as_str() {
-            seq_name.clone()
+            vec![seq_name.clone()]
         } else {
-            format!("{}.{seq_name}", serial_sequence_namespace(tbl_name))
+            vec![serial_sequence_namespace(tbl_name), seq_name.clone()]
         };
+        let sequence: Vec<&str> = sequence.iter().map(String::as_str).collect();
         serial_sequences.push(SerialSequence {
             column: column.to_string(),
             schema: serial_sequence_namespace(tbl_name),
