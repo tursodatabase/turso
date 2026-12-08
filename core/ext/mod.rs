@@ -294,20 +294,6 @@ impl Database {
     /// Register any built-in extensions that can be stored on the Database so we do not have
     /// to register these once-per-connection, and the connection can just extend its symbol table
     pub fn register_global_builtin_extensions(&self) -> Result<(), String> {
-        {
-            let mut syms = self.builtin_syms.write();
-            let index_methods = Arc::make_mut(&mut syms.index_methods);
-            index_methods.insert(
-                TOY_VECTOR_SPARSE_IVF_INDEX_METHOD_NAME.to_string(),
-                Arc::new(VectorSparseInvertedIndexMethod),
-            );
-            index_methods.insert(
-                BACKING_BTREE_INDEX_METHOD_NAME.to_string(),
-                Arc::new(BackingBtreeIndexMethod),
-            );
-            #[cfg(all(feature = "fts", not(target_family = "wasm")))]
-            index_methods.insert(FTS_INDEX_METHOD_NAME.to_string(), Arc::new(FtsIndexMethod));
-        }
         let syms = self.builtin_syms.data_ptr();
         // Pass the mutex pointer and the appropriate handler
         let schema_mutex_ptr =
@@ -333,15 +319,27 @@ impl Database {
             },
         };
 
-        // These extensions register only functions, the same ones for every
-        // database. Thus they are registered one time for each process, in a
-        // symbol table of their own, and the databases share its map of
-        // functions. A database that changes its map gets its own copy.
-        static FUNCTIONS: std::sync::OnceLock<SymbolTable> = std::sync::OnceLock::new();
-        let functions = FUNCTIONS.get_or_init(|| {
-            let mut functions = SymbolTable::new();
+        // The built-in index methods, and the functions that these extensions
+        // register, are the same for every database. Thus they are registered
+        // one time for each process, in a symbol table of their own, and the
+        // databases share its maps. A database that changes a map gets its own
+        // copy.
+        static BUILTINS: std::sync::OnceLock<SymbolTable> = std::sync::OnceLock::new();
+        let builtins = BUILTINS.get_or_init(|| {
+            let mut builtins = SymbolTable::new();
+            let index_methods = Arc::make_mut(&mut builtins.index_methods);
+            index_methods.insert(
+                TOY_VECTOR_SPARSE_IVF_INDEX_METHOD_NAME.to_string(),
+                Arc::new(VectorSparseInvertedIndexMethod),
+            );
+            index_methods.insert(
+                BACKING_BTREE_INDEX_METHOD_NAME.to_string(),
+                Arc::new(BackingBtreeIndexMethod),
+            );
+            #[cfg(all(feature = "fts", not(target_family = "wasm")))]
+            index_methods.insert(FTS_INDEX_METHOD_NAME.to_string(), Arc::new(FtsIndexMethod));
             // The registration writes to the symbol table of the context.
-            unsafe { (*ctx).syms = &mut functions };
+            unsafe { (*ctx).syms = &mut builtins };
             #[cfg(feature = "uuid")]
             crate::uuid::register_extension(&mut ext_api);
             #[cfg(feature = "time")]
@@ -351,12 +349,12 @@ impl Database {
             crate::regexp::register_extension(&mut ext_api);
             unsafe { (*ctx).syms = syms };
             assert!(
-                functions.vtab_modules.is_empty(),
+                builtins.vtab_modules.is_empty(),
                 "a shared built-in extension registered a module, which needs the schema of each database"
             );
-            functions
+            builtins
         });
-        self.builtin_syms.write().extend(functions);
+        self.builtin_syms.write().extend(builtins);
         #[cfg(feature = "series")]
         crate::series::register_extension(&mut ext_api);
         #[cfg(feature = "fs")]
