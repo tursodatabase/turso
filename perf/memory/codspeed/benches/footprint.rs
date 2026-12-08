@@ -1,11 +1,11 @@
-//! CodSpeed memory benchmarks of the memory that open connections and
-//! prepared statements keep. Each benchmark keeps `count` connections or
-//! statements open at the same time, so its peak memory grows with `count`
-//! times the memory of one connection or one statement. The database is made
+//! CodSpeed memory benchmarks of the memory that open databases, connections
+//! and prepared statements keep. Each benchmark keeps `count` databases,
+//! connections or statements open at the same time, so its peak memory grows
+//! with `count` times the memory of one of them. The database files are made
 //! before the measurement.
 
 use divan::{Bencher, black_box};
-use memory_benchmark::footprint::FootprintFixture;
+use memory_benchmark::footprint::{DatabaseFiles, FootprintFixture};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(not(feature = "codspeed"))]
@@ -16,6 +16,23 @@ const COUNTS: &[usize] = &[1, 8, 32];
 
 fn main() {
     divan::main();
+}
+
+#[turso_macros::divan_bench_single_call(args = COUNTS, sample_size = 1)]
+fn databases(bencher: Bencher, count: &usize) {
+    let count = *count;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    bencher
+        .with_inputs(|| {
+            rt.block_on(DatabaseFiles::create(&temp_path("databases"), count))
+                .unwrap()
+        })
+        .bench_local_refs(|files| {
+            black_box(rt.block_on(files.open_all()).unwrap());
+        });
 }
 
 #[turso_macros::divan_bench_single_call(args = COUNTS, sample_size = 1)]
@@ -38,22 +55,30 @@ fn benchmark(
     bencher: Bencher,
     run: impl Fn(&tokio::runtime::Runtime, &FootprintFixture) -> usize + Sync,
 ) {
-    static NEXT_DATABASE: AtomicUsize = AtomicUsize::new(0);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     bencher
         .with_inputs(|| {
-            let path = std::env::temp_dir().join(format!(
-                "turso-footprint-{}-{}.db",
-                std::process::id(),
-                NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
-            ));
-            rt.block_on(FootprintFixture::create(&path.to_string_lossy()))
-                .unwrap()
+            let path = format!("{}.db", temp_path("database"));
+            rt.block_on(FootprintFixture::create(&path)).unwrap()
         })
         .bench_local_refs(|fixture| {
             black_box(run(&rt, fixture));
         });
+}
+
+/// A path in the temporary directory that no other input of this process
+/// uses, without an extension.
+fn temp_path(kind: &str) -> String {
+    static NEXT_INPUT: AtomicUsize = AtomicUsize::new(0);
+    std::env::temp_dir()
+        .join(format!(
+            "turso-footprint-{kind}-{}-{}",
+            std::process::id(),
+            NEXT_INPUT.fetch_add(1, Ordering::Relaxed)
+        ))
+        .to_string_lossy()
+        .into_owned()
 }
