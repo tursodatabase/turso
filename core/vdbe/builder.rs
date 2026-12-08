@@ -2854,6 +2854,17 @@ impl ProgramBuilder {
 
         self.parameters.list.dedup();
 
+        // The estimates of the translation reserve room for more instructions
+        // than most programs have. A prepared program can stay in a statement
+        // cache for a long time, so free the room that it does not use when
+        // that room is more than half of the list. A shrink is a `realloc`,
+        // which copies the list with allocators such as mimalloc. Thus only a
+        // list of at most 128 instructions (8 KiB) shrinks: the copy of a
+        // longer list made the prepare of large queries 5% slower.
+        if self.insns.len() <= 128 && self.insns.capacity() > 2 * self.insns.len() {
+            self.insns.shrink_to_fit();
+        }
+
         self.explain.build_ephemeral_cursors(&self.insns);
         let destroys_btree = self
             .insns
