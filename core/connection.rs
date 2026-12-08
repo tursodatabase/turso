@@ -5101,6 +5101,41 @@ impl Connection {
         self.clear_deferred_foreign_key_violations();
     }
 
+    /// Clear the state of the transaction that a COMMIT or a ROLLBACK ended:
+    /// the savepoints of the pagers and of the connection, the deferred
+    /// foreign key violations, the CDC transaction id and the rollback-only
+    /// marker. Then give the outcome of the transaction to the index methods.
+    ///
+    /// The end of a transaction can wait for IO and resume in a second run of
+    /// the instruction that ends it. Both runs call this method, so that both
+    /// clear the same state.
+    #[turso_macros::spec(ensures: |out| out.is_err()
+        || (self.named_savepoints.read().is_empty()
+            && self.get_deferred_foreign_key_violations() == 0
+            && self.get_cdc_transaction_id() == -1
+            && !self.tx_is_poisoned()))]
+    pub(crate) fn finish_transaction(&self, pager: &Pager, rolled_back: bool) -> Result<()> {
+        // A pager that did not write in the transaction keeps its savepoints
+        // after the commit. A stale savepoint makes the next SAVEPOINT that
+        // starts a transaction a nested one, and a later ROLLBACK TO can
+        // match it and undo pages of another transaction (see the fuzz test
+        // `named_savepoint_differential_fuzz`). In MVCC mode the savepoints
+        // are in the MvStore and end with its transaction.
+        if self.mv_store().is_none() {
+            self.clear_pager_savepoints(pager)?;
+        }
+        self.clear_deferred_foreign_key_violations();
+        self.set_cdc_transaction_id(-1);
+        if rolled_back {
+            self.index_methods_on_transaction_rolled_back();
+        } else {
+            self.index_methods_on_transaction_committed();
+        }
+        self.clear_tx_poison();
+        self.clear_named_savepoints();
+        Ok(())
+    }
+
     /// Iterate over all attached MVCC transactions, calling `f(db_id, tx_id)` for each.
     pub(crate) fn for_each_attached_mv_tx(&self, mut f: impl FnMut(usize, u64)) {
         let txs = self.attached_mv_txs.read();
