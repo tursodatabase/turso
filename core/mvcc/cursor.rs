@@ -691,6 +691,23 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         self
     }
 
+    /// Records that the transaction read all of the table of the cursor, if the
+    /// transaction records the reads of cursors that do not read for a foreign key. The
+    /// cursor itself then records nothing. An index method uses this for its cursors: it
+    /// keeps them until the transaction ends, so they could not move their ranges to the
+    /// transaction when they close. An index method also opens such cursors to write, so
+    /// at SERIALIZABLE a transaction that only inserts into a table with an index method
+    /// index (such as FTS or a vector index) conflicts with each concurrent write to it.
+    pub(crate) fn with_whole_table_read(self) -> Self {
+        if let Some(check) = self.tx_shared.read_tracking.range_check(None) {
+            self.tx_shared
+                .read_set
+                .lock()
+                .read_whole_table(self.table_id, check);
+        }
+        self
+    }
+
     /// Forward-direction shadow check: `IndexShadowScan` fast-path for index
     /// cursors, the authoritative per-row lookup for table cursors.
     fn btree_row_is_valid_forward(&mut self, key: &RowKey) -> Result<bool> {

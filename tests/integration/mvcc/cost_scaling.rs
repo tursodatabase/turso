@@ -3055,6 +3055,59 @@ fn test_fk_child_scan_records_versions_and_probe_records_existence() {
     }
 }
 
+/// The cursors of an index method record that a SERIALIZABLE transaction read all of
+/// each table that they open: the backing stores of the index, and the table that it
+/// indexes if the method opens it. A query records this even when it finds no row.
+#[test]
+fn test_index_method_query_records_whole_tables() {
+    let fts = [
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)",
+        "CREATE INDEX docs_fts ON docs USING fts(body)",
+        "INSERT INTO docs VALUES (1, 'hello'), (2, 'world')",
+    ];
+    let vector = [
+        "CREATE TABLE vectors(id INTEGER PRIMARY KEY, embedding)",
+        "INSERT INTO vectors VALUES (1, vector32_sparse('[1, 0, 1]')), (2, vector32_sparse('[2, 0, 1]'))",
+        "CREATE INDEX vectors_idx ON vectors USING toy_vector_sparse_ivf (embedding)",
+    ];
+    let vector_query = "SELECT id FROM vectors \
+         ORDER BY vector_distance_jaccard(embedding, vector32_sparse('[2, 0, 1]')) LIMIT 1";
+    for (setup, sql, rows, ranges) in [
+        (
+            &fts,
+            "SELECT id FROM docs WHERE fts_match(body, 'absent')",
+            0,
+            1,
+        ),
+        (
+            &fts,
+            "SELECT id FROM docs WHERE fts_match(body, 'hello')",
+            1,
+            1,
+        ),
+        (&vector, vector_query, 1, 3),
+    ] {
+        let db = MvccTestDbNoConn::new_with_random_db_with_opts(
+            DatabaseOpts::new().with_index_method(true),
+        );
+        let conn = db.connect();
+        run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+        for statement in setup {
+            run(&conn, statement);
+        }
+        run(&conn, "BEGIN CONCURRENT");
+        run(&conn, "PRAGMA transaction_isolation = 'serializable'");
+        let (result, _) = run_measured(&conn, sql, &[]);
+        assert_eq!(result.len(), rows, "`{sql}`");
+        assert_eq!(
+            tx_read_range_count(&db, &conn, RangeCheck::Versions),
+            ranges,
+            "`{sql}`"
+        );
+        run(&conn, "COMMIT");
+    }
+}
+
 /// Runs `sql` at state size N and 4N with `build`, and returns the work of each run.
 fn work_at_n_and_4n(
     build: impl Fn(usize) -> (MvccTestDbNoConn, Arc<Connection>),

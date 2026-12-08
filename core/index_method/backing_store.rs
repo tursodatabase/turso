@@ -332,14 +332,17 @@ impl BackingStore {
         let Some(binding) = &self.mvcc else {
             return Ok(Box::new(cursor));
         };
-        Ok(Box::new(MvCursor::new(
-            Arc::clone(&binding.mv_store),
-            &connection,
-            binding.tx_id,
-            self.root_page,
-            MvccCursorType::Index(Arc::clone(&self.index_info)),
-            Box::new(cursor),
-        )?))
+        Ok(Box::new(
+            MvCursor::new(
+                Arc::clone(&binding.mv_store),
+                &connection,
+                binding.tx_id,
+                self.root_page,
+                MvccCursorType::Index(Arc::clone(&self.index_info)),
+                Box::new(cursor),
+            )?
+            .with_whole_table_read(),
+        ))
     }
 
     pub fn root_page(&self) -> i64 {

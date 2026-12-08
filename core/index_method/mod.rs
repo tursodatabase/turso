@@ -724,14 +724,10 @@ fn promote_to_mvcc_cursor(
             "index method opened an MVCC cursor without an active transaction".to_string(),
         )
     })?;
-    Ok(Box::new(MvCursor::new(
-        mv_store,
-        connection,
-        tx_id,
-        root_page,
-        cursor_type,
-        cursor,
-    )?))
+    Ok(Box::new(
+        MvCursor::new(mv_store, connection, tx_id, root_page, cursor_type, cursor)?
+            .with_whole_table_read(),
+    ))
 }
 
 fn btree_root_page(connection: &Connection, database_id: usize, root_page: i64) -> i64 {
