@@ -38,3 +38,12 @@ test cardinality-of-an-array-column {
 expect {
     3|4
 }
+test an-array-of-empty-arrays-is-empty {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{}}');
+    SELECT cardinality(a), a IS NULL FROM t;
+}
+expect {
+    0|f
+}
+

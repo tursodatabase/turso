@@ -1,0 +1,11 @@
+@database :memory:
+
+test an-element-keeps-a-non-ascii-space {
+    CREATE TABLE t (a text[]);
+    INSERT INTO t VALUES (E'{"a\u00a0"}');
+    SELECT length(a[1]) FROM t;
+}
+expect {
+    2
+}
+

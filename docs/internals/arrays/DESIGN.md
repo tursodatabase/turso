@@ -60,11 +60,18 @@ An array is read from and printed as text in the PostgreSQL form:
 [0:2]={10,20,30}            another lower bound, in front of the braces
 ```
 
-The text form covers one dimension. A text such as `{{1,2},{3,4}}` is not read as
-an array, and an array of more than one dimension is printed with each inner
-array as bytes. Build such an array with `ARRAY[ARRAY[1,2], ARRAY[3,4]]` and
-read it with subscripts. This is a limit of the text reader and writer. The
-stored form keeps arrays of arrays, and each dimension keeps its lower bound.
+The text form covers every dimension. `{{1,2},{3,4}}` is an array of two
+dimensions, and a text can give the bounds of each dimension in front of its
+braces, as in `[1:2][0:1]={{1,2},{3,4}}`. The reader is a port of `array_in` of
+PostgreSQL. All the sub-arrays of a level have the same shape. An element can be
+quoted, and `\` escapes a character. A space inside an unquoted element stays,
+only an unquoted `NULL` is null, and only ASCII white space is skipped. A quote
+must cover a whole element, and text after the last brace is refused. A text of
+more than 6 dimensions is refused.
+
+The writer does not print an array of more than one dimension yet: it prints each
+inner array as bytes. Build such an array with `ARRAY[ARRAY[1,2], ARRAY[3,4]]`
+and read it with subscripts.
 
 An array that starts at 1 is printed without bounds. The bounds are
 `[lower:upper]=`, with no space inside the brackets, and `[n]` stands for
@@ -136,8 +143,8 @@ frontend registers them in `postgres/frontend/pg_type/vector.rs`.
 
 ## Known gaps
 
-- The text form of an array of more than one dimension is not supported, for
-  input or output, with or without bounds. See [Text form](#text-form).
+- The text of an array of more than one dimension is read but not printed. See
+  [Text form](#text-form).
 - `array_dims` is missing, and so are `cardinality` and `unnest` in a select
   list.
 - An array of vectors, such as `int2vector[]`, is refused. `ARRAY[v]` of a
