@@ -363,7 +363,11 @@ fn update_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::CacheSpill => {
-            let enabled = pragma_bool_value(&value);
+            // Like SQLite, a value that is not a boolean keeps spilling on,
+            // unless it is a spill size of 0. Turso has no spill size, so a
+            // nonzero size only turns spilling on.
+            let size = pragma_value_text(&value).and_then(|text| sqlite3_get_int32(&text));
+            let enabled = pragma_bool_value(&value, size != Some(0));
             connection.get_pager().set_spill_enabled(enabled);
             connection.bump_prepare_context_generation();
             Ok(TransactionMode::None)
@@ -415,12 +419,12 @@ fn update_pragma(
             )
         }
         PragmaName::FullColumnNames => {
-            let enabled = pragma_bool_value(&value);
+            let enabled = pragma_bool_value(&value, false);
             connection.set_full_column_names(enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::ShortColumnNames => {
-            let enabled = pragma_bool_value(&value);
+            let enabled = pragma_bool_value(&value, false);
             connection.set_short_column_names(enabled);
             Ok(TransactionMode::None)
         }
@@ -444,7 +448,7 @@ fn update_pragma(
         }
         PragmaName::ModuleList => Ok(TransactionMode::None),
         PragmaName::QueryOnly => {
-            let is_query_only = pragma_bool_value(&value);
+            let is_query_only = pragma_bool_value(&value, false);
             connection.set_query_only(is_query_only);
             Ok(TransactionMode::None)
         }
@@ -616,7 +620,7 @@ fn update_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::DataSyncRetry => {
-            let retry_enabled = pragma_bool_value(&value);
+            let retry_enabled = pragma_bool_value(&value, false);
             connection.set_data_sync_retry(retry_enabled);
             Ok(TransactionMode::None)
         }
@@ -647,7 +651,7 @@ fn update_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::MvccGroupCommit => {
-            connection.set_mvcc_group_commit(pragma_bool_value(&value))?;
+            connection.set_mvcc_group_commit(pragma_bool_value(&value, false))?;
             Ok(TransactionMode::None)
         }
         PragmaName::FtsMergeThreshold => {
@@ -662,39 +666,39 @@ fn update_pragma(
         }
         PragmaName::ForeignKeys => {
             if connection.get_auto_commit() {
-                let enabled = pragma_bool_value(&value);
+                let enabled = pragma_bool_value(&value, false);
                 connection.set_foreign_keys_enabled(enabled);
             }
             Ok(TransactionMode::None)
         }
         PragmaName::IAmADummy | PragmaName::RequireWhere => {
-            let enabled = pragma_bool_value(&value);
+            let enabled = pragma_bool_value(&value, false);
             connection.set_dml_require_where(enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::CountChanges => {
-            let enabled = pragma_bool_value(&value);
+            let enabled = pragma_bool_value(&value, false);
             connection.set_count_changes(enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::DeferForeignKeys => {
-            let enabled = pragma_bool_value(&value);
+            let enabled = pragma_bool_value(&value, false);
             connection.set_defer_foreign_keys(enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::IgnoreCheckConstraints => {
-            let enabled = pragma_bool_value(&value);
+            let enabled = pragma_bool_value(&value, false);
             connection.set_check_constraints_ignored(enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::AutomaticIndex => {
-            let enabled = pragma_bool_value(&value);
+            let enabled = pragma_bool_value(&value, false);
             connection.set_automatic_index(enabled);
             Ok(TransactionMode::None)
         }
         #[cfg(target_vendor = "apple")]
         PragmaName::Fullfsync => {
-            let enabled = pragma_bool_value(&value);
+            let enabled = pragma_bool_value(&value, false);
             let sync_type = if enabled {
                 crate::io::FileSyncType::FullFsync
             } else {
@@ -746,7 +750,7 @@ fn update_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::VdbeTrace => {
-            let enabled = pragma_bool_value(&value);
+            let enabled = pragma_bool_value(&value, false);
             connection.set_vdbe_trace(enabled);
             Ok(TransactionMode::None)
         }
@@ -2026,18 +2030,19 @@ fn add_pragma_result_columns(program: &mut ProgramBuilder, pragma: &PragmaName) 
 /// Reads a boolean PRAGMA value the way SQLite's `sqlite3GetBoolean` does. A
 /// value that starts with a digit is true when the low byte of its
 /// `sqlite3Atoi` value is not 0, so `0.5`, `256` and `00` are false. For any
-/// other value, the words on, yes and true are true and the rest are false,
-/// so `-1` is false.
-fn pragma_bool_value(expr: &Expr) -> bool {
+/// other value, the words on, yes and true are true, the words off, no and
+/// false are false, and the rest give `default`, so `-1` gives `default`.
+fn pragma_bool_value(expr: &Expr, default: bool) -> bool {
     let Some(text) = pragma_value_text(expr) else {
-        return false;
+        return default;
     };
     if text.starts_with(|c: char| c.is_ascii_digit()) {
         return sqlite3_atoi(&text) as u8 != 0;
     }
     match_ignore_ascii_case!(match text.as_bytes() {
         b"ON" | b"YES" | b"TRUE" => true,
-        _ => false,
+        b"OFF" | b"NO" | b"FALSE" => false,
+        _ => default,
     })
 }
 
@@ -2059,10 +2064,16 @@ fn pragma_value_text(expr: &Expr) -> Option<Cow<'_, str>> {
     }
 }
 
-/// SQLite's `sqlite3Atoi`: the value of the leading decimal digits after an
-/// optional sign, or of the hexadecimal digits after `0x`, and 0 when the text
-/// does not start with a number or the value does not fit in 32 bits.
+/// SQLite's `sqlite3Atoi`: the value of `sqlite3_get_int32`, or 0 when the
+/// text does not start with a number that fits in 32 bits.
 fn sqlite3_atoi(text: &str) -> i32 {
+    sqlite3_get_int32(text).unwrap_or(0)
+}
+
+/// SQLite's `sqlite3GetInt32`: the value of the leading decimal digits after
+/// an optional sign, or of the hexadecimal digits after `0x`. `None` when the
+/// text does not start with a number or the value does not fit in 32 bits.
+fn sqlite3_get_int32(text: &str) -> Option<i32> {
     let (negative, unsigned) = match text.as_bytes().first() {
         Some(b'-') => (true, &text[1..]),
         Some(b'+') => (false, &text[1..]),
@@ -2076,15 +2087,20 @@ fn sqlite3_atoi(text: &str) -> i32 {
         .filter(|hex| hex.starts_with(|c: char| c.is_ascii_hexdigit()));
     let (digits, radix, max_len) = match hex {
         Some(hex) => (hex, 16, 8),
-        None => (unsigned, 10, 10),
+        None if unsigned.starts_with(|c: char| c.is_ascii_digit()) => (unsigned, 10, 10),
+        None => return None,
     };
     let digits = digits.trim_start_matches('0');
     let len = digits
         .find(|c: char| !c.is_digit(radix))
         .unwrap_or(digits.len());
     if len > max_len {
-        return 0;
+        return None;
     }
-    let value = i64::from_str_radix(&digits[..len], radix).unwrap_or(0);
-    i32::try_from(if negative { -value } else { value }).unwrap_or(0)
+    let value = if len == 0 {
+        0
+    } else {
+        i64::from_str_radix(&digits[..len], radix).ok()?
+    };
+    i32::try_from(if negative { -value } else { value }).ok()
 }

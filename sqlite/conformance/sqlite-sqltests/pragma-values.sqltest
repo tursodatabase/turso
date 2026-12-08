@@ -122,3 +122,34 @@ expect {
     1
     0
 }
+
+# SQLite reads a cache_spill value that is not a boolean as a spill size, and
+# keeps spilling on unless the size is 0. The readback is the spill size in
+# SQLite and 0 or 1 in Turso, so the test compares it with 0.
+test pragma-cache-spill-values {
+    PRAGMA cache_spill = off;
+    PRAGMA cache_spill = abc;
+    SELECT cache_spill > 0 FROM pragma_cache_spill;
+    PRAGMA cache_spill = off;
+    PRAGMA cache_spill = -1;
+    SELECT cache_spill > 0 FROM pragma_cache_spill;
+    PRAGMA cache_spill = off;
+    PRAGMA cache_spill = full;
+    SELECT cache_spill > 0 FROM pragma_cache_spill;
+    PRAGMA cache_spill = -0;
+    SELECT cache_spill > 0 FROM pragma_cache_spill;
+    PRAGMA cache_spill = 'on';
+    PRAGMA cache_spill = '0x0';
+    SELECT cache_spill > 0 FROM pragma_cache_spill;
+    PRAGMA cache_spill = yes;
+    PRAGMA cache_spill = no;
+    SELECT cache_spill > 0 FROM pragma_cache_spill;
+}
+expect {
+    1
+    1
+    1
+    0
+    0
+    0
+}
