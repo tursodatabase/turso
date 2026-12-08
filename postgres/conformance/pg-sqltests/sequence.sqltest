@@ -129,6 +129,33 @@ expect {
     2|b
 }
 
+# setval with is_called false leaves the session's currval unchanged.
+test setval-is-called-false-keeps-currval {
+    CREATE SEQUENCE zz_cv_setval START 42;
+    SELECT nextval('zz_cv_setval');
+    SELECT setval('zz_cv_setval', 100, false);
+    SELECT currval('zz_cv_setval');
+    SELECT setval('zz_cv_setval', 200, true);
+    SELECT currval('zz_cv_setval');
+}
+expect {
+    42
+    100
+    42
+    200
+    200
+}
+
+test setval-is-called-false-on-unused-sequence-leaves-no-currval {
+    CREATE SEQUENCE zz_cv_setval_unused START 42;
+    SELECT setval('zz_cv_setval_unused', 100, false);
+    SELECT currval('zz_cv_setval_unused');
+}
+@sqlstate 55000
+expect error {
+    currval of sequence "zz_cv_setval_unused" is not yet defined in this session
+}
+
 test rolled-back-drop-table-keeps-the-currval-of-its-serial-sequence {
     CREATE TABLE zz_currval_drop (id serial, label text);
     INSERT INTO zz_currval_drop (label) VALUES ('a'), ('b');

@@ -296,6 +296,33 @@ expect {
     201
 }
 
+# setval(seq, value, false) leaves the session's currval unchanged, and
+# setval(seq, value, true) sets it, as in PostgreSQL.
+test setval-is-called-false-keeps-currval {
+    CREATE SEQUENCE p START WITH 42;
+    SELECT nextval('p');
+    SELECT setval('p', 100, false);
+    SELECT currval('p');
+    SELECT setval('p', 200, true);
+    SELECT currval('p');
+}
+expect {
+    42
+    100
+    42
+    200
+    200
+}
+
+test setval-is-called-false-on-unused-sequence-leaves-no-currval {
+    CREATE SEQUENCE p START WITH 42;
+    SELECT setval('p', 100, false);
+    SELECT currval('p');
+}
+expect error {
+    currval of sequence "p" is not yet defined in this session
+}
+
 # --- AUTOINCREMENT explicit rowid: out-of-range / forward jump ---
 
 # Explicit rowid LESS than current watermark must NOT regress the

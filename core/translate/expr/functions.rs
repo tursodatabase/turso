@@ -329,12 +329,23 @@ pub(super) fn translate_sequence_function(
             flag: InsertFlags::new().require_seek().skip_all_change_counts(),
             table_name: normalized_name.clone(),
         });
+        // PostgreSQL sets the session's currval only when is_called is true
+        // (do_setval in commands/sequence.c).
+        let skip_currval_label = program.allocate_label();
+        if args.len() > 2 {
+            program.emit_insn(Insn::IfNot {
+                reg: start_reg + 2,
+                target_pc: skip_currval_label,
+                jump_if_null: false,
+            });
+        }
         program.emit_insn(Insn::SetSequenceCurrval {
             db: database_id,
             namespace: namespace.id,
             seq_name: normalized_name.clone(),
             value_reg: start_reg + 1,
         });
+        program.preassign_label_to_next_insn(skip_currval_label);
         program.emit_insn(Insn::Close { cursor_id });
         // For AUTOINCREMENT-backing sequences, also mirror the new
         // watermark into `sqlite_sequence` so the SQLite-compat row
