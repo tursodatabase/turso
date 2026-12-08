@@ -152,6 +152,7 @@ use bitflags::bitflags;
 use column_info::{ColumnInfo, NewColumnInfoParams};
 use core::fmt;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::sync::OnceLock;
@@ -1583,13 +1584,16 @@ impl RangeOffsets {
 }
 
 impl Schema {
-    fn normalize_table_lookup_name(&self, name: &str) -> String {
-        let name = normalize_ident(self.ident_rules, name);
+    /// The key of the table that `name` names. It borrows `name` when `name`
+    /// is already a key, which is the usual case, so that a lookup does not
+    /// allocate.
+    fn normalize_table_lookup_name<'a>(&self, name: &'a str) -> Cow<'a, str> {
+        let name = self.ident_rules.key(name);
         if name.eq(SCHEMA_TABLE_NAME_ALT)
             || name.eq(TEMP_SCHEMA_TABLE_NAME)
             || name.eq(TEMP_SCHEMA_TABLE_NAME_ALT)
         {
-            SCHEMA_TABLE_NAME.to_string()
+            Cow::Borrowed(SCHEMA_TABLE_NAME)
         } else {
             name
         }
@@ -1899,7 +1903,7 @@ impl Schema {
 
     pub fn table_mut(&mut self, namespace: NamespaceId, name: &str) -> Option<&mut Arc<Table>> {
         let name = self.normalize_table_lookup_name(name);
-        self.namespace_mut(namespace).tables.get_mut(&name)
+        self.namespace_mut(namespace).tables.get_mut(&*name)
     }
 
     /// Puts `table` in the namespace under `name`, replacing a table of
@@ -2898,8 +2902,8 @@ impl Schema {
 
     pub fn is_materialized_view(&self, namespace: NamespaceId, name: &str) -> bool {
         let objects = self.namespace(namespace);
-        let name = normalize_ident(self.ident_rules, name);
-        objects.incremental_views.contains_key(&name)
+        let name = self.ident_rules.key(name);
+        objects.incremental_views.contains_key(&*name)
     }
 
     pub fn incompatible_materialized_view_root(
@@ -3228,10 +3232,10 @@ impl Schema {
         namespace: NamespaceId,
         table_name: &str,
     ) -> impl Iterator<Item = &Arc<Trigger>> + Clone {
-        let table_name = normalize_ident(self.ident_rules, table_name);
+        let table_name = self.ident_rules.key(table_name);
         self.namespace(namespace)
             .triggers
-            .get(&table_name)
+            .get(&*table_name)
             .map(|triggers| triggers.iter())
             .unwrap_or_default()
     }
@@ -3293,7 +3297,7 @@ impl Schema {
 
     pub fn get_table(&self, namespace: NamespaceId, name: &str) -> Option<Arc<Table>> {
         let name = self.normalize_table_lookup_name(name);
-        self.namespace(namespace).tables.get(&name).cloned()
+        self.namespace(namespace).tables.get(&*name).cloned()
     }
 
     #[cfg(feature = "conn_raw_api")]
@@ -3337,7 +3341,7 @@ impl Schema {
 
     pub fn get_btree_table(&self, namespace: NamespaceId, name: &str) -> Option<Arc<BTreeTable>> {
         let name = self.normalize_table_lookup_name(name);
-        if let Some(table) = self.namespace(namespace).tables.get(&name) {
+        if let Some(table) = self.namespace(namespace).tables.get(&*name) {
             table.btree()
         } else {
             None
@@ -3358,11 +3362,11 @@ impl Schema {
         namespace: NamespaceId,
         table_name: &str,
     ) -> impl Iterator<Item = &Arc<Index>> {
-        let name = normalize_ident(self.ident_rules, table_name);
+        let name = self.ident_rules.key(table_name);
         self.namespace(namespace)
             .indexes
             .by_table()
-            .get(&name)
+            .get(&*name)
             .map(|v| v.iter())
             .unwrap_or_default()
             .filter(|i| !i.is_backing_btree_index())
@@ -3373,11 +3377,11 @@ impl Schema {
         namespace: NamespaceId,
         table_name: &str,
     ) -> impl Iterator<Item = &Arc<Index>> {
-        let name = normalize_ident(self.ident_rules, table_name);
+        let name = self.ident_rules.key(table_name);
         self.namespace(namespace)
             .indexes
             .by_table()
-            .get(&name)
+            .get(&*name)
             .map(|v| v.iter())
             .unwrap_or_default()
             .filter(move |i| {
@@ -3417,11 +3421,11 @@ impl Schema {
         table_name: &str,
         index_name: &str,
     ) -> Option<&Arc<Index>> {
-        let name = normalize_ident(self.ident_rules, table_name);
+        let name = self.ident_rules.key(table_name);
         self.namespace(namespace)
             .indexes
             .by_table()
-            .get(&name)?
+            .get(&*name)?
             .iter()
             .find(|index| ident::same(self.ident_rules, &index.name, index_name))
     }
@@ -4306,7 +4310,7 @@ impl Schema {
         let objects = self.namespace_mut(namespace);
         let table = objects
             .tables
-            .get_mut(&table_name)
+            .get_mut(&*table_name)
             .expect("table being altered should be in schema");
         let Table::BTree(btree) = Arc::make_mut(table) else {
             panic!("only btree tables can be altered");
@@ -5405,17 +5409,17 @@ impl Schema {
         let normalized_name = self.normalize_table_lookup_name(name);
         let objects = self.namespace(namespace);
 
-        if objects.tables.contains_key(&normalized_name) {
+        if objects.tables.contains_key(&*normalized_name) {
             return Some(SchemaObjectType::Table);
         }
 
-        if objects.views.contains_key(&normalized_name) {
+        if objects.views.contains_key(&*normalized_name) {
             return Some(SchemaObjectType::View);
         }
 
         if objects
             .incompatible_materialized_view_roots
-            .contains_key(&normalized_name)
+            .contains_key(&*normalized_name)
         {
             return Some(SchemaObjectType::View);
         }
