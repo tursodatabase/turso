@@ -6489,6 +6489,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             if rv.is_visible_to(tx, &self.txs, &self.finalized_tx_states) {
                 return Some(rv);
             }
+            // `tx` deleted this version, so it was the version of the row that
+            // `tx` saw, and the older versions were not visible to `tx`. Stop
+            // here: an UPDATE is a delete and an insert, so a transaction that
+            // updates one row many times deletes a version of its own in each
+            // update, and a scan of the whole chain is quadratic.
+            if rv.end() == Some(TxTimestampOrID::TxID(tx.tx_id)) {
+                return None;
+            }
         }
         None
     }

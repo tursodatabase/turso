@@ -3000,3 +3000,51 @@ fn test_first_rowid_allocation_with_foreign_writes_reads_hidden_rows_once() {
         "the allocation reads the hidden rows more than once: {work:?}"
     );
 }
+
+/// N writes in one transaction that write one row again and again (issue #9509). Each
+/// write ends the version of the row that the transaction sees and adds a new one, so
+/// the chain of the row gets one more version of the transaction for each write.
+#[test]
+fn test_mvcc_repeated_writes_in_one_transaction_cost_scaling() {
+    let cells: [(&str, &str, &str); 1] = [
+        // An UPDATE is a delete and an insert. The insert reads the row after the
+        // delete, when no version is visible.
+        (
+            "UpdateOneRow",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v)",
+            "UPDATE t SET v = v + 1 WHERE id = 1",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, create, sql) in cells {
+        let [small, large] = at_both_sizes(|n| measure_repeated_writes(create, sql, n));
+        let bad = violations(Class::Linear, &small, &large);
+        if !bad.is_empty() {
+            failures.push(format!(
+                "{name}: grows faster than Linear: {}",
+                bad.join(", ")
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The cursor work of `n` runs of `sql` in one transaction, after `create` and one row
+/// with id 1 in table `t`.
+fn measure_repeated_writes(create: &str, sql: &str, n: usize) -> CursorWork {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    run(&conn, create);
+    run(&conn, "INSERT INTO t VALUES (1, 0)");
+    run(&conn, "BEGIN");
+    let (_, work) = run_measured(&conn, sql, &vec![Vec::new(); n]);
+    let (rows, _) = run_measured(&conn, "SELECT count(*), max(v) FROM t", &[]);
+    let expected = if sql.starts_with("UPDATE") {
+        [1, n as i64]
+    } else {
+        [n as i64 + 1, 1]
+    };
+    assert_eq!(rows, vec![vec![int(expected[0]), int(expected[1])]]);
+    run(&conn, "ROLLBACK");
+    work
+}
