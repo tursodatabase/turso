@@ -454,7 +454,6 @@ expect {
     2026
 }
 
-@compat-gap "function:timezone"
 test at-time-zone-utc {
     CREATE TABLE t (ts timestamptz);
     INSERT INTO t VALUES ('2026-01-31 10:20:30.5+00');
@@ -463,10 +462,7 @@ test at-time-zone-utc {
 expect {
     2026-01-31 10:20:30.5
 }
-@sqlstate 42883
-expect @tursopg error {}
 
-@compat-gap "function:timezone"
 test at-time-zone-name {
     CREATE TABLE t (ts timestamptz);
     INSERT INTO t VALUES ('2026-01-31 10:20:30.5+00');
@@ -475,8 +471,6 @@ test at-time-zone-name {
 expect {
     2026-01-31 12:20:30.5
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 test isfinite-timestamptz {
     CREATE TABLE t (ts timestamptz);

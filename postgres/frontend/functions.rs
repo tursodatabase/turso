@@ -458,6 +458,14 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         "now" | "transaction_timestamp"(FunctionArity::Exact(0), false) => {
             timestamptz_at(context.statement_times().transaction)
         },
+        // `timezone(zone, timestamp)`, which is `timestamp AT TIME ZONE zone`.
+        "timestamp_zone"(FunctionArity::Exact(2), true) => {
+            exec_zone(args, crate::pg_type::timestamp_at_zone)?.map(Timestamptz)
+        },
+        // `timezone(zone, timestamptz)`, which is `timestamptz AT TIME ZONE zone`.
+        "timestamptz_zone"(FunctionArity::Exact(2), true) => {
+            exec_zone(args, crate::pg_type::timestamptz_at_zone)?.map(Timestamp)
+        },
         "statement_timestamp"(FunctionArity::Exact(0), false) => {
             timestamptz_at(context.statement_times().statement)
         },
@@ -466,6 +474,23 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
             timestamptz_at(context.current_time())
         },
     })
+}
+
+/// The result of a function of a zone and a stored timestamp, or `None` when
+/// either is NULL.
+fn exec_zone(
+    args: &[Register],
+    convert: fn(i64, &crate::pg_type::ZoneArgument) -> Result<i64>,
+) -> Result<Option<i64>> {
+    let (Value::Text(zone), Value::Numeric(Numeric::Integer(stored))) =
+        (args[0].get_value(), args[1].get_value())
+    else {
+        return Ok(None);
+    };
+    if crate::pg_type::is_infinite_timestamp(*stored) {
+        return Ok(Some(*stored));
+    }
+    convert(*stored, &crate::pg_type::zone_argument(zone.as_str())?).map(Some)
 }
 
 /// The timestamptz of `instant`, a reading of the system clock, with

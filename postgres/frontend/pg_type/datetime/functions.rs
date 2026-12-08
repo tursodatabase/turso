@@ -84,6 +84,11 @@ pub(crate) fn register_datetime_functions(options: OpenOptions) -> OpenOptions {
             FunctionArity::OneOf(&[1, 2]),
             true,
         ))
+        .extension_function(resolved_function(
+            "timezone",
+            FunctionArity::OneOf(&[1, 2]),
+            true,
+        ))
         .extension_function(pg_scalar_function(
             "float8_timestamptz",
             FunctionArity::Exact(1),
