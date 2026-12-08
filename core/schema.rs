@@ -2349,6 +2349,13 @@ impl Schema {
     /// Only use this for operations that aren't column-scoped (e.g. DROP TYPE,
     /// CREATE TABLE validation, CAST).
     pub fn get_type_def_unchecked(&self, type_name: &str) -> Option<&Arc<TypeDef>> {
+        // Types come only from a dialect with built-in types and from CREATE
+        // TYPE, so the registry of a SQLite schema is usually empty. Each
+        // INSERT looks up the type of each column, and the key allocates two
+        // times.
+        if self.type_registry.is_empty() {
+            return None;
+        }
         self.type_registry.get(&type_registry_key(type_name))
     }
 
