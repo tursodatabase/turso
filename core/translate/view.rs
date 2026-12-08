@@ -778,9 +778,9 @@ pub fn translate_drop_view(
     Ok(())
 }
 
-/// A description of each object that depends on the table or view `name` of
-/// `namespace`, directly or through other objects, nearest first. `name` is
-/// normalized.
+/// A description of each object that depends on the table, view or index
+/// `name` of `namespace`, directly or through other objects, nearest first.
+/// An object that is dropped with `name` is left out. `name` is normalized.
 pub(crate) fn dependents_blocking_drop(
     resolver: &Resolver,
     connection: &Connection,
@@ -790,18 +790,16 @@ pub(crate) fn dependents_blocking_drop(
     if namespace.database_id != crate::MAIN_DB_ID {
         return Vec::new();
     }
-    let namespace_being_dropped = connection.namespace_being_dropped();
     resolver.with_schema(namespace.database_id, |schema| {
         resolver
             .catalog
             .dialect
-            .relation_dependents(schema, namespace.id, name)
+            .relation_dependents(connection, schema, namespace.id, name)
             .iter()
             .rev()
-            .filter(|dependent| match &dependent.object {
-                DependentObject::View { namespace, .. } => {
-                    Some(*namespace) != namespace_being_dropped
-                }
+            .filter(|dependent| {
+                let (namespace, relation) = dependent.object.relation();
+                !connection.relation_is_being_dropped(namespace, relation)
             })
             .map(|dependent| describe_dependent(connection, schema, dependent))
             .collect()
@@ -820,6 +818,11 @@ pub(crate) fn describe_dependent(
         "view"
     } else if schema.is_materialized_view(*depends_on_namespace, depends_on) {
         "materialized view"
+    } else if schema
+        .get_index_by_name(*depends_on_namespace, depends_on)
+        .is_some()
+    {
+        "index"
     } else {
         "table"
     };
@@ -830,6 +833,14 @@ pub(crate) fn describe_dependent(
         DependentObject::View { namespace, name } => format!(
             "view {} depends on {depends_on_kind} {depends_on}",
             dialect.relation_name_in_messages(connection, schema, *namespace, name)
+        ),
+        DependentObject::ForeignKey {
+            namespace,
+            table,
+            name,
+        } => format!(
+            "constraint {name} on table {} depends on {depends_on_kind} {depends_on}",
+            dialect.relation_name_in_messages(connection, schema, *namespace, table)
         ),
     }
 }
