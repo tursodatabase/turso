@@ -1269,10 +1269,9 @@ pub struct ProgramState {
     /// When a statement subtransaction rolls back, the connection's deferred foreign key violations counter
     /// is reset to this value.
     fk_deferred_violations_when_stmt_started: AtomicIsize,
-    /// Number of immediate foreign key violations that occurred during the active statement. If nonzero,
-    /// the statement subtransactionwill roll back.
-    fk_immediate_violations_during_stmt: AtomicIsize,
-    fk_immediate_violation: Option<LimboError>,
+    /// Immediate foreign key violations tracked during the active statement.
+    /// If non-empty at statement end, the statement subtransaction rolls back.
+    pub(crate) fk_violations: StmtFkViolations,
     uses_subjournal: bool,
     /// Whether this statement is an active write inside an explicit transaction.
     pub(crate) is_active_write: bool,
@@ -1395,8 +1394,7 @@ impl ProgramState {
             populate_matviews_state: None,
             auto_txn_cleanup: TxnCleanup::None,
             fk_deferred_violations_when_stmt_started: AtomicIsize::new(0),
-            fk_immediate_violations_during_stmt: AtomicIsize::new(0),
-            fk_immediate_violation: None,
+            fk_violations: StmtFkViolations::default(),
             rowsets: FxHashMap::default(),
             spare_agg_payloads: Vec::new(),
             bloom_filters: FxHashMap::default(),
@@ -1613,8 +1611,7 @@ impl ProgramState {
         self.view_delta_state = ViewDeltaApplyState::NotStarted;
         self.populate_matviews_state = None;
         self.auto_txn_cleanup = TxnCleanup::None;
-        *self.fk_immediate_violations_during_stmt.get_mut() = 0;
-        self.fk_immediate_violation = None;
+        self.fk_violations.clear();
         *self.fk_deferred_violations_when_stmt_started.get_mut() = 0;
         if !self.rowsets.is_empty() {
             self.rowsets.clear();
@@ -1974,10 +1971,9 @@ impl ProgramState {
             connection.fk_deferred_violations.load(Ordering::Acquire),
             Ordering::SeqCst,
         );
-        // Reset the immediate foreign key violations counter to 0. If this is nonzero when the statement completes, the statement subtransaction will roll back.
-        self.fk_immediate_violations_during_stmt
-            .store(0, Ordering::Release);
-        self.fk_immediate_violation = None;
+        // Reset immediate foreign key violations for this statement. If any
+        // remain when the statement completes, the statement rolls back.
+        self.fk_violations.clear();
         Ok(IOResult::Done(()))
     }
 
@@ -2152,37 +2148,138 @@ impl ProgramState {
     }
 
     pub fn get_fk_immediate_violations_during_stmt(&self) -> isize {
-        self.fk_immediate_violations_during_stmt
-            .load(Ordering::Acquire)
+        self.fk_violations.count()
     }
 
-    pub(crate) fn immediate_foreign_key_error(&self) -> LimboError {
-        self.fk_immediate_violation.clone().unwrap_or_else(|| {
-            LimboError::ForeignKeyConstraint("FOREIGN KEY constraint failed".to_string())
-        })
+    pub(crate) fn immediate_foreign_key_error(&self) -> Option<LimboError> {
+        self.fk_violations.pending_error()
     }
 
-    pub fn increment_fk_immediate_violations_during_stmt(&self, v: isize) {
-        self.fk_immediate_violations_during_stmt
-            .fetch_add(v, Ordering::AcqRel);
+    /// Sets the statement's immediate FK violation state.
+    pub(crate) fn set_fk_immediate_violations(&mut self, violations: StmtFkViolations) {
+        self.fk_violations = violations;
     }
 
-    /// Sets the statement's immediate FK violation counter and first error.
-    pub(crate) fn set_fk_immediate_violations(
+    /// Takes the statement's immediate FK violation state, resetting it to empty.
+    pub(crate) fn take_fk_immediate_violations(&mut self) -> StmtFkViolations {
+        std::mem::take(&mut self.fk_violations)
+    }
+}
+
+/// Immediate foreign key violation state for a single statement.
+///
+/// Tracks the repairable violation count (`FkCounter`), the earliest counted
+/// violation error when unambiguous, and the first non-repairable `RESTRICT`
+/// violation recorded while `count > 0` (`FkRestrict`).
+#[derive(Clone, Default)]
+pub(crate) struct StmtFkViolations {
+    /// Net count of open immediate FK violations (and pending CASCADE,
+    /// SET NULL, or SET DEFAULT action counts that have not yet run).
+    count: isize,
+    /// Earliest non-action violation among the currently open counts.
+    open_violation: OpenFkViolation,
+    /// First non-repairable RESTRICT violation deferred because `count > 0`.
+    restrict_violation: Option<PendingFkRestrictViolation>,
+}
+
+#[derive(Clone, Default)]
+enum OpenFkViolation {
+    /// No non-action violation has been counted since `count` was last zero.
+    #[default]
+    None,
+    /// The first non-action violation since `count` was last zero, with no
+    /// decrement since to make its identity uncertain.
+    First(LimboError),
+    /// A non-action violation was counted while `count` remained positive,
+    /// but its exact key is unknown (another count was already open, or a
+    /// decrement made it uncertain which violation remains open).
+    Unknown,
+}
+
+#[derive(Clone)]
+struct PendingFkRestrictViolation {
+    error: LimboError,
+    /// True if a non-action violation was already open when this RESTRICT
+    /// fired and `count` has not returned to zero since.
+    preceded_by_violation: bool,
+}
+
+impl StmtFkViolations {
+    pub(crate) fn count(&self) -> isize {
+        self.count
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.count = 0;
+        self.open_violation = OpenFkViolation::None;
+        self.restrict_violation = None;
+    }
+
+    pub(crate) fn should_build_first_error(&self) -> bool {
+        self.count == 0
+    }
+
+    pub(crate) fn increment(
         &mut self,
-        count: isize,
-        violation: Option<LimboError>,
+        delta: isize,
+        is_violation: bool,
+        first_error: Option<LimboError>,
     ) {
-        *self.fk_immediate_violations_during_stmt.get_mut() = count;
-        self.fk_immediate_violation = violation;
+        let open_before = self.count;
+        self.count += delta;
+
+        if is_violation {
+            if open_before == 0 {
+                self.open_violation = match first_error {
+                    Some(err) => OpenFkViolation::First(err),
+                    None => OpenFkViolation::Unknown,
+                };
+            } else if matches!(self.open_violation, OpenFkViolation::None) {
+                self.open_violation = OpenFkViolation::Unknown;
+            }
+        }
     }
 
-    /// Takes the statement's immediate FK violation counter and first error,
-    /// resetting them to zero and `None`.
-    pub(crate) fn take_fk_immediate_violations(&mut self) -> (isize, Option<LimboError>) {
-        let count = std::mem::replace(self.fk_immediate_violations_during_stmt.get_mut(), 0);
-        let violation = self.fk_immediate_violation.take();
-        (count, violation)
+    pub(crate) fn decrement(&mut self, delta: isize) {
+        self.count -= delta;
+
+        if self.count <= 0 {
+            self.open_violation = OpenFkViolation::None;
+            if let Some(ref mut restrict) = self.restrict_violation {
+                restrict.preceded_by_violation = false;
+            }
+        } else if matches!(self.open_violation, OpenFkViolation::First(_)) {
+            // The counter is a total, so a decrement may repair the violation
+            // whose info is kept. Report no key rather than one that a later
+            // row added.
+            self.open_violation = OpenFkViolation::Unknown;
+        }
+    }
+
+    pub(crate) fn record_restrict(&mut self, error: LimboError) {
+        if self.restrict_violation.is_none() {
+            self.restrict_violation = Some(PendingFkRestrictViolation {
+                error,
+                preceded_by_violation: !matches!(self.open_violation, OpenFkViolation::None),
+            });
+        }
+    }
+
+    pub(crate) fn pending_error(&self) -> Option<LimboError> {
+        let has_open_count = self.count > 0;
+        match (has_open_count, &self.restrict_violation) {
+            (false, None) => None,
+            (false, Some(restrict)) => Some(restrict.error.clone()),
+            (true, Some(restrict)) if !restrict.preceded_by_violation => {
+                Some(restrict.error.clone())
+            }
+            (true, _) => Some(match &self.open_violation {
+                OpenFkViolation::First(err) => err.clone(),
+                OpenFkViolation::None | OpenFkViolation::Unknown => {
+                    LimboError::ForeignKeyConstraint("FOREIGN KEY constraint failed".to_string())
+                }
+            }),
+        }
     }
 }
 
@@ -3059,8 +3156,8 @@ impl Program {
         // or an autocommit statement that leaves a deferred violation, fails
         // with the foreign key error, and its changes roll back as for ABORT.
         if connection.foreign_keys_enabled() {
-            let fk_error = if state.get_fk_immediate_violations_during_stmt() > 0 {
-                Some(state.immediate_foreign_key_error())
+            let fk_error = if let Some(err) = state.immediate_foreign_key_error() {
+                Some(err)
             } else if can_autocommit_now && connection.get_deferred_foreign_key_violations() > 0 {
                 Some(LimboError::ForeignKeyConstraint(
                     "FOREIGN KEY constraint failed".to_string(),

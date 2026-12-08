@@ -2319,6 +2319,13 @@ pub enum Insn {
     FkCheck {
         deferred: bool,
     },
+    /// Record a non-repairable immediate RESTRICT foreign key violation.
+    /// Fails immediately when no counted immediate violations are open;
+    /// otherwise records the first RESTRICT violation on the statement so
+    /// pending actions and later-row repairs can settle before statement end.
+    FkRestrict {
+        constraint_info: Option<Box<ConstraintInfo>>,
+    },
 
     /// Build a hash table from a cursor for hash join.
     HashBuild {
@@ -2720,6 +2727,7 @@ impl InsnVariants {
             InsnVariants::FkCounter => execute::op_fk_counter,
             InsnVariants::FkIfZero => execute::op_fk_if_zero,
             InsnVariants::FkCheck => execute::op_fk_check,
+            InsnVariants::FkRestrict => execute::op_fk_restrict,
             InsnVariants::VBegin => execute::op_vbegin,
             InsnVariants::VRename => execute::op_vrename,
             InsnVariants::FilterAdd => execute::op_filter_add,

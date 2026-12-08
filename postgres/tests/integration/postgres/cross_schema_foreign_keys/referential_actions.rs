@@ -591,7 +591,7 @@ fn create_table_accepts_a_column_reference_after_a_table_foreign_key_without_con
     let restrict_error = conn
         .execute("DELETE FROM auth.users WHERE id = 1")
         .unwrap_err();
-    assert_eq!(restrict_error.sqlstate, "23001");
+    assert_eq!(restrict_error.sqlstate, "23503");
     conn.execute("DELETE FROM auth.users WHERE id = 2")
         .unwrap_err();
     conn.execute("DELETE FROM edges").unwrap();

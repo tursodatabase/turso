@@ -998,6 +998,292 @@ fn foreign_key_update_reports_parent_violation_before_child_violation() {
     }
 }
 
+/// PostgreSQL checks both keys at the end of the statement, row by row and
+/// within a row in the order the keys were created, and reports the first
+/// violation. RESTRICT gives 23001 only when its violation comes first.
+#[test]
+fn foreign_key_restrict_is_reported_only_when_it_is_the_first_violation() {
+    const NO_ACTION_FIRST: &str = "CREATE TABLE c (a INT REFERENCES p(id), \
+        b INT REFERENCES p(id) ON DELETE RESTRICT ON UPDATE RESTRICT)";
+    const RESTRICT_FIRST: &str = "CREATE TABLE c (\
+        b INT REFERENCES p(id) ON DELETE RESTRICT ON UPDATE RESTRICT, \
+        a INT REFERENCES p(id))";
+    let cases = [
+        (
+            NO_ACTION_FIRST,
+            "(1, NULL), (NULL, 2)",
+            "DELETE FROM p",
+            "c_a_fkey",
+        ),
+        (
+            NO_ACTION_FIRST,
+            "(1, NULL), (NULL, 2)",
+            "UPDATE p SET id = id + 10",
+            "c_a_fkey",
+        ),
+        (NO_ACTION_FIRST, "(1, 1)", "DELETE FROM p", "c_a_fkey"),
+        (
+            NO_ACTION_FIRST,
+            "(NULL, 1), (2, NULL)",
+            "DELETE FROM p",
+            "c_b_fkey",
+        ),
+        (RESTRICT_FIRST, "(1, 1)", "DELETE FROM p", "c_b_fkey"),
+    ];
+    for (child, rows, sql, constraint) in cases {
+        let (_io, conn) = pg_connection_with_fk();
+        conn.execute("CREATE TABLE p (id INT PRIMARY KEY)").unwrap();
+        conn.execute(child).unwrap();
+        conn.execute("INSERT INTO p VALUES (1), (2)").unwrap();
+        conn.execute(format!("INSERT INTO c VALUES {rows}"))
+            .unwrap();
+        let e = exec_err(&conn, sql);
+        let case = format!("{child}; rows {rows}; {sql}");
+        let (sqlstate, detail) = if constraint == "c_b_fkey" {
+            ("23001", "Key (id)=(1) is referenced from table \"c\".")
+        } else {
+            (
+                "23503",
+                "Key (id)=(1) is still referenced from table \"c\".",
+            )
+        };
+        assert_eq!(e.sqlstate, sqlstate, "{case}");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some(constraint), "{case}");
+        assert_eq!(cv.detail.as_deref(), Some(detail), "{case}");
+    }
+
+    // Older NO ACTION on a UNIQUE parent key comes before newer RESTRICT on PK.
+    {
+        let (_io, conn) = pg_connection_with_fk();
+        for stmt in [
+            "CREATE TABLE p (id INT PRIMARY KEY, u INT UNIQUE)",
+            "CREATE TABLE c1 (pu INT REFERENCES p(u) ON UPDATE NO ACTION)",
+            "CREATE TABLE c2 (pid INT REFERENCES p(id) ON UPDATE RESTRICT)",
+            "INSERT INTO p VALUES (1, 10)",
+            "INSERT INTO c1 VALUES (10)",
+            "INSERT INTO c2 VALUES (1)",
+        ] {
+            conn.execute(stmt).unwrap();
+        }
+        let e = exec_err(&conn, "UPDATE p SET id = 2, u = 20 WHERE id = 1");
+        assert_eq!(e.sqlstate, "23503");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some("c1_pu_fkey"));
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (u)=(10) is still referenced from table \"c1\".")
+        );
+    }
+}
+
+/// The action of a CASCADE or SET NULL key removes the reference of its child
+/// row, so that key does not come before the RESTRICT key of another table.
+/// PostgreSQL 18 reports the RESTRICT key, whichever table was created first.
+#[test]
+fn foreign_key_restrict_is_reported_when_another_key_has_an_action() {
+    const WITH_RESTRICT: &str =
+        "CREATE TABLE o (pid INT REFERENCES p(id) ON DELETE RESTRICT ON UPDATE RESTRICT)";
+    for action in ["CASCADE", "SET NULL"] {
+        let with_action = format!(
+            "CREATE TABLE s (pid INT REFERENCES p(id) ON DELETE {action} ON UPDATE {action})"
+        );
+        for children in [
+            [with_action.as_str(), WITH_RESTRICT],
+            [WITH_RESTRICT, with_action.as_str()],
+        ] {
+            for sql in ["DELETE FROM p", "UPDATE p SET id = 5"] {
+                let (_io, conn) = pg_connection_with_fk();
+                conn.execute("CREATE TABLE p (id INT PRIMARY KEY)").unwrap();
+                for child in children {
+                    conn.execute(child).unwrap();
+                }
+                for insert in [
+                    "INSERT INTO p VALUES (1)",
+                    "INSERT INTO s VALUES (1)",
+                    "INSERT INTO o VALUES (1)",
+                ] {
+                    conn.execute(insert).unwrap();
+                }
+                let e = exec_err(&conn, sql);
+                let case = format!("{children:?}; {sql}");
+                assert_eq!(e.sqlstate, "23001", "{case}");
+                let cv = constraint_violation(&e);
+                assert_eq!(cv.constraint_name.as_deref(), Some("o_pid_fkey"), "{case}");
+                assert_eq!(
+                    cv.detail.as_deref(),
+                    Some("Key (id)=(1) is referenced from table \"o\"."),
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// When a RESTRICT key fires after an earlier counted violation that a later
+/// step of the same statement repairs, PostgreSQL reports the RESTRICT key.
+/// When an earlier row's child-side violation is not repaired, PostgreSQL
+/// reports that earlier row's violation instead of a later row's RESTRICT.
+#[test]
+fn foreign_key_restrict_respects_repairs_and_earlier_row_violations() {
+    // Row 1 breaks NO ACTION (1 -> 99); row 2 repairs it (2 -> 1) and breaks
+    // RESTRICT (2). Works both with and without RETURNING.
+    for sql in [
+        "UPDATE p SET id = CASE WHEN id = 1 THEN 99 ELSE 1 END",
+        "UPDATE p SET id = CASE WHEN id = 1 THEN 99 ELSE 1 END RETURNING id",
+    ] {
+        let (_io, conn) = pg_connection_with_fk();
+        for stmt in [
+            "CREATE TABLE p (id INT PRIMARY KEY)",
+            "CREATE TABLE c (b INT REFERENCES p(id) ON UPDATE RESTRICT, \
+             a INT REFERENCES p(id) ON UPDATE NO ACTION)",
+            "INSERT INTO p VALUES (1), (2)",
+            "INSERT INTO c VALUES (NULL, 1), (2, NULL)",
+        ] {
+            conn.execute(stmt).unwrap();
+        }
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "23001", "{sql}");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some("c_b_fkey"), "{sql}");
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (id)=(2) is referenced from table \"c\"."),
+            "{sql}"
+        );
+    }
+
+    // Row 1 breaks NO ACTION (1 -> 99), row 2 breaks RESTRICT (2 -> 20), and
+    // row 3 repairs row 1 (3 -> 1).
+    {
+        let (_io, conn) = pg_connection_with_fk();
+        for stmt in [
+            "CREATE TABLE p (id INT PRIMARY KEY)",
+            "CREATE TABLE c (a INT REFERENCES p(id) ON UPDATE NO ACTION, \
+             b INT REFERENCES p(id) ON UPDATE RESTRICT)",
+            "INSERT INTO p VALUES (1), (2), (3)",
+            "INSERT INTO c VALUES (1, NULL), (NULL, 2)",
+        ] {
+            conn.execute(stmt).unwrap();
+        }
+        let e = exec_err(
+            &conn,
+            "UPDATE p SET id = CASE WHEN id = 1 THEN 99 WHEN id = 2 THEN 20 ELSE 1 END",
+        );
+        assert_eq!(e.sqlstate, "23001");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some("c_b_fkey"));
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (id)=(2) is referenced from table \"c\".")
+        );
+    }
+
+    // Row 1 breaks NO ACTION (1 -> 99), row 2 breaks RESTRICT (2 -> 20),
+    // row 3 repairs row 1 (3 -> 1, returning the open count to zero), and
+    // row 4 introduces a later missing-parent violation (qid = 88). Row 2's
+    // RESTRICT still precedes row 4's violation.
+    {
+        let (_io, conn) = pg_connection_with_fk();
+        for stmt in [
+            "CREATE TABLE q (id INT PRIMARY KEY)",
+            "CREATE TABLE p (id INT PRIMARY KEY, qid INT REFERENCES q(id))",
+            "CREATE TABLE c (a INT REFERENCES p(id) ON UPDATE NO ACTION, \
+             b INT REFERENCES p(id) ON UPDATE RESTRICT)",
+            "INSERT INTO q VALUES (1)",
+            "INSERT INTO p VALUES (1, 1), (2, 1), (3, 1), (4, 1)",
+            "INSERT INTO c VALUES (1, NULL), (NULL, 2)",
+        ] {
+            conn.execute(stmt).unwrap();
+        }
+        let e = exec_err(
+            &conn,
+            "UPDATE p SET id = CASE WHEN id = 1 THEN 99 WHEN id = 2 THEN 20 WHEN id = 3 THEN 1 ELSE id END, \
+             qid = CASE WHEN id = 4 THEN 88 ELSE 1 END",
+        );
+        assert_eq!(e.sqlstate, "23001");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some("c_b_fkey"));
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (id)=(2) is referenced from table \"c\".")
+        );
+    }
+
+    // Row 1 breaks child-side FK (qid = 99), row 2 breaks parent RESTRICT.
+    // Row 1's violation comes first in PostgreSQL's trigger queue.
+    {
+        let (_io, conn) = pg_connection_with_fk();
+        for stmt in [
+            "CREATE TABLE q (id INT PRIMARY KEY)",
+            "CREATE TABLE m (id INT PRIMARY KEY, qid INT REFERENCES q(id))",
+            "CREATE TABLE c (pid INT REFERENCES m(id) ON UPDATE RESTRICT)",
+            "INSERT INTO q VALUES (1)",
+            "INSERT INTO m VALUES (1, 1), (2, 1)",
+            "INSERT INTO c VALUES (2)",
+        ] {
+            conn.execute(stmt).unwrap();
+        }
+        let e = exec_err(
+            &conn,
+            "UPDATE m SET id = id + 10, qid = CASE WHEN id = 1 THEN 99 ELSE 1 END",
+        );
+        assert_eq!(e.sqlstate, "23503");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some("m_qid_fkey"));
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (qid)=(99) is not present in table \"q\".")
+        );
+    }
+
+    // CASCADE created 1st, RESTRICT created 2nd, NO ACTION created 3rd:
+    // RESTRICT runs before NO ACTION and gives 23001.
+    {
+        let (_io, conn) = pg_connection_with_fk();
+        for stmt in [
+            "CREATE TABLE p (id INT PRIMARY KEY)",
+            "CREATE TABLE s (pid INT REFERENCES p(id) ON DELETE CASCADE)",
+            "CREATE TABLE o (pid INT REFERENCES p(id) ON DELETE RESTRICT)",
+            "CREATE TABLE n (pid INT REFERENCES p(id) ON DELETE NO ACTION)",
+            "INSERT INTO p VALUES (1)",
+            "INSERT INTO s VALUES (1)",
+            "INSERT INTO o VALUES (1)",
+            "INSERT INTO n VALUES (1)",
+        ] {
+            conn.execute(stmt).unwrap();
+        }
+        let e = exec_err(&conn, "DELETE FROM p");
+        assert_eq!(e.sqlstate, "23001");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some("o_pid_fkey"));
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (id)=(1) is referenced from table \"o\".")
+        );
+    }
+
+    // CASCADE created 1st, NO ACTION created 2nd, RESTRICT created 3rd:
+    // NO ACTION precedes RESTRICT, so SQLSTATE stays 23503 (not 23001).
+    {
+        let (_io, conn) = pg_connection_with_fk();
+        for stmt in [
+            "CREATE TABLE p (id INT PRIMARY KEY)",
+            "CREATE TABLE s (pid INT REFERENCES p(id) ON DELETE CASCADE)",
+            "CREATE TABLE n (pid INT REFERENCES p(id) ON DELETE NO ACTION)",
+            "CREATE TABLE o (pid INT REFERENCES p(id) ON DELETE RESTRICT)",
+            "INSERT INTO p VALUES (1)",
+            "INSERT INTO s VALUES (1)",
+            "INSERT INTO n VALUES (1)",
+            "INSERT INTO o VALUES (1)",
+        ] {
+            conn.execute(stmt).unwrap();
+        }
+        let e = exec_err(&conn, "DELETE FROM p");
+        assert_eq!(e.sqlstate, "23503");
+    }
+}
+
 #[test]
 fn foreign_key_referenced_parent_key_shows_custom_type_values_as_the_user_wrote_them() {
     let (_io, conn) = pg_connection_with_fk();

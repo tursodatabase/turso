@@ -63,9 +63,9 @@ pub enum ForeignKeyViolation {
     ReferencedParent {
         child_table: String,
         child_columns: Vec<String>,
-        /// Whether a RESTRICT key failed the statement at once. Otherwise
-        /// the violation was counted, and it failed the statement at its
-        /// end.
+        /// Whether a non-repairable RESTRICT check caused this violation
+        /// (SQLSTATE 23001 in PostgreSQL), rather than a counted NO ACTION
+        /// violation (SQLSTATE 23503).
         restrict: bool,
     },
 }

@@ -2064,9 +2064,14 @@ fn emit_fk_delete_parent_existence_check_single(
 /// Reports that a DELETE or UPDATE removes the parent key in
 /// `parent_key_regs`, in the order of `fk_ref.parent_cols`, while a row of
 /// `fk_ref`'s child table still references it. `action` is the action of the
-/// key for that statement. A key that [restrict_fails_at_once] fails the
-/// statement here. Otherwise the violation is counted, and a later step of
-/// the statement, or a later statement for a deferred key, can repair it.
+/// key for that statement. A key that [restrict_fails_at_once] emits
+/// `Insn::FkRestrict`. Otherwise the child row is counted, and a later step of
+/// the statement, or a later statement for a deferred key, can take the count
+/// back.
+///
+/// The count carries the removed key only when it is a violation that the
+/// end of the statement reports: the key is not deferred, and it has no
+/// action that removes the reference.
 fn emit_fk_referenced_parent_violation(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -2077,9 +2082,21 @@ fn emit_fk_referenced_parent_violation(
 ) -> Result<()> {
     let fails_at_once = restrict_fails_at_once(resolver, action);
 
-    if !fails_at_once && resolver.fk_is_deferred(&fk_ref.fk) {
-        // COMMIT reports a deferred violation without the key.
-        return emit_fk_violation(program, true, None);
+    if !fails_at_once {
+        let deferred = resolver.fk_is_deferred(&fk_ref.fk);
+        // The action of the key runs after this count and takes the count back
+        // for each child row that it deletes or changes. Without constraint
+        // info, `StmtFkViolations` knows this count is a pending action rather
+        // than an open violation.
+        let action_removes_reference = match action {
+            RefAct::Cascade | RefAct::SetNull | RefAct::SetDefault => true,
+            RefAct::NoAction | RefAct::Restrict => false,
+        };
+
+        if deferred || action_removes_reference {
+            // A deferred count is for COMMIT, which reports it without the key.
+            return emit_fk_violation(program, deferred, None);
+        }
     }
 
     let mut info = ConstraintInfo {
@@ -2099,7 +2116,10 @@ fn emit_fk_referenced_parent_violation(
     emit_constraint_values_output(program, resolver, parent_table, &mut info)?;
 
     if fails_at_once {
-        emit_fk_restrict_halt(program, Some(Box::new(info)))
+        program.emit_insn(Insn::FkRestrict {
+            constraint_info: Some(Box::new(info)),
+        });
+        Ok(())
     } else {
         emit_fk_violation(program, false, Some(Box::new(info)))
     }

@@ -1001,19 +1001,15 @@ impl Statement {
         self.state.statement_times = Some(times);
     }
 
-    /// Moves the parent statement's immediate FK violation counter and error
-    /// into this subprogram so parent and child share one statement counter.
-    pub(crate) fn set_fk_immediate_violations(
-        &mut self,
-        count: isize,
-        violation: Option<LimboError>,
-    ) {
-        self.state.set_fk_immediate_violations(count, violation);
+    /// Moves the parent statement's immediate FK violation state into this
+    /// subprogram so parent and child share one statement counter.
+    pub(crate) fn set_fk_immediate_violations(&mut self, violations: vdbe::StmtFkViolations) {
+        self.state.set_fk_immediate_violations(violations);
     }
 
-    /// Moves this subprogram's immediate FK violation counter and error back
-    /// to the parent statement when the subprogram finishes.
-    pub(crate) fn take_fk_immediate_violations(&mut self) -> (isize, Option<LimboError>) {
+    /// Moves this subprogram's immediate FK violation state back to the parent
+    /// statement when the subprogram finishes.
+    pub(crate) fn take_fk_immediate_violations(&mut self) -> vdbe::StmtFkViolations {
         self.state.take_fk_immediate_violations()
     }
 

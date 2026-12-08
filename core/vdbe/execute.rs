@@ -3946,8 +3946,10 @@ pub fn halt(
 
     // Check for immediate foreign key violations.
     // Any immediate violation causes the statement subtransaction to roll back.
-    if connection.foreign_keys_enabled() && state.get_fk_immediate_violations_during_stmt() > 0 {
-        return Err(state.immediate_foreign_key_error().into());
+    if connection.foreign_keys_enabled() {
+        if let Some(err) = state.immediate_foreign_key_error() {
+            return Err(err.into());
+        }
     }
 
     // Maintain materialized views before releasing this write statement's
@@ -5293,10 +5295,7 @@ pub fn op_transaction_inner(
                                 connection.fk_deferred_violations.load(Ordering::Acquire),
                                 Ordering::SeqCst,
                             );
-                            state
-                                .fk_immediate_violations_during_stmt
-                                .store(0, Ordering::Release);
-                            state.fk_immediate_violation = None;
+                            state.fk_violations.clear();
                         }
                         if let Some(mv_store) = mv_store.as_ref() {
                             // Attached MVCC DB: open an MvStore savepoint.
@@ -6080,10 +6079,9 @@ fn finish_subprogram(
     saved_last_insert_rowid: Option<i64>,
     saved_changes_value: Option<i64>,
 ) {
-    // Move the shared statement-level immediate FK counter back to the parent
-    // before the subprogram is cached or dropped.
-    let (fk_count, fk_violation) = statement.take_fk_immediate_violations();
-    parent_state.set_fk_immediate_violations(fk_count, fk_violation);
+    // Move the shared statement-level immediate FK violation state back to the
+    // parent before the subprogram is cached or dropped.
+    parent_state.set_fk_immediate_violations(statement.take_fk_immediate_violations());
 
     // Add the subprogram's counters to the parent's now, because the parent
     // drops its cached subprogram statements when it is reset.
@@ -6202,11 +6200,10 @@ pub fn op_program(
                         (false, None, None)
                     };
 
-                // Move the parent statement's immediate FK violation counter
-                // into the subprogram so FK actions and triggers decrement and
-                // increment the same statement counter as SQLite's Vdbe.
-                let (fk_count, fk_violation) = state.take_fk_immediate_violations();
-                statement.set_fk_immediate_violations(fk_count, fk_violation);
+                // Move the parent statement's immediate FK violation state into
+                // the subprogram so FK actions and triggers share one statement
+                // counter as SQLite's Vdbe does.
+                statement.set_fk_immediate_violations(state.take_fk_immediate_violations());
 
                 *state.active_op_state.program() = OpProgramState::Step {
                     is_trigger,
@@ -18202,26 +18199,25 @@ pub fn op_fk_counter(
         insn
     );
     if !*deferred {
-        let open_before = state.get_fk_immediate_violations_during_stmt();
-        state.increment_fk_immediate_violations_during_stmt(*increment_value);
-
         if *increment_value < 0 {
-            // The counter is a total, so a decrement may repair the violation
-            // whose info is kept. Report no key rather than one that a later
-            // row added.
-            state.fk_immediate_violation = None;
-        } else if *increment_value > 0 && open_before == 0 {
-            // With no decrement since, the violation that took the count off
-            // zero is the first one still open, which PostgreSQL reports.
-            state.fk_immediate_violation = constraint_info.as_deref().map(|info| {
-                build_constraint_violation_error(
-                    program,
-                    state,
-                    Some(info),
-                    SQLITE_CONSTRAINT_FOREIGNKEY,
-                    "FOREIGN KEY constraint failed",
-                )
-            });
+            state.fk_violations.decrement(-*increment_value);
+        } else if *increment_value > 0 {
+            let error = if state.fk_violations.should_build_first_error() {
+                constraint_info.as_deref().map(|info| {
+                    build_constraint_violation_error(
+                        program,
+                        state,
+                        Some(info),
+                        SQLITE_CONSTRAINT_FOREIGNKEY,
+                        "FOREIGN KEY constraint failed",
+                    )
+                })
+            } else {
+                None
+            };
+            state
+                .fk_violations
+                .increment(*increment_value, constraint_info.is_some(), error);
         }
     } else {
         // Transaction-level counter: add/subtract for deferred FKs.
@@ -18282,19 +18278,46 @@ pub fn op_fk_check(
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
     }
-    let v = if *deferred {
-        connection.get_deferred_foreign_key_violations()
-    } else {
-        state.get_fk_immediate_violations_during_stmt()
-    };
-    if v > 0 {
-        if !*deferred {
-            return Err(state.immediate_foreign_key_error().into());
+    if *deferred {
+        if connection.get_deferred_foreign_key_violations() > 0 {
+            return Err(LimboError::ForeignKeyConstraint(
+                "FOREIGN KEY constraint failed".to_string(),
+            )
+            .into());
         }
-        return Err(
-            LimboError::ForeignKeyConstraint("FOREIGN KEY constraint failed".to_string()).into(),
-        );
+    } else if let Some(err) = state.immediate_foreign_key_error() {
+        return Err(err.into());
     }
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub fn op_fk_restrict(
+    program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(FkRestrict { constraint_info }, insn);
+    let error = build_constraint_violation_error(
+        program,
+        state,
+        constraint_info.as_deref(),
+        SQLITE_CONSTRAINT_FOREIGNKEY,
+        "FOREIGN KEY constraint failed",
+    );
+    // FIXME(pg-triggers): a RESTRICT key that the dialect checks before
+    // actions fires during row execution, while PostgreSQL checks every key
+    // at the end of the statement in its trigger queue. When no counted
+    // violation or pending action is open, fail immediately; otherwise record
+    // this RESTRICT violation so earlier actions and later repairs finish
+    // before statement end picks the earliest surviving violation. A queue of
+    // trigger events for each statement would replace this.
+    if state.fk_violations.count() == 0 {
+        return Err(error.into());
+    }
+    state.fk_violations.record_restrict(error);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
