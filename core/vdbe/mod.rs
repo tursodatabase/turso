@@ -2271,9 +2271,13 @@ impl StmtFkViolations {
 
     /// Takes back one count.
     fn repair(&mut self) {
+        assert!(
+            self.count > 0,
+            "an FK repair runs only after FkIfZero found the statement counter open"
+        );
         self.count -= 1;
 
-        if self.count <= 0 {
+        if self.count == 0 {
             self.open_violation = OpenFkViolation::None;
             if let Some(restrict) = &mut self.restrict_violation {
                 restrict.preceded_by_violation = false;
