@@ -333,15 +333,32 @@ impl Database {
             },
         };
 
-        #[cfg(feature = "uuid")]
-        crate::uuid::register_extension(&mut ext_api);
+        // These extensions register only functions, the same ones for every
+        // database. Thus they are registered one time for each process, in a
+        // symbol table of their own, and the databases share its map of
+        // functions. A database that changes its map gets its own copy.
+        static FUNCTIONS: std::sync::OnceLock<SymbolTable> = std::sync::OnceLock::new();
+        let functions = FUNCTIONS.get_or_init(|| {
+            let mut functions = SymbolTable::new();
+            // The registration writes to the symbol table of the context.
+            unsafe { (*ctx).syms = &mut functions };
+            #[cfg(feature = "uuid")]
+            crate::uuid::register_extension(&mut ext_api);
+            #[cfg(feature = "time")]
+            crate::time::register_extension(&mut ext_api);
+            #[cfg(feature = "percentile")]
+            crate::percentile::register_extension(&mut ext_api);
+            crate::regexp::register_extension(&mut ext_api);
+            unsafe { (*ctx).syms = syms };
+            assert!(
+                functions.vtab_modules.is_empty(),
+                "a shared built-in extension registered a module, which needs the schema of each database"
+            );
+            functions
+        });
+        self.builtin_syms.write().extend(functions);
         #[cfg(feature = "series")]
         crate::series::register_extension(&mut ext_api);
-        #[cfg(feature = "time")]
-        crate::time::register_extension(&mut ext_api);
-        #[cfg(feature = "percentile")]
-        crate::percentile::register_extension(&mut ext_api);
-        crate::regexp::register_extension(&mut ext_api);
         #[cfg(feature = "fs")]
         {
             let vfslist = add_builtin_vfs_extensions(Some(ext_api)).map_err(|e| e.to_string())?;
