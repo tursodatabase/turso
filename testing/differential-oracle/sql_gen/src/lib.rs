@@ -39,8 +39,10 @@ pub mod capabilities;
 pub mod context;
 pub mod edge_values;
 pub mod error;
+pub mod fk_shape;
 pub mod functions;
 pub mod generate;
+pub mod known_gap;
 pub mod policy;
 pub mod schema;
 pub mod strategy;
@@ -59,16 +61,18 @@ pub use capabilities::{
 };
 pub use context::{Context, TransactionState};
 pub use error::{GenError, GenErrorKind};
+pub use fk_shape::FkShape;
 pub use functions::{FunctionCategory, FunctionDef, SCALAR_FUNCTIONS};
+pub use known_gap::{AvoidedGaps, KnownGap};
 pub use policy::{
     BinOpCategoryWeights, BinOpWeights, CompoundOpWeights, CompoundOperatorWeights, CteConfig,
-    CteMaterializationWeights, DeleteConfig, ExprConfig, ExprWeights, FunctionConfig,
-    IdentifierConfig, InsertConfig, LiteralConfig, LiteralTypeWeights, NullsOrderWeights,
-    OrderDirectionWeights, Policy, SelectConfig, StmtWeights, StringCharset,
-    TriggerBodyStmtWeights, TriggerConfig, TriggerEventWeights, TriggerTimingWeights,
-    UnaryOpWeights, UpdateConfig, WindowFramePolicy,
+    CteMaterializationWeights, DeleteConfig, Dialect, ExprConfig, ExprWeights, FkActionWeights,
+    ForeignKeyConfig, FunctionConfig, IdentifierConfig, InsertConfig, LiteralConfig,
+    LiteralTypeWeights, NullsOrderWeights, OrderDirectionWeights, Policy, PostgresConfig,
+    SelectConfig, StmtWeights, StringCharset, TriggerBodyStmtWeights, TriggerConfig,
+    TriggerEventWeights, TriggerTimingWeights, UnaryOpWeights, UpdateConfig, WindowFramePolicy,
 };
-pub use schema::{ColumnDef, DataType, Index, Schema, SchemaBuilder, Table};
+pub use schema::{ColumnDef, DataType, FkAction, ForeignKey, Index, Schema, SchemaBuilder, Table};
 pub use strategy::{GeneratedSql, SqlStrategy};
 pub use trace::{Coverage, CoverageReport, ExprKind, Origin, OriginPath, StmtKind, TreeMode};
 
@@ -91,11 +95,12 @@ pub struct SqlGen<C: Capabilities = Full> {
 }
 
 impl<C: Capabilities> SqlGen<C> {
-    /// Create a new SqlGen with the given schema and policy.
+    /// Create a new SqlGen with the given schema and policy. Features that
+    /// have no valid form in the policy's dialect are turned off.
     pub fn new(schema: Schema, policy: Policy) -> Self {
         Self {
             schema,
-            policy,
+            policy: policy.restrict_to_dialect(),
             _cap: PhantomData,
         }
     }

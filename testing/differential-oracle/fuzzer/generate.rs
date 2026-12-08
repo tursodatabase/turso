@@ -477,6 +477,9 @@ fn to_prop_schema(schema: &sql_gen::Schema) -> sql_gen_prop::Schema {
                     sql_gen::DataType::Text => sql_gen_prop::DataType::Text,
                     sql_gen::DataType::Blob => sql_gen_prop::DataType::Blob,
                     sql_gen::DataType::Null => sql_gen_prop::DataType::Null,
+                    // SQLite introspection never reports Boolean; PostgreSQL mode
+                    // does not use the prop generator.
+                    sql_gen::DataType::Boolean => sql_gen_prop::DataType::Integer,
                     sql_gen::DataType::Numeric => sql_gen_prop::DataType::Real,
                     sql_gen::DataType::Any => sql_gen_prop::DataType::Blob,
                     // Array types have no prop equivalent — map to Blob
@@ -718,6 +721,8 @@ mod tests {
             name: name.to_string(),
             columns: vec![ColumnDef::new("x", DataType::Integer)],
             database: database.map(str::to_string),
+            foreign_keys: Vec::new(),
+            unique_keys: Vec::new(),
             strict: false,
         };
 
