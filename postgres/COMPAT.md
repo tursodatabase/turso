@@ -412,7 +412,7 @@ IN, joins, index seeks) because both store the same number and the session time
 zone is always UTC; that stops being correct once another time zone exists. So tursopg refuses a connection that asks
 for another time zone, in the `TimeZone` startup parameter or in `options`
 (`-c TimeZone=x`, `--TimeZone=x`), with 0A000. It accepts only names for UTC,
-such as `UTC`, `Etc/UTC`, `GMT` and `+00`. Like PostgreSQL, tursopg refuses the
+such as `UTC`, `Etc/UTC`, `GMT` and `+00`, and `SET TIME ZONE`, `SET TimeZone` and `set_config('TimeZone', ...)` accept the same names: another zone fails with 0A000, and a text that is no zone fails with 22023. `SHOW TimeZone` gives `Etc/UTC` unless the session set another name for UTC. Like PostgreSQL, tursopg refuses the
 comparison in a generated column, an index expression and a partial index WHERE
 (42P17, because PostgreSQL's comparison functions of the two types are not
 IMMUTABLE); a CHECK constraint and a DEFAULT allow it. A `JOIN ... USING` or NATURAL JOIN of the two is still refused. A CASE, coalesce, `greatest`, `least`, UNION,

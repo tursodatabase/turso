@@ -2,6 +2,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use turso_core::security::roles::RoleId;
+use turso_pg_tz::FoundZone;
+
+use crate::time_zone::{checked_setting, DEFAULT_TIME_ZONE};
 use turso_core::{Connection, ConnectionHooks, SavepointMemo};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +16,7 @@ pub(crate) enum SettingScope {
 #[derive(Default)]
 pub(crate) struct PgSessionState {
     settings: Mutex<ConnectionSettings>,
+    time_zone: Mutex<Option<(String, Arc<FoundZone>)>>,
     prepared: Mutex<HashMap<String, turso_pg_parser::prepared::PgPrepareStmt>>,
     /// The text of the CREATE FUNCTION statement that the session translated
     /// last, with what the statement defines. The engine gives only the
@@ -89,6 +93,23 @@ impl PgSessionState {
         let mut settings = self.settings.lock().unwrap();
         settings.save_memo_before_change(conn.has_active_root_statement(), !conn.get_auto_commit());
         mutate(&mut settings);
+    }
+
+    /// The zone that the `TimeZone` setting names.
+    pub(crate) fn time_zone(&self) -> Arc<FoundZone> {
+        let setting = self.setting("timezone");
+        let name = setting.as_deref().unwrap_or(DEFAULT_TIME_ZONE);
+        let mut cached = self.time_zone.lock().unwrap();
+        if let Some((cached_name, zone)) = cached.as_ref() {
+            if cached_name == name {
+                return zone.clone();
+            }
+        }
+        let zone = Arc::new(
+            turso_pg_tz::lookup(name).expect("the TimeZone setting names a zone that exists"),
+        );
+        *cached = Some((name.to_owned(), zone.clone()));
+        zone
     }
 
     pub(crate) fn setting(&self, name: &str) -> Option<String> {
@@ -220,11 +241,15 @@ struct Setting<T> {
 
 impl ConnectionSettings {
     pub(crate) fn get(&self, name: &str) -> Option<&str> {
-        self.current.named.get(name)?.current().as_deref()
+        self.current
+            .named
+            .get(&*setting_key(name))?
+            .current()
+            .as_deref()
     }
 
     pub(crate) fn contains(&self, name: &str) -> bool {
-        self.current.named.contains_key(name)
+        self.current.named.contains_key(&*setting_key(name))
     }
 
     pub(crate) fn current_values(&self) -> &SettingValues {
@@ -265,7 +290,7 @@ impl ConnectionSettings {
     }
 
     pub(crate) fn set(&mut self, name: &str, value: Option<String>, scope: SettingScope) {
-        let key = name.to_ascii_lowercase();
+        let key = setting_key(name).into_owned();
         self.names_as_defined
             .entry(key.clone())
             .or_insert_with(|| name.to_owned());
@@ -384,6 +409,7 @@ pub(crate) enum ConfigParameter {
     SearchPath,
     Role,
     ApplicationName,
+    TimeZone,
     Fixed(&'static FixedParameter),
 }
 
@@ -399,6 +425,8 @@ pub(crate) fn find_parameter(name: &str) -> Option<Parameter<'_>> {
         ConfigParameter::Role
     } else if name.eq_ignore_ascii_case("application_name") {
         ConfigParameter::ApplicationName
+    } else if name.eq_ignore_ascii_case("timezone") {
+        ConfigParameter::TimeZone
     } else if let Some(parameter) = FIXED_PARAMETERS
         .iter()
         .find(|parameter| parameter.name.eq_ignore_ascii_case(name))
@@ -426,6 +454,13 @@ impl ConfigParameter {
                 });
                 Ok(value.unwrap_or_default().to_owned())
             }
+            Self::TimeZone => {
+                let zone = checked_setting(value)?;
+                crate::session::session_state(conn)?.mutate(conn, |settings| {
+                    settings.set(self.name(), zone.clone(), scope);
+                });
+                Ok(zone.unwrap_or_else(|| DEFAULT_TIME_ZONE.to_owned()))
+            }
             Self::Fixed(parameter) => {
                 if let Some(value) = value {
                     parameter.validate(value)?;
@@ -447,6 +482,10 @@ impl ConfigParameter {
                 .context::<PgSessionState>()
                 .and_then(|state| state.setting(self.name()))
                 .unwrap_or_default(),
+            Self::TimeZone => conn
+                .context::<PgSessionState>()
+                .and_then(|state| state.setting(self.name()))
+                .unwrap_or_else(|| DEFAULT_TIME_ZONE.to_owned()),
             Self::Fixed(parameter) => parameter.value.to_owned(),
         }
     }
@@ -456,6 +495,7 @@ impl ConfigParameter {
             Self::SearchPath => "search_path",
             Self::Role => "role",
             Self::ApplicationName => "application_name",
+            Self::TimeZone => "TimeZone",
             Self::Fixed(parameter) => parameter.name,
         }
     }
@@ -613,6 +653,14 @@ const FIXED_PARAMETERS: &[FixedParameter] = &[
         validation: FixedValidation::Exact,
     },
 ];
+
+fn setting_key(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    }
+}
 
 #[cfg(test)]
 mod tests {

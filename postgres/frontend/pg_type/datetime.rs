@@ -18,6 +18,7 @@ mod zones;
 
 use super::{FormatName, RegisteredType};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
+use crate::time_zone::session_zone;
 pub(crate) use arithmetic::{
     date_out_of_range, date_to_timestamp, time_out_of_range, timestamp_from_unix,
     timestamp_out_of_range, timestamp_to_date, timestamp_to_time, truncate_timestamp,
@@ -152,13 +153,9 @@ impl RegisteredType for DateTime {
 }
 
 fn date_input(connection: Option<&Arc<Connection>>, text: &str) -> Result<Value> {
-    let days = match input::decode(
-        text,
-        DATE_BUFFER_LEN,
-        clock(connection),
-        session_zone(connection),
-    )
-    .map_err(|error| parse_error(error, text, DateTime::Date))?
+    let zone = session_zone(connection.map(|connection| &**connection));
+    let days = match input::decode(text, DATE_BUFFER_LEN, clock(connection), zone.zone())
+        .map_err(|error| parse_error(error, text, DateTime::Date))?
     {
         Decoded::Date { tm, .. } => tm_to_days(&tm).ok_or_else(|| out_of_range("date", text))?,
         Decoded::Epoch => UNIX_EPOCH_JDATE - POSTGRES_EPOCH_JDATE,
@@ -169,14 +166,10 @@ fn date_input(connection: Option<&Arc<Connection>>, text: &str) -> Result<Value>
 }
 
 fn time_input(connection: Option<&Arc<Connection>>, text: &str) -> Result<Value> {
-    input::decode_time_of_day(
-        text,
-        TIMESTAMP_BUFFER_LEN,
-        clock(connection),
-        session_zone(connection),
-    )
-    .map(Value::from_i64)
-    .map_err(|error| parse_error(error, text, DateTime::Time))
+    let zone = session_zone(connection.map(|connection| &**connection));
+    input::decode_time_of_day(text, TIMESTAMP_BUFFER_LEN, clock(connection), zone.zone())
+        .map(Value::from_i64)
+        .map_err(|error| parse_error(error, text, DateTime::Time))
 }
 
 fn timestamp_value(
@@ -184,13 +177,9 @@ fn timestamp_value(
     text: &str,
     kind: DateTime,
 ) -> Result<Value> {
-    let micros = match input::decode(
-        text,
-        TIMESTAMP_BUFFER_LEN,
-        clock(connection),
-        session_zone(connection),
-    )
-    .map_err(|error| parse_error(error, text, kind))?
+    let zone = session_zone(connection.map(|connection| &**connection));
+    let micros = match input::decode(text, TIMESTAMP_BUFFER_LEN, clock(connection), zone.zone())
+        .map_err(|error| parse_error(error, text, kind))?
     {
         Decoded::Date { tm, fsec, tz } => {
             let tz = (kind == DateTime::TimestampTz).then_some(tz);
@@ -201,14 +190,6 @@ fn timestamp_value(
         Decoded::Early => TIMESTAMP_NOBEGIN,
     };
     Ok(Value::from_i64(micros))
-}
-
-/// The time zone of the session that reads a text.
-///
-/// FIXME(pg-timezone): This is always UTC, because tursopg has no TimeZone setting. The setting of the session would replace it.
-fn session_zone(_connection: Option<&Arc<Connection>>) -> &'static turso_pg_tz::Zone {
-    static UTC: std::sync::OnceLock<&'static turso_pg_tz::Zone> = std::sync::OnceLock::new();
-    UTC.get_or_init(|| turso_pg_tz::zone("UTC").expect("the database has UTC").zone)
 }
 
 /// The clock as a timestamp.

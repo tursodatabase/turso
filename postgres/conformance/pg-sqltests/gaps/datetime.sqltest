@@ -632,28 +632,22 @@ expect {
     Asia/Tokyo
     2026-01-31 19:20:30+09
 }
-@sqlstate 42704
+@sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "syntax:show"
 test show-timezone {
     SHOW timezone;
 }
 expect {
     Etc/UTC
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:current_setting"
 test current-setting-timezone {
     SELECT current_setting('TimeZone');
 }
 expect {
     Etc/UTC
 }
-@sqlstate 42704
-expect @tursopg error {}
 
 @compat-gap "syntax:set"
 test set-datestyle {
