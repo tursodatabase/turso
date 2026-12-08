@@ -1,5 +1,7 @@
 use turso_core::security::permission::{Action, Object, PermissionDenied, Reason};
-use turso_core::{ConstraintKind, ConstraintViolation, DialectError, LimboError, Value};
+use turso_core::{
+    ConstraintKind, ConstraintViolation, DialectError, ForeignKeyViolation, LimboError, Value,
+};
 use turso_pg_parser::sqlstate::*;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -180,13 +182,31 @@ impl From<&LimboError> for ErrorReport {
                 // Core names the table as it is stored; the user knows it by
                 // its bare name.
                 let table = turso_core::namespace::demangle_name(true, table).1;
-                report.table_name = Some(table.to_string());
-                report.constraint_name = constraint_name(violation, table);
-                if violation.kind == ConstraintKind::NotNull {
-                    report.column_name = violation.column_names.first().cloned();
+
+                if let Some(ForeignKeyViolation::ReferencedParent {
+                    child_table,
+                    child_columns,
+                    restrict,
+                }) = &violation.foreign_key
+                {
+                    report.report_referenced_parent(
+                        violation,
+                        table,
+                        child_table,
+                        child_columns,
+                        *restrict,
+                    );
+                } else {
+                    report.table_name = Some(table.to_string());
+                    report.constraint_name = constraint_name(violation, table);
+
+                    if violation.kind == ConstraintKind::NotNull {
+                        report.column_name = violation.column_names.first().cloned();
+                    }
+
+                    report.message = constraint_message(violation, &report);
+                    report.detail = constraint_detail(violation);
                 }
-                report.message = constraint_message(violation, &report);
-                report.detail = constraint_detail(violation);
             }
         }
         if let LimboError::DependentObjects(refusal) = error {
@@ -234,11 +254,9 @@ fn constraint_name(violation: &ConstraintViolation, table: &str) -> Option<Strin
                 violation.column_names.join("_")
             ))
         }
-        ConstraintKind::ForeignKey => Some(format!(
-            "{}_{}_fkey",
-            table,
-            violation.column_names.join("_")
-        )),
+        ConstraintKind::ForeignKey => {
+            Some(default_fk_constraint_name(table, &violation.column_names))
+        }
         ConstraintKind::Check => Some(format!("{table}_check")),
         ConstraintKind::NotNull
         | ConstraintKind::Trigger
@@ -288,19 +306,15 @@ fn constraint_detail(violation: &ConstraintViolation) -> Option<String> {
     if violation.existing_row && violation.kind == ConstraintKind::Check {
         return None;
     }
-    let values = violation
-        .values
-        .iter()
-        .map(format_value)
-        .collect::<Vec<_>>()
-        .join(", ");
+    let values = format_values(&violation.values);
     if violation.row_values {
         Some(format!("Failing row contains ({values})."))
     } else if !violation.values.is_empty() {
         let columns = violation.column_names.join(", ");
-        if let Some(parent) = &violation.parent_table {
+
+        if let Some(ForeignKeyViolation::MissingParent { parent_table }) = &violation.foreign_key {
             Some(format!(
-                "Key ({columns})=({values}) is not present in table \"{parent}\"."
+                "Key ({columns})=({values}) is not present in table \"{parent_table}\"."
             ))
         } else if violation.existing_row {
             Some(format!("Key ({columns})=({values}) is duplicated."))
@@ -310,6 +324,60 @@ fn constraint_detail(violation: &ConstraintViolation) -> Option<String> {
     } else {
         None
     }
+}
+
+impl ErrorReport {
+    /// A DELETE or UPDATE of a row of `parent` removed a key that rows of
+    /// `child_table` still reference. As in PostgreSQL 18, the error names
+    /// the child table and its foreign key, and the DETAIL gives the removed
+    /// key. A RESTRICT key has its own message.
+    fn report_referenced_parent(
+        &mut self,
+        violation: &ConstraintViolation,
+        parent: &str,
+        child_table: &str,
+        child_columns: &[String],
+        restrict: bool,
+    ) {
+        let child = turso_core::namespace::demangle_name(true, child_table).1;
+        let constraint = violation
+            .constraint_name
+            .clone()
+            .unwrap_or_else(|| default_fk_constraint_name(child, child_columns));
+
+        let (setting, referenced) = if restrict {
+            ("RESTRICT setting of ", "referenced")
+        } else {
+            ("", "still referenced")
+        };
+
+        self.message = format!(
+            "update or delete on table \"{parent}\" violates {setting}foreign key constraint \"{constraint}\" on table \"{child}\""
+        );
+
+        self.detail = Some(if violation.values.is_empty() {
+            format!("Key is {referenced} from table \"{child}\".")
+        } else {
+            let columns = violation.column_names.join(", ");
+            let values = format_values(&violation.values);
+            format!("Key ({columns})=({values}) is {referenced} from table \"{child}\".")
+        });
+
+        self.table_name = Some(child.to_string());
+        self.constraint_name = Some(constraint);
+    }
+}
+
+pub(crate) fn default_fk_constraint_name(table: &str, columns: &[String]) -> String {
+    format!("{table}_{}_fkey", columns.join("_"))
+}
+
+fn format_values(values: &[Value]) -> String {
+    values
+        .iter()
+        .map(format_value)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn format_value(value: &Value) -> String {
@@ -343,7 +411,18 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
     match error {
         LimboError::ConstraintViolation(cv) => match cv.kind {
             ConstraintKind::PrimaryKey | ConstraintKind::Unique => SQLSTATE_UNIQUE_VIOLATION,
-            ConstraintKind::ForeignKey => SQLSTATE_FK_VIOLATION,
+            ConstraintKind::ForeignKey => match &cv.foreign_key {
+                Some(ForeignKeyViolation::ReferencedParent { restrict: true, .. }) => {
+                    SQLSTATE_RESTRICT_VIOLATION
+                }
+                Some(
+                    ForeignKeyViolation::MissingParent { .. }
+                    | ForeignKeyViolation::ReferencedParent {
+                        restrict: false, ..
+                    },
+                )
+                | None => SQLSTATE_FK_VIOLATION,
+            },
             ConstraintKind::NotNull => SQLSTATE_NOT_NULL_VIOLATION,
             ConstraintKind::Check => SQLSTATE_CHECK_VIOLATION,
             ConstraintKind::Trigger | ConstraintKind::Datatype | ConstraintKind::Other => {

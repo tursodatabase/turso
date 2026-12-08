@@ -33,8 +33,8 @@ use crate::{
             walk_expr, NoConstantOptReason, ReturningBufferCtx, WalkControl,
         },
         fkeys::{
-            affected_parent_fks_for_update, emit_fk_child_update_counters,
-            emit_fk_update_parent_actions, fire_fk_update_actions, has_post_update_fk_steps,
+            affected_parent_fks_for_update, emit_fk_update_checks, fire_fk_update_actions,
+            has_post_update_fk_steps,
         },
         insert::format_unique_violation_desc,
         main_loop::{CloseLoop, InitLoop, OpenLoop},
@@ -1305,7 +1305,6 @@ fn emit_update_insns<'a>(
         )?,
         _ => crate::alloc::vec![],
     };
-    let has_parent_fk_checks = !affected_parent_fks.is_empty();
     let has_parent_fk_actions = has_post_update_fk_steps(&t_ctx.resolver, &affected_parent_fks);
     let column_ctx = UpdateColumnCtx {
         cdc_update_alter_statement,
@@ -1906,7 +1905,6 @@ fn emit_update_insns<'a>(
         update_database_id,
         &affected_columns,
         &affected_parent_fks,
-        has_parent_fk_checks,
     )?;
 
     match &target_table.table {
@@ -2311,7 +2309,6 @@ fn emit_update_index_and_fk_checks(
     update_database_id: usize,
     affected_columns: &ColumnMask,
     affected_parent_fks: &[crate::schema::ResolvedFkRef],
-    has_parent_fk_checks: bool,
 ) -> Result<()> {
     // =========================================================================
     // Three-phase index update — matches SQLite's separated architecture.
@@ -2739,56 +2736,25 @@ fn emit_update_index_and_fk_checks(
     // handling: table scans see OLD values, while the NEW parent/child keys
     // live in registers until the rewrite.
     //
-    // The child-side checks come first, as in SQLite's `sqlite3FkCheck`: the
-    // row cancels the violations of its OLD child keys before the parent-side
-    // checks count the child rows that it leaves without a parent. A row that
-    // was missing its parent before the statement then cannot cancel a
-    // violation that its own update counts.
+    // Run the row's pre-rewrite FK checks in OLD-before-NEW order: Child OLD
+    // decrements, Parent OLD checks, Child NEW checks, then Parent NEW repair
+    // decrements. A REPLACE delete has already counted the child rows of the
+    // row that it removed, so REPLACE needs no special case.
     if connection.foreign_keys_enabled() {
         if let Some(table_btree) = target_table.table.btree() {
-            // Child-side checks: was the parent of the row's OLD child key
-            // missing, and does its NEW child key have a parent?
-            if t_ctx.resolver.with_schema(update_database_id, |s| {
-                s.has_child_fks(update_namespace.id, table_name)
-            }) {
-                emit_fk_child_update_counters(
-                    program,
-                    &table_btree,
-                    table_name,
-                    target_table_cursor_id,
-                    start,
-                    effective_rowid_reg,
-                    affected_columns,
-                    !affected_parent_fks.is_empty(),
-                    update_namespace,
-                    &t_ctx.resolver,
-                    layout,
-                )?;
-            }
-
-            // Parent-side checks scan child rows that point at the OLD parent
-            // key. Each match means this update may create a new violation:
-            // RESTRICT halts immediately, while NO ACTION increments the FK
-            // counter so the statement/transaction can fail later if nothing
-            // fixes it. They also scan child rows that point at the NEW
-            // parent key: each match is a counted violation that this row
-            // repairs. A REPLACE delete has already counted the child rows of
-            // the row that it removed, so REPLACE needs no special case.
-            if has_parent_fk_checks {
-                emit_fk_update_parent_actions(
-                    program,
-                    &table_btree,
-                    affected_parent_fks,
-                    indexes_to_update.iter(),
-                    target_table_cursor_id,
-                    beg,
-                    start,
-                    effective_rowid_reg,
-                    rowid_set_clause_reg,
-                    update_database_id,
-                    &t_ctx.resolver,
-                )?;
-            }
+            emit_fk_update_checks(
+                program,
+                &table_btree,
+                affected_parent_fks,
+                target_table_cursor_id,
+                beg,
+                start,
+                effective_rowid_reg,
+                affected_columns,
+                update_namespace,
+                &t_ctx.resolver,
+                layout,
+            )?;
         }
     }
 

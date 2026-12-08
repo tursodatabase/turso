@@ -3542,11 +3542,9 @@ impl SnapshotRows for PgConstraintTable {
 
             // FK constraints from foreign_keys
             for fk in &btree.foreign_keys {
-                let child_cols = fk.child_columns.join("_");
-                let conname = fk
-                    .constraint_name
-                    .clone()
-                    .unwrap_or_else(|| format!("{table_name}_{child_cols}_fkey"));
+                let conname = fk.constraint_name.clone().unwrap_or_else(|| {
+                    crate::error::default_fk_constraint_name(table_name, &fk.child_columns)
+                });
 
                 let conkey: String = fk
                     .child_columns

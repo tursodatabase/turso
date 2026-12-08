@@ -1588,6 +1588,8 @@ impl ProgramBuilder {
             if self.halt_may_abort(*err_code, *on_error) {
                 self.emitted_abort = true;
             }
+        } else if matches!(insn, Insn::FkRestrict { .. }) {
+            self.emitted_abort = true;
         }
         if let Insn::Column {
             cursor_id,

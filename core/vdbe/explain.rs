@@ -2702,9 +2702,9 @@ pub fn insn_to_row(
             0,
             String::new(),
         ),
-        Insn::FkCounter{increment_value, deferred, .. } => (
+        Insn::FkCounter{count, deferred } => (
         "FkCounter",
-            *increment_value as i64,
+            count.delta() as i64,
             *deferred as i64,
             0,
             Value::build_text(""),
@@ -2723,6 +2723,15 @@ pub fn insn_to_row(
         Insn::FkCheck{ deferred } => (
         "FkCheck",
             *deferred as i64,
+            0,
+            0,
+            Value::build_text(""),
+            0,
+            String::new(),
+        ),
+        Insn::FkRestrict { .. } => (
+            "FkRestrict",
+            0,
             0,
             0,
             Value::build_text(""),

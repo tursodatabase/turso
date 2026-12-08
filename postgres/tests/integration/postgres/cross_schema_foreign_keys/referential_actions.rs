@@ -359,11 +359,17 @@ fn on_delete_restrict_fails_before_the_cascade_of_a_key_that_is_declared_after_i
     .unwrap();
 
     // WHEN: user 1 is deleted.
-    conn.execute("DELETE FROM auth.users WHERE id = 1")
+    let error = conn
+        .execute("DELETE FROM auth.users WHERE id = 1")
         .unwrap_err();
 
-    // THEN: the delete fails, and the user and the membership stay. The
-    // SQLSTATE of the error is gap D-51.
+    // THEN: the delete fails with the error of the RESTRICT key, and the user
+    // and the membership stay.
+    assert_eq!(error.sqlstate, "23001");
+    assert_eq!(
+        error.constraint_name.as_deref(),
+        Some("memberships_owner_id_fkey")
+    );
     assert_eq!(rows(&conn, "SELECT count(*) FROM auth.users"), "1");
     assert_eq!(rows(&conn, "SELECT count(*) FROM memberships"), "1");
 }
@@ -395,12 +401,18 @@ fn on_delete_restrict_fails_when_a_cascade_through_another_table_deletes_the_row
     .unwrap();
 
     // WHEN: user 1 is deleted.
-    conn.execute("DELETE FROM auth.users WHERE id = 1")
+    let error = conn
+        .execute("DELETE FROM auth.users WHERE id = 1")
         .unwrap_err();
 
-    // THEN: the delete fails and all the rows stay. The delete of the profile
-    // would delete the invoice, but PostgreSQL checks the RESTRICT before
-    // that second delete. The SQLSTATE of the error is gap D-51.
+    // THEN: the delete fails with the error of the RESTRICT key, and all the
+    // rows stay. The delete of the profile would delete the invoice, but
+    // PostgreSQL checks the RESTRICT before that second delete.
+    assert_eq!(error.sqlstate, "23001");
+    assert_eq!(
+        error.constraint_name.as_deref(),
+        Some("invoices_user_id_fkey")
+    );
     assert_eq!(
         rows(
             &conn,
@@ -413,8 +425,8 @@ fn on_delete_restrict_fails_when_a_cascade_through_another_table_deletes_the_row
 }
 
 // D-53: ON DELETE RESTRICT after the ON DELETE CASCADE of the same child row
-// tursopg: SQLSTATE 23503 with the message of SQLite. The user and the
-// membership stay.
+// tursopg: SQLSTATE 23001 with the error of the RESTRICT key. The user and
+// the membership stay.
 // PostgreSQL: the delete succeeds. The CASCADE of the first key deletes the
 // membership before the RESTRICT of the second key looks for it.
 #[turso_macros::test]
@@ -444,7 +456,7 @@ fn gap_d_53_tursopg_returns_wrong_result_on_delete_restrict_after_a_cascade_of_t
         .unwrap_err();
 
     // THEN: the delete fails, and the user and the membership stay.
-    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(error.sqlstate, "23001");
     assert_eq!(rows(&conn, "SELECT count(*) FROM auth.users"), "1");
     assert_eq!(rows(&conn, "SELECT count(*) FROM memberships"), "1");
 }
@@ -600,8 +612,8 @@ fn create_table_accepts_a_column_reference_after_a_table_foreign_key_without_con
 }
 
 // D-54: ON UPDATE RESTRICT after the ON UPDATE CASCADE of the same child row
-// tursopg: SQLSTATE 23503 with the message of SQLite. The user keeps the old
-// key, and the post too.
+// tursopg: SQLSTATE 23001 with the error of the RESTRICT key. The user keeps
+// the old key, and the post too.
 // PostgreSQL: the update succeeds. The CASCADE of the first key changes the
 // post before the RESTRICT of the second key looks for it.
 #[turso_macros::test]
@@ -632,7 +644,7 @@ fn gap_d_54_tursopg_returns_wrong_result_on_update_restrict_after_a_cascade_of_t
         .unwrap_err();
 
     // THEN: the update fails, and the user and the post keep key 1.
-    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(error.sqlstate, "23001");
     assert_eq!(rows(&conn, "SELECT id FROM auth.users"), "1");
     assert_eq!(rows(&conn, "SELECT id, author_id FROM posts"), "10|1");
 }

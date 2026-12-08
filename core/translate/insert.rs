@@ -962,8 +962,7 @@ pub fn translate_insert(
             &btree_table,
             insertion.first_col_register(),
             insertion.key_register(),
-            inserting_multiple_rows,
-            has_after_triggers || runs_in_trigger,
+            inserting_multiple_rows || has_after_triggers || runs_in_trigger,
             resolver,
             namespace,
             &fk_layout,
@@ -2001,7 +2000,7 @@ fn emit_notnulls(
                 column_names: vec![col_name],
                 violation_regs: all_regs,
                 row_col_names: all_names,
-                parent_table: None,
+                foreign_key: None,
             };
             // HaltIfNull runs for every row, so jump over the decode of the
             // reported row unless the value is NULL.
@@ -4328,17 +4327,16 @@ fn emit_replace_delete_conflicting_row(
 /// For each outgoing FK on `child_tbl`, if the NEW tuple's FK columns are all non-NULL,
 /// verify that the referenced parent key exists.
 ///
-/// A missing parent of a deferred FK or of a multi-row insert counts a
-/// violation. For a single-row insert of an immediate FK, it halts, or, when
-/// `parent_may_come_later`, counts a violation that keeps the error info of
-/// the halt.
+/// A missing parent of a deferred FK counts a violation for COMMIT to check.
+/// For an immediate FK, it halts unless `parent_may_come_later` (a multi-row
+/// insert, an AFTER trigger, or a nested trigger program), in which case it
+/// counts a violation with the halt's error info.
 #[expect(clippy::too_many_arguments)]
 pub fn emit_fk_child_insert_checks(
     program: &mut ProgramBuilder,
     child_tbl: &BTreeTable,
     new_start_reg: usize,
     new_rowid_reg: usize,
-    inserting_multiple_rows: bool,
     parent_may_come_later: bool,
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -4350,10 +4348,12 @@ pub fn emit_fk_child_insert_checks(
     })? {
         let is_self_ref = fk_ref.is_self_referencing();
         let is_deferred = resolver.fk_is_deferred(&fk_ref.fk);
+
         let emit_missing_parent = |p: &mut ProgramBuilder| -> crate::Result<()> {
-            if is_deferred || inserting_multiple_rows {
-                return emit_fk_violation(p, is_deferred, None);
+            if is_deferred {
+                return emit_fk_violation(p, true, None);
             }
+
             let fk_col_regs: Vec<usize> = fk_ref
                 .fk
                 .child_columns
@@ -4370,6 +4370,7 @@ pub fn emit_fk_child_insert_checks(
                 &fk_ref.fk,
                 fk_col_regs,
             )?);
+
             if parent_may_come_later {
                 emit_fk_violation(p, false, Some(constraint_info))
             } else {
