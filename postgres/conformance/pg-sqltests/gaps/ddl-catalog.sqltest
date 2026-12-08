@@ -588,6 +588,68 @@ expect @tursopg {
     c2_r_s_fkey|1 2|3 2|FOREIGN KEY (r, s) REFERENCES p2(b, a)
 }
 
+# CHECK conkey lists every column that the CHECK expression uses
+@compat-gap "syntax:catalog"
+test check-conkey-is-columns-of-expression {
+    CREATE TABLE t (a int, b int CHECK (b > a), CHECK (a > 0 AND a < 10), c int CHECK (c > 0), CHECK (1 > 0), CONSTRAINT t_bc CHECK (t.c > b + a));
+    SELECT conname, conkey::text FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'c' ORDER BY conname;
+}
+expect {
+    t_a_check|{1}
+    t_bc|{3,2,1}
+    t_c_check|{3}
+    t_check|{2,1}
+    t_check1|
+}
+expect @tursopg {
+    t_a_check|1
+    t_bc|3 2 1
+    t_c_check|3
+    t_check|2 1
+    t_check1|
+}
+
+# PostgreSQL turns a row =, <>, IS [NOT] DISTINCT FROM and IN into one
+# comparison per pair of fields (make_row_comparison_op), so conkey lists
+# the columns pair by pair. A row < keeps the rows as written, and so does
+# a row inside a pair.
+@compat-gap "syntax:catalog"
+test check-conkey-of-row-comparison {
+    CREATE TABLE r (a int, b int, c int, d int,
+        CONSTRAINT eq CHECK ((a, b) = (c, d)),
+        CONSTRAINT ne CHECK ((a, b) <> (c, d)),
+        CONSTRAINT dis CHECK ((a, b) IS DISTINCT FROM (c, d)),
+        CONSTRAINT ndis CHECK ((a, b) IS NOT DISTINCT FROM (c, d)),
+        CONSTRAINT lt CHECK ((a, b) < (c, d)),
+        CONSTRAINT inn CHECK ((a, b) IN ((c, d), (d, 1))),
+        CONSTRAINT nin CHECK ((a, b) NOT IN ((c, d))),
+        CONSTRAINT rowkw CHECK (ROW(a, b) = ROW(c, d)),
+        CONSTRAINT nest CHECK ((a, (b, c)) = (a, (d, b))));
+    SELECT conname, conkey::text FROM pg_constraint WHERE conrelid = 'r'::regclass ORDER BY conname;
+}
+expect {
+    dis|{1,3,2,4}
+    eq|{1,3,2,4}
+    inn|{1,3,2,4}
+    lt|{1,2,3,4}
+    ndis|{1,3,2,4}
+    ne|{1,3,2,4}
+    nest|{1,2,3,4}
+    nin|{1,3,2,4}
+    rowkw|{1,3,2,4}
+}
+expect @tursopg {
+    dis|1 3 2 4
+    eq|1 3 2 4
+    inn|1 3 2 4
+    lt|1 2 3 4
+    ndis|1 3 2 4
+    ne|1 3 2 4
+    nest|1 2 3 4
+    nin|1 3 2 4
+    rowkw|1 3 2 4
+}
+
 # E-40: COMMENT ON TABLE + obj_description
 test comment-on-table-obj-description {
     CREATE TABLE t (id int);

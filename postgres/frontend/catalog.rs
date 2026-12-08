@@ -26,9 +26,9 @@ use turso_core::{
     },
     security::policy::RowPolicy,
     security::roles::RoleId,
-    text_array_literal, walk_expr_mut, Connection, Dialect, DialectChecks, DialectTyping, Func,
-    IOResult, LimboError, NamespaceId, NamespaceRef, OpenOptions, Register, Result, ScalarFunc,
-    Statement, Value, WalkControl, MAIN_DB_ID,
+    text_array_literal, walk_expr, walk_expr_mut, Connection, Dialect, DialectChecks,
+    DialectTyping, Func, IOResult, LimboError, NamespaceId, NamespaceRef, OpenOptions, Register,
+    Result, ScalarFunc, Statement, Value, WalkControl, MAIN_DB_ID,
 };
 use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
@@ -3612,11 +3612,7 @@ impl SnapshotRows for PgConstraintTable {
                             .name
                             .clone()
                             .unwrap_or_else(|| format!("{table_name}_check"));
-                        let conkey = chk
-                            .column
-                            .as_ref()
-                            .and_then(|name| table.get_column(name))
-                            .map(|(pos, _)| (pos + 1).to_string());
+                        let conkey = check_column_numbers_text(&chk.expr, table);
                         (conname, ConstraintKind::Check, 0, conkey)
                     }
                 };
@@ -5708,6 +5704,81 @@ fn column_numbers_text<'a>(
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The conkey of a CHECK constraint with expression `expr` on `table`: the
+/// 1-based numbers of the columns that `expr` uses, each once, in the order
+/// that they first appear, separated by spaces. None when `expr` uses no
+/// column. PostgreSQL's StoreRelCheck sets conkey this way, so a CHECK
+/// written on one column but that uses others lists them all.
+/// `turso_core::schema::collect_column_dependencies_of_expr` does not fit:
+/// it returns a set, which loses the order of first use.
+fn check_column_numbers_text(expr: &ast::Expr, table: &BTreeTable) -> Option<String> {
+    let mut numbers = Vec::new();
+    push_check_column_numbers(expr, table, &mut numbers);
+    (!numbers.is_empty()).then(|| numbers.join(" "))
+}
+
+/// Adds to `numbers` the 1-based number of each column of `table` that
+/// `expr` uses and that `numbers` does not hold yet, in the order in which
+/// PostgreSQL's analyzed expression tree holds them.
+fn push_check_column_numbers(expr: &ast::Expr, table: &BTreeTable, numbers: &mut Vec<String>) {
+    // FIXME(pg-catalog): PostgreSQL's make_row_comparison_op turns a row =
+    // or <>, and make_row_distinct_op a row IS [NOT] DISTINCT FROM, into one
+    // comparison per pair of fields. transformAExprIn does the same for each
+    // row of an IN list. So the tree holds the columns pair by pair, and
+    // conkey follows that order. A row <, <=, > or >= stays a RowCompareExpr
+    // with the rows as written, and a row in a pair stays one record. An
+    // expression tree with PostgreSQL types would give this order directly.
+    let push_pairs = |lhs: &ast::Expr, rhs: &ast::Expr, numbers: &mut Vec<String>| {
+        let (ast::Expr::Parenthesized(lhs), ast::Expr::Parenthesized(rhs)) = (lhs, rhs) else {
+            return false;
+        };
+        if lhs.len() < 2 || lhs.len() != rhs.len() {
+            return false;
+        }
+        for (lhs, rhs) in lhs.iter().zip(rhs) {
+            push_check_column_numbers(lhs, table, numbers);
+            push_check_column_numbers(rhs, table, numbers);
+        }
+        true
+    };
+    walk_expr(expr, &mut |expr| {
+        match expr {
+            ast::Expr::Id(name)
+            | ast::Expr::Qualified(_, name)
+            | ast::Expr::DoublyQualified(_, _, name) => {
+                if let Some((pos, _)) = table.get_column(name.as_str()) {
+                    let number = (pos + 1).to_string();
+                    if !numbers.contains(&number) {
+                        numbers.push(number);
+                    }
+                }
+            }
+            ast::Expr::Binary(
+                lhs,
+                ast::Operator::Equals
+                | ast::Operator::NotEquals
+                | ast::Operator::Is
+                | ast::Operator::IsNot,
+                rhs,
+            ) if push_pairs(lhs, rhs, numbers) => return Ok(WalkControl::SkipChildren),
+            ast::Expr::InList { lhs, rhs, .. }
+                if matches!(&**lhs, ast::Expr::Parenthesized(fields) if fields.len() > 1) =>
+            {
+                for row in rhs {
+                    if !push_pairs(lhs, row, numbers) {
+                        push_check_column_numbers(lhs, table, numbers);
+                        push_check_column_numbers(row, table, numbers);
+                    }
+                }
+                return Ok(WalkControl::SkipChildren);
+            }
+            _ => {}
+        }
+        Ok(WalkControl::Continue)
+    })
+    .expect("collecting the columns of a CHECK expression does not fail");
 }
 
 /// The name of relation `name` of `namespace` as PostgreSQL writes it in
