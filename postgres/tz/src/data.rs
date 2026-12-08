@@ -66,14 +66,15 @@ impl FoundZone {
     }
 }
 
-/// The zone of the database called `name`, or else the zone of the POSIX TZ string `name`.
+/// The zone of the database called `name`, or else the zone of the POSIX TZ string `name` in uppercase.
 pub fn lookup(name: &str) -> Option<FoundZone> {
     if let Some(named) = zone(name) {
         return Some(FoundZone::Database(named));
     }
+    let name = name.to_ascii_uppercase();
     Some(FoundZone::Posix {
-        name: name.to_owned(),
-        zone: Box::new(Zone::from_posix(name)?),
+        zone: Box::new(Zone::from_posix(&name)?),
+        name,
     })
 }
 

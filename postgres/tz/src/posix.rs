@@ -35,6 +35,9 @@ impl PosixRule {
     pub(crate) fn parse(spec: &str) -> Option<PosixRule> {
         let mut input = Input(spec);
         let standard_name = input.name()?;
+        if input.0.is_empty() {
+            return None;
+        }
         let standard_offset = -input.offset()?;
         let standard = ZoneType {
             utc_offset: i32::try_from(standard_offset).ok()?,
@@ -48,7 +51,10 @@ impl PosixRule {
             });
         }
         let daylight_name = input.name()?;
-        let daylight_offset = if input.0.is_empty() || input.0.starts_with(',') {
+        if daylight_name.is_empty() {
+            return None;
+        }
+        let daylight_offset = if input.0.is_empty() || input.0.starts_with([',', ';']) {
             standard_offset + 3600
         } else {
             -input.offset()?
@@ -61,9 +67,9 @@ impl PosixRule {
         let mut rules = if input.0.is_empty() {
             Input(DEFAULT_RULES)
         } else {
-            Input(input.0)
+            input
         };
-        rules.expect(',')?;
+        rules.0 = rules.0.strip_prefix([',', ';'])?;
         let start = rules.rule_date()?;
         rules.expect(',')?;
         let end = rules.rule_date()?;
@@ -126,28 +132,18 @@ impl Input<'_> {
     }
 
     fn name(&mut self) -> Option<String> {
-        let name = if let Some(quoted) = self.0.strip_prefix('<') {
+        if let Some(quoted) = self.0.strip_prefix('<') {
             let end = quoted.find('>')?;
-            let name = &quoted[..end];
-            if !name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'-')
-            {
-                return None;
-            }
             self.0 = &quoted[end + 1..];
-            name
-        } else {
-            let end = self
-                .0
-                .bytes()
-                .position(|byte| !byte.is_ascii_alphabetic())
-                .unwrap_or(self.0.len());
-            let name = &self.0[..end];
-            self.0 = &self.0[end..];
-            name
-        };
-        (name.len() >= 3).then(|| name.to_owned())
+            return Some(quoted[..end].to_owned());
+        }
+        let end = self
+            .0
+            .find(|c: char| c.is_ascii_digit() || matches!(c, ',' | '-' | '+'))
+            .unwrap_or(self.0.len());
+        let name = &self.0[..end];
+        self.0 = &self.0[end..];
+        Some(name.to_owned())
     }
 
     fn number(&mut self, min: i64, max: i64) -> Option<i64> {

@@ -176,12 +176,14 @@ fn a_posix_number_may_have_leading_zeros() {
 fn a_bad_posix_string_is_not_a_zone() {
     for spec in [
         "",
-        "5EDT",
-        "ab5",
         "EST",
         "EST5EDT,M13.1.0,M11.1.0",
         "EST5EDT,M3.2.0",
-        "EST5x",
+        "EST5EDT,M3.2.0,M11.1.0,",
+        "a1,M3.2.0,M11.1.0",
+        "a1b;M3.2.0;M11.1.0",
+        "abc+168",
+        "<abc",
     ] {
         assert!(Zone::from_posix(spec).is_none(), "{spec}");
     }
@@ -241,4 +243,25 @@ fn a_lookup_prefers_the_database_and_falls_back_to_a_posix_string() {
     assert_eq!(posix.name(), "XYZ5ABC");
     assert_eq!(posix.zone().offset_at(0).utc_offset, -18000);
     assert!(lookup("nonsense").is_none());
+}
+
+#[test]
+fn a_posix_string_takes_any_abbreviation_and_the_first_separator_of_a_rule_can_be_a_semicolon() {
+    for spec in [
+        "ab5",
+        "5EDT",
+        "z10:00",
+        "<a b>-3",
+        "<a>1<b>;M3.2.0,M11.1.0",
+        "abc+167",
+    ] {
+        assert!(Zone::from_posix(spec).is_some(), "{spec}");
+    }
+}
+
+#[test]
+fn a_lookup_of_a_posix_string_uses_uppercase() {
+    let found = lookup("pst8").unwrap();
+    assert_eq!(found.name(), "PST8");
+    assert_eq!(found.zone().offset_at(0).abbreviation, "PST");
 }
