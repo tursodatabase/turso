@@ -14776,3 +14776,63 @@ fn test_connect_blocking_waits_for_mvcc_checkpoint() {
         "checkpoint must not fail after on_checkpoint_start under concurrent blocking connects"
     );
 }
+
+#[test]
+fn test_blocking_connect_io_error_releases_wal_read_lock() {
+    use crate::queued_io::{QueuedIo, QueuedIoOpKind};
+    use turso_core::OpenOptions;
+
+    for mvcc in [false, true] {
+        let inner = Arc::new(turso_core::MemoryIO::new());
+        let io = Arc::new(QueuedIo::new_with_io(inner));
+        let path = if mvcc {
+            ":connect-io-err-mvcc:"
+        } else {
+            ":connect-io-err-wal:"
+        };
+        let opts = OpenOptions::new(Arc::new(turso_sqlite::SqliteDialect))
+            .db_opts(DatabaseOpts::new().with_mvcc(mvcc));
+        let db = Database::open(io.clone(), path, opts).unwrap();
+        let owner = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        if mvcc {
+            owner
+                .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+                .unwrap();
+        }
+        owner.execute("CREATE TABLE t(v TEXT)").unwrap();
+        owner.execute("INSERT INTO t VALUES ('seed')").unwrap();
+        owner.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        owner.execute("INSERT INTO t VALUES ('after')").unwrap();
+
+        // Fail the next pread (page-1 read during blocking connect `_init`).
+        io.fail_next_request(QueuedIoOpKind::Pread);
+        let err = match db.connect(ConnectOpts::new(SessionRole::Superuser)) {
+            Ok(_) => panic!("expected blocking connect to fail on injected page-1 pread error"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, LimboError::CompletionError(_)),
+            "expected CompletionError (mvcc={mvcc}), got {err:?}"
+        );
+
+        // The failed connect must have cancelled its InitState and released the WAL read lock.
+        let rows = owner
+            .prepare("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap_or_else(|e| {
+                panic!("TRUNCATE checkpoint after failed connect must succeed (mvcc={mvcc}): {e:?}")
+            });
+        assert_eq!(
+            rows,
+            vec![vec![
+                Value::from_i64(0),
+                Value::from_i64(0),
+                Value::from_i64(0),
+            ]],
+            "expected clean TRUNCATE checkpoint after failed connect (mvcc={mvcc})"
+        );
+    }
+}

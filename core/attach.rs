@@ -513,11 +513,21 @@ impl Connection {
                     }));
                 }
                 AttachDatabaseState::Init(init) => {
-                    let mut pager = Arc::new(crate::return_if_io!(init.db._init_nonblock(
+                    let pager = match init.db._init_nonblock(
                         &mut init.init_st,
                         init.encryption_key.as_ref(),
                         None,
-                    )));
+                    )? {
+                        crate::IOResult::Done(pager) => pager,
+                        crate::IOResult::IO(io)
+                            if matches!(init.init_st, crate::InitState::AcquireReadTx { .. })
+                                && io.is_explicit_yield() =>
+                        {
+                            return Err(LimboError::Busy.into());
+                        }
+                        crate::IOResult::IO(io) => return Ok(crate::IOResult::IO(io)),
+                    };
+                    let mut pager = Arc::new(pager);
 
                     if !init.attached_is_fresh {
                         self.reject_initialized_attach_mismatches(&init.alias, &init.db, &pager)?;

@@ -2026,8 +2026,9 @@ impl Database {
                                 self.io.sleep(std::time::Duration::from_micros(delay_us));
                             }
                         }
-                    } else {
-                        io.wait(self.io.as_ref())?;
+                    } else if let Err(err) = io.wait(self.io.as_ref()) {
+                        st.cancel();
+                        return Err(err);
                     }
                 }
                 Err(err) => {
