@@ -2003,19 +2003,45 @@ expect {
     joined_c|third
 }
 
-@skip-if postgres "PostgreSQL replaces the built-in comment of the schema public"
-test comment-on-the-public-schema-is-refused {
+test comment-on-the-public-schema-replaces-its-built-in-comment {
     COMMENT ON SCHEMA public IS 'mine';
+    SELECT description FROM pg_description
+    WHERE objoid = 2200 AND classoid = 2615 AND objsubid = 0;
+    SELECT obj_description(2200, 'pg_namespace');
+    SELECT count(*) FROM pg_description
+    WHERE description IN ('mine', 'standard public schema');
 }
-@sqlstate 0A000
-expect error {COMMENT ON a built-in object is not supported}
+expect {
+    mine
+    mine
+    1
+}
 
-@skip-if postgres "PostgreSQL removes the built-in comment of the schema public"
-test comment-on-the-public-schema-is-null-is-refused {
+test comment-on-the-public-schema-is-null-deletes-its-built-in-comment {
     COMMENT ON SCHEMA public IS NULL;
+    SELECT count(*) FROM pg_description
+    WHERE objoid = 2200 AND classoid = 2615 AND objsubid = 0;
+    SELECT obj_description(2200, 'pg_namespace') IS NULL;
+    COMMENT ON SCHEMA public IS 'back';
+    SELECT obj_description(2200, 'pg_namespace');
 }
-@sqlstate 0A000
-expect error {COMMENT ON a built-in object is not supported}
+expect {
+    0
+    t
+    back
+}
+
+test a-rollback-gives-the-built-in-comment-of-the-public-schema-back {
+    BEGIN;
+    COMMENT ON SCHEMA public IS NULL;
+    SELECT obj_description(2200, 'pg_namespace') IS NULL;
+    ROLLBACK;
+    SELECT obj_description(2200, 'pg_namespace');
+}
+expect {
+    t
+    standard public schema
+}
 
 test obj-description-reads-the-comment-of-the-public-schema {
     SELECT obj_description(oid, 'pg_namespace'), obj_description(oid, 'pg_class')

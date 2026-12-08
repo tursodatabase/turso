@@ -18,12 +18,13 @@ pub(crate) struct TableInit {
 
 /// Every table of the frontend, in the order in which they are created.
 /// The stored tables of the catalog tables come after them.
-static TABLE_INITS: [TableInit; 5] = [
+static TABLE_INITS: [TableInit; 6] = [
     oids::TABLE_INIT,
     namespaces::TABLE_INIT,
     classes::TABLE_INIT,
     roles::TABLE_INIT,
     auth_members::TABLE_INIT,
+    catalog_table::TABLE_INIT,
 ];
 
 /// The statements that create the frontend's tables that `schema` lacks.
