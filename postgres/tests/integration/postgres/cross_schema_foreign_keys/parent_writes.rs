@@ -2,7 +2,7 @@
 //! in another schema. The foreign keys here have no `ON DELETE` or
 //! `ON UPDATE` action, or the action `RESTRICT`.
 
-use super::{connect_to_users_and_profiles, connect_with_foreign_keys, rows};
+use super::{connect_to_users_and_profiles, rows};
 use crate::common::TempDatabase;
 
 #[turso_macros::test]
@@ -64,7 +64,7 @@ fn delete_of_several_rows_with_one_referenced_row_deletes_none(db: TempDatabase)
 #[turso_macros::test]
 fn delete_of_a_public_row_that_a_table_of_a_schema_references_fails(db: TempDatabase) {
     // GIVEN: an order in `app` that references customer 1 in `public`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA app;
          CREATE TABLE customers (id int PRIMARY KEY);
@@ -194,7 +194,7 @@ fn upsert_of_a_referenced_row_that_keeps_its_key_is_accepted(db: TempDatabase) {
 fn gap_d_51_delete_of_a_row_referenced_with_on_delete_restrict(db: TempDatabase) {
     // GIVEN: a profile in `public` that references user 1 in `auth` with
     // `ON DELETE RESTRICT`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
