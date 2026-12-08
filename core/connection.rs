@@ -5975,7 +5975,7 @@ impl SymbolTable {
         registrations.push(registration);
     }
 
-    pub(crate) fn resolve_collation(&self, name: &str) -> Option<TextCollation> {
+    pub fn resolve_collation(&self, name: &str) -> Option<TextCollation> {
         self.collations
             .get(crate::util::fold_ascii_case(name).as_ref())
             .map(|external| external.collation)
