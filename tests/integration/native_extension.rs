@@ -104,6 +104,197 @@ impl ScalarCall for TypedNan {
 }
 
 #[test]
+fn native_scalar_overloads_prefer_exact_then_finite_then_variadic() {
+    let conn = connection(
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .extension_function(
+                ExternalFunc::new_native_scalar(
+                    "native_overload".into(),
+                    FunctionArity::OneOf(&[1, 3]),
+                    false,
+                    NullToNine,
+                )
+                .unwrap(),
+            )
+            .extension_function(
+                ExternalFunc::new_native_scalar(
+                    "native_overload".into(),
+                    FunctionArity::Exact(1),
+                    false,
+                    Nine,
+                )
+                .unwrap(),
+            )
+            .extension_function(
+                ExternalFunc::new_native_scalar(
+                    "native_overload".into(),
+                    FunctionArity::Variadic,
+                    false,
+                    Nine,
+                )
+                .unwrap(),
+            ),
+    );
+    for (sql, expected) in [
+        ("SELECT native_overload(7)", 9),
+        ("SELECT native_overload(7,8)", 9),
+        ("SELECT native_overload(7,8,9)", 7),
+    ] {
+        assert_eq!(
+            conn.prepare(sql).unwrap().run_collect_rows().unwrap(),
+            vec![vec![Value::from_i64(expected)]]
+        );
+    }
+    let mut listed = conn
+        .get_syms_functions()
+        .into_iter()
+        .filter(|(name, _, _, _)| name == "native_overload")
+        .map(|(_, _, argc, _)| argc)
+        .collect::<Vec<_>>();
+    listed.sort_unstable();
+    assert_eq!(listed, vec![-1, 1, 1, 3]);
+}
+
+#[test]
+fn vacuum_keeps_functions_that_have_several_argument_counts() {
+    let conn = connection(
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .extension_function(
+                ExternalFunc::new_native_scalar(
+                    "native_overload".into(),
+                    FunctionArity::Exact(1),
+                    true,
+                    Nine,
+                )
+                .unwrap(),
+            )
+            .extension_function(
+                ExternalFunc::new_native_scalar(
+                    "native_overload".into(),
+                    FunctionArity::Exact(2),
+                    true,
+                    Nine,
+                )
+                .unwrap(),
+            ),
+    );
+    // VACUUM INTO replays the schema on a new connection. The schema calls
+    // the function, so that connection must get both registrations.
+    conn.execute("CREATE TABLE t(x CHECK (native_overload(x) = native_overload(x, 1)))")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("vacuum-into.db");
+    conn.execute(format!("VACUUM INTO '{}'", output.display()))
+        .unwrap();
+    assert_eq!(
+        conn.prepare("SELECT x FROM t")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        vec![vec![Value::from_i64(1)]]
+    );
+}
+
+#[test]
+fn native_scalar_minimum_argument_count_is_kept() {
+    let conn = connection(
+        OpenOptions::new(Arc::new(SqliteDialect)).extension_function(
+            ExternalFunc::new_native_scalar(
+                "native_at_least_one".into(),
+                FunctionArity::AtLeast(1),
+                false,
+                Nine,
+            )
+            .unwrap(),
+        ),
+    );
+    assert_eq!(
+        conn.prepare("SELECT native_at_least_one(1, 2)")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        vec![vec![Value::from_i64(9)]]
+    );
+    let error = conn
+        .prepare("SELECT native_at_least_one()")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("native_at_least_one"), "{error}");
+}
+
+#[test]
+fn native_scalar_signature_replacement_wins_equal_specificity() {
+    let conn = connection(
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .extension_function(
+                ExternalFunc::new_native_scalar(
+                    "native_replaced_overlap".into(),
+                    FunctionArity::OneOf(&[1, 2]),
+                    false,
+                    NullToNine,
+                )
+                .unwrap(),
+            )
+            .extension_function(
+                ExternalFunc::new_native_scalar(
+                    "native_replaced_overlap".into(),
+                    FunctionArity::OneOf(&[1, 3]),
+                    false,
+                    Nine,
+                )
+                .unwrap(),
+            )
+            .extension_function(
+                ExternalFunc::new_native_scalar(
+                    "native_replaced_overlap".into(),
+                    FunctionArity::OneOf(&[2, 1]),
+                    false,
+                    ConstantScalar(30),
+                )
+                .unwrap(),
+            ),
+    );
+    for (sql, expected) in [
+        ("SELECT native_replaced_overlap(7)", 30),
+        ("SELECT native_replaced_overlap(7,8)", 30),
+        ("SELECT native_replaced_overlap(7,8,9)", 9),
+    ] {
+        assert_eq!(
+            conn.prepare(sql).unwrap().run_collect_rows().unwrap(),
+            vec![vec![Value::from_i64(expected)]]
+        );
+    }
+    let mut listed = conn
+        .get_syms_functions()
+        .into_iter()
+        .filter(|(name, _, _, _)| name == "native_replaced_overlap")
+        .map(|(_, _, argc, _)| argc)
+        .collect::<Vec<_>>();
+    listed.sort_unstable();
+    assert_eq!(listed, vec![1, 1, 2, 3]);
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ConstantScalar(i64);
+
+impl ScalarFunction for ConstantScalar {
+    type Call = Self;
+
+    fn create_call(&self) -> Result<Self::Call> {
+        Ok(*self)
+    }
+}
+
+impl ScalarCall for ConstantScalar {
+    type Output = i64;
+
+    fn step(&mut self, _context: &ScalarFuncContext<'_>, _args: &[Register]) -> IOResultOr<i64> {
+        Ok(IOResult::Done(self.0))
+    }
+}
+
+#[test]
 fn native_scalar_accepts_only_declared_argument_counts() {
     for arity in [
         FunctionArity::OneOf(&[]),
@@ -913,7 +1104,7 @@ fn rejected_c_functions_leave_context_ownership_with_the_caller() {
     let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)));
     let api = unsafe { conn._build_turso_ext() };
     let name = std::ffi::CString::new("rejected").unwrap();
-    let function_count = conn.syms.read().functions.len();
+    let function_count = conn.syms.read().all_functions().count();
     for aggregate in [false, true] {
         for register in [false, true] {
             let drops = Arc::new(AtomicUsize::new(0));
@@ -947,7 +1138,7 @@ fn rejected_c_functions_leave_context_ownership_with_the_caller() {
                     }
                 };
                 assert_eq!(code, ResultCode::InvalidArgs);
-                assert_eq!(conn.syms.read().functions.len(), function_count);
+                assert_eq!(conn.syms.read().all_functions().count(), function_count);
             } else {
                 let result = if aggregate {
                     ExternalFunc::new_aggregate(
@@ -3139,9 +3330,8 @@ fn declared_return_type_of_extension_functions_matches_what_they_return() {
     let declared: Vec<(String, ReturnType)> = conn
         .syms
         .read()
-        .functions
-        .iter()
-        .filter_map(|(name, func)| func.func.return_type().map(|t| (name.clone(), t)))
+        .all_functions()
+        .filter_map(|func| func.func.return_type().map(|t| (func.name.clone(), t)))
         .collect();
     assert!(!declared.is_empty());
 

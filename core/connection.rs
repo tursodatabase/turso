@@ -4641,8 +4641,7 @@ impl Connection {
     pub fn get_syms_functions(&self) -> Vec<(String, bool, i32, bool)> {
         self.syms
             .read()
-            .functions
-            .values()
+            .all_functions()
             .flat_map(|f| {
                 let is_agg = f.func.is_aggregate();
                 f.func.arg_counts().into_iter().map(move |argc| {
@@ -4657,15 +4656,35 @@ impl Connection {
             .collect()
     }
 
+    pub fn external_function_signature(
+        &self,
+        name: &str,
+        argc: i32,
+    ) -> Option<Arc<function::ExternalFunc>> {
+        self.syms
+            .read()
+            .function_with_arg_count(&crate::util::fold_ascii_case(name), argc)
+            .cloned()
+    }
+
+    pub fn unregister_external_function(&self, name: &str, argc: i32) {
+        let name = crate::util::fold_ascii_case(name);
+        if self.syms.write().delete_function(&name, argc) {
+            self.bump_prepare_context_generation();
+        }
+    }
+
+    /// Registers a collation. Returns the collation that it replaces, so
+    /// that the caller can drop it after it releases its own locks.
     pub fn register_external_collation(
         &self,
         name: String,
         context: usize,
         callback: crate::ContextCollationFunction,
         context_destructor: Option<crate::ContextDestructor>,
-    ) {
+    ) -> Option<Arc<function::ExternalCollation>> {
         let normalized_name = crate::util::fold_ascii_case(&name);
-        Arc::make_mut(&mut self.syms.write().collations).insert(
+        let previous = Arc::make_mut(&mut self.syms.write().collations).insert(
             normalized_name.clone(),
             function::ExternalCollation::new(
                 normalized_name,
@@ -4675,15 +4694,21 @@ impl Connection {
             ),
         );
         self.bump_prepare_context_generation();
+        previous
     }
 
-    pub fn unregister_external_collation(&self, name: &str) {
-        if Arc::make_mut(&mut self.syms.write().collations)
-            .remove(&crate::util::fold_ascii_case(name))
-            .is_some()
-        {
+    /// Removes a collation. Returns the removed collation, so that the
+    /// caller can drop it after it releases its own locks.
+    pub fn unregister_external_collation(
+        &self,
+        name: &str,
+    ) -> Option<Arc<function::ExternalCollation>> {
+        let previous = Arc::make_mut(&mut self.syms.write().collations)
+            .remove(&crate::util::fold_ascii_case(name));
+        if previous.is_some() {
             self.bump_prepare_context_generation();
         }
+        previous
     }
 
     /// The custom collations registered on this connection. A program keeps
@@ -5453,6 +5478,40 @@ pub type Row = vdbe::Row;
 
 pub type StepResult = vdbe::StepResult;
 
+/// One registration of a function name that has several.
+#[derive(Debug, Clone)]
+enum FunctionRegistration {
+    Live(Arc<function::ExternalFunc>),
+    /// A deleted exact argument count. A call with this count must not use a
+    /// variadic registration of the same name.
+    Deleted(i32),
+}
+
+impl FunctionRegistration {
+    fn function(&self) -> Option<&Arc<function::ExternalFunc>> {
+        match self {
+            Self::Live(function) => Some(function),
+            Self::Deleted(_) => None,
+        }
+    }
+
+    fn arg_counts(&self) -> Vec<i32> {
+        match self {
+            Self::Live(function) => sorted_arg_counts(function),
+            Self::Deleted(argc) => vec![*argc],
+        }
+    }
+
+    fn matches_arg_count(&self, arg_count: usize) -> bool {
+        match self {
+            // The function knows limits that its argument counts lose, such
+            // as the minimum of a variadic function.
+            Self::Live(function) => function.func.matches_arg_count(arg_count),
+            Self::Deleted(argc) => *argc < 0 || *argc as usize == arg_count,
+        }
+    }
+}
+
 /// The functions, collations and modules of a connection or of a database.
 ///
 /// Each map is in an [Arc], so that a connection shares the maps of the
@@ -5460,7 +5519,14 @@ pub type StepResult = vdbe::StepResult;
 /// [Arc::make_mut], so that the change is visible only to its owner.
 #[derive(Default, Clone)]
 pub struct SymbolTable {
-    pub functions: Arc<HashMap<String, Arc<function::ExternalFunc>>>,
+    /// The functions of the names that have one registration. Most names
+    /// have one, so this map keeps them without more allocations. It is
+    /// private, because code that uses only this map misses the names in
+    /// `overloaded_functions`.
+    functions: Arc<HashMap<String, Arc<function::ExternalFunc>>>,
+    /// The registrations of the names that have several argument counts or a
+    /// deleted argument count. A name is in `functions` or here, not in both.
+    overloaded_functions: Arc<HashMap<String, Vec<FunctionRegistration>>>,
     /// The functions that typed calls run, by the id the dialect registered
     /// them with. A call by name does not find them.
     pub functions_by_id: Arc<HashMap<ast::FunctionId, Arc<function::ExternalFunc>>>,
@@ -5480,6 +5546,7 @@ impl std::fmt::Debug for SymbolTable {
         f.debug_struct("SymbolTable")
             .field("functions", &self.functions)
             .field("functions_by_id", &self.functions_by_id)
+            .field("overloaded_functions", &self.overloaded_functions)
             .field("collations", &self.collations)
             .finish()
     }
@@ -5516,9 +5583,21 @@ impl SymbolTable {
         name: &str,
         arg_count: usize,
     ) -> Option<Arc<function::ExternalFunc>> {
-        self.function_named(name)
-            .filter(|func| func.func.matches_arg_count(arg_count))
-            .cloned()
+        if let Some(function) = named(&self.functions, name) {
+            return function
+                .func
+                .matches_arg_count(arg_count)
+                .then(|| function.clone());
+        }
+        named(&self.overloaded_functions, name)?
+            .iter()
+            .rev()
+            .filter(|registration| registration.matches_arg_count(arg_count))
+            .min_by_key(|registration| {
+                let arg_counts = registration.arg_counts();
+                (arg_counts.contains(&-1), arg_counts.len())
+            })
+            .and_then(|registration| registration.function().cloned())
     }
 
     /// The function registered under `id` that takes `arg_count` arguments.
@@ -5534,11 +5613,130 @@ impl SymbolTable {
     }
 
     /// The function with the name `name`, whatever number of arguments it
-    /// takes.
+    /// takes. When several are registered, the last one registered.
     pub(crate) fn function_named(&self, name: &str) -> Option<&Arc<function::ExternalFunc>> {
-        self.functions
+        named(&self.functions, name).or_else(|| {
+            named(&self.overloaded_functions, name)?
+                .iter()
+                .rev()
+                .find_map(FunctionRegistration::function)
+        })
+    }
+
+    /// Every registered function, once for each registration.
+    pub fn all_functions(&self) -> impl Iterator<Item = &Arc<function::ExternalFunc>> {
+        self.functions.values().chain(
+            self.overloaded_functions
+                .values()
+                .flatten()
+                .filter_map(FunctionRegistration::function),
+        )
+    }
+
+    /// The function registered for exactly the argument count `argc`.
+    fn function_with_arg_count(
+        &self,
+        name: &str,
+        argc: i32,
+    ) -> Option<&Arc<function::ExternalFunc>> {
+        if let Some(function) = self.functions.get(name) {
+            return (sorted_arg_counts(function) == [argc]).then_some(function);
+        }
+        self.overloaded_functions
+            .get(name)?
+            .iter()
+            .find(|registration| registration.arg_counts() == [argc])?
+            .function()
+    }
+
+    pub fn insert_function(&mut self, name: String, function: Arc<function::ExternalFunc>) {
+        self.insert_function_registration(name, FunctionRegistration::Live(function));
+    }
+
+    /// Deletes the registration for exactly the argument count `argc`.
+    /// Returns false if there is none.
+    fn delete_function(&mut self, name: &str, argc: i32) -> bool {
+        if let Some(function) = self.functions.get(name) {
+            if sorted_arg_counts(function) != [argc] {
+                return false;
+            }
+            Arc::make_mut(&mut self.functions).remove(name);
+            return true;
+        }
+        if !self
+            .overloaded_functions
             .get(name)
-            .or_else(|| self.functions.get(&crate::util::fold_ascii_case(name)))
+            .is_some_and(|registrations| {
+                registrations
+                    .iter()
+                    .any(|registration| registration.arg_counts() == [argc])
+            })
+        {
+            return false;
+        }
+        // Copy the map only when there is a registration to delete, because
+        // the map can be shared with the built-in symbols of the database.
+        let Some(registration) = Arc::make_mut(&mut self.overloaded_functions)
+            .get_mut(name)
+            .and_then(|registrations| {
+                registrations
+                    .iter_mut()
+                    .find(|registration| registration.arg_counts() == [argc])
+            })
+        else {
+            return false;
+        };
+        *registration = FunctionRegistration::Deleted(argc);
+        true
+    }
+
+    /// Removes all registrations of the name `name`. Returns false if there
+    /// is none.
+    pub(crate) fn remove_functions(&mut self, name: &str) -> bool {
+        let single = self.functions.contains_key(name);
+        let overloaded = self.overloaded_functions.contains_key(name);
+        if single {
+            Arc::make_mut(&mut self.functions).remove(name);
+        }
+        if overloaded {
+            Arc::make_mut(&mut self.overloaded_functions).remove(name);
+        }
+        single || overloaded
+    }
+
+    fn insert_function_registration(&mut self, name: String, registration: FunctionRegistration) {
+        let functions = Arc::make_mut(&mut self.functions);
+        let registrations = match Arc::make_mut(&mut self.overloaded_functions).entry(name) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let previous = functions.remove(entry.key());
+                match (previous, registration) {
+                    (None, FunctionRegistration::Live(function)) => {
+                        functions.insert(entry.into_key(), function);
+                        return;
+                    }
+                    (Some(previous), FunctionRegistration::Live(function))
+                        if sorted_arg_counts(&previous) == sorted_arg_counts(&function) =>
+                    {
+                        functions.insert(entry.into_key(), function);
+                        return;
+                    }
+                    (previous, registration) => {
+                        let registrations = entry.insert(
+                            previous
+                                .map(FunctionRegistration::Live)
+                                .into_iter()
+                                .collect(),
+                        );
+                        registrations.push(registration);
+                        return;
+                    }
+                }
+            }
+        };
+        let arg_counts = registration.arg_counts();
+        registrations.retain(|old| old.arg_counts() != arg_counts);
+        registrations.push(registration);
     }
 
     pub fn resolve_collation(&self, name: &str) -> Option<TextCollation> {
@@ -5548,13 +5746,30 @@ impl SymbolTable {
     }
 
     pub fn extend(&mut self, other: &SymbolTable) {
-        extend_symbol_map(&mut self.functions, &other.functions);
+        self.extend_functions(other);
         extend_symbol_map(&mut self.functions_by_id, &other.functions_by_id);
         extend_symbol_map(&mut self.collations, &other.collations);
         extend_symbol_map(&mut self.vtabs, &other.vtabs);
         extend_symbol_map(&mut self.vtab_modules, &other.vtab_modules);
         extend_symbol_map(&mut self.index_methods, &other.index_methods);
         extend_symbol_map(&mut self.table_overlays, &other.table_overlays);
+    }
+
+    /// Copies every function registration of `other`, for all argument counts.
+    pub(crate) fn extend_functions(&mut self, other: &SymbolTable) {
+        if self.functions.is_empty() && self.overloaded_functions.is_empty() {
+            self.functions = Arc::clone(&other.functions);
+            self.overloaded_functions = Arc::clone(&other.overloaded_functions);
+            return;
+        }
+        for (name, function) in other.functions.iter() {
+            self.insert_function(name.clone(), function.clone());
+        }
+        for (name, registrations) in other.overloaded_functions.iter() {
+            for registration in registrations {
+                self.insert_function_registration(name.clone(), registration.clone());
+            }
+        }
     }
 }
 
@@ -5575,6 +5790,26 @@ pub(crate) fn extend_symbol_map<K: Clone + Eq + std::hash::Hash, V: Clone>(
     for (key, value) in source.iter() {
         target.insert(key.clone(), value.clone());
     }
+}
+
+/// The value of `name` in `map`, by the exact name or else by the name with
+/// ASCII case folded.
+fn named<'a, V>(map: &'a HashMap<String, V>, name: &str) -> Option<&'a V> {
+    if map.is_empty() {
+        // Folding the case allocates. Most connections have no functions of
+        // their own.
+        return None;
+    }
+    map.get(name)
+        .or_else(|| map.get(&crate::util::fold_ascii_case(name)))
+}
+
+/// The argument counts of `function`, sorted and without duplicates.
+fn sorted_arg_counts(function: &function::ExternalFunc) -> Vec<i32> {
+    let mut arg_counts = function.func.arg_counts();
+    arg_counts.sort_unstable();
+    arg_counts.dedup();
+    arg_counts
 }
 
 /// `SELECT * FROM <table>`.

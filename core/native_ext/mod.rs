@@ -86,7 +86,7 @@ impl NativeExtensions {
     pub(crate) fn register(&self, db: &Database) -> Result<()> {
         let mut syms = db.builtin_syms.write();
         for function in &self.functions {
-            Arc::make_mut(&mut syms.functions).insert(function.name.clone(), function.clone());
+            syms.insert_function(function.name.clone(), function.clone());
         }
         for (id, function) in &self.functions_by_id {
             Arc::make_mut(&mut syms.functions_by_id).insert(*id, function.clone());
