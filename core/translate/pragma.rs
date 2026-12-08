@@ -33,6 +33,7 @@ use crate::{
     bail_parse_error, CaptureDataChangesInfo, LimboError, Numeric, Result, Value,
     CDC_VERSION_CURRENT,
 };
+use std::borrow::Cow;
 use std::str::FromStr;
 use strum::IntoEnumIterator;
 
@@ -282,39 +283,16 @@ pub fn translate_pragma(
             schema_was_explicit,
             program,
         )?,
-        Some(ast::PragmaBody::Equals(value) | ast::PragmaBody::Call(value)) => match pragma {
-            // These pragmas take a parameter but are queries, not setters
-            PragmaName::IndexInfo
-            | PragmaName::IndexXinfo
-            | PragmaName::IndexList
-            | PragmaName::ForeignKeyCheck
-            | PragmaName::ForeignKeyList
-            | PragmaName::TableList
-            | PragmaName::TableInfo
-            | PragmaName::TableXinfo
-            | PragmaName::IntegrityCheck
-            | PragmaName::DatabaseList
-            | PragmaName::QuickCheck => query_pragma(
-                pragma,
-                resolver,
-                Some(*value),
-                pager,
-                connection,
-                namespace,
-                schema_was_explicit,
-                program,
-            )?,
-            _ => update_pragma(
-                pragma,
-                resolver,
-                *value,
-                pager,
-                connection,
-                namespace,
-                schema_was_explicit,
-                program,
-            )?,
-        },
+        Some(ast::PragmaBody::Equals(value) | ast::PragmaBody::Call(value)) => update_pragma(
+            pragma,
+            resolver,
+            *value,
+            pager,
+            connection,
+            namespace,
+            schema_was_explicit,
+            program,
+        )?,
     };
     match mode {
         TransactionMode::None => {}
@@ -351,26 +329,9 @@ fn update_pragma(
     program: &mut ProgramBuilder,
 ) -> crate::Result<TransactionMode> {
     let database_id = namespace.database_id;
-    let parse_pragma_enabled = |expr: &ast::Expr| -> bool {
-        if let Expr::Literal(Literal::Numeric(n)) = expr {
-            return !matches!(n.as_str(), "0");
-        };
-        let name_bytes = match expr {
-            Expr::Literal(Literal::Keyword(name)) => name.as_bytes(),
-            Expr::Name(name) | Expr::Id(name) => name.as_str().as_bytes(),
-            _ => "".as_bytes(),
-        };
-        match_ignore_ascii_case!(match name_bytes {
-            b"ON" | b"TRUE" | b"YES" | b"1" => true,
-            _ => false,
-        })
-    };
     match pragma {
         PragmaName::ApplicationId => {
-            let data = parse_signed_number(&value)?;
-            let Some(app_id_value) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("expected integer, got {:?}", data);
-            };
+            let app_id_value = pragma_int_value(&value);
 
             program.emit_insn(Insn::SetCookie {
                 db: database_id,
@@ -381,10 +342,7 @@ fn update_pragma(
             Ok(TransactionMode::Write)
         }
         PragmaName::BusyTimeout => {
-            let data = parse_signed_number(&value)?;
-            let Some(busy_timeout_ms) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("expected integer, got {:?}", data);
-            };
+            let busy_timeout_ms = pragma_int_value(&value);
             let busy_timeout_ms = busy_timeout_ms.max(0);
             connection.set_busy_timeout(std::time::Duration::from_millis(busy_timeout_ms as u64));
             // Like SQLite, the setter also returns the new busy timeout.
@@ -400,15 +358,12 @@ fn update_pragma(
             )
         }
         PragmaName::CacheSize => {
-            let data = parse_signed_number(&value)?;
-            let Some(cache_size) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("Invalid value for cache size pragma");
-            };
+            let cache_size = pragma_int_value(&value);
             update_cache_size(i64::from(cache_size), pager, connection)?;
             Ok(TransactionMode::None)
         }
         PragmaName::CacheSpill => {
-            let enabled = parse_pragma_enabled(&value);
+            let enabled = pragma_bool_value(&value);
             connection.get_pager().set_spill_enabled(enabled);
             connection.bump_prepare_context_generation();
             Ok(TransactionMode::None)
@@ -460,12 +415,12 @@ fn update_pragma(
             )
         }
         PragmaName::FullColumnNames => {
-            let enabled = parse_pragma_enabled(&value);
+            let enabled = pragma_bool_value(&value);
             connection.set_full_column_names(enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::ShortColumnNames => {
-            let enabled = parse_pragma_enabled(&value);
+            let enabled = pragma_bool_value(&value);
             connection.set_short_column_names(enabled);
             Ok(TransactionMode::None)
         }
@@ -473,10 +428,7 @@ fn update_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::WalAutocheckpoint => {
-            let data = parse_signed_number(&value)?;
-            let Some(frames) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("expected integer, got {:?}", data);
-            };
+            let frames = pragma_int_value(&value);
             let frames = u32::try_from(frames).unwrap_or(0);
             connection.set_wal_autocheckpoint(frames);
             query_pragma(
@@ -490,27 +442,12 @@ fn update_pragma(
                 program,
             )
         }
-        PragmaName::WalCheckpoint => query_pragma(
-            PragmaName::WalCheckpoint,
-            resolver,
-            Some(value),
-            pager,
-            connection,
-            namespace,
-            schema_was_explicit,
-            program,
-        ),
         PragmaName::ModuleList => Ok(TransactionMode::None),
-        PragmaName::PageCount => query_pragma(
-            PragmaName::PageCount,
-            resolver,
-            None,
-            pager,
-            connection,
-            namespace,
-            schema_was_explicit,
-            program,
-        ),
+        PragmaName::QueryOnly => {
+            let is_query_only = pragma_bool_value(&value);
+            connection.set_query_only(is_query_only);
+            Ok(TransactionMode::None)
+        }
         PragmaName::MaxPageCount => {
             let data = parse_signed_number(&value)?;
             let max_page_count_value = match data {
@@ -530,10 +467,7 @@ fn update_pragma(
             Ok(TransactionMode::Read)
         }
         PragmaName::UserVersion => {
-            let data = parse_signed_number(&value)?;
-            let Some(version_value) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("expected integer, got {:?}", data);
-            };
+            let version_value = pragma_int_value(&value);
 
             program.emit_insn(Insn::SetCookie {
                 db: database_id,
@@ -549,23 +483,8 @@ fn update_pragma(
             program.emit_insn(Insn::Noop {});
             Ok(TransactionMode::None)
         }
-        PragmaName::TableInfo => {
-            // because we need control over the write parameter for the transaction,
-            // this should be unreachable. We have to force-call query_pragma before
-            // getting here
-            unreachable!();
-        }
-        PragmaName::TableXinfo => {
-            // because we need control over the write parameter for the transaction,
-            // this should be unreachable. We have to force-call query_pragma before
-            // getting here
-            unreachable!();
-        }
         PragmaName::PageSize => {
-            let data = parse_signed_number(&value)?;
-            let Some(page_size) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("Invalid value for page size pragma");
-            };
+            let page_size = pragma_int_value(&value);
             // A negative size is invalid, so it reads as 0 like an out-of-range one.
             update_page_size(
                 connection,
@@ -623,8 +542,6 @@ fn update_pragma(
             pager.persist_auto_vacuum_mode(auto_vacuum_mode)?;
             Ok(TransactionMode::None)
         }
-        PragmaName::IntegrityCheck => unreachable!("integrity_check cannot be set"),
-        PragmaName::QuickCheck => unreachable!("quick_check cannot be set"),
         PragmaName::CaptureDataChangesConn | PragmaName::UnstableCaptureDataChangesConn => {
             connection.dialect().checks().check_capture_data_changes()?;
             let value = parse_string(&value)?;
@@ -644,25 +561,24 @@ fn update_pragma(
             });
             Ok(TransactionMode::Write)
         }
-        PragmaName::DatabaseList => unreachable!("database_list cannot be set"),
-        PragmaName::IndexInfo => unreachable!("index_info cannot be set"),
-        PragmaName::IndexXinfo => unreachable!("index_xinfo cannot be set"),
-        PragmaName::IndexList => unreachable!("index_list cannot be set"),
-        PragmaName::ForeignKeyCheck => unreachable!("foreign_key_check cannot be set"),
-        PragmaName::ForeignKeyList => unreachable!("foreign_key_list cannot be set"),
-        PragmaName::TableList => unreachable!("table_list cannot be set"),
-        PragmaName::QueryOnly => query_pragma(
-            PragmaName::QueryOnly,
-            resolver,
-            Some(value),
-            pager,
-            connection,
-            namespace,
-            schema_was_explicit,
-            program,
-        ),
-        PragmaName::FreelistCount => query_pragma(
-            PragmaName::FreelistCount,
+        // These pragmas take a parameter but are queries, not setters.
+        PragmaName::IndexInfo
+        | PragmaName::IndexXinfo
+        | PragmaName::IndexList
+        | PragmaName::ForeignKeyCheck
+        | PragmaName::ForeignKeyList
+        | PragmaName::TableList
+        | PragmaName::TableInfo
+        | PragmaName::TableXinfo
+        | PragmaName::IntegrityCheck
+        | PragmaName::DatabaseList
+        | PragmaName::QuickCheck
+        | PragmaName::WalCheckpoint
+        | PragmaName::PageCount
+        | PragmaName::FreelistCount
+        | PragmaName::CollationList
+        | PragmaName::FunctionList => query_pragma(
+            pragma,
             resolver,
             Some(value),
             pager,
@@ -700,7 +616,7 @@ fn update_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::DataSyncRetry => {
-            let retry_enabled = parse_pragma_enabled(&value);
+            let retry_enabled = pragma_bool_value(&value);
             connection.set_data_sync_retry(retry_enabled);
             Ok(TransactionMode::None)
         }
@@ -731,7 +647,7 @@ fn update_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::MvccGroupCommit => {
-            connection.set_mvcc_group_commit(parse_pragma_enabled(&value))?;
+            connection.set_mvcc_group_commit(pragma_bool_value(&value))?;
             Ok(TransactionMode::None)
         }
         PragmaName::FtsMergeThreshold => {
@@ -746,39 +662,39 @@ fn update_pragma(
         }
         PragmaName::ForeignKeys => {
             if connection.get_auto_commit() {
-                let enabled = parse_pragma_enabled(&value);
+                let enabled = pragma_bool_value(&value);
                 connection.set_foreign_keys_enabled(enabled);
             }
             Ok(TransactionMode::None)
         }
         PragmaName::IAmADummy | PragmaName::RequireWhere => {
-            let enabled = parse_pragma_enabled(&value);
+            let enabled = pragma_bool_value(&value);
             connection.set_dml_require_where(enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::CountChanges => {
-            let enabled = parse_pragma_enabled(&value);
+            let enabled = pragma_bool_value(&value);
             connection.set_count_changes(enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::DeferForeignKeys => {
-            let enabled = parse_pragma_enabled(&value);
+            let enabled = pragma_bool_value(&value);
             connection.set_defer_foreign_keys(enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::IgnoreCheckConstraints => {
-            let enabled = parse_pragma_enabled(&value);
+            let enabled = pragma_bool_value(&value);
             connection.set_check_constraints_ignored(enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::AutomaticIndex => {
-            let enabled = parse_pragma_enabled(&value);
+            let enabled = pragma_bool_value(&value);
             connection.set_automatic_index(enabled);
             Ok(TransactionMode::None)
         }
         #[cfg(target_vendor = "apple")]
         PragmaName::Fullfsync => {
-            let enabled = parse_pragma_enabled(&value);
+            let enabled = pragma_bool_value(&value);
             let sync_type = if enabled {
                 crate::io::FileSyncType::FullFsync
             } else {
@@ -830,31 +746,10 @@ fn update_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::VdbeTrace => {
-            let enabled = parse_pragma_enabled(&value);
+            let enabled = pragma_bool_value(&value);
             connection.set_vdbe_trace(enabled);
             Ok(TransactionMode::None)
         }
-
-        PragmaName::CollationList => query_pragma(
-            PragmaName::CollationList,
-            resolver,
-            Some(value),
-            pager,
-            connection,
-            namespace,
-            schema_was_explicit,
-            program,
-        ),
-        PragmaName::FunctionList => query_pragma(
-            PragmaName::FunctionList,
-            resolver,
-            Some(value),
-            pager,
-            connection,
-            namespace,
-            schema_was_explicit,
-            program,
-        ),
     }
 }
 
@@ -921,10 +816,7 @@ fn query_pragma(
                 program.emit_result_row(base_reg, 3);
             }
 
-            let pragma = pragma_for(&pragma);
-            for col_name in pragma.columns.iter() {
-                program.add_pragma_result_column(col_name.to_string());
-            }
+            add_pragma_result_columns(program, &pragma);
             Ok(TransactionMode::None)
         }
         PragmaName::Encoding => {
@@ -1015,9 +907,7 @@ fn query_pragma(
                 dest: register,
             });
             program.emit_result_row(register, 3);
-            program.add_pragma_result_column("busy".to_string());
-            program.add_pragma_result_column("log".to_string());
-            program.add_pragma_result_column("checkpointed".to_string());
+            add_pragma_result_columns(program, &pragma);
             Ok(TransactionMode::None)
         }
         PragmaName::ModuleList => {
@@ -1049,8 +939,7 @@ fn query_pragma(
                 program.emit_string8(name, base_reg + 1);
                 program.emit_result_row(base_reg, 2);
             }
-            program.add_pragma_result_column("seq".to_string());
-            program.add_pragma_result_column("name".to_string());
+            add_pragma_result_columns(program, &pragma);
             Ok(TransactionMode::None)
         }
         PragmaName::FunctionList => {
@@ -1094,10 +983,7 @@ fn query_pragma(
                 program.emit_result_row(base_reg, 6);
             }
 
-            let pragma_meta = pragma_for(&pragma);
-            for col_name in pragma_meta.columns.iter() {
-                program.add_pragma_result_column(col_name.to_string());
-            }
+            add_pragma_result_columns(program, &pragma);
             Ok(TransactionMode::None)
         }
         PragmaName::PageCount => {
@@ -1155,10 +1041,7 @@ fn query_pragma(
                 })?;
             }
 
-            let pragma_meta = pragma_for(&pragma);
-            for col_name in pragma_meta.columns.iter() {
-                program.add_pragma_result_column(col_name.to_string());
-            }
+            add_pragma_result_columns(program, &pragma);
             Ok(TransactionMode::Read)
         }
         PragmaName::IndexXinfo => {
@@ -1236,10 +1119,7 @@ fn query_pragma(
                 })?;
             }
 
-            let pragma_meta = pragma_for(&pragma);
-            for col_name in pragma_meta.columns.iter() {
-                program.add_pragma_result_column(col_name.to_string());
-            }
+            add_pragma_result_columns(program, &pragma);
             Ok(TransactionMode::Read)
         }
         PragmaName::IndexList => {
@@ -1298,10 +1178,7 @@ fn query_pragma(
                 })?;
             }
 
-            let pragma_meta = pragma_for(&pragma);
-            for col_name in pragma_meta.columns.iter() {
-                program.add_pragma_result_column(col_name.to_string());
-            }
+            add_pragma_result_columns(program, &pragma);
             Ok(TransactionMode::Read)
         }
         PragmaName::ForeignKeyCheck => {
@@ -1327,10 +1204,7 @@ fn query_pragma(
                 table_name.as_deref(),
             )?;
 
-            let pragma_meta = pragma_for(&pragma);
-            for col_name in pragma_meta.columns.iter() {
-                program.add_pragma_result_column(col_name.to_string());
-            }
+            add_pragma_result_columns(program, &pragma);
             Ok(TransactionMode::Read)
         }
         PragmaName::ForeignKeyList => {
@@ -1405,10 +1279,7 @@ fn query_pragma(
                 });
             }
 
-            let pragma_meta = pragma_for(&pragma);
-            for col_name in pragma_meta.columns.iter() {
-                program.add_pragma_result_column(col_name.to_string());
-            }
+            add_pragma_result_columns(program, &pragma);
             Ok(TransactionMode::Read)
         }
         PragmaName::TableList => {
@@ -1448,10 +1319,7 @@ fn query_pragma(
                 });
             }
 
-            let pragma_meta = pragma_for(&pragma);
-            for col_name in pragma_meta.columns.iter() {
-                program.add_pragma_result_column(col_name.to_string());
-            }
+            add_pragma_result_columns(program, &pragma);
             Ok(TransactionMode::Read)
         }
         PragmaName::TableInfo => {
@@ -1519,10 +1387,7 @@ fn query_pragma(
                     Ok(())
                 })?;
             }
-            let col_names = ["cid", "name", "type", "notnull", "dflt_value", "pk"];
-            for name in col_names {
-                program.add_pragma_result_column(name.into());
-            }
+            add_pragma_result_columns(program, &pragma);
             Ok(TransactionMode::Read)
         }
         PragmaName::TableXinfo => {
@@ -1590,18 +1455,7 @@ fn query_pragma(
                     Ok(())
                 })?;
             }
-            let col_names = [
-                "cid",
-                "name",
-                "type",
-                "notnull",
-                "dflt_value",
-                "pk",
-                "hidden",
-            ];
-            for name in col_names {
-                program.add_pragma_result_column(name.into());
-            }
+            add_pragma_result_columns(program, &pragma);
             Ok(TransactionMode::Read)
         }
         PragmaName::UserVersion => {
@@ -1676,7 +1530,6 @@ fn query_pragma(
             Ok(TransactionMode::Read)
         }
         PragmaName::CaptureDataChangesConn | PragmaName::UnstableCaptureDataChangesConn => {
-            let pragma = pragma_for(&pragma);
             let second_column = program.alloc_register();
             let third_column = program.alloc_register();
             let opts = connection.get_capture_data_changes_info();
@@ -1696,44 +1549,10 @@ fn query_pragma(
                 }
             }
             program.emit_result_row(register, 3);
-            program.add_pragma_result_column(pragma.columns[0].to_string());
-            program.add_pragma_result_column(pragma.columns[1].to_string());
-            program.add_pragma_result_column(pragma.columns[2].to_string());
+            add_pragma_result_columns(program, &pragma);
             Ok(TransactionMode::Read)
         }
         PragmaName::QueryOnly => {
-            if let Some(value_expr) = value {
-                let is_query_only = match value_expr {
-                    ast::Expr::Literal(Literal::Numeric(i)) => i
-                        .parse::<i64>()
-                        .map(|v| v != 0)
-                        .or_else(|_| i.parse::<f64>().map(|v| v != 0.0))
-                        .map_err(|_| {
-                            LimboError::ParseError(format!(
-                                "Invalid numeric value for PRAGMA query_only: {i}"
-                            ))
-                        })?,
-                    ast::Expr::Literal(Literal::String(..)) | ast::Expr::Name(..) => {
-                        let s = match &value_expr {
-                            ast::Expr::Literal(Literal::String(s)) => s.as_bytes(),
-                            ast::Expr::Name(n) => n.as_str().as_bytes(),
-                            _ => unreachable!(),
-                        };
-                        match_ignore_ascii_case!(match s {
-                            b"1" | b"on" | b"true" => true,
-                            _ => false,
-                        })
-                    }
-                    _ => {
-                        return Err(LimboError::ParseError(format!(
-                            "Invalid value for PRAGMA query_only: {value_expr:?}"
-                        )));
-                    }
-                };
-                connection.set_query_only(is_query_only);
-                return Ok(TransactionMode::None);
-            };
-
             let register = program.alloc_register();
             let is_query_only = connection.get_query_only();
             program.emit_int(is_query_only as i64, register);
@@ -1955,10 +1774,7 @@ fn query_pragma(
                 }
             }
 
-            let pragma_meta = pragma_for(&pragma);
-            for col_name in pragma_meta.columns.iter() {
-                program.add_pragma_result_column(col_name.to_string());
-            }
+            add_pragma_result_columns(program, &pragma);
             Ok(TransactionMode::None)
         }
     }
@@ -2130,31 +1946,10 @@ fn emit_columns_for_table_info(
 }
 
 /// Reads the value of an integer PRAGMA the way SQLite's `sqlite3Atoi` does:
-/// only the leading digits of a float literal count, so `8.192e3` is 8, and a
-/// value outside the 32-bit range reads as 0. Returns `None` for a value that
-/// is not a number.
-fn pragma_int_value(expr: &ast::Expr, data: &Value) -> Option<i32> {
-    let value = match data {
-        Value::Numeric(Numeric::Integer(i)) => *i,
-        Value::Numeric(Numeric::Float(_)) => {
-            let (negative, literal) = match expr {
-                Expr::Unary(ast::UnaryOperator::Negative, inner) => (true, inner.as_ref()),
-                Expr::Unary(_, inner) => (false, inner.as_ref()),
-                literal => (false, literal),
-            };
-            let Expr::Literal(Literal::Numeric(digits)) = literal else {
-                return None;
-            };
-            let leading = crate::numeric::str_to_i64(digits).unwrap_or(0);
-            if negative {
-                leading.checked_neg().unwrap_or(0)
-            } else {
-                leading
-            }
-        }
-        _ => return None,
-    };
-    Some(i32::try_from(value).unwrap_or(0))
+/// only the leading digits count, so `8.192e3` and `'8x'` are 8, and a value
+/// that is not a number or is outside the 32-bit range reads as 0.
+fn pragma_int_value(expr: &Expr) -> i32 {
+    pragma_value_text(expr).map_or(0, |text| sqlite3_atoi(&text))
 }
 
 fn update_cache_size(
@@ -2218,4 +2013,78 @@ fn update_page_size(
 ) -> crate::Result<()> {
     connection.reset_page_size(database_id, page_size)?;
     Ok(())
+}
+
+/// Names the result columns of `pragma` as `pragma_for` lists them, which are
+/// also the columns of its table-valued function.
+fn add_pragma_result_columns(program: &mut ProgramBuilder, pragma: &PragmaName) {
+    for name in pragma_for(pragma).columns {
+        program.add_pragma_result_column(name.to_string());
+    }
+}
+
+/// Reads a boolean PRAGMA value the way SQLite's `sqlite3GetBoolean` does. A
+/// value that starts with a digit is true when the low byte of its
+/// `sqlite3Atoi` value is not 0, so `0.5`, `256` and `00` are false. For any
+/// other value, the words on, yes and true are true and the rest are false,
+/// so `-1` is false.
+fn pragma_bool_value(expr: &Expr) -> bool {
+    let Some(text) = pragma_value_text(expr) else {
+        return false;
+    };
+    if text.starts_with(|c: char| c.is_ascii_digit()) {
+        return sqlite3_atoi(&text) as u8 != 0;
+    }
+    match_ignore_ascii_case!(match text.as_bytes() {
+        b"ON" | b"YES" | b"TRUE" => true,
+        _ => false,
+    })
+}
+
+/// The text of a PRAGMA value as SQLite's `sqlite3Pragma` reads it into
+/// `zRight`: a number with its minus sign but without a plus sign, or a name,
+/// string or keyword without its quotes.
+fn pragma_value_text(expr: &Expr) -> Option<Cow<'_, str>> {
+    match expr {
+        Expr::Literal(Literal::Numeric(text) | Literal::Keyword(text)) => {
+            Some(Cow::Borrowed(text.as_str()))
+        }
+        Expr::Name(name) | Expr::Id(name) => Some(Cow::Borrowed(name.as_str())),
+        Expr::Unary(ast::UnaryOperator::Positive, inner) => pragma_value_text(inner),
+        Expr::Unary(ast::UnaryOperator::Negative, inner) => match inner.as_ref() {
+            Expr::Literal(Literal::Numeric(text)) => Some(Cow::Owned(format!("-{text}"))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// SQLite's `sqlite3Atoi`: the value of the leading decimal digits after an
+/// optional sign, or of the hexadecimal digits after `0x`, and 0 when the text
+/// does not start with a number or the value does not fit in 32 bits.
+fn sqlite3_atoi(text: &str) -> i32 {
+    let (negative, unsigned) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    // Like SQLite, only an unsigned value can be hexadecimal, and a
+    // hexadecimal value cannot set the sign bit.
+    let hex = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .filter(|hex| hex.starts_with(|c: char| c.is_ascii_hexdigit()));
+    let (digits, radix, max_len) = match hex {
+        Some(hex) => (hex, 16, 8),
+        None => (unsigned, 10, 10),
+    };
+    let digits = digits.trim_start_matches('0');
+    let len = digits
+        .find(|c: char| !c.is_digit(radix))
+        .unwrap_or(digits.len());
+    if len > max_len {
+        return 0;
+    }
+    let value = i64::from_str_radix(&digits[..len], radix).unwrap_or(0);
+    i32::try_from(if negative { -value } else { value }).unwrap_or(0)
 }

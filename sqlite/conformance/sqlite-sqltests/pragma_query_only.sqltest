@@ -1,7 +1,7 @@
 @database :memory:
 
 # Regression test for float literals in PRAGMA query_only assignment.
-# Should not panic and should coerce non-zero to true, zero to false.
+# Should not panic. Only the integer part counts, as in SQLite.
 
 test pragma-query-only-float-enable {
     PRAGMA query_only = 0;
