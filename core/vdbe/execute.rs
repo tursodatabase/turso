@@ -14829,7 +14829,10 @@ pub fn op_sequence_register_allocation(
 // against `PATH_KIND_CONFLICT_RETRY` to decide whether to jump back to
 // the retry-top label.
 const SEQ_PATH_SKIPPED: i64 = 0;
-const SEQ_PATH_WRAPPED: i64 = 1;
+pub(crate) const SEQ_PATH_WRAPPED: i64 = 1;
+/// Skipped, and the MVCC transaction already allocated a value of the
+/// sequence. See `Insn::SequenceBeginInnerTx`.
+const SEQ_PATH_SKIPPED_AFTER_ALLOCATION: i64 = 2;
 const SEQ_COMMIT_STATUS_OK: i64 = 0;
 const SEQ_COMMIT_STATUS_CONFLICT_RETRY: i64 = 1;
 
@@ -14908,6 +14911,8 @@ pub fn op_sequence_begin_inner_tx(
     load_insn!(
         SequenceBeginInnerTx {
             db,
+            namespace,
+            seq_name,
             path_kind_reg,
             saved_outer_reg,
             read_only,
@@ -14935,9 +14940,18 @@ pub fn op_sequence_begin_inner_tx(
     let outer_tx = conn.get_mv_tx_for_db(*db);
     if let Some((outer_id, _)) = outer_tx {
         if mv_store.is_exclusive_tx(&outer_id) {
+            let path_kind = if mv_store.has_sequence_allocation(
+                conn.ident_rules(),
+                outer_id,
+                &mangle_name(*namespace, seq_name),
+            ) {
+                SEQ_PATH_SKIPPED_AFTER_ALLOCATION
+            } else {
+                SEQ_PATH_SKIPPED
+            };
             state
                 .registers
-                .set_value(*path_kind_reg, Value::from_i64(SEQ_PATH_SKIPPED));
+                .set_value(*path_kind_reg, Value::from_i64(path_kind));
             state
                 .registers
                 .set_value(*saved_outer_reg, Value::Blob(crate::alloc::vec![]));
@@ -15020,7 +15034,12 @@ pub fn op_sequence_commit_inner_tx(
                 "SequenceCommitInnerTx: path_kind_reg must be integer".to_string(),
             )
         })?;
-    if path_kind == SEQ_PATH_SKIPPED {
+    if path_kind != SEQ_PATH_WRAPPED {
+        turso_assert!(
+            path_kind == SEQ_PATH_SKIPPED || path_kind == SEQ_PATH_SKIPPED_AFTER_ALLOCATION,
+            "SequenceCommitInnerTx: unknown path kind",
+            { "path_kind": path_kind }
+        );
         // No inner tx to commit. The cursor RMW ran inline in the
         // outer tx.
         state

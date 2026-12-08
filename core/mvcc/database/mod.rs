@@ -7170,6 +7170,21 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         Ok(())
     }
 
+    /// Whether transaction `tx_id` registered an allocation of sequence
+    /// `sequence_name` with [`Self::register_sequence_allocation`].
+    pub fn has_sequence_allocation(
+        &self,
+        rules: &dyn crate::schema::ident::IdentRules,
+        tx_id: TxID,
+        sequence_name: &str,
+    ) -> bool {
+        let sequence_name = crate::util::normalize_ident(rules, sequence_name);
+        self.sequence_allocations
+            .lock()
+            .get(&sequence_name)
+            .is_some_and(|tx_allocations| tx_allocations.contains_key(&tx_id))
+    }
+
     pub fn set_sequence_watermark(
         &self,
         rules: &dyn crate::schema::ident::IdentRules,

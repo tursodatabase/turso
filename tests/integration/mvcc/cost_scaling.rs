@@ -3006,13 +3006,21 @@ fn test_first_rowid_allocation_with_foreign_writes_reads_hidden_rows_once() {
 /// the chain of the row gets one more version of the transaction for each write.
 #[test]
 fn test_mvcc_repeated_writes_in_one_transaction_cost_scaling() {
-    let cells: [(&str, &str, &str); 1] = [
+    let cells: [(&str, &str, &str); 2] = [
         // An UPDATE is a delete and an insert. The insert reads the row after the
         // delete, when no version is visible.
         (
             "UpdateOneRow",
             "CREATE TABLE t(id INTEGER PRIMARY KEY, v)",
             "UPDATE t SET v = v + 1 WHERE id = 1",
+        ),
+        // Each insert writes the next id to the backing table of the sequence of the
+        // table and to `sqlite_sequence`, and deletes the rows that these tables had
+        // before. In MVCC a deleted row stays a hidden entry until the transaction ends.
+        (
+            "AutoincrementInsert",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v)",
+            "INSERT INTO t(v) VALUES (1)",
         ),
     ];
     let mut failures = Vec::new();

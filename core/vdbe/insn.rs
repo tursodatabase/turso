@@ -1966,12 +1966,18 @@ pub enum Insn {
     ///   independently of the outer's eventual fate.
     ///
     /// Outputs:
-    /// * `path_kind_reg` — Integer(0)=Skipped, Integer(1)=Wrapped.
+    /// * `path_kind_reg` — Integer(0)=Skipped, Integer(1)=Wrapped,
+    ///   Integer(2)=Skipped in an MVCC transaction that already
+    ///   allocated a value of sequence `seq_name`. Then the backing
+    ///   table has only the row of that allocation, and the bytecode
+    ///   deletes only that row instead of scanning the table.
     /// * `saved_outer_reg` — opaque snapshot of the prior mv_tx for
     ///   `db`. Format is private to the begin/commit pair; consumers
     ///   must not interpret it. `Null` when Skipped.
     SequenceBeginInnerTx {
         db: usize,
+        namespace: NamespaceId,
+        seq_name: String,
         path_kind_reg: usize,
         saved_outer_reg: usize,
         /// The inner tx only reads: it also begins on a read-only
