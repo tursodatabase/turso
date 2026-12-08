@@ -398,3 +398,215 @@ test fk-with-invalid-target-in-create-table-if-not-exists-of-existing-table {
 expect {
     0
 }
+
+# Valid cross-type foreign keys and matching inserts. These pass today and guard
+# against false rejections once foreign key enforcement is enabled by default.
+
+test fk-type-int-to-numeric-accepts-matching-row {
+    CREATE TABLE p (id numeric PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id));
+    INSERT INTO p VALUES (42);
+    INSERT INTO c VALUES (42);
+    SELECT pid FROM c;
+}
+expect {
+    42
+}
+
+test fk-type-int8-to-int4-accepts-matching-row {
+    CREATE TABLE p (id int4 PRIMARY KEY);
+    CREATE TABLE c (pid int8 REFERENCES p (id));
+    INSERT INTO p VALUES (42);
+    INSERT INTO c VALUES (42);
+    SELECT pid FROM c;
+}
+expect {
+    42
+}
+
+test fk-type-int4-to-real-accepts-matching-row {
+    CREATE TABLE p (id real PRIMARY KEY);
+    CREATE TABLE c (pid int4 REFERENCES p (id));
+    INSERT INTO p VALUES (42);
+    INSERT INTO c VALUES (42);
+    SELECT pid FROM c;
+}
+expect {
+    42
+}
+
+test fk-type-text-to-varchar-accepts-matching-row {
+    CREATE TABLE p (code varchar(4) PRIMARY KEY);
+    CREATE TABLE c (code text REFERENCES p (code));
+    INSERT INTO p VALUES ('abc');
+    INSERT INTO c VALUES ('abc');
+    SELECT code FROM c;
+}
+expect {
+    abc
+}
+
+test fk-type-cidr-to-inet-accepts-matching-row {
+    CREATE TABLE p (addr inet PRIMARY KEY);
+    CREATE TABLE c (addr cidr REFERENCES p (addr));
+    INSERT INTO p VALUES ('10.0.0.0/8');
+    INSERT INTO c VALUES ('10.0.0.0/8');
+    SELECT addr FROM c;
+}
+expect {
+    10.0.0.0/8
+}
+
+test fk-type-date-to-timestamp-accepts-matching-row {
+    CREATE TABLE p (ts timestamp PRIMARY KEY);
+    CREATE TABLE c (d date REFERENCES p (ts));
+    INSERT INTO p VALUES ('2024-01-01 00:00:00');
+    INSERT INTO c VALUES ('2024-01-01');
+    SELECT d FROM c;
+}
+expect {
+    2024-01-01
+}
+
+test fk-type-same-enum-accepts-matching-row {
+    CREATE TYPE fk_color AS ENUM ('red', 'blue');
+    CREATE TABLE p (id fk_color PRIMARY KEY);
+    CREATE TABLE c (pid fk_color REFERENCES p (id));
+    INSERT INTO p VALUES ('red');
+    INSERT INTO c VALUES ('red');
+    SELECT pid FROM c;
+}
+expect {
+    red
+}
+
+test fk-type-domain-to-base-accepts-matching-row {
+    CREATE DOMAIN fk_posint AS int CHECK (VALUE > 0);
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid fk_posint REFERENCES p (id));
+    INSERT INTO p VALUES (7);
+    INSERT INTO c VALUES (7);
+    SELECT pid FROM c;
+}
+expect {
+    7
+}
+
+# Structural DDL and valid-path enforcement invariants from PostgreSQL's
+# foreign_key and generated_stored regression tests.
+
+# PostgreSQL allows a referencing column to appear twice in FOREIGN KEY (x, x),
+# unlike the referenced column list.
+test fk-duplicate-referencing-column-accepted {
+    CREATE TABLE p (a int, b int, PRIMARY KEY (a, b));
+    CREATE TABLE c (x int, FOREIGN KEY (x, x) REFERENCES p (a, b));
+    INSERT INTO p VALUES (1, 1);
+    INSERT INTO c VALUES (1);
+    SELECT x FROM c;
+}
+expect {
+    1
+}
+
+# ON DELETE CASCADE deletes the child row without writing the generated column.
+# Unlike stored_generated.sqltest, this also inserts a matching row.
+test fk-generated-column-on-delete-cascade-accepted {
+    CREATE TABLE p (x int PRIMARY KEY);
+    CREATE TABLE c (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED REFERENCES p (x) ON DELETE CASCADE);
+    INSERT INTO p VALUES (2);
+    INSERT INTO c (a) VALUES (1);
+    SELECT a, b FROM c;
+}
+expect {
+    1|2
+}
+
+test fk-generated-column-table-constraint-on-update-cascade-fails {
+    CREATE TABLE p (x int PRIMARY KEY);
+    CREATE TABLE c (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED, FOREIGN KEY (b) REFERENCES p (x) ON UPDATE CASCADE);
+}
+@sqlstate 42601
+expect error {invalid ON UPDATE action for foreign key constraint containing generated column}
+
+test fk-drop-unrelated-parent-column-preserves-constraint {
+    CREATE TABLE p (x int, id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id));
+    ALTER TABLE p DROP COLUMN x;
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f';
+}
+expect {
+    FOREIGN KEY (pid) REFERENCES p(id)
+}
+
+# MATCH SIMPLE allows partial NULLs in a composite FK even when the non-NULL
+# part does not match any parent row.
+test fk-composite-match-simple-accepts-partial-nulls {
+    CREATE TABLE p (a int, b int, c int, PRIMARY KEY (a, b, c));
+    CREATE TABLE ch (id int PRIMARY KEY, a int, b int, c int, FOREIGN KEY (a, b, c) REFERENCES p (a, b, c));
+    INSERT INTO p VALUES (1, 2, 3);
+    INSERT INTO ch VALUES (1, 1, 2, 3), (2, NULL, 2, 7), (3, 2, NULL, 3), (4, NULL, NULL, NULL);
+    SELECT id, a, b, c FROM ch ORDER BY id;
+}
+expect {
+    1|1|2|3
+    2||2|7
+    3|2||3
+    4|||
+}
+
+# Deleting a UNIQUE parent row that contains a NULL does not conflict with
+# child rows under MATCH SIMPLE.
+test fk-unique-parent-with-nulls-delete-accepted {
+    CREATE TABLE p (a int, b int, c int, UNIQUE (a, b, c));
+    CREATE TABLE ch (a int, b int, c int, FOREIGN KEY (a, b, c) REFERENCES p (a, b, c));
+    INSERT INTO p VALUES (1, 2, 3), (1, 3, NULL), (2, NULL, 4);
+    INSERT INTO ch VALUES (1, 2, 3), (NULL, 3, NULL);
+    DELETE FROM p WHERE a = 2;
+    SELECT a, b, c FROM p ORDER BY a, b;
+}
+expect {
+    1|2|3
+    1|3|
+}
+
+# Under ON UPDATE NO ACTION, a single statement that moves a referenced key
+# away and moves another row into that key value succeeds.
+test fk-on-update-no-action-allows-single-statement-key-shift {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id) ON UPDATE NO ACTION);
+    INSERT INTO p VALUES (1), (7);
+    INSERT INTO c VALUES (1);
+    UPDATE p SET id = CASE id WHEN 1 THEN 5 ELSE 1 END;
+    SELECT id FROM p ORDER BY id;
+}
+expect {
+    1
+    5
+}
+
+# Updating both the key and the self-referencing column of a row to the same
+# new value succeeds in a single statement.
+test fk-self-reference-update-both-columns-accepted {
+    CREATE TABLE t (a int PRIMARY KEY, b int REFERENCES t (a));
+    INSERT INTO t VALUES (1, 1);
+    UPDATE t SET a = 2, b = 2 WHERE a = 1;
+    SELECT a, b FROM t;
+}
+expect {
+    2|2
+}
+
+# Updating a parent row without changing its referenced key value succeeds.
+test fk-parent-update-keeping-key-accepted {
+    CREATE TABLE p (id int PRIMARY KEY, label text);
+    CREATE TABLE c (pid int REFERENCES p (id));
+    INSERT INTO p VALUES (1, 'old');
+    INSERT INTO c VALUES (1);
+    UPDATE p SET id = 1, label = 'new' WHERE id = 1;
+    SELECT id, label FROM p;
+}
+expect {
+    1|new
+}

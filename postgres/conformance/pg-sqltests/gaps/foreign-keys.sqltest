@@ -92,3 +92,293 @@ expect {
 expect @tursopg error {
     column constraint REFERENCES in ALTER TABLE is not supported
 }
+
+# Foreign key column type compatibility (PostgreSQL rejects incompatible types
+# at DDL time with 42804; tursopg does not check column types on foreign keys).
+
+@compat-gap "syntax:foreign-key"
+test fk-rejects-text-referencing-int {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid text REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {
+    foreign key constraint "c_pid_fkey" cannot be implemented
+}
+expect @tursopg {
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-rejects-inet-referencing-int {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid inet REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {
+    foreign key constraint "c_pid_fkey" cannot be implemented
+}
+expect @tursopg {
+}
+
+# int implicitly promotes to numeric, so int -> numeric is valid, but the
+# reverse (numeric -> int) is rejected by PostgreSQL.
+@compat-gap "syntax:foreign-key"
+test fk-rejects-numeric-referencing-int {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid numeric REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {
+    foreign key constraint "c_pid_fkey" cannot be implemented
+}
+expect @tursopg {
+}
+
+# int implicitly promotes to real, so int -> real is valid, but real -> int
+# is rejected by PostgreSQL.
+@compat-gap "syntax:foreign-key"
+test fk-rejects-real-referencing-int {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid real REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {
+    foreign key constraint "c_pid_fkey" cannot be implemented
+}
+expect @tursopg {
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-rejects-bool-referencing-int {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid bool REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {
+    foreign key constraint "c_pid_fkey" cannot be implemented
+}
+expect @tursopg {
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-rejects-text-referencing-uuid {
+    CREATE TABLE p (id uuid PRIMARY KEY);
+    CREATE TABLE c (pid text REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {
+    foreign key constraint "c_pid_fkey" cannot be implemented
+}
+expect @tursopg {
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-rejects-different-enum-types {
+    CREATE TYPE fk_enum_a AS ENUM ('red', 'blue');
+    CREATE TYPE fk_enum_b AS ENUM ('red', 'blue');
+    CREATE TABLE p (id fk_enum_a PRIMARY KEY);
+    CREATE TABLE c (pid fk_enum_b REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {
+    foreign key constraint "c_pid_fkey" cannot be implemented
+}
+expect @tursopg {
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-rejects-composite-swapped-column-types {
+    CREATE TABLE p (a int, b text, PRIMARY KEY (a, b));
+    CREATE TABLE c (x int, y text, FOREIGN KEY (y, x) REFERENCES p);
+}
+@sqlstate 42804
+expect error {
+    foreign key constraint "c_y_x_fkey" cannot be implemented
+}
+expect @tursopg {
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-rejects-self-reference-swapped-column-types {
+    CREATE TABLE t (
+        p1 int,
+        p2 text,
+        p3 int,
+        p4 text,
+        PRIMARY KEY (p1, p2),
+        FOREIGN KEY (p4, p3) REFERENCES t
+    );
+}
+@sqlstate 42804
+expect error {
+    foreign key constraint "t_p4_p3_fkey" cannot be implemented
+}
+expect @tursopg {
+}
+
+# Schema dependency protection for objects that a foreign key depends on.
+
+@compat-gap "syntax:drop-index"
+test fk-drop-unique-index-referenced-by-fk {
+    CREATE TABLE p (id int, code int);
+    CREATE UNIQUE INDEX p_code_uq ON p (code);
+    CREATE TABLE c (code int REFERENCES p (code));
+    DROP INDEX p_code_uq;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index p_code_uq because other objects depend on it
+}
+expect @tursopg {
+}
+
+@compat-gap "syntax:alter-table"
+test fk-drop-referenced-parent-column {
+    CREATE TABLE p (id int PRIMARY KEY, code int UNIQUE);
+    CREATE TABLE c (code int REFERENCES p (code));
+    ALTER TABLE p DROP COLUMN code;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column code of table p because other objects depend on it
+}
+@sqlstate 42601
+expect @tursopg error {
+    cannot drop column "code": UNIQUE
+}
+
+@compat-gap "syntax:truncate"
+test fk-truncate-referenced-table-cascade {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id));
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    TRUNCATE TABLE p CASCADE;
+    SELECT (SELECT count(*) FROM p), (SELECT count(*) FROM c);
+}
+expect {
+    0|0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    TRUNCATE ... CASCADE is not supported
+}
+
+# Constraint naming, system columns, and DDL validation precision.
+
+@compat-gap "syntax:foreign-key"
+test fk-rejects-duplicate-explicit-constraint-name {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (
+        a int,
+        b int,
+        CONSTRAINT my_fk FOREIGN KEY (a) REFERENCES p (id),
+        CONSTRAINT my_fk FOREIGN KEY (b) REFERENCES p (id)
+    );
+}
+@sqlstate 42710
+expect error {
+    constraint "my_fk" for relation "c" already exists
+}
+expect @tursopg {
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-deduplicates-unnamed-constraint-names {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (
+        a int,
+        FOREIGN KEY (a) REFERENCES p (id),
+        FOREIGN KEY (a) REFERENCES p (id)
+    );
+    SELECT conname FROM pg_constraint WHERE conrelid = 'c'::regclass AND contype = 'f' ORDER BY conname;
+}
+expect {
+    c_a_fkey
+    c_a_fkey1
+}
+expect @tursopg {
+    c_a_fkey
+    c_a_fkey
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-truncates-long-constraint-names {
+    CREATE TABLE pktable1 (a int PRIMARY KEY);
+    CREATE TABLE pktable2 (a int, b int, PRIMARY KEY (a, b));
+    CREATE TABLE fktable2 (
+        a int,
+        very_very_long_column_name_to_exceed_63_characters int,
+        FOREIGN KEY (very_very_long_column_name_to_exceed_63_characters) REFERENCES pktable1,
+        FOREIGN KEY (a, very_very_long_column_name_to_exceed_63_characters) REFERENCES pktable2,
+        FOREIGN KEY (a, very_very_long_column_name_to_exceed_63_characters) REFERENCES pktable2
+    );
+    SELECT conname FROM pg_constraint WHERE conrelid = 'fktable2'::regclass AND contype = 'f' ORDER BY conname;
+}
+expect {
+    fktable2_a_very_very_long_column_name_to_exceed_63_charac_fkey1
+    fktable2_a_very_very_long_column_name_to_exceed_63_charact_fkey
+    fktable2_very_very_long_column_name_to_exceed_63_character_fkey
+}
+expect @tursopg {
+    fktable2_a_very_very_long_column_name_to_exceed_63_characters_fkey
+    fktable2_a_very_very_long_column_name_to_exceed_63_characters_fkey
+    fktable2_very_very_long_column_name_to_exceed_63_characters_fkey
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-rejects-system-column-in-referencing-list {
+    CREATE TABLE p (someoid oid PRIMARY KEY);
+    CREATE TABLE c (a int, FOREIGN KEY (tableoid) REFERENCES p (someoid));
+}
+@sqlstate 0A000
+expect error {
+    system columns cannot be used in foreign keys
+}
+@sqlstate 42703
+expect @tursopg error {
+    unknown column "tableoid" in foreign key definition
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-rejects-system-column-in-referenced-list {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (a oid, FOREIGN KEY (a) REFERENCES p (tableoid));
+}
+@sqlstate 0A000
+expect error {
+    system columns cannot be used in foreign keys
+}
+@sqlstate 42703
+expect @tursopg error {
+    column "tableoid" referenced in foreign key constraint does not exist
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-two-inline-references-on-one-column {
+    CREATE TABLE p1 (id int PRIMARY KEY);
+    CREATE TABLE p2 (id int PRIMARY KEY);
+    CREATE TABLE c (a int REFERENCES p1 (id) REFERENCES p2 (id));
+    SELECT count(*) FROM pg_constraint WHERE contype = 'f';
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    multiple REFERENCES on one column is not supported
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-domain-references-rejected {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE DOMAIN d AS int REFERENCES p (id);
+}
+@sqlstate 42601
+expect error {
+    foreign key constraints not possible for domains
+}
+@sqlstate 0A000
+expect @tursopg error {
+    domain constraint REFERENCES is not supported
+}
