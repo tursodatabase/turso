@@ -16,7 +16,7 @@ use crate::schema_init::TableInit;
 
 /// PostgreSQL's `FirstNormalObjectId`: the first oid given to an object that
 /// a statement creates. Smaller oids belong to built-in catalog objects.
-pub(crate) const FIRST_NORMAL_OBJECT_ID: i64 = 16384;
+pub(crate) const FIRST_NORMAL_OBJECT_ID: i64 = turso_pg_catalog::FIRST_NORMAL_OBJECT_ID as i64;
 
 /// The sequence that gives the oids.
 const OID_SEQUENCE_NAME: &str = "__turso_internal_oids";
