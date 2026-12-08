@@ -99,15 +99,11 @@ expect {
     2
 }
 
-@compat-gap "type:_bool"
 test two-dimensional-boolean-array-text-output {
     SELECT ARRAY[ARRAY[true,false],ARRAY[false,true]];
 }
 expect {
     {{repeat:1:{}}{t,f},{f,t}}
-}
-expect @tursopg {
-    {"\\\\x030908","\\\\x030809"}
 }
 
 test boolean-array-prints-t-and-f {

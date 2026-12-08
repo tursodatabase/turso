@@ -3,7 +3,9 @@ use std::fmt::Write;
 use crate::dialect::Dialect;
 use crate::numeric::Numeric;
 use crate::types::{TextOutput, Value};
-use crate::vdbe::array_value::{ArrayValue, ArrayView, DEFAULT_LOWER_BOUND, MAX_DIMENSIONS};
+use crate::vdbe::array_value::{
+    inner_array, ArrayValue, ArrayView, DEFAULT_LOWER_BOUND, MAX_DIMENSIONS,
+};
 use crate::Result;
 
 /// Parse a text array literal in PG format `{1, hello, NULL}` into a Vec<Value>.
@@ -301,11 +303,23 @@ pub(crate) fn serialize_array_from_blob(
 ) -> Result<String> {
     let view = ArrayView::parse(blob)?;
     let mut result = String::new();
-    if view.lower_bound() != DEFAULT_LOWER_BOUND {
-        let count = view.elements().count() as i64;
-        let upper_bound = i64::from(view.lower_bound()) + count - 1;
-        let _ = write!(result, "[{}:{upper_bound}]=", view.lower_bound());
+    let shape = ArrayValue::decode(blob)?.shape()?;
+    if shape.iter().any(|(lower, _)| *lower != DEFAULT_LOWER_BOUND) {
+        for (lower, length) in shape {
+            let _ = write!(result, "[{lower}:{}]", i64::from(lower) + length as i64 - 1);
+        }
+        result.push('=');
     }
+    write_braces(&mut result, &view, dialect, element_output.as_ref())?;
+    Ok(result)
+}
+
+fn write_braces(
+    result: &mut String,
+    view: &ArrayView<'_>,
+    dialect: &dyn Dialect,
+    element_output: Option<&TextOutput>,
+) -> Result<()> {
     result.push('{');
     let mut first = true;
     for vref in view.elements() {
@@ -314,10 +328,19 @@ pub(crate) fn serialize_array_from_blob(
             result.push(',');
         }
         first = false;
-        write_value_ref_pg(&mut result, &vref, dialect, element_output.as_ref())?;
+        match (view.dimensions(), vref) {
+            (2.., crate::ValueRef::Null) => result.push_str("NULL"),
+            (2.., inner) => write_braces(
+                result,
+                &ArrayView::parse(inner_array(&inner)?)?,
+                dialect,
+                element_output,
+            )?,
+            (_, vref) => write_value_ref_pg(result, &vref, dialect, element_output)?,
+        }
     }
     result.push('}');
-    Ok(result)
+    Ok(())
 }
 
 /// The PostgreSQL text of the array `array`, as `array_out` writes it, with
@@ -481,6 +504,28 @@ mod tests {
         assert_eq!((first.dimensions, first.lower_bound), (1, 0));
         let deep = parse_text_array_value("{{{1},{2}},{{3},{4}}}").unwrap();
         assert_eq!(deep.dimensions, 3);
+    }
+
+    #[test]
+    fn serialize_writes_the_bounds_of_every_dimension() {
+        for text in [
+            "{{1,2},{3,4}}",
+            "[1:2][0:1]={{1,2},{3,4}}",
+            "[0:1][1:1]={{1},{2}}",
+            "{{{1},{2}},{{3},{4}}}",
+        ] {
+            let Some(Value::Blob(blob)) = parse_text_array_value(text).map(|a| a.encode().unwrap())
+            else {
+                panic!("{text}");
+            };
+            let written = serialize_array_from_blob(
+                &blob,
+                &crate::dialect::cannot_parse::DialectThatCannotParse,
+                None,
+            )
+            .unwrap();
+            assert_eq!(written, text);
+        }
     }
 
     #[test]

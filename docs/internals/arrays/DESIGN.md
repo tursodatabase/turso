@@ -77,13 +77,15 @@ only an unquoted `NULL` is null, and only ASCII white space is skipped. A quote
 must cover a whole element, and text after the last brace is refused. A text of
 more than 6 dimensions is refused.
 
-The writer does not print an array of more than one dimension yet: it prints each
-inner array as bytes. Build such an array with `ARRAY[ARRAY[1,2], ARRAY[3,4]]`
-and read it with subscripts.
+An array of more than one dimension is printed with each inner array in braces,
+`{{1,2},{3,4}}`. The OUTPUT of the element type, such as the one of boolean,
+applies to every leaf. A blob in an array of one dimension is an element, as
+`bytea[]` needs, and is never taken for an inner array.
 
-An array that starts at 1 is printed without bounds. The bounds are
-`[lower:upper]=`, with no space inside the brackets, and `[n]` stands for
-`[1:n]`. The upper bound must fit the elements. A bound that would make the
+An array whose dimensions all start at 1 is printed without bounds. Otherwise
+the bounds of every dimension are in front of the braces, one after another, as
+`[lower:upper]`, and then `=`, with no space inside the brackets. `[n]` stands
+for `[1:n]`. The upper bound must fit the elements. A bound that would make the
 last subscript larger than `i32::MAX` is an error.
 
 `ARRAY[1, 2, 3]` builds an array from expressions. When its operands are
@@ -158,8 +160,6 @@ frontend registers them in `postgres/frontend/pg_type/vector.rs`.
 
 ## Known gaps
 
-- The text of an array of more than one dimension is read but not printed. See
-  [Text form](#text-form).
 - `array_dims` is missing, and so are `cardinality` and `unnest` in a select
   list.
 - An array of vectors, such as `int2vector[]`, is refused. `ARRAY[v]` of a

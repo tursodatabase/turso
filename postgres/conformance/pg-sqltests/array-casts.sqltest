@@ -9,3 +9,12 @@ expect {
     2
 }
 
+test an-array-literal-of-two-dimensions-is-stored-and-printed {
+    CREATE TABLE t (a int[][]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{1,2},{3,4}}');
+    SELECT a FROM t;
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+

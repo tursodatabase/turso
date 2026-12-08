@@ -21,3 +21,28 @@ test a-constructor-of-two-six-dimensional-columns-is-refused {
 }
 @sqlstate 54000
 expect error {}
+
+test a-six-dimensional-constructor-prints {
+    SELECT ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[1,2]]]]]];
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
+}
+
+test a-six-dimensional-array-is-stored-and-printed {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a FROM t;
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
+}
+
+test a-six-dimensional-array-with-bounds-prints-them {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('[2:2][1:1][1:1][1:1][1:1][0:1]={{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a FROM t;
+}
+expect {
+    [2:2][1:1][1:1][1:1][1:1][0:1]={{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
+}
