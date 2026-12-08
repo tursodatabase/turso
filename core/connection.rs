@@ -526,6 +526,11 @@ pub struct Connection {
     /// can skip the catalog locks while no such pager can exist.
     pub(super) has_non_main_pagers: AtomicBool,
     query_only: CompiledFlag,
+    /// True when the connection was opened read-only
+    /// ([`crate::ConnectOpts::with_readonly`]). It cannot write to the main
+    /// database or to an attached database, even when the shared
+    /// [`Database`] is writable.
+    pub(super) readonly: bool,
     /// True while a READ ONLY transaction is active. Cleared when the
     /// transaction ends (COMMIT, ROLLBACK, or any implicit rollback).
     /// Unlike query_only, this is per-transaction: it resets automatically
@@ -780,7 +785,9 @@ impl Connection {
     /// Builds a connection to `db` that uses `pager`, and counts it in the
     /// connections of `db`. The connection starts in autocommit mode, with the
     /// default settings, a copy of the schema of the database and the built-in
-    /// symbols of the database.
+    /// symbols of the database. With `readonly`, the connection cannot write
+    /// to the main database or to an attached database.
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         db: &Arc<Database>,
         role: RoleId,
@@ -788,6 +795,7 @@ impl Connection {
         pager: Arc<Pager>,
         encryption_key: Option<EncryptionKey>,
         default_cache_size: i32,
+        readonly: bool,
         context: ConnectionContext,
     ) -> Arc<Connection> {
         // The connection shares the maps of the built-in symbols until it
@@ -827,6 +835,7 @@ impl Connection {
             search_path: RwLock::new(None),
             has_non_main_pagers: AtomicBool::new(false),
             query_only: CompiledFlag::new(false),
+            readonly,
             tx_read_only: CompiledFlag::new(false),
             vdbe_trace: AtomicBool::new(false),
             dml_require_where: CompiledFlag::new(false),
@@ -1843,7 +1852,12 @@ impl Connection {
         let opts = OpenOptions::parse(uri)?;
         let mut flags = opts.get_flags()?;
         if main_db_flags.contains(OpenFlags::ReadOnly) {
-            flags |= OpenFlags::ReadOnly;
+            // A read-only connection must not create a missing file. An
+            // in-memory database has no file, and its storage must be created.
+            if !is_memory_like(&opts.path) {
+                flags.remove(OpenFlags::Create);
+            }
+            flags.insert(OpenFlags::ReadOnly);
         }
         let encryption_opts = opts.encryption_opts()?;
         let encryption_key = encryption_opts
@@ -2363,6 +2377,7 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
+        self.refuse_read_only_checkpoint(crate::MAIN_DB_ID, &self.pager.load())?;
         // Checkpointing invalidates this connection's cursors and page cache,
         // which breaks any statement suspended mid-execution, so refuse to run
         // while statements are active — same rule as PRAGMA wal_checkpoint.
@@ -2415,6 +2430,24 @@ impl Connection {
         }
     }
 
+    /// Refuses a checkpoint of the database `database` when this connection
+    /// cannot write it and the WAL has frames that are not in the database
+    /// file yet. The checkpoint would write them into the file. SQLite also
+    /// refuses this. With no frames to copy, the checkpoint writes nothing.
+    pub(crate) fn refuse_read_only_checkpoint(&self, database: usize, pager: &Pager) -> Result<()> {
+        if !self.is_readonly(database) {
+            return Ok(());
+        }
+        let has_frames_to_copy = self.mv_store_for_db(database).is_some()
+            || pager
+                .wal()
+                .is_some_and(|wal| wal.get_max_frame_in_wal() > wal.backfill_frame());
+        if has_frames_to_copy {
+            return Err(LimboError::ReadOnly);
+        }
+        Ok(())
+    }
+
     /// Close a connection and checkpoint. Fails with `StatementsInProgress`
     /// while an MVCC commit of this connection is in progress.
     pub fn close(&self) -> Result<()> {
@@ -2464,8 +2497,10 @@ impl Connection {
             wal.should_checkpoint_on_close()
                 && (!self.mvcc_enabled() || wal.get_max_frame_in_wal() > wal.backfill_frame())
         });
+        // A read-only connection never writes the database file, so it does
+        // not checkpoint when it is the last connection to close.
         if self.db.n_connections.fetch_sub(1, Ordering::SeqCst).eq(&1)
-            && !self.db.is_readonly()
+            && !self.is_readonly(crate::MAIN_DB_ID)
             && !is_memory_db
             && should_checkpoint_on_close
         {
@@ -2814,7 +2849,7 @@ impl Connection {
     /// Check if a specific attached database is read only or not, by its index
     pub fn is_readonly(&self, index: usize) -> bool {
         match index {
-            crate::MAIN_DB_ID => self.db.is_readonly(),
+            crate::MAIN_DB_ID => self.readonly || self.db.is_readonly(),
             crate::TEMP_DB_ID => self
                 .temp
                 .database
@@ -2823,8 +2858,9 @@ impl Connection {
                 .is_some_and(|temp_db| temp_db.db.is_readonly()),
             _ => {
                 let db = self.attached_databases.read().get_database_by_index(index);
-                db.expect("Should never have called this without being sure the database exists")
-                    .is_readonly()
+                let db = db
+                    .expect("Should never have called this without being sure the database exists");
+                self.readonly || db.is_readonly()
             }
         }
     }
