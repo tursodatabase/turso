@@ -1,5 +1,11 @@
 @database :memory:
 
+test a-partly-quoted-element-is-malformed {
+    SELECT ('{"a"b}')::int[];
+}
+@sqlstate 22P02
+expect error {}
+
 test an-element-keeps-a-non-ascii-space {
     CREATE TABLE t (a text[]);
     INSERT INTO t VALUES (E'{"a\u00a0"}');
@@ -8,6 +14,13 @@ test an-element-keeps-a-non-ascii-space {
 expect {
     2
 }
+
+test text-after-the-closing-brace-is-malformed {
+    CREATE TABLE t (a text[]);
+    INSERT INTO t VALUES (E'{a}\u00a0');
+}
+@sqlstate 22P02
+expect error {}
 
 test an-array-literal-of-two-dimensions-is-stored-and-printed {
     CREATE TABLE t (a int[][]);

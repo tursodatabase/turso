@@ -73,3 +73,118 @@ test unnest-lists-the-elements-of-a-six-dimensional-array {
 expect {
     2|3
 }
+
+test seven-dimensions-in-a-text-are-refused-in-a-column {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1}}}}}}}');
+}
+@sqlstate 54000
+expect error {}
+
+test eight-dimensions-in-a-text-are-refused-in-a-column {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1}}}}}}}}');
+}
+@sqlstate 54000
+expect error {}
+
+test seven-dimensions-in-a-text-of-texts-are-refused-in-a-column {
+    CREATE TABLE t (a text[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}a}}}}}}}');
+}
+@sqlstate 54000
+expect error {}
+
+test seven-dimensions-of-an-unbalanced-text-are-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES (chr(123) || chr(123) || chr(123) || chr(123) || chr(123) || chr(123) || chr(123) || '1' || chr(125) || chr(125));
+}
+@sqlstate 42804
+expect error {}
+
+test seven-dimensions-with-a-bad-element-are-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}a}}}}}}}');
+}
+@sqlstate 54000
+expect error {}
+
+test a-malformed-text-before-the-seventh-dimension-is-malformed {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}x,{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1}}}}}}}}');
+}
+@sqlstate 22P02
+expect error {}
+
+test six-bounds-and-six-dimensions-are-stored {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('[1:1][1:1][1:1][1:1][1:1][1:1]={{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1}}}}}}');
+    SELECT a FROM t;
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1}}}}}}
+}
+
+test seven-bounds-are-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('[1:1][1:1][1:1][1:1][1:1][1:1][1:1]={{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1}}}}}}}');
+}
+@sqlstate 54000
+expect error {}
+
+test seven-bounds-with-one-dimension-of-braces-are-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('[1:1][1:1][1:1][1:1][1:1][1:1][1:1]={{repeat:1:{}}1}');
+}
+@sqlstate 54000
+expect error {}
+
+test seven-bounds-that-are-not-closed-are-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('[1:1][1:1][1:1][1:1][1:1][1:1][x');
+}
+@sqlstate 54000
+expect error {}
+
+test an-upper-bound-below-the-lower-bound-is-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('[5:3]={{repeat:1:{}}1}');
+}
+@sqlstate 2202E
+expect error {}
+
+test a-single-bound-below-one-is-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('[0]={{repeat:1:{}}1}');
+}
+@sqlstate 2202E
+expect error {}
+
+test the-largest-upper-bound-is-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('[1:2147483647]={{repeat:1:{}}1}');
+}
+@sqlstate 54000
+expect error {}
+
+test a-dimension-longer-than-an-array-can-be-is-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('[-5:2147483646]={{repeat:1:{}}1}');
+}
+@sqlstate 54000
+expect error {}
+
+test a-bad-bound-after-a-good-one-is-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('[1:1][5:3]={{repeat:1:{}}{{repeat:1:{}}1}}');
+}
+@sqlstate 2202E
+expect error {}
+
+test a-bad-bound-is-refused-before-the-braces-are-read {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES (('[5:3]=' || chr(123))::int[]);
+}
+@sqlstate 2202E
+expect error {}
+expect error {}

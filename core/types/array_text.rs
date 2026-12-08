@@ -6,7 +6,7 @@ use crate::types::{TextOutput, Value};
 use crate::vdbe::array_value::{
     inner_array, ArrayValue, ArrayView, DEFAULT_LOWER_BOUND, MAX_DIMENSIONS,
 };
-use crate::Result;
+use crate::{LimboError, Result};
 
 /// Parse a text array literal in PG format `{1, hello, NULL}` into a Vec<Value>.
 /// Handles integers, floats, strings (quoted and unquoted), and NULL.
@@ -42,6 +42,27 @@ pub enum ArrayTextError {
     UpperBoundTooLarge,
     /// A bound `[-5:2147483646]` is longer than a dimension can be.
     DimensionTooLong,
+}
+
+impl ArrayTextError {
+    /// The error that a statement gives for the text `text`.
+    pub fn into_error(self, text: &str) -> LimboError {
+        match self {
+            Self::Malformed => LimboError::MalformedArrayLiteral(text.to_string()),
+            Self::TooManyDimensions => LimboError::ArrayTooManyDimensions {
+                dimensions: MAX_DIMENSIONS + 1,
+                maximum: MAX_DIMENSIONS,
+            },
+            Self::UpperBoundBelowLower => {
+                LimboError::ArrayShape("upper bound cannot be less than lower bound".to_string())
+            }
+            Self::UpperBoundTooLarge => LimboError::ArrayBoundTooLarge {
+                which: "upper",
+                bound: i64::from(i32::MAX),
+            },
+            Self::DimensionTooLong => LimboError::ArraySizeTooLarge,
+        }
+    }
 }
 
 /// [parse_text_array_of_texts_value] that says why a text is refused.

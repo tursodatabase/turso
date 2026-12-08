@@ -92,6 +92,22 @@ expect {
     {1,2}
 }
 
+test an-array-of-two-dimensions-is-stored-in-a-one-dimensional-column {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES (ARRAY[ARRAY[1,2],ARRAY[3,4]]);
+    SELECT a FROM t;
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test text-that-is-not-an-array-is-malformed {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('abc');
+}
+@sqlstate 22P02
+expect error {}
+
 test an-array-of-empty-arrays-is-empty {
     CREATE TABLE t (a int[]);
     INSERT INTO t VALUES ('{{repeat:1:{}}{}}');
@@ -101,3 +117,23 @@ expect {
     0|f
 }
 
+test an-array-of-an-empty-and-a-full-array-is-malformed {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{},{1}}');
+}
+@sqlstate 22P02
+expect error {}
+
+test an-array-of-an-empty-array-and-an-element-is-malformed {
+    CREATE TABLE t (a text[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{}, a}');
+}
+@sqlstate 22P02
+expect error {}
+
+test an-array-of-an-element-and-an-empty-array-is-malformed {
+    CREATE TABLE t (a text[]);
+    INSERT INTO t VALUES ('{a, {repeat:1:{}}{}}');
+}
+@sqlstate 22P02
+expect error {}

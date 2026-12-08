@@ -447,10 +447,11 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
             SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE
         }
         LimboError::TooBig => SQLSTATE_STRING_DATA_RIGHT_TRUNCATION,
-        LimboError::ArrayBoundTooLarge { .. } | LimboError::ArrayTooManyDimensions { .. } => {
-            SQLSTATE_PROGRAM_LIMIT_EXCEEDED
-        }
+        LimboError::ArrayBoundTooLarge { .. }
+        | LimboError::ArrayTooManyDimensions { .. }
+        | LimboError::ArraySizeTooLarge => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
         LimboError::ArrayShape(_) => SQLSTATE_ARRAY_SUBSCRIPT_ERROR,
+        LimboError::MalformedArrayLiteral(_) => SQLSTATE_INVALID_TEXT_REPRESENTATION,
         LimboError::InvalidDate(_)
         | LimboError::InvalidTime(_)
         | LimboError::InvalidModifier(_) => SQLSTATE_INVALID_DATETIME_FORMAT,

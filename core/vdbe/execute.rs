@@ -142,7 +142,7 @@ impl OpenedBTree {
     }
 }
 
-use crate::types::array_text::{parse_text_array_value, serialize_array_from_blob};
+use crate::types::array_text::{read_text_array_of_texts, serialize_array_from_blob};
 
 use super::{
     array::{
@@ -2892,7 +2892,12 @@ pub fn op_array_encode(
     // Extract elements from either blob (MakeArray) or text (JSON literal)
     let raw_array = match val {
         Value::Blob(b) => ArrayValue::decode(b).ok(),
-        Value::Text(text) => parse_text_array_value(text.as_str()),
+        Value::Text(text) => match read_text_array_of_texts(text.as_str()) {
+            Ok(array) => Some(array),
+            Err(error) => {
+                return crate::error::cold_return(Err(error.into_error(text.as_str()).into()));
+            }
+        },
         _ => None,
     };
     let Some(raw_array) = raw_array else {

@@ -50,6 +50,11 @@ type, as a STRICT column does. A text such as `'5'` becomes the integer 5 in an
 `integer[]`, and a value that cannot take the type is an error. NULL is allowed
 at every level. An array may have at most 100,000 elements.
 
+A text that is not the text of an array fails with 22P02, malformed array
+literal. The elements of a text are read as text, and the conversion to the
+element type decides what an integer or a float is, so `'{007}'` stays `007` in
+a `text[]`.
+
 Elements compare by their stored form. A type whose values would not compare in
 their own order that way is refused as an element type, and the error says so. A
 column of `int2vector[]` is refused for this reason.
@@ -75,7 +80,12 @@ PostgreSQL. All the sub-arrays of a level have the same shape. An element can be
 quoted, and `\` escapes a character. A space inside an unquoted element stays,
 only an unquoted `NULL` is null, and only ASCII white space is skipped. A quote
 must cover a whole element, and text after the last brace is refused. A text of
-more than 6 dimensions is refused.
+more than 6 dimensions, or with more than 6 bounds in front of its braces, is
+refused with 54000, `program_limit_exceeded`, at the seventh `{` or `[`, as
+`array_in` does. A text that is malformed before that point is malformed. White space may
+come between the bounds. A bound whose upper bound is below its lower bound is
+refused with 2202E. An upper bound of 2147483647, or a dimension longer than an
+array can be, is refused with 54000.
 
 An array of more than one dimension is printed with each inner array in braces,
 `{{1,2},{3,4}}`. The OUTPUT of the element type, such as the one of boolean,
@@ -180,7 +190,6 @@ frontend registers them in `postgres/frontend/pg_type/vector.rs`.
   vector prints the stored bytes of the vector.
 - Array operators and functions take any two arrays. PostgreSQL also refuses
   arrays of element types that do not match.
-- The messages for an array text that is not valid are not those of PostgreSQL.
 
 ## Code
 

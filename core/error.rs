@@ -256,6 +256,12 @@ pub enum LimboError {
     /// An array would have more dimensions than arrays can have: SQLSTATE 54000 in PostgreSQL.
     #[error("number of array dimensions ({dimensions}) exceeds the maximum allowed ({maximum})")]
     ArrayTooManyDimensions { dimensions: u32, maximum: u32 },
+    /// A text that is not the text of an array.
+    #[error("malformed array literal: \"{0}\"")]
+    MalformedArrayLiteral(String),
+    /// A dimension of an array that is longer than an array can be: SQLSTATE 54000.
+    #[error("array size exceeds the maximum allowed (134217727)")]
+    ArraySizeTooLarge,
     /// An array has a bound that does not fit its 32-bit subscripts.
     #[error("array {which} bound is too large: {bound}")]
     ArrayBoundTooLarge { which: &'static str, bound: i64 },
