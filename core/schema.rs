@@ -2399,6 +2399,11 @@ impl Schema {
     /// Resolve a custom type fully without a strictness check.
     /// Returns `Ok(None)` if the type is not in the registry.
     pub fn resolve_type_unchecked(&self, type_name: &str) -> crate::Result<Option<ResolvedType>> {
+        // As in `get_type_def_unchecked`: an empty registry has no type for
+        // any key, and the key allocates two times.
+        if self.type_registry.is_empty() {
+            return Ok(None);
+        }
         let key = type_registry_key(type_name);
         if !self.type_registry.contains_key(&key) {
             return Ok(None);
