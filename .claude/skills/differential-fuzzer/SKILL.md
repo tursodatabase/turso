@@ -20,6 +20,33 @@ cargo run --bin differential_fuzzer -- loop 50                     # 50 runs wit
 
 Run with `--help` for all options (statement count, tables, columns, `--profile`, `--verbose`).
 
+## Foreign Key Mode
+
+```bash
+cargo run --bin differential_fuzzer -- --seed 12345 --profile foreign-keys   # implies --foreign-keys
+cargo run --bin differential_fuzzer -- --seed 12345 --profile ddl --foreign-keys
+```
+
+`--foreign-keys` runs both engines with `PRAGMA foreign_keys=ON`, generates
+foreign keys (column and table constraints, composite keys, self-references,
+all five actions, `DEFERRABLE INITIALLY DEFERRED`, cross-type columns),
+upserts, and child values that hit existing parent keys. After every
+statement it compares `PRAGMA foreign_key_check` on both engines, and after
+DDL it compares the foreign keys of every table. `--profile foreign-keys`
+turns the mode on by itself. The state dumps and `minimized.sql` carry the
+mode as `PRAGMA foreign_keys=...` lines, so the probe and the shrinker replay
+them with foreign keys on.
+
+The generator also builds the foreign key shapes in `sql_gen::FkShape`
+(composite keys, composite primary key parents, cascade chains, RESTRICT and
+CASCADE siblings, self and mutual references, SET DEFAULT children,
+cross-type keys, deferred keys, cross-schema keys): while the schema lacks a
+shape that applies to the dialect, it favors CREATE TABLE and builds one. At
+the end of the run the results table shows, per shape, how many statements
+wrote to a table of it. `--require-fk-shapes` fails a run that completes
+without touching every shape that applies; a run that stops on an oracle
+failure reports that failure.
+
 ## Output Files
 
 All output goes to `simulator-output/` directory:
@@ -78,6 +105,25 @@ All output goes to `simulator-output/` directory:
 ## Oracle Warnings
 
 A LIMIT without ORDER BY that returns different rows in the two engines is a warning, not a failure.
+
+## Known Gaps
+
+Known Turso and tursopg bugs are listed in `sql_gen/src/known_gap.rs`
+(`KnownGap`, each with its issue). By default the generator steers around
+each one and the comparison accepts its difference, and the run stats count
+how often each avoidance changed a statement (`Avoided ...`) or accepted a
+difference (`Accepted ...`). To see whether a gap still reproduces:
+
+```bash
+cargo run --bin differential_fuzzer -- --list-known-gaps
+cargo run --bin differential_fuzzer -- --profile foreign-keys --seed 1 -n 800 \
+    --no-avoid-known-gap FailedStatementKeepsDeferredViolations
+cargo run --bin differential_fuzzer -- --profile foreign-keys --no-avoid-known-gaps
+```
+
+The CI job `differential-fuzzer-known-gaps` does this for every gap on fixed
+seeds. When a fix lands, delete the variant; the compiler shows every place
+that used it. A new bug that stops most runs becomes a new variant.
 
 ## Tracing
 

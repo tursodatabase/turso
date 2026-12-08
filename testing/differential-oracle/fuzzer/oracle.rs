@@ -15,7 +15,7 @@ use query_result_oracle::{
     ChosenValue, ChosenValueCollation, diff_result_sets, diff_result_sets_with_chosen_values,
 };
 pub use query_result_oracle::{ResultSet, Row, Value as QueryValue};
-use sql_gen::Schema;
+use sql_gen::{AvoidedGaps, KnownGap, Schema};
 use turso_core::SubqueryUnnestingMode;
 use turso_core::ast::{
     As, Cmd, CompoundOperator, Expr, FromClause, JoinConstraint, JoinOperator, JoinType, Literal,
@@ -25,7 +25,7 @@ use turso_core::ast::{
 use turso_core::{Numeric, Value};
 
 use crate::generate::GeneratedStatement;
-use crate::schema::SchemaIntrospector;
+use crate::schema::{Keys, SchemaIntrospector};
 
 /// Result of an oracle check.
 #[derive(Debug, Clone)]
@@ -99,6 +99,32 @@ impl QueryResult {
 /// This oracle verifies that Turso produces the same results as SQLite
 /// for all queries. It's the primary correctness check for the fuzzer.
 pub struct DifferentialOracle;
+
+/// Whether the oracle compares the hidden rowids of table rows, which the
+/// table snapshots and `PRAGMA foreign_key_check` show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HiddenRowids {
+    /// Both engines must give every row the same rowid.
+    Compare,
+    /// Leave the rowids out and compare the rows of a table as a multiset.
+    /// In MVCC mode Turso chooses other rowids than SQLite
+    /// ([`KnownGap::MvccAssignsOtherRowids`]). A table with an INTEGER
+    /// PRIMARY KEY still shows its rowid in that column, whose values the
+    /// generator always writes while the gap is avoided.
+    Ignore,
+}
+
+impl HiddenRowids {
+    /// `Ignore` in MVCC mode while the run avoids
+    /// [`KnownGap::MvccAssignsOtherRowids`], `Compare` otherwise.
+    pub fn for_run(mvcc: bool, avoided: &AvoidedGaps) -> Self {
+        if mvcc && avoided.contains(KnownGap::MvccAssignsOtherRowids) {
+            HiddenRowids::Ignore
+        } else {
+            HiddenRowids::Compare
+        }
+    }
+}
 
 impl Oracle for DifferentialOracle {
     fn check(
@@ -402,11 +428,14 @@ impl DifferentialOracle {
         }
     }
 
-    fn snapshot_query(table: &sql_gen::Table) -> String {
-        format!(
-            "SELECT rowid, * FROM {} ORDER BY rowid",
-            table.qualified_name()
-        )
+    fn snapshot_query(table: &sql_gen::Table, rowids: HiddenRowids) -> String {
+        match rowids {
+            HiddenRowids::Compare => format!(
+                "SELECT rowid, * FROM {} ORDER BY rowid",
+                table.qualified_name()
+            ),
+            HiddenRowids::Ignore => format!("SELECT * FROM {}", table.qualified_name()),
+        }
     }
 
     fn verify_table_snapshots(
@@ -414,10 +443,11 @@ impl DifferentialOracle {
         sqlite_conn: &rusqlite::Connection,
         schema: &Schema,
         stmt: &GeneratedStatement,
+        rowids: HiddenRowids,
     ) -> OracleResult {
         let mut warning = None;
         for table in &schema.tables {
-            let snapshot_sql = Self::snapshot_query(table);
+            let snapshot_sql = Self::snapshot_query(table, rowids);
             let turso_rows = Self::execute_turso(turso_conn, &snapshot_sql);
             let (sqlite_rows, sqlite_invalid_utf8) =
                 Self::execute_sqlite_reporting_invalid_utf8(sqlite_conn, &snapshot_sql);
@@ -563,13 +593,15 @@ fn check_subquery_unnesting_invariant(
 
 /// Execute a statement on both databases and check the differential oracle.
 /// With `reexecution_check`, a SELECT that both engines answered is also run
-/// again on Turso by `check_reexecution`.
+/// again on Turso by `check_reexecution`. `rowids` says whether the table
+/// snapshots after a write compare the hidden rowids.
 pub fn check_differential(
     turso_conn: &Arc<turso_core::Connection>,
     sqlite_conn: &rusqlite::Connection,
     schema: &Schema,
     stmt: &GeneratedStatement,
     reexecution_check: bool,
+    rowids: HiddenRowids,
 ) -> OracleResult {
     let mut invalid_utf8_warning = None;
     let result = check_differential_inner(
@@ -578,6 +610,7 @@ pub fn check_differential(
         schema,
         stmt,
         reexecution_check,
+        rowids,
         &mut invalid_utf8_warning,
     );
     match invalid_utf8_warning {
@@ -595,6 +628,7 @@ fn check_differential_inner(
     schema: &Schema,
     stmt: &GeneratedStatement,
     reexecution_check: bool,
+    rowids: HiddenRowids,
     invalid_utf8_warning: &mut Option<String>,
 ) -> OracleResult {
     // Generated SQL can contain an error in a branch that never runs. SQLite
@@ -699,12 +733,13 @@ fn check_differential_inner(
     let schema_may_have_changed = (transaction_was_open && stmt.is_ddl)
         || transaction_ended(turso_conn, transaction_was_open);
     if schema_may_have_changed {
-        return match SchemaIntrospector::from_turso_with_attached(turso_conn) {
+        return match SchemaIntrospector::from_turso_with_attached(turso_conn, Keys::Skip) {
             Ok(current_schema) => DifferentialOracle::verify_table_snapshots(
                 turso_conn,
                 sqlite_conn,
                 &current_schema,
                 stmt,
+                rowids,
             ),
             Err(error) => OracleResult::Fail(format!(
                 "Reading the Turso schema after a rollback failed:\n  SQL: {stmt}\n  Error: {error:#}"
@@ -712,7 +747,7 @@ fn check_differential_inner(
         };
     }
 
-    DifferentialOracle::verify_table_snapshots(turso_conn, sqlite_conn, schema, stmt)
+    DifferentialOracle::verify_table_snapshots(turso_conn, sqlite_conn, schema, stmt, rowids)
 }
 
 /// `result` with each run of U+FFFD in its TEXT values replaced by one U+FFFD.
@@ -763,6 +798,64 @@ pub fn transaction_ended(
     transaction_was_open: bool,
 ) -> bool {
     transaction_was_open && turso_conn.get_auto_commit()
+}
+
+/// Run `PRAGMA foreign_key_check` on every database of both engines and
+/// describe how the reported violations differ, or return `None` when they
+/// match. The rows are compared as multisets of (table, rowid, parent), or
+/// of (table, parent) when `rowids` leaves the rowids out: the order of the
+/// rows is not defined, and the engines may number the foreign keys (the
+/// fkid column) differently.
+pub fn foreign_key_violations_differ(
+    turso_conn: &Arc<turso_core::Connection>,
+    sqlite_conn: &rusqlite::Connection,
+    rowids: HiddenRowids,
+) -> Option<String> {
+    for db in ["main", "temp", "aux"] {
+        let sql = format!("PRAGMA {db}.foreign_key_check");
+        let turso =
+            foreign_key_violations(DifferentialOracle::execute_turso(turso_conn, &sql), rowids);
+        let sqlite = foreign_key_violations(
+            DifferentialOracle::execute_sqlite(sqlite_conn, &sql),
+            rowids,
+        );
+        let same = match (&turso, &sqlite) {
+            (Err(_), Err(_)) => true,
+            _ => turso == sqlite,
+        };
+        if !same {
+            return Some(format!("  {sql}\n  Turso: {turso:?}\n  SQLite: {sqlite:?}"));
+        }
+    }
+    None
+}
+
+/// The sorted (table, rowid, parent) values of each `PRAGMA
+/// foreign_key_check` row, without the rowid when `rowids` leaves it out,
+/// or the error.
+fn foreign_key_violations(
+    result: QueryResult,
+    rowids: HiddenRowids,
+) -> Result<Vec<String>, String> {
+    match result {
+        QueryResult::Ok => Ok(Vec::new()),
+        QueryResult::Rows(rows) => {
+            let mut violations: Vec<String> = rows
+                .rows()
+                .iter()
+                .map(|row| {
+                    let compared: Vec<&QueryValue> = match rowids {
+                        HiddenRowids::Compare => row.0.iter().take(3).collect(),
+                        HiddenRowids::Ignore => row.0.iter().take(3).step_by(2).collect(),
+                    };
+                    format!("{compared:?}")
+                })
+                .collect();
+            violations.sort();
+            Ok(violations)
+        }
+        QueryResult::Error(error) => Err(error),
+    }
 }
 
 /// Per result column of the SELECT `sql`, how to compare the column when the
@@ -1661,6 +1754,7 @@ mod tests {
             has_unordered_limit: true,
             unordered_limit_reason: Some("limit_order_by_scalar_subquery".to_string()),
             check_unnesting_invariant: false,
+            written_table: None,
         };
         let turso =
             QueryResult::Rows(ResultSet::new(1, vec![Row(vec![QueryValue::Integer(1)])]).unwrap());
@@ -1691,6 +1785,7 @@ mod tests {
             has_unordered_limit: false,
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
+            written_table: None,
         };
         let oracle = DifferentialOracle;
 
@@ -1772,9 +1867,17 @@ mod tests {
             has_unordered_limit: false,
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
+            written_table: None,
         };
 
-        let result = check_differential(&turso_conn, &sqlite_conn, &schema, &stmt, true);
+        let result = check_differential(
+            &turso_conn,
+            &sqlite_conn,
+            &schema,
+            &stmt,
+            true,
+            HiddenRowids::Compare,
+        );
         assert!(
             result.is_fail(),
             "post-DML state verification should catch hidden row mismatches"
@@ -1807,7 +1910,53 @@ mod tests {
             has_unordered_limit: false,
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
+            written_table: None,
         }
+    }
+
+    #[test]
+    fn ignored_hidden_rowids_compare_rows_as_multisets() {
+        let (turso_conn, sqlite_conn) = engine_pair("oracle-hidden-rowids.db");
+        let schema = SchemaBuilder::new()
+            .table(Table::new(
+                "p",
+                vec![ColumnDef::new("id", DataType::Integer).primary_key()],
+            ))
+            .table(Table::new(
+                "c",
+                vec![ColumnDef::new("x", DataType::Integer)],
+            ))
+            .build();
+        // Foreign keys are off, so that the orphan row below can be written.
+        let setup = [
+            "PRAGMA foreign_keys = OFF",
+            "CREATE TABLE p(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE c(x INTEGER REFERENCES p(id))",
+        ];
+        for sql in setup {
+            DifferentialOracle::execute_turso(&turso_conn, sql);
+            DifferentialOracle::execute_sqlite(&sqlite_conn, sql);
+        }
+        // The same orphan row, under another rowid in each engine.
+        DifferentialOracle::execute_turso(&turso_conn, "INSERT INTO c(rowid, x) VALUES (5, 1)");
+        DifferentialOracle::execute_sqlite(&sqlite_conn, "INSERT INTO c(rowid, x) VALUES (1, 1)");
+        let write = GeneratedStatement {
+            sql: "DELETE FROM c WHERE 0".to_string(),
+            is_ddl: false,
+            mutates_data: true,
+            has_unordered_limit: false,
+            unordered_limit_reason: None,
+            check_unnesting_invariant: false,
+            written_table: None,
+        };
+        let check =
+            |rowids| check_differential(&turso_conn, &sqlite_conn, &schema, &write, false, rowids);
+        assert!(check(HiddenRowids::Compare).is_fail());
+        assert!(check(HiddenRowids::Ignore).is_pass());
+        let violations_differ =
+            |rowids| foreign_key_violations_differ(&turso_conn, &sqlite_conn, rowids).is_some();
+        assert!(violations_differ(HiddenRowids::Compare));
+        assert!(!violations_differ(HiddenRowids::Ignore));
     }
 
     /// SQLite returns the bytes of a surrogate code point. Turso returns
@@ -1828,6 +1977,7 @@ mod tests {
             &empty_schema,
             &select_stmt("SELECT char(55296)"),
             false,
+            HiddenRowids::Compare,
         );
         match result {
             OracleResult::Warning(msg) => {
@@ -1836,12 +1986,19 @@ mod tests {
             other => panic!("expected warning, got {other:?}"),
         }
 
-        let schema = SchemaIntrospector::from_turso_with_attached(&turso_conn).unwrap();
+        let schema = SchemaIntrospector::from_turso_with_attached(&turso_conn, Keys::Read).unwrap();
         let insert = GeneratedStatement {
             mutates_data: true,
             ..select_stmt("INSERT INTO t VALUES (1, char(55296))")
         };
-        let result = check_differential(&turso_conn, &sqlite_conn, &schema, &insert, false);
+        let result = check_differential(
+            &turso_conn,
+            &sqlite_conn,
+            &schema,
+            &insert,
+            false,
+            HiddenRowids::Compare,
+        );
         match result {
             OracleResult::Warning(msg) => assert!(
                 msg.contains("SQLITE_INVALID_UTF8_WARNING kind=snapshot_mismatch table=t"),
@@ -1867,11 +2024,17 @@ mod tests {
         }
         let only_turso = "INSERT INTO t VALUES (2, 'a', 5)";
         assert!(!DifferentialOracle::execute_turso(&turso_conn, only_turso).is_error());
-        let schema = SchemaIntrospector::from_turso_with_attached(&turso_conn).unwrap();
+        let schema = SchemaIntrospector::from_turso_with_attached(&turso_conn, Keys::Read).unwrap();
 
         for sql in ["SELECT char(55296), random()", "SELECT * FROM t"] {
-            let result =
-                check_differential(&turso_conn, &sqlite_conn, &schema, &select_stmt(sql), false);
+            let result = check_differential(
+                &turso_conn,
+                &sqlite_conn,
+                &schema,
+                &select_stmt(sql),
+                false,
+                HiddenRowids::Compare,
+            );
             assert!(result.is_fail(), "{sql}: {result:?}");
         }
 
@@ -1881,7 +2044,14 @@ mod tests {
             mutates_data: true,
             ..select_stmt("INSERT INTO u VALUES (1, random()) RETURNING char(55296)")
         };
-        let result = check_differential(&turso_conn, &sqlite_conn, &schema, &returning, false);
+        let result = check_differential(
+            &turso_conn,
+            &sqlite_conn,
+            &schema,
+            &returning,
+            false,
+            HiddenRowids::Compare,
+        );
         match result {
             OracleResult::Fail(msg) => assert!(
                 msg.contains("Post-DML table snapshot mismatch for u"),
@@ -1931,7 +2101,14 @@ mod tests {
             "the engines should keep different members, or this test checks nothing: \
              Turso {turso_rows:?}, SQLite {sqlite_rows:?}"
         );
-        let result = check_differential(&turso_conn, &sqlite_conn, &schema, &stmt, false);
+        let result = check_differential(
+            &turso_conn,
+            &sqlite_conn,
+            &schema,
+            &stmt,
+            false,
+            HiddenRowids::Compare,
+        );
         assert!(result.is_pass(), "{result:?}");
 
         use ChosenValueCollation::{Binary, RTrim};
@@ -2003,8 +2180,14 @@ mod tests {
             "SELECT DISTINCT id, a, b, r FROM t",
             "SELECT id, a, b, r FROM t GROUP BY id",
         ] {
-            let result =
-                check_differential(&turso_conn, &sqlite_conn, &schema, &select_stmt(sql), false);
+            let result = check_differential(
+                &turso_conn,
+                &sqlite_conn,
+                &schema,
+                &select_stmt(sql),
+                false,
+                HiddenRowids::Compare,
+            );
             assert!(result.is_fail(), "{sql}: {result:?}");
         }
     }
@@ -2086,8 +2269,14 @@ mod tests {
         }
         let schema = SchemaBuilder::new().build();
         for sql in ["SELECT DISTINCT n FROM u", "SELECT n FROM u GROUP BY n"] {
-            let result =
-                check_differential(&turso_conn, &sqlite_conn, &schema, &select_stmt(sql), false);
+            let result = check_differential(
+                &turso_conn,
+                &sqlite_conn,
+                &schema,
+                &select_stmt(sql),
+                false,
+                HiddenRowids::Compare,
+            );
             assert!(result.is_fail(), "{sql}: {result:?}");
         }
     }
@@ -2116,8 +2305,14 @@ mod tests {
             "SELECT t.a FROM t JOIN (SELECT DISTINCT a FROM t) s USING (a)",
             "SELECT a FROM t JOIN (SELECT DISTINCT a FROM t) s USING (a)",
         ] {
-            let result =
-                check_differential(&turso_conn, &sqlite_conn, &schema, &select_stmt(sql), false);
+            let result = check_differential(
+                &turso_conn,
+                &sqlite_conn,
+                &schema,
+                &select_stmt(sql),
+                false,
+                HiddenRowids::Compare,
+            );
             assert!(result.is_fail(), "{sql}: {result:?}");
         }
         use ChosenValueCollation::NoCase;
@@ -2270,9 +2465,17 @@ mod tests {
             has_unordered_limit: false,
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
+            written_table: None,
         };
 
-        let result = check_differential(&turso_conn, &sqlite_conn, &schema, &stmt, true);
+        let result = check_differential(
+            &turso_conn,
+            &sqlite_conn,
+            &schema,
+            &stmt,
+            true,
+            HiddenRowids::Compare,
+        );
         match result {
             OracleResult::Skipped(reason) => {
                 assert!(reason.contains("Statement skipped because EXPLAIN failed"));
@@ -2348,6 +2551,7 @@ mod tests {
                 has_unordered_limit: false,
                 unordered_limit_reason: None,
                 check_unnesting_invariant: true,
+                written_table: None,
             };
             assert!(
                 check_subquery_unnesting_invariant(&conn, &stmt)
@@ -2379,6 +2583,7 @@ mod tests {
             has_unordered_limit: false,
             unordered_limit_reason: None,
             check_unnesting_invariant: true,
+            written_table: None,
         };
         assert!(
             check_subquery_unnesting_invariant(&conn, &non_equality).is_none(),
@@ -2481,8 +2686,16 @@ mod tests {
                 has_unordered_limit: false,
                 unordered_limit_reason: None,
                 check_unnesting_invariant: false,
+                written_table: None,
             };
-            let result = check_differential(&turso_conn, &sqlite_conn, &schema, &stmt, true);
+            let result = check_differential(
+                &turso_conn,
+                &sqlite_conn,
+                &schema,
+                &stmt,
+                true,
+                HiddenRowids::Compare,
+            );
             assert!(result.is_pass(), "{result:?}");
         }
     }
