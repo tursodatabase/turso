@@ -907,7 +907,7 @@ impl PageCache {
     ) -> impl Iterator<Item = (PageCacheKey, &PageRef)> {
         self.map.iter().filter_map(move |(&key, &entry_ptr)| {
             let page = unsafe { &(*entry_ptr).page };
-            (!page.is_dirty() && page.has_wal_tag() && page.wal_tag_pair().0 > max_frame)
+            page.is_clean_with_wal_frame_after(max_frame)
                 .then_some((key, page))
         })
     }
@@ -945,20 +945,34 @@ impl PageCache {
         tx_dirty_pages: &RoaringBitmap,
         committed_max_frame: u64,
     ) {
-        let uncommitted: Vec<(PageCacheKey, *mut PageCacheEntry)> = self
-            .map
-            .iter()
-            .filter(|(key, &entry_ptr)| {
-                let page = unsafe { &(*entry_ptr).page };
-                tx_dirty_pages.contains(key.0 as u32)
-                    || page.is_dirty()
-                    || page.is_locked()
-                    || !page.is_loaded()
-                    || page.is_pinned()
-                    || (page.has_wal_tag() && page.wal_tag_pair().0 > committed_max_frame)
-            })
-            .map(|(&key, &entry_ptr)| (key, entry_ptr))
-            .collect();
+        // A lookup in `tx_dirty_pages` costs more than the page check, and a
+        // transaction usually dirties far fewer pages than the cache holds.
+        // Thus, when the set has fewer pages than the cache, the pages of the
+        // set are looked up in the map, and the scan looks up a page in the set
+        // only when the page check selects it. Both ways select the same pages.
+        let look_up_dirty_pages = tx_dirty_pages.len() < self.map.len() as u64;
+        let mut uncommitted: Vec<(PageCacheKey, *mut PageCacheEntry)> = Vec::new();
+        if look_up_dirty_pages {
+            for page_id in tx_dirty_pages {
+                let key = PageCacheKey::new(page_id as usize);
+                if let Some(&entry_ptr) = self.map.get(&key) {
+                    uncommitted.push((key, entry_ptr));
+                }
+            }
+        }
+        for (&key, &entry_ptr) in self.map.iter() {
+            let page = unsafe { &(*entry_ptr).page };
+            let in_dirty_pages = || tx_dirty_pages.contains(key.0 as u32);
+            let discard = if look_up_dirty_pages {
+                // The loop above took the pages of `tx_dirty_pages`.
+                page.must_discard_on_rollback(committed_max_frame) && !in_dirty_pages()
+            } else {
+                in_dirty_pages() || page.must_discard_on_rollback(committed_max_frame)
+            };
+            if discard {
+                uncommitted.push((key, entry_ptr));
+            }
+        }
         for (key, entry_ptr) in uncommitted {
             let page = unsafe { (*entry_ptr).page.clone() };
             self.remove_entry(key, entry_ptr, true);
@@ -2329,6 +2343,47 @@ mod tests {
         assert_eq!(cache.evictable_count(), 0);
 
         cache.verify_cache_integrity();
+    }
+
+    /// `discard_uncommitted_pages` looks up the pages of a dirty set that has
+    /// fewer pages than the cache, and looks up each cached page in a larger
+    /// set. Both ways must remove the same pages.
+    #[test]
+    fn test_discard_uncommitted_pages_with_small_and_large_dirty_sets() {
+        const COMMITTED_MAX_FRAME: u64 = 10;
+        let small: RoaringBitmap = [2, 3, 100].into_iter().collect();
+        let mut large = small.clone();
+        large.insert_range(1000..1100);
+        for tx_dirty_pages in [small, large] {
+            let mut cache = PageCache::default();
+            for id in 2..=12 {
+                insert_page(&mut cache, id);
+            }
+            let page = |cache: &mut PageCache, id| cache.peek(&create_key(id), false).unwrap();
+            // Page 2 is dirty and in the dirty set. Page 3 is only in the set, as
+            // a page that a spill wrote. Page 4 is dirty and not in the set.
+            for id in [2, 4] {
+                cache.notify_page_dirty(create_key(id));
+                page(&mut cache, id).set_dirty();
+            }
+            // Page 5 is pinned. Page 6 has a WAL frame after the committed one,
+            // and page 7 has the last committed frame.
+            page(&mut cache, 5).pin();
+            page(&mut cache, 6).set_wal_tag(COMMITTED_MAX_FRAME + 1, 0);
+            page(&mut cache, 7).set_wal_tag(COMMITTED_MAX_FRAME, 0);
+
+            cache.discard_uncommitted_pages(&tx_dirty_pages, COMMITTED_MAX_FRAME);
+
+            let mut kept: Vec<usize> = cache.keys().iter().map(|key| key.0).collect();
+            kept.sort_unstable();
+            assert_eq!(
+                kept,
+                [7, 8, 9, 10, 11, 12],
+                "dirty set of {} pages",
+                tx_dirty_pages.len()
+            );
+            cache.verify_cache_integrity();
+        }
     }
 
     #[test]
