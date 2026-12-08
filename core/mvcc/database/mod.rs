@@ -1913,6 +1913,11 @@ pub enum CommitYieldPoint {
     /// before the offset is advanced. Dropping the waiter here must not
     /// roll back a write the leader still owns.
     LogicalLogWriteIssued,
+    /// Fires after this transaction puts its log record in the group-commit
+    /// queue, and before it tries to lead the group. Other transactions can
+    /// then put their records in the queue, so that one leader writes them
+    /// all in one group.
+    GroupCommitEnqueued,
 }
 
 #[cfg(any(test, injected_yields))]
@@ -3755,6 +3760,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                         self.commit_coordinator
                             .enqueue(self.tx_id, log_record, self.sync_mode);
                     self.state = CommitState::AwaitGroupCommit { end_ts, ticket };
+                    inject_transition_yield!(self, CommitYieldPoint::GroupCommitEnqueued);
                     return Ok(TransitionResult::Continue);
                 }
                 if !is_exclusive {
