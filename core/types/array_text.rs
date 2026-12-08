@@ -389,33 +389,20 @@ fn write_pg_text_element(result: &mut String, s: &str) {
     let needs_quoting = s.is_empty()
         || s.eq_ignore_ascii_case("null")
         || s.contains(|c: char| {
-            c == ','
-                || c == '{'
-                || c == '}'
-                || c == '"'
-                || c == '\\'
-                || c.is_whitespace()
-                || c.is_control()
+            matches!(c, ',' | '{' | '}' | '"' | '\\' | '\u{0b}') || c.is_ascii_whitespace()
         });
-    if needs_quoting {
-        result.push('"');
-        for ch in s.chars() {
-            match ch {
-                '"' => result.push_str("\\\""),
-                '\\' => result.push_str("\\\\"),
-                '\n' => result.push_str("\\n"),
-                '\r' => result.push_str("\\r"),
-                '\t' => result.push_str("\\t"),
-                c if c.is_control() => {
-                    let _ = write!(result, "\\u{:04x}", c as u32);
-                }
-                c => result.push(c),
-            }
-        }
-        result.push('"');
-    } else {
+    if !needs_quoting {
         result.push_str(s);
+        return;
     }
+    result.push('"');
+    for ch in s.chars() {
+        if matches!(ch, '"' | '\\') {
+            result.push('\\');
+        }
+        result.push(ch);
+    }
+    result.push('"');
 }
 
 #[cfg(test)]

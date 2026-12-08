@@ -60,6 +60,10 @@ An array is read from and printed as text in the PostgreSQL form:
 [0:2]={10,20,30}            another lower bound, in front of the braces
 ```
 
+The writer follows `array_out`. It quotes an element that is empty, `NULL`, or
+has a comma, a brace, a quote, a backslash or white space, and it escapes only
+`"` and `\`.
+
 The text form covers every dimension. `{{1,2},{3,4}}` is an array of two
 dimensions, and a text can give the bounds of each dimension in front of its
 braces, as in `[1:2][0:1]={{1,2},{3,4}}`. The reader is a port of `array_in` of
