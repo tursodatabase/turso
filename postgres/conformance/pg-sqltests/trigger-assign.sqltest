@@ -1417,3 +1417,29 @@ expect error {
 expect @tursopg {
     1|abcdef
 }
+
+# The engine keeps the trigger as text and reads it again when the trigger
+# fires. A role keyword in the expression is still the keyword then.
+@setup test_assign
+test trigger-assigns-a-role-keyword {
+    CREATE TABLE t (a int, b text);
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'current_user');
+    INSERT INTO t (a) VALUES (1);
+    SELECT a, b = current_user FROM t;
+}
+expect {
+    1|t
+}
+
+@setup test_assign
+test trigger-compares-a-column-with-a-role-keyword {
+    CREATE TABLE t (a text, b text);
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW
+        EXECUTE FUNCTION test_assign('b', 'CASE WHEN new.a = session_user THEN ''me'' ELSE ''other'' END');
+    INSERT INTO t (a) VALUES (session_user), ('x');
+    SELECT b FROM t ORDER BY b;
+}
+expect {
+    me
+    other
+}

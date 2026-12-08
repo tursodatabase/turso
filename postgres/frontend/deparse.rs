@@ -16,7 +16,7 @@ use turso_core::schema::BTreeTable;
 use turso_core::Connection;
 use turso_core::{walk_expr_mut, WalkControl};
 use turso_pg_parser::quote_identifier;
-use turso_pg_parser::translator::role_keyword;
+use turso_pg_parser::role_keyword::RoleKeyword;
 
 use crate::catalog::{pg_type_oid, regclass_text};
 use crate::functions::quote_literal;
@@ -628,13 +628,10 @@ impl Printer<'_> {
         ))
     }
 
-    /// A role keyword, or one of the functions whose argument types this
-    /// module knows. PostgreSQL casts the arguments of other functions to
-    /// their parameter types, which are not known here.
+    /// One of the functions whose argument types this module knows.
+    /// PostgreSQL casts the arguments of other functions to their parameter
+    /// types, which are not known here.
     fn function_call(&self, name: &str, args: &[Box<ast::Expr>]) -> Option<Printed> {
-        if args.is_empty() {
-            return role_keyword(name).map(|keyword| Printed::new(keyword, PgType::Name));
-        }
         let args = args
             .iter()
             .map(|arg| self.expr(arg))
@@ -738,6 +735,9 @@ fn literal_text(literal: &ast::Literal) -> Option<Printed> {
         )),
         ast::Literal::True => Some(Printed::constant("true", PgType::Boolean)),
         ast::Literal::False => Some(Printed::constant("false", PgType::Boolean)),
+        ast::Literal::Keyword(word) => {
+            RoleKeyword::from_word(word).map(|keyword| Printed::new(keyword.as_str(), PgType::Name))
+        }
         _ => None,
     }
 }
@@ -846,9 +846,9 @@ mod tests {
     #[test]
     fn conditions_print_as_postgres_prints_them() {
         for (stored, expected) in [
-            ("\"owner\" = current_user ()", "(owner = CURRENT_USER)"),
+            ("\"owner\" = `CURRENT_USER`", "(owner = CURRENT_USER)"),
             (
-                "\"owner\" = (SELECT current_user () current_user)",
+                "\"owner\" = (SELECT `CURRENT_USER` \"current_user\")",
                 "(owner = ( SELECT CURRENT_USER AS \"current_user\"))",
             ),
             ("CAST (1 AS boolean)", "true"),
@@ -878,7 +878,7 @@ mod tests {
                 "((owner ~~ 'a%'::text) AND (owner !~~ 'b_'::text))",
             ),
             (
-                "(session_user () = \"owner\") AND (\"id\" BETWEEN 1 AND 3) AND (\"price\" > 1.5)",
+                "(`SESSION_USER` = \"owner\") AND (\"id\" BETWEEN 1 AND 3) AND (\"price\" > 1.5)",
                 "((SESSION_USER = owner) AND ((id >= 1) AND (id <= 3)) AND (price > 1.5))",
             ),
             (
@@ -889,7 +889,7 @@ mod tests {
                 "(COALESCE (\"id\", 0) = 0) AND (\"owner\" IN ('a', 'b')) AND (\"id\" NOT IN (1))",
                 "((COALESCE(id, 0) = 0) AND (owner = ANY (ARRAY['a'::text, 'b'::text])) AND (id <> 1))",
             ),
-            ("current_user () = 'x'", "(CURRENT_USER = 'x'::name)"),
+            ("`CURRENT_USER` = 'x'", "(CURRENT_USER = 'x'::name)"),
             ("\"id\" = 2147483648", "(id = '2147483648'::bigint)"),
             ("\"id\" > - 0", "(id > 0)"),
             ("\"price\" > - 0.0", "(price > 0.0)"),
@@ -924,7 +924,7 @@ mod tests {
             ("3000000000", "BIGINT", "'3000000000'::bigint"),
             ("CAST (1 AS boolean)", "BOOLEAN", "true"),
             ("1 + 2", "int4", "(1 + 2)"),
-            ("current_user ()", "TEXT", "CURRENT_USER"),
+            ("`CURRENT_USER`", "TEXT", "CURRENT_USER"),
             ("\"id\" - (1 - \"n\")", "BIGINT", "(id - (1 - n))"),
             ("\"v\"", "TEXT", "v"),
         ] {

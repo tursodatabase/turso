@@ -1,0 +1,67 @@
+# user, current_user, current_role and session_user are ordinary names in
+# SQLite, with or without quotes.
+
+@database :memory:
+
+test columns-with-the-spelling-of-role-keywords {
+    CREATE TABLE t(user, current_user, current_role, session_user);
+    INSERT INTO t VALUES (1, 2, 3, 4);
+    SELECT user, current_user, current_role, session_user FROM t;
+}
+expect {
+    1|2|3|4
+}
+
+test column-named-user-in-default-check-and-index {
+    CREATE TABLE t(user DEFAULT 5, b, CHECK (user > 0));
+    CREATE INDEX t_user ON t(user);
+    INSERT INTO t(b) VALUES (1);
+    SELECT user, b FROM t WHERE user = 5;
+}
+expect {
+    5|1
+}
+
+# ALTER TABLE stores the table again from its syntax tree.
+test column-named-user-after-alter-table {
+    CREATE TABLE t(user DEFAULT 5, b, CHECK (user > 0));
+    ALTER TABLE t ADD COLUMN c DEFAULT 7;
+    ALTER TABLE t RENAME COLUMN b TO session_user;
+    INSERT INTO t(session_user) VALUES (1);
+    SELECT user, session_user, c FROM t;
+}
+expect {
+    5|1|7
+}
+
+test check-on-column-named-user-after-alter-table {
+    CREATE TABLE t(user, b, CHECK (user > 0));
+    ALTER TABLE t ADD COLUMN c;
+    INSERT INTO t(user) VALUES (0);
+}
+expect error {
+}
+
+test view-on-column-named-user {
+    CREATE TABLE t(user, b);
+    INSERT INTO t VALUES (1, 2);
+    CREATE VIEW v AS SELECT user, b AS current_role FROM t;
+    SELECT user, current_role FROM v;
+}
+expect {
+    1|2
+}
+
+# The text that the schema table keeps has no quotes around these names.
+test stored-text-has-no-quotes-around-the-names {
+    CREATE TABLE user(id, current_user);
+    CREATE INDEX user_i ON user(current_user);
+    CREATE VIEW session_user AS SELECT id AS current_role FROM user;
+    ALTER TABLE user ADD COLUMN c;
+    SELECT name, instr(sql, '"') FROM sqlite_schema ORDER BY name;
+}
+expect {
+    session_user|0
+    user|0
+    user_i|0
+}

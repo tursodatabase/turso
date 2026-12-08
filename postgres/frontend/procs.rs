@@ -207,13 +207,6 @@ pub(crate) const PG_CATALOG: turso_pg_catalog::Oid = 11;
 // function that the call names, by its oid. The engine knows only the name
 // here, so every function of the name has to be stable. The oid of the
 // function in the call would replace the search by name.
-//
-// FIXME(pg-catalog): `current_role` and `user` are SQL value functions in
-// PostgreSQL, not rows of pg_proc, and its planner treats each SQL value
-// function as stable (contain_mutable_functions). The translator gives them
-// to the engine as calls of functions with these names, which this search
-// does not find, so they still count as volatile. A node of the syntax tree
-// for an SQL value function would replace those calls.
 pub(crate) fn is_stable(name: &str) -> bool {
     let mut functions = turso_pg_catalog::PG_PROC
         .iter()

@@ -25,6 +25,7 @@ mod options;
 mod pg_type;
 mod policies;
 mod procs;
+mod role_keywords;
 mod roles;
 mod schema_init;
 mod schema_state;

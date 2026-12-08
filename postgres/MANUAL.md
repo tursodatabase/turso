@@ -137,7 +137,8 @@ role may not read.
   (see `GRANT` of roles).
 - `using_expression`: Which existing rows the policy shows. It can use the
   columns of the table, written alone, with the table's name, or with the
-  schema and table names, and call scalar functions such as `current_user`.
+  schema and table names, role keywords such as `current_user`, and scalar
+  functions.
   It can also use a subquery without `FROM`, such as `(SELECT auth.uid())`.
 - `check_expression`: Which new rows the policy lets a role write. It can use
   what `using_expression` can.

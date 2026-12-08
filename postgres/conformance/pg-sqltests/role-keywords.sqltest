@@ -1,0 +1,294 @@
+# CURRENT_USER, CURRENT_ROLE, USER and SESSION_USER are keywords that give the
+# name of a role. They are not functions, and a quoted word of the same
+# spelling is a name.
+
+@database :memory:
+
+setup people {
+    CREATE TABLE people (id int, "user" name, CHECK ("user" <> user));
+    INSERT INTO people VALUES (1, 'x');
+}
+
+test keywords-give-the-role-of-the-session {
+    SELECT current_role = current_user, user = current_user, session_user = current_user;
+}
+expect {
+    t|t|t
+}
+
+test user-is-not-a-function {
+    SELECT "user"();
+}
+@sqlstate 42883
+expect error {
+}
+
+test current-role-is-not-a-function {
+    SELECT "current_role"();
+}
+@sqlstate 42883
+expect error {
+}
+
+# pg_proc has current_user and session_user, so the quoted names can be called.
+test current-user-and-session-user-are-also-functions {
+    SELECT "current_user"() = current_user, "session_user"() = session_user;
+}
+expect {
+    t|t
+}
+
+test set-role-changes-current-user-but-not-session-user {
+    CREATE ROLE rk_other;
+    SET ROLE rk_other;
+    SELECT current_user, current_role, user, session_user = current_user;
+}
+expect {
+    rk_other|rk_other|rk_other|f
+}
+
+@setup people
+test quoted-word-is-a-column {
+    SELECT "user", user = current_user FROM people;
+}
+expect {
+    x|t
+}
+
+@setup people
+test check-compares-a-column-with-the-keyword {
+    INSERT INTO people VALUES (2, current_user);
+}
+@sqlstate 23514
+expect error {
+}
+
+# ALTER TABLE makes the engine store the table again from its syntax tree.
+@setup people
+test column-and-keyword-stay-apart-when-the-table-is-stored-again {
+    ALTER TABLE people ADD COLUMN extra int;
+    INSERT INTO people VALUES (2, 'y', 0);
+    SELECT id, "user", user = current_user FROM people ORDER BY id;
+}
+expect {
+    1|x|t
+    2|y|t
+}
+
+@setup people
+test check-still-uses-the-keyword-when-the-table-is-stored-again {
+    ALTER TABLE people ADD COLUMN extra int;
+    INSERT INTO people VALUES (2, current_user, 0);
+}
+@sqlstate 23514
+expect error {
+}
+
+test column-renamed-to-the-spelling-of-a-keyword {
+    CREATE TABLE renamed (a name, CHECK (a <> session_user));
+    ALTER TABLE renamed RENAME COLUMN a TO "session_user";
+    INSERT INTO renamed VALUES ('x');
+    SELECT "session_user", session_user = current_user FROM renamed;
+}
+expect {
+    x|t
+}
+
+test check-uses-the-keyword-after-a-column-gets-its-spelling {
+    CREATE TABLE renamed (a name, CHECK (a <> session_user));
+    ALTER TABLE renamed RENAME COLUMN a TO "session_user";
+    INSERT INTO renamed VALUES (session_user);
+}
+@sqlstate 23514
+expect error {
+}
+
+# The engine writes the new name of a column into each stored expression that
+# reads the column. That name stays a column, and the keyword stays the keyword.
+test check-stays-on-a-column-that-gets-the-spelling-of-a-keyword {
+    CREATE TABLE renamed_checked (c text CHECK (c <> 'bad'), CHECK (c <> user));
+    ALTER TABLE renamed_checked RENAME COLUMN c TO "user";
+    INSERT INTO renamed_checked VALUES ('bad');
+}
+@sqlstate 23514
+expect error {
+}
+
+test view-reads-a-column-that-gets-the-spelling-of-a-keyword {
+    CREATE TABLE renamed_viewed (c text, d text DEFAULT user);
+    CREATE VIEW renamed_view AS SELECT c, d = user AS same FROM renamed_viewed;
+    ALTER TABLE renamed_viewed RENAME COLUMN c TO "user";
+    INSERT INTO renamed_viewed ("user") VALUES ('good');
+    SELECT * FROM renamed_view;
+}
+expect {
+    good|t
+}
+
+test default-is-shown-as-the-keyword-that-was-written {
+    CREATE TABLE defaults (
+        id int,
+        a name DEFAULT current_user,
+        b name DEFAULT current_role,
+        c name DEFAULT user,
+        d name DEFAULT session_user
+    );
+    INSERT INTO defaults (id) VALUES (1);
+    SELECT a = current_user, b = current_user, c = current_user, d = session_user FROM defaults;
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+    WHERE adrelid = 'defaults'::regclass ORDER BY adnum;
+}
+expect {
+    t|t|t|t
+    CURRENT_USER
+    CURRENT_ROLE
+    USER
+    SESSION_USER
+}
+
+# The printer shows an expression that it does not know as the SQL of the
+# engine. A role keyword in it is still shown as the keyword.
+test keyword-inside-an-expression-is-shown-as-the-keyword {
+    CREATE TABLE shown (
+        a text DEFAULT (current_user || 'x'),
+        d text,
+        CHECK (d <> (session_user || 'x'))
+    );
+    SELECT pg_get_expr(adbin, adrelid) ~ 'CURRENT_USER', position('`' in pg_get_expr(adbin, adrelid))
+    FROM pg_attrdef WHERE adrelid = 'shown'::regclass;
+    SELECT pg_get_constraintdef(oid) ~ 'SESSION_USER', position('`' in pg_get_constraintdef(oid))
+    FROM pg_constraint WHERE conrelid = 'shown'::regclass;
+    SELECT column_default ~ 'CURRENT_USER', position('`' in column_default)
+    FROM information_schema.columns WHERE table_name = 'shown' AND column_name = 'a';
+}
+expect {
+    t|0
+    t|0
+    t|0
+}
+
+@setup people
+test view-reads-the-column-and-the-keyword {
+    CREATE VIEW people_view AS SELECT "user", user = current_user AS mine FROM people;
+    SELECT * FROM people_view;
+}
+expect {
+    x|t
+}
+
+@setup people
+test index-on-the-column {
+    CREATE INDEX people_user ON people ("user");
+    INSERT INTO people VALUES (2, 'y');
+    SELECT id FROM people WHERE "user" = 'y';
+}
+expect {
+    2
+}
+
+@setup people
+test policy-compares-the-column-with-the-keyword {
+    CREATE ROLE rk_reader;
+    GRANT SELECT ON people TO rk_reader;
+    INSERT INTO people VALUES (2, 'rk_reader');
+    ALTER TABLE people ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY mine ON people USING ("user" = current_user);
+    SET ROLE rk_reader;
+    SELECT id FROM people;
+}
+expect {
+    2
+}
+
+@setup people
+test added-column-gets-the-keyword-default-in-each-row {
+    ALTER TABLE people ADD COLUMN who name DEFAULT current_user;
+    SELECT who = current_user FROM people;
+}
+expect {
+    t
+}
+
+# tursopg refuses the index too, with the SQLSTATE of a syntax error.
+@setup people
+@compat-gap "syntax:create-index"
+test keyword-in-an-index-expression {
+    CREATE INDEX people_role ON people ((current_user));
+}
+@sqlstate 42P17
+expect error {
+}
+@sqlstate 42601
+expect @tursopg error {
+}
+
+test keyword-in-a-generated-column {
+    CREATE TABLE gen (id int, who name GENERATED ALWAYS AS (current_user) STORED);
+}
+@sqlstate 42P17
+expect error {
+}
+
+@setup people
+test keyword-in-group-by-and-order-by {
+    SELECT count(*) FROM people GROUP BY user ORDER BY user;
+}
+expect {
+    1
+}
+
+test domain-default-is-the-keyword {
+    CREATE DOMAIN rk_who AS name DEFAULT current_user CHECK (VALUE <> session_user || 'x');
+    CREATE TABLE owned (id int, who rk_who);
+    INSERT INTO owned (id) VALUES (1);
+    SELECT who = current_user FROM owned;
+}
+expect {
+    t
+}
+
+@setup people
+test keyword-inside-a-function-in-an-aggregate {
+    SELECT sum(length(user)) = count(*) * length(current_user),
+           max(upper(current_role)) = upper(current_user),
+           max(session_user || id::text) = current_user || '1'
+    FROM people;
+}
+expect {
+    t|t|t
+}
+
+@setup people
+test keyword-inside-a-function-in-a-window {
+    SELECT row_number() OVER (ORDER BY length(user)), max(upper(current_role)) OVER () = upper(user)
+    FROM people;
+}
+expect {
+    1|t
+}
+
+test unknown-column-with-the-spelling-of-a-keyword {
+    CREATE TABLE unknown_column (a int, CHECK ("user" > 0));
+}
+@sqlstate 42703
+expect error {
+}
+
+test table-with-the-spelling-of-a-keyword {
+    CREATE TABLE "user" (id int, "current_role" text DEFAULT user);
+    ALTER TABLE "user" ADD COLUMN extra int;
+    INSERT INTO "user" (id) VALUES (1);
+    CREATE VIEW user_view AS SELECT u.id, "current_role" = current_role AS same FROM "user" u;
+    SELECT * FROM user_view;
+}
+expect {
+    1|t
+}
+
+@setup people
+test unknown-column-with-the-spelling-of-a-keyword-in-a-query {
+    SELECT "session_user" FROM people;
+}
+@sqlstate 42703
+expect error {
+}
