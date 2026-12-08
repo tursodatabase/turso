@@ -410,24 +410,26 @@ impl<'a> CatalogContext<'a> {
         )))
     }
 
-    /// [`crate::Dialect::stored_function_name`] for a call of function
+    /// [`crate::Dialect::stored_function_namespace`] for a call of function
     /// `name` with `argument_count` arguments.
-    pub(crate) fn stored_function_name(
+    pub(crate) fn stored_function_namespace(
         &self,
         name: &ast::FunctionName,
         argument_count: usize,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<ast::Name>> {
+        // A call that names a namespace is stored as written.
+        let Some(name) = name.unqualified() else {
+            return Ok(None);
+        };
         // A name of a function of the dialect's own names no SQL function.
-        if name.unqualified().is_some_and(|name| {
-            !matches!(
-                self.dialect.resolve_function(name, argument_count),
-                Ok(None)
-            )
-        }) {
+        if !matches!(
+            self.dialect.resolve_function(name, argument_count),
+            Ok(None)
+        ) {
             return Ok(None);
         }
         self.dialect
-            .stored_function_name(&self.function_scope(), name, argument_count)
+            .stored_function_namespace(&self.function_scope(), name, argument_count)
     }
 
     /// The SQL function that a call of `name` with `argument_count`

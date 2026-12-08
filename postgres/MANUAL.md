@@ -300,8 +300,7 @@ SQLSTATE `0A000`:
   Each `(`, operator, cast and call in a body is a level, and so is each
   call in an argument. The call fails, and so does `CREATE FUNCTION` for a
   body that makes such a call.
-- An uppercase letter or a dot in the name of the function or of its
-  schema.
+- An uppercase letter in the name of the function.
 - A function in the schema `pg_catalog` or `information_schema`.
 - A function with the name and number of parameters of a function that
   tursopg or PostgreSQL has built in, such as `hex(x)`, `abs(a, b)` or

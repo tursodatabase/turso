@@ -60,12 +60,12 @@ impl Dialect for TestDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
-    fn stored_function_name(
+    fn stored_function_namespace(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
-        _name: &turso_core::ast::FunctionName,
+        _name: &str,
         _argument_count: usize,
-    ) -> turso_core::Result<Option<String>> {
+    ) -> turso_core::Result<Option<turso_core::ast::Name>> {
         Ok(None)
     }
 
@@ -267,12 +267,12 @@ impl Dialect for StrictTestDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
-    fn stored_function_name(
+    fn stored_function_namespace(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
-        _name: &turso_core::ast::FunctionName,
+        _name: &str,
         _argument_count: usize,
-    ) -> turso_core::Result<Option<String>> {
+    ) -> turso_core::Result<Option<turso_core::ast::Name>> {
         Ok(None)
     }
 
@@ -695,12 +695,12 @@ impl Dialect for NoFunctionsDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
-    fn stored_function_name(
+    fn stored_function_namespace(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
-        _name: &turso_core::ast::FunctionName,
+        _name: &str,
         _argument_count: usize,
-    ) -> turso_core::Result<Option<String>> {
+    ) -> turso_core::Result<Option<turso_core::ast::Name>> {
         Ok(None)
     }
 
@@ -802,12 +802,12 @@ impl Dialect for ShoutingUpperDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
-    fn stored_function_name(
+    fn stored_function_namespace(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
-        _name: &turso_core::ast::FunctionName,
+        _name: &str,
         _argument_count: usize,
-    ) -> turso_core::Result<Option<String>> {
+    ) -> turso_core::Result<Option<turso_core::ast::Name>> {
         Ok(None)
     }
 
@@ -943,12 +943,12 @@ impl Dialect for NoMinusForTextDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
-    fn stored_function_name(
+    fn stored_function_namespace(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
-        _name: &turso_core::ast::FunctionName,
+        _name: &str,
         _argument_count: usize,
-    ) -> turso_core::Result<Option<String>> {
+    ) -> turso_core::Result<Option<turso_core::ast::Name>> {
         Ok(None)
     }
 
@@ -2009,12 +2009,12 @@ impl Dialect for NamespacesAndOwnBuilderDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
-    fn stored_function_name(
+    fn stored_function_namespace(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
-        _name: &turso_core::ast::FunctionName,
+        _name: &str,
         _argument_count: usize,
-    ) -> turso_core::Result<Option<String>> {
+    ) -> turso_core::Result<Option<turso_core::ast::Name>> {
         Ok(None)
     }
 
@@ -2230,12 +2230,12 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
-    fn stored_function_name(
+    fn stored_function_namespace(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
-        _name: &turso_core::ast::FunctionName,
+        _name: &str,
         _argument_count: usize,
-    ) -> turso_core::Result<Option<String>> {
+    ) -> turso_core::Result<Option<turso_core::ast::Name>> {
         Ok(None)
     }
 
@@ -2671,12 +2671,12 @@ impl Dialect for DialectThatKeepsNan {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
-    fn stored_function_name(
+    fn stored_function_namespace(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
-        _name: &turso_core::ast::FunctionName,
+        _name: &str,
         _argument_count: usize,
-    ) -> turso_core::Result<Option<String>> {
+    ) -> turso_core::Result<Option<turso_core::ast::Name>> {
         Ok(None)
     }
 
@@ -2894,12 +2894,12 @@ impl Dialect for LabelledDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
-    fn stored_function_name(
+    fn stored_function_namespace(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
-        _name: &turso_core::ast::FunctionName,
+        _name: &str,
         _argument_count: usize,
-    ) -> turso_core::Result<Option<String>> {
+    ) -> turso_core::Result<Option<turso_core::ast::Name>> {
         Ok(None)
     }
 

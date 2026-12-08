@@ -377,18 +377,20 @@ pub trait Dialect: Send + Sync + 'static {
         argument_count: usize,
     ) -> Result<Option<SqlFunction>>;
 
-    /// The name that an expression stored in the schema has for a call of
-    /// function `name` with `argument_count` arguments, when the call is of
-    /// an SQL function that the dialect finds by the search path: a name
-    /// that finds the same function with any search path. None when the
-    /// expression stores `name`. Consulted when
+    /// The namespace that an expression stored in the schema names in a
+    /// call of function `name` with `argument_count` arguments, which the
+    /// statement wrote without a namespace, when the call is of an SQL
+    /// function that the dialect finds by the search path. With the
+    /// namespace, the call finds the same function with any search path,
+    /// as the name of a table does that a view stores. None when the
+    /// expression stores the call as written. Consulted when
     /// [`Dialect::binds_names_at_create`] is true.
-    fn stored_function_name(
+    fn stored_function_namespace(
         &self,
         scope: &FunctionScope<'_>,
-        name: &ast::FunctionName,
+        name: &str,
         argument_count: usize,
-    ) -> Result<Option<String>>;
+    ) -> Result<Option<ast::Name>>;
 
     /// Whether this dialect needs the custom-type machinery (ENCODE,
     /// affinity metadata) regardless of the experimental database flag.

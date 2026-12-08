@@ -1038,12 +1038,12 @@ fn test_errors_on_zero_divisor_dialect() {
             turso_core::schema::ident::SqliteIdentRules::get()
         }
 
-        fn stored_function_name(
+        fn stored_function_namespace(
             &self,
             _scope: &turso_core::FunctionScope<'_>,
-            _name: &turso_core::ast::FunctionName,
+            _name: &str,
             _argument_count: usize,
-        ) -> turso_core::Result<Option<String>> {
+        ) -> turso_core::Result<Option<turso_core::ast::Name>> {
             Ok(None)
         }
 

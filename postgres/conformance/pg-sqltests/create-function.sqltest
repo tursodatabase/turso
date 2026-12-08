@@ -1736,10 +1736,9 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    an uppercase letter in the function or schema name of CREATE FUNCTION is not supported
+    an uppercase letter in the function name of CREATE FUNCTION is not supported
 }
 
-@compat-gap "syntax:create-function"
 test function-in-a-schema-whose-name-has-an-uppercase-letter {
     CREATE SCHEMA "S2";
     CREATE FUNCTION "S2".g() RETURNS int LANGUAGE sql AS 'SELECT 1';
@@ -1748,12 +1747,7 @@ test function-in-a-schema-whose-name-has-an-uppercase-letter {
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    an uppercase letter in the function or schema name of CREATE FUNCTION is not supported
-}
 
-@compat-gap "syntax:create-function"
 test function-name-with-a-dot {
     CREATE FUNCTION "a.b"() RETURNS int LANGUAGE sql AS 'SELECT 4';
     SELECT "a.b"();
@@ -1761,12 +1755,7 @@ test function-name-with-a-dot {
 expect {
     4
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a dot in the function or schema name of CREATE FUNCTION is not supported
-}
 
-@compat-gap "syntax:create-function"
 test function-in-a-schema-whose-name-has-a-dot {
     CREATE SCHEMA "my.s";
     CREATE FUNCTION "my.s".f() RETURNS int LANGUAGE sql AS 'SELECT 5';
@@ -1775,9 +1764,93 @@ test function-in-a-schema-whose-name-has-a-dot {
 expect {
     5
 }
-@sqlstate 0A000
+
+test function-and-schema-whose-names-have-a-dot {
+    CREATE SCHEMA "my.s";
+    CREATE FUNCTION "my.s"."f.g"(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 1';
+    SELECT "my.s"."f.g"(1);
+}
+expect {
+    2
+}
+
+# The schema and the function are two names, so `a.b()` and `"a.b"()` call
+# two functions.
+test function-of-a-schema-and-function-with-the-same-text-and-a-dot {
+    CREATE SCHEMA a;
+    CREATE FUNCTION a.b() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION "a.b"() RETURNS int LANGUAGE sql AS 'SELECT 2';
+    SELECT a.b(), "a.b"(), public."a.b"();
+}
+expect {
+    1|2|2
+}
+
+test function-of-a-schema-and-function-with-the-same-text-in-a-check {
+    CREATE SCHEMA a;
+    CREATE FUNCTION a.b(x int) RETURNS int LANGUAGE sql AS 'SELECT x';
+    CREATE FUNCTION "a.b"(x int) RETURNS int LANGUAGE sql AS 'SELECT -x';
+    CREATE TABLE t (c int CHECK (a.b(c) > 0), d int CHECK ("a.b"(d) > 0));
+    INSERT INTO t VALUES (1, -1);
+    SELECT c, d FROM t;
+}
+expect {
+    1|-1
+}
+
+test drop-of-a-function-with-a-dot-in-its-name-that-a-check-calls {
+    CREATE SCHEMA a;
+    CREATE FUNCTION a.b(x int) RETURNS int LANGUAGE sql AS 'SELECT x';
+    CREATE FUNCTION "a.b"(x int) RETURNS int LANGUAGE sql AS 'SELECT -x';
+    CREATE TABLE t (c int CHECK (a.b(c) > 0));
+    DROP FUNCTION "a.b"(int);
+    INSERT INTO t VALUES (1);
+    SELECT c FROM t;
+    DROP FUNCTION a.b(int);
+}
+@sqlstate 2BP01
+expect error {
+    b\(integer\) because other objects depend on it
+}
+
+test function-with-a-dot-in-its-name-in-a-default-keeps-its-schema {
+    CREATE SCHEMA "my.s";
+    CREATE FUNCTION "f.g"() RETURNS int LANGUAGE sql AS 'SELECT 7';
+    CREATE TABLE t (a int, b int DEFAULT "f.g"());
+    SET search_path = "my.s";
+    CREATE FUNCTION "f.g"() RETURNS int LANGUAGE sql AS 'SELECT 8';
+    INSERT INTO public.t (a) VALUES (1);
+    SELECT b, "f.g"() FROM public.t;
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef;
+}
+expect {
+    7|8
+    public."f.g"()
+}
+
+test view-keeps-a-call-of-a-function-with-a-dot-in-its-name {
+    CREATE SCHEMA "my.s";
+    CREATE FUNCTION "my.s"."f.g"(a int) RETURNS int LANGUAGE sql AS 'SELECT a * 2';
+    CREATE VIEW v AS SELECT "my.s"."f.g"(21) AS x;
+    CREATE TABLE other (a int);
+    SELECT x FROM v;
+}
+expect {
+    42
+}
+
+# tursopg has auth.uid() without a schema auth. The name "auth.uid" names no
+# schema, so it does not call that function.
+test quoted-name-with-a-dot-does-not-call-a-built-in-function-of-a-schema {
+    SELECT "auth.uid"();
+}
+@sqlstate 42883
+expect error {
+    function auth.uid\(\) does not exist
+}
+@sqlstate 42883
 expect @tursopg error {
-    a dot in the function or schema name of CREATE FUNCTION is not supported
+    no such function: auth.uid
 }
 
 test call-of-a-name-with-a-dot-does-not-call-a-function-of-a-schema {
@@ -2410,5 +2483,5 @@ expect {
     CHECK ((big((w)::bigint) > 0))
 }
 expect @tursopg {
-    CHECK (public.big(w) > 0)
+    CHECK (public.big (w) > 0)
 }

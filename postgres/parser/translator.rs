@@ -74,7 +74,9 @@ pub struct SerialSequence {
 type RelationNameCheck = Box<dyn Fn(&str, &str) -> bool>;
 
 /// Whether a function name, called with no arguments, resolves to a function
-/// that is neither an aggregate nor a window function.
+/// that is neither an aggregate nor a window function. The name of a
+/// function of a schema is `schema.function`, which is the name that the
+/// frontend has such a function under.
 type ScalarFunctionCheck = Box<dyn Fn(&str) -> bool>;
 
 /// Says whether the type with this name takes no modifier: its `typmodin` in
@@ -3274,7 +3276,7 @@ impl PostgreSQLTranslator {
         // A function that a user defines returns one value, so none can be
         // in the FROM clause, and the functions of tursopg are in no schema.
         object_name(&func_call.funcname, is_pg_catalog, "function")?;
-        let func_name = function_name(&func_call.funcname)?;
+        let (_, func_name) = function_name(&func_call.funcname)?;
         let func_name = func_name.as_str();
         if func_call.func_variadic
             || func_call.agg_star
@@ -5123,14 +5125,21 @@ impl PostgreSQLTranslator {
         &self,
         func_call: &pg_query::protobuf::FuncCall,
     ) -> Result<ast::Expr, ParseError> {
-        let func_name = function_name(&func_call.funcname)?;
+        let (schema, func_name) = function_name(&func_call.funcname)?;
+        let scalar_name = match &schema {
+            Some(schema) => std::borrow::Cow::Owned(format!("{schema}.{func_name}")),
+            None => std::borrow::Cow::Borrowed(func_name.as_str()),
+        };
         if func_call.agg_star
             && self
                 .is_scalar_function
                 .as_ref()
-                .is_some_and(|is_scalar| is_scalar(&func_name))
+                .is_some_and(|is_scalar| is_scalar(&scalar_name))
         {
             return Err(star_argument_error(&func_call.funcname));
+        }
+        if let Some(schema) = schema {
+            return self.translate_schema_function_call(schema, func_name, func_call);
         }
         if is_operator_function_of_time(&func_name) {
             return Err(ParseError::not_supported(format!("{func_name}()")));
@@ -5167,29 +5176,7 @@ impl PostgreSQLTranslator {
                 "could not determine polymorphic type because input has type unknown",
             ));
         }
-        if func_call.func_variadic {
-            return Err(ParseError::not_supported("a VARIADIC function argument")
-                .with_hint("Pass the array elements as separate arguments."));
-        }
-
-        // Translate FILTER clause
-        let filter_clause = if let Some(ref filter) = func_call.agg_filter {
-            Some(Box::new(self.translate_expr(filter)?))
-        } else {
-            None
-        };
-
-        // Translate OVER clause (window function)
-        let over_clause = if let Some(ref window_def) = func_call.over {
-            Some(Box::new(self.translate_window_def(window_def)?))
-        } else {
-            None
-        };
-
-        let filter_over = ast::FunctionTail {
-            filter_clause,
-            over_clause,
-        };
+        let filter_over = self.translate_function_tail(func_call)?;
 
         // COUNT(*) and similar aggregate star calls
         if func_call.agg_star {
@@ -5317,19 +5304,7 @@ impl PostgreSQLTranslator {
             }
         }
 
-        let translated_order = self.translate_order_by(&func_call.agg_order)?;
-        let (order_by, within_group) = if func_call.agg_within_group {
-            let within_group = translated_order
-                .into_iter()
-                .map(|column| ast::SortedColumn {
-                    nulls: None,
-                    ..column
-                })
-                .collect();
-            (vec![], within_group)
-        } else {
-            (translated_order, vec![])
-        };
+        let (order_by, within_group) = self.translate_aggregate_order(func_call)?;
 
         let args = if func_call.agg_within_group
             && ["percentile_cont", "percentile_disc"]
@@ -5363,6 +5338,89 @@ impl PostgreSQLTranslator {
             within_group,
             filter_over,
             schema_expr: Default::default(),
+        })
+    }
+
+    /// Translates a call of function `name` of schema `schema`, which is not
+    /// the catalog. The translator knows the functions of PostgreSQL itself
+    /// by their names. It knows nothing about this function, so it translates
+    /// the call as it is written.
+    fn translate_schema_function_call(
+        &self,
+        schema: String,
+        name: String,
+        func_call: &pg_query::protobuf::FuncCall,
+    ) -> Result<ast::Expr, ParseError> {
+        let name = ast::FunctionName::in_namespace(exact_name(schema), exact_name(name));
+        let filter_over = self.translate_function_tail(func_call)?;
+        if func_call.agg_star {
+            return Ok(ast::Expr::FunctionCallStar {
+                name,
+                filter_over,
+                schema_expr: Default::default(),
+            });
+        }
+        let args = func_call
+            .args
+            .iter()
+            .map(|arg| Ok(Box::new(self.translate_expr(arg)?)))
+            .collect::<Result<Vec<_>, ParseError>>()?;
+        let (order_by, within_group) = self.translate_aggregate_order(func_call)?;
+        Ok(ast::Expr::FunctionCall {
+            name,
+            distinctness: func_call
+                .agg_distinct
+                .then_some(ast::Distinctness::Distinct),
+            args,
+            order_by,
+            within_group,
+            filter_over,
+            schema_expr: Default::default(),
+        })
+    }
+
+    /// The FILTER and OVER clauses of `func_call`.
+    fn translate_function_tail(
+        &self,
+        func_call: &pg_query::protobuf::FuncCall,
+    ) -> Result<ast::FunctionTail, ParseError> {
+        if func_call.func_variadic {
+            return Err(ParseError::not_supported("a VARIADIC function argument")
+                .with_hint("Pass the array elements as separate arguments."));
+        }
+        let filter_clause = match &func_call.agg_filter {
+            Some(filter) => Some(Box::new(self.translate_expr(filter)?)),
+            None => None,
+        };
+        // A window function has an OVER clause.
+        let over_clause = match &func_call.over {
+            Some(window_def) => Some(Box::new(self.translate_window_def(window_def)?)),
+            None => None,
+        };
+        Ok(ast::FunctionTail {
+            filter_clause,
+            over_clause,
+        })
+    }
+
+    /// The ORDER BY of the arguments of `func_call` and its WITHIN GROUP
+    /// (ORDER BY ...). A call has at most one of them.
+    fn translate_aggregate_order(
+        &self,
+        func_call: &pg_query::protobuf::FuncCall,
+    ) -> Result<(Vec<ast::SortedColumn>, Vec<ast::SortedColumn>), ParseError> {
+        let translated_order = self.translate_order_by(&func_call.agg_order)?;
+        Ok(if func_call.agg_within_group {
+            let within_group = translated_order
+                .into_iter()
+                .map(|column| ast::SortedColumn {
+                    nulls: None,
+                    ..column
+                })
+                .collect();
+            (vec![], within_group)
+        } else {
+            (translated_order, vec![])
         })
     }
 
@@ -10978,28 +11036,13 @@ pub fn try_extract_create_function(
         [schema, name] => (Some(schema.clone()), name.clone()),
         names => unreachable!("check_create_function rejects the function name {names:?}"),
     };
-    // A call names a function of a schema by the schema and the function in
-    // one name, so a dot in either would read as another schema and
-    // function. Function names are looked up without regard to case. The
-    // schema of a function is looked up by its name as written, where the
-    // schema of a table is found without regard to case, so a schema name
-    // with an uppercase letter would not be found.
-    if name.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR)
-        || schema
-            .as_deref()
-            .is_some_and(|schema| schema.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR))
-    {
+    // The engine matches the names of functions without regard to case, and
+    // PostgreSQL matches them exactly. So a function with an uppercase
+    // letter in its name would also be found by a call that PostgreSQL
+    // finds no function for.
+    if name.bytes().any(|b| b.is_ascii_uppercase()) {
         return Err(ParseError::not_supported(
-            "a dot in the function or schema name of CREATE FUNCTION",
-        ));
-    }
-    if schema
-        .iter()
-        .chain([&name])
-        .any(|name| name.bytes().any(|b| b.is_ascii_uppercase()))
-    {
-        return Err(ParseError::not_supported(
-            "an uppercase letter in the function or schema name of CREATE FUNCTION",
+            "an uppercase letter in the function name of CREATE FUNCTION",
         ));
     }
     let definition = sql_function_definition(create)?;
@@ -12101,27 +12144,19 @@ fn no_such_function(name: &str) -> ParseError {
     )
 }
 
-/// The name of a function call, in the FROM clause or in an expression. A
-/// function of a schema other than the catalog is one that a user defined,
-/// and is named `schema.function`, which is how the frontend looks it up.
-fn function_name(names: &[pg_query::protobuf::Node]) -> Result<String, ParseError> {
+/// The schema and the name of the function that a call names, in the FROM
+/// clause or in an expression. The schema is None for a call that names no
+/// schema or the catalog. A function of another schema is one that a user
+/// defined, or one that the frontend has in that schema.
+fn function_name(
+    names: &[pg_query::protobuf::Node],
+) -> Result<(Option<String>, String), ParseError> {
     if let [schema, name] = extract_key_columns(names)?.as_slice() {
         if !is_pg_catalog(schema) {
-            let qualified_name = qualified_function_name(schema, name);
-            // CREATE FUNCTION refuses a name with a dot, which would read
-            // as another schema and function.
-            if schema.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR)
-                || name.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR)
-            {
-                return Err(no_such_function(&qualified_name));
-            }
-            return Ok(qualified_name);
+            return Ok((Some(schema.clone()), name.clone()));
         }
     }
     let name = object_name(names, is_pg_catalog, "function")?;
-    if name.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR) {
-        return Err(no_such_function(&name));
-    }
     // libpg_query lowercases unquoted names, so an uppercase letter means the
     // name was quoted. PostgreSQL matches function names exactly and every
     // function tursopg provides has a lowercase name, so a quoted name like
@@ -12130,15 +12165,10 @@ fn function_name(names: &[pg_query::protobuf::Node]) -> Result<String, ParseErro
     if name.bytes().any(|b| b.is_ascii_uppercase())
         || FUNCTIONS_USER_SQL_CANNOT_CALL.contains(&name.as_str())
     {
-        return Err(ParseError::sqlstate(
-            SQLSTATE_UNDEFINED_FUNCTION,
-            format!("no such function: {name}"),
-        ));
+        return Err(no_such_function(&name));
     }
-    Ok(name)
+    Ok((None, name))
 }
-
-const QUALIFIED_FUNCTION_NAME_SEPARATOR: char = '.';
 
 /// The name and number of arguments of each call in `parse_result` of a
 /// function named with the schema pg_catalog. The translator drops that
@@ -12169,22 +12199,6 @@ pub fn catalog_qualified_function_calls(parse_result: &ParseResult) -> Vec<(Stri
             is_pg_catalog(&schema.sval).then(|| (name.sval.clone(), call.args.len()))
         })
         .collect()
-}
-
-/// The name that a call of function `name` of schema `schema` has in the
-/// translated statement.
-pub fn qualified_function_name(schema: &str, name: &str) -> String {
-    format!("{schema}{QUALIFIED_FUNCTION_NAME_SEPARATOR}{name}")
-}
-
-/// The schema and the function that the function name `name` of a
-/// translated statement stands for. The schema is None for a name that was
-/// written without one.
-pub fn split_function_name(name: &str) -> (Option<&str>, &str) {
-    match name.split_once(QUALIFIED_FUNCTION_NAME_SEPARATOR) {
-        Some((schema, name)) => (Some(schema), name),
-        None => (None, name),
-    }
 }
 
 /// FIXME(pg-catalog): A call of jsonb_delete by name is refused because tursopg cannot check the types of its arguments as PostgreSQL does: a string literal and a text value both have the type text in core, and only the literal is jsonb input for PostgreSQL. Core still calls the function for the operator `-`, whose rows check the types. Argument types from pg_proc, checked when the statement is planned, replace this, and jsonb_delete leaves the list.
@@ -16430,14 +16444,41 @@ mod tests {
     fn schema_qualified_functions_are_scalar_only() {
         // A function of a schema is one that a user defined. The frontend
         // looks it up by the schema and the name together.
-        let parsed = crate::parse("SELECT myschema.f(1)").unwrap();
-        let translated = PostgreSQLTranslator::new().translate(&parsed).unwrap();
-        assert!(
-            translated.to_string().contains("myschema.f"),
-            "{translated}"
+        let call_name = |sql: &str| {
+            let parsed = crate::parse(sql).unwrap();
+            let translated = PostgreSQLTranslator::new().translate(&parsed).unwrap();
+            let ast::Stmt::Select(select) = translated else {
+                panic!("{sql} is not a SELECT");
+            };
+            let ast::OneSelect::Select { columns, .. } = &select.body.select else {
+                panic!("{sql} is not a simple SELECT");
+            };
+            match &columns[0] {
+                ast::ResultColumn::Expr(expr, _) => match expr.as_ref() {
+                    ast::Expr::FunctionCall { name, .. } => name.clone(),
+                    other => panic!("{other:?} is not a function call"),
+                },
+                other => panic!("{other:?} is not an expression"),
+            }
+        };
+        assert_eq!(
+            call_name("SELECT myschema.f(1)"),
+            ast::FunctionName::in_namespace(exact_name("myschema"), exact_name("f"))
         );
-        assert_eq!(split_function_name("myschema.f"), (Some("myschema"), "f"));
-        assert_eq!(split_function_name("f"), (None, "f"));
+        // A dot in a quoted name is a part of the name.
+        assert_eq!(
+            call_name(r#"SELECT "my.schema"."f.g"(1)"#),
+            ast::FunctionName::in_namespace(exact_name("my.schema"), exact_name("f.g"))
+        );
+        assert_eq!(
+            call_name(r#"SELECT "myschema.f"(1)"#),
+            exact_name("myschema.f").into()
+        );
+        // The functions of the catalog are named without it.
+        assert_eq!(
+            call_name("SELECT pg_catalog.lower('A')").unqualified(),
+            Some("lower")
+        );
         assert_not_supported(
             "SELECT * FROM myschema.generate_series(1, 3)",
             "schema-qualified function",

@@ -9928,12 +9928,12 @@ mod tests {
             crate::schema::ident::SqliteIdentRules::get()
         }
 
-        fn stored_function_name(
+        fn stored_function_namespace(
             &self,
             _scope: &crate::dialect::FunctionScope<'_>,
-            _name: &crate::ast::FunctionName,
+            _name: &str,
             _argument_count: usize,
-        ) -> crate::Result<Option<String>> {
+        ) -> crate::Result<Option<crate::ast::Name>> {
             Ok(None)
         }
 

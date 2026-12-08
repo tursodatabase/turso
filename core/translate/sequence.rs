@@ -1523,16 +1523,19 @@ fn bind_sequence_names_in_select(select: &mut ast::Select, resolver: &Resolver) 
     Ok(bound)
 }
 
-/// Gives the call `expr` of an SQL function the name
+/// Gives the call `expr` of an SQL function the namespace
 /// that the dialect stores for it. Returns whether the name changed.
 fn bind_function_name(expr: &mut ast::Expr, resolver: &Resolver) -> Result<bool> {
     let ast::Expr::FunctionCall { name, args, .. } = expr else {
         return Ok(false);
     };
-    let Some(stored_name) = resolver.catalog.stored_function_name(name, args.len())? else {
+    let Some(namespace) = resolver
+        .catalog
+        .stored_function_namespace(name, args.len())?
+    else {
         return Ok(false);
     };
-    *name = ast::Name::exact(stored_name).into();
+    name.namespace = Some(Box::new(namespace));
     Ok(true)
 }
 

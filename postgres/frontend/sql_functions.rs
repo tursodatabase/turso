@@ -31,9 +31,8 @@ use turso_pg_parser::sqlstate::{
     SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_PARAMETER,
 };
 use turso_pg_parser::translator::{
-    parse_sql_function_definition, qualified_function_name, split_function_name,
-    FunctionPlannerHints, FunctionVolatility, PgCreateFunctionStmt, PgDropFunctionStmt,
-    PgFunctionTarget, SqlFunctionDefinition, SqlFunctionParameter,
+    parse_sql_function_definition, FunctionPlannerHints, FunctionVolatility, PgCreateFunctionStmt,
+    PgDropFunctionStmt, PgFunctionTarget, SqlFunctionDefinition, SqlFunctionParameter,
 };
 
 use crate::error::{not_supported, sqlstate_error};
@@ -73,16 +72,25 @@ pub(crate) struct Definition {
 /// frontend.
 pub(crate) fn resolve_sql_function(
     scope: &FunctionScope<'_>,
-    name: &str,
+    name: &ast::FunctionName,
     argument_count: usize,
 ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
-    let Some(function) = find_function(scope, name, argument_count)? else {
-        // The engine matches the names of its functions without regard to
-        // case, and PostgreSQL matches them exactly. No function of tursopg
-        // itself has an uppercase letter in its name, so a name with one
-        // that no user defined names no function.
-        let (schema_name, function_name) = split_function_name(name);
-        if schema_name.is_some() && function_name.bytes().any(|b| b.is_ascii_uppercase()) {
+    let function_name = name.name.as_str();
+    let Some(function) = find_function(scope, name.namespace(), function_name, argument_count)?
+    else {
+        let names_no_function = match name.namespace() {
+            // The engine matches the names of its functions without regard
+            // to case, and PostgreSQL matches them exactly. No function of
+            // tursopg itself has an uppercase letter in its name, so a name
+            // with one that no user defined names no function.
+            Some(_) => function_name.bytes().any(|b| b.is_ascii_uppercase()),
+            // tursopg gives the engine its own functions of a schema, such
+            // as auth.uid(), under the name `schema.function`, which is the
+            // name that the engine looks up for a call that names a schema.
+            // A call that names no schema finds no such function.
+            None => function_name.contains('.'),
+        };
+        if names_no_function {
             return Err(sqlstate_error(
                 SQLSTATE_UNDEFINED_FUNCTION,
                 format!("no such function: {name}"),
@@ -97,25 +105,21 @@ pub(crate) fn resolve_sql_function(
     }))
 }
 
-/// [`turso_core::Dialect::stored_function_name`] for the PostgreSQL
+/// [`turso_core::Dialect::stored_function_namespace`] for the PostgreSQL
 /// frontend. PostgreSQL stores the oid of the function that a default, a
 /// CHECK constraint or a view calls, so the call keeps its function when the
-/// search path changes. tursopg stores the name with the schema that the
+/// search path changes. tursopg stores the call with the schema that the
 /// function is found in now.
-pub(crate) fn stored_call_name(
+pub(crate) fn stored_call_namespace(
     scope: &FunctionScope<'_>,
     name: &str,
     argument_count: usize,
-) -> turso_core::Result<Option<String>> {
-    let (schema_name, function_name) = split_function_name(name);
-    if schema_name.is_some() {
-        return Ok(None);
-    }
-    let Some(function) = find_function(scope, name, argument_count)? else {
+) -> turso_core::Result<Option<ast::Name>> {
+    let Some(function) = find_function(scope, None, name, argument_count)? else {
         return Ok(None);
     };
     let schema_name = function.schema_name(scope.schema)?;
-    Ok(Some(qualified_function_name(schema_name, function_name)))
+    Ok(Some(ast::Name::exact(schema_name.to_string())))
 }
 
 /// A call of a function that a user defined, as PostgreSQL prints it in a
@@ -131,16 +135,16 @@ pub(crate) struct PrintedCall {
 
 /// How PostgreSQL prints a call with `argument_count` arguments of `name`,
 /// the name that a stored expression has for a function that a user
-/// defined, which [`stored_call_name`] wrote with the schema. None when
-/// `name` is not such a name. PostgreSQL's generate_function_name leaves the
-/// schema out when the search path finds the function without it.
+/// defined, which has the schema that [`stored_call_namespace`] gave. None
+/// when `name` is not such a name. PostgreSQL's generate_function_name
+/// leaves the schema out when the search path finds the function without it.
 pub(crate) fn printed_call(
     conn: &Connection,
-    name: &str,
+    name: &ast::FunctionName,
     argument_count: usize,
 ) -> Option<PrintedCall> {
-    let (schema_name, function_name) = split_function_name(name);
-    let schema_name = schema_name?;
+    let schema_name = name.namespace()?;
+    let function_name = name.name.as_str();
     let namespace = schema_namespace(schema_name, conn.qualifier(schema_name)).ok()?;
     let schema = conn.current_schema();
     let functions = &schema_state::schema_state(&schema)?.functions;
@@ -174,15 +178,15 @@ pub(crate) fn printed_call(
     })
 }
 
-/// The function that a call of `name`, as the translated statement names
-/// it, with `argument_count` arguments calls, or None when no function that
-/// a user defined has that name.
+/// The function that a call of `function_name` with `argument_count`
+/// arguments calls, or None when no function that a user defined has that
+/// name. `schema_name` is the schema that the call names, if it names one.
 fn find_function<'a>(
     scope: &'a FunctionScope<'_>,
-    name: &str,
+    schema_name: Option<&str>,
+    function_name: &str,
     argument_count: usize,
 ) -> turso_core::Result<Option<&'a Arc<SqlFunction>>> {
-    let (schema_name, function_name) = split_function_name(name);
     let namespaces = match schema_name {
         Some(schema_name) => {
             match schema_namespace(schema_name, scope.qualifiers.get(schema_name)) {
@@ -602,8 +606,8 @@ fn find_built_in_function(
 /// DROP. The body of another function is not such a use: PostgreSQL drops a
 /// function that the body of another one calls.
 // FIXME(pg-catalog): This finds the uses of a function by the name that a
-// stored expression has for the call, which [`stored_call_name`] writes with
-// the schema of the function. A pg_depend table, with a row for each function
+// stored expression has for the call, which has the schema of the function
+// from [`stored_call_namespace`]. A pg_depend table, with a row for each function
 // that a stored expression calls, would replace the search.
 fn dependents_of(
     schema: &Schema,
@@ -618,8 +622,8 @@ fn dependents_of(
         &mut |owner_namespace, owner, expr| {
             if let ast::Expr::FunctionCall { name, args, .. } = expr {
                 let is_call = args.len() == function.argument_count
-                    && name.unqualified().map(split_function_name)
-                        == Some((Some(schema_name), function.name.as_str()));
+                    && name.namespace() == Some(schema_name)
+                    && name.name.as_str() == function.name;
                 if is_call && outside != Some(owner_namespace) {
                     let owner = owner.to_string();
                     if !dependents.contains(&owner) {
@@ -919,13 +923,12 @@ impl Definition {
                     ..
                 } => {
                     let is_aggregate_or_window = filter_over.over_clause.is_some()
-                        || matches!(
-                            resolve_builtin_function(
-                                name.unqualified().unwrap_or_default(),
-                                args.len()
-                            ),
-                            Ok(Some(Func::Agg(_) | Func::Window(_)))
-                        );
+                        || name.unqualified().is_some_and(|name| {
+                            matches!(
+                                resolve_builtin_function(name, args.len()),
+                                Ok(Some(Func::Agg(_) | Func::Window(_)))
+                            )
+                        });
                     if is_aggregate_or_window {
                         return Err(not_supported(
                             "an aggregate or window function in a function body",
@@ -1001,12 +1004,10 @@ impl Definition {
             } = expr
             {
                 let calls_itself = args.len() == self.parameters.len()
-                    && match split_function_name(called.unqualified().unwrap_or_default()) {
-                        (Some(schema), called) => schema == schema_name && called == name,
-                        (None, called) => {
-                            called == name
-                                && first_schema_of_search_path.as_deref() == Some(schema_name)
-                        }
+                    && called.name.as_str() == name
+                    && match called.namespace() {
+                        Some(schema) => schema == schema_name,
+                        None => first_schema_of_search_path.as_deref() == Some(schema_name),
                     };
                 if calls_itself {
                     return Err(not_supported("a function that calls itself"));

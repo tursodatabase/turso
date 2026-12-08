@@ -121,6 +121,60 @@ fn functions_are_stored_in_the_database_file() {
 }
 
 #[test]
+fn a_stored_call_keeps_the_schema_and_the_function_that_have_dots_in_their_names() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute(r#"CREATE SCHEMA "my.app""#).unwrap();
+    conn.execute(
+        r#"CREATE FUNCTION "my.app"."add.one"(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 1'"#,
+    )
+    .unwrap();
+    conn.execute(
+        r#"CREATE FUNCTION "add.one"(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 100'"#,
+    )
+    .unwrap();
+    // The view names the schema. The default and the CHECK constraint name
+    // none, so tursopg stores the schema that the search path finds now.
+    conn.execute(
+        r#"CREATE TABLE t (
+            id int PRIMARY KEY,
+            n int DEFAULT "add.one"(1) CHECK ("add.one"(n) > 100)
+        )"#,
+    )
+    .unwrap();
+    conn.execute(r#"CREATE VIEW v AS SELECT "my.app"."add.one"(id) AS next FROM t"#)
+        .unwrap();
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    conn.execute(r#"SET search_path = "my.app""#).unwrap();
+    conn.execute("INSERT INTO public.t (id) VALUES (7)")
+        .unwrap();
+    assert_eq!(
+        query(&conn, "SELECT n, next FROM public.t, public.v"),
+        [[Value::from_i64(101), Value::from_i64(8)]]
+    );
+    // The CHECK constraint still calls the function of public.
+    assert_eq!(
+        sqlstate_of(&conn, "INSERT INTO public.t VALUES (8, 0)"),
+        "23514"
+    );
+    assert_eq!(
+        query(&conn, "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef"),
+        [[Value::build_text(r#"public."add.one"(1)"#)]]
+    );
+    assert_eq!(
+        sqlstate_of(&conn, r#"DROP FUNCTION public."add.one"(int)"#),
+        "2BP01"
+    );
+    assert_eq!(
+        sqlstate_of(&conn, r#"DROP FUNCTION "add.one"(int)"#),
+        "2BP01"
+    );
+}
+
+#[test]
 fn a_database_made_before_functions_gets_the_functions_table_when_opened() {
     let db = TempDatabase::builder().build();
     let conn = db.connect_postgres();
@@ -171,7 +225,6 @@ fn what_tursopg_cannot_define_is_refused_as_not_supported() {
         "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT f()'",
         "CREATE PROCEDURE p() LANGUAGE sql AS 'SELECT 1'",
         "CREATE FUNCTION \"F\"() RETURNS int LANGUAGE sql AS 'SELECT 1'",
-        "CREATE FUNCTION \"f.g\"() RETURNS int LANGUAGE sql AS 'SELECT 1'",
         "CREATE FUNCTION hex(a int) RETURNS text LANGUAGE sql AS 'SELECT ''h'''",
         "CREATE FUNCTION abs(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT a + b'",
         "CREATE FUNCTION current_setting(a text) RETURNS text LANGUAGE sql AS 'SELECT a'",

@@ -393,7 +393,7 @@ impl Printer<'_> {
                 && filter_over.filter_clause.is_none()
                 && filter_over.over_clause.is_none() =>
             {
-                self.function_call(name.unqualified()?, args)
+                self.function_call(name, args)
             }
             ast::Expr::Subquery(select) => self.scalar_subquery(select),
             ast::Expr::Collate(operand, collation) => self.collate(operand, collation),
@@ -633,10 +633,24 @@ impl Printer<'_> {
     /// functions whose argument types this module knows. PostgreSQL casts
     /// the arguments of other functions to their parameter types, which are
     /// not known here.
-    fn function_call(&self, name: &str, args: &[Box<ast::Expr>]) -> Option<Printed> {
+    fn function_call(&self, name: &ast::FunctionName, args: &[Box<ast::Expr>]) -> Option<Printed> {
         if let Some(function) = crate::sql_functions::printed_call(self.conn, name, args.len()) {
             return self.sql_function_call(&function, args);
         }
+        let Some(name) = name.unqualified() else {
+            // A function of a schema that tursopg has built in, such as
+            // auth.uid(). A call without arguments has no argument to cast.
+            return args.is_empty().then(|| {
+                Printed::new(
+                    format!(
+                        "{}.{}()",
+                        quote_identifier(name.namespace().expect("the name has a schema")),
+                        quote_identifier(name.name.as_str())
+                    ),
+                    PgType::Other,
+                )
+            });
+        };
         if args.is_empty() {
             return role_keyword(name).map(|keyword| Printed::new(keyword, PgType::Name));
         }
