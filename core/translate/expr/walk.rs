@@ -479,8 +479,10 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
     can_fail
 }
 
-/// Returns true if this expression calls a scalar function whose result can
-/// change between calls.
+/// Whether `expr` is nondeterministic: it calls a scalar function that is not
+/// deterministic, so two evaluations of `expr` can give different values, in
+/// one statement or in two. A stable function counts here, and does not for
+/// [expr_is_volatile].
 ///
 /// This is used when deciding whether two repeated window expressions can use
 /// one `WindowFunction` entry. For example, two copies of `sum(x) OVER w` can
@@ -488,10 +490,7 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
 /// `sum(x) FILTER (WHERE random() % 2 = 0) OVER w` cannot share the filter
 /// value, because SQLite runs `random()` separately at each place it appears.
 ///
-pub fn expr_contains_nondeterministic_scalar_function(
-    expr: &ast::Expr,
-    resolver: &Resolver<'_>,
-) -> Result<bool> {
+pub fn expr_is_nondeterministic(expr: &ast::Expr, resolver: &Resolver<'_>) -> Result<bool> {
     expr_contains_function(expr, resolver, is_nondeterministic_scalar_like_function)
 }
 
@@ -499,10 +498,10 @@ pub fn expr_contains_nondeterministic_scalar_function(
 /// can give a different value each time it runs within one statement, such as
 /// `random()`.
 ///
-/// Unlike [expr_contains_nondeterministic_scalar_function], a stable function
-/// does not count: a date and time function, which like SQLite's
-/// SQLITE_FUNC_SLOCHNG functions gives the same value for the whole statement,
-/// or a function that the dialect says is stable.
+/// Unlike [expr_is_nondeterministic], a stable function does not count: a date
+/// and time function, which like SQLite's SQLITE_FUNC_SLOCHNG functions gives
+/// the same value for the whole statement, or a function that the dialect says
+/// is stable.
 pub fn expr_is_volatile(expr: &ast::Expr, resolver: &Resolver<'_>) -> Result<bool> {
     expr_contains_function(expr, resolver, |func| {
         is_nondeterministic_scalar_like_function(func)

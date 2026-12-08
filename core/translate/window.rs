@@ -14,9 +14,9 @@ use crate::translate::expr::expr_type::{
     type_of, without_domain, without_wrappers, BuiltinType, ExprType, TypeEnv,
 };
 use crate::translate::expr::{
-    custom_operator_call, emit_operator_call_on_registers,
-    expr_contains_nondeterministic_scalar_function, translate_expr, translate_expr_no_constant_opt,
-    walk_expr, walk_expr_mut, NoConstantOptReason, WalkControl,
+    custom_operator_call, emit_operator_call_on_registers, expr_is_nondeterministic,
+    translate_expr, translate_expr_no_constant_opt, walk_expr, walk_expr_mut, NoConstantOptReason,
+    WalkControl,
 };
 use crate::translate::expr_context::ExprContext;
 use crate::translate::order_by::EmitOrderBy;
@@ -523,7 +523,7 @@ fn push_into_source_subquery(
     ctx: &mut WindowSubqueryContext,
 ) -> crate::Result<()> {
     let contains_aggregates = first_aggregate_without_over_clause(expr, ctx.resolver)?.is_some();
-    if expr_contains_nondeterministic_scalar_function(expr, ctx.resolver)? {
+    if expr_is_nondeterministic(expr, ctx.resolver)? {
         push_new_subquery_column(expr, ctx, contains_aggregates);
     } else {
         rewrite_expr_as_subquery_column(expr, ctx, contains_aggregates);

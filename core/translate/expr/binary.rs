@@ -131,9 +131,7 @@ pub(super) fn emit_binary_expr_scalar(
     emit_mode: BinaryEmitMode,
 ) -> Result<usize> {
     // Equivalent expressions are reusable only when each occurrence is deterministic.
-    if exprs_are_equivalent(e1, e2)
-        && !expr_contains_nondeterministic_scalar_function(e1, resolver)?
-    {
+    if exprs_are_equivalent(e1, e2) && !expr_is_nondeterministic(e1, resolver)? {
         let shared_reg = resolve_expr(program, referenced_tables, e1, resolver)?;
 
         match emit_mode {
