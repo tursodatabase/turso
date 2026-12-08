@@ -90,6 +90,17 @@ pub trait BuiltinRows: Send + Sync {
     /// it, so that `WHERE oid = ...` does not scan.
     fn find(&self, rowid: i64) -> Option<usize>;
 
+    /// Whether the row at `index` belongs to a pinned object, as
+    /// [`is_pinned_object`](crate::is_pinned_object) says. The object of a
+    /// row with an `oid` is the row. A row without one belongs to the
+    /// object that it describes: a comment to the object with the comment,
+    /// a column to its relation, a dependency to the object that depends.
+    ///
+    /// PostgreSQL refuses only to drop a pinned object. It lets a statement
+    /// change one: `COMMENT ON SCHEMA pg_catalog` works. A pinned row is
+    /// thus not a row that no statement can write.
+    fn is_pinned(&self, index: usize) -> bool;
+
     /// Changes when the rows change.
     fn version(&self) -> u32;
 

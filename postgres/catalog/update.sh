@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Replaces upstream/postgres.bki, upstream/system_functions.sql and
-# upstream/initdb.bki with those of a PostgreSQL release and generates
-# src/generated.rs from them again.
+# Replaces upstream/postgres.bki, upstream/system_functions.sql,
+# upstream/pin_oids.h and upstream/initdb.bki with those of a PostgreSQL
+# release and generates src/generated.rs from them again.
 #
 #   ./update.sh REL_18_4
 #
@@ -62,6 +62,17 @@ mkdir "$work/out"
 cp "$work/out/postgres.bki" "$catalog_dir/upstream/postgres.bki"
 cp "$work/postgres/src/backend/catalog/system_functions.sql" "$catalog_dir/upstream/system_functions.sql"
 
+# The rule that says which objects are pinned names four oids. Their
+# #define lines are taken as they are: the oid ranges from transam.h, and
+# the oid of public from pg_namespace_d.h, which genbki.pl has just written.
+# grep stops the script when a file has none of its lines. The generator
+# stops when one line is missing or its value is not a number.
+{
+    grep -E '^#define[[:space:]]+First(Genbki|Unpinned|Normal)ObjectId[[:space:]]' \
+        "$work/postgres/src/include/access/transam.h"
+    grep -E '^#define[[:space:]]+PG_PUBLIC_NAMESPACE[[:space:]]' "$work/out/pg_namespace_d.h"
+} > "$catalog_dir/upstream/pin_oids.h"
+
 # postgres.bki has the rows of the bootstrap. initdb then adds and changes
 # rows with SQL, and gives oids from its counter, so only a cluster that
 # initdb made has the rows of a new database. The server does not listen on
@@ -87,4 +98,4 @@ image: $image_digest
 VERSION
 
 cargo run --quiet --manifest-path "$catalog_dir/generator/Cargo.toml"
-echo "upstream/postgres.bki, upstream/system_functions.sql, upstream/initdb.bki and src/generated.rs are now those of $tag ($commit)"
+echo "the files of upstream/ and src/generated.rs are now those of $tag ($commit)"

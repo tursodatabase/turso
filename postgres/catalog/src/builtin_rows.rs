@@ -17,6 +17,10 @@ pub(crate) trait CatalogRow: Sync + 'static {
     fn write_values(&self, out: &mut dyn RowSink);
 }
 
+/// Gives the object that a row belongs to: the oid of the catalog of the
+/// object, and the oid of the object.
+pub(crate) type ObjectOf<R> = fn(&R) -> (Oid, Oid);
+
 /// The built-in rows of a catalog, over its table.
 pub(crate) struct CatalogRows<R: 'static> {
     rows: &'static [R],
@@ -28,6 +32,8 @@ pub(crate) struct CatalogRows<R: 'static> {
     /// The value of the key column with this number, from 0, of a row.
     /// None when the key has no columns.
     key_value: Option<fn(&R, usize) -> i64>,
+    /// None for a catalog without rows whose row is not an object.
+    object: Option<ObjectOf<R>>,
     version: u32,
 }
 
@@ -37,6 +43,7 @@ impl<R> CatalogRows<R> {
         oid: Option<fn(&R) -> Oid>,
         key_columns: &'static [usize],
         key_value: Option<fn(&R, usize) -> i64>,
+        object: Option<ObjectOf<R>>,
         version: u32,
     ) -> Self {
         Self {
@@ -44,6 +51,7 @@ impl<R> CatalogRows<R> {
             oid,
             key_columns,
             key_value,
+            object,
             version,
         }
     }
@@ -85,6 +93,14 @@ impl<R: CatalogRow> BuiltinRows for CatalogRows<R> {
                 .checked_sub(1)
                 .filter(|index| *index < self.rows.len()),
         }
+    }
+
+    fn is_pinned(&self, index: usize) -> bool {
+        let object = self
+            .object
+            .expect("a catalog with built-in rows has the object of a row");
+        let (catalog, oid) = object(&self.rows[index]);
+        crate::is_pinned_object(catalog, oid)
     }
 
     fn version(&self) -> u32 {
@@ -267,6 +283,7 @@ const ASCII_BYTES: [u8; 128] = {
 mod tests {
     use super::*;
     use crate::cell::Cell;
+    use crate::{CatalogTable, PgType};
 
     fn value(value: impl ToValue) -> Cell {
         let mut out: Vec<Cell> = Vec::new();
@@ -331,6 +348,7 @@ mod tests {
             Some(|row: &Row| row.0),
             &[0],
             Some(|row: &Row, _| i64::from(row.0)),
+            Some(|row: &Row| (PgType::OID, row.0)),
             7,
         );
         assert_eq!(by_oid.len(), 3);
@@ -341,7 +359,7 @@ mod tests {
         assert_eq!(by_oid.find(-20), None);
         assert_eq!(by_oid.find(i64::from(u32::MAX) + 21), None);
 
-        let by_position = CatalogRows::new(&ROWS, None, &[], None, 7);
+        let by_position = CatalogRows::new(&ROWS, None, &[], None, None, 7);
         assert_eq!(by_position.find(1), Some(0));
         assert_eq!(by_position.find(3), Some(2));
         assert_eq!(by_position.find(0), None);
@@ -357,5 +375,20 @@ mod tests {
         let mut out: Vec<Cell> = Vec::new();
         by_oid.row(2, &mut out);
         assert_eq!(out, [Cell::Integer(30)]);
+    }
+
+    #[test]
+    fn a_row_is_pinned_when_its_object_is() {
+        static OBJECTS: [Row; 2] = [Row(16), Row(crate::FIRST_UNPINNED_OBJECT_ID)];
+        let rows = CatalogRows::new(
+            &OBJECTS,
+            None,
+            &[],
+            None,
+            Some(|row: &Row| (PgType::OID, row.0)),
+            7,
+        );
+        assert!(rows.is_pinned(0));
+        assert!(!rows.is_pinned(1));
     }
 }

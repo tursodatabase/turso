@@ -34,6 +34,11 @@
 //! the files come from and how to update them. A test fails when
 //! `src/generated.rs` is not what the generator writes from those files.
 //!
+//! PostgreSQL refuses to drop an object that the system needs, which it
+//! calls pinned. [`is_pinned_object`] says whether an object is pinned, and
+//! [`BuiltinRows::is_pinned`] whether a built-in row belongs to a pinned
+//! object. Both decide as `IsPinnedObject` of PostgreSQL does.
+//!
 //! These rows say what PostgreSQL has, not what Turso implements: `pg_proc`
 //! lists every built-in function of PostgreSQL.
 //!
@@ -51,29 +56,155 @@ mod builtin_rows;
 #[cfg(test)]
 mod cell;
 mod float_out;
+mod pinned;
 mod text_out;
 
 pub use builtin_catalog::{BuiltinCatalog, BuiltinRows, CatalogTable, RowSink};
 pub use float_out::{float4_text, float8_text, float_numeric_text};
 pub use generated::*;
+pub use pinned::PinRule;
+
+/// Whether the object with the oid `oid` in the catalog with the oid
+/// `catalog` is pinned: PostgreSQL refuses to drop it, because the system
+/// needs it. This is `IsPinnedObject` of PostgreSQL.
+///
+/// ```
+/// use turso_pg_catalog::{is_pinned_object, CatalogTable, PgNamespace, PG_PUBLIC_NAMESPACE};
+///
+/// let pg_catalog = PgNamespace::by_oid(11).unwrap();
+/// assert!(is_pinned_object(PgNamespace::OID, pg_catalog.oid));
+/// assert!(!is_pinned_object(PgNamespace::OID, PG_PUBLIC_NAMESPACE));
+/// ```
+pub const fn is_pinned_object(catalog: Oid, oid: Oid) -> bool {
+    PIN_RULE.is_pinned(catalog, oid)
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cell::Cell;
 
+    const UPSTREAM: turso_pg_catalog_gen::Upstream = turso_pg_catalog_gen::Upstream {
+        bki: include_str!("../upstream/postgres.bki"),
+        system_functions: include_str!("../upstream/system_functions.sql"),
+        initdb: include_str!("../upstream/initdb.bki"),
+        pin_oids: include_str!("../upstream/pin_oids.h"),
+    };
+
     #[test]
     fn the_generated_file_is_what_the_generator_writes() {
-        let expected = turso_pg_catalog_gen::generate(
-            include_str!("../upstream/postgres.bki"),
-            include_str!("../upstream/system_functions.sql"),
-            include_str!("../upstream/initdb.bki"),
-        )
-        .unwrap();
+        let expected = turso_pg_catalog_gen::generate(&UPSTREAM).unwrap();
         assert!(
             expected == include_str!("generated.rs"),
             "src/generated.rs is out of date: run `cargo run -p turso_pg_catalog_gen`"
         );
+    }
+
+    /// The names of the rows of `catalog` that are not pinned. The name of
+    /// a row is the text of its column `column`.
+    fn unpinned(catalog: &BuiltinCatalog, column: usize) -> Vec<String> {
+        (0..catalog.rows.len())
+            .filter(|&index| !catalog.rows.is_pinned(index))
+            .map(|index| {
+                let mut cells = Vec::new();
+                catalog.rows.row(index, &mut cells);
+                match &cells[column] {
+                    Cell::Text(text) => text.clone(),
+                    other => panic!("the column {column} of {} is {other:?}", catalog.name),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_row_is_pinned_as_postgresql_decides() {
+        // `DROP SCHEMA public` and `DROP SCHEMA information_schema CASCADE`
+        // work in PostgreSQL, and `DROP SCHEMA pg_catalog` fails with
+        // "cannot drop schema pg_catalog because it is required by the
+        // database system".
+        assert_eq!(
+            unpinned(&PG_NAMESPACE_CATALOG, 1),
+            ["public", "information_schema"]
+        );
+        // `DROP EXTENSION plpgsql` works, and so does the drop of the
+        // language after it. The other languages are pinned.
+        assert_eq!(unpinned(&PG_LANGUAGE_CATALOG, 1), ["plpgsql"]);
+        assert_eq!(unpinned(&PG_EXTENSION_CATALOG, 1), ["plpgsql"]);
+        // No database is pinned.
+        assert_eq!(
+            unpinned(&PG_DATABASE_CATALOG, 1),
+            ["template1", "template0", "postgres"]
+        );
+        // A type, a function and an operator of the bootstrap are pinned.
+        assert!(unpinned(&PG_OPERATOR_CATALOG, 1).is_empty());
+        assert!(unpinned(&PG_CAST_CATALOG, 5).is_empty());
+
+        assert!(is_pinned_object(PgType::OID, 16));
+        assert!(!is_pinned_object(PgType::OID, FIRST_UNPINNED_OBJECT_ID));
+        assert!(!is_pinned_object(PgClass::OID, FIRST_NORMAL_OBJECT_ID));
+    }
+
+    #[test]
+    fn a_row_without_an_oid_is_pinned_when_its_object_is() {
+        let description = |objoid, classoid| {
+            let position = PG_DESCRIPTION
+                .iter()
+                .position(|row| {
+                    row.objoid == objoid && row.classoid == classoid && row.objsubid == 0
+                })
+                .unwrap();
+            (
+                PG_DESCRIPTION[position].description,
+                PG_DESCRIPTION_CATALOG.rows.is_pinned(position),
+            )
+        };
+        assert_eq!(
+            description(PG_PUBLIC_NAMESPACE, PgNamespace::OID),
+            ("standard public schema", false)
+        );
+        assert_eq!(
+            description(11, PgNamespace::OID),
+            ("system catalog schema", true)
+        );
+        // The type with the oid of public is pinned: the rule names public
+        // by its catalog and its oid.
+        assert!(is_pinned_object(PgType::OID, PG_PUBLIC_NAMESPACE));
+
+        // A column is pinned when its relation is: pg_class is, and a view
+        // of information_schema is not.
+        let columns = |pinned| {
+            (0..PG_ATTRIBUTE.len())
+                .filter(|&index| PG_ATTRIBUTE_CATALOG.rows.is_pinned(index) == pinned)
+                .map(|index| PG_ATTRIBUTE[index].attrelid)
+                .collect::<std::collections::BTreeSet<Oid>>()
+        };
+        assert!(columns(true).contains(&PgClass::OID));
+        assert!(columns(true).iter().all(|relation| *relation < 12000));
+        assert!(columns(false).iter().all(|relation| *relation >= 12000));
+        assert!(!columns(false).is_empty());
+
+        // PostgreSQL records the dependencies of the objects that are not
+        // pinned, and no other.
+        assert_eq!(PG_DEPEND.len(), 1725);
+        assert!((0..PG_DEPEND.len()).all(|index| !PG_DEPEND_CATALOG.rows.is_pinned(index)));
+    }
+
+    /// Every built-in row has an object, so `is_pinned` answers for it.
+    #[test]
+    fn each_built_in_row_is_pinned_or_not() {
+        let unpinned: usize = BUILTIN_CATALOGS
+            .iter()
+            .map(|catalog| {
+                (0..catalog.rows.len())
+                    .filter(|&index| !catalog.rows.is_pinned(index))
+                    .count()
+            })
+            .sum();
+        let rows: usize = BUILTIN_CATALOGS
+            .iter()
+            .map(|catalog| catalog.rows.len())
+            .sum();
+        assert_eq!((rows, unpinned), (20164, 6287));
     }
 
     #[test]
@@ -203,12 +334,7 @@ mod tests {
     /// from, for every row of every catalog.
     #[test]
     fn each_catalog_writes_the_values_of_the_generator() {
-        let expected = turso_pg_catalog_gen::builtin_values(
-            include_str!("../upstream/postgres.bki"),
-            include_str!("../upstream/system_functions.sql"),
-            include_str!("../upstream/initdb.bki"),
-        )
-        .unwrap();
+        let expected = turso_pg_catalog_gen::builtin_values(&UPSTREAM).unwrap();
         assert_eq!(expected.len(), BUILTIN_CATALOGS.len());
         for ((name, expected_rows), table) in expected.iter().zip(&BUILTIN_CATALOGS) {
             assert_eq!(name, table.name);
