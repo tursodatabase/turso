@@ -116,7 +116,6 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
             crate::translate::expr::emit_array_leaf_loop(
                 program,
                 reg,
-                table_col.array_dimensions(),
                 crate::translate::expr::ArrayInput::TextIfArray,
                 |program, leaf_reg| emit_seek_key_encode(program, &resolved, leaf_reg, resolver),
             )?;

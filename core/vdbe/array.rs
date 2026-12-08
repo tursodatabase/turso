@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use super::array_value::{
-    encode_array, encode_array_of, ArrayValue, ArrayView, DEFAULT_LOWER_BOUND,
+    encode_array, encode_array_of, ArrayValue, ArrayView, DEFAULT_LOWER_BOUND, MAX_DIMENSIONS,
 };
 use crate::numeric::Numeric;
 use crate::types::array_text::{parse_text_array, parse_text_array_value};
@@ -36,18 +36,6 @@ pub(crate) fn compute_array_length(val: &Value) -> Option<i64> {
             Err(_) => None,
         },
         Value::Text(t) => parse_text_array(t.as_str()).map(|v| v.len() as i64),
-        _ => None,
-    }
-}
-
-/// The subscript of the first element of an array value. None for NULL and
-/// for a value that is not an array.
-pub(crate) fn compute_array_lower_bound(val: &Value) -> Option<i64> {
-    match val {
-        Value::Blob(b) => ArrayView::parse(b)
-            .ok()
-            .map(|view| i64::from(view.lower_bound())),
-        Value::Text(t) => parse_text_array_value(t.as_str()).map(|a| i64::from(a.lower_bound)),
         _ => None,
     }
 }
@@ -446,13 +434,50 @@ pub(crate) fn make_array_from_registers(
     registers: &[super::Register],
     start_reg: usize,
     count: usize,
+    elements_are_arrays: bool,
 ) -> Result<Value> {
-    encode_array(
-        DEFAULT_LOWER_BOUND,
-        registers[start_reg..start_reg + count]
-            .iter()
-            .map(|register| register.get_value()),
-    )
+    let elements: Vec<&Value> = registers[start_reg..start_reg + count]
+        .iter()
+        .map(|register| register.get_value())
+        .collect();
+    if !elements_are_arrays {
+        return encode_array(DEFAULT_LOWER_BOUND, elements);
+    }
+    let mismatch = || {
+        LimboError::ArrayShape(
+            "multidimensional arrays must have array expressions with matching dimensions"
+                .to_string(),
+        )
+    };
+    let mut inner = Vec::with_capacity(elements.len());
+    for element in &elements {
+        match element {
+            Value::Blob(blob) => inner.push(ArrayValue::decode(blob)?),
+            Value::Null => inner.push(ArrayValue::new(Vec::new())),
+            _ => return Err(mismatch()),
+        }
+    }
+    if inner.iter().all(|array| array.elements.is_empty()) {
+        return encode_array(DEFAULT_LOWER_BOUND, Vec::<Value>::new());
+    }
+    let dimensions = inner
+        .iter()
+        .find(|array| !array.elements.is_empty())
+        .map_or(1, |array| array.dimensions)
+        + 1;
+    if dimensions > MAX_DIMENSIONS {
+        return Err(LimboError::ArrayTooManyDimensions {
+            dimensions,
+            maximum: MAX_DIMENSIONS,
+        });
+    }
+    let first = inner[0].shape()?;
+    for array in &inner {
+        if array.dimensions != inner[0].dimensions || array.shape()? != first {
+            return Err(mismatch());
+        }
+    }
+    encode_array_of(dimensions, DEFAULT_LOWER_BOUND, elements)
 }
 
 #[cfg(test)]
@@ -680,7 +705,7 @@ mod tests {
             Register::Value(Value::build_text("two")),
             Register::Value(Value::from_i64(3)),
         ];
-        let result = make_array_from_registers(&registers, 0, 3).unwrap();
+        let result = make_array_from_registers(&registers, 0, 3, false).unwrap();
         let Value::Blob(blob) = &result else {
             panic!("Expected Blob");
         };

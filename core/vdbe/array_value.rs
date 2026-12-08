@@ -48,6 +48,94 @@ impl ArrayValue {
     }
 }
 
+/// The number of elements of the array `blob` that are not arrays: all the elements of an array of
+/// one dimension, and those of its inner arrays otherwise.
+pub fn leaf_count(blob: &[u8]) -> Result<usize> {
+    let view = ArrayView::parse(blob)?;
+    if view.dimensions() == 1 {
+        return Ok(view.elements().count());
+    }
+    let mut count = 0;
+    for element in view.elements() {
+        count += leaf_count(inner_array(&element?)?)?;
+    }
+    Ok(count)
+}
+
+/// The leaf of the array `blob` at `index` (counted from 0, in the order the array is written), or
+/// None past the last.
+pub fn leaf_at(blob: &[u8], mut index: usize) -> Result<Option<Value>> {
+    let view = ArrayView::parse(blob)?;
+    if view.dimensions() == 1 {
+        let Some(element) = view.elements().nth(index) else {
+            return Ok(None);
+        };
+        return Ok(Some(element?.to_owned()?));
+    }
+    for element in view.elements() {
+        let inner = inner_array(&element?)?;
+        let count = leaf_count(inner)?;
+        if index < count {
+            return leaf_at(inner, index);
+        }
+        index -= count;
+    }
+    Ok(None)
+}
+
+pub(crate) fn inner_array<'a>(element: &crate::ValueRef<'a>) -> Result<&'a [u8]> {
+    match element {
+        crate::ValueRef::Blob(blob) => Ok(blob),
+        _ => Err(LimboError::Corrupt(
+            "an element of an array of more than one dimension is not an array".into(),
+        )),
+    }
+}
+
+impl ArrayValue {
+    /// The lower bound and the length of each dimension, outermost first. The inner dimensions are
+    /// read from the first element, as all elements have the same shape.
+    pub fn shape(&self) -> Result<Vec<(i32, usize)>> {
+        let mut shape = vec![(self.lower_bound, self.elements.len())];
+        if let (2.., Some(Value::Blob(first))) = (self.dimensions, self.elements.first()) {
+            shape.extend(ArrayValue::decode(first)?.shape()?);
+        }
+        Ok(shape)
+    }
+
+    /// The elements that are not arrays, in the order the array is written.
+    pub fn leaves(&self) -> Result<Vec<Value>> {
+        let mut leaves = Vec::with_capacity(self.elements.len());
+        for element in &self.elements {
+            match (self.dimensions, element) {
+                (2.., Value::Blob(blob)) => leaves.extend(ArrayValue::decode(blob)?.leaves()?),
+                _ => leaves.push(element.clone()),
+            }
+        }
+        Ok(leaves)
+    }
+
+    /// This array with its leaves replaced, in order, by `leaves`, which has as many.
+    pub fn with_leaves(&self, leaves: &mut impl Iterator<Item = Value>) -> Result<ArrayValue> {
+        let mut elements = Vec::with_capacity(self.elements.len());
+        for element in &self.elements {
+            elements.push(match (self.dimensions, element) {
+                (2.., Value::Blob(blob)) => {
+                    ArrayValue::decode(blob)?.with_leaves(leaves)?.encode()?
+                }
+                _ => leaves.next().ok_or_else(|| {
+                    LimboError::InternalError("an array was given too few leaves".into())
+                })?,
+            });
+        }
+        Ok(ArrayValue {
+            dimensions: self.dimensions,
+            lower_bound: self.lower_bound,
+            elements,
+        })
+    }
+}
+
 /// Stores `elements` as an array of one dimension whose first element has subscript `lower_bound`.
 pub fn encode_array<'a>(
     lower_bound: i32,
@@ -67,6 +155,17 @@ pub fn encode_array_of<'a>(
         return Err(LimboError::InternalError(format!(
             "an array has between 1 and {MAX_DIMENSIONS} dimensions, not {dimensions}"
         )));
+    }
+    if dimensions > 1 {
+        for element in elements.clone() {
+            let inner = inner_array(&element.as_value_ref())?;
+            if ArrayView::parse(inner)?.dimensions() != dimensions - 1 {
+                return Err(LimboError::InternalError(format!(
+                    "an element of an array of {dimensions} dimensions is not an array of {} dimensions",
+                    dimensions - 1
+                )));
+            }
+        }
     }
     let is_empty = elements.clone().into_iter().next().is_none();
     if lower_bound > DEFAULT_LOWER_BOUND && !is_empty {
@@ -345,15 +444,20 @@ mod tests {
         }
     }
 
+    fn nested(dimensions: u32, lower_bound: i32) -> ArrayValue {
+        let elements = if dimensions == 1 {
+            vec![Value::from_i64(1), Value::Null]
+        } else {
+            vec![nested(dimensions - 1, lower_bound).encode().unwrap()]
+        };
+        with_dimensions(dimensions, lower_bound, elements)
+    }
+
     #[test]
     fn array_round_trips_with_its_dimensions() {
         for dimensions in 1..=MAX_DIMENSIONS {
             for lower_bound in [1, 0, -4] {
-                let array = with_dimensions(
-                    dimensions,
-                    lower_bound,
-                    vec![Value::from_i64(1), Value::Null],
-                );
+                let array = nested(dimensions, lower_bound);
                 assert_eq!(ArrayValue::decode(&encoded(&array)).unwrap(), array);
             }
         }
@@ -361,16 +465,21 @@ mod tests {
 
     #[test]
     fn array_of_more_than_one_dimension_has_a_frame_also_with_the_default_lower_bound() {
-        let plain = encoded(&int_array(&[1, 2]));
-        let framed = encoded(&with_dimensions(
-            2,
-            DEFAULT_LOWER_BOUND,
-            vec![Value::from_i64(1), Value::from_i64(2)],
-        ));
-        assert_eq!(framed.len(), plain.len() + FRAME_LEN);
-        assert_eq!(framed[FRAME_LEN..], plain[..]);
+        let framed = encoded(&nested(2, DEFAULT_LOWER_BOUND));
         assert!(is_framed(&framed));
         assert_eq!(ArrayView::parse(&framed).unwrap().dimensions(), 2);
+        assert!(!is_framed(&encoded(&nested(1, DEFAULT_LOWER_BOUND))));
+    }
+
+    #[test]
+    fn array_of_more_than_one_dimension_refuses_an_element_that_is_not_an_array_of_one_less() {
+        let integers = with_dimensions(2, 1, vec![Value::from_i64(1)]);
+        assert!(matches!(integers.encode(), Err(LimboError::Corrupt(_))));
+        let too_deep = with_dimensions(3, 1, vec![int_array(&[1]).encode().unwrap()]);
+        assert!(matches!(
+            too_deep.encode(),
+            Err(LimboError::InternalError(_))
+        ));
     }
 
     #[test]

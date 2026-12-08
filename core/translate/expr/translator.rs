@@ -928,7 +928,6 @@ fn translate_cast_expr(
                 emit_array_leaf_loop(
                     program,
                     target_register,
-                    tn.array_dimensions,
                     ArrayInput::Text(&crate::vdbe::insn::ArrayEncodeTarget::Cast),
                     |program, leaf_reg| {
                         emit_custom_type_cast(program, resolved, &element_type, leaf_reg, resolver)
@@ -1010,15 +1009,9 @@ fn emit_output_before_cast(
     if dimensions == 0 {
         return emit_output_for_other_type(program, type_def, &target, reg, resolver);
     }
-    emit_array_leaf_loop(
-        program,
-        reg,
-        dimensions,
-        ArrayInput::Blob,
-        |program, leaf_reg| {
-            emit_output_for_other_type(program, type_def, &target, leaf_reg, resolver)
-        },
-    )
+    emit_array_leaf_loop(program, reg, ArrayInput::Blob, |program, leaf_reg| {
+        emit_output_for_other_type(program, type_def, &target, leaf_reg, resolver)
+    })
 }
 
 /// Whether `expr` is a call that reads an element of an array, written without parentheses.
@@ -1027,6 +1020,38 @@ fn is_array_element_call(expr: &ast::Expr) -> bool {
         expr,
         ast::Expr::FunctionCall { name, .. } if name.as_str().eq_ignore_ascii_case("array_element")
     )
+}
+
+/// Whether the operands of `ARRAY[args]` are arrays.
+fn array_constructor_of_arrays(
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+    args: &[Box<ast::Expr>],
+) -> bool {
+    let env = TypeEnv::new(referenced_tables, resolver);
+    args.iter()
+        .any(|arg| super::expr_type::type_of(arg, &env).is_array())
+}
+
+fn translate_make_array(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+    args: &[&ast::Expr],
+    dest: usize,
+    elements_are_arrays: bool,
+) -> Result<usize> {
+    let start_reg = program.alloc_registers(args.len());
+    for (i, arg) in args.iter().enumerate() {
+        translate_expr(program, referenced_tables, arg, start_reg + i, resolver)?;
+    }
+    program.emit_insn(Insn::MakeArray {
+        start_reg,
+        count: args.len(),
+        elements_are_arrays,
+        dest,
+    });
+    Ok(dest)
 }
 
 /// The subscripts of the type of `expr`, when it has a registered type that has them.
@@ -1381,13 +1406,16 @@ fn translate_function_call_expr(
                 // Arity and custom-types checks are done at bind time
                 // in validate_custom_type_function_call.
                 ScalarFunc::Array => {
-                    translate_variadic_insn!(
+                    let elements_are_arrays =
+                        array_constructor_of_arrays(referenced_tables, resolver, args);
+                    let values: Vec<&ast::Expr> = args.iter().map(|arg| arg.as_ref()).collect();
+                    translate_make_array(
                         program,
                         referenced_tables,
                         resolver,
-                        args,
+                        &values,
                         target_register,
-                        MakeArray
+                        elements_are_arrays,
                     )
                 }
                 ScalarFunc::ArrayElement => {
@@ -1975,24 +2003,30 @@ fn translate_function_call_expr(
                             "record() takes a name and a value for each field"
                         );
                     }
-                    let values: Vec<&Box<ast::Expr>> = args.iter().skip(1).step_by(2).collect();
-                    translate_variadic_insn!(
+                    let values: Vec<&ast::Expr> = args
+                        .iter()
+                        .skip(1)
+                        .step_by(2)
+                        .map(|arg| arg.as_ref())
+                        .collect();
+                    translate_make_array(
                         program,
                         referenced_tables,
                         resolver,
-                        values,
+                        &values,
                         target_register,
-                        MakeArray
+                        false,
                     )
                 }
                 ScalarFunc::StructPack => {
-                    translate_variadic_insn!(
+                    let values: Vec<&ast::Expr> = args.iter().map(|arg| arg.as_ref()).collect();
+                    translate_make_array(
                         program,
                         referenced_tables,
                         resolver,
-                        args,
+                        &values,
                         target_register,
-                        MakeArray
+                        false,
                     )
                 }
                 ScalarFunc::UnionValueFunc => {

@@ -457,8 +457,6 @@ pub struct ArrayEncodeData {
     /// The declared element type name, for error messages.
     pub element_type: Arc<str>,
     pub element_kind: crate::types::StrictType,
-    /// The number of dimensions of the array: 2 for INTEGER[][].
-    pub dimensions: u32,
     pub target: ArrayEncodeTarget,
 }
 
@@ -1142,25 +1140,36 @@ pub enum Insn {
         dest: usize,
     },
 
-    /// Get the subscript of the first element of an array.
+    /// Get the number of elements of an array that are not arrays, whatever its dimensions.
     /// If the value is not an array, dest = NULL.
-    ArrayLowerBound {
+    ArrayLeafCount {
         reg: usize,
         dest: usize,
     },
 
-    /// Give the array in `reg` the lower bound in `bound_reg`.
-    ArraySetLowerBound {
+    /// Get the leaf of the array in `reg` that is number `index_reg`, counted from 1.
+    ArrayLeaf {
         reg: usize,
-        bound_reg: usize,
+        index_reg: usize,
+        dest: usize,
+    },
+
+    /// Replace the leaves of the array in `reg` with the elements of the array in `leaves_reg`,
+    /// which has as many. The array keeps its dimensions and its lower bounds.
+    ArraySetLeaves {
+        reg: usize,
+        leaves_reg: usize,
     },
 
     /// Create an array from contiguous registers (static count).
     /// Reads `count` values from start_reg..start_reg+count,
     /// serializes via ImmutableRecord, stores Value::Blob in dest.
+    /// `elements_are_arrays` says that the operands are arrays, which the type of the expression
+    /// decides; the dimensions of the result are then one more than those of the operands.
     MakeArray {
         start_reg: usize,
         count: usize,
+        elements_are_arrays: bool,
         dest: usize,
     },
 
@@ -2613,8 +2622,9 @@ impl InsnVariants {
             InsnVariants::ValueOutput => execute::op_value_output,
             InsnVariants::ArrayElement => execute::op_array_element,
             InsnVariants::ArrayLength => execute::op_array_length,
-            InsnVariants::ArrayLowerBound => execute::op_array_lower_bound,
-            InsnVariants::ArraySetLowerBound => execute::op_array_set_lower_bound,
+            InsnVariants::ArrayLeafCount => execute::op_array_leaf_count,
+            InsnVariants::ArrayLeaf => execute::op_array_leaf,
+            InsnVariants::ArraySetLeaves => execute::op_array_set_leaves,
             InsnVariants::MakeArray => execute::op_make_array,
             InsnVariants::StructField => execute::op_struct_field,
             InsnVariants::UnionPack => execute::op_union_pack,

@@ -1,0 +1,23 @@
+@database :memory:
+
+test an-array-of-eight-dimensions-is-refused {
+    SELECT ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[1]]]]]]]];
+}
+@sqlstate 54000
+expect error {}
+
+test a-constructor-of-a-six-dimensional-column-is-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT ARRAY[a] FROM t;
+}
+@sqlstate 54000
+expect error {}
+
+test a-constructor-of-two-six-dimensional-columns-is-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT ARRAY[a, a] FROM t;
+}
+@sqlstate 54000
+expect error {}

@@ -41,6 +41,10 @@ An array is one value. It is stored as a BLOB in a column and in a register.
 An array column is declared with the type of its elements and `[]` for each
 dimension, such as `integer[]` or `text[][]`. Array columns need a STRICT table.
 
+A column does not check the number of dimensions that its type declares, as in
+PostgreSQL. A column of `integer[]` can hold `{{1,2},{3,4}}`, and a column of
+`integer[][]` can hold `{1,2}`.
+
 When a value is stored, `ArrayEncode` checks it against the declared element
 type, as a STRICT column does. A text such as `'5'` becomes the integer 5 in an
 `integer[]`, and a value that cannot take the type is an error. NULL is allowed
@@ -82,7 +86,14 @@ An array that starts at 1 is printed without bounds. The bounds are
 `[1:n]`. The upper bound must fit the elements. A bound that would make the
 last subscript larger than `i32::MAX` is an error.
 
-`ARRAY[1, 2, 3]` builds an array from expressions. `ArrayDecode` turns a stored
+`ARRAY[1, 2, 3]` builds an array from expressions. When its operands are
+arrays, the result has one more dimension than they have. The translator knows
+only whether the operands are arrays, from their type, and the instruction
+reads their dimensions from the values, so an array that came through a
+subquery or a column declared with other dimensions builds the same array. A
+NULL operand counts as an empty array. A mix of empty and full arrays, or arrays
+of different shapes, is refused with 2202E, and a result of more than 6
+dimensions with 54000. `ArrayDecode` turns a stored
 array into its text for output, and the dialect decides how a blob element is
 written.
 
@@ -90,12 +101,12 @@ written.
 
 | Step | What happens |
 | -- | -- |
-| `INSERT`, `UPDATE`, `CAST(x AS integer[])` | `ArrayEncode` reads the value as a text or a stored array, converts each element to the element type, and writes the stored form. It keeps the lower bound, including those of inner arrays. |
+| `INSERT`, `UPDATE`, `CAST(x AS integer[])` | `ArrayEncode` reads the value as a text or a stored array, converts each leaf to the element type, and writes the stored form. It keeps the dimensions and the lower bounds. |
 | `SELECT` of an array column | `ArrayDecode` prints the array as text. |
 | `a[i]`, `a[i:j]`, `a[i] = x` | `ArrayElement`, the function `array_slice` and `ArraySetElement` count subscripts from the lower bound. A slice starts at 1. |
 | `array_length`, `array_lower`, `array_upper` | `ArrayLength`, and the scalar functions of the same names, read the bounds of one dimension. |
 | `a || b`, `array_append`, `array_cat` | `ArrayConcat` calls the functions in `core/vdbe/array.rs`. |
-| An element-wise cast such as `a::bigint[]` | A loop in `core/translate/expr/arrays.rs` converts each element and builds a new array. `ArrayLowerBound` and `ArraySetLowerBound` keep the lower bound across the loop. |
+| An element-wise cast such as `a::bigint[]` | A loop in `core/translate/expr/arrays.rs` converts each leaf, an element that is not an array, in the order the array is written, whatever its dimensions. `ArrayLeafCount` and `ArrayLeaf` read the leaves, and `ArraySetLeaves` puts the converted leaves back in the shape of the original array, with its dimensions and its lower bounds. |
 
 ## Lower bounds
 
