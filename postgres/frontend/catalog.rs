@@ -15,7 +15,8 @@ use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
         ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
-        ForeignKeyOrder, ResultAliases, ScalarFuncContext, Visibility, POSTGRES_TABLE_SQL_PREFIX,
+        ForeignKeyOrder, FunctionInfo, ResultAliases, ScalarFuncContext, Visibility, Volatility,
+        POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
@@ -760,14 +761,20 @@ impl DialectTyping for PostgresDialect {
         Ok(())
     }
 
-    fn is_strict(&self, function: turso_core::ast::FunctionId) -> bool {
-        use turso_pg_typing::Catalog;
+    fn function(&self, function: turso_core::ast::FunctionId) -> FunctionInfo {
         // The typer takes each function of a typed call from
         // pg_operator.oprcode or pg_cast.castfunc, so pg_proc has it.
-        turso_pg_typing::Builtins
-            .function(function.0)
-            .expect("the function of a typed call is a pg_proc row")
-            .strict
+        let row = turso_pg_catalog::PgProc::by_oid(function.0)
+            .expect("the function of a typed call is a pg_proc row");
+        FunctionInfo {
+            strict: row.proisstrict,
+            volatility: match row.provolatile {
+                'i' => Volatility::Immutable,
+                's' => Volatility::Stable,
+                'v' => Volatility::Volatile,
+                other => unreachable!("pg_proc.provolatile is i, s or v, not {other}"),
+            },
+        }
     }
 
     // FIXME(pg-catalog): looks up the stored type name in pg_type, because

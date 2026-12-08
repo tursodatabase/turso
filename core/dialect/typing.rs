@@ -17,10 +17,10 @@ pub trait DialectTyping {
     /// them.
     fn type_expr(&self, expr: &mut ast::Expr, context: &dyn ast::TypingContext) -> Result<()>;
 
-    /// Whether `function` returns NULL when any of its arguments is NULL
-    /// (pg_proc.proisstrict in PostgreSQL). The engine calls it only with
-    /// functions of typed calls that this dialect wrote.
-    fn is_strict(&self, function: ast::FunctionId) -> bool;
+    /// What the engine knows of `function` (its pg_proc row in PostgreSQL).
+    /// The engine calls it only with functions of typed calls that this
+    /// dialect wrote.
+    fn function(&self, function: ast::FunctionId) -> FunctionInfo;
 
     /// The type the dialect assigns to the declared type `name` (written
     /// without parameters), or None.
@@ -45,4 +45,25 @@ pub trait DialectTyping {
         context: CastContext,
         engine: &dyn ast::TypingContext,
     ) -> Option<ast::Expr>;
+}
+
+/// What the engine knows of the function of a typed call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FunctionInfo {
+    /// The function returns NULL when any of its arguments is NULL
+    /// (pg_proc.proisstrict in PostgreSQL).
+    pub strict: bool,
+    pub volatility: Volatility,
+}
+
+/// For how long calls of a function with the same arguments return the same
+/// value (pg_proc.provolatile in PostgreSQL).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Volatility {
+    /// Always.
+    Immutable,
+    /// For the whole statement.
+    Stable,
+    /// Not even for two calls in one statement.
+    Volatile,
 }

@@ -322,9 +322,12 @@ impl DialectTyping for TestDialect {
         Ok(())
     }
 
-    fn is_strict(&self, function: turso_core::ast::FunctionId) -> bool {
+    fn function(&self, function: turso_core::ast::FunctionId) -> FunctionInfo {
         assert_eq!(function, TestDialect::MAX);
-        true
+        FunctionInfo {
+            strict: true,
+            volatility: Volatility::Immutable,
+        }
     }
 
     fn declared_type(&self, name: &str) -> Option<turso_core::ast::DialectType> {

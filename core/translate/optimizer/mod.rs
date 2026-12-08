@@ -12,7 +12,7 @@ use super::{
 use crate::alloc::{TursoIteratorExt, TursoVecExt};
 use crate::ast::{self, Expr, SortOrder, SubqueryType, TableInternalId, TriggerEvent};
 use crate::ast::{RefAct, ResolveType};
-use crate::dialect::{ClauseKind, DialectTyping};
+use crate::dialect::{ClauseKind, DialectTyping, Volatility};
 use crate::schema::ident::Ident;
 use crate::schema::GeneratedType;
 use crate::translate::plan::{BitSet, ColumnMask, MultiIndexBranchAccess};
@@ -2596,7 +2596,7 @@ fn where_term_rejects_null_row(
             function,
             args,
             result: _result,
-        } => typing.is_strict(*function) && args.iter().any(|arg| rejects(arg)),
+        } => typing.function(*function).strict && args.iter().any(|arg| rejects(arg)),
 
         // Both arms must reject on their own: `x OR y` can be TRUE through
         // the other arm, and under a NOT so can `x AND y`. (Top-level WHERE
@@ -4440,12 +4440,16 @@ impl Optimizable for ast::Expr {
                 same_for_whole_statement && args.iter().all(|arg| arg.is_constant(resolver))
             }
             Expr::FunctionCallStar { .. } => false,
-            // The dialect registers each function of a typed call as
-            // deterministic when it is (pg_proc.provolatile in PostgreSQL).
+            // Like the date and time functions above, a stable function
+            // returns the same value for the whole statement.
             Expr::TypedCall { function, args, .. } => {
                 resolver
-                    .resolve_function_id(*function, args.len())
-                    .is_ok_and(|func| func.is_deterministic())
+                    .catalog
+                    .dialect
+                    .typing()
+                    .function(*function)
+                    .volatility
+                    != Volatility::Volatile
                     && args.iter().all(|arg| arg.is_constant(resolver))
             }
             // A merged USING column reads table columns, so its value changes from row to row.

@@ -47,7 +47,6 @@ impl Catalog for Builtins {
         let row = PgProc::by_oid(oid)?;
         Some(FunctionRow {
             arg_count: usize::try_from(row.pronargs).ok()?,
-            strict: row.proisstrict,
         })
     }
 }

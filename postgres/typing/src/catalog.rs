@@ -18,14 +18,11 @@ pub trait Catalog {
     fn function(&self, oid: u32) -> Option<FunctionRow>;
 }
 
-/// The pg_proc columns the typer and the engine read.
+/// The pg_proc columns the typer reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FunctionRow {
     /// `pronargs`: the number of arguments.
     pub arg_count: usize,
-    /// `proisstrict`: whether the function returns NULL when an argument is
-    /// NULL.
-    pub strict: bool,
 }
 
 /// The pg_operator columns the typer reads.
