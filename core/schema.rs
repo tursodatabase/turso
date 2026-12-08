@@ -1275,7 +1275,9 @@ pub enum SchemaObjectType {
 /// has, and the namespaces stored in it, each with its own objects.
 #[derive(Debug)]
 pub struct Schema {
-    namespaces: HashMap<NamespaceId, NamespaceSchema>,
+    /// The namespaces, boxed: a map keeps room for more entries than it
+    /// holds, and most schemas have only the root namespace.
+    namespaces: HashMap<NamespaceId, Box<NamespaceSchema>>,
     #[cfg(feature = "conn_raw_api")]
     pub(crate) table_names_by_root_page: HashMap<i64, String>,
     pub schema_version: u32,
@@ -1428,7 +1430,7 @@ impl SchemaBuilder {
         #[cfg(feature = "conn_raw_api")]
         table_names_by_root_page.insert(1, SCHEMA_TABLE_NAME.to_string());
         let mut namespaces = HashMap::default();
-        namespaces.insert(NamespaceId::ROOT, root);
+        namespaces.insert(NamespaceId::ROOT, Box::new(root));
         Ok(Self {
             schema: Schema {
                 namespaces,
@@ -1634,10 +1636,10 @@ impl Schema {
         turso_assert!(!id.is_root(), "the root namespace always exists");
         let previous = self.namespaces.insert(
             id,
-            NamespaceSchema {
+            Box::new(NamespaceSchema {
                 name: Some(name.to_string()),
                 ..NamespaceSchema::default()
-            },
+            }),
         );
         turso_assert!(previous.is_none(), "namespace already exists", { "id": id.as_u32() });
     }
@@ -5688,7 +5690,12 @@ impl TryClone for Schema {
         let namespaces = self
             .namespaces
             .iter()
-            .map(|(id, objects)| Ok::<_, TryReserveError>((*id, objects.try_clone()?)))
+            .map(|(id, objects)| {
+                let objects =
+                    <Box<NamespaceSchema> as TursoTryNewExt<_>>::try_new(objects.try_clone()?)
+                        .map_err(|_| TryReserveError)?;
+                Ok::<_, TryReserveError>((*id, objects))
+            })
             .try_collect::<Result<_, TryReserveError>>()??;
         Ok(Self {
             namespaces,
