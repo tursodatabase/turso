@@ -2659,6 +2659,29 @@ impl Pager {
         verify = "neural",
         id = "savepoint_rollback_shape_and_bytes_consistent"
     )]
+    // The `ensures` checks only pages tagged in the current checkpoint epoch,
+    // which is part of the current WAL generation. A WAL restart does not
+    // clear the cache, so a page can keep a tag of an older epoch with a
+    // frame number above the new savepoint position. Such a page holds
+    // committed data. A checkpoint also starts a new epoch, so the `ensures`
+    // also skips pages tagged before a checkpoint that another connection ran
+    // during this transaction.
+    #[spec(
+        requires: [
+            !matches!(&*self.spill_state.read(), SpillState::WritingToWal { completions, .. }
+                if completions.iter().any(|c| !c.finished()))
+        ],
+        ensures: |out| out.is_err() || match (&self.wal, savepoint.wal_pos) {
+            (Some(wal), Some(wal_pos)) => {
+                let epoch = wal.checkpoint_epoch() & EPOCH_MAX;
+                self.page_cache
+                    .read()
+                    .clean_pages_after_wal_frame(wal_pos.max_frame)
+                    .all(|(_, page)| page.wal_tag_pair().1 != epoch)
+            }
+            _ => true,
+        },
+    )]
     fn rollback_to_snapshot(
         &self,
         savepoint: &SavepointSnapshot,
@@ -2730,32 +2753,58 @@ impl Pager {
         // truncating the cache, or phantom dirty entries survive into commit.
         {
             let mut cache = self.page_cache.write();
-            for page_id in dirty_pages.iter().filter(|&id| id > db_size) {
-                if let Some(page) = cache.get(&PageCacheKey::new(page_id as usize))? {
-                    page.clear_dirty();
-                    page.try_unpin();
+            if let Some(max) = dirty_pages.max().filter(|&max| max > db_size) {
+                // End the range at `max`: with an open end, roaring reads a
+                // bitmap container to its last word.
+                let beyond = (db_size + 1)..=max;
+                for page_id in dirty_pages.range(beyond.clone()) {
+                    if let Some(page) = cache.get(&PageCacheKey::new(page_id as usize))? {
+                        page.clear_dirty();
+                        page.try_unpin();
+                    }
                 }
+                dirty_pages.remove_range(beyond);
             }
-            dirty_pages.remove_range((db_size + 1)..);
             cache.truncate(db_size as usize)?;
         }
 
         // No WAL position: the transaction never upgraded to a write
         // transaction, so there are no frames to rewind.
         if let (Some(wal), Some(wal_pos)) = (&self.wal, savepoint.wal_pos) {
+            let max_frame_before = wal.get_max_frame();
+            // Call `rollback` even when the WAL did not grow, because it
+            // asserts that the savepoint position is from the current WAL
+            // generation. Without that check, a savepoint left over from an
+            // older generation restores stale pages that a later commit writes.
             wal.rollback(Some(RollbackTo {
                 frame: wal_pos.max_frame,
                 checksum: wal_pos.checksum,
                 checkpoint_seq: wal_pos.checkpoint_seq,
             }));
-            self.page_cache
-                .write()
-                .delete_clean_pages_after_wal_frame(wal_pos.max_frame)
-                .map_err(|e| {
-                    LimboError::InternalError(format!(
-                        "failed to invalidate rolled-back WAL pages: {e:?}"
-                    ))
-                })?;
+            turso_assert!(
+                max_frame_before >= wal_pos.max_frame,
+                "WAL max_frame regressed behind active savepoint position",
+                {
+                    "max_frame_before": max_frame_before,
+                    "savepoint_max_frame": wal_pos.max_frame
+                }
+            );
+            // If the WAL did not grow past the savepoint position, no clean
+            // cached page holds a frame of this WAL generation above it: an
+            // append moves `max_frame` forward before it returns, no spill
+            // write is in flight, and a rewind already removed the pages that
+            // hold frames above its target. A page that holds a frame of an
+            // older generation has committed data, so it can stay.
+            if max_frame_before > wal_pos.max_frame {
+                self.page_cache
+                    .write()
+                    .delete_clean_pages_after_wal_frame(wal_pos.max_frame)
+                    .map_err(|e| {
+                        LimboError::InternalError(format!(
+                            "failed to invalidate rolled-back WAL pages: {e:?}"
+                        ))
+                    })?;
+            }
         }
 
         Ok(())

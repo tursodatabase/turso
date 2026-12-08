@@ -4385,7 +4385,11 @@ impl Wal for WalFile {
             // (still held here), and no restart can happen while it is
             // held: the writer-upgrade restart runs before positions
             // materialize, and checkpoint RESTART/TRUNCATE takes the writer
-            // lock. A cross-generation position is therefore impossible.
+            // lock. So a savepoint of the current transaction always has a
+            // position from the current generation. A savepoint that outlived
+            // its transaction (tursodatabase/turso#13317, or `wal_insert_end`,
+            // which does not clear savepoints) can have an older one, and this
+            // assert stops it before a commit writes its stale pages.
             // (SQLite must clamp instead — sqlite3WalSavepointUndo resets
             // aWalData on an nCkpt mismatch — because it captures at
             // write-tx begin but restarts later, at the first frame write.)

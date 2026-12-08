@@ -885,32 +885,31 @@ impl PageCache {
         ],
         ensures: [
             self.spec_cache_integrity_ok(),
-            |out| out.is_err() || self.map.values().all(|&entry_ptr| {
-            let page = unsafe { &(*entry_ptr).page };
-            page.is_dirty() || !page.has_wal_tag() || page.wal_tag_pair().0 <= max_frame
-        }),
+            |out| out.is_err() || self.clean_pages_after_wal_frame(max_frame).next().is_none(),
         ],
     )]
     pub fn delete_clean_pages_after_wal_frame(&mut self, max_frame: u64) -> Result<(), CacheError> {
         for key in self
-            .map
-            .iter()
-            .filter_map(|(key, &entry_ptr)| {
-                let entry = unsafe { &*entry_ptr };
-                let page = &entry.page;
-                if !page.is_dirty() && page.has_wal_tag() {
-                    let (frame, _) = page.wal_tag_pair();
-                    if frame > max_frame {
-                        return Some(*key);
-                    }
-                }
-                None
-            })
+            .clean_pages_after_wal_frame(max_frame)
+            .map(|(key, _)| key)
             .collect::<Vec<_>>()
         {
             self.delete(key)?;
         }
         Ok(())
+    }
+
+    /// Returns the clean cached pages, with their keys, that hold a WAL frame
+    /// above `max_frame`.
+    pub(crate) fn clean_pages_after_wal_frame(
+        &self,
+        max_frame: u64,
+    ) -> impl Iterator<Item = (PageCacheKey, &PageRef)> {
+        self.map.iter().filter_map(move |(&key, &entry_ptr)| {
+            let page = unsafe { &(*entry_ptr).page };
+            (!page.is_dirty() && page.has_wal_tag() && page.wal_tag_pair().0 > max_frame)
+                .then_some((key, page))
+        })
     }
 
     /// Removes every page whose contents a rolled-back write transaction may
