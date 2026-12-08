@@ -64,7 +64,7 @@ impl ReadTracking {
 
 /// What COMMIT checks in a recorded range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum RangeCheck {
+pub enum RangeCheck {
     /// A SERIALIZABLE read: each version in the range that began or ended after the
     /// transaction began is a conflict.
     Versions,
@@ -284,6 +284,23 @@ impl TxReadSet {
             .entry((table_id, check))
             .or_default()
             .read_whole();
+    }
+
+    /// The number of ranges with `check` that closed cursors recorded. A whole table
+    /// counts as one.
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn range_count(&self, check: RangeCheck) -> usize {
+        self.tables
+            .iter()
+            .filter(|((_, table_check), _)| *table_check == check)
+            .map(|(_, table)| {
+                if table.whole_table {
+                    1
+                } else {
+                    table.ranges.len()
+                }
+            })
+            .sum()
     }
 
     /// The ranges of `table_id`, whether they are the whole table, and the count of the
