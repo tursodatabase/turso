@@ -59,7 +59,7 @@ impl Dialect for DialectThatCannotParse {
     fn resolve_sql_function(
         &self,
         _scope: &crate::dialect::FunctionScope<'_>,
-        _name: &str,
+        _name: &crate::ast::FunctionName,
         _argument_count: usize,
         _argument_types: Option<&dyn Fn() -> Vec<crate::dialect::OperandType>>,
     ) -> crate::Result<crate::dialect::SqlFunctionLookup> {

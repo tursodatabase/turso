@@ -1,0 +1,32 @@
+@database :memory:
+
+# SQLite has no functions in a schema: its grammar has no `schema.function(`,
+# so it reports a syntax error. Turso parses the call, because the PostgreSQL
+# dialect has such functions, and then finds no function with that name.
+
+test builtin-function-with-schema-name {
+    SELECT main.abs(-1);
+}
+expect error {
+}
+
+test builtin-function-with-schema-name-and-star {
+    SELECT main.count(*);
+}
+expect error {
+}
+
+test function-with-schema-name-in-check {
+    CREATE TABLE t(a INTEGER CHECK (main.abs(a) > 0));
+}
+expect error {
+}
+
+test column-of-table-of-schema-is-not-a-call {
+    CREATE TABLE t(abs INTEGER);
+    INSERT INTO t VALUES (-3);
+    SELECT main.t.abs, t.abs, abs(t.abs) FROM t;
+}
+expect {
+    -3|-3|3
+}

@@ -495,7 +495,7 @@ mod tests {
     #[test]
     fn aggregate_schema_does_not_publish_hidden_liveness_count() {
         let count = ast::Expr::FunctionCallStar {
-            name: ast::Name::exact("count".to_string()),
+            name: ast::Name::exact("count".to_string()).into(),
             filter_over: ast::FunctionTail {
                 filter_clause: None,
                 over_clause: None,

@@ -654,7 +654,7 @@ pub(crate) fn trigger_assignment<'a>(
     else {
         return None;
     };
-    if !name.as_str().eq_ignore_ascii_case(function)
+    if !name.is_named(function)
         || !order_by.is_empty()
         || !within_group.is_empty()
         || filter_over.filter_clause.is_some()

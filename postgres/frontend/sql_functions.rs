@@ -870,8 +870,8 @@ fn dependents_of(
         &mut |owner_namespace, owner, expr| {
             if let ast::Expr::FunctionCall { name, args, .. } = expr {
                 let is_call = args.len() == function.argument_count
-                    && split_function_name(name.as_str())
-                        == (Some(schema_name), function.name.as_str());
+                    && name.unqualified().map(split_function_name)
+                        == Some((Some(schema_name), function.name.as_str()));
                 if is_call && outside != Some(owner_namespace) {
                     let owner = owner.to_string();
                     if !dependents.contains(&owner) {

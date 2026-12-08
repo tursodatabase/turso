@@ -276,7 +276,10 @@ pub(crate) fn relations_referenced(conn: &Connection, expr: &ast::Expr) -> Vec<i
     turso_core::walk_expr(expr, &mut |expr| {
         match expr {
             ast::Expr::FunctionCall { name, args, .. } => {
-                if let Some(row) = regclass_function(name.as_str(), args.len()) {
+                let row = name
+                    .unqualified()
+                    .and_then(|name| regclass_function(name, args.len()));
+                if let Some(row) = row {
                     for (arg, &parameter) in args.iter().zip(row.proargtypes) {
                         if parameter == REGCLASS_OID {
                             oids.extend(regclass_argument(conn, arg));
@@ -482,7 +485,7 @@ impl Printer<'_> {
                 && filter_over.filter_clause.is_none()
                 && filter_over.over_clause.is_none() =>
             {
-                self.function_call(name.as_str(), args)
+                self.function_call(name.unqualified()?, args)
             }
             ast::Expr::Subquery(select) => self.scalar_subquery(select),
             ast::Expr::Collate(operand, collation) => self.collate(operand, collation),

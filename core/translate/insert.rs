@@ -2291,7 +2291,7 @@ fn name_objects_of_definition(default: &mut Expr, resolver: &Resolver) -> Result
         };
         let clauses = AggregateClauses::new(distinctness, order_by, within_group, filter_over);
         let inlined = resolver.catalog.inline_function_call(
-            name.as_str(),
+            name,
             args,
             clauses,
             0,

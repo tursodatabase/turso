@@ -201,15 +201,12 @@ fn bind_function_name(expr: &mut ast::Expr, resolver: &Resolver) -> Result<bool>
     let ast::Expr::FunctionCall { name, args, .. } = expr else {
         return Ok(false);
     };
-    let Some(function) = resolver
-        .catalog
-        .resolve_sql_function(name.as_str(), args.len())?
-    else {
+    let Some(function) = resolver.catalog.resolve_sql_function(name, args.len())? else {
         return Ok(false);
     };
-    if function.qualified_name == name.as_str() {
+    if name.unqualified() == Some(function.qualified_name.as_str()) {
         return Ok(false);
     }
-    *name = ast::Name::exact(function.qualified_name);
+    *name = ast::Name::exact(function.qualified_name).into();
     Ok(true)
 }

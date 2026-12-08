@@ -111,7 +111,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
             rhs,
             ..
         } => function_type(
-            &ast::Name::exact(String::from("regexp")),
+            &ast::Name::exact(String::from("regexp")).into(),
             &[rhs.clone(), lhs.clone()],
             &[],
             typer,
@@ -127,8 +127,8 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         ast::Expr::Raise(..) => ExprType::Null,
         // Expressions whose value is never a custom-type value. SQLite's affinity
         // gives their built-in type.
-        ast::Expr::FunctionCallStar { name, .. } if name.as_str().eq_ignore_ascii_case("count") => {
-            pg_proc_type(name.as_str(), &[], typer).unwrap_or_else(|| typer.affinity_type(expr))
+        ast::Expr::FunctionCallStar { name, .. } if name.is_named("count") => {
+            pg_proc_type("count", &[], typer).unwrap_or_else(|| typer.affinity_type(expr))
         }
         ast::Expr::FunctionCallStar { .. }
         // `CAST(x AS)`, a SQLite cast with no type name.
@@ -286,7 +286,7 @@ fn custom_operator_type(
 }
 
 fn function_type(
-    name: &ast::Name,
+    name: &ast::FunctionName,
     args: &[Box<ast::Expr>],
     within_group: &[ast::SortedColumn],
     typer: &ExprTyper,
@@ -300,7 +300,9 @@ fn function_type(
         .map(|arg| arg.as_ref())
         .chain(within_group.iter().map(|sorted| sorted.expr.as_ref()))
         .collect();
-    pg_proc_type(name.as_str(), &arguments, typer).unwrap_or(ty)
+    name.unqualified()
+        .and_then(|name| pg_proc_type(name, &arguments, typer))
+        .unwrap_or(ty)
 }
 
 /// The type that the row of `pg_proc` for the call gives the result, when the
@@ -362,11 +364,11 @@ fn pg_proc_argument_type(arg: &ast::Expr, typer: &ExprTyper) -> Option<ArgType> 
 }
 
 fn declared_function_type(
-    name: &ast::Name,
+    name: &ast::FunctionName,
     args: &[Box<ast::Expr>],
     typer: &ExprTyper,
 ) -> ExprType {
-    let Ok(Some(func)) = typer.resolve_function(name.as_str(), args.len()) else {
+    let Ok(Some(func)) = typer.resolve_call(name, args.len()) else {
         return ExprType::Builtin(BuiltinType::Any);
     };
     match func {
@@ -474,7 +476,7 @@ fn result_type(result_type: ResultType, args: &[Box<ast::Expr>], typer: &ExprTyp
 /// Whether `expr` is a subscript of an array. An array type does not tell its dimensions in
 /// PostgreSQL, so a second subscript of a value whose type has one dimension reads the element.
 fn is_subscript(expr: &ast::Expr) -> bool {
-    matches!(expr, ast::Expr::FunctionCall { name, .. } if name.as_str().eq_ignore_ascii_case("array_element"))
+    matches!(expr, ast::Expr::FunctionCall { name, .. } if name.is_named("array_element"))
 }
 
 /// The type of a call to a function that declares the type it returns.

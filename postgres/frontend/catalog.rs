@@ -424,10 +424,13 @@ impl Dialect for PostgresDialect {
     fn resolve_sql_function(
         &self,
         scope: &turso_core::FunctionScope<'_>,
-        name: &str,
+        name: &turso_core::ast::FunctionName,
         argument_count: usize,
         argument_types: Option<&dyn Fn() -> Vec<turso_core::dialect::OperandType>>,
     ) -> Result<turso_core::SqlFunctionLookup> {
+        let Some(name) = name.unqualified() else {
+            return Ok(turso_core::SqlFunctionLookup::None);
+        };
         crate::sql_functions::resolve_sql_function(scope, name, argument_count, argument_types)
     }
 
@@ -6347,12 +6350,12 @@ fn name_min_max_call(expr: &mut ast::Expr) {
     let ast::Expr::FunctionCall { name, .. } = expr else {
         return;
     };
-    let pg_name = match name.as_str() {
-        turso_pg_parser::functions::GREATEST_FUNCTION => "greatest",
-        turso_pg_parser::functions::LEAST_FUNCTION => "least",
+    let pg_name = match name.unqualified() {
+        Some(turso_pg_parser::functions::GREATEST_FUNCTION) => "greatest",
+        Some(turso_pg_parser::functions::LEAST_FUNCTION) => "least",
         _ => return,
     };
-    *name = ast::Name::from_string(pg_name);
+    *name = ast::Name::from_string(pg_name).into();
 }
 
 /// PostgreSQL's text of what `expression` stands for: the expressions of an

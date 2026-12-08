@@ -83,7 +83,7 @@ pub(crate) fn add_aggregate(
             filter_expr,
         );
     }
-    let func = match resolver.resolve_function(name.as_str(), args.len())? {
+    let func = match resolver.resolve_function(name, args.len())? {
         Some(Func::Agg(f)) => f,
         Some(Func::External(f)) if f.func.is_aggregate() => {
             AggFunc::External(f.func.clone().into())
@@ -141,7 +141,7 @@ pub(crate) fn link_window_function(
         build_ordered_set_aggregate(name, &[], distinctness, order_by, within_group, filter_over)?;
         unreachable!("an ordered-set aggregate cannot have an OVER clause");
     }
-    let func = match resolver.resolve_function(name.as_str(), args_count)? {
+    let func = match resolver.resolve_function(name, args_count)? {
         Some(Func::Agg(f)) => AccumulatorFunc::Agg(f),
         Some(Func::Window(f)) => AccumulatorFunc::Window(f),
         Some(Func::External(f)) if f.func.is_aggregate() => {
@@ -150,24 +150,21 @@ pub(crate) fn link_window_function(
         _ => return Ok(()),
     };
     let Some(over_clause) = filter_over.over_clause.as_deref() else {
-        crate::bail_parse_error!("misuse of window function {}()", name.as_str());
+        crate::bail_parse_error!("misuse of window function {}()", name);
     };
     if !order_by.is_empty() {
-        crate::bail_parse_error!(
-            "ORDER BY may not be used with non-aggregate {}()",
-            name.as_str()
-        );
+        crate::bail_parse_error!("ORDER BY may not be used with non-aggregate {}()", name);
     }
     if distinctness.is_some() {
         crate::bail_parse_error!("DISTINCT is not supported for window functions");
     }
     if windows.is_none() {
-        crate::bail_parse_error!("misuse of window function {}()", name.as_str());
+        crate::bail_parse_error!("misuse of window function {}()", name);
     }
     if matches!(func, AccumulatorFunc::Agg(AggFunc::External(_))) {
         crate::bail_parse_error!(
             "{}() is an extension aggregate and cannot be used as a window function",
-            name.as_str()
+            name
         );
     }
     // FILTER decides which input rows contribute to a running aggregate, so
@@ -519,41 +516,41 @@ struct OrderedSetAggregate {
 /// `[value, fraction]` for the percentile functions. `value` is the single ORDER BY
 /// expression; `fraction` is the direct argument.
 fn build_ordered_set_aggregate(
-    name: &ast::Name,
+    name: &ast::FunctionName,
     args: &[Box<Expr>],
     distinctness: Option<&ast::Distinctness>,
     order_by: &[ast::SortedColumn],
     within_group: &[ast::SortedColumn],
     filter_over: &ast::FunctionTail,
 ) -> Result<OrderedSetAggregate> {
-    let Some(func) = ordered_set_agg_func(&crate::util::fold_ascii_case(name.as_str())) else {
-        crate::bail_parse_error!(
-            "WITHIN GROUP is not supported for function {}()",
-            name.as_str()
-        );
+    let Some(func) = name
+        .unqualified()
+        .and_then(|name| ordered_set_agg_func(&crate::util::fold_ascii_case(name)))
+    else {
+        crate::bail_parse_error!("WITHIN GROUP is not supported for function {}()", name);
     };
     if filter_over.over_clause.is_some() {
         crate::bail_parse_error!(
             "ordered-set aggregate {}() may not be used as a window function",
-            name.as_str()
+            name
         );
     }
     if distinctness.is_some() {
         crate::bail_parse_error!(
             "DISTINCT is not supported for ordered-set aggregate {}()",
-            name.as_str()
+            name
         );
     }
     if !order_by.is_empty() {
         crate::bail_parse_error!(
             "{}() does not accept an argument ORDER BY together with WITHIN GROUP",
-            name.as_str()
+            name
         );
     }
     if within_group.len() != 1 {
         crate::bail_parse_error!(
             "WITHIN GROUP for {}() must specify exactly one ORDER BY expression",
-            name.as_str()
+            name
         );
     }
     let sort_col = &within_group[0];
@@ -567,7 +564,7 @@ fn build_ordered_set_aggregate(
         _ => 1, // percentile_cont / percentile_disc take the fraction
     };
     if args.len() != expected_direct_args {
-        crate::bail_parse_error!("wrong number of arguments to function {}()", name.as_str());
+        crate::bail_parse_error!("wrong number of arguments to function {}()", name);
     }
     let mut new_args: Vec<Box<Expr>> = Vec::with_capacity(args.len() + 1);
     new_args.push(sort_col.expr.clone());

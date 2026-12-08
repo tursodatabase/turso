@@ -478,7 +478,7 @@ impl AstVisitor for ViewNameUsage<'_, '_> {
             check_sequence_namespace_usage(expr, self.resolver)?;
             let catalog = &self.resolver.catalog;
             if let Some(role) = catalog.lookup_usage_role() {
-                catalog.resolve_sql_function_as(name.as_str(), args.len(), Some(role))?;
+                catalog.resolve_sql_function_as(name, args.len(), Some(role))?;
             }
         }
         Ok(WalkControl::Continue)

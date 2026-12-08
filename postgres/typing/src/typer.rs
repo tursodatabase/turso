@@ -165,7 +165,7 @@ impl Typer<'_> {
                 && filter_over.filter_clause.is_none()
                 && filter_over.over_clause.is_none() =>
             {
-                self.function_call(name.as_str(), args)?;
+                self.function_call(name, args)?;
                 Err(Unsupported::Call.into())
             }
             ast::Expr::Literal(literal) => Err(Unsupported::Node(literal.into()).into()),
@@ -219,12 +219,21 @@ impl Typer<'_> {
 
     /// Fails with the error of PostgreSQL when pg_proc has a function `name` and
     /// no row of it takes `args` (ParseFuncOrColumn).
-    fn function_call(&self, name: &str, args: &[Box<ast::Expr>]) -> Result<(), Error> {
+    fn function_call(
+        &self,
+        name: &ast::FunctionName,
+        args: &[Box<ast::Expr>],
+    ) -> Result<(), Error> {
         let resolver: &dyn resolve::Catalog = self.catalog;
         // FIXME(pg-proc-only): The engine runs functions that pg_proc does not
         // have, so a call of an unknown name is not refused. PostgreSQL refuses
         // it with 42883. A row of pg_proc for every function replaces this.
-        if resolver.pg_proc(name).is_empty() {
+        // pg_proc has only functions of pg_catalog here, which a call names
+        // without a namespace, so it has no function of a namespace.
+        let Some(unqualified) = name.unqualified() else {
+            return Ok(());
+        };
+        if resolver.pg_proc(unqualified).is_empty() {
             return Ok(());
         }
         // FIXME(pg-catalog): pg_proc has no row here for a function that a
@@ -237,7 +246,11 @@ impl Typer<'_> {
         for arg in args {
             types.push(self.argument_type(arg)?);
         }
-        match resolve::resolve_function(resolver, resolve::FunctionName::built_in(name), &types) {
+        match resolve::resolve_function(
+            resolver,
+            resolve::FunctionName::built_in(unqualified),
+            &types,
+        ) {
             Resolution::Error(error) => Err(Error::Rejected(error)),
             Resolution::Resolved(_) | Resolution::Unsupported(_) => Ok(()),
         }

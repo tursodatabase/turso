@@ -158,7 +158,7 @@ pub fn enum_identity_of(name: &str, values: &[EnumValue]) -> u64 {
 /// stored already, or an error for any other value. `type_name` is the name of the type without quotes.
 pub(crate) fn enum_encode(type_name: &str, values: &[EnumValue]) -> ast::Expr {
     let invalid = ast::Expr::FunctionCall {
-        name: ast::Name::exact("enum_invalid_label".to_string()),
+        name: ast::Name::exact("enum_invalid_label".to_string()).into(),
         distinctness: None,
         args: vec![Box::new(value()), Box::new(string_literal(type_name))],
         order_by: vec![],

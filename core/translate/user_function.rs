@@ -27,7 +27,7 @@ pub fn translate_create_function(
     connection: &Arc<Connection>,
 ) -> Result<()> {
     check_sql_function_body(
-        name.name.as_str(),
+        &name.name.clone().into(),
         body,
         &*resolver.catalog.dialect,
         resolver.catalog.symbol_table,

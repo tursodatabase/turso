@@ -701,7 +701,7 @@ fn choose_sql_functions(
     let is_call_of_sql_function = !matches!(
         resolver
             .catalog
-            .find_sql_function(name.as_str(), args.len(), WrittenCall::ByStatement)?,
+            .find_sql_function(name, args.len(), WrittenCall::ByStatement)?,
         SqlFunctionLookup::None
     );
     if !is_call_of_sql_function || !within_group.is_empty() {
@@ -710,7 +710,7 @@ fn choose_sql_functions(
     let clauses = AggregateClauses::new(distinctness, order_by, within_group, filter_over);
     let types = argument_types(args, binding.tables.as_deref(), resolver);
     let body = resolver.catalog.choose_sql_function(
-        name.as_str(),
+        name,
         args,
         clauses,
         &|| types.clone(),
@@ -750,7 +750,7 @@ impl ast::TypingContext for BoundNames<'_, '_> {
             .is_ok_and(|func| !func.is_aggregate())
     }
 
-    fn is_sql_function_call(&self, name: &str, arg_count: usize) -> bool {
+    fn is_sql_function_call(&self, name: &ast::FunctionName, arg_count: usize) -> bool {
         !matches!(
             self.resolver.catalog.resolve_sql_function(name, arg_count),
             Ok(None)
@@ -966,7 +966,7 @@ fn inline_call(
     {
         resolver
             .catalog
-            .refuse_sql_function_call(name.as_str(), args.len(), place)?;
+            .refuse_sql_function_call(name, args.len(), place)?;
     }
     if scope.stored_schema {
         return Ok(SqlFunctionCall::No);
@@ -977,11 +977,10 @@ fn inline_call(
         // arguments (ParseFuncOrColumn), so the call stays until they are
         // bound and typed.
         return Ok(
-            match resolver.catalog.find_sql_function(
-                name.as_str(),
-                args.len(),
-                WrittenCall::ByStatement,
-            )? {
+            match resolver
+                .catalog
+                .find_sql_function(name, args.len(), WrittenCall::ByStatement)?
+            {
                 SqlFunctionLookup::None => SqlFunctionCall::No,
                 SqlFunctionLookup::Found(_) | SqlFunctionLookup::NeedsArgumentTypes(_) => {
                     SqlFunctionCall::ChosenLater
@@ -991,13 +990,10 @@ fn inline_call(
     }
     // An SQL function is not an aggregate, so the engine refuses a call of
     // one with WITHIN GROUP, whatever the types of its arguments are.
-    let inlined = resolver.catalog.inline_function_call(
-        name.as_str(),
-        args,
-        clauses,
-        0,
-        WrittenCall::ByStatement,
-    )?;
+    let inlined =
+        resolver
+            .catalog
+            .inline_function_call(name, args, clauses, 0, WrittenCall::ByStatement)?;
     crate::turso_assert!(
         inlined.is_none(),
         "a call of an SQL function with WITHIN GROUP is refused"
@@ -1025,7 +1021,7 @@ pub(crate) fn check_sequence_namespace_usage(expr: &Expr, resolver: &Resolver<'_
     else {
         return Ok(());
     };
-    if !is_sequence_function(name.as_str())
+    if !name.unqualified().is_some_and(is_sequence_function)
         || schema_expr.0 == Some(ast::SchemaExprKind::ColumnDefault)
     {
         return Ok(());
@@ -1116,7 +1112,7 @@ fn bind_call(
     }
     let window = error.is_none() && is_window_function_call(expr, resolver);
     let aggregate = match error {
-        None if !window => aggregate_call_name(expr, resolver).map(str::to_string),
+        None if !window => aggregate_call_name(expr, resolver).map(|name| name.to_string()),
         _ => None,
     };
     let (Expr::FunctionCall { name, .. } | Expr::FunctionCallStar { name, .. }) = &*expr else {
@@ -1129,13 +1125,11 @@ fn bind_call(
     );
     if window && (!has_over_clause || !scope.allows_windows) {
         error = Some(LimboError::ParseError(format!(
-            "misuse of window function {}()",
-            name.as_str()
+            "misuse of window function {name}()"
         )));
     } else if aggregate.is_some() && !scope.allows_aggregates {
         error = Some(LimboError::ParseError(format!(
-            "misuse of aggregate function {}()",
-            name.as_str()
+            "misuse of aggregate function {name}()"
         )));
     }
     if let Some(error) = error {
@@ -1669,11 +1663,12 @@ fn bind_id(
                 let Some(name) = aggregate_call_name(copy, resolver) else {
                     return Ok(WalkControl::Continue);
                 };
+                let name = name.to_string();
                 if crosses_from_clause {
-                    hold_misused_aggregate(scope, name);
+                    hold_misused_aggregate(scope, &name);
                     return Ok(WalkControl::SkipChildren);
                 }
-                add_aggregate_of_query(copy, name, scope, depth, resolver)?;
+                add_aggregate_of_query(copy, &name, scope, depth, resolver)?;
                 *copy = Expr::AggregateOfEnclosingQuery {
                     call: Box::new(std::mem::take(copy)),
                     queries_out: depth,
@@ -2005,7 +2000,7 @@ fn expand_star_arguments(
     // expand the * to all columns from the referenced tables as key-value pairs
     // This needs to happen during bind/rewrite so WHERE clauses can use these functions
     if let Some(referenced_tables) = referenced_tables {
-        if let Ok(Some(func)) = Func::resolve_function(name.as_str(), 0) {
+        if let Ok(Some(func)) = Func::resolve_call(name, 0) {
             if func.needs_star_expansion() {
                 // Only expand if there are actual tables - otherwise leave as
                 // FunctionCallStar so translate_expr can generate the error
@@ -2084,7 +2079,7 @@ fn function_call_error(
         _ => return None,
     };
     if let Err(error) = validate_function_tail(
-        name.as_str(),
+        name,
         args.len(),
         filter_over,
         has_order_by,
@@ -2094,8 +2089,8 @@ fn function_call_error(
     }
     // The array, struct and union functions have their own arity messages,
     // which must come before the generic arity check below.
-    if matches!(expr, Expr::FunctionCall { .. }) {
-        if let Err(error) = validate_custom_type_function_call(name.as_str(), args, resolver) {
+    if let (Expr::FunctionCall { .. }, Some(unqualified)) = (expr, name.unqualified()) {
+        if let Err(error) = validate_custom_type_function_call(unqualified, args, resolver) {
             return Some(error);
         }
     }
@@ -2103,13 +2098,12 @@ fn function_call_error(
     if within_group {
         return None;
     }
-    match resolver.resolve_function(name.as_str(), args.len()) {
+    match resolver.resolve_function(name, args.len()) {
         Err(error) => Some(error),
         Ok(None)
-            if resolver
-                .catalog
-                .dialect
-                .chooses_function_named(name.as_str()) =>
+            if name
+                .unqualified()
+                .is_some_and(|name| resolver.catalog.dialect.chooses_function_named(name)) =>
         {
             None
         }
@@ -2120,13 +2114,10 @@ fn function_call_error(
             has_order_by,
         )
         .map(|clause| LimboError::InvalidFunctionType {
-            name: name.as_str().to_string(),
+            name: name.to_string(),
             clause,
         }),
-        Ok(None) => Some(LimboError::ParseError(format!(
-            "no such function: {}",
-            name.as_str()
-        ))),
+        Ok(None) => Some(LimboError::ParseError(format!("no such function: {name}"))),
         Ok(Some(Func::Scalar(ScalarFunc::Likelihood))) => likelihood_probability_error(&args[1]),
         Ok(Some(_)) => None,
     }
@@ -2190,7 +2181,7 @@ fn check_schema_expr_node(
 fn not_valid_in_schema(
     expr: &Expr,
     kind: SelfReference,
-    resolve_function: &dyn Fn(&str, usize) -> Result<Option<Func>>,
+    resolve_function: &dyn Fn(&ast::FunctionName, usize) -> Result<Option<Func>>,
 ) -> Result<()> {
     let place = match kind {
         SelfReference::Check => "CHECK constraints",
@@ -2225,7 +2216,7 @@ fn not_valid_in_schema(
         } => (name, &[][..]),
         _ => return Ok(()),
     };
-    let Some(func) = resolve_function(name.as_str(), args.len())? else {
+    let Some(func) = resolve_function(name, args.len())? else {
         return Ok(());
     };
     // An aggregate or a window function is refused as a misuse when it is bound.
@@ -2258,7 +2249,7 @@ pub(crate) fn is_window_function_call(expr: &Expr, resolver: &Resolver<'_>) -> b
         } => {
             filter_over.over_clause.is_some()
                 || matches!(
-                    resolver.resolve_function(name.as_str(), args.len()),
+                    resolver.resolve_function(name, args.len()),
                     Ok(Some(Func::Window(_)))
                 )
         }
@@ -2269,7 +2260,7 @@ pub(crate) fn is_window_function_call(expr: &Expr, resolver: &Resolver<'_>) -> b
         } => {
             filter_over.over_clause.is_some()
                 || matches!(
-                    resolver.resolve_function(name.as_str(), 0),
+                    resolver.resolve_function(name, 0),
                     Ok(Some(Func::Window(_)))
                 )
         }
@@ -2793,7 +2784,7 @@ fn bind_row_arguments(
     let takes_records = resolver
         .catalog
         .symbol_table
-        .function_named(name.as_str())
+        .function_named(&name.to_string())
         .is_some_and(|function| function.func.takes_records());
     if !takes_records {
         return Ok(());
@@ -2945,7 +2936,7 @@ pub(crate) fn record_of_row(
         })
         .collect();
     let record = Expr::FunctionCall {
-        name: ast::Name::exact("record".to_string()),
+        name: ast::Name::exact("record".to_string()).into(),
         distinctness: None,
         args,
         order_by: vec![],
@@ -2999,7 +2990,7 @@ fn check_custom_types(
 }
 
 pub(crate) fn validate_function_tail(
-    name: &str,
+    name: &ast::FunctionName,
     arg_count: usize,
     filter_over: &ast::FunctionTail,
     has_order_by: bool,
@@ -3023,12 +3014,10 @@ pub(crate) fn validate_function_tail(
     let func = match resolver.resolve_function(name, arg_count) {
         Ok(func) => func,
         // SQLite reports OVER on a scalar function before a wrong argument count.
-        Err(err) if has_over => {
-            match crate::functions::builtin::resolve_builtin_function_name(name, arg_count) {
-                Ok(Some(Func::Scalar(_))) => return Err(refused()),
-                _ => return Err(err),
-            }
-        }
+        Err(err) if has_over => match Func::resolve_call(name, arg_count) {
+            Ok(Some(Func::Scalar(_))) => return Err(refused()),
+            _ => return Err(err),
+        },
         Err(err) => return Err(err),
     };
     match func {
@@ -3645,7 +3634,7 @@ pub(super) fn resolve_struct_from_expr(
             schema_expr: _schema_expr,
         } => {
             let normalized =
-                crate::util::normalize_ident(resolver.schema().ident_rules(), name.as_str());
+                crate::util::normalize_ident(resolver.schema().ident_rules(), name.unqualified()?);
             match normalized.as_str() {
                 // union_extract(col, 'tag') → variant's type
                 "union_extract" if args.len() == 2 => {

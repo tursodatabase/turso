@@ -376,13 +376,13 @@ pub trait Dialect: Send + Sync + 'static {
     /// The SQL function that a call of `name` with `argument_count`
     /// arguments calls. A dialect uses it for functions that users define
     /// with an SQL expression. Consulted for a name that
-    /// [`Dialect::resolve_function`] does not resolve, before extension
-    /// functions. `argument_types` gives the types of the arguments once
-    /// they are bound, and is None before that.
+    /// [`Dialect::resolve_function`] does not resolve and for a name with a
+    /// namespace, before extension functions. `argument_types` gives the
+    /// types of the arguments once they are bound, and is None before that.
     fn resolve_sql_function(
         &self,
         scope: &FunctionScope<'_>,
-        name: &str,
+        name: &ast::FunctionName,
         argument_count: usize,
         argument_types: Option<&dyn Fn() -> Vec<OperandType>>,
     ) -> Result<SqlFunctionLookup>;

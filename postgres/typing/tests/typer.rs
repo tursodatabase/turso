@@ -32,7 +32,7 @@ impl TypingContext for Engine {
         .contains(&function)
     }
 
-    fn is_sql_function_call(&self, _name: &str, _arg_count: usize) -> bool {
+    fn is_sql_function_call(&self, _name: &ast::FunctionName, _arg_count: usize) -> bool {
         false
     }
 }
@@ -243,7 +243,7 @@ const TIMESTAMPTZ: u32 = 1184;
 
 fn function_call(name: &str, args: Vec<ast::Expr>) -> ast::Expr {
     ast::Expr::FunctionCall {
-        name: ast::Name::exact(name.to_string()),
+        name: ast::Name::exact(name.to_string()).into(),
         distinctness: None,
         args: args.into_iter().map(Box::new).collect(),
         order_by: vec![],
