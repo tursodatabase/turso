@@ -154,6 +154,11 @@ path = "prepare_benchmark.rs"
 harness = false
 
 [[bench]]
+name = "record_build_benchmark"
+path = "record_build_benchmark.rs"
+harness = false
+
+[[bench]]
 name = "record_recycling"
 path = "record_recycling.rs"
 harness = false

@@ -1595,39 +1595,6 @@ mod immutable_record {
         }
     }
 
-    /// [`write_varint`] with the one-byte case inline.
-    #[inline(always)]
-    fn write_short_varint(out: &mut [u8], value: u64) -> usize {
-        if value <= 0x7f {
-            out[0] = value as u8;
-            return 1;
-        }
-        write_varint(out, value)
-    }
-
-    /// Appends the bytes of `value` for `serial_type` to `out`.
-    #[inline(always)]
-    fn append_value(out: &mut ValueBlob, value: ValueRef<'_>, serial_type: SerialType) {
-        match value {
-            ValueRef::Null => {}
-            ValueRef::Numeric(Numeric::Integer(i)) => match serial_type.kind() {
-                SerialTypeKind::ConstInt0 | SerialTypeKind::ConstInt1 => {}
-                SerialTypeKind::I8 => out.push(i as u8),
-                SerialTypeKind::I16 => out.extend_from_slice(&(i as i16).to_be_bytes()),
-                // Without the most significant byte.
-                SerialTypeKind::I24 => out.extend_from_slice(&(i as i32).to_be_bytes()[1..]),
-                SerialTypeKind::I32 => out.extend_from_slice(&(i as i32).to_be_bytes()),
-                // Without the two most significant bytes.
-                SerialTypeKind::I48 => out.extend_from_slice(&i.to_be_bytes()[2..]),
-                SerialTypeKind::I64 => out.extend_from_slice(&i.to_be_bytes()),
-                other => panic!("Serial type is not an integer: {other:?}"),
-            },
-            ValueRef::Numeric(Numeric::Float(f)) => out.extend_from_slice(&f.to_record_bytes()),
-            ValueRef::Text(t) => out.extend_from_slice(t.value.as_bytes()),
-            ValueRef::Blob(b) => out.extend_from_slice(b),
-        }
-    }
-
     #[inline(always)]
     fn iter(payload: &[u8]) -> Result<ValueIterator<'_>, LimboError> {
         ValueIterator::new(payload)
@@ -2066,42 +2033,9 @@ mod immutable_record {
             buf: RecordBuf,
         ) -> Result<Self> {
             let RecordBuf(mut buf) = buf;
-            let mut size_header = 0;
-            let mut size_values = 0;
-
-            // Sizing pass: the cloneable iterator is walked again below to
-            // write the serial types and the values.
-            for value in values.clone() {
-                let serial_type = SerialType::from(value.as_value_ref());
-                size_header += varint_len(serial_type.into());
-                size_values += serial_type.size();
-            }
-
-            let header_size = Record::calc_header_size(size_header);
-            let total_size = header_size + size_values;
-            if total_size > Value::MAX_BLOB_LENGTH as usize {
-                return Err(LimboError::TooBig);
-            }
-            buf.try_reserve_exact(total_size)?;
-            // Only the header is zeroed before the writing pass. The values
-            // are appended after it, so the bytes of a large text or blob are
-            // written once.
-            buf.resize(header_size, 0);
-
-            // Writing pass: each serial type goes into the header and each
-            // value after it, the varints straight into their place.
-            let mut header_pos = write_short_varint(&mut buf[..header_size], header_size as u64);
-            for value in values {
-                let value = value.as_value_ref();
-                let serial_type = SerialType::from(value);
-                header_pos +=
-                    write_short_varint(&mut buf[header_pos..header_size], serial_type.into());
-                append_value(&mut buf, value, serial_type);
-            }
-            crate::turso_assert!(
-                header_pos == header_size && buf.len() == total_size,
-                "record sizing pass and writing pass disagree"
-            );
+            let size = record_size(values.clone())?;
+            buf.try_reserve_exact(size.total)?;
+            append_record(values, size, &mut buf)?;
             Ok(Self {
                 payload: Value::Blob(buf),
             })
@@ -2211,8 +2145,281 @@ mod immutable_record {
             }
         }
     }
+
+    /// The size of the record of some values. Only [record_size] makes one, so
+    /// [write_record] can trust it to describe the same values.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct RecordSize {
+        header: usize,
+        total: usize,
+    }
+
+    /// Returns the size of the record of `values`, or `TooBig` if the record is
+    /// larger than a blob can be.
+    #[inline]
+    pub(crate) fn record_size<'a>(
+        values: impl IntoIterator<Item = impl AsValueRef + 'a>,
+    ) -> Result<RecordSize> {
+        let mut size_header = 0;
+        let mut size_values = 0;
+        for value in values {
+            let serial_type = SerialType::from(value.as_value_ref());
+            size_header += varint_len(serial_type.into());
+            size_values += serial_type.size();
+        }
+        let header = Record::calc_header_size(size_header);
+        let total = header + size_values;
+        if unlikely(total > Value::MAX_BLOB_LENGTH as usize) {
+            return Err(LimboError::TooBig);
+        }
+        Ok(RecordSize { header, total })
+    }
+
+    /// Appends the record of `values` to `out`. `size` is what [record_size]
+    /// returned for the same values.
+    #[inline]
+    pub(crate) fn append_record<'a>(
+        values: impl IntoIterator<Item = impl AsValueRef + 'a>,
+        size: RecordSize,
+        out: &mut ValueBlob,
+    ) -> Result<()> {
+        if unlikely(out.capacity() - out.len() < size.total) {
+            reserve_record(out, size.total)?;
+        }
+        let start = out.len();
+        write_record(values, size, &mut out.spare_capacity_mut()[..size.total]);
+        // SAFETY: `write_record` panics if it does not initialize all `size.total` bytes.
+        unsafe { out.set_len(start + size.total) };
+        Ok(())
+    }
+
+    /// Writes the record of `values` into `dst`, which must have length `size.total`.
+    /// `size` must be what [record_size] returned for `values`. Panics rather than
+    /// leave a byte of `dst` uninitialized.
+    #[inline]
+    pub(crate) fn write_record<'a>(
+        values: impl IntoIterator<Item = impl AsValueRef + 'a>,
+        size: RecordSize,
+        dst: &mut [std::mem::MaybeUninit<u8>],
+    ) {
+        if unlikely(dst.len() != size.total) {
+            record_size_mismatch();
+        }
+        if size.total == 1 {
+            // Only a record with no values is a lone header byte.
+            if unlikely(values.into_iter().next().is_some()) {
+                record_size_mismatch();
+            }
+            dst[0].write(1);
+            return;
+        }
+        if size.header == 2 {
+            // A 2-byte header holds 1 value with a 1-byte serial type (all scalars
+            // and text/blobs <= 57 bytes).
+            let mut iter = values.into_iter();
+            let Some(item) = iter.next() else {
+                record_size_mismatch();
+            };
+            let value = item.as_value_ref();
+            if unlikely(iter.next().is_some()) {
+                record_size_mismatch();
+            }
+            let serial_type = SerialType::from(value);
+            dst[0].write(2);
+            dst[1].write(u64::from(serial_type) as u8);
+            let n = write_value_uninit(value, serial_type, &mut dst[2..]);
+            if unlikely(2 + n != dst.len()) {
+                record_size_mismatch();
+            }
+            return;
+        }
+        if size.header == 3 {
+            // A 3-byte header holds either 1 value with a 2-byte serial type
+            // (text/blob of 58..=8,185 bytes) or 2 values with 1-byte serial types.
+            let mut iter = values.into_iter();
+            let Some(first) = iter.next() else {
+                record_size_mismatch();
+            };
+            if let Some(second) = iter.next() {
+                if unlikely(iter.next().is_some()) {
+                    record_size_mismatch();
+                }
+                let v1 = first.as_value_ref();
+                let v2 = second.as_value_ref();
+                let st1 = SerialType::from(v1);
+                let st2 = SerialType::from(v2);
+                dst[0].write(3);
+                dst[1].write(u64::from(st1) as u8);
+                dst[2].write(u64::from(st2) as u8);
+                let n1 = write_value_uninit(v1, st1, &mut dst[3..]);
+                let n2 = write_value_uninit(v2, st2, &mut dst[3 + n1..]);
+                if unlikely(3 + n1 + n2 != dst.len()) {
+                    record_size_mismatch();
+                }
+                return;
+            }
+            let value = first.as_value_ref();
+            let serial_type = SerialType::from(value);
+            let st: u64 = serial_type.into();
+            dst[0].write(3);
+            dst[1].write((((st >> 7) & 0x7f) | 0x80) as u8);
+            dst[2].write((st & 0x7f) as u8);
+            let n = write_value_uninit(value, serial_type, &mut dst[3..]);
+            if unlikely(3 + n != dst.len()) {
+                record_size_mismatch();
+            }
+            return;
+        }
+        write_record_many(values, size, dst);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reserve_record(out: &mut ValueBlob, total: usize) -> Result<()> {
+        out.try_reserve(total)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_record_many<'a>(
+        values: impl IntoIterator<Item = impl AsValueRef + 'a>,
+        size: RecordSize,
+        dst: &mut [std::mem::MaybeUninit<u8>],
+    ) {
+        let (header_dst, body_dst) = dst.split_at_mut(size.header);
+        let mut header_pos = write_varint_uninit(header_dst, size.header as u64);
+        let mut body_pos = 0;
+
+        for value in values {
+            let value = value.as_value_ref();
+            let serial_type = SerialType::from(value);
+            header_pos += write_varint_uninit(&mut header_dst[header_pos..], serial_type.into());
+            body_pos += write_value_uninit(value, serial_type, &mut body_dst[body_pos..]);
+        }
+        if unlikely(header_pos != size.header || body_pos != body_dst.len()) {
+            record_size_mismatch();
+        }
+    }
+
+    /// Writes `value` as a varint at the start of `dst` and returns the number
+    /// of bytes written.
+    #[inline(always)]
+    fn write_varint_uninit(dst: &mut [std::mem::MaybeUninit<u8>], value: u64) -> usize {
+        // Most header sizes and the serial types of scalars fit in one byte,
+        // and the serial types of text or blobs up to 8,185 bytes in two. Write
+        // those bytes directly: copying from a stack buffer with a length known
+        // only at run time costs a `memcpy` call for each column.
+        if value <= 0x7f {
+            dst[0].write(value as u8);
+            return 1;
+        }
+        if value <= 0x3fff {
+            dst[0].write((((value >> 7) & 0x7f) | 0x80) as u8);
+            dst[1].write((value & 0x7f) as u8);
+            return 2;
+        }
+        let mut varint_buf = [0u8; 9];
+        let len = write_short_varint(&mut varint_buf, value);
+        copy_to_uninit(&mut dst[..len], &varint_buf[..len]);
+        len
+    }
+
+    /// [`write_varint`] with the 1- and 2-byte cases inline.
+    #[inline(always)]
+    fn write_short_varint(out: &mut [u8], value: u64) -> usize {
+        if value <= 0x7f {
+            out[0] = value as u8;
+            return 1;
+        }
+        if value <= 0x3fff {
+            out[0] = (((value >> 7) & 0x7f) | 0x80) as u8;
+            out[1] = (value & 0x7f) as u8;
+            return 2;
+        }
+        write_varint(out, value)
+    }
+
+    /// Writes the record bytes of `value` for `serial_type` into `dst` and
+    /// returns the number of bytes written.
+    #[inline(always)]
+    fn write_value_uninit(
+        value: ValueRef<'_>,
+        serial_type: SerialType,
+        dst: &mut [std::mem::MaybeUninit<u8>],
+    ) -> usize {
+        match value {
+            ValueRef::Null => 0,
+            ValueRef::Numeric(Numeric::Integer(i)) => match serial_type.kind() {
+                SerialTypeKind::ConstInt0 | SerialTypeKind::ConstInt1 => 0,
+                SerialTypeKind::I8 => {
+                    dst[0].write(i as u8);
+                    1
+                }
+                SerialTypeKind::I16 => {
+                    copy_to_uninit(&mut dst[..2], &(i as i16).to_be_bytes());
+                    2
+                }
+                // Without the most significant byte.
+                SerialTypeKind::I24 => {
+                    copy_to_uninit(&mut dst[..3], &(i as i32).to_be_bytes()[1..]);
+                    3
+                }
+                SerialTypeKind::I32 => {
+                    copy_to_uninit(&mut dst[..4], &(i as i32).to_be_bytes());
+                    4
+                }
+                // Without the two most significant bytes.
+                SerialTypeKind::I48 => {
+                    copy_to_uninit(&mut dst[..6], &i.to_be_bytes()[2..]);
+                    6
+                }
+                SerialTypeKind::I64 => {
+                    copy_to_uninit(&mut dst[..8], &i.to_be_bytes());
+                    8
+                }
+                other => panic!("Serial type is not an integer: {other:?}"),
+            },
+            ValueRef::Numeric(Numeric::Float(f)) => {
+                copy_to_uninit(&mut dst[..8], &f.to_record_bytes());
+                8
+            }
+            ValueRef::Text(t) => {
+                let bytes = t.value.as_bytes();
+                copy_to_uninit(&mut dst[..bytes.len()], bytes);
+                bytes.len()
+            }
+            ValueRef::Blob(b) => {
+                copy_to_uninit(&mut dst[..b.len()], b);
+                b.len()
+            }
+        }
+    }
+
+    /// Copies `src` into uninitialized `dst` of the same length.
+    #[inline(always)]
+    pub(crate) fn copy_to_uninit(dst: &mut [std::mem::MaybeUninit<u8>], src: &[u8]) {
+        if unlikely(dst.len() != src.len()) {
+            record_size_mismatch();
+        }
+        // SAFETY: `MaybeUninit<u8>` has the same layout as `u8`, `dst` and `src`
+        // do not overlap, and both have length `src.len()`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len());
+        }
+    }
+
+    /// Stops when [record_size] and [write_record] disagree about a record. This
+    /// is out of line and cold so each check in the writers is one compare and
+    /// one call that never returns.
+    #[cold]
+    #[inline(never)]
+    fn record_size_mismatch() -> ! {
+        crate::turso_assert_unreachable!("record sizing pass and writing pass disagree")
+    }
 }
 
+#[cfg(test)]
+use immutable_record::{append_record, record_size};
 pub use immutable_record::{ImmutableRecord, ImmutableRecordRef, InlineValues, RecordBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -3603,6 +3810,7 @@ impl SerialType {
         }
     }
 
+    #[inline(always)]
     pub const fn size(&self) -> usize {
         match self.kind() {
             SerialTypeKind::Null => 0,
@@ -3649,6 +3857,7 @@ pub fn get_serial_type_size(serial: u64) -> Result<usize> {
 }
 
 impl<T: AsValueRef> From<T> for SerialType {
+    #[inline(always)]
     fn from(value: T) -> Self {
         let value = value.as_value_ref();
         match value {
@@ -3701,11 +3910,17 @@ impl Record {
     ///
     /// For small headers (<=126 bytes), we only need 1 byte to encode the header size, because 127 fits in 7 bits (varint uses 7 bits for the value and 1 continuation bit)
     /// For larger headers, we need to account for the variable length of the header size varint.
+    #[inline]
     pub fn calc_header_size(sizeof_serial_types: usize) -> usize {
-        if sizeof_serial_types < i8::MAX as usize {
-            return sizeof_serial_types + 1;
+        if unlikely(sizeof_serial_types >= i8::MAX as usize) {
+            return Self::calc_header_size_large(sizeof_serial_types);
         }
+        sizeof_serial_types + 1
+    }
 
+    #[cold]
+    #[inline(never)]
+    fn calc_header_size_large(sizeof_serial_types: usize) -> usize {
         let mut header_size = sizeof_serial_types;
         // For larger headers, calculate how many bytes we need for the header size varint
         let mut temp_buf = [0u8; 9];
@@ -5718,5 +5933,273 @@ mod tests {
         for value in values {
             assert_eq!(value.try_clone().unwrap(), value);
         }
+    }
+
+    /// The record of `values` from [Record::serialize], which writes the
+    /// header and the values without [write_record].
+    fn record_serialize_bytes(values: &[Value]) -> std::vec::Vec<u8> {
+        let mut owned = vec![];
+        owned.extend(values.iter().cloned());
+        let mut bytes = std::vec::Vec::new();
+        Record::new(owned).serialize(&mut bytes);
+        bytes
+    }
+
+    /// True if [append_record] writes the bytes of [Record::serialize] and
+    /// [ValueIterator] reads `values` back from them.
+    fn append_record_matches_record_serialize(values: &[Value]) -> bool {
+        let mut out: ValueBlob = vec![];
+        append_record(values, record_size(values).unwrap(), &mut out).unwrap();
+        if out.as_slice() != record_serialize_bytes(values) {
+            return false;
+        }
+        let mut iter = ValueIterator::new(out.as_slice()).unwrap();
+        values
+            .iter()
+            .all(|expected| iter.next().unwrap().unwrap().to_owned().unwrap() == *expected)
+            && iter.next().is_none()
+    }
+
+    #[test]
+    fn test_append_record_matches_record_serialize_at_all_boundaries() {
+        // Given SQLite values spanning every integer width edge, float/NaN edge, NULL, and text/blob widths
+        let scalar_cases = [
+            Value::Null,
+            Value::from_i64(0),
+            Value::from_i64(1),
+            Value::from_i64(-1),
+            Value::from_i64(I8_LOW),
+            Value::from_i64(I8_HIGH),
+            Value::from_i64(I8_LOW - 1),
+            Value::from_i64(I8_HIGH + 1),
+            Value::from_i64(I16_LOW),
+            Value::from_i64(I16_HIGH),
+            Value::from_i64(I16_LOW - 1),
+            Value::from_i64(I16_HIGH + 1),
+            Value::from_i64(I24_LOW),
+            Value::from_i64(I24_HIGH),
+            Value::from_i64(I24_LOW - 1),
+            Value::from_i64(I24_HIGH + 1),
+            Value::from_i64(I32_LOW),
+            Value::from_i64(I32_HIGH),
+            Value::from_i64(I32_LOW - 1),
+            Value::from_i64(I32_HIGH + 1),
+            Value::from_i64(I48_LOW),
+            Value::from_i64(I48_HIGH),
+            Value::from_i64(I48_LOW - 1),
+            Value::from_i64(I48_HIGH + 1),
+            Value::from_i64(i64::MIN),
+            Value::from_i64(i64::MAX),
+            Value::from_f64(0.0),
+            Value::from_f64(-0.0),
+            Value::from_f64(12345.6789),
+            Value::from_f64(f64::INFINITY),
+            Value::from_f64(f64::NEG_INFINITY),
+            Value::from_f64(f64::from_bits(0x7ff8_0000_0000_0000)),
+            Value::from_f64(f64::from_bits(0xfff8_0000_0000_0001)),
+        ];
+
+        // Then a record of each scalar has the bytes of Record::serialize
+        for value in scalar_cases {
+            assert!(
+                append_record_matches_record_serialize(std::slice::from_ref(&value)),
+                "value={value:?}"
+            );
+        }
+
+        // And the same holds for the empty record and for text and blobs at the
+        // 1-byte (57/58) and 2-byte (8185/8186) serial type edges
+        assert!(append_record_matches_record_serialize(&[]));
+        for len in [0usize, 1, 56, 57, 58, 100, 128, 8185, 8186] {
+            let text = Value::build_text("a".repeat(len));
+            let blob = Value::from_slice(&vec![0x5Au8; len]).unwrap();
+            assert!(
+                append_record_matches_record_serialize(std::slice::from_ref(&text)),
+                "len={len}"
+            );
+            assert!(append_record_matches_record_serialize(&[blob]), "len={len}");
+        }
+    }
+
+    #[test]
+    fn test_append_record_writes_header_sizes_of_two_and_three_bytes() {
+        // Given 127 NULL columns, whose 127 serial types need a 2-byte header size
+        let mut out: ValueBlob = vec![];
+        let nulls = vec![Value::Null; 127];
+        append_record(&nulls, record_size(&nulls).unwrap(), &mut out).unwrap();
+
+        // Then the header size is the varint of 129, before 127 zero serial types
+        let mut expected = std::vec![0x81, 0x01];
+        expected.resize(129, 0);
+        assert_eq!(out.as_slice(), expected);
+
+        // And records on each side of the 1-to-2-byte (126/127 columns) and the
+        // 2-to-3-byte (16381/16382 columns) header size edges match Record::serialize
+        for columns in [126usize, 127, 128, 16381, 16382] {
+            let values: std::vec::Vec<Value> = (0..columns)
+                .map(|i| Value::from_i64(i as i64 % 3))
+                .collect();
+            assert!(
+                append_record_matches_record_serialize(&values),
+                "columns={columns}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "record sizing pass and writing pass disagree")]
+    fn test_append_record_rejects_empty_size_for_values() {
+        // Given the size of an empty record
+        let no_values: &[Value] = &[];
+        let empty_size = record_size(no_values).unwrap();
+
+        // When it is used to write a record of one value
+        let mut out: ValueBlob = vec![];
+        let _ = append_record(&[Value::from_i64(1)], empty_size, &mut out);
+
+        // Then the writer stops instead of writing an empty record
+    }
+
+    #[test]
+    fn test_append_record_mixes_serial_type_widths() {
+        // Given records of 3 or more columns whose serial types need 1, 2 and
+        // 3 bytes, at each edge of the 1-to-2-byte (text/blob 57/58) and the
+        // 2-to-3-byte (text/blob 8185/8186) serial type widths
+        let text = |len: usize| Value::build_text("t".repeat(len));
+        let blob = |len: usize| Value::from_slice(&vec![0xA5u8; len]).unwrap();
+        let records = [
+            vec![Value::from_i64(7), text(58), Value::Null],
+            vec![
+                text(57),
+                blob(58),
+                Value::from_f64(1.5),
+                Value::from_i64(-300),
+            ],
+            vec![
+                Value::from_i64(1_000_000),
+                blob(8185),
+                text(3),
+                text(8186),
+                Value::from_i64(0),
+            ],
+            vec![
+                blob(8186),
+                Value::Null,
+                text(100),
+                Value::from_i64(i64::MAX),
+                blob(0),
+                text(8185),
+                Value::from_i64(1),
+                Value::from_f64(-0.0),
+            ],
+        ];
+
+        // Then each record has the bytes of Record::serialize
+        for (i, values) in records.iter().enumerate() {
+            assert!(append_record_matches_record_serialize(values), "record={i}");
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct ArbRecordValue(Value);
+
+    impl quickcheck::Arbitrary for ArbRecordValue {
+        fn arbitrary(g: &mut quickcheck::Gen) -> Self {
+            let tag = u8::arbitrary(g) % 10;
+            let val = match tag {
+                0 => Value::Null,
+                1 => {
+                    const EDGES: [i64; 18] = [
+                        0,
+                        1,
+                        -1,
+                        I8_LOW,
+                        I8_HIGH,
+                        I8_LOW - 1,
+                        I8_HIGH + 1,
+                        I16_LOW,
+                        I16_HIGH,
+                        I24_LOW,
+                        I24_HIGH,
+                        I32_LOW,
+                        I32_HIGH,
+                        I48_LOW,
+                        I48_HIGH,
+                        i64::MIN,
+                        i64::MAX,
+                        1i64 << 53,
+                    ];
+                    Value::from_i64(*g.choose(&EDGES).unwrap())
+                }
+                2 | 3 => Value::from_i64(i64::arbitrary(g)),
+                4 => {
+                    const FLOATS: [u64; 10] = [
+                        0.0f64.to_bits(),
+                        (-0.0f64).to_bits(),
+                        1.0f64.to_bits(),
+                        (-1.0f64).to_bits(),
+                        f64::MIN_POSITIVE.to_bits(),
+                        f64::from_bits(1).to_bits(),
+                        f64::INFINITY.to_bits(),
+                        f64::NEG_INFINITY.to_bits(),
+                        0x7ff8_0000_0000_0000,
+                        0xfff8_0000_0000_0001,
+                    ];
+                    Value::from_f64(f64::from_bits(*g.choose(&FLOATS).unwrap()))
+                }
+                5 => Value::from_f64(f64::from_bits(u64::arbitrary(g))),
+                6 | 7 => {
+                    let len = match u8::arbitrary(g) % 5 {
+                        0 => usize::arbitrary(g) % 64,
+                        1 => 55 + (usize::arbitrary(g) % 10),
+                        2 => 95 + (usize::arbitrary(g) % 40),
+                        3 => 8180 + (usize::arbitrary(g) % 14),
+                        _ => 0,
+                    };
+                    let mut s = String::with_capacity(len);
+                    for _ in 0..len {
+                        let b = u8::arbitrary(g);
+                        s.push(match b % 5 {
+                            0 => '\0',
+                            1 => ' ',
+                            2 => (b'a' + (b % 26)) as char,
+                            3 => (b'A' + (b % 26)) as char,
+                            _ => 'é',
+                        });
+                    }
+                    Value::build_text(s)
+                }
+                _ => {
+                    let len = match u8::arbitrary(g) % 5 {
+                        0 => usize::arbitrary(g) % 64,
+                        1 => 55 + (usize::arbitrary(g) % 10),
+                        2 => 95 + (usize::arbitrary(g) % 40),
+                        3 => 8180 + (usize::arbitrary(g) % 14),
+                        _ => 0,
+                    };
+                    let mut bytes = std::vec::Vec::with_capacity(len);
+                    for _ in 0..len {
+                        bytes.push(u8::arbitrary(g));
+                    }
+                    Value::from_slice(&bytes).unwrap()
+                }
+            };
+            Self(val)
+        }
+    }
+
+    #[quickcheck_macros::quickcheck]
+    fn prop_append_record_matches_record_serialize(
+        vals: std::vec::Vec<ArbRecordValue>,
+        columns: u8,
+    ) -> bool {
+        // Given 0 to 6 columns, so that the 1-column and 2-column paths of
+        // write_record run as often as the general path
+        let values: std::vec::Vec<Value> = vals
+            .into_iter()
+            .take(usize::from(columns % 7))
+            .map(|v| v.0)
+            .collect();
+        append_record_matches_record_serialize(&values)
     }
 }
