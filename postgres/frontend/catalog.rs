@@ -310,6 +310,12 @@ impl Dialect for PostgresDialect {
         register_catalog_modules(options)
     }
 
+    fn is_value_keyword(&self, _word: &str) -> bool {
+        // The translator gives no keyword to the engine as a keyword
+        // literal.
+        false
+    }
+
     fn is_stable_function(&self, func: &Func) -> bool {
         // The functions of the frontend are extension functions to the
         // engine.

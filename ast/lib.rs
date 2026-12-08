@@ -998,13 +998,16 @@ impl Literal {
     /// Whether the literal can have a different value in another statement.
     /// Such a literal has one value while a statement runs, so it is not a
     /// constant of the database, but two uses of it in one statement agree.
+    /// The value of a keyword comes from the dialect, so a keyword is such a
+    /// literal.
     pub const fn varies_between_statements(&self) -> bool {
         match self {
-            Self::CurrentDate | Self::CurrentTime | Self::CurrentTimestamp => true,
+            Self::CurrentDate | Self::CurrentTime | Self::CurrentTimestamp | Self::Keyword(_) => {
+                true
+            }
             Self::Numeric(_)
             | Self::String(_)
             | Self::Blob(_)
-            | Self::Keyword(_)
             | Self::Null
             | Self::True
             | Self::False => false,

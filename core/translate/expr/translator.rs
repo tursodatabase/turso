@@ -262,6 +262,20 @@ fn translate_expr_by_kind(
         ast::Expr::Like { .. } => {
             translate_like_expr(program, referenced_tables, expr, target_register, resolver)
         }
+        // The dialect gives the value of its keyword when the statement runs,
+        // because the value can be different in the next run of a prepared
+        // statement.
+        ast::Expr::Literal(ast::Literal::Keyword(word))
+            if resolver.catalog.dialect.is_value_keyword(word) =>
+        {
+            emit_function_call(
+                program,
+                FuncCtx::new(Func::Dialect(word.clone()), 0),
+                &[],
+                target_register,
+            )?;
+            Ok(target_register)
+        }
         ast::Expr::Literal(lit) => emit_literal(program, lit, target_register),
         ast::Expr::Name(_) => {
             crate::bail_parse_error!("ast::Expr::Name is not supported in this position")

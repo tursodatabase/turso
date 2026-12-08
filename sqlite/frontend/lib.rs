@@ -31,6 +31,12 @@ impl Dialect for SqliteDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
+    fn is_value_keyword(&self, _word: &str) -> bool {
+        // CURRENT_DATE, CURRENT_TIME and CURRENT_TIMESTAMP are literals of
+        // their own in the syntax tree. SQLite has no other such keyword.
+        false
+    }
+
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
         // The engine knows the date and time functions, which are the only
         // functions of SQLite that are stable in a statement.

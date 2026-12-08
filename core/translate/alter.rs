@@ -147,7 +147,8 @@ fn is_strict_constant_default(expr: &ast::Expr) -> bool {
 }
 
 /// Check if a default expression requires the table to be empty (non-deterministic defaults).
-/// CURRENT_TIME, CURRENT_DATE, CURRENT_TIMESTAMP cannot be used to backfill existing rows.
+/// CURRENT_TIME, CURRENT_DATE, CURRENT_TIMESTAMP and a keyword of the dialect cannot be
+/// used to backfill existing rows.
 fn default_requires_empty_table(expr: &ast::Expr) -> bool {
     match expr {
         ast::Expr::Literal(literal) => literal.varies_between_statements(),
@@ -169,9 +170,9 @@ pub fn literal_default_value(literal: &ast::Literal) -> Result<Value> {
         ast::Literal::CurrentDate => Ok(Value::from_text("CURRENT_DATE")),
         ast::Literal::CurrentTime => Ok(Value::from_text("CURRENT_TIME")),
         ast::Literal::CurrentTimestamp => Ok(Value::from_text("CURRENT_TIMESTAMP")),
-        ast::Literal::Keyword(_) => Err(LimboError::ParseError(
-            "Cannot add a column with non-constant default".to_string(),
-        )),
+        // As for CURRENT_DATE, the text of the keyword stands for a value
+        // that is computed when a row is written.
+        ast::Literal::Keyword(word) => Ok(Value::from_text(word.clone())),
     }
 }
 

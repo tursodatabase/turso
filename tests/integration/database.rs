@@ -1046,6 +1046,10 @@ fn test_errors_on_zero_divisor_dialect() {
             turso_core::schema::ident::SqliteIdentRules::get()
         }
 
+        fn is_value_keyword(&self, _word: &str) -> bool {
+            false
+        }
+
         fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
             false
         }
