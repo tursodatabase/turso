@@ -768,3 +768,18 @@ expect {
     p|2|n
     pu|0|n
 }
+
+# CREATE TABLE makes the primary key index first, also when a UNIQUE
+# constraint comes before PRIMARY KEY. So the primary key index has the
+# lowest oid, and a foreign key to its columns uses it.
+test fk-conindid-is-primary-key-index-declared-after-unique {
+    CREATE TABLE p (x int, y int, UNIQUE (y, x), PRIMARY KEY (x, y));
+    CREATE TABLE c (a int, b int, CONSTRAINT f FOREIGN KEY (a, b) REFERENCES p (x, y));
+    SELECT conindid::regclass::text FROM pg_constraint WHERE conname = 'f';
+    SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = 'p'::regclass ORDER BY indexrelid;
+}
+expect {
+    p_pkey
+    p_pkey
+    p_y_x_key
+}
