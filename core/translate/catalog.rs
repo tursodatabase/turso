@@ -93,11 +93,7 @@ impl<'a> CatalogContext<'a> {
             dialect,
             database_scope: RefCell::new(None),
             has_temp_schema,
-            search_order: qualifiers
-                .search_order(search_path)
-                .into_iter()
-                .map(|namespace| namespace.target)
-                .collect(),
+            search_order: qualifiers.search_order_targets(search_path),
         }
     }
 
