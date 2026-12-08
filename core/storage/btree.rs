@@ -1496,6 +1496,9 @@ impl BTreeCursor {
     #[cfg_attr(debug_assertions, instrument(skip(self), level = Level::DEBUG, name = "prev"))]
     pub fn get_prev_record(&mut self) -> IOResultOr<()> {
         let mut inner = || {
+            if self.stack.current_page == -1 {
+                return Ok::<_, Box<crate::LimboError>>(IOResult::Done(false));
+            }
             loop {
                 // Resume hook: if a previous backwards-iteration call yielded
                 // for spill IO mid-descent, the loop-top mutations
@@ -7063,6 +7066,9 @@ impl CursorTrait for BTreeCursor {
 
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
     fn prev(&mut self) -> IOResultOr<()> {
+        if self.valid_state == CursorValidState::Invalid {
+            return Ok(IOResult::Done(()));
+        }
         loop {
             match self.advance_state {
                 AdvanceState::Start => {
