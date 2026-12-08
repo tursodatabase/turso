@@ -243,6 +243,23 @@ or transaction sequence and dropped after measurement. The same boundaries apply
 under CodSpeed instrumentation.
 Existing Criterion profiles retain their separate harness and measurement rules.
 
+# Memory of connections and statements
+
+`codspeed/benches/footprint.rs` measures the memory that open connections and
+prepared statements keep. A benchmark keeps 1, 8 or 32 connections
+(`connections[N]`) or prepared statements (`statements[N]`) open at the same
+time, on a WAL database with one table of 100 rows. The database is made
+before the measurement, so the peak grows with N times the memory of one
+connection or one statement. The workloads are in `src/footprint.rs`.
+
+```bash
+cargo test -p memory-benchmark-codspeed --bench footprint -- --test
+cargo codspeed build -m memory -p memory-benchmark-codspeed --features codspeed
+cargo codspeed run -m memory -p memory-benchmark-codspeed --bench footprint
+```
+
+The `footprint` shard of the `CodSpeed Memory` workflow runs this target.
+
 # MVCC memory per row
 
 `mvcc-row-memory` measures how much heap one MVCC transaction keeps for each
