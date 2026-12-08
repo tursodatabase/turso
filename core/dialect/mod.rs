@@ -1001,6 +1001,15 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// The function that stands for an assignment to NEW: the command
+    /// `SELECT f('column', value)` of a BEFORE trigger sets the column of NEW
+    /// to the value, where `f` is this function. None when the dialect has no
+    /// such function, as SQLite has none.
+    ///
+    /// Only tests use this, until tursopg runs the PL/pgSQL trigger functions
+    /// that assign to NEW.
+    fn trigger_assign_function(&self) -> Option<&'static str>;
+
     /// When CREATE TABLE refuses a foreign key that has a different number
     /// of columns than the column list after `REFERENCES`.
     fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck {

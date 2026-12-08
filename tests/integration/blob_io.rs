@@ -876,6 +876,10 @@ fn blob_boundary_read_write_sweep() {
 struct SecretTableDialect;
 
 impl Dialect for SecretTableDialect {
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        None
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
     }

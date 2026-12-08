@@ -70,6 +70,10 @@ const CONSTRAINT_OID_START: i64 = 1 << 30;
 pub struct PostgresDialect;
 
 impl Dialect for PostgresDialect {
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        None
+    }
+
     fn type_of(
         &self,
         expr: &turso_core::ast::Expr,

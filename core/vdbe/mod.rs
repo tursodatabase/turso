@@ -1099,11 +1099,21 @@ pub(crate) struct CallerRegisters {
 impl CallerRegisters {
     /// The value of parameter `index` of the subprogram.
     fn parameter(&self, index: NonZero<usize>) -> Value {
-        let register = *self
+        self.registers[self.register(index)].get_value().clone()
+    }
+
+    /// Sets parameter `index` of the subprogram to `value`.
+    fn set_parameter(&mut self, index: NonZero<usize>, value: Value) {
+        let register = self.register(index);
+        self.registers.set_value(register, value);
+    }
+
+    /// The caller register that holds parameter `index` of the subprogram.
+    fn register(&self, index: NonZero<usize>) -> usize {
+        *self
             .param_registers
             .get(index.get() - 1)
-            .expect("the caller gives a register for each parameter of a subprogram");
-        self.registers[register].get_value().clone()
+            .expect("the caller gives a register for each parameter of a subprogram")
     }
 }
 

@@ -38,6 +38,7 @@ use crate::{
         schema::emit_schema_cookie,
     },
     util::normalize_ident,
+    util::single_value_of,
     vdbe::{builder::ProgramBuilder, insn::Insn},
     vtab::{VirtualTable, VirtualTableType},
     Connection, Dialect, LimboError, Result, MAIN_DB_ID,
@@ -917,31 +918,6 @@ fn parenthesized(expr: ast::Expr) -> ast::Expr {
     ast::Expr::Parenthesized(vec![Box::new(expr)])
 }
 
-/// The expression of `SELECT <expr>` without FROM or any other clause.
-fn single_value_of(select: &ast::Select) -> Option<&ast::Expr> {
-    if select.with.is_some()
-        || !select.body.compounds.is_empty()
-        || !select.order_by.is_empty()
-        || select.limit.is_some()
-    {
-        return None;
-    }
-    match &select.body.select {
-        ast::OneSelect::Select {
-            distinctness: None,
-            columns,
-            from: None,
-            where_clause: None,
-            group_by: None,
-            window_clause,
-        } if window_clause.is_empty() => match columns.as_slice() {
-            [ast::ResultColumn::Expr(expr, _)] => Some(expr),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// [`single_value_of`], to change the expression.
 fn single_value_of_mut(select: &mut ast::Select) -> Option<&mut ast::Expr> {
     single_value_of(select)?;
@@ -990,6 +966,10 @@ mod tests {
     });
 
     impl Dialect for RowSecurityInSchemasWithState {
+        fn trigger_assign_function(&self) -> Option<&'static str> {
+            None
+        }
+
         fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
             crate::schema::ident::SqliteIdentRules::get()
         }
