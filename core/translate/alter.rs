@@ -546,7 +546,6 @@ pub fn translate_alter_table(
     let namespace = resolver.resolve_existing_table(&qualified_name)?;
     let database_id = namespace.database_id;
     program.begin_write_on_database(database_id, resolver)?;
-    program.begin_write_operation()?;
     let table_name = qualified_name.name.as_str();
     let mangled_table_name = resolver.mangle_name(
         namespace,

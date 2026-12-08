@@ -2493,6 +2493,25 @@ impl ProgramBuilder {
         self.write_databases.set(crate::MAIN_DB_ID)
     }
 
+    /// Registers the main-database transaction of a schema change. A schema
+    /// change that writes only temp or attached databases reads main, as in
+    /// SQLite, when main is read-only: a write transaction there would fail,
+    /// although the statement does not write to main. When main is writable,
+    /// the statement keeps a write transaction on main, so that a later write
+    /// to main in the same transaction does not see a stale snapshot.
+    pub fn begin_schema_write_on_main(
+        &mut self,
+        main_is_readonly: bool,
+    ) -> Result<(), alloc::TryReserveError> {
+        let writes_only_other_databases =
+            !self.write_databases.is_empty() && !self.write_databases.get(crate::MAIN_DB_ID);
+        if main_is_readonly && writes_only_other_databases {
+            self.begin_read_operation()
+        } else {
+            self.begin_write_operation()
+        }
+    }
+
     /// Starts a write on `database_id`. Returns the schema cookie of the database
     /// at prepare time. The `Transaction` instruction of the epilogue compares
     /// this cookie with the cookie in the database file.

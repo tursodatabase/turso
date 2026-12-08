@@ -168,7 +168,6 @@ pub fn translate_analyze(
     // epilogue emits a Transaction instruction (which starts the MVCC
     // exclusive transaction required by OpenWrite on sqlite_schema).
     program.begin_write_on_database(database_id, resolver)?;
-    program.begin_write_operation()?;
 
     // This is emitted early because SQLite does, and thus generated VDBE matches a bit closer.
     let null_reg = program.alloc_register();
