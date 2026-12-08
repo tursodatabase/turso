@@ -580,6 +580,9 @@ pub struct Connection {
     /// The namespace whose objects this connection is dropping one statement
     /// at a time.
     pub(super) namespace_being_dropped: RwLock<Option<NamespaceId>>,
+    /// The tables and views that this connection is dropping one statement
+    /// at a time, each by its namespace and name.
+    pub(super) relations_being_dropped: RwLock<Vec<(NamespaceId, String)>>,
     /// Whether pragma defer_foreign_keys=ON for this connection
     pub(super) defer_fk_pragma: AtomicBool,
     pub(crate) fk_deferred_violations: AtomicIsize,
@@ -1717,6 +1720,33 @@ impl Connection {
 
     pub(crate) fn namespace_being_dropped(&self) -> Option<NamespaceId> {
         *self.namespace_being_dropped.read()
+    }
+
+    /// Names the tables and views that the statements prepared from now on
+    /// drop one at a time, such as the relations of one DROP TABLE statement
+    /// that names several. An object of one of them that depends on a
+    /// dropped object does not stop the drop, because it is dropped too.
+    pub fn set_relations_being_dropped(&self, relations: Vec<(NamespaceId, String)>) {
+        *self.relations_being_dropped.write() = relations;
+        self.bump_prepare_context_generation();
+    }
+
+    /// Whether the relation `name` of `namespace` of the main database is
+    /// dropped with the objects that the statements prepared now drop, as
+    /// [Self::set_namespace_being_dropped] and
+    /// [Self::set_relations_being_dropped] name them.
+    pub(crate) fn relation_is_being_dropped(&self, namespace: NamespaceId, name: &str) -> bool {
+        self.namespace_being_dropped() == Some(namespace)
+            || self.relations_being_dropped.read().iter().any(
+                |(dropped_namespace, dropped_name)| {
+                    *dropped_namespace == namespace
+                        && crate::schema::ident::same(
+                            self.dialect().ident_rules(),
+                            dropped_name,
+                            name,
+                        )
+                },
+            )
     }
 
     /// Turns non-TEMP triggers on or off for statements prepared from now on.
