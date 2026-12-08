@@ -25,9 +25,9 @@ use turso_core::{
     },
     security::policy::RowPolicy,
     security::roles::RoleId,
-    text_array_literal, walk_expr_mut, Connection, Dialect, DialectChecks, Func, IOResult,
-    LimboError, NamespaceId, NamespaceRef, OpenOptions, Register, Result, ScalarFunc, Statement,
-    Value, WalkControl, MAIN_DB_ID,
+    text_array_literal, walk_expr_mut, Connection, Dialect, DialectChecks, DialectTyping, Func,
+    IOResult, LimboError, NamespaceId, NamespaceRef, OpenOptions, Register, Result, ScalarFunc,
+    Statement, Value, WalkControl, MAIN_DB_ID,
 };
 use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
@@ -743,6 +743,28 @@ impl Dialect for PostgresDialect {
 
     fn checks(&self) -> &dyn DialectChecks {
         self
+    }
+
+    fn typing(&self) -> &dyn DialectTyping {
+        self
+    }
+}
+
+impl DialectTyping for PostgresDialect {
+    fn type_expr(
+        &self,
+        _expr: &mut turso_core::ast::Expr,
+        _context: &dyn turso_core::ast::TypingContext,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_strict(&self, _function: turso_core::ast::FunctionId) -> bool {
+        unreachable!("PostgresDialect writes no typed calls yet")
+    }
+
+    fn declared_type(&self, _name: &str) -> Option<turso_core::ast::DialectType> {
+        None
     }
 }
 

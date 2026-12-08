@@ -596,8 +596,76 @@ fn bind_names(
     if let Some(error) = binding.error {
         return Err(error);
     }
+    let context = BoundNames {
+        tables: binding.tables.as_deref(),
+        resolver,
+    };
+    resolver
+        .catalog
+        .dialect
+        .typing()
+        .type_expr(top_level_expr, &context)?;
     read_literal_operands(top_level_expr, binding.tables.as_deref(), resolver)?;
     check_custom_types(top_level_expr, binding.tables.as_deref(), resolver)
+}
+
+/// What the dialect reads from the engine when it types an expression that
+/// [bind_names] bound.
+struct BoundNames<'a, 'r> {
+    tables: Option<&'a TableReferences>,
+    resolver: &'a Resolver<'r>,
+}
+
+impl ast::TypingContext for BoundNames<'_, '_> {
+    /// The type the dialect assigns to this column.
+    fn column_type(&self, table: ast::TableInternalId, column: usize) -> Option<ast::DialectType> {
+        let (_, table) = self.tables?.find_table_by_internal_id(table)?;
+        table_column_dialect_type(table, column, self.resolver)
+    }
+
+    fn has_function(&self, function: ast::FunctionId, arg_count: usize) -> bool {
+        self.resolver
+            .resolve_function_id(function, arg_count)
+            .is_ok_and(|func| !func.is_aggregate())
+    }
+}
+
+/// The type the dialect assigns to column `column` of `table`.
+fn table_column_dialect_type(
+    table: &Table,
+    column: usize,
+    resolver: &Resolver,
+) -> Option<ast::DialectType> {
+    let table = match table {
+        Table::BTree(table) => table,
+        // FIXME(pg-catalog): columns of subqueries, of virtual tables and of
+        // the input of a recursive CTE get no type.
+        Table::FromClauseSubquery(_) | Table::Virtual(_) | Table::RecursiveCteInput(_) => {
+            return None
+        }
+    };
+    // FIXME(pg-ctas-strict): CREATE TABLE AS makes a non-STRICT table, whose
+    // columns can hold values of any type. Remove this check when those
+    // tables are STRICT.
+    if !table.is_strict {
+        return None;
+    }
+    column_dialect_type(table.columns().get(column)?, resolver)
+}
+
+/// The type the dialect assigns to the declared type of `column`.
+fn column_dialect_type(column: &Column, resolver: &Resolver) -> Option<ast::DialectType> {
+    // FIXME(pg-catalog): a column stores only its type name, which drops the
+    // array dimensions and the type modifier. Remove this check when columns
+    // store an oid and a typmod.
+    if !column.ty_params.is_empty() || column.is_array() {
+        return None;
+    }
+    resolver
+        .catalog
+        .dialect
+        .typing()
+        .declared_type(&column.ty_str)
 }
 
 /// The state of one [bind_names] call. The function calls in the expression
@@ -839,6 +907,15 @@ fn bind_window_call(
     if binding.error.is_some() {
         return Ok(());
     }
+    // The window lists a copy of the call, as the query lists an aggregate
+    // (see bind_aggregate_call), so the dialect types the call here.
+    resolver.catalog.dialect.typing().type_expr(
+        expr,
+        &BoundNames {
+            tables: binding.tables.as_deref(),
+            resolver,
+        },
+    )?;
     let mut linked = query.windows.borrow_mut();
     let (windows, named_windows) = &mut *linked;
     if let Err(error) = link_window_function(Some(windows), named_windows, resolver, expr) {
@@ -941,6 +1018,17 @@ fn bind_aggregate_call(
     }
     let reads = reads.into_inner();
     let owner = reads.column_depth.unwrap_or(0);
+    // The query lists the aggregate with a copy of the call, and translation
+    // finds the call by that copy. bind_names types the expression that holds
+    // the call only later, so the dialect types the call here, and the copy
+    // and the call stay the same.
+    resolver.catalog.dialect.typing().type_expr(
+        expr,
+        &BoundNames {
+            tables: binding.tables.as_deref(),
+            resolver,
+        },
+    )?;
     // The aggregate is listed under the function the dialect chooses for it.
     choose_aggregate_function(expr, binding.tables.as_deref(), resolver)?;
     let owner_clause = match add_aggregate_of_query(expr, name, scope, owner, resolver) {

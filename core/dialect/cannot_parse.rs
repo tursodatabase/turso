@@ -5,7 +5,7 @@
 //! accident fails with the SQL it was asked to parse.
 
 use crate::ast;
-use crate::dialect::{CastSource, Dialect, DialectChecks, TypeRef};
+use crate::dialect::{CastSource, Dialect, DialectChecks, DialectTyping, TypeRef};
 use crate::schema::{ForeignKeyTargetProblem, TypeDef};
 use crate::sync::Arc;
 use crate::{LimboError, Result};
@@ -68,6 +68,29 @@ impl Dialect for DialectThatCannotParse {
 
     fn checks(&self) -> &dyn DialectChecks {
         self
+    }
+
+    fn typing(&self) -> &dyn DialectTyping {
+        self
+    }
+}
+
+/// This dialect parses no statement, so it types no expression.
+impl DialectTyping for DialectThatCannotParse {
+    fn type_expr(
+        &self,
+        _expr: &mut crate::ast::Expr,
+        _context: &dyn crate::ast::TypingContext,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_strict(&self, _function: crate::ast::FunctionId) -> bool {
+        unreachable!("DialectThatCannotParse writes no typed calls")
+    }
+
+    fn declared_type(&self, _name: &str) -> Option<crate::ast::DialectType> {
+        None
     }
 }
 

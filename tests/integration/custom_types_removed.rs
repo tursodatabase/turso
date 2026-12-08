@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use tempfile::TempDir;
-use turso_core::dialect::{Dialect, DialectChecks};
+use turso_core::dialect::{Dialect, DialectChecks, DialectTyping};
 use turso_core::{
     ConnectOpts, Database, DatabaseOpts, MemoryIO, OpenFlags, PlatformIO, SessionRole, IO,
 };
@@ -67,6 +67,10 @@ impl Dialect for CustomTypesDialect {
     }
 
     fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
+    fn typing(&self) -> &dyn DialectTyping {
         &SqliteDialect
     }
 

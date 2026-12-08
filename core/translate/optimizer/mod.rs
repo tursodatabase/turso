@@ -12,7 +12,7 @@ use super::{
 use crate::alloc::{TursoIteratorExt, TursoVecExt};
 use crate::ast::{self, Expr, SortOrder, SubqueryType, TableInternalId, TriggerEvent};
 use crate::ast::{RefAct, ResolveType};
-use crate::dialect::ClauseKind;
+use crate::dialect::{ClauseKind, DialectTyping};
 use crate::schema::ident::Ident;
 use crate::schema::GeneratedType;
 use crate::translate::plan::{BitSet, ColumnMask, MultiIndexBranchAccess};
@@ -2564,9 +2564,11 @@ fn where_term_rejects_null_row(
     expr: &ast::Expr,
     table_id: ast::TableInternalId,
     table_references: Option<&TableReferences>,
+    typing: &dyn DialectTyping,
 ) -> bool {
     use ast::Operator::*;
-    let rejects = |expr: &ast::Expr| where_term_rejects_null_row(expr, table_id, table_references);
+    let rejects =
+        |expr: &ast::Expr| where_term_rejects_null_row(expr, table_id, table_references, typing);
     let is_direct_virtual_column = |expr: &ast::Expr| {
         let ast::Expr::Column { table, .. } = expr else {
             return false;
@@ -2588,14 +2590,13 @@ fn where_term_rejects_null_row(
         | ast::Expr::FunctionCallStar { .. }
         | ast::Expr::Like { .. } => false,
 
-        // FIXME(pg-catalog): assumed to prove nothing. A strict function
-        // (pg_proc.proisstrict), such as int4pl, returns NULL for a NULL input,
-        // so one rejecting argument would be enough.
+        // A strict function returns NULL for a NULL argument, so one argument
+        // that rejects is enough.
         ast::Expr::TypedCall {
-            function: _function,
-            args: _args,
+            function,
+            args,
             result: _result,
-        } => false,
+        } => typing.is_strict(*function) && args.iter().any(|arg| rejects(arg)),
 
         // Both arms must reject on their own: `x OR y` can be TRUE through
         // the other arm, and under a NOT so can `x AND y`. (Top-level WHERE
@@ -2857,7 +2858,12 @@ fn find_table_access_plan(
                         !term.origin.is_outer_join()
                     };
                     term_can_reduce_join
-                        && where_term_rejects_null_row(&term.expr, table_id, Some(table_references))
+                        && where_term_rejects_null_row(
+                            &term.expr,
+                            table_id,
+                            Some(table_references),
+                            resolver.catalog.dialect.typing(),
+                        )
                 });
         if right_side_must_exist {
             let join_info = table_references.joined_tables_mut()[table_index]
@@ -2882,7 +2888,12 @@ fn find_table_access_plan(
         // the left of a RIGHT JOIN does not require that left row to exist.
         let left_side_must_exist = where_clause.iter().any(|term| {
             term.origin.join_origin().is_none()
-                && where_term_rejects_null_row(&term.expr, table_id, Some(table_references))
+                && where_term_rejects_null_row(
+                    &term.expr,
+                    table_id,
+                    Some(table_references),
+                    resolver.catalog.dialect.typing(),
+                )
         });
         if !left_side_must_exist {
             continue;
@@ -4429,9 +4440,8 @@ impl Optimizable for ast::Expr {
                 same_for_whole_statement && args.iter().all(|arg| arg.is_constant(resolver))
             }
             Expr::FunctionCallStar { .. } => false,
-            // FIXME(pg-catalog): volatility comes from the flags registered
-            // with the name. PostgreSQL keeps it in pg_proc.provolatile; read
-            // it by id.
+            // The dialect registers each function of a typed call as
+            // deterministic when it is (pg_proc.provolatile in PostgreSQL).
             Expr::TypedCall { function, args, .. } => {
                 resolver
                     .resolve_function_id(*function, args.len())
@@ -5217,6 +5227,7 @@ fn build_seek_def(
 mod tests {
     use super::{where_term_rejects_null_row, Optimizable};
     use crate::ast::{self, Expr, FunctionTail, Name, TableInternalId};
+    use crate::dialect::cannot_parse::DialectThatCannotParse;
     use crate::translate::emitter::{DoubleQuotedDml, Resolver};
     use crate::{schema::Schema, DatabaseCatalog, RwLock, SymbolTable};
     use rustc_hash::FxHashMap as HashMap;
@@ -5352,7 +5363,12 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("127".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(&expr, table, None));
+        assert!(!where_term_rejects_null_row(
+            &expr,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5378,7 +5394,12 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("1".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(&expr, target_table, None));
+        assert!(!where_term_rejects_null_row(
+            &expr,
+            target_table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5407,7 +5428,12 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("2".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(&expr, table, None));
+        assert!(!where_term_rejects_null_row(
+            &expr,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5424,7 +5450,12 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Null)),
         );
 
-        assert!(!where_term_rejects_null_row(&expr, table, None));
+        assert!(!where_term_rejects_null_row(
+            &expr,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5447,8 +5478,18 @@ mod tests {
             rhs: vec![Box::new(Expr::Literal(ast::Literal::Numeric("1".into())))],
         };
 
-        assert!(!where_term_rejects_null_row(&not_in_empty, table, None));
-        assert!(where_term_rejects_null_row(&in_value, table, None));
+        assert!(!where_term_rejects_null_row(
+            &not_in_empty,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
+        assert!(where_term_rejects_null_row(
+            &in_value,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5470,7 +5511,12 @@ mod tests {
             }),
         );
 
-        assert!(!where_term_rejects_null_row(&expr, table, None));
+        assert!(!where_term_rejects_null_row(
+            &expr,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5487,7 +5533,12 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("5".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(&expr, table, None));
+        assert!(!where_term_rejects_null_row(
+            &expr,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5504,7 +5555,12 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("5".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(&expr, table, None));
+        assert!(!where_term_rejects_null_row(
+            &expr,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5534,7 +5590,12 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("0".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(&expr, table, None));
+        assert!(!where_term_rejects_null_row(
+            &expr,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5571,7 +5632,12 @@ mod tests {
         // Any CASE can turn NULL inputs into a non-NULL result (here the ELSE
         // arm yields 0 for a NULL t.col), so no CASE term proves anything
         // about null-extended rows. Same rule as SQLite's impliesNotNullRow.
-        assert!(!where_term_rejects_null_row(&expr, table, None));
+        assert!(!where_term_rejects_null_row(
+            &expr,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5591,7 +5657,12 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("1".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(&expr, table, None));
+        assert!(!where_term_rejects_null_row(
+            &expr,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5621,7 +5692,8 @@ mod tests {
         assert!(where_term_rejects_null_row(
             &both_arms_on_table,
             table,
-            None
+            None,
+            &DialectThatCannotParse
         ));
 
         // t.a = 5 OR u.x = 5: the u arm can make the OR true on t's
@@ -5634,7 +5706,8 @@ mod tests {
         assert!(!where_term_rejects_null_row(
             &one_arm_on_other_table,
             table,
-            None
+            None,
+            &DialectThatCannotParse
         ));
     }
 
@@ -5665,7 +5738,12 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("0".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(&expr, table, None));
+        assert!(!where_term_rejects_null_row(
+            &expr,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5681,7 +5759,10 @@ mod tests {
         // input. This includes fts_match.
         for name in ["abs", "fts_match"] {
             let expr = fn_call(name, vec![col.clone()]);
-            assert!(!where_term_rejects_null_row(&expr, table, None), "{name}");
+            assert!(
+                !where_term_rejects_null_row(&expr, table, None, &DialectThatCannotParse),
+                "{name}"
+            );
         }
     }
 }

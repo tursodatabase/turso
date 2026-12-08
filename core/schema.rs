@@ -10088,6 +10088,10 @@ mod tests {
         fn checks(&self) -> &dyn crate::dialect::DialectChecks {
             &DialectThatCannotParse
         }
+
+        fn typing(&self) -> &dyn crate::dialect::DialectTyping {
+            &DialectThatCannotParse
+        }
     }
 
     #[test]

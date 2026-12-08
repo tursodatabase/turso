@@ -9,7 +9,7 @@ use turso_core::ast::{Cmd, ColumnDefinition, CreateTableBody, QualifiedName, Stm
 use turso_core::dialect::Dialect;
 use turso_core::schema::{BTreeTable, SchemaBuilder};
 use turso_core::types::{Conversion, Order, Type};
-use turso_core::{Connection, DialectChecks, Func, Result, Value};
+use turso_core::{Connection, DialectChecks, DialectTyping, Func, Result, Value};
 use turso_sqlite::SqliteDialect;
 
 /// The SQLite dialect, with the trigger command
@@ -91,6 +91,10 @@ impl Dialect for AssignDialect {
     }
 
     fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
+    fn typing(&self) -> &dyn DialectTyping {
         &SqliteDialect
     }
 

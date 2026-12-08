@@ -57,6 +57,55 @@ struct TestDialect {
     statement_parse_calls: AtomicUsize,
 }
 
+impl TestDialect {
+    /// The type of a column declared INT.
+    const TYPED: turso_core::ast::DialectType = turso_core::ast::DialectType {
+        id: turso_core::ast::TypeId(1),
+        modifier: turso_core::ast::TypeMod::NONE,
+    };
+    /// The id of extension function test_max.
+    const MAX: turso_core::ast::FunctionId = turso_core::ast::FunctionId(7);
+    /// An id that no function is registered under.
+    const UNREGISTERED: turso_core::ast::FunctionId = turso_core::ast::FunctionId(8);
+}
+
+/// test_max(a, b): the larger of two integers.
+#[derive(Debug)]
+struct TestMax;
+
+impl turso_core::native_ext::ScalarFunction for TestMax {
+    type Call = TestMax;
+
+    fn create_call(&self) -> Result<Self::Call> {
+        Ok(TestMax)
+    }
+}
+
+impl turso_core::native_ext::ScalarCall for TestMax {
+    type Output = Value;
+
+    fn step(
+        &mut self,
+        _context: &turso_core::dialect::ScalarFuncContext<'_>,
+        args: &[Register],
+    ) -> IOResultOr<Value> {
+        // test_max is strict, as TestDialect::is_strict says.
+        if args
+            .iter()
+            .any(|arg| matches!(arg.get_value(), Value::Null))
+        {
+            return Ok(IOResult::Done(Value::Null));
+        }
+        let integer = |register: &Register| match register.get_value() {
+            Value::Numeric(Numeric::Integer(value)) => *value,
+            value => panic!("test_max reads integers, not {value:?}"),
+        };
+        Ok(IOResult::Done(Value::from_i64(
+            integer(&args[0]).max(integer(&args[1])),
+        )))
+    }
+}
+
 impl Dialect for TestDialect {
     fn fires_triggers_in_name_order(&self) -> bool {
         false
@@ -83,7 +132,14 @@ impl Dialect for TestDialect {
         expr: &turso_core::ast::Expr,
         typer: &turso_core::dialect::ExprTyper,
     ) -> turso_core::dialect::ExprType {
-        turso_sqlite::sqlite_type_of(expr, typer)
+        use turso_core::ast::Expr;
+        match expr {
+            // This dialect's typed nodes are all integers.
+            Expr::TypedConst { .. } | Expr::TypedCall { .. } => {
+                turso_core::dialect::ExprType::Builtin(turso_core::dialect::BuiltinType::Integer)
+            }
+            _ => turso_sqlite::sqlite_type_of(expr, typer),
+        }
     }
 
     fn name(&self) -> &'static str {
@@ -117,6 +173,10 @@ impl Dialect for TestDialect {
 
     fn checks(&self) -> &dyn DialectChecks {
         &SqliteDialect
+    }
+
+    fn typing(&self) -> &dyn DialectTyping {
+        self
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -202,11 +262,74 @@ impl Dialect for TestDialect {
     }
 
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
-        options.native_module(
-            "test_catalog",
-            VTabKind::TableValuedFunction,
-            TestCatalogTable,
+        let test_max = turso_core::function::ExternalFunc::new_native_scalar(
+            "test_max".to_string(),
+            turso_core::native_ext::FunctionArity::Exact(2),
+            true,
+            TestMax,
         )
+        .unwrap();
+        options
+            .native_module(
+                "test_catalog",
+                VTabKind::TableValuedFunction,
+                TestCatalogTable,
+            )
+            .extension_function_by_id(TestDialect::MAX, test_max)
+    }
+}
+
+impl DialectTyping for TestDialect {
+    /// Types each `column + literal` on an INT column, in any part of `expr`,
+    /// as a call of [TestDialect::MAX], and each `column - literal` as a call
+    /// of [TestDialect::UNREGISTERED]. Leaves everything else to SQLite.
+    fn type_expr(
+        &self,
+        expr: &mut turso_core::ast::Expr,
+        context: &dyn turso_core::ast::TypingContext,
+    ) -> turso_core::Result<()> {
+        use turso_core::ast::{Expr, Operator};
+        turso_core::walk_expr_mut(expr, &mut |expr| {
+            let Expr::Binary(left, op, right) = expr else {
+                return Ok(turso_core::WalkControl::Continue);
+            };
+            let function = match op {
+                Operator::Add => TestDialect::MAX,
+                Operator::Subtract => TestDialect::UNREGISTERED,
+                _ => return Ok(turso_core::WalkControl::Continue),
+            };
+            let (Expr::Column { table, column, .. }, Expr::Literal(value)) = (&**left, &**right)
+            else {
+                return Ok(turso_core::WalkControl::Continue);
+            };
+            let ty = TestDialect::TYPED;
+            if context.column_type(*table, *column) != Some(ty)
+                || !context.has_function(function, 2)
+            {
+                return Ok(turso_core::WalkControl::Continue);
+            }
+            let constant = Expr::TypedConst {
+                value: value.clone(),
+                ty,
+            };
+            *expr = Expr::TypedCall {
+                function,
+                args: vec![left.clone(), Box::new(constant)],
+                result: ty.id,
+            };
+            Ok(turso_core::WalkControl::SkipChildren)
+        })?;
+        Ok(())
+    }
+
+    fn is_strict(&self, function: turso_core::ast::FunctionId) -> bool {
+        assert_eq!(function, TestDialect::MAX);
+        true
+    }
+
+    fn declared_type(&self, name: &str) -> Option<turso_core::ast::DialectType> {
+        name.eq_ignore_ascii_case("INT")
+            .then_some(TestDialect::TYPED)
     }
 }
 
@@ -277,6 +400,10 @@ impl Dialect for StrictTestDialect {
     }
 
     fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
+    fn typing(&self) -> &dyn DialectTyping {
         &SqliteDialect
     }
 
@@ -702,6 +829,10 @@ impl Dialect for NoFunctionsDialect {
         &SqliteDialect
     }
 
+    fn typing(&self) -> &dyn DialectTyping {
+        &SqliteDialect
+    }
+
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         SqliteDialect.parse_internal(sql)
     }
@@ -800,6 +931,10 @@ impl Dialect for ShoutingUpperDialect {
     }
 
     fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
+    fn typing(&self) -> &dyn DialectTyping {
         &SqliteDialect
     }
 
@@ -947,6 +1082,10 @@ impl Dialect for NoMinusForTextDialect {
     }
 
     fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
+    fn typing(&self) -> &dyn DialectTyping {
         &SqliteDialect
     }
 
@@ -1344,6 +1483,115 @@ fn dialect_gives_the_value_of_its_keyword() {
     // The keyword is not a function of the dialect.
     let err = conn.prepare("SELECT test_answer()").unwrap_err();
     assert!(err.to_string().contains("no such function"));
+    conn.close().unwrap();
+}
+
+#[test]
+fn dialect_types_a_bound_expression_and_its_typed_call_runs() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = open_db(&io, "dialect-typing.db", Arc::new(TestDialect::default())).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t (typed INT, plain INTEGER) STRICT")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (7, 7)").unwrap();
+
+    // `typed + 1` becomes a call of test_max. `plain` has no dialect type, so
+    // `plain + 1` uses SQLite's +. No function is registered under the id for
+    // `-`, so `typed - 1` stays untyped and uses SQLite's -.
+    let rows = conn
+        .prepare("SELECT typed + 1, typed + 100, plain + 1, typed - 1 FROM t")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            Value::from_i64(7),
+            Value::from_i64(100),
+            Value::from_i64(8),
+            Value::from_i64(6),
+        ]]
+    );
+    // test_max is registered only by id, so a call by name does not find it.
+    assert!(conn.prepare("SELECT test_max(1, 2)").is_err());
+    conn.close().unwrap();
+}
+
+/// The query lists an aggregate, and a window its window function, with a
+/// copy of the call. The dialect types the call before the copy is taken, so
+/// translation finds the call.
+#[test]
+fn typed_argument_of_an_aggregate_or_window_function_call_runs() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = open_db(
+        &io,
+        "dialect-typed-aggregate.db",
+        Arc::new(TestDialect::default()),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t (typed INT) STRICT").unwrap();
+    conn.execute("INSERT INTO t VALUES (7), (200)").unwrap();
+    // test_max(typed, 100) is 100 and 200.
+    for (sql, expected) in [
+        ("SELECT sum(typed + 100) FROM t", vec![vec![300]]),
+        (
+            "SELECT sum(typed + 100) FILTER (WHERE typed + 100 > 100) FROM t",
+            vec![vec![200]],
+        ),
+        (
+            "SELECT sum(typed + 100) OVER () FROM t",
+            vec![vec![300], vec![300]],
+        ),
+    ] {
+        let rows = conn.prepare(sql).unwrap().run_collect_rows().unwrap();
+        let expected: Vec<Vec<Value>> = expected
+            .into_iter()
+            .map(|row| row.into_iter().map(Value::from_i64).collect())
+            .collect();
+        assert_eq!(rows, expected, "{sql}");
+    }
+    conn.close().unwrap();
+}
+
+/// A typed call of a strict function is NULL for the NULL row of an outer
+/// join, so a WHERE term on it makes the join an inner join.
+#[test]
+fn typed_call_of_a_strict_function_rejects_the_null_row_of_an_outer_join() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = open_db(
+        &io,
+        "dialect-strict-typed-call.db",
+        Arc::new(TestDialect::default()),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE lhs (id INT) STRICT").unwrap();
+    conn.execute("CREATE TABLE rhs (id INT, typed INT) STRICT")
+        .unwrap();
+    conn.execute("INSERT INTO lhs VALUES (1), (2)").unwrap();
+    conn.execute("INSERT INTO rhs VALUES (1, 5)").unwrap();
+    // The join emits NullRow only for the NULL row of an outer join.
+    let has_null_row = |sql: &str| {
+        conn.prepare(sql)
+            .unwrap()
+            .get_program()
+            .insns
+            .iter()
+            .any(|insn| format!("{insn:?}").starts_with("NullRow"))
+    };
+    let join = "SELECT lhs.id FROM lhs LEFT JOIN rhs ON rhs.id = lhs.id";
+    assert!(has_null_row(&format!("{join} WHERE lhs.id > 0")));
+    let typed = format!("{join} WHERE rhs.typed + 1");
+    assert!(!has_null_row(&typed));
+    let rows = conn.prepare(&typed).unwrap().run_collect_rows().unwrap();
+    assert_eq!(rows, vec![vec![Value::from_i64(1)]]);
     conn.close().unwrap();
 }
 
@@ -1809,6 +2057,10 @@ impl Dialect for NamespacesAndOwnBuilderDialect {
         &SqliteDialect
     }
 
+    fn typing(&self) -> &dyn DialectTyping {
+        &SqliteDialect
+    }
+
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         SqliteDialect.parse_internal(sql)
     }
@@ -2023,6 +2275,10 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
     }
 
     fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
+    fn typing(&self) -> &dyn DialectTyping {
         &SqliteDialect
     }
 
@@ -2365,6 +2621,10 @@ impl Dialect for DialectThatKeepsNan {
         &SqliteDialect
     }
 
+    fn typing(&self) -> &dyn DialectTyping {
+        &SqliteDialect
+    }
+
     fn nan_is_a_value(&self) -> bool {
         true
     }
@@ -2581,6 +2841,10 @@ impl Dialect for LabelledDialect {
     }
 
     fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
+    fn typing(&self) -> &dyn DialectTyping {
         &SqliteDialect
     }
 

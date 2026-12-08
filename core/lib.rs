@@ -153,10 +153,10 @@ pub use dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
     CatalogCmd, CmdContext, CmdOrigin, CreateIndex, CreateMaterializedView, CreateSchema,
     CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable,
-    Dependent, DependentObject, Dialect, DialectChecks, DropColumn, DropIndex, DropSchema,
-    DropSequence, DropTable, DropTrigger, DropType, DropView, EnumLabelChange, NewOwner,
-    OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView,
-    SqliteCatalog, StatementTimes, TableText, TempTriggerOfRenamedTable,
+    Dependent, DependentObject, Dialect, DialectChecks, DialectTyping, DropColumn, DropIndex,
+    DropSchema, DropSequence, DropTable, DropTrigger, DropType, DropView, EnumLabelChange,
+    NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger,
+    RewrittenView, SqliteCatalog, StatementTimes, TableText, TempTriggerOfRenamedTable,
 };
 pub use error::{
     io_error, AggregateClause, CompletionError, ConstraintKind, ConstraintViolation, DialectError,

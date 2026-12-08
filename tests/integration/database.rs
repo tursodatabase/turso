@@ -1093,6 +1093,10 @@ fn test_errors_on_zero_divisor_dialect() {
         fn checks(&self) -> &dyn turso_core::DialectChecks {
             &SqliteDialect
         }
+
+        fn typing(&self) -> &dyn turso_core::DialectTyping {
+            &SqliteDialect
+        }
         fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
             SqliteDialect.parse(sql)
         }

@@ -1,4 +1,5 @@
-# Bans a default implementation of a method of the DialectChecks trait.
+# Bans a default implementation of a method of the DialectChecks and
+# DialectTyping traits.
 # A default would accept or refuse a statement for each dialect that does
 # not implement the method, without a decision. Without a default, a dialect
 # that leaves the method out does not compile.
@@ -19,4 +20,4 @@ rule:
       kind: trait_item
       has:
         field: name
-        regex: ^DialectChecks$
+        regex: ^(DialectChecks|DialectTyping)$
