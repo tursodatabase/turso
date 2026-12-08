@@ -9,7 +9,7 @@ mod typing;
 use std::{ops::Range, sync::Arc};
 use turso_core::dialect::{CastSource, TypeRef};
 use turso_core::schema::{ForeignKeyTargetProblem, TypeDef};
-use turso_core::{ast, Dialect, DialectChecks, Result};
+use turso_core::{ast, Dialect, DialectChecks, LimboError, Result};
 use turso_parser::{lexer::Lexer, parser::Parser, token::TokenType};
 
 pub use turso_core::dialect::{SQLITE_VERSION, SQLITE_VERSION_NUMBER};
@@ -88,7 +88,8 @@ impl Dialect for SqliteDialect {
     }
 }
 
-/// SQLite accepts each of these statements.
+/// SQLite accepts each of these statements, except a DROP COLUMN of the only
+/// column of a table.
 impl DialectChecks for SqliteDialect {
     fn validate_attach(&self) -> Result<()> {
         Ok(())
@@ -150,5 +151,11 @@ impl DialectChecks for SqliteDialect {
 
     fn check_index_key_type(&self, _column_type: &TypeRef, _base_type: &TypeRef) -> Result<()> {
         Ok(())
+    }
+
+    fn check_drop_only_column(&self, column_name: &str) -> Result<()> {
+        Err(LimboError::ParseError(format!(
+            "cannot drop column \"{column_name}\": no other columns exist"
+        )))
     }
 }

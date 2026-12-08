@@ -953,6 +953,14 @@ impl DialectChecks for PostgresDialect {
             None,
         ))
     }
+
+    fn check_drop_only_column(&self, _column_name: &str) -> Result<()> {
+        Err(sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "ALTER TABLE DROP COLUMN of the only column of a table is not yet supported",
+            None,
+        ))
+    }
 }
 
 pub fn encode_pg_schema_sql(sql: &str) -> String {

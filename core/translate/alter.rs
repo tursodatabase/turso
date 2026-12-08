@@ -645,9 +645,12 @@ pub fn translate_alter_table(
             turso_assert_ne!(btree.columns().len(), 0);
 
             if btree.columns().len() == 1 {
-                return Err(LimboError::ParseError(format!(
-                    "cannot drop column \"{column_name}\": no other columns exist"
-                )));
+                resolver
+                    .catalog
+                    .dialect
+                    .checks()
+                    .check_drop_only_column(column_name)?;
+                turso_assert!(false, "every dialect refuses to drop the only column");
             }
 
             let (dropped_index, column) = btree.get_column(column_name).ok_or_else(|| {

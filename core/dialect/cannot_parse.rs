@@ -132,6 +132,12 @@ impl DialectChecks for DialectThatCannotParse {
     fn check_index_key_type(&self, _column_type: &TypeRef, _base_type: &TypeRef) -> Result<()> {
         Ok(())
     }
+
+    fn check_drop_only_column(&self, column_name: &str) -> Result<()> {
+        Err(LimboError::ParseError(format!(
+            "cannot drop column \"{column_name}\": no other columns exist"
+        )))
+    }
 }
 
 fn asked_to_parse(sql: &str) -> LimboError {

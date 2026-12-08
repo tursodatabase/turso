@@ -110,4 +110,11 @@ pub trait DialectChecks {
     ///
     /// SQLite indexes values of any type.
     fn check_index_key_type(&self, column_type: &TypeRef, base_type: &TypeRef) -> Result<()>;
+
+    /// Fails when ALTER TABLE DROP COLUMN drops `column_name`, the only
+    /// column of its table. The engine has no tables without columns, so
+    /// each dialect refuses it, with its own error.
+    ///
+    /// PostgreSQL drops the column and keeps the rows.
+    fn check_drop_only_column(&self, column_name: &str) -> Result<()>;
 }
