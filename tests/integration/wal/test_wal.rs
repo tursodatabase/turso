@@ -492,3 +492,122 @@ fn test_wal_with_bad_header_checksum_is_ignored() -> anyhow::Result<()> {
     assert_eq!(count, 51);
     Ok(())
 }
+
+/// Number of frames in the WAL file of `tmp_db`.
+fn wal_frame_count(tmp_db: &TempDatabase, page_size: u64) -> u64 {
+    let wal_path = format!("{}-wal", tmp_db.path.display());
+    let wal_len = std::fs::metadata(wal_path).unwrap().len();
+    wal_len.saturating_sub(32) / (page_size + 24)
+}
+
+/// Copies the database file and the WAL of `tmp_db` into a new directory and
+/// opens the copy with SQLite, which recovers the WAL from disk: it accepts a
+/// transaction only if the checksum chain of its frames is valid.
+fn open_copy_with_sqlite(tmp_db: &TempDatabase) -> (tempfile::TempDir, rusqlite::Connection) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_path = dir.path().join("copy.db");
+    std::fs::copy(&tmp_db.path, &db_path).unwrap();
+    std::fs::copy(
+        format!("{}-wal", tmp_db.path.display()),
+        dir.path().join("copy.db-wal"),
+    )
+    .unwrap();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    (dir, conn)
+}
+
+const SPILL_TEST_PAGE_SIZE: u64 = 512;
+
+/// Fills `t` with rows whose index keys are in a different order than their
+/// rowids, so that a change in rowid order changes index pages at random. The
+/// pages are small and the cache has its minimum size, so that a large write
+/// transaction spills the same pages many times. Automatic checkpoints are off,
+/// so that the committed pages stay in the WAL for the recovery checks.
+fn create_table_for_repeated_spills(conn: &Arc<Connection>, rows: u64) -> Result<()> {
+    conn.execute(format!("PRAGMA page_size={SPILL_TEST_PAGE_SIZE}"))?;
+    conn.execute("PRAGMA cache_size=200")?;
+    conn.execute("PRAGMA wal_autocheckpoint=0")?;
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?;
+    conn.execute("CREATE INDEX t_v ON t(v)")?;
+    conn.execute(format!(
+        "INSERT INTO t SELECT value, printf('%08d', (value * 7919) % {rows})
+         FROM generate_series(1, {rows})"
+    ))?;
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    Ok(())
+}
+
+/// A write transaction that spills the same pages many times must reuse the
+/// frame of each page, as SQLite does, instead of appending a new frame on
+/// each spill. Before the commit, the overwritten frames must not damage the
+/// committed data. After the commit, WAL recovery must accept the transaction.
+#[test]
+fn test_repeated_spills_of_a_page_overwrite_its_frame() -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::new_empty();
+    let conn = tmp_db.connect_limbo();
+    create_table_for_repeated_spills(&conn, 10_000)?;
+    let page_count = execute_and_get_ints(&conn, "PRAGMA page_count")?[0] as u64;
+
+    conn.execute("BEGIN")?;
+    conn.execute("DELETE FROM t WHERE id % 2 = 0")?;
+    {
+        let (_dir, sqlite) = open_copy_with_sqlite(&tmp_db);
+        let quick_check: String = sqlite.query_row("PRAGMA quick_check", (), |r| r.get(0))?;
+        assert_eq!(quick_check, "ok");
+        let count: i64 = sqlite.query_row("SELECT count(*) FROM t", (), |r| r.get(0))?;
+        assert_eq!(count, 10_000, "uncommitted frames must not be visible");
+    }
+    conn.execute("COMMIT")?;
+
+    // The spills write each page once, and the commit writes the dirty pages
+    // again. Without the overwrite, each spill of a page appends a frame.
+    let frames = wal_frame_count(&tmp_db, SPILL_TEST_PAGE_SIZE);
+    assert!(
+        frames <= 2 * page_count,
+        "WAL has {frames} frames for a database of {page_count} pages"
+    );
+
+    let (_dir, sqlite) = open_copy_with_sqlite(&tmp_db);
+    let quick_check: String = sqlite.query_row("PRAGMA quick_check", (), |r| r.get(0))?;
+    assert_eq!(quick_check, "ok");
+    let count: i64 = sqlite.query_row("SELECT count(*) FROM t", (), |r| r.get(0))?;
+    assert_eq!(
+        count, 5_000,
+        "WAL recovery must accept the committed frames"
+    );
+    assert_eq!(
+        execute_and_get_ints(&conn, "SELECT count(*) FROM t")?,
+        vec![5_000]
+    );
+    Ok(())
+}
+
+/// `ROLLBACK TO` must restore pages whose frames a spill after the savepoint
+/// overwrote, because the frames were written before the savepoint.
+#[test]
+fn test_savepoint_rollback_restores_pages_with_overwritten_frames() -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::new_empty();
+    let conn = tmp_db.connect_limbo();
+    create_table_for_repeated_spills(&conn, 10_000)?;
+
+    conn.execute("BEGIN")?;
+    conn.execute("UPDATE t SET v = 'a' || v")?;
+    conn.execute("SAVEPOINT sp")?;
+    conn.execute("UPDATE t SET v = 'b' || v")?;
+    conn.execute("ROLLBACK TO sp")?;
+    conn.execute("RELEASE sp")?;
+    conn.execute("COMMIT")?;
+
+    let check = "SELECT count(*) FROM t WHERE v LIKE 'a%'";
+    assert_eq!(execute_and_get_ints(&conn, check)?, vec![10_000]);
+    assert_eq!(
+        execute_and_get_strings(&conn, "PRAGMA integrity_check")?,
+        vec!["ok"]
+    );
+    let (_dir, sqlite) = open_copy_with_sqlite(&tmp_db);
+    let quick_check: String = sqlite.query_row("PRAGMA quick_check", (), |r| r.get(0))?;
+    assert_eq!(quick_check, "ok");
+    let count: i64 = sqlite.query_row(check, (), |r| r.get(0))?;
+    assert_eq!(count, 10_000);
+    Ok(())
+}

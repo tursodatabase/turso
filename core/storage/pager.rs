@@ -1306,6 +1306,11 @@ enum CommitState {
     ScanAndIssueReads { db_size: u32 },
     /// Wait for all batched reads of evicted pages to complete.
     WaitBatchedReads { db_size: u32 },
+    /// Recompute the checksums that spills made stale when they wrote over
+    /// frames of this transaction, because the commit frames continue the
+    /// chain. This runs after the last step that can insert a page into the
+    /// cache, since an insert can spill and make checksums stale again.
+    RewriteStaleChecksums { db_size: u32 },
     /// Collect pages (now all available) and prepare WAL frames.
     PrepareFrames { db_size: u32 },
     /// All frames prepared, writes are in flight
@@ -4740,7 +4745,7 @@ impl Pager {
                         commit_info.state = CommitState::WaitBatchedReads { db_size };
                         continue;
                     }
-                    commit_info.state = CommitState::PrepareFrames { db_size };
+                    commit_info.state = CommitState::RewriteStaleChecksums { db_size };
                 }
                 CommitState::WaitBatchedReads { db_size } => {
                     let reads = self.commit_completion();
@@ -4756,7 +4761,11 @@ impl Pager {
                     }
                     // All reads complete and successful, proceed to frame preparation
                     commit_info.completion_group = None;
-                    commit_info.state = CommitState::PrepareFrames { db_size };
+                    commit_info.state = CommitState::RewriteStaleChecksums { db_size };
+                }
+                CommitState::RewriteStaleChecksums { db_size } => {
+                    return_if_io!(wal.rewrite_stale_checksums());
+                    self.commit_info.write().state = CommitState::PrepareFrames { db_size };
                 }
                 CommitState::PrepareFrames { db_size } => {
                     let page_sz = self.get_page_size_unchecked();
