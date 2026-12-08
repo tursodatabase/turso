@@ -1255,9 +1255,10 @@ pub enum ForeignKeyOrder {
     OldestFirst,
 }
 /// What ALTER TABLE DROP COLUMN does with a constraint that uses the dropped
-/// column: a `FOREIGN KEY (...)` table constraint that names the column. A
-/// `REFERENCES` clause in the definition of the column always goes away with
-/// the column.
+/// column: a `FOREIGN KEY (...)` table constraint that names the column, or a
+/// CHECK constraint, table-level or of another column, that reads it. A
+/// `REFERENCES` clause or a CHECK constraint in the definition of the column
+/// always goes away with the column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropColumnInConstraint {
     /// The statement fails, as in SQLite.

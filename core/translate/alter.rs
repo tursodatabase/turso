@@ -733,7 +733,8 @@ pub fn translate_alter_table(
             // A REFERENCES clause of the dropped column goes away with the
             // column. A FOREIGN KEY table constraint on it refuses the drop or
             // goes away too, as the dialect says.
-            match resolver.catalog.dialect.drop_column_in_constraint() {
+            let drop_column_in_constraint = resolver.catalog.dialect.drop_column_in_constraint();
+            match drop_column_in_constraint {
                 DropColumnInConstraint::Refuse => {
                     if let Some(child) = btree
                         .foreign_keys
@@ -773,10 +774,11 @@ pub fn translate_alter_table(
                 }
             }
 
-            // Handle CHECK constraints as SQLite does:
-            // - CHECK constraints on the dropped column are removed with the column.
-            // - Any other CHECK constraint, table-level or on another column, that
-            //   references the dropped column causes an error.
+            // CHECK constraints:
+            // - A CHECK constraint of the dropped column goes away with the column.
+            // - Any other CHECK constraint, table-level or of another column, that
+            //   uses the dropped column refuses the drop or goes away too, as the
+            //   dialect says.
             // If the dropped column is named rowid, oid or _rowid_ and the table has a
             // rowid, the name refers to the rowid after the drop. Then a CHECK constraint
             // that uses the name stays valid, and SQLite allows the drop.
@@ -795,18 +797,24 @@ pub fn translate_alter_table(
                     // Constraint on the dropped column: removed below
                     continue;
                 }
-                if !name_means_rowid_after_drop && reads_dropped_column(check.bound_expr()) {
+                if drop_column_in_constraint == DropColumnInConstraint::Refuse
+                    && !name_means_rowid_after_drop
+                    && reads_dropped_column(check.bound_expr())
+                {
                     return Err(LimboError::ParseError(format!(
                         "error in table {table_name} after drop column: no such column: {column_name}"
                     )));
                 }
             }
-            // Remove column-level CHECK constraints for the dropped column
+            // Remove the CHECK constraints that go away with the column
             btree.check_constraints.retain(|c| {
-                c.column.as_ref().is_none_or(|col| {
-                    normalize_ident(resolver.schema().ident_rules(), col)
-                        != normalize_ident(resolver.schema().ident_rules(), column_name)
-                })
+                let of_dropped_column = c.column.as_ref().is_some_and(|col| {
+                    normalize_ident(resolver.schema().ident_rules(), col) == col_normalized
+                });
+                let dropped_with_column = drop_column_in_constraint
+                    == DropColumnInConstraint::DropConstraint
+                    && reads_dropped_column(c.bound_expr());
+                !of_dropped_column && !dropped_with_column
             });
 
             // Check if any generated column depends on the dropped column

@@ -215,6 +215,8 @@ When more than one view reads the column, the error names the first of them in t
 
 A `CHECK` or `REFERENCES` constraint in the definition of the dropped column is dropped with the column.
 
+In the PostgreSQL frontend, each `CHECK` constraint that uses the dropped column is dropped with the column, as in PostgreSQL. This includes a table `CHECK` constraint and a `CHECK` constraint of another column. Thus the `CHECK` row in the table above does not apply.
+
 ### Examples
 
 #### Drop a column
