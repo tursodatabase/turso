@@ -2572,6 +2572,7 @@ fn handle_pg_show(pg_conn: &Arc<PgConnectionInner>, show_stmt: &PgShowStmt) -> R
 fn reset_all_settings(conn: &Connection) -> Result<()> {
     session_state(conn)?.mutate(conn, ConnectionSettings::reset_all);
     set_search_path(conn, None, SettingScope::Session)?;
+    ConfigParameter::DefaultTransactionIsolation.set(conn, None, SettingScope::Session)?;
     Ok(())
 }
 
