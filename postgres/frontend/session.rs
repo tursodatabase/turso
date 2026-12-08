@@ -1966,9 +1966,9 @@ fn write_out_renamed_serial_columns<'a>(
         .filter(|sequence| !sequence.has_default_name)
     {
         let stored_name = stored_sequence_name(conn, &sequence.schema, &sequence.name)?;
-        let written_out =
-            turso_pg_parser::write_out_serial_column(&sql, &sequence.column, &stored_name)
-                .map_err(sql_parse_error)?;
+        let parts: Vec<&str> = stored_name.iter().map(String::as_str).collect();
+        let written_out = turso_pg_parser::write_out_serial_column(&sql, &sequence.column, &parts)
+            .map_err(sql_parse_error)?;
         sql = Cow::Owned(written_out);
     }
     Ok(sql)
@@ -1977,16 +1977,16 @@ fn write_out_renamed_serial_columns<'a>(
 /// The name the stored text of a table calls sequence `name` of schema
 /// `schema` by, which is how the loader resolves it: `public.name` for a
 /// sequence of the public schema, otherwise the mangled name, which is how
-/// the stored text names the table itself.
-fn stored_sequence_name(conn: &Arc<Connection>, schema: &str, name: &str) -> Result<String> {
+/// the stored text names the table itself. The result is the parts of the name.
+fn stored_sequence_name(conn: &Arc<Connection>, schema: &str, name: &str) -> Result<Vec<String>> {
     let namespace = relation_lookup_namespaces(conn, Some(schema))
         .into_iter()
         .next()
         .ok_or_else(|| undefined_schema(schema))?;
     Ok(if namespace.is_database() {
-        format!("public.{name}")
+        vec!["public".to_string(), name.to_string()]
     } else {
-        namespace.mangle_name(name)
+        vec![namespace.mangle_name(name)]
     })
 }
 

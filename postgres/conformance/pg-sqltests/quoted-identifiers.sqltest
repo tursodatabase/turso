@@ -318,3 +318,34 @@ test a-catalog-alias-needs-its-exact-case {
 }
 @sqlstate 42P01
 expect error {}
+
+test a-serial-column-of-a-table-whose-names-have-dots {
+    CREATE SCHEMA "x.y";
+    CREATE TABLE "x.y"."a.b" (id serial, v int);
+    INSERT INTO "x.y"."a.b" (v) VALUES (1);
+    INSERT INTO "x.y"."a.b" (v) VALUES (2);
+    SELECT * FROM "x.y"."a.b" ORDER BY id;
+}
+expect {
+    1|1
+    2|2
+}
+
+test a-serial-column-with-a-dot-in-a-public-table {
+    CREATE TABLE "c.d" ("e.f" serial, v int);
+    INSERT INTO "c.d" (v) VALUES (7);
+    SELECT * FROM "c.d";
+}
+expect {
+    1|7
+}
+
+test an-identity-column-of-a-table-whose-names-have-dots {
+    CREATE SCHEMA "p.q";
+    CREATE TABLE "p.q"."r.s" (id int GENERATED ALWAYS AS IDENTITY, v int);
+    INSERT INTO "p.q"."r.s" (v) VALUES (3);
+    SELECT * FROM "p.q"."r.s";
+}
+expect {
+    1|3
+}
