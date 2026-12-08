@@ -5955,15 +5955,6 @@ impl ColumnLayout {
         Self::from_offsets(&btree.columns, btree.logical_to_physical_map.try_clone()?)
     }
 
-    /// The layout of `columns` stored in the order of a rowid table.
-    pub(crate) fn from_columns(
-        rules: &dyn IdentRules,
-        columns: &[Column],
-    ) -> Result<Self, TryReserveError> {
-        let offsets = BTreeTable::try_build_logical_to_physical_map(rules, columns, &[], true)?;
-        Self::from_offsets(columns, offsets)
-    }
-
     /// The layout of `columns` when column `i` is at record offset `offsets[i]`.
     fn from_offsets(columns: &[Column], offsets: Vec<usize>) -> Result<Self, TryReserveError> {
         if Self::is_identity(columns, &offsets) {
