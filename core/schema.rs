@@ -5783,6 +5783,14 @@ impl ColumnLayout {
     }
 
     pub fn from_btree(btree: &BTreeTable) -> Result<Self, TryReserveError> {
+        // Most tables have the identity layout, which does not keep the map.
+        // Thus check for it before the copy of the map, because each DML
+        // statement gets the layout of its table more than once.
+        if Self::is_identity(&btree.columns, &btree.logical_to_physical_map) {
+            return Ok(Self::Identity {
+                column_count: btree.columns.len(),
+            });
+        }
         Self::from_offsets(&btree.columns, btree.logical_to_physical_map.try_clone()?)
     }
 
@@ -5797,19 +5805,25 @@ impl ColumnLayout {
 
     /// The layout of `columns` when column `i` is at record offset `offsets[i]`.
     fn from_offsets(columns: &[Column], offsets: Vec<usize>) -> Result<Self, TryReserveError> {
-        let total = columns.len();
-        let non_virtual_col_count = columns.iter().filter(|c| !c.is_virtual_generated()).count();
-        let is_identity = non_virtual_col_count == total && offsets.iter().copied().eq(0..total);
-        if is_identity {
+        if Self::is_identity(columns, &offsets) {
             Ok(Self::Identity {
-                column_count: total,
+                column_count: columns.len(),
             })
         } else {
+            let non_virtual_col_count =
+                columns.iter().filter(|c| !c.is_virtual_generated()).count();
             Ok(Self::Mapped {
                 offsets,
                 non_virtual_col_count,
             })
         }
+    }
+
+    /// Whether no column of `columns` is a virtual generated column and
+    /// column `i` is at record offset `offsets[i]` for each `i`.
+    fn is_identity(columns: &[Column], offsets: &[usize]) -> bool {
+        columns.iter().all(|c| !c.is_virtual_generated())
+            && offsets.iter().copied().eq(0..columns.len())
     }
 
     /// Map a schema column index to its register offset.
