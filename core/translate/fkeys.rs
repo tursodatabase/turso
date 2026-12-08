@@ -19,7 +19,7 @@ use crate::{
     translate::{collate::CollationSeq, emitter::Resolver},
     vdbe::{
         builder::{CursorType, DmlColumnContext, QueryMode},
-        insn::{CmpInsFlags, ConstraintInfo, Insn, Subprogram},
+        insn::{CmpInsFlags, ConstraintInfo, FkCount, Insn, Subprogram},
         BranchOffset, PreparedProgram,
     },
     Connection, LimboError, Result,
@@ -138,8 +138,7 @@ pub fn emit_guarded_fk_decrement(
         target_pc: label,
     });
     program.emit_insn(Insn::FkCounter {
-        constraint_info: None,
-        increment_value: -1,
+        count: FkCount::Repair,
         deferred,
     });
 }
@@ -526,17 +525,19 @@ pub fn build_index_affinity_string(idx: &Index, table: &BTreeTable) -> String {
         .collect()
 }
 
-/// Increment a foreign key violation counter; for deferred FKs, this is a global counter
+/// Counts a foreign key violation; for deferred FKs, this is a global counter
 /// on the connection; for immediate FKs, this is a per-statement counter in the program state.
 /// Used for NO ACTION behavior where violation is checked at statement/transaction end.
+/// `constraint_info` names the key in the error, when the error can report it.
 pub fn emit_fk_violation(
     program: &mut ProgramBuilder,
     deferred: bool,
     constraint_info: Option<Box<ConstraintInfo>>,
 ) -> Result<()> {
     program.emit_insn(Insn::FkCounter {
-        constraint_info,
-        increment_value: 1,
+        count: FkCount::Violation {
+            info: constraint_info,
+        },
         deferred,
     });
     Ok(())
@@ -2084,18 +2085,23 @@ fn emit_fk_referenced_parent_violation(
 
     if !fails_at_once {
         let deferred = resolver.fk_is_deferred(&fk_ref.fk);
-        // The action of the key runs after this count and takes the count back
-        // for each child row that it deletes or changes. Without constraint
-        // info, `StmtFkViolations` knows this count is a pending action rather
-        // than an open violation.
         let action_removes_reference = match action {
             RefAct::Cascade | RefAct::SetNull | RefAct::SetDefault => true,
             RefAct::NoAction | RefAct::Restrict => false,
         };
 
-        if deferred || action_removes_reference {
-            // A deferred count is for COMMIT, which reports it without the key.
-            return emit_fk_violation(program, deferred, None);
+        if action_removes_reference {
+            // The action of the key runs after this count and takes the count
+            // back for each child row that it deletes or changes.
+            program.emit_insn(Insn::FkCounter {
+                count: FkCount::PendingAction,
+                deferred,
+            });
+            return Ok(());
+        }
+        if deferred {
+            // COMMIT reports a deferred violation without the key.
+            return emit_fk_violation(program, true, None);
         }
     }
 
@@ -2534,8 +2540,7 @@ pub fn emit_fk_drop_table_check(
                 // A RESTRICT key fails the DROP even when it is deferred,
                 // as it does for DELETE.
                 p.emit_insn(Insn::FkCounter {
-                    constraint_info: None,
-                    increment_value: 1,
+                    count: FkCount::Violation { info: None },
                     deferred: resolver.fk_is_deferred(&fk_ref.fk)
                         && !resolver.fk_action_is_restrict(fk_ref.fk.on_delete),
                 });

@@ -612,6 +612,32 @@ impl ConstraintInfo {
     }
 }
 
+/// What an `FkCounter` instruction counts.
+#[derive(Debug, Clone)]
+pub enum FkCount {
+    /// Adds one for a child row without its parent, or for a removed parent
+    /// key that a child row still references. Unless a later step takes the
+    /// count back, the end of the statement (or COMMIT, for a deferred key)
+    /// fails. `info` names the key when the error can report it.
+    Violation { info: Option<Box<ConstraintInfo>> },
+    /// Adds one for a child row that the CASCADE, SET NULL or SET DEFAULT
+    /// action of its key changes later in the statement. The action takes the
+    /// count back, so the end of the statement does not report it.
+    PendingAction,
+    /// Takes back one count, for a violation that a step repairs.
+    Repair,
+}
+
+impl FkCount {
+    /// The change to the counter.
+    pub fn delta(&self) -> isize {
+        match self {
+            Self::Violation { .. } | Self::PendingAction => 1,
+            Self::Repair => -1,
+        }
+    }
+}
+
 // The opcodes the dispatch loop matches directly come first.
 #[repr(u8)]
 #[derive(Description, Debug, Clone, EnumDiscriminants)]
@@ -2297,12 +2323,11 @@ pub enum Insn {
         p2: Option<usize>,                             // P2: address of parent explain instruction
         detail: Box<crate::translate::eqp::EqpDetail>, // P4: structured plan that `Display`s to the detail text
     },
-    // Increment a "constraint counter" by P2 (P2 may be negative or positive).
-    // If P1 is non-zero, the database constraint counter is incremented (deferred foreign key constraints).
-    // Otherwise, if P1 is zero, the statement counter is incremented (immediate foreign key constraints).
+    // Add one to a foreign key counter, or take one back (P1 is +1 or -1).
+    // If P2 is non-zero, the database counter changes (deferred foreign keys).
+    // Otherwise the statement counter changes (immediate foreign keys).
     FkCounter {
-        constraint_info: Option<Box<ConstraintInfo>>,
-        increment_value: isize,
+        count: FkCount,
         deferred: bool,
     },
     // This opcode tests if a foreign key constraint-counter is currently zero. If so, jump to instruction P2. Otherwise, fall through to the next instruction.

@@ -18190,38 +18190,20 @@ pub fn op_fk_counter(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(
-        FkCounter {
-            constraint_info,
-            increment_value,
-            deferred,
-        },
-        insn
-    );
-    if !*deferred {
-        if *increment_value < 0 {
-            state.fk_violations.decrement(-*increment_value);
-        } else if *increment_value > 0 {
-            let error = if state.fk_violations.should_build_first_error() {
-                constraint_info.as_deref().map(|info| {
-                    build_constraint_violation_error(
-                        program,
-                        state,
-                        Some(info),
-                        SQLITE_CONSTRAINT_FOREIGNKEY,
-                        "FOREIGN KEY constraint failed",
-                    )
-                })
-            } else {
-                None
-            };
-            state
-                .fk_violations
-                .increment(*increment_value, constraint_info.is_some(), error);
-        }
-    } else {
+    load_insn!(FkCounter { count, deferred }, insn);
+    if *deferred {
         // Transaction-level counter: add/subtract for deferred FKs.
-        connection.increment_deferred_foreign_key_violations(*increment_value);
+        connection.increment_deferred_foreign_key_violations(count.delta());
+    } else {
+        state.count_fk_immediate(count, |state, info| {
+            build_constraint_violation_error(
+                program,
+                state,
+                Some(info),
+                SQLITE_CONSTRAINT_FOREIGNKEY,
+                "FOREIGN KEY constraint failed",
+            )
+        });
     }
 
     state.pc += 1;

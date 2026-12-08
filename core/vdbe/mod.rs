@@ -76,7 +76,10 @@ use crate::{
     storage::pager::Pager,
     translate::plan::ResultSetColumn,
     types::{AggContext, Cursor, ImmutableRecord, RecordBuf, Value},
-    vdbe::{builder::CursorType, insn::Insn},
+    vdbe::{
+        builder::CursorType,
+        insn::{ConstraintInfo, FkCount, Insn},
+    },
 };
 use crate::{
     AtomicBool, CaptureDataChangesInfo, Connection, MvStore, Result, Statement, TransactionState,
@@ -2164,6 +2167,26 @@ impl ProgramState {
     pub(crate) fn take_fk_immediate_violations(&mut self) -> StmtFkViolations {
         std::mem::take(&mut self.fk_violations)
     }
+
+    /// Applies an immediate `FkCounter` count. For a violation that becomes
+    /// the first open one and names its key, `build_error` builds its error.
+    pub(crate) fn count_fk_immediate(
+        &mut self,
+        count: &FkCount,
+        build_error: impl FnOnce(&ProgramState, &ConstraintInfo) -> LimboError,
+    ) {
+        match count {
+            FkCount::Violation { info } => {
+                // `build_error` reads the registers of this state, so the FK
+                // state is out of it while the closure runs.
+                let mut violations = std::mem::take(&mut self.fk_violations);
+                violations.count_violation(|| info.as_deref().map(|info| build_error(self, info)));
+                self.fk_violations = violations;
+            }
+            FkCount::PendingAction => self.fk_violations.count_pending_action(),
+            FkCount::Repair => self.fk_violations.repair(),
+        }
+    }
 }
 
 /// Immediate foreign key violation state for a single statement.
@@ -2215,37 +2238,33 @@ impl StmtFkViolations {
         self.restrict_violation = None;
     }
 
-    pub(crate) fn should_build_first_error(&self) -> bool {
-        self.count == 0
-    }
-
-    pub(crate) fn increment(
-        &mut self,
-        delta: isize,
-        is_violation: bool,
-        first_error: Option<LimboError>,
-    ) {
-        let open_before = self.count;
-        self.count += delta;
-
-        if is_violation {
-            if open_before == 0 {
-                self.open_violation = match first_error {
-                    Some(err) => OpenFkViolation::First(err),
-                    None => OpenFkViolation::Unknown,
-                };
-            } else if matches!(self.open_violation, OpenFkViolation::None) {
-                self.open_violation = OpenFkViolation::Unknown;
-            }
+    /// Counts a violation. When no count is open, it is the first open
+    /// violation, and `first_error` builds the error that names it.
+    fn count_violation(&mut self, first_error: impl FnOnce() -> Option<LimboError>) {
+        if self.count == 0 {
+            self.open_violation = match first_error() {
+                Some(err) => OpenFkViolation::First(err),
+                None => OpenFkViolation::Unknown,
+            };
+        } else if matches!(self.open_violation, OpenFkViolation::None) {
+            self.open_violation = OpenFkViolation::Unknown;
         }
+        self.count += 1;
     }
 
-    pub(crate) fn decrement(&mut self, delta: isize) {
-        self.count -= delta;
+    /// Counts a child row that the action of its key changes later in the
+    /// statement.
+    fn count_pending_action(&mut self) {
+        self.count += 1;
+    }
+
+    /// Takes back one count.
+    fn repair(&mut self) {
+        self.count -= 1;
 
         if self.count <= 0 {
             self.open_violation = OpenFkViolation::None;
-            if let Some(ref mut restrict) = self.restrict_violation {
+            if let Some(restrict) = &mut self.restrict_violation {
                 restrict.preceded_by_violation = false;
             }
         } else if matches!(self.open_violation, OpenFkViolation::First(_)) {
