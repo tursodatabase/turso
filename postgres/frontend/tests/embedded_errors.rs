@@ -838,6 +838,166 @@ fn foreign_key_restrict_reports_a_row_that_references_its_own_old_key() {
     );
 }
 
+/// On one updated row, PostgreSQL fires parent-side triggers
+/// (`RI_ConstraintTrigger_a_*`) before child-side triggers
+/// (`RI_ConstraintTrigger_c_*`), so a referenced OLD parent key is reported
+/// before a missing NEW parent key on the same row.
+#[test]
+fn foreign_key_update_reports_parent_violation_before_child_violation() {
+    // Self-referencing UPDATE: parent key 1 is referenced by row 2 while the
+    // same row also sets pid = 99 (missing parent).
+    for (action, sqlstate, detail) in [
+        (
+            "RESTRICT",
+            "23001",
+            "Key (id)=(1) is referenced from table \"t\".",
+        ),
+        (
+            "NO ACTION",
+            "23503",
+            "Key (id)=(1) is still referenced from table \"t\".",
+        ),
+    ] {
+        let (_io, conn) = pg_connection_with_fk();
+        conn.execute(format!(
+            "CREATE TABLE t (id INT PRIMARY KEY, pid INT REFERENCES t(id) ON UPDATE {action})"
+        ))
+        .unwrap();
+        conn.execute("INSERT INTO t VALUES (1, NULL), (2, 1)")
+            .unwrap();
+        let e = exec_err(&conn, "UPDATE t SET id = 10, pid = 99 WHERE id = 1");
+        assert_eq!(e.sqlstate, sqlstate, "self-ref {action}");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some("t_pid_fkey"));
+        assert_eq!(cv.detail.as_deref(), Some(detail));
+    }
+
+    // Separate tables q <- m <- c: even when m's child FK to q was created
+    // before c's parent FK to m, updating m reports c's parent violation first.
+    for (action, sqlstate, detail) in [
+        (
+            "RESTRICT",
+            "23001",
+            "Key (id)=(1) is referenced from table \"c\".",
+        ),
+        (
+            "NO ACTION",
+            "23503",
+            "Key (id)=(1) is still referenced from table \"c\".",
+        ),
+    ] {
+        let (_io, conn) = pg_connection_with_fk();
+        for sql in [
+            "CREATE TABLE q (id INT PRIMARY KEY)",
+            "CREATE TABLE m (id INT PRIMARY KEY, qid INT REFERENCES q(id))",
+            &format!("CREATE TABLE c (pid INT REFERENCES m(id) ON UPDATE {action})"),
+            "INSERT INTO q VALUES (1)",
+            "INSERT INTO m VALUES (1, 1)",
+            "INSERT INTO c VALUES (1)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        let e = exec_err(&conn, "UPDATE m SET id = 10, qid = 99 WHERE id = 1");
+        assert_eq!(e.sqlstate, sqlstate, "q<-m<-c {action}");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some("c_pid_fkey"));
+        assert_eq!(cv.detail.as_deref(), Some(detail));
+    }
+
+    // UPSERT DO UPDATE follows the same per-row parent-before-child order.
+    {
+        let (_io, conn) = pg_connection_with_fk();
+        conn.execute(
+            "CREATE TABLE tu (id INT PRIMARY KEY, u INT UNIQUE, \
+             pid INT REFERENCES tu(id) ON UPDATE RESTRICT)",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO tu VALUES (1, 100, NULL), (2, 200, 1)")
+            .unwrap();
+        let e = exec_err(
+            &conn,
+            "INSERT INTO tu VALUES (1, 100, 99) ON CONFLICT (u) DO UPDATE SET id = 10, pid = 99",
+        );
+        assert_eq!(e.sqlstate, "23001");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some("tu_pid_fkey"));
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (id)=(1) is referenced from table \"tu\".")
+        );
+    }
+
+    // Self-referencing row pointing at its own OLD key while also breaking an
+    // earlier child FK on another table still reports the parent-side violation.
+    {
+        let (_io, conn) = pg_connection_with_fk();
+        for sql in [
+            "CREATE TABLE q (id INT PRIMARY KEY)",
+            "CREATE TABLE t (id INT PRIMARY KEY, qid INT REFERENCES q(id), \
+             pid INT REFERENCES t(id) ON UPDATE RESTRICT)",
+            "INSERT INTO q VALUES (1)",
+            "INSERT INTO t VALUES (1, 1, NULL)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        let e = exec_err(
+            &conn,
+            "UPDATE t SET id = 10, qid = 99, pid = 1 WHERE id = 1",
+        );
+        assert_eq!(e.sqlstate, "23001");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some("t_pid_fkey"));
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (id)=(1) is referenced from table \"t\".")
+        );
+    }
+
+    // Self-referencing row pointing at its own OLD key under ON UPDATE NO ACTION
+    // reports the referenced parent key, not a missing parent.
+    {
+        let (_io, conn) = pg_connection_with_fk();
+        conn.execute("CREATE TABLE t (id INT PRIMARY KEY, pid INT REFERENCES t(id))")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1, NULL)").unwrap();
+        let e = exec_err(&conn, "UPDATE t SET id = 2, pid = 1 WHERE id = 1");
+        assert_eq!(e.sqlstate, "23503");
+        assert_eq!(
+            e.message,
+            "update or delete on table \"t\" violates foreign key constraint \"t_pid_fkey\" on table \"t\""
+        );
+        let cv = constraint_violation(&e);
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (id)=(1) is still referenced from table \"t\".")
+        );
+    }
+
+    // Two parent keys (UNIQUE created before PK) are checked in FK creation
+    // order rather than checking PK before UNIQUE.
+    {
+        let (_io, conn) = pg_connection_with_fk();
+        for sql in [
+            "CREATE TABLE p (id INT PRIMARY KEY, u INT UNIQUE)",
+            "CREATE TABLE c1 (pu INT REFERENCES p(u) ON UPDATE NO ACTION)",
+            "CREATE TABLE c2 (pid INT REFERENCES p(id) ON UPDATE NO ACTION)",
+            "INSERT INTO p VALUES (1, 10)",
+            "INSERT INTO c1 VALUES (10)",
+            "INSERT INTO c2 VALUES (1)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        let e = exec_err(&conn, "UPDATE p SET id = 2, u = 20 WHERE id = 1");
+        assert_eq!(e.sqlstate, "23503");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some("c1_pu_fkey"));
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (u)=(10) is still referenced from table \"c1\".")
+        );
+    }
+}
+
 #[test]
 fn foreign_key_referenced_parent_key_shows_custom_type_values_as_the_user_wrote_them() {
     let (_io, conn) = pg_connection_with_fk();

@@ -98,36 +98,35 @@ addr  opcode               p1  p2  p3  p4                 p5  comment
    9      Insert            0   5   1  ephemeral_scratch   6  intkey=r[1] data=r[5]
   10    Next                1   4   0                      1
   11    OpenWrite           1   4   0                      0  root=4; iDb=0
-  12    Rewind              0  44   0                      0  Rewind table ephemeral(ephemeral_scratch)
+  12    Rewind              0  43   0                      0  Rewind table ephemeral(ephemeral_scratch)
   13    RowId               0   6   0                      0  r[6]=ephemeral(ephemeral_scratch).rowid
-  14    NotExists           1  43   6                      0
+  14    NotExists           1  42   6                      0
   15    Null                0   7   0                      0  r[7]=NULL
   16    Param               2   8   0                      0  r[8]=caller_parameter(2)
   17    Affinity            7   2   0                      0  r[7..9] = D, D
-  18    RowId               1   9   0                      0  r[9]=child.rowid
-  19    FkIfZero           30   0   0                      0
-  20    Column              1   1  10                      0  r[10]=child.pk
-  21    IsNull             10  30   0                      0  if (r[10]==NULL) goto 30
-  22    OpenRead            2   3   0  k(2,B)              0  =sqlite_autoindex_parent_1, root=3, iDb=0
-  23    Copy               10  11   0                      0  r[11]=r[10]
-  24    Affinity           11   1   0                      0  r[11..12] = D
-  25    Found               2  29  11                      0  if found goto 29
-  26    Close               2   0   0                      0
-  27    FkIfZero           29   0   0                      0
-  28    FkCounter          -1   0   0                      0
-  29    Close               2   0   0                      0
-  30    IsNull              8  39   0                      0  if (r[8]==NULL) goto 39
-  31    OpenRead            3   3   0  k(2,B)              0  =sqlite_autoindex_parent_1, root=3, iDb=0
-  32    Copy                8  12   0                      0  r[12]=r[8]
-  33    Affinity           12   1   0                      0  r[12..13] = D
-  34    Found               3  37  12                      0  if found goto 37
-  35    FkCounter           1   0   0                      0
-  36    Goto                0  37   0                      0
-  37    Close               3   0   0                      0
-  38    Goto                0  39   0                      0
-  39    MakeRecord          7   2  13                      0  r[13]=mkrec(r[7..8])
-  40    NotExists           1  43   6                      0
-  41    Delete              1   0   0  child               0
-  42    Insert              1  13   6  child               3  intkey=r[6] data=r[13]
-  43  Next                  0  13   0                      1
-  44  Halt                  0   0   0  fk action           0
+  18    FkIfZero           29   0   0                      0
+  19    Column              1   1   9                      0  r[9]=child.pk
+  20    IsNull              9  29   0                      0  if (r[9]==NULL) goto 29
+  21    OpenRead            2   3   0  k(2,B)              0  =sqlite_autoindex_parent_1, root=3, iDb=0
+  22    Copy                9  10   0                      0  r[10]=r[9]
+  23    Affinity           10   1   0                      0  r[10..11] = D
+  24    Found               2  28  10                      0  if found goto 28
+  25    Close               2   0   0                      0
+  26    FkIfZero           28   0   0                      0
+  27    FkCounter          -1   0   0                      0
+  28    Close               2   0   0                      0
+  29    IsNull              8  38   0                      0  if (r[8]==NULL) goto 38
+  30    OpenRead            3   3   0  k(2,B)              0  =sqlite_autoindex_parent_1, root=3, iDb=0
+  31    Copy                8  11   0                      0  r[11]=r[8]
+  32    Affinity           11   1   0                      0  r[11..12] = D
+  33    Found               3  36  11                      0  if found goto 36
+  34    FkCounter           1   0   0                      0
+  35    Goto                0  36   0                      0
+  36    Close               3   0   0                      0
+  37    Goto                0  38   0                      0
+  38    MakeRecord          7   2  12                      0  r[12]=mkrec(r[7..8])
+  39    NotExists           1  42   6                      0
+  40    Delete              1   0   0  child               0
+  41    Insert              1  12   6  child               3  intkey=r[6] data=r[12]
+  42  Next                  0  13   0                      1
+  43  Halt                  0   0   0  fk action           0

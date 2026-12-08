@@ -21,8 +21,8 @@ use crate::translate::emitter::{
 use crate::translate::expr::{unwrap_parens, BindScope, QueryBindContext};
 use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::fkeys::{
-    affected_parent_fks_for_update, emit_fk_child_update_counters, emit_fk_update_parent_actions,
-    fire_fk_update_actions, has_post_update_fk_steps,
+    affected_parent_fks_for_update, emit_fk_update_checks, fire_fk_update_actions,
+    has_post_update_fk_steps,
 };
 use crate::translate::insert::{
     emit_insert_returning_row, emit_remember_written_rowid, format_unique_violation_desc,
@@ -856,7 +856,6 @@ pub fn emit_upsert(
         }
         _ => crate::alloc::vec![],
     };
-    let has_parent_fk_checks = !affected_parent_fks.is_empty();
     let has_parent_fk_actions = has_post_update_fk_steps(resolver, &affected_parent_fks);
     let preserved_old_registers: Option<Vec<usize>> = if let Some(btree_table) = table_btree {
         let relevant_before_update_triggers = get_triggers_including_temp(
@@ -1004,79 +1003,26 @@ pub fn emit_upsert(
         None
     };
     let rowid_alias_idx = table.columns().iter().position(|c| c.is_rowid_alias());
-    let has_direct_rowid_update = set_pairs
-        .iter()
-        .any(|(idx, _)| *idx == rowid_alias_idx.unwrap_or(ROWID_SENTINEL));
-    let has_user_provided_rowid = if let Some(i) = rowid_alias_idx {
-        set_pairs.iter().any(|(idx, _)| *idx == i) || has_direct_rowid_update
-    } else {
-        has_direct_rowid_update
-    };
-
-    let rowid_set_clause_reg = if has_user_provided_rowid {
-        Some(new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg))
-    } else {
-        None
-    };
     if let Some(bt) = table.btree() {
         if connection.foreign_keys_enabled() {
             let rowid_new_reg = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
-
-            // Child-side checks
-            if resolver.with_schema(upsert_database_id, |s| {
-                s.has_child_fks(ctx.namespace.id, bt.name.as_str())
-            }) {
-                let rowid_alias_if_changed = rowid_alias_idx.filter(|_| rowid_changed);
-                let affected_cols = bt.columns_affected_by_update(
-                    directly_changed_cols.iter().chain(rowid_alias_if_changed),
-                )?;
-                emit_fk_child_update_counters(
-                    program,
-                    &bt,
-                    &table_name,
-                    ctx.cursor_id,
-                    new_start,
-                    rowid_new_reg,
-                    &affected_cols,
-                    !affected_parent_fks.is_empty(),
-                    upsert_namespace,
-                    resolver,
-                    &layout,
-                )?;
-            }
-            let upsert_indices: Vec<_> = resolver.with_schema(upsert_database_id, |s| {
-                s.get_indices(ctx.namespace.id, table.name())
-                    .cloned()
-                    .collect()
-            });
-            let affected_upsert_indices: Vec<_> = upsert_indices
-                .iter()
-                .filter_map(|idx| {
-                    upsert_index_is_affected(
-                        &table_references.joined_tables()[0],
-                        idx,
-                        &directly_changed_cols,
-                        rowid_changed,
-                    )
-                    .map(|affected| affected.then_some(idx))
-                    .transpose()
-                })
-                .collect::<crate::Result<_>>()?;
-            if has_parent_fk_checks {
-                emit_fk_update_parent_actions(
-                    program,
-                    &bt,
-                    &affected_parent_fks,
-                    affected_upsert_indices.into_iter(),
-                    ctx.cursor_id,
-                    ctx.conflict_rowid_reg,
-                    new_start,
-                    new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg),
-                    rowid_set_clause_reg,
-                    upsert_database_id,
-                    resolver,
-                )?;
-            }
+            let rowid_alias_if_changed = rowid_alias_idx.filter(|_| rowid_changed);
+            let affected_cols = bt.columns_affected_by_update(
+                directly_changed_cols.iter().chain(rowid_alias_if_changed),
+            )?;
+            emit_fk_update_checks(
+                program,
+                &bt,
+                &affected_parent_fks,
+                ctx.cursor_id,
+                ctx.conflict_rowid_reg,
+                new_start,
+                rowid_new_reg,
+                &affected_cols,
+                upsert_namespace,
+                resolver,
+                &layout,
+            )?;
         }
     }
 
