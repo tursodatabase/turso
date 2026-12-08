@@ -1363,14 +1363,7 @@ fn changes_between_statements(expr: &ast::Expr, resolver: &Resolver) -> Result<b
     }
     let mut found = false;
     crate::util::walk_expr_with_subqueries(expr, &mut |node| -> Result<WalkControl> {
-        if matches!(
-            node,
-            ast::Expr::Literal(
-                ast::Literal::CurrentDate
-                    | ast::Literal::CurrentTime
-                    | ast::Literal::CurrentTimestamp
-            )
-        ) {
+        if matches!(node, ast::Expr::Literal(literal) if literal.varies_between_statements()) {
             found = true;
         }
         Ok(WalkControl::Continue)

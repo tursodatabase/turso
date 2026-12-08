@@ -150,10 +150,7 @@ fn is_strict_constant_default(expr: &ast::Expr) -> bool {
 /// CURRENT_TIME, CURRENT_DATE, CURRENT_TIMESTAMP cannot be used to backfill existing rows.
 fn default_requires_empty_table(expr: &ast::Expr) -> bool {
     match expr {
-        ast::Expr::Literal(lit) => matches!(
-            lit,
-            ast::Literal::CurrentDate | ast::Literal::CurrentTime | ast::Literal::CurrentTimestamp
-        ),
+        ast::Expr::Literal(literal) => literal.varies_between_statements(),
         ast::Expr::Parenthesized(exprs) => {
             exprs.len() == 1 && default_requires_empty_table(&exprs[0])
         }
