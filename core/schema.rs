@@ -1422,11 +1422,8 @@ impl SchemaBuilder {
         let mut root = NamespaceSchema::default();
         #[cfg(feature = "conn_raw_api")]
         let mut table_names_by_root_page = HashMap::default();
-        #[allow(clippy::arc_with_non_send_sync)]
-        root.tables.insert(
-            SCHEMA_TABLE_NAME.into(),
-            Arc::new(Table::BTree(sqlite_schema_table()?.into())),
-        );
+        let (name, table) = shared_schema_table()?;
+        root.tables.insert(Arc::clone(name), Arc::clone(table));
         #[cfg(feature = "conn_raw_api")]
         table_names_by_root_page.insert(1, SCHEMA_TABLE_NAME.to_string());
         let mut namespaces = HashMap::default();
@@ -9424,6 +9421,24 @@ impl fmt::Display for Type {
         };
         write!(f, "{s}")
     }
+}
+
+/// The `sqlite_schema` table and its name. The table holds no state of a
+/// database: its root page is page 1 in every database. Thus every schema
+/// shares it, and a schema change that alters it copies it first, with
+/// `Arc::make_mut`.
+fn shared_schema_table() -> Result<&'static (Arc<str>, Arc<Table>)> {
+    static TABLE: OnceLock<(Arc<str>, Arc<Table>)> = OnceLock::new();
+    if let Some(table) = TABLE.get() {
+        return Ok(table);
+    }
+    #[allow(clippy::arc_with_non_send_sync)]
+    let table = (
+        Arc::from(SCHEMA_TABLE_NAME),
+        Arc::new(Table::BTree(sqlite_schema_table()?.into())),
+    );
+    // Threads that race here build the same table. The first one wins.
+    Ok(TABLE.get_or_init(|| table))
 }
 
 pub fn sqlite_schema_table() -> Result<BTreeTable> {
