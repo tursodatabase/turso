@@ -4072,13 +4072,23 @@ fn unescape_bytes(input: &[u8]) -> Vec<u8> {
 /// keeps blobs like x'45312e652b' (FLOAT "1.e+") flowing through the
 /// JSON functions the way SQLite passes them through.
 pub(super) fn validate_jsonb(data: &[u8]) -> bool {
-    validate_element(data, 0, data.len(), 0, false).is_ok()
+    let validator = JsonbValidator {
+        data,
+        strict: false,
+    };
+    validator.validate_element(0, data.len(), 0).is_ok()
 }
 
 /// Whether `element`, an element of `data` that [find_path_element] found,
 /// passes the check that [validate_jsonb] makes of a whole document.
 pub(super) fn is_valid_element(data: &[u8], element: PathTarget) -> bool {
-    validate_element(data, element.start, element.end, 0, false).is_ok()
+    let validator = JsonbValidator {
+        data,
+        strict: false,
+    };
+    validator
+        .validate_element(element.start, element.end, 0)
+        .is_ok()
 }
 
 /// SQLite's jsonbValidityCheck: 0 when `data` is fully valid JSONB
@@ -4088,115 +4098,240 @@ pub(super) fn is_valid_element(data: &[u8], element: PathTarget) -> bool {
 pub(super) fn jsonb_error_position(data: &[u8]) -> usize {
     // SQLite starts jsonbValidityCheck at depth 1, so exactly
     // MAX_JSON_DEPTH nested containers pass and one more fails.
-    match validate_element(data, 0, data.len(), 1, true) {
+    let validator = JsonbValidator { data, strict: true };
+    match validator.validate_element(0, data.len(), 1) {
         Ok(()) => 0,
         Err(pos) => pos,
     }
 }
 
-/// Validates one JSONB element. `Err` carries the 1-based byte offset
-/// of the first problem, following jsonbValidityCheck: a malformed
-/// header or payload shape reports the element's own start, and a bad
-/// byte inside a numeric payload reports that byte. `strict` turns on
-/// the numeric payload checks.
-fn validate_element(
-    data: &[u8],
-    start: usize,
-    end: usize,
-    depth: usize,
+/// A check of the JSONB elements in `data`. The lenient check reads the
+/// headers and the sizes. The strict check, SQLite's jsonbValidityCheck,
+/// also reads the bytes of the numeric and text payloads.
+struct JsonbValidator<'a> {
+    data: &'a [u8],
+    /// Whether the check is the strict check.
     strict: bool,
-) -> std::result::Result<(), usize> {
-    if depth > MAX_JSON_DEPTH {
-        return Err(start + 1);
-    }
-
-    if start >= end {
-        return Err(start + 1);
-    }
-
-    // SQLite reads the 8-byte size encoding (header nibble 15) with a
-    // 32-bit size, so jsonbPayloadSize accepts the header only when
-    // the first four size bytes are zero. Our own writer can emit
-    // larger sizes, which the lenient pass keeps accepting.
-    if strict
-        && data[start] >> 4 == 15
-        && (start + 9 > data.len() || data[start + 1..start + 5] != [0, 0, 0, 0])
-    {
-        return Err(start + 1);
-    }
-
-    let Ok((header, header_offset)) = JsonbHeader::from_slice(start, data) else {
-        return Err(start + 1);
-    };
-    let payload_start = start + header_offset;
-    let payload_size = header.payload_size();
-    // The 8-byte size marker lets a header declare a payload close to
-    // usize::MAX, so this must be checked before it is compared below.
-    let Some(payload_end) = payload_start.checked_add(payload_size) else {
-        return Err(start + 1);
-    };
-
-    if payload_end != end || payload_end > data.len() {
-        return Err(start + 1);
-    }
-
-    validate_payload(data, start, header, header_offset, depth, strict)
 }
 
-/// Validates the payload of the element at `start`, whose header the caller
-/// has read and checked against the bounds of the element. The children of a
-/// container are validated here too, so that each header is read once.
-///
-/// This function recurses once for each level of nesting, so it holds only the
-/// container loops and the lenient checks of a scalar. The strict checks are in
-/// [validate_scalar_payload], so that their locals are not in each stack frame.
-fn validate_payload(
-    data: &[u8],
-    start: usize,
-    header: JsonbHeader,
-    header_offset: usize,
-    depth: usize,
-    strict: bool,
-) -> std::result::Result<(), usize> {
-    let payload_start = start + header_offset;
-    let payload_end = payload_start + header.payload_size();
-
-    match header.element_type() {
-        // Arrays and objects share one loop, so that the stack frame holds one
-        // inlined copy of check_child_header.
-        element_type @ (ElementType::ARRAY | ElementType::OBJECT) => {
-            let is_object = element_type == ElementType::OBJECT;
-            // In an object, the children are keys and values in turn.
-            let mut is_key = is_object;
-            let mut pos = payload_start;
-            while pos < payload_end {
-                let (child, child_header_offset, child_end) =
-                    check_child_header(data, pos, payload_end, depth + 1, strict, is_key)?;
-                // A lenient check of a scalar needs no recursive call.
-                if strict
-                    || matches!(
-                        child.element_type(),
-                        ElementType::ARRAY | ElementType::OBJECT
-                    )
-                {
-                    validate_payload(data, pos, child, child_header_offset, depth + 1, strict)?;
-                } else {
-                    check_lenient_scalar(pos, child)?;
-                }
-                pos = child_end;
-                is_key = is_object && !is_key;
-            }
-
-            // An object that ends after a key has a key with no value.
-            if is_object && !is_key {
-                return Err(payload_end + 1);
-            }
-            Ok(())
+impl JsonbValidator<'_> {
+    /// Validates one JSONB element. `Err` carries the 1-based byte offset
+    /// of the first problem, following jsonbValidityCheck: a malformed
+    /// header or payload shape reports the element's own start, and a bad
+    /// byte inside a numeric payload reports that byte.
+    fn validate_element(
+        &self,
+        start: usize,
+        end: usize,
+        depth: usize,
+    ) -> std::result::Result<(), usize> {
+        let (header, header_offset, element_end) = self.check_header(start, end, depth, false)?;
+        // The element fills the bytes from `start` to `end`, and `data` holds
+        // these bytes.
+        if element_end != end || element_end > self.data.len() {
+            return Err(start + 1);
         }
-        // The lenient checks of a scalar use no locals. The strict checks do,
-        // so they are out of line.
-        _ if strict => validate_scalar_payload(data, start, header, header_offset, strict),
-        _ => check_lenient_scalar(start, header),
+        self.validate_payload(start, header, header_offset, depth)
+    }
+
+    /// Validates the payload of the element at `start`, whose header the caller
+    /// has read and checked against the bounds of the element. The children of a
+    /// container are validated here too, so that each header is read once.
+    ///
+    /// This function recurses once for each level of nesting, so it holds only the
+    /// container loops and the lenient checks of a scalar. The strict checks are in
+    /// [Self::validate_scalar_payload], so that their locals are not in each stack
+    /// frame.
+    fn validate_payload(
+        &self,
+        start: usize,
+        header: JsonbHeader,
+        header_offset: usize,
+        depth: usize,
+    ) -> std::result::Result<(), usize> {
+        let payload_start = start + header_offset;
+        let payload_end = payload_start + header.payload_size();
+
+        match header.element_type() {
+            // Arrays and objects share one loop, so that the stack frame holds one
+            // inlined copy of check_header.
+            element_type @ (ElementType::ARRAY | ElementType::OBJECT) => {
+                let is_object = element_type == ElementType::OBJECT;
+                // In an object, the children are keys and values in turn.
+                let mut is_key = is_object;
+                let mut pos = payload_start;
+                while pos < payload_end {
+                    let (child, child_header_offset, child_end) =
+                        self.check_header(pos, payload_end, depth + 1, is_key)?;
+                    // A lenient check of a scalar needs no recursive call.
+                    if self.strict
+                        || matches!(
+                            child.element_type(),
+                            ElementType::ARRAY | ElementType::OBJECT
+                        )
+                    {
+                        self.validate_payload(pos, child, child_header_offset, depth + 1)?;
+                    } else {
+                        check_lenient_scalar(pos, child)?;
+                    }
+                    pos = child_end;
+                    is_key = is_object && !is_key;
+                }
+
+                // An object that ends after a key has a key with no value.
+                if is_object && !is_key {
+                    return Err(payload_end + 1);
+                }
+                Ok(())
+            }
+            // The lenient checks of a scalar use no locals. The strict checks do,
+            // so they are out of line.
+            _ if self.strict => self.validate_scalar_payload(start, header, header_offset),
+            _ => check_lenient_scalar(start, header),
+        }
+    }
+
+    /// Validates the payload of the scalar element at `start` with the strict
+    /// check. The caller has read the header of the element and checked it
+    /// against the bounds of the element. [check_lenient_scalar] is the
+    /// lenient check of a scalar.
+    #[inline(never)]
+    #[turso_macros::spec(requires: self.strict)]
+    fn validate_scalar_payload(
+        &self,
+        start: usize,
+        header: JsonbHeader,
+        header_offset: usize,
+    ) -> std::result::Result<(), usize> {
+        let payload_start = start + header_offset;
+        let payload_size = header.payload_size();
+        let payload_end = payload_start + payload_size;
+
+        match header.element_type() {
+            ElementType::NULL | ElementType::TRUE | ElementType::FALSE => {
+                if payload_size != 0 {
+                    return Err(start + 1);
+                }
+                // SQLite accepts these only as their bare one-byte headers
+                // (jsonbValidityCheck requires n+sz==1), so an extended-size
+                // encoding of the empty payload like x'C000' is malformed.
+                if header_offset != 1 {
+                    return Err(start + 1);
+                }
+                Ok(())
+            }
+            ElementType::INT => {
+                if payload_size == 0 {
+                    return Err(start + 1);
+                }
+                let mut pos = payload_start;
+                if self.data.get(pos) == Some(&b'-') {
+                    pos += 1;
+                    if payload_size < 2 {
+                        return Err(start + 1);
+                    }
+                }
+                for (offset, byte) in self.data[pos..payload_end].iter().enumerate() {
+                    if !byte.is_ascii_digit() {
+                        return Err(pos + offset + 1);
+                    }
+                }
+                Ok(())
+            }
+            ElementType::INT5 => {
+                if payload_size == 0 {
+                    return Err(start + 1);
+                }
+                // An INT5 payload is a hexadecimal literal: [-]0x<hex digits>.
+                if payload_size < 3 {
+                    return Err(start + 1);
+                }
+                let mut pos = payload_start;
+                if self.data[pos] == b'-' {
+                    if payload_size < 4 {
+                        return Err(start + 1);
+                    }
+                    pos += 1;
+                }
+                if self.data[pos] != b'0' {
+                    return Err(start + 1);
+                }
+                if !matches!(self.data[pos + 1], b'x' | b'X') {
+                    return Err(pos + 2);
+                }
+                pos += 2;
+                for (offset, byte) in self.data[pos..payload_end].iter().enumerate() {
+                    if !byte.is_ascii_hexdigit() {
+                        return Err(pos + offset + 1);
+                    }
+                }
+                Ok(())
+            }
+            element_type @ (ElementType::FLOAT | ElementType::FLOAT5) => {
+                if payload_size == 0 {
+                    return Err(start + 1);
+                }
+                validate_float_payload(self.data, start, payload_start, payload_end, element_type)
+            }
+            element_type @ (ElementType::TEXT
+            | ElementType::TEXTJ
+            | ElementType::TEXT5
+            | ElementType::TEXTRAW) => {
+                // Like SQLite, both checks accept text payloads that are not
+                // UTF-8 (a raw 0xFF passes in every text type). Readers
+                // decode such bytes as U+FFFD.
+                validate_text_payload(self.data, payload_start, payload_end, element_type)
+            }
+            _ => Err(start + 1),
+        }
+    }
+
+    /// Reads the header of the element at `pos`, and does the checks that each
+    /// element gets: the header parses, the element ends at or before `end`, a
+    /// key is text, `depth` is not too deep, and a strict check gets no wide
+    /// 8-byte size. Returns the header, its length and where the element ends.
+    ///
+    /// Each of these checks reports the 1-based offset of `pos`, so their order
+    /// does not change the result.
+    #[inline(always)]
+    fn check_header(
+        &self,
+        pos: usize,
+        end: usize,
+        depth: usize,
+        is_key: bool,
+    ) -> std::result::Result<(JsonbHeader, usize, usize), usize> {
+        let Ok((header, header_offset)) = JsonbHeader::from_slice(pos, self.data) else {
+            return Err(pos + 1);
+        };
+        // The 8-byte size marker lets a header declare a payload close to
+        // usize::MAX, so the end must be checked for an overflow.
+        let Some(element_end) = pos
+            .checked_add(header_offset)
+            .and_then(|payload_start| payload_start.checked_add(header.payload_size()))
+        else {
+            return Err(pos + 1);
+        };
+        if element_end > end {
+            return Err(pos + 1);
+        }
+        if is_key && !header.element_type().is_valid_key() {
+            return Err(pos + 1);
+        }
+        if depth > MAX_JSON_DEPTH {
+            return Err(pos + 1);
+        }
+        // SQLite reads the 8-byte size encoding (header nibble 15) with a
+        // 32-bit size, so jsonbPayloadSize accepts the header only when
+        // the first four size bytes are zero. Our own writer can emit
+        // larger sizes, which the lenient check keeps accepting.
+        if self.strict
+            && self.data[pos] >> 4 == 15
+            && (pos + 9 > self.data.len() || self.data[pos + 1..pos + 5] != [0, 0, 0, 0])
+        {
+            return Err(pos + 1);
+        }
+        Ok((header, header_offset, element_end))
     }
 }
 
@@ -4218,155 +4353,6 @@ fn check_lenient_scalar(start: usize, header: JsonbHeader) -> std::result::Resul
         ElementType::RESERVED1 | ElementType::RESERVED2 | ElementType::RESERVED3 => Err(start + 1),
         _ => Ok(()),
     }
-}
-
-/// Validates the payload of the scalar element at `start`, whose header the
-/// caller has read and checked against the bounds of the element.
-#[inline(never)]
-fn validate_scalar_payload(
-    data: &[u8],
-    start: usize,
-    header: JsonbHeader,
-    header_offset: usize,
-    strict: bool,
-) -> std::result::Result<(), usize> {
-    let payload_start = start + header_offset;
-    let payload_size = header.payload_size();
-    let payload_end = payload_start + payload_size;
-
-    match header.element_type() {
-        ElementType::NULL | ElementType::TRUE | ElementType::FALSE => {
-            if payload_size != 0 {
-                return Err(start + 1);
-            }
-            // SQLite accepts these only as their bare one-byte headers
-            // (jsonbValidityCheck requires n+sz==1), so an extended-size
-            // encoding of the empty payload like x'C000' is malformed.
-            if strict && header_offset != 1 {
-                return Err(start + 1);
-            }
-            Ok(())
-        }
-        ElementType::INT => {
-            if payload_size == 0 {
-                return Err(start + 1);
-            }
-            if !strict {
-                return Ok(());
-            }
-            let mut pos = payload_start;
-            if data.get(pos) == Some(&b'-') {
-                pos += 1;
-                if payload_size < 2 {
-                    return Err(start + 1);
-                }
-            }
-            for (offset, byte) in data[pos..payload_end].iter().enumerate() {
-                if !byte.is_ascii_digit() {
-                    return Err(pos + offset + 1);
-                }
-            }
-            Ok(())
-        }
-        ElementType::INT5 => {
-            if payload_size == 0 {
-                return Err(start + 1);
-            }
-            if !strict {
-                return Ok(());
-            }
-            // An INT5 payload is a hexadecimal literal: [-]0x<hex digits>.
-            if payload_size < 3 {
-                return Err(start + 1);
-            }
-            let mut pos = payload_start;
-            if data[pos] == b'-' {
-                if payload_size < 4 {
-                    return Err(start + 1);
-                }
-                pos += 1;
-            }
-            if data[pos] != b'0' {
-                return Err(start + 1);
-            }
-            if !matches!(data[pos + 1], b'x' | b'X') {
-                return Err(pos + 2);
-            }
-            pos += 2;
-            for (offset, byte) in data[pos..payload_end].iter().enumerate() {
-                if !byte.is_ascii_hexdigit() {
-                    return Err(pos + offset + 1);
-                }
-            }
-            Ok(())
-        }
-        element_type @ (ElementType::FLOAT | ElementType::FLOAT5) => {
-            if payload_size == 0 {
-                return Err(start + 1);
-            }
-            if !strict {
-                return Ok(());
-            }
-            validate_float_payload(data, start, payload_start, payload_end, element_type)
-        }
-        element_type @ (ElementType::TEXT
-        | ElementType::TEXTJ
-        | ElementType::TEXT5
-        | ElementType::TEXTRAW) => {
-            // Like SQLite, both checks accept text payloads that are not
-            // UTF-8 (a raw 0xFF passes in every text type). Readers
-            // decode such bytes as U+FFFD.
-            if strict {
-                return validate_text_payload(data, payload_start, payload_end, element_type);
-            }
-            Ok(())
-        }
-        _ => Err(start + 1),
-    }
-}
-
-/// Reads the header of the child element at `pos` of a container whose payload
-/// ends at `payload_end`, and does the checks of [validate_element] on it:
-/// the header parses, the child ends inside the container, a key is text,
-/// `depth` is not too deep, and a strict check gets no wide 8-byte size.
-/// Returns the header, its length and where the child ends.
-///
-/// Each of these checks reports the 1-based offset of `pos`, so their order
-/// does not change the result.
-#[inline(always)]
-fn check_child_header(
-    data: &[u8],
-    pos: usize,
-    payload_end: usize,
-    depth: usize,
-    strict: bool,
-    is_key: bool,
-) -> std::result::Result<(JsonbHeader, usize, usize), usize> {
-    let Ok((header, header_offset)) = JsonbHeader::from_slice(pos, data) else {
-        return Err(pos + 1);
-    };
-    let Some(child_end) = pos
-        .checked_add(header_offset)
-        .and_then(|end| end.checked_add(header.payload_size()))
-    else {
-        return Err(pos + 1);
-    };
-    if child_end > payload_end {
-        return Err(pos + 1);
-    }
-    if is_key && !header.element_type().is_valid_key() {
-        return Err(pos + 1);
-    }
-    if depth > MAX_JSON_DEPTH {
-        return Err(pos + 1);
-    }
-    if strict
-        && data[pos] >> 4 == 15
-        && (pos + 9 > data.len() || data[pos + 1..pos + 5] != [0, 0, 0, 0])
-    {
-        return Err(pos + 1);
-    }
-    Ok((header, header_offset, child_end))
 }
 
 /// Validates a text payload the way jsonbValidityCheck does. TEXTRAW
