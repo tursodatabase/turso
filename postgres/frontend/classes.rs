@@ -881,6 +881,22 @@ impl Catalog for PostgresCatalog {
         ctx: &CmdContext<'_>,
         cmd: &CatalogCmd<'_>,
     ) -> turso_core::Result<()> {
+        // FIXME: These two commands return before the catalog of SQLite sees
+        // them. A schema has no row in `sqlite_schema`, and the catalog of
+        // SQLite stores no namespaces, so it refuses both commands with an
+        // error. Every other command goes to it first, for its
+        // `sqlite_schema` rows, and gets its class rows below. A catalog
+        // that says for each command whether the catalog of SQLite has a
+        // part in it would replace this early return.
+        match cmd {
+            CatalogCmd::CreateSchema(schema) => {
+                return crate::namespaces::emit_create_schema(program, ctx, schema)
+            }
+            CatalogCmd::DropSchema(schema) => {
+                return crate::namespaces::emit_drop_schema(program, ctx, schema)
+            }
+            _ => {}
+        }
         SqliteCatalog.emit(program, ctx, cmd)?;
         match cmd {
             CatalogCmd::CreateTable(table) => {

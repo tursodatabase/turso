@@ -164,9 +164,6 @@ pub const TEMP_SCHEMA_TABLE_NAME: &str = "sqlite_temp_schema";
 pub const TEMP_SCHEMA_TABLE_NAME_ALT: &str = "sqlite_temp_master";
 pub const SQLITE_SEQUENCE_TABLE_NAME: &str = "sqlite_sequence";
 pub const TURSO_TYPES_TABLE_NAME: &str = "__turso_internal_types";
-/// The table of the main database that keeps the id and name of each
-/// namespace.
-pub const TURSO_NAMESPACES_TABLE_NAME: &str = "__turso_internal_namespaces";
 pub const DBSP_TABLE_PREFIX: &str = "__turso_internal_dbsp_state_v";
 /// Hidden per-view value-multiset table backing MIN/MAX and DISTINCT
 /// aggregates.
@@ -1287,12 +1284,13 @@ pub struct Schema {
     /// under their mangled names, as the dialect of the database says.
     supports_namespaces: bool,
 
-    /// The namespaces of a database without a namespaces table, as the
+    /// The namespaces of a database that stores no namespaces yet, as the
     /// dialect of the database says.
-    default_namespaces: &'static [&'static str],
+    default_namespaces: &'static [(NamespaceId, &'static str)],
 
     /// Whether the names of the namespaces are loaded. They come from the
-    /// namespaces table, which is read after the schema rows.
+    /// table that the catalog of the dialect stores them in, which is read
+    /// after the schema rows.
     namespace_names_loaded: bool,
 
     /// The largest [BTreeTable::schema_order] that a table of this schema got.
@@ -1448,9 +1446,13 @@ impl SchemaBuilder {
         self
     }
 
-    /// The names of the namespaces that every database has.
-    pub(crate) fn default_namespaces(mut self, names: &'static [&'static str]) -> Self {
-        self.schema.default_namespaces = names;
+    /// The namespaces that every database has, with their ids. No
+    /// statement drops them.
+    pub(crate) fn default_namespaces(
+        mut self,
+        namespaces: &'static [(NamespaceId, &'static str)],
+    ) -> Self {
+        self.schema.default_namespaces = namespaces;
         self
     }
 
@@ -1619,7 +1621,7 @@ impl Schema {
     }
 
     /// The namespaces of the schema, with their names: the ones
-    /// that have a row in the namespaces table.
+    /// that the catalog of the dialect stores.
     pub fn namespaces(&self) -> impl Iterator<Item = (NamespaceId, &str)> {
         self.namespaces
             .iter()
@@ -1627,7 +1629,7 @@ impl Schema {
     }
 
     /// The name of namespace `id`. None for the root and for a
-    /// namespace that has objects but no row in the namespaces table.
+    /// namespace that has objects but that the catalog does not store.
     pub fn namespace_name(&self, id: NamespaceId) -> Option<&str> {
         self.namespaces.get(&id)?.name.as_deref()
     }
@@ -1661,37 +1663,36 @@ impl Schema {
 
     /// Makes sure namespace `id` exists before an object stored under it is
     /// added, since the schema rows of a namespace's objects are read
-    /// before the namespaces table.
+    /// before the names of the namespaces.
     fn add_namespace_of_object(&mut self, id: NamespaceId) {
         self.namespaces.entry(id).or_default();
     }
 
-    /// Records the names of the namespaces from the `(id, name)` rows of the
-    /// namespaces table, and builds the materialized views that waited for
-    /// them. A database without a namespaces table has the default
-    /// namespaces. A schema that does not support namespaces has none.
+    /// Records the names of the namespaces from the `(id, name)` rows that
+    /// the catalog of the dialect stores, and builds the materialized views
+    /// that waited for them. `rows` is None for a database whose catalog
+    /// stores no namespaces: it has the default namespaces. A schema that
+    /// does not support namespaces has none.
     pub fn load_namespace_names(
         &mut self,
         dialect: &dyn crate::dialect::Dialect,
-        rows: &[(i64, String)],
+        rows: Option<&[(i64, String)]>,
     ) -> Result<()> {
         if !self.supports_namespaces {
             return Ok(());
         }
-        if !self.has_table(NamespaceId::ROOT, TURSO_NAMESPACES_TABLE_NAME) {
-            turso_assert!(rows.is_empty(), "namespace rows without a namespaces table");
-            for (index, name) in self.default_namespaces.iter().enumerate() {
-                let id = u32::try_from(index + 1).expect("few default namespaces");
-                self.name_namespace(NamespaceId::new(id), name);
+        if rows.is_none() {
+            for (id, name) in self.default_namespaces {
+                self.name_namespace(*id, name);
             }
         }
-        for (id, name) in rows {
+        for (id, name) in rows.unwrap_or_default() {
             let id = u32::try_from(*id)
                 .ok()
                 .filter(|id| *id != 0)
                 .ok_or_else(|| {
                     LimboError::Corrupt(format!(
-                        "{TURSO_NAMESPACES_TABLE_NAME} row of '{name}' has an invalid id: {id}"
+                        "the stored namespace '{name}' has an invalid id: {id}"
                     ))
                 })?;
             self.name_namespace(NamespaceId::new(id), name);

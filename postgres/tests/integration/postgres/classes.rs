@@ -511,8 +511,7 @@ fn a_database_with_relations_but_no_catalog_is_refused() {
         let conn = db
             .connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
-        conn.create_namespace("app").unwrap();
-        conn.prepare("CREATE TABLE app.t (x int)")
+        conn.prepare("CREATE TABLE public.t (x int)")
             .unwrap()
             .run_ignore_rows()
             .unwrap();

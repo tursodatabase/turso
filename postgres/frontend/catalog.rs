@@ -589,8 +589,8 @@ impl Dialect for PostgresDialect {
         crate::classes::row_security_policies(schema, namespace, name)
     }
 
-    fn default_namespaces(&self) -> &'static [&'static str] {
-        &["public"]
+    fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)] {
+        &[(crate::namespaces::PUBLIC_NAMESPACE, "public")]
     }
 
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool {

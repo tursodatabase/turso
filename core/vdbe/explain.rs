@@ -1987,16 +1987,16 @@ pub fn insn_to_row(
             ),
             Insn::AddNamespace {
                 db,
-                namespace,
+                namespace_reg,
                 name,
             } => (
                 "AddNamespace",
                 *db as i64,
-                i64::from(namespace.as_u32()),
+                *namespace_reg as i64,
                 0,
                 Value::build_text(name.clone()),
                 0,
-                format!("CREATE SCHEMA {name} id={}", namespace.as_u32()),
+                format!("CREATE SCHEMA {name} id=r[{namespace_reg}]"),
             ),
             Insn::DropNamespace { db, namespace } => (
                 "DropNamespace",

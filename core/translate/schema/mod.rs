@@ -1875,8 +1875,8 @@ pub(crate) fn check_default_type(column: &Column, resolver: &Resolver) -> Result
 }
 
 /// Translates `CREATE SCHEMA name`: a new namespace of the main
-/// database, recorded as a row of the namespaces table, under the next
-/// free id. Only a dialect that supports namespaces has them.
+/// database. The catalog of the dialect stores it and gives it its id.
+/// Only a dialect that supports namespaces has them.
 pub fn translate_create_schema(
     name: &ast::Name,
     resolver: &Resolver,
@@ -1894,22 +1894,22 @@ pub fn translate_create_schema(
     {
         bail_parse_error!("schema {normalized_name} already exists");
     }
-    let id = resolver.with_schema(MAIN_DB_ID, |s| s.next_namespace_id());
     let schema_version = resolver.with_schema(MAIN_DB_ID, |s| s.schema_version);
     program.begin_write_on_database(MAIN_DB_ID, schema_version)?;
 
+    let id_reg = program.alloc_register();
     let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);
     resolver.catalog.dialect.catalog().emit(
         program,
         &cmd_context,
         &CatalogCmd::CreateSchema(CreateSchema {
-            id,
+            id_reg,
             name: &normalized_name,
         }),
     )?;
     program.emit_insn(Insn::AddNamespace {
         db: MAIN_DB_ID,
-        namespace: id,
+        namespace_reg: id_reg,
         name: normalized_name,
     });
     program.emit_insn(Insn::SetCookie {
@@ -1921,8 +1921,8 @@ pub fn translate_create_schema(
     Ok(())
 }
 
-/// Translates `DROP SCHEMA name`: removes the namespace's row from the
-/// namespaces table and forgets its name. The objects stored under its id
+/// Translates `DROP SCHEMA name`: the catalog of the dialect removes the
+/// namespace that it stores, and the schema forgets its name. The objects stored under its id
 /// stay until they are dropped, so the caller drops them first.
 pub fn translate_drop_schema(
     name: &ast::Name,

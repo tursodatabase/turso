@@ -1857,12 +1857,14 @@ pub enum Insn {
         seq_name: String,
     },
     /// Name a namespace in the in-memory schema, after CREATE SCHEMA
-    /// inserted its row into the namespaces table.
+    /// stored its row.
     AddNamespace {
         /// The database the namespace is stored in
         db: usize,
-        /// The namespace being created
-        namespace: NamespaceId,
+        /// The register that holds the id of the namespace being created.
+        /// The catalog of the dialect gives the id while the statement
+        /// runs.
+        namespace_reg: usize,
         /// The name of the namespace
         name: String,
     },
