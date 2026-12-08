@@ -42,6 +42,8 @@
 //!   catalog.
 //! - `table` works out the columns, the key, the SQL and the order of the
 //!   rows of a catalog once, for all that the generator writes.
+//! - `pin` reads the oids of the rule that says which objects are pinned,
+//!   and checks the rule against the rows of `pg_depend`.
 //! - `version` computes the version of the built-in rows of a catalog.
 //! - `emit` writes the struct, the table, the lookup, the SQL and the
 //!   built-in catalog of a catalog.
@@ -119,6 +121,9 @@ mod emit;
 #[path = "../../src/float_out.rs"]
 mod float_out;
 mod grammar;
+mod pin;
+#[path = "../../src/pinned.rs"]
+mod pinned;
 mod sql;
 mod table;
 #[path = "../../src/text_out.rs"]
@@ -137,15 +142,31 @@ pub enum SqlValue {
     Text(String),
 }
 
-/// The Rust source of a struct, a table and a built-in catalog for each
-/// catalog of the file, from the text of `postgres.bki`, the argument
-/// defaults of `system_functions.sql` and the rows of `initdb.bki`. Fails when the
-/// file has something this generator does not know: a command, a column
-/// type, a symbol or a quoting form. A new PostgreSQL release then stops
-/// the generation instead of producing wrong rows.
-pub fn generate(bki: &str, system_functions: &str, initdb: &str) -> Result<String, String> {
-    let catalogs = catalogs(bki, system_functions, initdb)?;
+/// The text of each file of `postgres/catalog/upstream` that the generator
+/// reads.
+#[derive(Clone, Copy)]
+pub struct Upstream<'a> {
+    /// `postgres.bki`: the columns and the indexes of each catalog.
+    pub bki: &'a str,
+    /// `system_functions.sql`: the argument defaults of the functions.
+    pub system_functions: &'a str,
+    /// `initdb.bki`: the rows of each catalog.
+    pub initdb: &'a str,
+    /// `pin_oids.h`: the oid ranges and the oid of the schema `public`.
+    pub pin_oids: &'a str,
+}
+
+/// The Rust source of the pin rule and of a struct, a table and a built-in
+/// catalog for each catalog of `postgres.bki`. Fails when a file has
+/// something this generator does not know: a command, a column type, a
+/// symbol or a quoting form. A new PostgreSQL release then stops the
+/// generation instead of producing wrong rows.
+pub fn generate(upstream: &Upstream) -> Result<String, String> {
+    let catalogs = catalogs(upstream)?;
+    let oids = pin::PinOids::parse(upstream.pin_oids)?;
+    let rule = pin::rule(&catalogs, &oids)?;
     let mut code = String::from(emit::HEADER);
+    pin::emit(&mut code, &oids, &rule);
     let mut tables = Vec::with_capacity(catalogs.len());
     for catalog in &catalogs {
         let table = Table::of_catalog(catalog)?;
@@ -156,12 +177,13 @@ pub fn generate(bki: &str, system_functions: &str, initdb: &str) -> Result<Strin
     Ok(code)
 }
 
-/// The catalogs of `bki`, the text of `postgres.bki`, with their rows in
-/// `initdb`, the text of `initdb.bki`, and the argument defaults of
-/// `system_functions`.
-fn catalogs(bki: &str, system_functions: &str, initdb: &str) -> Result<Vec<bki::Catalog>, String> {
-    let mut catalogs = bki::parse(bki).map_err(|error| format!("postgres.bki: {error}"))?;
-    bki::replace_rows(&mut catalogs, initdb).map_err(|error| format!("initdb.bki: {error}"))?;
+/// The catalogs of `postgres.bki`, with their rows in `initdb.bki` and the
+/// argument defaults of `system_functions.sql`.
+fn catalogs(upstream: &Upstream) -> Result<Vec<bki::Catalog>, String> {
+    let mut catalogs =
+        bki::parse(upstream.bki).map_err(|error| format!("postgres.bki: {error}"))?;
+    bki::replace_rows(&mut catalogs, upstream.initdb)
+        .map_err(|error| format!("initdb.bki: {error}"))?;
     // `initdb.bki` has the rows of each catalog but those that the
     // generated file leaves out. A catalog that is new in a release is
     // then not empty without a reason.
@@ -182,7 +204,7 @@ fn catalogs(bki: &str, system_functions: &str, initdb: &str) -> Result<Vec<bki::
             _ => {}
         }
     }
-    defaults::apply(&mut catalogs, system_functions)?;
+    defaults::apply(&mut catalogs, upstream.system_functions)?;
     Ok(catalogs)
 }
 
@@ -192,12 +214,8 @@ pub type BuiltinValues = Vec<Vec<SqlValue>>;
 /// The SQL values of the rows of each catalog of the file, under the name
 /// of the catalog, in the order of its table: what its built-in rows
 /// write. A test of `turso_pg_catalog` compares the built-in rows with them.
-pub fn builtin_values(
-    bki: &str,
-    system_functions: &str,
-    initdb: &str,
-) -> Result<Vec<(String, BuiltinValues)>, String> {
-    let catalogs = catalogs(bki, system_functions, initdb)?;
+pub fn builtin_values(upstream: &Upstream) -> Result<Vec<(String, BuiltinValues)>, String> {
+    let catalogs = catalogs(upstream)?;
     let mut values = Vec::with_capacity(catalogs.len());
     for catalog in &catalogs {
         let table = Table::of_catalog(catalog)?;
@@ -210,13 +228,16 @@ pub fn builtin_values(
 mod tests {
     use super::*;
 
-    const BKI: &str = include_str!("../../upstream/postgres.bki");
-    const SYSTEM_FUNCTIONS: &str = include_str!("../../upstream/system_functions.sql");
-    const INITDB: &str = include_str!("../../upstream/initdb.bki");
+    const UPSTREAM: Upstream = Upstream {
+        bki: include_str!("../../upstream/postgres.bki"),
+        system_functions: include_str!("../../upstream/system_functions.sql"),
+        initdb: include_str!("../../upstream/initdb.bki"),
+        pin_oids: include_str!("../../upstream/pin_oids.h"),
+    };
 
     #[test]
     fn the_file_of_postgresql_has_a_table_for_each_catalog() {
-        let code = generate(BKI, SYSTEM_FUNCTIONS, INITDB).unwrap();
+        let code = generate(&UPSTREAM).unwrap();
         // PostgreSQL 18 has 64 catalogs. The bootstrap gives it 3,397
         // functions, and `initdb` adds 16: those of `information_schema`,
         // of the Snowball dictionaries and of PL/pgSQL.
@@ -228,7 +249,7 @@ mod tests {
 
     #[test]
     fn the_defaults_of_system_functions_are_set_in_pg_proc() {
-        let catalogs = catalogs(BKI, SYSTEM_FUNCTIONS, INITDB).unwrap();
+        let catalogs = catalogs(&UPSTREAM).unwrap();
         let proc = catalogs.iter().find(|c| c.name == "pg_proc").unwrap();
         let column = |name: &str| proc.columns.iter().position(|c| c.name == name).unwrap();
         let with_defaults = proc
@@ -251,7 +272,7 @@ mod tests {
 
     #[test]
     fn a_catalog_whose_rows_are_left_out_says_why() {
-        let code = generate(BKI, SYSTEM_FUNCTIONS, INITDB).unwrap();
+        let code = generate(&UPSTREAM).unwrap();
         assert!(code.contains(
             "/// `pg_statistic` without rows: its rows are the statistics that `initdb` collects \
              about the catalogs of the cluster that it makes.\n\
@@ -262,15 +283,28 @@ mod tests {
 
     #[test]
     fn each_catalog_is_a_builtin_catalog() {
-        let code = generate(BKI, SYSTEM_FUNCTIONS, INITDB).unwrap();
+        let code = generate(&UPSTREAM).unwrap();
         assert!(code.contains("pub static BUILTIN_CATALOGS: [BuiltinCatalog; 64] = ["));
-        assert_eq!(code.matches("\npub const PG_").count(), 64);
+        assert_eq!(code.matches("_CATALOG: BuiltinCatalog = ").count(), 64);
         assert!(code.contains("    PG_PROC_CATALOG,\n"));
     }
 
     #[test]
+    fn the_pin_rule_has_the_oids_of_the_files_of_postgresql() {
+        let code = generate(&UPSTREAM).unwrap();
+        assert!(code.contains("pub const FIRST_GENBKI_OBJECT_ID: Oid = 10000;"));
+        assert!(code.contains("pub const FIRST_UNPINNED_OBJECT_ID: Oid = 12000;"));
+        assert!(code.contains("pub const FIRST_NORMAL_OBJECT_ID: Oid = 16384;"));
+        assert!(code.contains("pub const PG_PUBLIC_NAMESPACE: Oid = 2200;"));
+        assert!(code.contains(
+            "    large_object_catalog: 2613,\n    namespace_catalog: 2615,\n    \
+             public_namespace: PG_PUBLIC_NAMESPACE,\n    database_catalog: 1262,\n"
+        ));
+    }
+
+    #[test]
     fn the_builtin_values_are_in_the_order_of_the_table() {
-        let values = builtin_values(BKI, SYSTEM_FUNCTIONS, INITDB).unwrap();
+        let values = builtin_values(&UPSTREAM).unwrap();
         assert_eq!(values.len(), 64);
         let (_, pg_cast) = values.iter().find(|(name, _)| name == "pg_cast").unwrap();
         // pg_cast is in the order of its oid.

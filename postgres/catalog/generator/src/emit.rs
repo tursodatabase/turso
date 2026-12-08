@@ -5,7 +5,7 @@ use proc_macro2::{Delimiter, Ident, Spacing, Span, TokenStream, TokenTree};
 use quote::{format_ident, quote};
 
 use crate::column::Field;
-use crate::table::Table;
+use crate::table::{ObjectCatalog, Table};
 use crate::version::version;
 
 pub(crate) const HEADER: &str = "\
@@ -16,6 +16,7 @@ pub(crate) const HEADER: &str = "\
 
 use crate::builtin_rows::{put, Array, CatalogRow, CatalogRows, Vector};
 use crate::builtin_catalog::{CatalogTable, BuiltinRows, BuiltinCatalog, RowSink};
+use crate::pinned::PinRule;
 use crate::Oid;
 ";
 
@@ -187,6 +188,20 @@ fn emit_builtin_catalog(
             table.lookup_key.len()
         )
     };
+    // The catalog and the oid of the object of a row, for the pin rule.
+    let object = match table.object {
+        None => "None".to_string(),
+        Some(object) => {
+            let catalog = match object.catalog {
+                ObjectCatalog::Own => format!("<{struct_name} as CatalogTable>::OID"),
+                ObjectCatalog::Named(name) => {
+                    format!("<{} as CatalogTable>::OID", self::struct_name(name))
+                }
+                ObjectCatalog::Column(column) => format!("row.{column}"),
+            };
+            format!("Some(|row| ({catalog}, row.{}))", object.oid_column)
+        }
+    };
     let catalog_oid = table.catalog.oid;
     // On one line, as the values, which the formatter would put one on a line.
     let column_types: Vec<String> = table
@@ -208,7 +223,7 @@ pub const {table_name}_CATALOG: BuiltinCatalog = BuiltinCatalog {{
     oid: {catalog_oid},
     create_sql: {struct_name}::CREATE_SQL,
     index_sql: {struct_name}::INDEX_SQL,
-    rows: &CatalogRows::new(&{table_name}, {oid}, &[{key_columns}], {key_value}, {version:#010x}),
+    rows: &CatalogRows::new(&{table_name}, {oid}, &[{key_columns}], {key_value}, {object}, {version:#010x}),
 }};
 
 impl CatalogTable for {struct_name} {{
@@ -377,16 +392,63 @@ declare unique index pg_namespace_oid_index 2685 on pg_namespace using btree(oid
 
     #[test]
     fn a_catalog_whose_unique_index_is_on_text_keeps_the_order_of_the_file() {
-        let bki = "create pg_ts_dict 3600\n (\n dictname = name ,\n dictowner = oid\n )\n\
-                   open pg_ts_dict\ninsert ( b 1 )\ninsert ( a 2 )\nclose pg_ts_dict\n\
-                   declare unique index pg_ts_dict_name_index 3604 on pg_ts_dict using btree(dictname name_ops)\n";
+        let bki = "create pg_ts_config_map 3603\n (\n mapcfg = oid ,\n mapname = name\n )\n\
+                   open pg_ts_config_map\ninsert ( 1 b )\ninsert ( 2 a )\nclose pg_ts_config_map\n\
+                   declare unique index pg_ts_config_map_index 3609 on pg_ts_config_map using btree(mapname name_ops)\n";
         let catalogs = parse(bki).unwrap();
         let mut code = String::new();
         emit_catalog(&mut code, &catalogs[0]).unwrap();
-        let first = code.find("dictname: \"b\"").unwrap();
-        let second = code.find("dictname: \"a\"").unwrap();
+        let first = code.find("mapname: \"b\"").unwrap();
+        let second = code.find("mapname: \"a\"").unwrap();
         assert!(first < second);
-        assert!(code.contains("None, &[], None,"), "{code}");
+        // A row is not an object. It belongs to its configuration.
+        assert!(
+            code.contains(
+                "None, &[], None, Some(|row| (<PgTsConfig as CatalogTable>::OID, row.mapcfg)),"
+            ),
+            "{code}"
+        );
+    }
+
+    #[test]
+    fn a_row_with_an_oid_is_its_own_object_and_a_comment_names_its_object() {
+        let catalogs = parse(SMALL).unwrap();
+        let mut code = String::new();
+        emit_catalog(&mut code, &catalogs[0]).unwrap();
+        assert!(
+            code.contains("Some(|row| (<PgNamespace as CatalogTable>::OID, row.oid)),"),
+            "{code}"
+        );
+
+        let bki = "create pg_description 2609\n (\n objoid = oid ,\n classoid = oid ,\n \
+                   description = text FORCE NOT NULL\n )\n\
+                   open pg_description\ninsert ( 2200 2615 public )\nclose pg_description\n";
+        let catalogs = parse(bki).unwrap();
+        let mut code = String::new();
+        emit_catalog(&mut code, &catalogs[0]).unwrap();
+        assert!(
+            code.contains("Some(|row| (row.classoid, row.objoid)),"),
+            "{code}"
+        );
+    }
+
+    #[test]
+    fn built_in_rows_without_an_object_stop_the_generation() {
+        let bki = "create pg_ts_dict 3600\n (\n dictname = name ,\n dictowner = oid\n )\n\
+                   open pg_ts_dict\ninsert ( a 1 )\nclose pg_ts_dict\n";
+        let catalogs = parse(bki).unwrap();
+        let error = emit_catalog(&mut String::new(), &catalogs[0]).unwrap_err();
+        assert_eq!(
+            error,
+            "pg_ts_dict: the catalog has built-in rows and no object for a row: add it to \
+             ROW_OBJECTS"
+        );
+        // A catalog without rows needs none.
+        let bki = "create pg_ts_dict 3600\n (\n dictname = name ,\n dictowner = oid\n )\n";
+        let catalogs = parse(bki).unwrap();
+        let mut code = String::new();
+        emit_catalog(&mut code, &catalogs[0]).unwrap();
+        assert!(code.contains("None, &[], None, None,"), "{code}");
     }
 
     #[test]
@@ -432,7 +494,8 @@ declare unique index pg_namespace_oid_index 2685 on pg_namespace using btree(oid
     #[test]
     fn a_null_in_a_column_that_is_not_null_stops_the_generation() {
         let bki = "create pg_am 2601\n (\n oid = oid ,\n amtype = char\n )\n\
-                   open pg_am\ninsert ( 2 _null_ )\nclose pg_am\n";
+                   open pg_am\ninsert ( 2 _null_ )\nclose pg_am\n\
+                   declare unique index pg_am_oid_index 2652 on pg_am using btree(oid oid_ops)\n";
         let catalogs = parse(bki).unwrap();
         let error = emit_catalog(&mut String::new(), &catalogs[0]).unwrap_err();
         assert_eq!(

@@ -30,6 +30,55 @@ pub(crate) fn rows_are_left_out(name: &str) -> bool {
     ROWS_LEFT_OUT.iter().any(|(left_out, _)| *left_out == name)
 }
 
+/// The catalogs whose rows are not objects, each with the object that a row
+/// belongs to: the catalog of the object and the column with its oid.
+///
+/// A catalog whose rowid is its `oid` is not here: its row is an object of
+/// that catalog. Another catalog with built-in rows must be here, so that
+/// each built-in row has an object that the pin rule can decide on.
+const ROW_OBJECTS: [(&str, ObjectCatalog, &str); 9] = [
+    ("pg_aggregate", ObjectCatalog::Named("pg_proc"), "aggfnoid"),
+    ("pg_attribute", ObjectCatalog::Named("pg_class"), "attrelid"),
+    ("pg_depend", ObjectCatalog::Column("classid"), "objid"),
+    (
+        "pg_description",
+        ObjectCatalog::Column("classoid"),
+        "objoid",
+    ),
+    ("pg_index", ObjectCatalog::Named("pg_class"), "indexrelid"),
+    ("pg_init_privs", ObjectCatalog::Column("classoid"), "objoid"),
+    ("pg_range", ObjectCatalog::Named("pg_type"), "rngtypid"),
+    (
+        "pg_shdescription",
+        ObjectCatalog::Column("classoid"),
+        "objoid",
+    ),
+    (
+        "pg_ts_config_map",
+        ObjectCatalog::Named("pg_ts_config"),
+        "mapcfg",
+    ),
+];
+
+/// Where the catalog of the object of a row is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ObjectCatalog {
+    /// The catalog of the row: the row is the object.
+    Own,
+    /// The catalog with this name, for every row.
+    Named(&'static str),
+    /// The catalog whose oid is in this column of the row.
+    Column(&'static str),
+}
+
+/// The object that a row of a catalog belongs to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RowObject {
+    pub(crate) catalog: ObjectCatalog,
+    /// The column with the oid of the object.
+    pub(crate) oid_column: &'static str,
+}
+
 pub(crate) struct Table<'a> {
     pub(crate) catalog: &'a Catalog,
     /// The columns of the catalog, in the order of the file. The struct,
@@ -47,6 +96,9 @@ pub(crate) struct Table<'a> {
     /// columns, so that a lookup by a prefix of them is a binary search.
     pub(crate) lookup_key: Vec<usize>,
     pub(crate) sql: TableSql,
+    /// The object that a row belongs to. None for a catalog without `oid`
+    /// that is not in `ROW_OBJECTS`, which has no built-in rows.
+    pub(crate) object: Option<RowObject>,
     /// Why the rows of the catalog are left out, if they are.
     pub(crate) left_out: Option<&'static str>,
     /// The rows of the table, in the order of the key, or in the order of
@@ -111,6 +163,13 @@ impl<'a> Table<'a> {
             }
             rows = keys.into_iter().map(|(_, row)| row).collect();
         }
+        let object = row_object(catalog, &fields, oid_is_rowid).map_err(in_catalog)?;
+        if object.is_none() && !rows.is_empty() {
+            return Err(in_catalog(
+                "the catalog has built-in rows and no object for a row: add it to ROW_OBJECTS"
+                    .to_string(),
+            ));
+        }
         Ok(Self {
             catalog,
             fields,
@@ -118,6 +177,7 @@ impl<'a> Table<'a> {
             oid_is_rowid,
             lookup_key,
             sql,
+            object,
             left_out,
             rows,
         })
@@ -146,6 +206,46 @@ impl<'a> Table<'a> {
             })
             .collect()
     }
+}
+
+/// The object that a row of `catalog` belongs to: the row itself when its
+/// `oid` is the rowid, and else what `ROW_OBJECTS` says. Fails when a column
+/// of `ROW_OBJECTS` is not an oid that is never NULL.
+fn row_object(
+    catalog: &Catalog,
+    fields: &[Field],
+    oid_is_rowid: bool,
+) -> Result<Option<RowObject>, String> {
+    if oid_is_rowid {
+        return Ok(Some(RowObject {
+            catalog: ObjectCatalog::Own,
+            oid_column: "oid",
+        }));
+    }
+    let Some((_, object_catalog, oid_column)) = ROW_OBJECTS
+        .iter()
+        .find(|(name, _, _)| *name == catalog.name)
+    else {
+        return Ok(None);
+    };
+    let mut columns = vec![*oid_column];
+    if let ObjectCatalog::Column(column) = object_catalog {
+        columns.push(column);
+    }
+    for column in columns {
+        let is_oid = fields
+            .iter()
+            .any(|field| field.name == column && field.kind == ColumnKind::Oid && !field.nullable);
+        if !is_oid {
+            return Err(format!(
+                "ROW_OBJECTS names the column {column}, which is not an oid that is never NULL"
+            ));
+        }
+    }
+    Ok(Some(RowObject {
+        catalog: *object_catalog,
+        oid_column,
+    }))
 }
 
 /// The positions of the columns of the first unique index of `catalog`

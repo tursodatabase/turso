@@ -40,9 +40,20 @@ verbatim. `genbki.pl` does not read it, and `initdb` runs it after it loads
 which `postgres.bki` leaves out, and the generator sets `pronargdefaults` and
 `proargdefaults` in `pg_proc` from it.
 
-`../update.sh` produces the file by downloading the catalog files of a tag
+`pin_oids.h` is not a file of PostgreSQL. It has four `#define` lines of
+PostgreSQL, which `../update.sh` copies as they are: `FirstGenbkiObjectId`,
+`FirstUnpinnedObjectId` and `FirstNormalObjectId` from
+`src/include/access/transam.h`, and `PG_PUBLIC_NAMESPACE` from
+`pg_namespace_d.h`, which `genbki.pl` writes beside `postgres.bki`. They are
+the oids of the rule that says which objects are pinned. The rule itself is
+`IsPinnedObject` of `src/backend/catalog/catalog.c`, written again in
+`../src/pinned.rs`. The generator stops when a row of `pg_depend` in
+`initdb.bki` names a pinned object, which PostgreSQL never records, so a
+release that changes the rule does not pass without a change to that file.
+
+`../update.sh` produces `postgres.bki` by downloading the catalog files of a tag
 and running PostgreSQL's own `genbki.pl` on them. The result is copied here
-verbatim. Do not edit it.
+verbatim. Do not edit these files.
 
 `initdb.bki` is not a file of PostgreSQL either. `../update.sh` runs `initdb`
 of the release in a container of the `postgres` Docker image, and
@@ -75,8 +86,8 @@ Two runs with the same image give the same file. The file leaves out
 postgres/catalog/update.sh REL_18_4
 ```
 
-This replaces `postgres.bki`, `system_functions.sql`, `initdb.bki` and
-`VERSION`, and generates `src/generated.rs` again. It needs Docker for
+This replaces `postgres.bki`, `system_functions.sql`, `pin_oids.h`,
+`initdb.bki` and `VERSION`, and generates `src/generated.rs` again. It needs Docker for
 `initdb.bki`. The generator stops with an error when a new file has a column
 type or a quoting form that it does not know.
 

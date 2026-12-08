@@ -5,7 +5,34 @@
 
 use crate::builtin_rows::{put, Array, CatalogRow, CatalogRows, Vector};
 use crate::builtin_catalog::{CatalogTable, BuiltinRows, BuiltinCatalog, RowSink};
+use crate::pinned::PinRule;
 use crate::Oid;
+
+/// PostgreSQL's `FirstGenbkiObjectId`: `genbki.pl` gives the oids from here
+/// on to the rows that have no oid in the catalog data files. A smaller oid
+/// is written by hand and is the same in each release.
+pub const FIRST_GENBKI_OBJECT_ID: Oid = 10000;
+
+/// PostgreSQL's `FirstUnpinnedObjectId`: `initdb` gives the oids from here
+/// on to the objects that it makes after the objects that the system needs.
+pub const FIRST_UNPINNED_OBJECT_ID: Oid = 12000;
+
+/// PostgreSQL's `FirstNormalObjectId`: the first oid of an object that a
+/// statement creates.
+pub const FIRST_NORMAL_OBJECT_ID: Oid = 16384;
+
+/// PostgreSQL's `PG_PUBLIC_NAMESPACE`: the oid of the schema `public`.
+pub const PG_PUBLIC_NAMESPACE: Oid = 2200;
+
+/// The rule that says which objects are pinned, with the oids of this
+/// release of PostgreSQL.
+pub const PIN_RULE: PinRule = PinRule {
+    first_unpinned_object_id: FIRST_UNPINNED_OBJECT_ID,
+    large_object_catalog: 2613,
+    namespace_catalog: 2615,
+    public_namespace: PG_PUBLIC_NAMESPACE,
+    database_catalog: 1262,
+};
 
 /// A row of `pg_aggregate`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -227,7 +254,7 @@ pub const PG_AGGREGATE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2600,
     create_sql: PgAggregate::CREATE_SQL,
     index_sql: PgAggregate::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_AGGREGATE, None, &[0], Some(|row, column| match column { 0 => i64::from(row.aggfnoid), _ => unreachable!("the key has 1 columns") }), 0x34fb32c2),
+    rows: &CatalogRows::new(&PG_AGGREGATE, None, &[0], Some(|row, column| match column { 0 => i64::from(row.aggfnoid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgProc as CatalogTable>::OID, row.aggfnoid)), 0x34fb32c2),
 };
 
 impl CatalogTable for PgAggregate {
@@ -285,7 +312,7 @@ pub const PG_AM_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2601,
     create_sql: PgAm::CREATE_SQL,
     index_sql: PgAm::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_AM, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0xc29f9c3b),
+    rows: &CatalogRows::new(&PG_AM, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgAm as CatalogTable>::OID, row.oid)), 0xc29f9c3b),
 };
 
 impl CatalogTable for PgAm {
@@ -1287,7 +1314,7 @@ pub const PG_AMOP_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2602,
     create_sql: PgAmop::CREATE_SQL,
     index_sql: PgAmop::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_AMOP, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0xbc70c4ad),
+    rows: &CatalogRows::new(&PG_AMOP, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgAmop as CatalogTable>::OID, row.oid)), 0xbc70c4ad),
 };
 
 impl CatalogTable for PgAmop {
@@ -2054,7 +2081,7 @@ pub const PG_AMPROC_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2603,
     create_sql: PgAmproc::CREATE_SQL,
     index_sql: PgAmproc::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_AMPROC, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0xf628c125),
+    rows: &CatalogRows::new(&PG_AMPROC, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgAmproc as CatalogTable>::OID, row.oid)), 0xf628c125),
 };
 
 impl CatalogTable for PgAmproc {
@@ -2105,7 +2132,7 @@ pub const PG_ATTRDEF_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2604,
     create_sql: PgAttrdef::CREATE_SQL,
     index_sql: PgAttrdef::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_ATTRDEF, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0xa105d3c2),
+    rows: &CatalogRows::new(&PG_ATTRDEF, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgAttrdef as CatalogTable>::OID, row.oid)), 0xa105d3c2),
 };
 
 impl CatalogTable for PgAttrdef {
@@ -5334,7 +5361,7 @@ pub const PG_ATTRIBUTE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1249,
     create_sql: PgAttribute::CREATE_SQL,
     index_sql: PgAttribute::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_ATTRIBUTE, None, &[0, 4], Some(|row, column| match column { 0 => i64::from(row.attrelid), 1 => i64::from(row.attnum), _ => unreachable!("the key has 2 columns") }), 0x46724f0f),
+    rows: &CatalogRows::new(&PG_ATTRIBUTE, None, &[0, 4], Some(|row, column| match column { 0 => i64::from(row.attrelid), 1 => i64::from(row.attnum), _ => unreachable!("the key has 2 columns") }), Some(|row| (<PgClass as CatalogTable>::OID, row.attrelid)), 0x46724f0f),
 };
 
 impl CatalogTable for PgAttribute {
@@ -5393,7 +5420,7 @@ pub const PG_AUTH_MEMBERS_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1261,
     create_sql: PgAuthMembers::CREATE_SQL,
     index_sql: PgAuthMembers::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_AUTH_MEMBERS, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x8515b282),
+    rows: &CatalogRows::new(&PG_AUTH_MEMBERS, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgAuthMembers as CatalogTable>::OID, row.oid)), 0x8515b282),
 };
 
 impl CatalogTable for PgAuthMembers {
@@ -5469,7 +5496,7 @@ pub const PG_AUTHID_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1260,
     create_sql: PgAuthid::CREATE_SQL,
     index_sql: PgAuthid::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_AUTHID, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x6ae4e522),
+    rows: &CatalogRows::new(&PG_AUTHID, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgAuthid as CatalogTable>::OID, row.oid)), 0x6ae4e522),
 };
 
 impl CatalogTable for PgAuthid {
@@ -5757,7 +5784,7 @@ pub const PG_CAST_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2605,
     create_sql: PgCast::CREATE_SQL,
     index_sql: PgCast::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_CAST, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x1b33f10c),
+    rows: &CatalogRows::new(&PG_CAST, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgCast as CatalogTable>::OID, row.oid)), 0x1b33f10c),
 };
 
 impl CatalogTable for PgCast {
@@ -6254,7 +6281,7 @@ pub const PG_CLASS_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1259,
     create_sql: PgClass::CREATE_SQL,
     index_sql: PgClass::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_CLASS, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x8491b859),
+    rows: &CatalogRows::new(&PG_CLASS, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgClass as CatalogTable>::OID, row.oid)), 0x8491b859),
 };
 
 impl CatalogTable for PgClass {
@@ -7193,7 +7220,7 @@ pub const PG_COLLATION_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3456,
     create_sql: PgCollation::CREATE_SQL,
     index_sql: PgCollation::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_COLLATION, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x58d2109b),
+    rows: &CatalogRows::new(&PG_COLLATION, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgCollation as CatalogTable>::OID, row.oid)), 0x58d2109b),
 };
 
 impl CatalogTable for PgCollation {
@@ -7465,7 +7492,7 @@ pub const PG_CONSTRAINT_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2606,
     create_sql: PgConstraint::CREATE_SQL,
     index_sql: PgConstraint::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_CONSTRAINT, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x43350e73),
+    rows: &CatalogRows::new(&PG_CONSTRAINT, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgConstraint as CatalogTable>::OID, row.oid)), 0x43350e73),
 };
 
 impl CatalogTable for PgConstraint {
@@ -7649,7 +7676,7 @@ pub const PG_CONVERSION_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2607,
     create_sql: PgConversion::CREATE_SQL,
     index_sql: PgConversion::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_CONVERSION, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0xe2dc1681),
+    rows: &CatalogRows::new(&PG_CONVERSION, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgConversion as CatalogTable>::OID, row.oid)), 0xe2dc1681),
 };
 
 impl CatalogTable for PgConversion {
@@ -7717,7 +7744,7 @@ pub const PG_DATABASE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1262,
     create_sql: PgDatabase::CREATE_SQL,
     index_sql: PgDatabase::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_DATABASE, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0xa1e9d710),
+    rows: &CatalogRows::new(&PG_DATABASE, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgDatabase as CatalogTable>::OID, row.oid)), 0xa1e9d710),
 };
 
 impl CatalogTable for PgDatabase {
@@ -7762,7 +7789,7 @@ pub const PG_DB_ROLE_SETTING_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2964,
     create_sql: PgDbRoleSetting::CREATE_SQL,
     index_sql: PgDbRoleSetting::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_DB_ROLE_SETTING, None, &[0, 1], Some(|row, column| match column { 0 => i64::from(row.setdatabase), 1 => i64::from(row.setrole), _ => unreachable!("the key has 2 columns") }), 0x85f1b7f2),
+    rows: &CatalogRows::new(&PG_DB_ROLE_SETTING, None, &[0, 1], Some(|row, column| match column { 0 => i64::from(row.setdatabase), 1 => i64::from(row.setrole), _ => unreachable!("the key has 2 columns") }), None, 0x85f1b7f2),
 };
 
 impl CatalogTable for PgDbRoleSetting {
@@ -7814,7 +7841,7 @@ pub const PG_DEFAULT_ACL_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 826,
     create_sql: PgDefaultAcl::CREATE_SQL,
     index_sql: PgDefaultAcl::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_DEFAULT_ACL, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x4119d77d),
+    rows: &CatalogRows::new(&PG_DEFAULT_ACL, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgDefaultAcl as CatalogTable>::OID, row.oid)), 0x4119d77d),
 };
 
 impl CatalogTable for PgDefaultAcl {
@@ -9589,7 +9616,7 @@ pub const PG_DEPEND_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2608,
     create_sql: PgDepend::CREATE_SQL,
     index_sql: PgDepend::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_DEPEND, None, &[], None, 0x241e32bb),
+    rows: &CatalogRows::new(&PG_DEPEND, None, &[], None, Some(|row| (row.classid, row.objid)), 0x241e32bb),
 };
 
 impl CatalogTable for PgDepend {
@@ -15007,7 +15034,7 @@ pub const PG_DESCRIPTION_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2609,
     create_sql: PgDescription::CREATE_SQL,
     index_sql: PgDescription::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_DESCRIPTION, None, &[0, 1, 2], Some(|row, column| match column { 0 => i64::from(row.objoid), 1 => i64::from(row.classoid), 2 => i64::from(row.objsubid), _ => unreachable!("the key has 3 columns") }), 0x928226dc),
+    rows: &CatalogRows::new(&PG_DESCRIPTION, None, &[0, 1, 2], Some(|row, column| match column { 0 => i64::from(row.objoid), 1 => i64::from(row.classoid), 2 => i64::from(row.objsubid), _ => unreachable!("the key has 3 columns") }), Some(|row| (row.classoid, row.objoid)), 0x928226dc),
 };
 
 impl CatalogTable for PgDescription {
@@ -15059,7 +15086,7 @@ pub const PG_ENUM_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3501,
     create_sql: PgEnum::CREATE_SQL,
     index_sql: PgEnum::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_ENUM, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x874f3bfe),
+    rows: &CatalogRows::new(&PG_ENUM, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgEnum as CatalogTable>::OID, row.oid)), 0x874f3bfe),
 };
 
 impl CatalogTable for PgEnum {
@@ -15113,7 +15140,7 @@ pub const PG_EVENT_TRIGGER_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3466,
     create_sql: PgEventTrigger::CREATE_SQL,
     index_sql: PgEventTrigger::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_EVENT_TRIGGER, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0xbcc20d47),
+    rows: &CatalogRows::new(&PG_EVENT_TRIGGER, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgEventTrigger as CatalogTable>::OID, row.oid)), 0xbcc20d47),
 };
 
 impl CatalogTable for PgEventTrigger {
@@ -15169,7 +15196,7 @@ pub const PG_EXTENSION_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3079,
     create_sql: PgExtension::CREATE_SQL,
     index_sql: PgExtension::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_EXTENSION, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x447f2e19),
+    rows: &CatalogRows::new(&PG_EXTENSION, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgExtension as CatalogTable>::OID, row.oid)), 0x447f2e19),
 };
 
 impl CatalogTable for PgExtension {
@@ -15225,7 +15252,7 @@ pub const PG_FOREIGN_DATA_WRAPPER_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2328,
     create_sql: PgForeignDataWrapper::CREATE_SQL,
     index_sql: PgForeignDataWrapper::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_FOREIGN_DATA_WRAPPER, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x2f63b1db),
+    rows: &CatalogRows::new(&PG_FOREIGN_DATA_WRAPPER, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgForeignDataWrapper as CatalogTable>::OID, row.oid)), 0x2f63b1db),
 };
 
 impl CatalogTable for PgForeignDataWrapper {
@@ -15280,7 +15307,7 @@ pub const PG_FOREIGN_SERVER_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1417,
     create_sql: PgForeignServer::CREATE_SQL,
     index_sql: PgForeignServer::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_FOREIGN_SERVER, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x22825d0a),
+    rows: &CatalogRows::new(&PG_FOREIGN_SERVER, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgForeignServer as CatalogTable>::OID, row.oid)), 0x22825d0a),
 };
 
 impl CatalogTable for PgForeignServer {
@@ -15332,7 +15359,7 @@ pub const PG_FOREIGN_TABLE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3118,
     create_sql: PgForeignTable::CREATE_SQL,
     index_sql: PgForeignTable::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_FOREIGN_TABLE, None, &[0], Some(|row, column| match column { 0 => i64::from(row.ftrelid), _ => unreachable!("the key has 1 columns") }), 0x209e63da),
+    rows: &CatalogRows::new(&PG_FOREIGN_TABLE, None, &[0], Some(|row, column| match column { 0 => i64::from(row.ftrelid), _ => unreachable!("the key has 1 columns") }), None, 0x209e63da),
 };
 
 impl CatalogTable for PgForeignTable {
@@ -15566,7 +15593,7 @@ pub const PG_INDEX_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2610,
     create_sql: PgIndex::CREATE_SQL,
     index_sql: PgIndex::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_INDEX, None, &[0], Some(|row, column| match column { 0 => i64::from(row.indexrelid), _ => unreachable!("the key has 1 columns") }), 0xd6f7c5fc),
+    rows: &CatalogRows::new(&PG_INDEX, None, &[0], Some(|row, column| match column { 0 => i64::from(row.indexrelid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgClass as CatalogTable>::OID, row.indexrelid)), 0xd6f7c5fc),
 };
 
 impl CatalogTable for PgIndex {
@@ -15613,7 +15640,7 @@ pub const PG_INHERITS_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2611,
     create_sql: PgInherits::CREATE_SQL,
     index_sql: PgInherits::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_INHERITS, None, &[0, 2], Some(|row, column| match column { 0 => i64::from(row.inhrelid), 1 => i64::from(row.inhseqno), _ => unreachable!("the key has 2 columns") }), 0xf2c1ba77),
+    rows: &CatalogRows::new(&PG_INHERITS, None, &[0, 2], Some(|row, column| match column { 0 => i64::from(row.inhrelid), 1 => i64::from(row.inhseqno), _ => unreachable!("the key has 2 columns") }), None, 0xf2c1ba77),
 };
 
 impl CatalogTable for PgInherits {
@@ -15889,7 +15916,7 @@ pub const PG_INIT_PRIVS_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3394,
     create_sql: PgInitPrivs::CREATE_SQL,
     index_sql: PgInitPrivs::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_INIT_PRIVS, None, &[0, 1, 2], Some(|row, column| match column { 0 => i64::from(row.objoid), 1 => i64::from(row.classoid), 2 => i64::from(row.objsubid), _ => unreachable!("the key has 3 columns") }), 0xa40a49c6),
+    rows: &CatalogRows::new(&PG_INIT_PRIVS, None, &[0, 1, 2], Some(|row, column| match column { 0 => i64::from(row.objoid), 1 => i64::from(row.classoid), 2 => i64::from(row.objsubid), _ => unreachable!("the key has 3 columns") }), Some(|row| (row.classoid, row.objoid)), 0xa40a49c6),
 };
 
 impl CatalogTable for PgInitPrivs {
@@ -15949,7 +15976,7 @@ pub const PG_LANGUAGE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2612,
     create_sql: PgLanguage::CREATE_SQL,
     index_sql: PgLanguage::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_LANGUAGE, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0xed3b21f9),
+    rows: &CatalogRows::new(&PG_LANGUAGE, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgLanguage as CatalogTable>::OID, row.oid)), 0xed3b21f9),
 };
 
 impl CatalogTable for PgLanguage {
@@ -15994,7 +16021,7 @@ pub const PG_LARGEOBJECT_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2613,
     create_sql: PgLargeobject::CREATE_SQL,
     index_sql: PgLargeobject::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_LARGEOBJECT, None, &[0, 1], Some(|row, column| match column { 0 => i64::from(row.loid), 1 => i64::from(row.pageno), _ => unreachable!("the key has 2 columns") }), 0xf8a2859d),
+    rows: &CatalogRows::new(&PG_LARGEOBJECT, None, &[0, 1], Some(|row, column| match column { 0 => i64::from(row.loid), 1 => i64::from(row.pageno), _ => unreachable!("the key has 2 columns") }), None, 0xf8a2859d),
 };
 
 impl CatalogTable for PgLargeobject {
@@ -16044,7 +16071,7 @@ pub const PG_LARGEOBJECT_METADATA_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2995,
     create_sql: PgLargeobjectMetadata::CREATE_SQL,
     index_sql: PgLargeobjectMetadata::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_LARGEOBJECT_METADATA, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x16af5813),
+    rows: &CatalogRows::new(&PG_LARGEOBJECT_METADATA, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgLargeobjectMetadata as CatalogTable>::OID, row.oid)), 0x16af5813),
 };
 
 impl CatalogTable for PgLargeobjectMetadata {
@@ -16099,7 +16126,7 @@ pub const PG_NAMESPACE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2615,
     create_sql: PgNamespace::CREATE_SQL,
     index_sql: PgNamespace::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_NAMESPACE, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0xc7b37e18),
+    rows: &CatalogRows::new(&PG_NAMESPACE, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgNamespace as CatalogTable>::OID, row.oid)), 0xc7b37e18),
 };
 
 impl CatalogTable for PgNamespace {
@@ -16332,7 +16359,7 @@ pub const PG_OPCLASS_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2616,
     create_sql: PgOpclass::CREATE_SQL,
     index_sql: PgOpclass::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_OPCLASS, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0xa2b590bf),
+    rows: &CatalogRows::new(&PG_OPCLASS, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgOpclass as CatalogTable>::OID, row.oid)), 0xa2b590bf),
 };
 
 impl CatalogTable for PgOpclass {
@@ -17193,7 +17220,7 @@ pub const PG_OPERATOR_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2617,
     create_sql: PgOperator::CREATE_SQL,
     index_sql: PgOperator::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_OPERATOR, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x50244ec3),
+    rows: &CatalogRows::new(&PG_OPERATOR, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgOperator as CatalogTable>::OID, row.oid)), 0x50244ec3),
 };
 
 impl CatalogTable for PgOperator {
@@ -17391,7 +17418,7 @@ pub const PG_OPFAMILY_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2753,
     create_sql: PgOpfamily::CREATE_SQL,
     index_sql: PgOpfamily::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_OPFAMILY, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0xd5041022),
+    rows: &CatalogRows::new(&PG_OPFAMILY, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgOpfamily as CatalogTable>::OID, row.oid)), 0xd5041022),
 };
 
 impl CatalogTable for PgOpfamily {
@@ -17441,7 +17468,7 @@ pub const PG_PARAMETER_ACL_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 6243,
     create_sql: PgParameterAcl::CREATE_SQL,
     index_sql: PgParameterAcl::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_PARAMETER_ACL, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x2b293729),
+    rows: &CatalogRows::new(&PG_PARAMETER_ACL, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgParameterAcl as CatalogTable>::OID, row.oid)), 0x2b293729),
 };
 
 impl CatalogTable for PgParameterAcl {
@@ -17498,7 +17525,7 @@ pub const PG_PARTITIONED_TABLE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3350,
     create_sql: PgPartitionedTable::CREATE_SQL,
     index_sql: PgPartitionedTable::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_PARTITIONED_TABLE, None, &[0], Some(|row, column| match column { 0 => i64::from(row.partrelid), _ => unreachable!("the key has 1 columns") }), 0xffebc6b1),
+    rows: &CatalogRows::new(&PG_PARTITIONED_TABLE, None, &[0], Some(|row, column| match column { 0 => i64::from(row.partrelid), _ => unreachable!("the key has 1 columns") }), None, 0xffebc6b1),
 };
 
 impl CatalogTable for PgPartitionedTable {
@@ -17553,7 +17580,7 @@ pub const PG_POLICY_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3256,
     create_sql: PgPolicy::CREATE_SQL,
     index_sql: PgPolicy::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_POLICY, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0xc1a4aa75),
+    rows: &CatalogRows::new(&PG_POLICY, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgPolicy as CatalogTable>::OID, row.oid)), 0xc1a4aa75),
 };
 
 impl CatalogTable for PgPolicy {
@@ -21043,7 +21070,7 @@ pub const PG_PROC_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1255,
     create_sql: PgProc::CREATE_SQL,
     index_sql: PgProc::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_PROC, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0xef20e5fd),
+    rows: &CatalogRows::new(&PG_PROC, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgProc as CatalogTable>::OID, row.oid)), 0xef20e5fd),
 };
 
 impl CatalogTable for PgProc {
@@ -21100,7 +21127,7 @@ pub const PG_PUBLICATION_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 6104,
     create_sql: PgPublication::CREATE_SQL,
     index_sql: PgPublication::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_PUBLICATION, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x922071bf),
+    rows: &CatalogRows::new(&PG_PUBLICATION, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgPublication as CatalogTable>::OID, row.oid)), 0x922071bf),
 };
 
 impl CatalogTable for PgPublication {
@@ -21152,7 +21179,7 @@ pub const PG_PUBLICATION_NAMESPACE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 6237,
     create_sql: PgPublicationNamespace::CREATE_SQL,
     index_sql: PgPublicationNamespace::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_PUBLICATION_NAMESPACE, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0xb31bc6cf),
+    rows: &CatalogRows::new(&PG_PUBLICATION_NAMESPACE, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgPublicationNamespace as CatalogTable>::OID, row.oid)), 0xb31bc6cf),
 };
 
 impl CatalogTable for PgPublicationNamespace {
@@ -21207,7 +21234,7 @@ pub const PG_PUBLICATION_REL_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 6106,
     create_sql: PgPublicationRel::CREATE_SQL,
     index_sql: PgPublicationRel::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_PUBLICATION_REL, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x0271c476),
+    rows: &CatalogRows::new(&PG_PUBLICATION_REL, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgPublicationRel as CatalogTable>::OID, row.oid)), 0x0271c476),
 };
 
 impl CatalogTable for PgPublicationRel {
@@ -21270,7 +21297,7 @@ pub const PG_RANGE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3541,
     create_sql: PgRange::CREATE_SQL,
     index_sql: PgRange::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_RANGE, None, &[0], Some(|row, column| match column { 0 => i64::from(row.rngtypid), _ => unreachable!("the key has 1 columns") }), 0x074138da),
+    rows: &CatalogRows::new(&PG_RANGE, None, &[0], Some(|row, column| match column { 0 => i64::from(row.rngtypid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgType as CatalogTable>::OID, row.rngtypid)), 0x074138da),
 };
 
 impl CatalogTable for PgRange {
@@ -21322,7 +21349,7 @@ pub const PG_REPLICATION_ORIGIN_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 6000,
     create_sql: PgReplicationOrigin::CREATE_SQL,
     index_sql: PgReplicationOrigin::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_REPLICATION_ORIGIN, None, &[0], Some(|row, column| match column { 0 => i64::from(row.roident), _ => unreachable!("the key has 1 columns") }), 0x9b3a0812),
+    rows: &CatalogRows::new(&PG_REPLICATION_ORIGIN, None, &[0], Some(|row, column| match column { 0 => i64::from(row.roident), _ => unreachable!("the key has 1 columns") }), None, 0x9b3a0812),
 };
 
 impl CatalogTable for PgReplicationOrigin {
@@ -21377,7 +21404,7 @@ pub const PG_REWRITE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2618,
     create_sql: PgRewrite::CREATE_SQL,
     index_sql: PgRewrite::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_REWRITE, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x6a9349c7),
+    rows: &CatalogRows::new(&PG_REWRITE, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgRewrite as CatalogTable>::OID, row.oid)), 0x6a9349c7),
 };
 
 impl CatalogTable for PgRewrite {
@@ -21424,7 +21451,7 @@ pub const PG_SECLABEL_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3596,
     create_sql: PgSeclabel::CREATE_SQL,
     index_sql: PgSeclabel::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_SECLABEL, None, &[], None, 0x8e3dfa13),
+    rows: &CatalogRows::new(&PG_SECLABEL, None, &[], None, None, 0x8e3dfa13),
 };
 
 impl CatalogTable for PgSeclabel {
@@ -21481,7 +21508,7 @@ pub const PG_SEQUENCE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2224,
     create_sql: PgSequence::CREATE_SQL,
     index_sql: PgSequence::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_SEQUENCE, None, &[0], Some(|row, column| match column { 0 => i64::from(row.seqrelid), _ => unreachable!("the key has 1 columns") }), 0x6a2a4d2f),
+    rows: &CatalogRows::new(&PG_SEQUENCE, None, &[0], Some(|row, column| match column { 0 => i64::from(row.seqrelid), _ => unreachable!("the key has 1 columns") }), None, 0x6a2a4d2f),
 };
 
 impl CatalogTable for PgSequence {
@@ -21531,7 +21558,7 @@ pub const PG_SHDEPEND_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1214,
     create_sql: PgShdepend::CREATE_SQL,
     index_sql: PgShdepend::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_SHDEPEND, None, &[], None, 0xd5d04f0d),
+    rows: &CatalogRows::new(&PG_SHDEPEND, None, &[], None, None, 0xd5d04f0d),
 };
 
 impl CatalogTable for PgShdepend {
@@ -21579,7 +21606,7 @@ pub const PG_SHDESCRIPTION_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2396,
     create_sql: PgShdescription::CREATE_SQL,
     index_sql: PgShdescription::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_SHDESCRIPTION, None, &[0, 1], Some(|row, column| match column { 0 => i64::from(row.objoid), 1 => i64::from(row.classoid), _ => unreachable!("the key has 2 columns") }), 0x4db10ac2),
+    rows: &CatalogRows::new(&PG_SHDESCRIPTION, None, &[0, 1], Some(|row, column| match column { 0 => i64::from(row.objoid), 1 => i64::from(row.classoid), _ => unreachable!("the key has 2 columns") }), Some(|row| (row.classoid, row.objoid)), 0x4db10ac2),
 };
 
 impl CatalogTable for PgShdescription {
@@ -21625,7 +21652,7 @@ pub const PG_SHSECLABEL_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3592,
     create_sql: PgShseclabel::CREATE_SQL,
     index_sql: PgShseclabel::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_SHSECLABEL, None, &[], None, 0xb0f43fb6),
+    rows: &CatalogRows::new(&PG_SHSECLABEL, None, &[], None, None, 0xb0f43fb6),
 };
 
 impl CatalogTable for PgShseclabel {
@@ -21698,7 +21725,7 @@ pub const PG_STATISTIC_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2619,
     create_sql: PgStatistic::CREATE_SQL,
     index_sql: PgStatistic::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_STATISTIC, None, &[], None, 0xbcc8d066),
+    rows: &CatalogRows::new(&PG_STATISTIC, None, &[], None, None, 0xbcc8d066),
 };
 
 impl CatalogTable for PgStatistic {
@@ -21755,7 +21782,7 @@ pub const PG_STATISTIC_EXT_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3381,
     create_sql: PgStatisticExt::CREATE_SQL,
     index_sql: PgStatisticExt::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_STATISTIC_EXT, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0xfde2823c),
+    rows: &CatalogRows::new(&PG_STATISTIC_EXT, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgStatisticExt as CatalogTable>::OID, row.oid)), 0xfde2823c),
 };
 
 impl CatalogTable for PgStatisticExt {
@@ -21803,7 +21830,7 @@ pub const PG_STATISTIC_EXT_DATA_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3429,
     create_sql: PgStatisticExtData::CREATE_SQL,
     index_sql: PgStatisticExtData::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_STATISTIC_EXT_DATA, None, &[], None, 0x63029ee1),
+    rows: &CatalogRows::new(&PG_STATISTIC_EXT_DATA, None, &[], None, None, 0x63029ee1),
 };
 
 impl CatalogTable for PgStatisticExtData {
@@ -21868,7 +21895,7 @@ pub const PG_SUBSCRIPTION_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 6100,
     create_sql: PgSubscription::CREATE_SQL,
     index_sql: PgSubscription::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_SUBSCRIPTION, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0xa99dc474),
+    rows: &CatalogRows::new(&PG_SUBSCRIPTION, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgSubscription as CatalogTable>::OID, row.oid)), 0xa99dc474),
 };
 
 impl CatalogTable for PgSubscription {
@@ -21914,7 +21941,7 @@ pub const PG_SUBSCRIPTION_REL_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 6102,
     create_sql: PgSubscriptionRel::CREATE_SQL,
     index_sql: PgSubscriptionRel::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_SUBSCRIPTION_REL, None, &[1, 0], Some(|row, column| match column { 0 => i64::from(row.srrelid), 1 => i64::from(row.srsubid), _ => unreachable!("the key has 2 columns") }), 0x853ed20e),
+    rows: &CatalogRows::new(&PG_SUBSCRIPTION_REL, None, &[1, 0], Some(|row, column| match column { 0 => i64::from(row.srrelid), 1 => i64::from(row.srsubid), _ => unreachable!("the key has 2 columns") }), None, 0x853ed20e),
 };
 
 impl CatalogTable for PgSubscriptionRel {
@@ -21968,7 +21995,7 @@ pub const PG_TABLESPACE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1213,
     create_sql: PgTablespace::CREATE_SQL,
     index_sql: PgTablespace::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_TABLESPACE, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x7b0fcca8),
+    rows: &CatalogRows::new(&PG_TABLESPACE, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTablespace as CatalogTable>::OID, row.oid)), 0x7b0fcca8),
 };
 
 impl CatalogTable for PgTablespace {
@@ -22020,7 +22047,7 @@ pub const PG_TRANSFORM_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3576,
     create_sql: PgTransform::CREATE_SQL,
     index_sql: PgTransform::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_TRANSFORM, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x019256fe),
+    rows: &CatalogRows::new(&PG_TRANSFORM, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTransform as CatalogTable>::OID, row.oid)), 0x019256fe),
 };
 
 impl CatalogTable for PgTransform {
@@ -22087,7 +22114,7 @@ pub const PG_TRIGGER_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2620,
     create_sql: PgTrigger::CREATE_SQL,
     index_sql: PgTrigger::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_TRIGGER, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0xe6f15829),
+    rows: &CatalogRows::new(&PG_TRIGGER, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTrigger as CatalogTable>::OID, row.oid)), 0xe6f15829),
 };
 
 impl CatalogTable for PgTrigger {
@@ -22169,7 +22196,7 @@ pub const PG_TS_CONFIG_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3602,
     create_sql: PgTsConfig::CREATE_SQL,
     index_sql: PgTsConfig::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_TS_CONFIG, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0xf12fcd68),
+    rows: &CatalogRows::new(&PG_TS_CONFIG, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTsConfig as CatalogTable>::OID, row.oid)), 0xf12fcd68),
 };
 
 impl CatalogTable for PgTsConfig {
@@ -22785,7 +22812,7 @@ pub const PG_TS_CONFIG_MAP_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3603,
     create_sql: PgTsConfigMap::CREATE_SQL,
     index_sql: PgTsConfigMap::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_TS_CONFIG_MAP, None, &[0, 1, 2], Some(|row, column| match column { 0 => i64::from(row.mapcfg), 1 => i64::from(row.maptokentype), 2 => i64::from(row.mapseqno), _ => unreachable!("the key has 3 columns") }), 0x5aa65fef),
+    rows: &CatalogRows::new(&PG_TS_CONFIG_MAP, None, &[0, 1, 2], Some(|row, column| match column { 0 => i64::from(row.mapcfg), 1 => i64::from(row.maptokentype), 2 => i64::from(row.mapseqno), _ => unreachable!("the key has 3 columns") }), Some(|row| (<PgTsConfig as CatalogTable>::OID, row.mapcfg)), 0x5aa65fef),
 };
 
 impl CatalogTable for PgTsConfigMap {
@@ -22868,7 +22895,7 @@ pub const PG_TS_DICT_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3600,
     create_sql: PgTsDict::CREATE_SQL,
     index_sql: PgTsDict::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_TS_DICT, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x123eb993),
+    rows: &CatalogRows::new(&PG_TS_DICT, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTsDict as CatalogTable>::OID, row.oid)), 0x123eb993),
 };
 
 impl CatalogTable for PgTsDict {
@@ -22924,7 +22951,7 @@ pub const PG_TS_PARSER_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3601,
     create_sql: PgTsParser::CREATE_SQL,
     index_sql: PgTsParser::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_TS_PARSER, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0xb20b248d),
+    rows: &CatalogRows::new(&PG_TS_PARSER, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTsParser as CatalogTable>::OID, row.oid)), 0xb20b248d),
 };
 
 impl CatalogTable for PgTsParser {
@@ -22981,7 +23008,7 @@ pub const PG_TS_TEMPLATE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3764,
     create_sql: PgTsTemplate::CREATE_SQL,
     index_sql: PgTsTemplate::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_TS_TEMPLATE, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x6b4e13c2),
+    rows: &CatalogRows::new(&PG_TS_TEMPLATE, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTsTemplate as CatalogTable>::OID, row.oid)), 0x6b4e13c2),
 };
 
 impl CatalogTable for PgTsTemplate {
@@ -23681,7 +23708,7 @@ pub const PG_TYPE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1247,
     create_sql: PgType::CREATE_SQL,
     index_sql: PgType::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_TYPE, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0x3c8be152),
+    rows: &CatalogRows::new(&PG_TYPE, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgType as CatalogTable>::OID, row.oid)), 0x3c8be152),
 };
 
 impl CatalogTable for PgType {
@@ -23732,7 +23759,7 @@ pub const PG_USER_MAPPING_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1418,
     create_sql: PgUserMapping::CREATE_SQL,
     index_sql: PgUserMapping::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_USER_MAPPING, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), 0xd2708538),
+    rows: &CatalogRows::new(&PG_USER_MAPPING, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgUserMapping as CatalogTable>::OID, row.oid)), 0xd2708538),
 };
 
 impl CatalogTable for PgUserMapping {
