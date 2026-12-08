@@ -68,7 +68,8 @@ pub(crate) use oid::{check_oid_range, oid_input};
 pub(crate) use regclass::{parse_regclass, RegClassInput};
 pub(crate) use regtype::{regtype_oid_of_text, regtype_text};
 pub(crate) use resolve::{
-    resolve_type, resolve_user_type, type_exists, type_has_array, ResolvedType,
+    array_element_type, is_array_of_array, missing_type, resolve_type, resolve_user_type,
+    type_exists, type_has_array, ResolvedType,
 };
 pub use text::Text;
 pub(crate) use uuid::{random_uuid, uuid_bytes, uuid_output};
@@ -85,10 +86,7 @@ use std::sync::Arc;
 use turso_core::schema::SchemaBuilder;
 use turso_core::types::{Order, TextInput, Type};
 use turso_core::{Connection, Result};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_SCHEMA_NAME, SQLSTATE_SYNTAX_ERROR,
-    SQLSTATE_UNDEFINED_OBJECT,
-};
+use turso_pg_parser::sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_SYNTAX_ERROR};
 use turso_pg_parser::WrittenTypeName;
 
 /// What information_schema.columns says about the size of the values of a type: the
@@ -380,7 +378,7 @@ pub fn type_input(oid: i64) -> Option<TextInput> {
     built_in_type(oid)?.support.input()
 }
 
-// FIXME(pg-catalog): `lookup_type_name` is the one place that says what a type name written as text is. The names written in a statement do not come here yet: the translator of turso_pg_parser maps them by its own lists (`map_pg_type`, `cast_target_type`, and `BASE_TYPES`, `PSEUDO_TYPES` and `POLYMORPHIC_TYPES` in create_function.rs) and passes a name it does not know on, so `1::nosuchtype` is not refused. `pg_type_oid` of catalog.rs is not a lookup of a written name: it reads the type of a stored column, and knows names of SQLite such as `tinyint`. When casts, column types and function signatures resolve their type names here, those lists go away.
+// FIXME(pg-catalog): `lookup_type_name` is the one place that says what a type name written as text is. The names written in a statement do not come here yet: the translator of turso_pg_parser maps them by its own lists (`map_pg_type`, `cast_target_type`, and `BASE_TYPES`, `PSEUDO_TYPES` and `POLYMORPHIC_TYPES` in create_function.rs) and passes a name it does not know on. A cast is the exception: the translator asks `resolve_user_type` what the name of its type means, which refuses `1::nosuchtype`. `pg_type_oid` of catalog.rs is not a lookup of a written name: it reads the type of a stored column, and knows names of SQLite such as `tinyint`. When casts, column types and function signatures resolve their type names here, those lists go away.
 
 /// A type that a name written in SQL stands for.
 #[derive(Debug)]
@@ -416,31 +414,24 @@ pub(crate) fn lookup_type_name(conn: &Arc<Connection>, text: &str) -> Result<Nam
     let written = turso_pg_parser::parse_type_name(text).map_err(crate::error::sql_parse_error)?;
     let written_name = written.qualified_name();
     let Some((kind, array_dimensions)) = lookup_type(conn, &written) else {
-        let is_in_pg_catalog = written
-            .schema
-            .as_deref()
-            .is_none_or(|schema| schema == "pg_catalog");
-        if is_in_pg_catalog && only_postgres_has_type(&written.name) {
+        let schema = written.schema.as_deref();
+        let dimensions = written.array_dimensions as usize;
+        let array_of_array = is_array_of_array(conn, schema, &written.name, dimensions);
+        if let (false, Some(ResolvedType::OnlyInPostgres(_))) =
+            (array_of_array, resolve_type(conn, schema, &written.name))
+        {
             return Err(sqlstate_error(
                 SQLSTATE_FEATURE_NOT_SUPPORTED,
                 format!("type \"{written_name}\" is not supported"),
                 None,
             ));
         }
-        if let Some(schema) = written.schema.as_deref() {
-            if schema != "pg_catalog" && conn.qualifier(schema).is_none() {
-                return Err(sqlstate_error(
-                    SQLSTATE_INVALID_SCHEMA_NAME,
-                    format!("schema \"{schema}\" does not exist"),
-                    None,
-                ));
-            }
-        }
-        return Err(sqlstate_error(
-            SQLSTATE_UNDEFINED_OBJECT,
-            format!("type \"{written_name}\" does not exist"),
-            None,
-        ));
+        let written_name = match array_of_array {
+            true => format!("{written_name}{}", "[]".repeat(dimensions)),
+            false => written_name,
+        };
+        let (sqlstate, message) = missing_type(conn, schema, &written_name);
+        return Err(sqlstate_error(sqlstate, message, None));
     };
     let takes_modifiers = match kind {
         NamedTypeKind::BuiltIn { oid, .. } => type_modifier_input(oid).is_some(),
@@ -494,74 +485,19 @@ pub(crate) fn takes_no_type_modifier(name: &str) -> bool {
         .is_some_and(|row| type_modifier_input(i64::from(row.oid)).is_none())
 }
 
-/// Whether `typname` is a type of `pg_catalog` in PostgreSQL that tursopg
-/// has no pg_type row for, or the array of one.
-fn only_postgres_has_type(typname: &str) -> bool {
-    let element = typname.strip_prefix('_').unwrap_or(typname);
-    TYPES_ONLY_POSTGRES_HAS.contains(&typname) || TYPES_ONLY_POSTGRES_HAS.contains(&element)
+/// Whether PostgreSQL 18 has a type named `typname` in the schema `namespace`.
+pub(crate) fn pg_catalog_has_type(namespace: turso_pg_catalog::Oid, typname: &str) -> bool {
+    turso_pg_catalog::PG_TYPE
+        .iter()
+        .any(|row| row.typnamespace == namespace && row.typname == typname)
 }
-
-/// FIXME(pg-catalog): These are the types of `pg_catalog` in PostgreSQL 18 that have no row in `BUILT_IN_TYPES`, so that a name of one is refused as not supported and not as a type that does not exist. A name leaves this list when its type gets a row.
-const TYPES_ONLY_POSTGRES_HAS: [&str; 55] = [
-    "timetz",
-    "point",
-    "lseg",
-    "path",
-    "box",
-    "polygon",
-    "line",
-    "circle",
-    "regproc",
-    "money",
-    "regprocedure",
-    "regoper",
-    "regoperator",
-    "regconfig",
-    "regdictionary",
-    "regnamespace",
-    "regrole",
-    "regcollation",
-    "tid",
-    "xid",
-    "cid",
-    "xml",
-    "macaddr8",
-    "aclitem",
-    "refcursor",
-    "txid_snapshot",
-    "pg_lsn",
-    "tsvector",
-    "tsquery",
-    "gtsvector",
-    "jsonpath",
-    "pg_snapshot",
-    "xid8",
-    "bit",
-    "varbit",
-    "pg_node_tree",
-    "pg_ndistinct",
-    "pg_dependencies",
-    "pg_brin_bloom_summary",
-    "pg_brin_minmax_multi_summary",
-    "pg_mcv_list",
-    "int4multirange",
-    "nummultirange",
-    "tsmultirange",
-    "tstzmultirange",
-    "datemultirange",
-    "int8multirange",
-    "any",
-    "_record",
-    "int4range",
-    "numrange",
-    "tsrange",
-    "tstzrange",
-    "daterange",
-    "int8range",
-];
 
 fn lookup_type(conn: &Arc<Connection>, written: &WrittenTypeName) -> Option<(NamedTypeKind, u32)> {
     let schema = written.schema.as_deref();
+    let dimensions = written.array_dimensions as usize;
+    if is_array_of_array(conn, schema, &written.name, dimensions) {
+        return None;
+    }
     if schema.is_none_or(|schema| schema == "pg_catalog") {
         if let Some((oid, typname, dimensions_of_name)) = built_in_type_named(&written.name) {
             return Some((
@@ -570,14 +506,18 @@ fn lookup_type(conn: &Arc<Connection>, written: &WrittenTypeName) -> Option<(Nam
             ));
         }
     }
-    let kind = match resolve_type(conn, schema, &written.name)? {
+    let (resolved, dimensions_of_name) = match resolve_type(conn, schema, &written.name) {
+        Some(resolved) => (resolved, 0),
+        None => (array_element_type(conn, schema, &written.name)?, 1),
+    };
+    let kind = match resolved {
         ResolvedType::User(type_def) => NamedTypeKind::Custom {
             key: type_def.stored_name().to_string(),
         },
-        ResolvedType::BuiltIn(_) => return None,
+        ResolvedType::BuiltIn(_) | ResolvedType::OnlyInPostgres(_) => return None,
         ResolvedType::RowOfRelation => NamedTypeKind::RowOfRelation,
     };
-    Some((kind, written.array_dimensions))
+    Some((kind, written.array_dimensions + dimensions_of_name))
 }
 
 /// The oid and the typname of the built-in type whose pg_type row has the

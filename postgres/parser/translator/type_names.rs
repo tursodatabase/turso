@@ -17,6 +17,8 @@ pub enum TypeResolution {
     Created,
     /// A type that the statement drops, which may not exist.
     Dropped,
+    /// The type that a cast names, written with `dimensions` array brackets.
+    CastTarget { dimensions: usize },
 }
 
 /// Gives the key of the user type that `schema.name` means, or None.
@@ -85,9 +87,17 @@ impl PostgreSQLTranslator {
         &self,
         type_name: &pg_query::protobuf::TypeName,
     ) -> Result<WrittenType, ParseError> {
+        self.read_type_name_as(type_name, TypeResolution::Existing)
+    }
+
+    pub(super) fn read_type_name_as(
+        &self,
+        type_name: &pg_query::protobuf::TypeName,
+        resolution: TypeResolution,
+    ) -> Result<WrittenType, ParseError> {
         let location = usize::try_from(type_name.location).ok();
         let dimensions = type_name.array_bounds.len();
-        let base = match self.resolve(&type_name.names, location, TypeResolution::Existing)? {
+        let base = match self.resolve(&type_name.names, location, resolution)? {
             Some(key) => key,
             None => {
                 let name = object_name(&type_name.names, is_default_schema, "type")?;
@@ -151,7 +161,11 @@ impl PostgreSQLTranslator {
             [schema, name] => (Some(schema.as_str()), name),
             _ => return Ok(None),
         };
-        if schema.is_some_and(is_pg_catalog) && resolution != TypeResolution::Created {
+        let needs_no_key = match resolution {
+            TypeResolution::Existing | TypeResolution::Dropped => true,
+            TypeResolution::Created | TypeResolution::CastTarget { .. } => false,
+        };
+        if schema.is_some_and(is_pg_catalog) && needs_no_key {
             return Ok(None);
         }
         let key = resolver(schema, name, resolution)?;

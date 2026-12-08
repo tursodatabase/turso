@@ -4112,7 +4112,20 @@ impl PostgreSQLTranslator {
                     .type_name
                     .as_ref()
                     .ok_or_else(|| ParseError::internal_error("TypeCast missing type name"))?;
-                let written = self.read_type_name(pg_type_name);
+                let written = self.read_type_name_as(
+                    pg_type_name,
+                    TypeResolution::CastTarget {
+                        dimensions: pg_type_name.array_bounds.len(),
+                    },
+                );
+                let written = match written {
+                    Err(ParseError::Sqlstate {
+                        sqlstate: SQLSTATE_FEATURE_NOT_SUPPORTED,
+                        ..
+                    }) => written,
+                    Err(error) => return Err(error),
+                    Ok(_) => written,
+                };
                 if !pg_type_name.typmods.is_empty()
                     && !written.as_ref().is_ok_and(takes_modifier_in_cast)
                 {

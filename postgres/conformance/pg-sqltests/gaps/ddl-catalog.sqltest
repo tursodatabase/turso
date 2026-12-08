@@ -1430,14 +1430,10 @@ expect {
 expect @tursopg error {}
 
 # A built-in type is a type of pg_catalog and no other schema
-@compat-gap "syntax:schema-qualified-type"
 test a-built-in-type-is-not-a-type-of-public {
     SELECT 1::public.int4;
 }
 @sqlstate 42704
 expect error {
     type "public.int4" does not exist
-}
-expect @tursopg {
-    1
 }

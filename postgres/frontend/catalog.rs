@@ -1393,12 +1393,11 @@ impl SnapshotRows for PgNamespaceTable {
     const ESTIMATED_ROWS: u32 = 5;
 
     fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        let mut rows: Vec<_> = BUILTIN_SCHEMAS
-            .iter()
+        let mut rows: Vec<_> = builtin_schemas()
             .map(|(oid, name)| {
                 vec![
-                    Value::from_i64(*oid),
-                    Value::Text((*name).into()),
+                    Value::from_i64(i64::from(oid)),
+                    Value::Text(name.into()),
                     Value::from_i64(10), // nspowner (bootstrap superuser)
                     Value::Null,         // nspacl
                 ]
@@ -1433,14 +1432,21 @@ impl SnapshotRows for PgNamespaceTable {
     }
 }
 
-/// The schemas that PostgreSQL always has, with their fixed OIDs.
-const BUILTIN_SCHEMAS: [(i64, &str); 2] = [(11, "pg_catalog"), (11394, "information_schema")];
+const BUILTIN_SCHEMA_NAMES: [&str; 3] = ["pg_catalog", "pg_toast", "information_schema"];
+
+/// The schemas that PostgreSQL always has, with their OIDs in `PG_NAMESPACE`.
+pub(crate) fn builtin_schemas() -> impl Iterator<Item = (turso_pg_catalog::Oid, &'static str)> {
+    turso_pg_catalog::PG_NAMESPACE
+        .iter()
+        .filter(|row| BUILTIN_SCHEMA_NAMES.contains(&row.nspname))
+        .map(|row| (row.oid, row.nspname))
+}
 
 /// Whether pg_namespace lists schema `name`: one of the schemas that
 /// PostgreSQL always has, or a namespace stored in the main database,
 /// which is what CREATE SCHEMA creates and what public is.
 pub(crate) fn namespace_exists(conn: &Connection, name: &str) -> bool {
-    BUILTIN_SCHEMAS.iter().any(|(_, schema)| *schema == name)
+    BUILTIN_SCHEMA_NAMES.contains(&name)
         || conn
             .qualifier(name)
             .is_some_and(|namespace| !namespace.is_database())
@@ -1558,7 +1564,7 @@ fn information_schema_relations(conn: &Connection) -> Vec<InformationSchemaRelat
                 _ => return None,
             };
             let schema = namespaces.get(&row[namespace].as_int()?)?;
-            if BUILTIN_SCHEMAS.iter().any(|(_, builtin)| builtin == schema) {
+            if BUILTIN_SCHEMA_NAMES.contains(&schema.as_str()) {
                 return None;
             }
             Some(InformationSchemaRelation {
@@ -6012,6 +6018,22 @@ mod tests {
     use crate::{Database, Numeric, PlatformIO, StepResult};
 
     #[test]
+    fn builtin_schemas_are_the_rows_of_pg_namespace_with_the_same_oids() {
+        assert_eq!(builtin_schemas().count(), BUILTIN_SCHEMA_NAMES.len());
+        for name in BUILTIN_SCHEMA_NAMES {
+            let row = turso_pg_catalog::PG_NAMESPACE
+                .iter()
+                .find(|row| row.nspname == name)
+                .unwrap_or_else(|| panic!("{name} has no row in PG_NAMESPACE"));
+            assert!(builtin_schemas().any(|schema| schema == (row.oid, name)));
+        }
+        assert_eq!(
+            turso_pg_catalog::PgNamespace::by_oid(crate::procs::PG_CATALOG).map(|row| row.nspname),
+            Some("pg_catalog")
+        );
+    }
+
+    #[test]
     fn column_index_finds_a_column_by_its_name_in_the_declared_schema() {
         assert_eq!(column_index::<PgClassTable>("oid"), RelationRow::OID_COLUMN);
         assert_eq!(
@@ -6435,6 +6457,7 @@ mod tests {
                 vec![
                     vec![Value::build_text("information_schema")],
                     vec![Value::build_text("pg_catalog")],
+                    vec![Value::build_text("pg_toast")],
                     vec![Value::build_text("public")],
                 ]
             );
@@ -6478,7 +6501,7 @@ mod tests {
             let mut counts = conn.prepare("SELECT n FROM namespace_counts").unwrap();
             assert_eq!(
                 counts.run_collect_rows().unwrap(),
-                vec![vec![Value::from_i64(3)]]
+                vec![vec![Value::from_i64(4)]]
             );
         }
     }
@@ -6596,6 +6619,7 @@ mod tests {
                             Value::from_i64(2615)
                         ],
                         vec![Value::build_text("pg_catalog"), Value::from_i64(2615)],
+                        vec![Value::build_text("pg_toast"), Value::from_i64(2615)],
                         vec![Value::build_text("public"), Value::from_i64(2615)],
                     ]
                 );
@@ -6608,6 +6632,7 @@ mod tests {
                 vec![
                     vec![Value::build_text("information_schema")],
                     vec![Value::build_text("pg_catalog")],
+                    vec![Value::build_text("pg_toast")],
                     vec![Value::build_text("public")],
                 ]
             );
@@ -6675,7 +6700,7 @@ mod tests {
                     .unwrap()
                     .run_collect_rows()
                     .unwrap(),
-                vec![vec![Value::from_i64(3)]]
+                vec![vec![Value::from_i64(4)]]
             );
         }
     }

@@ -3394,7 +3394,7 @@ mod tests {
             };
             assert_eq!(
                 *rows.row().unwrap().get_value(0),
-                turso_core::Value::from_i64(4),
+                turso_core::Value::from_i64(5),
                 "{view}"
             );
         }

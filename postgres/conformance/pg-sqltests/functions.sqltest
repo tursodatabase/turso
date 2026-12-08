@@ -432,9 +432,9 @@ test pg-input-is-valid-catalog-row-type {
 expect {
     f
 }
-@sqlstate 42704
+@sqlstate 0A000
 expect @tursopg error {
-    type "pg_class" does not exist
+    type "pg_class" is not supported
 }
 
 test pg-input-error-info-date-out-of-range {

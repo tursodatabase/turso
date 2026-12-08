@@ -125,11 +125,11 @@ fn test_pg_set_config_empty_and_quoted_search_paths(db: TempDatabase) {
     );
     assert_eq!(
         query_integer(&conn, "SELECT COUNT(*) FROM pg_catalog.pg_namespace"),
-        [3]
+        [4]
     );
     assert_eq!(
         query_integer(&conn, "SELECT COUNT(*) FROM pg_namespace"),
-        [3]
+        [4]
     );
     conn.execute("SET search_path TO public").unwrap();
     assert_eq!(query_integer(&conn, "SELECT v FROM config_items"), [17]);
