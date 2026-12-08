@@ -1,7 +1,7 @@
 //! The `ON DELETE` and `ON UPDATE` actions of a foreign key, where the
 //! action changes rows of another schema.
 
-use super::{connect_with_foreign_keys, rows};
+use super::rows;
 use crate::common::TempDatabase;
 
 #[turso_macros::test]
@@ -9,7 +9,7 @@ fn on_delete_cascade_deletes_the_rows_of_another_schema(db: TempDatabase) {
     // GIVEN: two profiles of user 1 and one profile of user 2. The profiles
     // are in `public`, the users in `auth`, and the foreign key has
     // `ON DELETE CASCADE`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -33,7 +33,7 @@ fn on_delete_cascade_deletes_the_rows_of_another_schema(db: TempDatabase) {
 fn on_delete_cascade_deletes_a_row_that_has_the_key_of_its_parent(db: TempDatabase) {
     // GIVEN: a profile in `public` whose primary key is also a foreign key to
     // a user in `auth`, with `ON DELETE CASCADE`. The keys are UUIDs.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id uuid PRIMARY KEY);
@@ -58,7 +58,7 @@ fn on_delete_cascade_deletes_a_row_that_has_the_key_of_its_parent(db: TempDataba
 fn on_delete_set_null_clears_the_foreign_keys_in_another_schema(db: TempDatabase) {
     // GIVEN: a profile in `public` that references user 1 in `auth` with
     // `ON DELETE SET NULL`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -82,7 +82,7 @@ fn on_delete_set_null_clears_the_foreign_keys_in_another_schema(db: TempDatabase
 fn on_delete_set_default_moves_the_rows_to_the_default_parent(db: TempDatabase) {
     // GIVEN: a post in `public` by author 1 in `auth`. The foreign key has
     // `ON DELETE SET DEFAULT`, and the default is user 0, who exists.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -106,7 +106,7 @@ fn on_delete_set_default_moves_the_rows_to_the_default_parent(db: TempDatabase) 
 fn on_update_cascade_follows_a_key_of_another_schema(db: TempDatabase) {
     // GIVEN: an address in `public` that references the text code of a
     // country in `ref`, with `ON UPDATE CASCADE`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA ref;
          CREATE TABLE ref.countries (code text PRIMARY KEY, name text);
@@ -135,7 +135,7 @@ fn on_update_cascade_follows_a_key_of_another_schema(db: TempDatabase) {
 fn on_update_set_null_clears_the_foreign_keys_in_another_schema(db: TempDatabase) {
     // GIVEN: a profile in `public` that references user 1 in `auth` with
     // `ON UPDATE SET NULL`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -160,7 +160,7 @@ fn on_update_set_null_clears_the_foreign_keys_in_another_schema(db: TempDatabase
 fn on_update_cascade_follows_a_composite_key_of_another_schema(db: TempDatabase) {
     // GIVEN: sales lines in `sales` that reference items in `inventory` by
     // two columns, with `ON UPDATE CASCADE`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA inventory;
          CREATE SCHEMA sales;
@@ -198,7 +198,7 @@ fn on_delete_cascade_runs_through_three_schemas(db: TempDatabase) {
     // reference tenants in `org`. The two foreign keys have
     // `ON DELETE CASCADE`. Each of the two tenants has one user with one
     // profile.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA org;
          CREATE SCHEMA auth;
@@ -232,7 +232,7 @@ fn cascade_that_leaves_a_row_of_a_third_schema_without_a_parent_fails(db: TempDa
     // GIVEN: users in `auth` that reference tenants in `org` with
     // `ON DELETE CASCADE`, and an audit log in `public` that references the
     // users without an action. Tenant 1 has user 1, who has one log row.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA org;
          CREATE SCHEMA auth;
@@ -270,7 +270,7 @@ fn children_in_two_schemas_follow_their_own_delete_actions(db: TempDatabase) {
     // GIVEN: user 1 in `auth` with a profile in `public` and an invoice in
     // `billing`. The profile has `ON DELETE CASCADE`, and the invoice has
     // `ON DELETE SET NULL`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE SCHEMA billing;
@@ -306,7 +306,7 @@ fn the_action_of_the_key_that_is_declared_first_wins_on_one_column(db: TempDatab
     // foreign keys on one column. `profiles` declares `ON DELETE SET DEFAULT`
     // first and `ON DELETE SET NULL` second. `invoices` declares them in the
     // other order. Each table has a row of user 1.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -344,7 +344,7 @@ fn on_delete_restrict_fails_before_the_cascade_of_a_key_that_is_declared_after_i
     // GIVEN: a membership in `public` that references user 1 in `auth`
     // through two foreign keys. The first key has `ON DELETE RESTRICT`, and
     // the second key has `ON DELETE CASCADE`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -380,7 +380,7 @@ fn on_delete_restrict_fails_when_a_cascade_through_another_table_deletes_the_row
     // `billing` of that user and that profile. The profile follows its user
     // with `ON DELETE CASCADE`. The invoice follows its profile with
     // `ON DELETE CASCADE`, and references its user with `ON DELETE RESTRICT`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE SCHEMA billing;
@@ -436,7 +436,7 @@ fn gap_d_53_tursopg_returns_wrong_result_on_delete_restrict_after_a_cascade_of_t
     // GIVEN: a membership in `public` that references user 1 in `auth`
     // through two foreign keys. The first key has `ON DELETE CASCADE`, and
     // the second key has `ON DELETE RESTRICT`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -466,7 +466,7 @@ fn a_column_reference_before_a_table_foreign_key_applies_first(db: TempDatabase)
     // GIVEN: a profile of user 1 whose `user_id` column has
     // `REFERENCES auth.users ON DELETE SET NULL`, followed in the text by
     // `FOREIGN KEY (user_id) REFERENCES auth.users ON DELETE SET DEFAULT`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -495,7 +495,7 @@ fn a_table_foreign_key_before_a_column_reference_applies_first(db: TempDatabase)
     // before the column `user_id`, which has
     // `REFERENCES auth.users ON DELETE SET NULL`. The database was closed and
     // opened again, so the keys come from the stored SQL.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -510,7 +510,7 @@ fn a_table_foreign_key_before_a_column_reference_applies_first(db: TempDatabase)
     .unwrap();
     drop(conn);
     let db = db.reopen();
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
 
     // WHEN: user 1 is deleted.
     conn.execute("DELETE FROM auth.users WHERE id = 1").unwrap();
@@ -523,7 +523,7 @@ fn a_table_foreign_key_before_a_column_reference_applies_first(db: TempDatabase)
 #[turso_macros::test]
 fn create_table_accepts_a_column_reference_after_a_table_foreign_key(db: TempDatabase) {
     // GIVEN: a schema `auth` with a table of users.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -578,7 +578,7 @@ fn create_table_accepts_a_column_reference_after_a_table_foreign_key(db: TempDat
 #[turso_macros::test]
 fn create_table_refuses_a_column_restrict_after_a_table_foreign_key_action(db: TempDatabase) {
     // GIVEN: users in schema `auth` and teams in `public`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -653,7 +653,7 @@ fn gap_d_54_tursopg_returns_wrong_result_on_update_restrict_after_a_cascade_of_t
     // GIVEN: a post in `public` whose `author_id` references user 1 in `auth`
     // through two foreign keys. The first key has `ON UPDATE CASCADE`, and
     // the second key has `ON UPDATE RESTRICT`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -691,7 +691,7 @@ fn gap_d_55_tursopg_returns_wrong_result_on_delete_cascade_after_a_no_action_key
     // GIVEN: a membership in `public` that references user 1 in `auth`
     // through two foreign keys. The first key has no action, and the second
     // key has `ON DELETE CASCADE`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -725,7 +725,7 @@ fn gap_d_56_tursopg_returns_wrong_result_on_update_cascade_after_a_no_action_key
     // GIVEN: a post in `public` whose `author_id` references user 1 in `auth`
     // through two foreign keys. The first key has no action, and the second
     // key has `ON UPDATE CASCADE`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);

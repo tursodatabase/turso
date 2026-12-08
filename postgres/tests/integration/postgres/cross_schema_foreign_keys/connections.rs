@@ -2,9 +2,7 @@
 //! after the database is opened again, and on a connection that was open
 //! before. Also the checks in the MVCC journal mode.
 
-use super::{
-    connect_to_users_and_profiles, connect_with_foreign_keys, rows, switch_to_mvcc_journal_mode,
-};
+use super::{connect_to_users_and_profiles, rows, switch_to_mvcc_journal_mode};
 use crate::common::TempDatabase;
 
 #[turso_macros::test]
@@ -14,7 +12,7 @@ fn foreign_key_to_another_schema_is_checked_after_the_database_is_opened_again(d
     let conn = connect_to_users_and_profiles(&db);
     drop(conn);
     let db = db.reopen();
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
 
     // WHEN: a profile of user 99, who does not exist, is inserted.
     let error = conn
@@ -37,7 +35,7 @@ fn foreign_key_to_another_schema_is_checked_after_the_database_is_opened_again(d
 fn on_delete_cascade_into_another_schema_runs_after_the_database_is_opened_again(db: TempDatabase) {
     // GIVEN: a profile in `public` that references user 1 in `auth` with
     // `ON DELETE CASCADE`. The database was closed and opened again.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -51,7 +49,7 @@ fn on_delete_cascade_into_another_schema_runs_after_the_database_is_opened_again
     .unwrap();
     drop(conn);
     let db = db.reopen();
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
 
     // WHEN: user 1 is deleted.
     conn.execute("DELETE FROM auth.users WHERE id = 1").unwrap();
@@ -67,7 +65,7 @@ fn foreign_key_to_another_schema_is_checked_on_a_connection_that_was_open_before
     // GIVEN: a connection that was open before another connection created
     // `auth.users` with users 1 and 2, and `profiles` with profile 10 of
     // user 1.
-    let early = connect_with_foreign_keys(&db);
+    let early = db.connect_postgres();
     let creator = connect_to_users_and_profiles(&db);
 
     // WHEN: the first connection inserts a profile of user 99, who does not
@@ -90,7 +88,7 @@ fn row_that_another_connection_committed_in_another_schema_is_a_parent(db: TempD
     // GIVEN: two connections to a database with users 1 and 2 in `auth`.
     // The first connection has inserted user 3.
     let first = connect_to_users_and_profiles(&db);
-    let second = connect_with_foreign_keys(&db);
+    let second = db.connect_postgres();
     first
         .execute("INSERT INTO auth.users VALUES (3, 'cy@example.com')")
         .unwrap();
@@ -133,7 +131,7 @@ fn on_delete_cascade_into_another_schema_is_committed_in_mvcc_journal_mode(db: T
     // GIVEN: a database in the MVCC journal mode. A profile in `public`
     // references user 1 in `auth` with `ON DELETE CASCADE`.
     switch_to_mvcc_journal_mode(&db);
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
