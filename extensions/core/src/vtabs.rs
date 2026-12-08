@@ -612,7 +612,7 @@ pub struct Stmt {
 }
 
 impl Stmt {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         conn: *mut c_void,
         ctx: *mut c_void,

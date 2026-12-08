@@ -19,8 +19,8 @@
 //!
 //! [`dag::KeyColumn::ambiguous`]: crate::incremental::dag::KeyColumn::ambiguous
 
+use super::operator_table_and_index;
 use crate::function::{Func, FuncCtx, ScalarFunc};
-use crate::namespace::NamespaceId;
 use crate::schema::Schema;
 use crate::translate::collate::CollationSeq;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
@@ -49,22 +49,8 @@ impl MemberTable {
         view_name: &str,
         table_name: &str,
     ) -> Result<Self> {
-        let table = schema
-            .get_btree_table(NamespaceId::ROOT, table_name)
-            .ok_or_else(|| {
-                LimboError::InternalError(format!(
-                    "member table {table_name} of materialized view {view_name} not found"
-                ))
-            })?;
-        let index = schema
-            .get_indices(NamespaceId::ROOT, table_name)
-            .next()
-            .cloned()
-            .ok_or_else(|| {
-                LimboError::InternalError(format!(
-                    "member table {table_name} of materialized view {view_name} has no index"
-                ))
-            })?;
+        let (table, index) =
+            operator_table_and_index(schema, "member table", table_name, view_name)?;
         let key_width = table.columns().len() - 1;
         if index.columns.len() != key_width {
             return Err(LimboError::InternalError(format!(
@@ -329,7 +315,7 @@ pub(super) fn emit_add_to_member(
 /// `first_column..first_column + count` into registers from `dest`. With a
 /// whole class as the prefix, that is the member the class shows: the
 /// smallest under BINARY. Jump to `none_label` when no member has the prefix.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_first_member(
     program: &mut ProgramBuilder,
     table: &MemberTable,

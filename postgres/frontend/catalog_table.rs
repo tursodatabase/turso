@@ -38,7 +38,7 @@ use turso_core::{
 use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
-use turso_pg_catalog::{BuiltinRows, CatalogTable, PgDescription, PgEnum};
+use turso_pg_catalog::{BuiltinRows, CatalogTable, PgDescription, PgEnum, RowSink};
 use turso_sqlite::SqliteDialect;
 
 /// Each catalog that the frontend serves from its built-in rows and its
@@ -450,6 +450,31 @@ enum Current {
     Done,
 }
 
+/// The values of a built-in row, as the values of core.
+struct ValueRow<'a>(&'a mut Vec<Value>);
+
+impl RowSink for ValueRow<'_> {
+    fn null(&mut self) {
+        self.0.push(Value::Null);
+    }
+
+    fn integer(&mut self, value: i64) {
+        self.0.push(Value::from_i64(value));
+    }
+
+    fn real(&mut self, value: f64) {
+        self.0.push(Value::from_f64(value));
+    }
+
+    fn text(&mut self, value: &'static str) {
+        self.0.push(Value::from_text(value));
+    }
+
+    fn text_owned(&mut self, value: String) {
+        self.0.push(Value::from_text(value));
+    }
+}
+
 /// A cursor over the rows of a catalog: first the matching built-in rows,
 /// then the matching stored rows. It reads one row at a time.
 pub(crate) struct CatalogCursor {
@@ -579,7 +604,7 @@ impl CatalogCursor {
     fn advance(&mut self) -> IOResultOr<bool> {
         if let Some(index) = self.builtin.next() {
             self.row.clear();
-            self.catalog.rows.row(index, &mut self.row);
+            self.catalog.rows.row(index, &mut ValueRow(&mut self.row));
             self.current = Current::Builtin(index);
             return Ok(IOResult::Done(true));
         }

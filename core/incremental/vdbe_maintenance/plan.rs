@@ -222,6 +222,7 @@ fn synthesized_derived_table(
     columns: crate::alloc::Vec<crate::schema::Column>,
 ) -> BTreeTable {
     BTreeTable::new(
+        crate::schema::ident::SqliteIdentRules::get(),
         0,
         name.to_string(),
         crate::alloc::vec![],
@@ -996,6 +997,7 @@ pub(crate) fn plan_view(
         new_program_builder(connection, StatementAllocationSite::ProgramBuilder, || {
             ProgramBuilder::new_for_subprogram(
                 QueryMode::Normal,
+                resolver.schema().ident_rules(),
                 None,
                 ProgramBuilderOpts::new(8, 32, 8),
                 connection.mvcc_enabled(),
@@ -2025,6 +2027,7 @@ mod tests {
 
     fn test_table() -> Arc<BTreeTable> {
         Arc::new(BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             1,
             "t".to_string(),
             crate::alloc::vec![],

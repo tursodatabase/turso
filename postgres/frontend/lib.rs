@@ -16,6 +16,9 @@ mod enum_labels;
 mod error;
 mod function_choice;
 mod functions;
+mod identifiers;
+mod namespaces;
+mod oids;
 mod open;
 mod operators;
 mod options;
@@ -30,6 +33,7 @@ mod settings;
 mod statement;
 mod text;
 mod text_functions;
+mod typing;
 mod unnest;
 
 pub use catalog::PostgresDialect;

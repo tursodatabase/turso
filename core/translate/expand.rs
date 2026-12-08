@@ -70,7 +70,7 @@ use std::cell::{Cell, RefCell};
 /// have one more frame. The work before and after [parse_from] is in
 /// functions that are not inlined, so that this function adds few values to
 /// the frame of its caller.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(always)]
 pub(super) fn expand_select(
     columns: Vec<ResultColumn>,
@@ -97,7 +97,7 @@ pub(super) fn expand_select(
     let from_scope = BindScope {
         ctes: scope.ctes,
         nested_from_clause: true,
-        ..scope.parent.copied().unwrap_or_default()
+        ..scope.parent.copied().unwrap_or_else(|| scope.root())
     };
     parse_from(
         from,
@@ -123,7 +123,7 @@ pub(super) fn expand_select(
 
 /// Adds the tables of `from` to `table_references`. `from_scope` is the scope
 /// that the subqueries, views and CTEs of the FROM clause are planned in.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 pub fn parse_from(
     from: Option<FromClause>,
@@ -141,6 +141,12 @@ pub fn parse_from(
     let from_owned = unwrap_leading_from_groups(from_owned);
     let select_owned = from_owned.select;
     let joins_owned = from_owned.joins;
+    // Each item of the FROM clause adds one or more joined tables. Reserve
+    // them all at the start, because each growth of the list moves all the
+    // joined tables that it holds.
+    table_references
+        .joined_tables_mut()
+        .reserve(1 + joins_owned.len());
     let from_item_start = table_references.joined_tables().len();
     let has_right_or_full_join = any_right_or_full_join(&joins_owned);
     parse_from_clause_table(
@@ -198,7 +204,7 @@ fn any_right_or_full_join(joins: &[ast::JoinedSelectTable]) -> bool {
 /// Plans the joins that follow the first table of a FROM clause. This function
 /// is not inlined, so that its values are not in the frame of [parse_from]
 /// while the first table is planned.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn parse_joins(
     joins: Vec<ast::JoinedSelectTable>,
@@ -284,15 +290,18 @@ impl<'a> CteScope<'a> {
     ) -> Result<Self> {
         let mut definitions = Vec::with_capacity(with.ctes.len());
         for cte in with.ctes {
-            let name = normalize_ident(cte.tbl_name.as_str());
+            let name = normalize_ident(program.ident_rules(), cte.tbl_name.as_str());
             if definitions
                 .iter()
                 .any(|definition: &CteDefinition| definition.name == name)
             {
                 crate::bail_parse_error!("duplicate WITH table name: {}", cte.tbl_name.as_str());
             }
-            let references_itself = RecursiveRefCounter { cte_name: &name }
-                .count_select(&cte.select, &mut RecursiveRefScope::new())
+            let references_itself = RecursiveRefCounter {
+                cte_name: &name,
+                rules: program.ident_rules(),
+            }
+            .count_select(&cte.select, &mut RecursiveRefScope::new())
                 > 0;
             definitions.push(CteDefinition {
                 cte_id: program.alloc_cte_id(),
@@ -301,7 +310,7 @@ impl<'a> CteScope<'a> {
                 explicit_columns: cte
                     .columns
                     .iter()
-                    .map(|column| normalize_ident(column.col_name.as_str()))
+                    .map(|column| normalize_ident(program.ident_rules(), column.col_name.as_str()))
                     .collect(),
                 materialize_hint: cte.materialized == Materialized::Yes,
                 references_itself,
@@ -342,6 +351,7 @@ impl<'a> CteScope<'a> {
 ///   contains.
 struct RecursiveRefCounter<'a> {
     cte_name: &'a str,
+    rules: &'a dyn crate::schema::ident::IdentRules,
 }
 
 /// Names visible at the current point, innermost last. Each entry carries the
@@ -368,7 +378,7 @@ impl RecursiveRefCounter<'_> {
             return;
         };
         for cte in &with.ctes {
-            let name = normalize_ident(cte.tbl_name.as_str());
+            let name = normalize_ident(self.rules, cte.tbl_name.as_str());
             // The CTE's own name is visible inside its body, where it refers
             // to the nested CTE itself rather than the recursive table.
             scope.push((name, 0));
@@ -456,14 +466,14 @@ impl RecursiveRefCounter<'_> {
         match table {
             ast::SelectTable::Table(name, _, _) => {
                 if name.namespace.is_none() {
-                    self.name_weight(&normalize_ident(name.name.as_str()), scope)
+                    self.name_weight(&normalize_ident(self.rules, name.name.as_str()), scope)
                 } else {
                     0
                 }
             }
             ast::SelectTable::TableCall(name, args, _) => {
                 let mut count = if name.namespace.is_none() {
-                    self.name_weight(&normalize_ident(name.name.as_str()), scope)
+                    self.name_weight(&normalize_ident(self.rules, name.name.as_str()), scope)
                 } else {
                     0
                 };
@@ -544,7 +554,7 @@ impl RecursiveRefCounter<'_> {
                     if name.namespace.is_some() {
                         return 0;
                     }
-                    let name = normalize_ident(name.name.as_str());
+                    let name = normalize_ident(counter.rules, name.name.as_str());
                     // A direct reference only counts when nothing shadows the
                     // recursive table's name.
                     usize::from(
@@ -635,7 +645,7 @@ fn plan_cte(
             resolver,
             program,
             outer_query_refs,
-            Some(&body_scope),
+            &body_scope.nested(),
             QueryDestination::placeholder_for_subquery(),
             connection,
         )
@@ -712,7 +722,7 @@ fn prepare_recursive_cte_plan(
 ) -> Result<Plan> {
     let select = &cte_definition.select;
     let (first_recursive_query_index, recursive_compound_operator) =
-        find_recursive_cte_queries(cte_definition)?;
+        find_recursive_cte_queries(resolver.schema().ident_rules(), cte_definition)?;
     // Both arms read the same CTEs of the WITH clause of the body, so that a
     // MATERIALIZED CTE is computed once, as in SQLite.
     let ctes = select
@@ -736,7 +746,7 @@ fn prepare_recursive_cte_plan(
         resolver,
         program,
         outer_query_refs,
-        Some(body_scope),
+        &body_scope.nested(),
         QueryDestination::placeholder_for_subquery(),
         connection,
         false,
@@ -760,7 +770,7 @@ fn prepare_recursive_cte_plan(
         resolver,
         program,
         outer_query_refs,
-        Some(body_scope),
+        &body_scope.nested(),
         QueryDestination::placeholder_for_subquery(),
         connection,
         false,
@@ -773,6 +783,7 @@ fn prepare_recursive_cte_plan(
         recursive_query?,
         input_table_id,
         recursive_compound_operator,
+        body_scope,
         resolver,
         program,
         connection,
@@ -784,12 +795,14 @@ fn prepare_recursive_cte_plan(
 /// the index of the first recursive query and the operator in front of it.
 #[inline(never)]
 fn find_recursive_cte_queries(
+    rules: &dyn crate::schema::ident::IdentRules,
     cte_definition: &CteDefinition,
 ) -> Result<(usize, ast::CompoundOperator)> {
     let select = &cte_definition.select;
     let mut first_recursive_query_index = None;
     let ref_counter = RecursiveRefCounter {
         cte_name: &cte_definition.name,
+        rules,
     };
     // Nested CTEs defined at the body level are visible in every arm; bring
     // them into scope so shadowing and use-through-nested-CTE references are
@@ -900,7 +913,7 @@ fn set_recursive_input_table(
 /// Makes the plan of a recursive CTE from the plans of its initial and
 /// recursive queries. This function is not inlined, so that its values are not
 /// in the frame of [prepare_recursive_cte_plan] while the queries are planned.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn finish_recursive_cte_plan(
     cte_definition: &CteDefinition,
@@ -908,6 +921,7 @@ fn finish_recursive_cte_plan(
     recursive_query: Plan,
     input_table_id: TableInternalId,
     recursive_compound_operator: ast::CompoundOperator,
+    body_scope: &BindScope,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
@@ -926,6 +940,7 @@ fn finish_recursive_cte_plan(
         &select.order_by,
         &initial_query,
         &recursive_query,
+        &body_scope.root(),
         resolver,
     )?;
     // The emitter of a recursive CTE has no place to evaluate a subquery.
@@ -938,7 +953,7 @@ fn finish_recursive_cte_plan(
         }
     }
     let (limit, offset) = select.limit.clone().map_or(Ok((None, None)), |limit| {
-        parse_limit(limit, &BindScope::default(), resolver, program, connection)
+        parse_limit(limit, &body_scope.root(), resolver, program, connection)
     })?;
 
     Ok(Plan::RecursiveCte(Box::new(
@@ -1201,7 +1216,7 @@ fn prepare_subquery_plan(
             resolver,
             program,
             table_references.outer_query_refs(),
-            Some(from_scope),
+            &from_scope.nested(),
             QueryDestination::placeholder_for_subquery(),
             connection,
         )
@@ -1228,10 +1243,9 @@ fn prepare_lateral_subquery_plan(
     let lateral_scope = BindScope {
         parent: Some(from_scope),
         lateral: true,
-        ctes: from_scope.ctes,
         query: Some(&tables_on_the_left),
         computes_aggregates: true,
-        ..BindScope::default()
+        ..from_scope.root()
     };
     let outer_query_refs = lateral_scope.flatten(table_references)?;
     let plan = bind_select_plan(
@@ -1239,7 +1253,7 @@ fn prepare_lateral_subquery_plan(
         resolver,
         program,
         &outer_query_refs,
-        Some(&lateral_scope),
+        &lateral_scope.nested(),
         QueryDestination::placeholder_for_subquery(),
         connection,
     )?;
@@ -1273,7 +1287,7 @@ fn add_subquery_table(
     let cur_table_index = table_references.joined_tables().len();
     let identifier = maybe_alias
         .as_ref()
-        .map(|a| normalize_ident(a.name().as_str()))
+        .map(|a| normalize_ident(resolver.schema().ident_rules(), a.name().as_str()))
         .unwrap_or_else(|| format!("(subquery-{cur_table_index})"));
     let mut joined_table = JoinedTable::new_subquery_from_plan(
         identifier,
@@ -1335,7 +1349,7 @@ fn parse_join_group_table(
         resolver,
         program,
         table_references.outer_query_refs(),
-        Some(from_scope),
+        &from_scope.nested(),
         QueryDestination::placeholder_for_subquery(),
         connection,
     )?;
@@ -1353,7 +1367,7 @@ fn add_join_group_table(
     resolver: &Resolver,
     program: &mut ProgramBuilder,
 ) -> Result<()> {
-    let identifier = normalize_ident(alias.name().as_str());
+    let identifier = normalize_ident(resolver.schema().ident_rules(), alias.name().as_str());
     let (columns, column_types, join_columns) =
         parenthesized_join_output_columns(&mut subplan, resolver)?;
     let mut joined_table = JoinedTable::new_from_clause_subquery(
@@ -1365,10 +1379,13 @@ fn add_join_group_table(
             plan: Box::new(subplan),
             columns,
             column_types,
+            // The source columns of the join keep the names.
+            renamed_columns: crate::alloc::vec![],
             parenthesized_join_columns: Some(join_columns),
             result_columns_start_reg: None,
             materialized_cursor_id: None,
             cte: None,
+            rules: resolver.schema().ident_rules(),
         },
     );
     joined_table.has_alias = true;
@@ -1422,13 +1439,15 @@ fn parenthesized_join_output_columns(
         }
 
         let hidden_by_using = |column_name: &str| {
-            source_table
-                .join_info
-                .as_ref()
-                .is_some_and(|join| join.merges_column(column_name))
-                || next_using
-                    .iter()
-                    .any(|name| name.as_str().eq_ignore_ascii_case(column_name))
+            source_table.join_info.as_ref().is_some_and(|join| {
+                join.merges_column(source_table.table.ident_rules(), column_name)
+            }) || next_using.iter().any(|name| {
+                crate::schema::ident::same(
+                    resolver.schema().ident_rules(),
+                    name.as_str(),
+                    column_name,
+                )
+            })
         };
 
         let database_id = matches!(source_table.table, Table::BTree(_) | Table::Virtual(_))
@@ -1520,10 +1539,9 @@ fn parenthesized_join_output_columns(
             .filter(|(_, suffix)| suffix.chars().all(|ch| ch.is_ascii_digit()))
             .map_or(original_name.as_str(), |(base, _)| base);
         while let Some(previous_index) = columns[..column_index].iter().position(|column| {
-            column
-                .name
-                .as_deref()
-                .is_some_and(|name| name.eq_ignore_ascii_case(&column_name))
+            column.name.as_deref().is_some_and(|name| {
+                crate::schema::ident::same(resolver.schema().ident_rules(), name, &column_name)
+            })
         }) {
             // SQLite omits every later collision from `*`. It also hides a
             // repeated merged value from bare-name lookup. An unrelated source
@@ -1563,7 +1581,7 @@ fn parenthesized_join_result_column(expr: Expr, column_name: &str) -> ResultSetC
 /// function is on the stack one time for each level of nested CTEs and views.
 /// The work for each kind of table is in functions that are not inlined, so
 /// that their values are not in this frame while a CTE or a view is planned.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn parse_table(
     table_references: &mut TableReferences,
     resolver: &Resolver,
@@ -1576,7 +1594,10 @@ fn parse_table(
     indexed: Option<ast::Indexed>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    let normalized_qualified_name = normalize_ident(qualified_name.name.as_str());
+    let normalized_qualified_name = normalize_ident(
+        resolver.schema().ident_rules(),
+        qualified_name.name.as_str(),
+    );
     let table_name = &qualified_name.name;
 
     if qualified_name.namespace.is_none() {
@@ -1671,7 +1692,7 @@ fn parse_table(
 /// that are not inlined, so that their values are not in this frame while the
 /// CTE is planned.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn parse_cte_table(
     table_references: &mut TableReferences,
     resolver: &Resolver,
@@ -1691,6 +1712,7 @@ fn parse_cte_table(
             crate::bail_parse_error!("too many arguments on {}() - max 0", table_name.as_str());
         }
         add_recursive_input_table(
+            resolver.schema().ident_rules(),
             table_references,
             &cte_definition.name,
             input_table,
@@ -1714,7 +1736,12 @@ fn parse_cte_table(
         program,
         connection,
     )?;
-    add_cte_table(table_references, cte_table, maybe_alias);
+    add_cte_table(
+        resolver.schema().ident_rules(),
+        table_references,
+        cte_table,
+        maybe_alias,
+    );
     Ok(())
 }
 
@@ -1723,12 +1750,13 @@ fn parse_cte_table(
 /// [parse_cte_table].
 #[inline(never)]
 fn add_cte_table(
+    rules: &dyn crate::schema::ident::IdentRules,
     table_references: &mut TableReferences,
     mut cte_table: Box<JoinedTable>,
     maybe_alias: Option<&As>,
 ) {
     if let Some(a) = maybe_alias {
-        cte_table.identifier = normalize_ident(a.name().as_str());
+        cte_table.identifier = normalize_ident(rules, a.name().as_str());
         cte_table.has_alias = true;
     }
     table_references.add_joined_table(*cte_table);
@@ -1739,13 +1767,14 @@ fn add_cte_table(
 /// keeps the ID of the input table.
 #[inline(never)]
 fn add_recursive_input_table(
+    rules: &dyn crate::schema::ident::IdentRules,
     table_references: &mut TableReferences,
     cte_name: &str,
     input_table: Table,
     input_table_id: TableInternalId,
     maybe_alias: Option<&As>,
 ) {
-    let alias = maybe_alias.map(|a| normalize_ident(a.name().as_str()));
+    let alias = maybe_alias.map(|a| normalize_ident(rules, a.name().as_str()));
     table_references.add_joined_table(JoinedTable {
         op: Operation::default_scan_for(&input_table),
         unmatched_right_rows_plan: None,
@@ -1766,7 +1795,7 @@ fn add_recursive_input_table(
 
 /// Adds a table or a virtual table of the schema to `table_references`.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn add_schema_table(
     table_references: &mut TableReferences,
     resolver: &Resolver,
@@ -1781,7 +1810,8 @@ fn add_schema_table(
     indexed: Option<ast::Indexed>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    let alias = maybe_alias.map(|a| normalize_ident(a.name().as_str()));
+    let alias =
+        maybe_alias.map(|a| normalize_ident(resolver.schema().ident_rules(), a.name().as_str()));
     let internal_id = program.table_reference_counter.next();
     let tbl_ref = if let Table::Virtual(tbl) = table {
         if let VirtualTableType::Pragma(pragma) = &tbl.vtab_type {
@@ -1798,9 +1828,9 @@ fn add_schema_table(
             resolver,
             connection,
             namespace,
-            &table.name.to_ascii_lowercase(),
+            &table.name.key(),
             ast::Privilege::Select,
-            Object::Table(table.name.to_ascii_lowercase()),
+            Object::Table(table.name.key()),
         )?;
         match resolver.table_overlay(namespace, table.name.as_str()) {
             Some(overlay) => {
@@ -1901,7 +1931,7 @@ fn transform_args_into_where_terms(
 /// which is not inlined, so that its values are not in this frame while the
 /// view is planned.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn parse_view_table(
     table_references: &mut TableReferences,
     resolver: &Resolver,
@@ -1936,7 +1966,7 @@ fn parse_view_table(
                 resolver,
                 program,
                 table_references.outer_query_refs(),
-                None,
+                &BindScope::default(),
                 QueryDestination::placeholder_for_subquery(),
                 connection,
             )
@@ -1968,8 +1998,8 @@ fn add_view_table(
 ) -> Result<()> {
     let has_alias = maybe_alias.is_some();
     let view_alias = maybe_alias
-        .map(|a| normalize_ident(a.name().as_str()))
-        .unwrap_or_else(|| normalize_ident(table_name.as_str()));
+        .map(|a| normalize_ident(resolver.schema().ident_rules(), a.name().as_str()))
+        .unwrap_or_else(|| normalize_ident(resolver.schema().ident_rules(), table_name.as_str()));
     let mut joined_table = JoinedTable::new_subquery_from_plan(
         view_alias,
         view_plan,
@@ -1989,7 +2019,7 @@ fn add_view_table(
 /// Adds a materialized view to `table_references` as a table that reads the
 /// storage of the view.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn add_materialized_view_table(
     table_references: &mut TableReferences,
     resolver: &Resolver,
@@ -2041,6 +2071,7 @@ fn add_materialized_view_table(
     // Create a BTreeTable from the view's metadata
     let columns = view_guard.column_schema.flat_columns()?;
     let btree_table = Arc::new(crate::schema::BTreeTable::new(
+        resolver.schema().ident_rules(),
         root_page,
         view_guard.name().to_string(),
         crate::alloc::vec![],
@@ -2053,7 +2084,8 @@ fn add_materialized_view_table(
     ));
     drop(view_guard);
 
-    let alias = maybe_alias.map(|a| normalize_ident(a.name().as_str()));
+    let alias =
+        maybe_alias.map(|a| normalize_ident(resolver.schema().ident_rules(), a.name().as_str()));
 
     table_references.add_joined_table(JoinedTable {
         op: Operation::Scan(Scan::BTreeTable {
@@ -2129,7 +2161,7 @@ fn unknown_table_error(
 /// two, is on the stack for the joined table of each level of nested queries
 /// in joins. The work after the planning of the joined table is in
 /// [plan_join_constraint].
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(always)]
 fn parse_join(
     join: ast::JoinedSelectTable,
@@ -2250,7 +2282,9 @@ fn plan_join_constraint(
                         .name
                         .as_deref()
                         .zip(right_col.name.as_deref())
-                        .is_some_and(|(l, r)| l.eq_ignore_ascii_case(r))
+                        .is_some_and(|(l, r)| {
+                            crate::schema::ident::same(resolver.schema().ident_rules(), l, r)
+                        })
                     {
                         // SQLite keeps the right column's spelling in the generated USING list.
                         distinct_names.push(ast::Name::exact(
@@ -2288,7 +2322,8 @@ fn plan_join_constraint(
             ast::JoinConstraint::Using(distinct_names) => {
                 // USING join is replaced with a list of equality predicates
                 for distinct_name in distinct_names.iter() {
-                    let name_normalized = normalize_ident(distinct_name.as_str());
+                    let name_normalized =
+                        normalize_ident(resolver.schema().ident_rules(), distinct_name.as_str());
                     let cur_table_idx = table_references.joined_tables().len() - 1;
                     let left_tables =
                         &table_references.joined_tables()[first_visible_table..cur_table_idx];
@@ -2298,9 +2333,13 @@ fn plan_join_constraint(
                     // This order decides which error an invalid USING clause reports.
                     let Some((right_col_idx, right_col)) =
                         right_table.columns().iter().enumerate().find(|(_, col)| {
-                            col.name
-                                .as_deref()
-                                .is_some_and(|name| name.eq_ignore_ascii_case(&name_normalized))
+                            col.name.as_deref().is_some_and(|name| {
+                                crate::schema::ident::same(
+                                    resolver.schema().ident_rules(),
+                                    name,
+                                    &name_normalized,
+                                )
+                            })
                         })
                     else {
                         crate::bail_parse_error!(
@@ -2391,6 +2430,7 @@ fn find_left_using_column(
     has_right_or_full_join: bool,
 ) -> Result<Option<ResolvedColumn>> {
     let matches = left_using_column_sources(
+        crate::translate::plan::rules_of_tables(tables),
         tables,
         column_name,
         has_right_or_full_join,
@@ -2399,10 +2439,13 @@ fn find_left_using_column(
             // NATURAL ignores hidden columns. An explicit USING clause can name one.
             table.columns().iter().position(|column| {
                 (!ignore_hidden_columns || !column.hidden())
-                    && column
-                        .name
-                        .as_deref()
-                        .is_some_and(|name| name.eq_ignore_ascii_case(column_name))
+                    && column.name.as_deref().is_some_and(|name| {
+                        crate::schema::ident::same(
+                            crate::translate::plan::rules_of_tables(tables),
+                            name,
+                            column_name,
+                        )
+                    })
             })
         },
     )?;
@@ -2457,9 +2500,13 @@ fn expand_result_columns(
             ResultColumn::Star => {
                 expand_star(table_references, &mut expanded, long_names, resolver)?
             }
-            ResultColumn::TableStar(name) => {
-                expand_table_star(table_references, &mut expanded, name.as_str(), long_names)?
-            }
+            ResultColumn::TableStar(name) => expand_table_star(
+                resolver.schema().ident_rules(),
+                table_references,
+                &mut expanded,
+                name.as_str(),
+                long_names,
+            )?,
             ResultColumn::Expr(..) => expanded.push(column),
         }
     }
@@ -2474,7 +2521,11 @@ pub(super) fn expand_star(
     resolver: &Resolver<'_>,
 ) -> crate::Result<()> {
     let tables = table_references.joined_tables();
-    let mut used_columns = Vec::new();
+    // Each column of each table adds at most one result column, and almost
+    // always one read. Reserve the space once, not once per doubling.
+    let column_count = tables.iter().map(|table| table.columns().len()).sum();
+    out_columns.reserve(column_count);
+    let mut used_columns = Vec::with_capacity(column_count);
     for (table_index, table) in tables.iter().enumerate() {
         // Semi/anti-join tables are internal (from EXISTS/NOT EXISTS unnesting)
         // and should not contribute columns to SELECT *.
@@ -2504,7 +2555,9 @@ pub(super) fn expand_star(
                 .collect();
             for (_, col) in table.columns_for_star() {
                 if let Some(col_name) = &col.name {
-                    let in_using = using_cols.iter().any(|u| u.eq_ignore_ascii_case(col_name));
+                    let in_using = using_cols.iter().any(|u| {
+                        crate::schema::ident::same(resolver.schema().ident_rules(), u, col_name)
+                    });
                     let matching_columns = tables
                         .iter()
                         .filter(|other| {
@@ -2536,7 +2589,7 @@ pub(super) fn expand_star(
             if table
                 .join_info
                 .as_ref()
-                .is_some_and(|join| join.merges_column(column_name))
+                .is_some_and(|join| join.merges_column(table.table.ident_rules(), column_name))
             {
                 continue;
             }
@@ -2583,12 +2636,29 @@ pub(super) fn expand_star(
 
 /// Add the columns selected by `<table>.*` and record each column read.
 fn expand_table_star(
+    rules: &dyn crate::schema::ident::IdentRules,
     table_references: &mut TableReferences,
     out_columns: &mut Vec<ResultColumn>,
     table_name: &str,
     long_names: bool,
 ) -> crate::Result<()> {
-    let normalized_name = crate::util::normalize_ident(table_name);
+    if !append_table_star(rules, table_references, out_columns, table_name, long_names)? {
+        crate::bail_parse_error!("no such table: {}", table_name);
+    }
+    Ok(())
+}
+
+/// Appends the columns of `<table_name>.*` to `out_columns`, as
+/// [expand_table_star] does, and returns false when no table of the query
+/// has that name.
+pub(crate) fn append_table_star(
+    rules: &dyn crate::schema::ident::IdentRules,
+    table_references: &mut TableReferences,
+    out_columns: &mut Vec<ResultColumn>,
+    table_name: &str,
+    long_names: bool,
+) -> crate::Result<bool> {
+    let normalized_name = crate::util::normalize_ident(rules, table_name);
     let tables = table_references.joined_tables();
 
     let mut direct_matches = tables.iter().enumerate().filter(|(_, table)| {
@@ -2631,7 +2701,11 @@ fn expand_table_star(
                     .enumerate()
                     .filter(|(_, saved_column)| {
                         !saved_column.source.is_rowid()
-                            && saved_column.source.matches_table(None, &normalized_name)
+                            && saved_column.source.matches_table(
+                                table.table.ident_rules(),
+                                None,
+                                &normalized_name,
+                            )
                     })
                     .map(|(column_index, _)| (table_index, column_index)),
             );
@@ -2644,10 +2718,11 @@ fn expand_table_star(
         }
     }
     if matching_columns.is_empty() {
-        crate::bail_parse_error!("no such table: {}", table_name);
+        return Ok(false);
     }
 
-    let mut used_columns = Vec::new();
+    out_columns.reserve(matching_columns.len());
+    let mut used_columns = Vec::with_capacity(matching_columns.len());
     for (table_index, mut column_index) in matching_columns {
         let table = &tables[table_index];
         // SQLite cannot add a nameless column to a qualified star result.
@@ -2683,7 +2758,7 @@ fn expand_table_star(
     for (table_id, column_index) in used_columns {
         table_references.mark_column_used(table_id, column_index);
     }
-    Ok(())
+    Ok(true)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2701,6 +2776,7 @@ fn parenthesized_star_source_match(
     column_name: &str,
 ) -> StarSourceMatch {
     let direct_table = &tables[direct_table_index];
+    let rules = direct_table.table.ident_rules();
     let database_id = matches!(&direct_table.table, Table::BTree(_) | Table::Virtual(_))
         .then_some(direct_table.namespace.database_id);
     let mut first_table_index = None;
@@ -2712,8 +2788,8 @@ fn parenthesized_star_source_match(
             !column.source.is_rowid()
                 && column
                     .source
-                    .matches_table(database_id, &direct_table.identifier)
-                && column.source.matches_column_name(column_name)
+                    .matches_table(rules, database_id, &direct_table.identifier)
+                && column.source.matches_column_name(rules, column_name)
         });
         if !same_source_column {
             continue;
@@ -2724,7 +2800,7 @@ fn parenthesized_star_source_match(
         if !later_join
             .join_info
             .as_ref()
-            .is_some_and(|join| join.merges_column(column_name))
+            .is_some_and(|join| join.merges_column(later_join.table.ident_rules(), column_name))
         {
             return StarSourceMatch::Ambiguous;
         }
@@ -2752,7 +2828,11 @@ fn resolve_star_column(
     let later_joins = tables[table_index + 1..]
         .iter()
         .filter_map(|table| table.join_info.as_ref());
-    if star_column_uses_merged_value(later_joins, column_name) {
+    if star_column_uses_merged_value(
+        tables[table_index].table.ident_rules(),
+        later_joins,
+        column_name,
+    ) {
         // SQLite emits an unqualified name here, so normal USING binding merges its value.
         return Ok(resolve_unqualified_column(tables, column_name)?
             .expect("star expansion found this column"));
@@ -2770,13 +2850,14 @@ fn resolve_star_column(
 /// A later USING clause and a later RIGHT or FULL JOIN are both required.
 /// They can belong to different joins.
 pub fn star_column_uses_merged_value<'a>(
+    rules: &dyn crate::schema::ident::IdentRules,
     later_joins: impl Iterator<Item = &'a JoinInfo>,
     column_name: &str,
 ) -> bool {
     let mut has_later_using = false;
     let mut has_later_right_or_full_join = false;
     for join_info in later_joins {
-        has_later_using |= join_info.merges_column(column_name);
+        has_later_using |= join_info.merges_column(rules, column_name);
         has_later_right_or_full_join |= join_info.keeps_right_rows();
     }
     has_later_using && has_later_right_or_full_join

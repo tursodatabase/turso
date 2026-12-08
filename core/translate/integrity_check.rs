@@ -161,7 +161,7 @@ fn emit_row_missing_from_index_error(
     emit_integrity_result_row(program, registers);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn translate_integrity_check_for_schema(
     schema: &Schema,
     connection_schema: &Schema,
@@ -269,7 +269,7 @@ fn translate_integrity_check_for_schema(
                 }),
                 unmatched_right_rows_plan: None,
                 table: Table::BTree(btree_table.clone()),
-                identifier: btree_table.name.to_ascii_lowercase(),
+                identifier: btree_table.name.key(),
                 has_alias: false,
                 internal_id: table_ref_id,
                 join_info: None,
@@ -417,10 +417,7 @@ fn translate_integrity_check_for_schema(
                 resolver,
             )?;
             program.emit_string8(
-                format!(
-                    "CHECK constraint failed in {}",
-                    btree_table.name.to_ascii_lowercase()
-                ),
+                format!("CHECK constraint failed in {}", btree_table.name.key()),
                 registers.message,
             );
             emit_integrity_result_row(program, &registers);
@@ -665,9 +662,7 @@ fn resolved_root_pages(schema: &Schema, mv_store: Option<&crate::MvStore>) -> Ve
                 continue;
             }
             root_pages.push(table_root);
-            for index in
-                schema.indices_including_backing(namespace, &btree_table.name.to_ascii_lowercase())
-            {
+            for index in schema.indices_including_backing(namespace, &btree_table.name.key()) {
                 let index_root = resolve_root(index.root_page);
                 if index_root > 0 {
                     root_pages.push(index_root);
@@ -746,7 +741,7 @@ fn emit_strict_type_check(
         format!(
             "non-{} value in {}.{}",
             type_check_col.ty_str.to_ascii_uppercase(),
-            btree_table.name.to_ascii_lowercase(),
+            btree_table.name.key(),
             col_name
         ),
         registers.message,
@@ -772,11 +767,7 @@ fn emit_notnull_check(
         target_pc: not_null_ok,
     });
     program.emit_string8(
-        format!(
-            "NULL value in {}.{}",
-            btree_table.name.to_ascii_lowercase(),
-            col_name
-        ),
+        format!("NULL value in {}.{}", btree_table.name.key(), col_name),
         registers.message,
     );
     emit_integrity_result_row(program, registers);

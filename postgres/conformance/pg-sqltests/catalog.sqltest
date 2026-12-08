@@ -794,7 +794,7 @@ expect {
     799
 }
 expect @tursopg {
-    334
+    402
 }
 
 # pg_proc of tursopg does not have the functions of PostgreSQL under their
@@ -1362,10 +1362,10 @@ expect @tursopg {
 @compat-gap "type:pg_type rows of types tursopg does not support"
 test pg-type-has-no-row-for-a-type-tursopg-does-not-support {
     SELECT count(*) FROM pg_type
-    WHERE typname IN ('time', '_time', 'interval', 'timetz', 'point', 'box', 'xml', 'money', 'tsvector', 'jsonpath');
+    WHERE typname IN ('_time', 'timetz', 'point', 'box', 'xml', 'money', 'tsvector', 'jsonpath');
 }
 expect {
-    10
+    8
 }
 expect @tursopg {
     0
@@ -1947,6 +1947,15 @@ expect {
     -2 billion to 2 billion integer, 4-byte storage
     system catalog schema
     system catalog schema
+}
+
+# initdb adds this comment after the bootstrap, so postgres.bki does not
+# have it.
+test pg-description-has-the-comments-that-initdb-adds {
+    SELECT description FROM pg_description WHERE objoid = 1048 AND classoid = 1255 AND objsubid = 0;
+}
+expect {
+    implementation of = operator
 }
 
 test pg-description-has-builtin-and-user-comments-together {

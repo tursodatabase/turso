@@ -68,7 +68,12 @@ fn run_blob_program(
     let table = conn
         .with_schema_mut(|s| s.get_btree_table(NamespaceId::ROOT, "t").unwrap())
         .unwrap();
-    let mut b = ProgramBuilder::new(QueryMode::Normal, None, ProgramBuilderOpts::new(1, 64, 8));
+    let mut b = ProgramBuilder::new(
+        QueryMode::Normal,
+        turso_core::schema::ident::SqliteIdentRules::get(),
+        None,
+        ProgramBuilderOpts::new(1, 64, 8),
+    );
     b.prologue();
     b.begin_write_operation().unwrap();
     let cursor = b.alloc_cursor_id(CursorType::BTreeTable(table));
@@ -871,6 +876,18 @@ fn blob_boundary_read_write_sweep() {
 struct SecretTableDialect;
 
 impl Dialect for SecretTableDialect {
+    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
+        turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn type_of(
+        &self,
+        expr: &turso_core::ast::Expr,
+        typer: &turso_core::dialect::ExprTyper,
+    ) -> turso_core::dialect::ExprType {
+        turso_sqlite::sqlite_type_of(expr, typer)
+    }
+
     fn name(&self) -> &'static str {
         "secret-table-test"
     }

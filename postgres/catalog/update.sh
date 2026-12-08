@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
-# Replaces upstream/postgres.bki with the one of a PostgreSQL release and
-# generates src/generated.rs from it again.
+# Replaces upstream/postgres.bki, upstream/system_functions.sql and
+# upstream/initdb.bki with those of a PostgreSQL release and generates
+# src/generated.rs from them again.
 #
 #   ./update.sh REL_18_4
 #
 # The argument is a tag of https://github.com/postgres/postgres. The script
 # downloads the catalog files of that tag and runs PostgreSQL's own
 # src/backend/catalog/genbki.pl on them, the script that writes postgres.bki
-# when PostgreSQL is built. It needs git, perl and cargo.
+# when PostgreSQL is built. Then it runs initdb of that release in a Docker
+# container and writes the rows of each catalog of the new cluster to
+# initdb.bki. It needs git, perl, cargo and Docker.
+#
+# The image is the postgres image of the release, such as postgres:18.4 for
+# REL_18_4. Set POSTGRES_IMAGE to use another image.
 set -euo pipefail
 
 if [[ $# -ne 1 ]]; then
@@ -16,8 +22,8 @@ if [[ $# -ne 1 ]]; then
 fi
 tag=$1
 # REL_18_4 is a release of major version 18.
-major=${tag#REL_}
-major=${major%%_*}
+release=${tag#REL_}
+major=${release%%_*}
 if ! [[ $major =~ ^[0-9]+$ ]]; then
     echo "error: cannot read the major version from the tag $tag" >&2
     exit 2
@@ -28,7 +34,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 # genbki.pl reads every catalog header and data file, and three more
-# headers for the constants it puts in the output.
+# headers for the constants it puts in the output. system_functions.sql
+# has the argument defaults of built-in functions, which genbki.pl does not read.
 git clone --quiet --depth 1 --branch "$tag" --filter=blob:none --sparse \
     -c advice.detachedHead=false \
     https://github.com/postgres/postgres.git "$work/postgres"
@@ -36,6 +43,7 @@ git -C "$work/postgres" sparse-checkout set --no-cone \
     /src/include/catalog/ \
     /src/backend/catalog/genbki.pl \
     /src/backend/catalog/Catalog.pm \
+    /src/backend/catalog/system_functions.sql \
     /src/include/access/transam.h \
     /src/include/mb/pg_wchar.h \
     /src/include/pg_config_manual.h
@@ -52,10 +60,31 @@ mkdir "$work/out"
 )
 
 cp "$work/out/postgres.bki" "$catalog_dir/upstream/postgres.bki"
+cp "$work/postgres/src/backend/catalog/system_functions.sql" "$catalog_dir/upstream/system_functions.sql"
+
+# postgres.bki has the rows of the bootstrap. initdb then adds and changes
+# rows with SQL, and gives oids from its counter, so only a cluster that
+# initdb made has the rows of a new database. The server does not listen on
+# the network, and autovacuum is off so that it does not change the rows
+# while they are read.
+image=${POSTGRES_IMAGE:-mirror.gcr.io/library/postgres:${release//_/.}}
+docker pull --quiet "$image" >/dev/null
+docker run --rm --interactive --user postgres "$image" bash -c '
+    set -e
+    initdb --pgdata=/tmp/data --username=postgres --auth=trust \
+        --encoding=UTF8 --locale=en_US.utf8 >/dev/null
+    pg_ctl --pgdata=/tmp/data --options="-c autovacuum=off -c listen_addresses=" \
+        --wait --silent start >/dev/null
+    psql --no-psqlrc --quiet --username=postgres --dbname=postgres --file=-
+' < "$catalog_dir/initdb-rows.sql" > "$work/out/initdb.bki"
+cp "$work/out/initdb.bki" "$catalog_dir/upstream/initdb.bki"
+image_digest=$(docker image inspect "$image" --format '{{index .RepoDigests 0}}')
+
 cat > "$catalog_dir/upstream/VERSION" <<VERSION
 tag: $tag
 commit: $commit
+image: $image_digest
 VERSION
 
 cargo run --quiet --manifest-path "$catalog_dir/generator/Cargo.toml"
-echo "upstream/postgres.bki and src/generated.rs are now those of $tag ($commit)"
+echo "upstream/postgres.bki, upstream/system_functions.sql, upstream/initdb.bki and src/generated.rs are now those of $tag ($commit)"

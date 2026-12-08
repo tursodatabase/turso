@@ -5202,4 +5202,581 @@ mod hashtests {
             assert!(matches!(inserted, IOResult::Done(v) if v == (index == 0)));
         }
     }
+
+    #[test]
+    fn test_hash_join_differential_oracle_in_memory_and_spilled() {
+        // Given adversarial join workloads covering collations, NULLs, numeric equivalence, and payloads
+        let configs = [
+            (usize::MAX, vec![CollationSeq::BINARY], false),
+            (usize::MAX, vec![CollationSeq::NOCASE], true),
+            (
+                usize::MAX,
+                vec![CollationSeq::BINARY, CollationSeq::RTRIM],
+                true,
+            ),
+            (2048, vec![CollationSeq::BINARY], false),
+            (3072, vec![CollationSeq::NOCASE], true),
+            (3072, vec![CollationSeq::BINARY, CollationSeq::RTRIM], true),
+        ];
+
+        for (case_idx, (mem_budget, collations, with_payload)) in configs.iter().enumerate() {
+            let mut rng = XorShift64(0x9E37_79B9_7F4A_7C15 ^ ((case_idx as u64 + 1) * 0xBF58_476D));
+            let io = Arc::new(MemoryIO::new());
+            let mut ht = HashTable::new(
+                HashTableConfig {
+                    initial_buckets: 64,
+                    mem_budget: *mem_budget,
+                    num_keys: collations.len(),
+                    collations: collations.clone(),
+                    temp_store: if *mem_budget == usize::MAX {
+                        crate::TempStore::Memory
+                    } else {
+                        crate::TempStore::Default
+                    },
+                    track_matched: true,
+                    partition_count: Some(4),
+                },
+                io,
+            )
+            .unwrap();
+
+            let num_build = 320usize;
+            let mut build_rows: Vec<(Vec<Value>, i64)> = vec![];
+
+            // When inserting build rows, finalizing, probing across two probe passes, and scanning unmatched rows
+            for rowid in 0..num_build as i64 {
+                let keys: Vec<Value> = (0..collations.len())
+                    .map(|k| gen_adversarial_value(&mut rng, k))
+                    .try_collect()
+                    .unwrap();
+                let payload = if *with_payload {
+                    vec![Value::from_i64(rowid * 3)]
+                } else {
+                    vec![]
+                };
+                let keys_for_insert: Vec<Value> = keys
+                    .iter()
+                    .map(|v| v.try_clone().unwrap())
+                    .try_collect()
+                    .unwrap();
+                let mut res = ht
+                    .insert_pending(
+                        PendingHashInsert {
+                            key_values: keys_for_insert,
+                            rowid,
+                            payload_values: payload,
+                        },
+                        None,
+                    )
+                    .unwrap();
+                while let HashInsertResult::IO { pending, .. } = res {
+                    res = ht.insert_pending(pending, None).unwrap();
+                }
+                build_rows.push((keys, rowid));
+            }
+            while let IOResult::IO(_) = ht.finalize_build(None).unwrap() {}
+
+            for pass in 0..2 {
+                if pass > 0 {
+                    ht.begin_probe_pass();
+                }
+                let mut oracle_matched = vec![false; build_rows.len()];
+                for _ in 0..200 {
+                    let probe_keys: Vec<Value> = (0..collations.len())
+                        .map(|k| gen_adversarial_value(&mut rng, k))
+                        .try_collect()
+                        .unwrap();
+                    let actual = probe_all_rowids(&mut ht, &probe_keys, *with_payload);
+                    let mut expected = vec![];
+                    if !has_null_key(&probe_keys) {
+                        for (idx, (bkeys, rowid)) in build_rows.iter().enumerate() {
+                            if keys_equal(bkeys, &probe_keys, collations) {
+                                expected.push(*rowid);
+                                oracle_matched[idx] = true;
+                            }
+                        }
+                    }
+                    // Then every probe matches the exact same rowids in exact insertion order
+                    assert_eq!(
+                        actual, expected,
+                        "case={case_idx} pass={pass} probe={probe_keys:?}"
+                    );
+                }
+
+                // Then the unmatched scan emits every build row that no probe matched
+                let mut actual_unmatched = collect_all_unmatched_rowids(&mut ht);
+                let mut expected_unmatched: Vec<i64> = build_rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| !oracle_matched[*idx])
+                    .map(|(_, (_, rowid))| *rowid)
+                    .try_collect()
+                    .unwrap();
+                actual_unmatched.sort_unstable();
+                expected_unmatched.sort_unstable();
+                assert_eq!(
+                    actual_unmatched, expected_unmatched,
+                    "unmatched set mismatch case={case_idx} pass={pass}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_hash_distinct_differential_oracle_in_memory_and_spilled() {
+        // Given adversarial DISTINCT workloads across collations, NULLs, numeric equivalence, and clear bursts
+        let configs = [
+            (usize::MAX, vec![CollationSeq::BINARY]),
+            (usize::MAX, vec![CollationSeq::BINARY, CollationSeq::NOCASE]),
+            (3072, vec![CollationSeq::BINARY, CollationSeq::RTRIM]),
+            (2048, vec![CollationSeq::NOCASE]),
+        ];
+        // Correlated-subquery burst pattern: large -> small -> empty -> empty -> medium.
+        let burst_sizes = [350usize, 15, 0, 0, 220, 5];
+
+        for (case_idx, (mem_budget, collations)) in configs.iter().enumerate() {
+            let mut rng = XorShift64(0xD1B5_4A32_D192_ED03 ^ ((case_idx as u64 + 1) * 0x94D0_49BB));
+            let io = Arc::new(MemoryIO::new());
+            let mut ht = HashTable::new(
+                HashTableConfig {
+                    initial_buckets: 64,
+                    mem_budget: *mem_budget,
+                    num_keys: collations.len(),
+                    collations: collations.clone(),
+                    temp_store: if *mem_budget == usize::MAX {
+                        crate::TempStore::Memory
+                    } else {
+                        crate::TempStore::Default
+                    },
+                    track_matched: false,
+                    partition_count: Some(4),
+                },
+                io,
+            )
+            .unwrap();
+
+            // When running each burst separated by clear()
+            for (burst_idx, &count) in burst_sizes.iter().enumerate() {
+                ht.clear().unwrap();
+                let mut oracle_seen: Vec<Vec<Value>> = vec![];
+                for step in 0..count {
+                    let key_values: Vec<Value> = (0..collations.len())
+                        .map(|k| {
+                            let kind =
+                                if collations[k] == CollationSeq::BINARY && collations.len() > 1 {
+                                    0
+                                } else if collations[k] != CollationSeq::BINARY {
+                                    1
+                                } else {
+                                    step % 2
+                                };
+                            gen_adversarial_value(&mut rng, kind)
+                        })
+                        .try_collect()
+                        .unwrap();
+                    let key_refs: smallvec::SmallVec<[ValueRef; 4]> =
+                        key_values.iter().map(Value::as_ref).collect();
+                    let actual = loop {
+                        if let IOResult::Done(inserted) =
+                            ht.insert_distinct(&key_values, &key_refs, None).unwrap()
+                        {
+                            break inserted;
+                        }
+                    };
+                    let already_seen = oracle_seen
+                        .iter()
+                        .any(|seen| keys_equal_distinct(seen, &key_refs, collations));
+                    let expected = !already_seen;
+                    // Then insert_distinct agrees with the reference oracle on every single row
+                    assert_eq!(
+                        actual, expected,
+                        "case={case_idx} burst={burst_idx} step={step} keys={key_values:?}"
+                    );
+                    drop(key_refs);
+                    if expected {
+                        oracle_seen.push(key_values);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_memory_yield_io_async_spilled_join_grace_and_distinct() {
+        // Given a yield-forcing MemoryYieldIO backend and a tight 1 KiB budget so every spill/load suspends on I/O
+        use crate::io::{MemoryYieldIO, IO};
+        fn step_until_done<T>(
+            io: &Arc<MemoryYieldIO>,
+            yields: &mut usize,
+            mut f: impl FnMut() -> IOResultOr<T>,
+        ) -> T {
+            loop {
+                match f().unwrap() {
+                    IOResult::Done(v) => return v,
+                    IOResult::IO(_) => {
+                        *yields += 1;
+                        io.step().unwrap();
+                    }
+                }
+            }
+        }
+        let io = Arc::new(MemoryYieldIO::new());
+
+        // When running a full spilled Grace outer join (duplicate keys, NULLs, payloads, two probe passes)
+        let config = HashTableConfig {
+            initial_buckets: 64,
+            mem_budget: 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::NOCASE],
+            temp_store: crate::TempStore::Default,
+            track_matched: true,
+            partition_count: Some(4),
+        };
+        let mut ht = HashTable::new(config.clone(), io.clone()).unwrap();
+        let mut build_rows: std::vec::Vec<(Value, i64, String)> = std::vec::Vec::new();
+        let mut yields = 0usize;
+        for rowid in 0..160i64 {
+            let key = if rowid % 17 == 0 {
+                Value::Null
+            } else {
+                let k = rowid % 50;
+                if rowid % 2 == 0 {
+                    Value::Text(format!("Key_{k:03}").into())
+                } else {
+                    Value::Text(format!("KEY_{k:03}").into())
+                }
+            };
+            let payload = format!(
+                "payload_{rowid:04}_{}",
+                "x".repeat((rowid as usize % 70) + 20)
+            );
+            build_rows.push((key.try_clone().unwrap(), rowid, payload.clone()));
+            let payload_val = Value::Text(payload.into());
+            let mut res = ht
+                .insert_pending(
+                    PendingHashInsert {
+                        key_values: vec![key.try_clone().unwrap()],
+                        rowid,
+                        payload_values: vec![payload_val],
+                    },
+                    None,
+                )
+                .unwrap();
+            while let HashInsertResult::IO { pending, .. } = res {
+                yields += 1;
+                io.step().unwrap();
+                res = ht.insert_pending(pending, None).unwrap();
+            }
+        }
+        step_until_done(&io, &mut yields, || {
+            ht.finalize_build(None).map(|r| match r {
+                IOResult::Done(()) => IOResult::Done(true),
+                IOResult::IO(c) => IOResult::IO(c),
+            })
+        });
+        assert!(ht.has_spilled());
+        assert!(yields > 0, "spilled build must yield on MemoryYieldIO");
+
+        let probe_keys: std::vec::Vec<Value> = (0..70)
+            .map(|i| {
+                if i % 15 == 0 {
+                    Value::Null
+                } else {
+                    Value::Text(format!("key_{:03}", i % 60).into())
+                }
+            })
+            .collect();
+
+        for pass in 0..2 {
+            if pass > 0 {
+                ht.begin_probe_pass();
+            }
+            let mut matched_pairs: std::vec::Vec<(i64, usize)> = std::vec::Vec::new();
+            let mut matched_build: std::collections::HashSet<i64> =
+                std::collections::HashSet::new();
+            for (probe_idx, pkey) in probe_keys.iter().enumerate() {
+                if matches!(pkey, Value::Null) {
+                    continue;
+                }
+                let pidx = ht.partition_for_keys(std::slice::from_ref(pkey)).unwrap();
+                if ht.is_partition_loaded(pidx) {
+                    if let Some(entry) = ht
+                        .probe_partition(pidx, std::slice::from_ref(pkey), None)
+                        .unwrap()
+                    {
+                        assert_eq!(
+                            entry.payload_values[0],
+                            Value::Text(build_rows[entry.rowid as usize].2.clone().into())
+                        );
+                        matched_pairs.push((entry.rowid, probe_idx));
+                        matched_build.insert(entry.rowid);
+                        ht.mark_current_matched();
+                        while let Some(next) = ht.next_match().unwrap() {
+                            matched_pairs.push((next.rowid, probe_idx));
+                            matched_build.insert(next.rowid);
+                            ht.mark_current_matched();
+                        }
+                    }
+                } else {
+                    // Mirror op_hash_probe: buffer_probe_row pushes the row before returning
+                    // IOResult::IO when the probe buffer flushes, so step_io drains the write
+                    // rather than re-calling buffer_probe_row.
+                    if let IOResult::IO(_) = ht
+                        .buffer_probe_row(vec![pkey.try_clone().unwrap()], probe_idx as i64, None)
+                        .unwrap()
+                    {
+                        yields += 1;
+                        io.step().unwrap();
+                    }
+                }
+            }
+            step_until_done(&io, &mut yields, || {
+                ht.finalize_probe_spill(None).map(|r| match r {
+                    IOResult::Done(()) => IOResult::Done(true),
+                    IOResult::IO(c) => IOResult::IO(c),
+                })
+            });
+
+            let mut unmatched: std::vec::Vec<i64> = std::vec::Vec::new();
+            ht.begin_unmatched_scan();
+            while let Some(entry) = ht.next_unmatched() {
+                unmatched.push(entry.rowid);
+            }
+
+            if ht.grace_begin().unwrap() {
+                loop {
+                    let loaded =
+                        step_until_done(&io, &mut yields, || ht.grace_load_current_partition(None));
+                    if !loaded {
+                        break;
+                    }
+                    loop {
+                        let Some(probe) =
+                            step_until_done(&io, &mut yields, || ht.grace_next_probe_entry())
+                        else {
+                            break;
+                        };
+                        let pidx = ht.partition_for_keys(&probe.key_values).unwrap();
+                        if let Some(entry) =
+                            ht.probe_partition(pidx, &probe.key_values, None).unwrap()
+                        {
+                            assert_eq!(
+                                entry.payload_values[0],
+                                Value::Text(build_rows[entry.rowid as usize].2.clone().into())
+                            );
+                            matched_pairs.push((entry.rowid, probe.probe_rowid as usize));
+                            matched_build.insert(entry.rowid);
+                            ht.mark_current_matched();
+                            while let Some(next) = ht.next_match().unwrap() {
+                                matched_pairs.push((next.rowid, probe.probe_rowid as usize));
+                                matched_build.insert(next.rowid);
+                                ht.mark_current_matched();
+                            }
+                        }
+                    }
+                    ht.begin_unmatched_scan();
+                    while let Some(entry) = ht.next_unmatched() {
+                        unmatched.push(entry.rowid);
+                    }
+                    if !ht.grace_advance_partition() {
+                        break;
+                    }
+                }
+            }
+
+            // Then matched pairs and unmatched outer-join build rows match the SQL oracle on both passes
+            let mut expected_pairs: std::vec::Vec<(i64, usize)> = std::vec::Vec::new();
+            let mut expected_matched: std::collections::HashSet<i64> =
+                std::collections::HashSet::new();
+            for (probe_idx, pkey) in probe_keys.iter().enumerate() {
+                if matches!(pkey, Value::Null) {
+                    continue;
+                }
+                for (bkey, rowid, _) in &build_rows {
+                    if !matches!(bkey, Value::Null)
+                        && CollationSeq::NOCASE
+                            .compare(bkey.as_ref(), pkey.as_ref())
+                            .is_eq()
+                    {
+                        expected_pairs.push((*rowid, probe_idx));
+                        expected_matched.insert(*rowid);
+                    }
+                }
+            }
+            matched_pairs.sort_unstable();
+            expected_pairs.sort_unstable();
+            assert_eq!(matched_pairs, expected_pairs, "pass={pass}");
+            assert_eq!(matched_build, expected_matched, "pass={pass}");
+
+            let mut expected_unmatched: std::vec::Vec<i64> = build_rows
+                .iter()
+                .filter(|(_, rowid, _)| !expected_matched.contains(rowid))
+                .map(|(_, rowid, _)| *rowid)
+                .collect();
+            unmatched.sort_unstable();
+            expected_unmatched.sort_unstable();
+            assert_eq!(unmatched, expected_unmatched, "pass={pass}");
+        }
+
+        // When running a spilled NOCASE DISTINCT workload on the same MemoryYieldIO
+        let mut distinct_ht = HashTable::new(config, io.clone()).unwrap();
+        let mut distinct_yields = 0usize;
+        let mut oracle: std::collections::HashSet<Option<String>> =
+            std::collections::HashSet::new();
+        for i in 0..320usize {
+            let key = if i % 23 == 0 {
+                Value::Null
+            } else {
+                let id = i % 95;
+                if i % 2 == 0 {
+                    Value::Text(format!("Item_{id:03}_padding_to_spill").into())
+                } else {
+                    Value::Text(format!("ITEM_{id:03}_PADDING_TO_SPILL").into())
+                }
+            };
+            let key_refs = [key.as_ref()];
+            let inserted = step_until_done(&io, &mut distinct_yields, || {
+                distinct_ht.insert_distinct(std::slice::from_ref(&key), &key_refs, None)
+            });
+            let canonical = match &key {
+                Value::Null => None,
+                Value::Text(t) => Some(t.as_str().to_ascii_lowercase()),
+                _ => unreachable!(),
+            };
+            let expected = oracle.insert(canonical);
+
+            // Then every spilled DISTINCT decision matches the reference set across async yields
+            assert_eq!(inserted, expected, "i={i} key={key:?}");
+        }
+        assert!(distinct_ht.has_spilled());
+        assert!(
+            distinct_yields > 0,
+            "spilled DISTINCT must yield on MemoryYieldIO"
+        );
+    }
+
+    /// Deterministic PRNG for adversarial randomized differential tests.
+    struct XorShift64(u64);
+
+    impl XorShift64 {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn gen_range(&mut self, upper: usize) -> usize {
+            (self.next() as usize) % upper
+        }
+    }
+
+    fn gen_adversarial_value(rng: &mut XorShift64, kind: usize) -> Value {
+        match kind {
+            // Numeric domain with hot duplicates, int/float equivalence, and NULLs.
+            0 => match rng.gen_range(20) {
+                0 => Value::Null,
+                1..=4 => Value::from_i64(7),
+                5 => Value::from_f64(7.0),
+                6 => Value::from_i64(0),
+                7 => Value::from_f64(-0.0),
+                8..=13 => Value::from_i64(rng.gen_range(25) as i64 - 12),
+                14..=16 => Value::from_f64((rng.gen_range(25) as i64 - 12) as f64),
+                _ => Value::from_i64(rng.gen_range(400) as i64),
+            },
+            // Text domain with case variants, trailing spaces, embedded NUL, and NULLs.
+            _ => match rng.gen_range(16) {
+                0 => Value::Null,
+                1..=3 => Value::Text("HotKey".into()),
+                4..=5 => Value::Text("hotkey  ".into()),
+                6 => Value::Text("HOTKEY".into()),
+                7 => Value::Text("a\0b".into()),
+                8 => Value::Text("A\0c".into()),
+                _ => {
+                    let id = rng.gen_range(60);
+                    let s = match rng.gen_range(4) {
+                        0 => format!("Key_{id}"),
+                        1 => format!("key_{id}"),
+                        2 => format!("Key_{id}   "),
+                        _ => format!("KEY_{id}"),
+                    };
+                    Value::Text(s.into())
+                }
+            },
+        }
+    }
+
+    fn probe_all_rowids(ht: &mut HashTable, probe_keys: &[Value], with_payload: bool) -> Vec<i64> {
+        let mut rowids = vec![];
+        if ht.has_spilled() {
+            if has_null_key(probe_keys) {
+                return rowids;
+            }
+            let partition_idx = ht.partition_for_keys(probe_keys).unwrap();
+            if !ht.is_partition_loaded(partition_idx) {
+                while let IOResult::IO(_) = ht.load_spilled_partition(partition_idx, None).unwrap()
+                {
+                }
+            }
+            if let Some(entry) = ht.probe_partition(partition_idx, probe_keys, None).unwrap() {
+                if with_payload {
+                    assert_eq!(entry.payload_values, vec![Value::from_i64(entry.rowid * 3)]);
+                }
+                rowids.push(entry.rowid);
+                ht.mark_current_matched();
+                while let Some(next) = ht.next_match().unwrap() {
+                    if with_payload {
+                        assert_eq!(next.payload_values, vec![Value::from_i64(next.rowid * 3)]);
+                    }
+                    rowids.push(next.rowid);
+                    ht.mark_current_matched();
+                }
+            }
+        } else {
+            let owned_keys: Vec<Value> = probe_keys
+                .iter()
+                .map(|v| v.try_clone().unwrap())
+                .try_collect()
+                .unwrap();
+            if let Some(entry) = ht.probe(owned_keys, None).unwrap() {
+                if with_payload {
+                    assert_eq!(entry.payload_values, vec![Value::from_i64(entry.rowid * 3)]);
+                }
+                rowids.push(entry.rowid);
+                ht.mark_current_matched();
+                while let Some(next) = ht.next_match().unwrap() {
+                    if with_payload {
+                        assert_eq!(next.payload_values, vec![Value::from_i64(next.rowid * 3)]);
+                    }
+                    rowids.push(next.rowid);
+                    ht.mark_current_matched();
+                }
+            }
+        }
+        rowids
+    }
+
+    fn collect_all_unmatched_rowids(ht: &mut HashTable) -> Vec<i64> {
+        ht.begin_unmatched_scan();
+        let mut unmatched = vec![];
+        loop {
+            if let Some(entry) = ht.next_unmatched() {
+                unmatched.push(entry.rowid);
+                continue;
+            }
+            if ht.has_spilled() {
+                if let Some(pidx) = ht.unmatched_scan_current_partition() {
+                    if !ht.is_partition_loaded(pidx) {
+                        while let IOResult::IO(_) = ht.load_spilled_partition(pidx, None).unwrap() {
+                        }
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        unmatched
+    }
 }

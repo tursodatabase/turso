@@ -2141,18 +2141,6 @@ impl ProgramState {
         self.bloom_filters.entry(cursor_id).or_default()
     }
 
-    /// Gets or creates a bloom filter with a specific capacity for the given cursor ID.
-    pub fn get_or_create_bloom_filter_with_capacity(
-        &mut self,
-        cursor_id: usize,
-        expected_items: u32,
-        false_positive_rate: f32,
-    ) -> &mut BloomFilter {
-        self.bloom_filters
-            .entry(cursor_id)
-            .or_insert_with(|| BloomFilter::with_capacity(expected_items, false_positive_rate))
-    }
-
     /// Gets an existing bloom filter for the given cursor ID.
     pub fn get_bloom_filter(&self, cursor_id: usize) -> Option<&BloomFilter> {
         self.bloom_filters.get(&cursor_id)
@@ -2161,16 +2149,6 @@ impl ProgramState {
     /// Gets a mutable reference to an existing bloom filter for the given cursor ID.
     pub fn get_bloom_filter_mut(&mut self, cursor_id: usize) -> Option<&mut BloomFilter> {
         self.bloom_filters.get_mut(&cursor_id)
-    }
-
-    /// Removes and drops the bloom filter for the given cursor ID.
-    pub fn remove_bloom_filter(&mut self, cursor_id: usize) {
-        self.bloom_filters.remove(&cursor_id);
-    }
-
-    /// Checks if a bloom filter exists for the given cursor ID.
-    pub fn has_bloom_filter(&self, cursor_id: usize) -> bool {
-        self.bloom_filters.contains_key(&cursor_id)
     }
 
     pub fn get_fk_immediate_violations_during_stmt(&self) -> isize {

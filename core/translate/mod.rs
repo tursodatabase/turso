@@ -62,7 +62,7 @@ use crate::sync::Arc;
 use crate::translate::delete::plan_delete;
 use crate::translate::emitter::emit_program;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::WalkControl;
+use crate::translate::expr::{BindScope, WalkControl};
 use crate::util::walk_stmt_expressions;
 use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts, QueryMode};
 use crate::vdbe::Program;
@@ -79,9 +79,8 @@ use transaction::{translate_tx_begin, translate_tx_commit};
 use update::plan_update;
 
 #[instrument(skip_all, level = Level::DEBUG)]
-#[allow(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn translate(
     schema: &Schema,
     stmt: ast::Stmt,
@@ -107,6 +106,7 @@ pub fn translate(
         new_program_builder(&connection, StatementAllocationSite::ProgramBuilder, || {
             ProgramBuilder::new(
                 query_mode,
+                schema.ident_rules(),
                 capture_data_changes_info,
                 // These options will be extended whithin each translate program
                 ProgramBuilderOpts::new(1, 32, 2),
@@ -201,6 +201,7 @@ pub fn translate(
             &mut program,
             &connection,
             input,
+            &BindScope::default(),
         )?,
     };
 
@@ -255,6 +256,8 @@ pub(crate) fn build_program(
 /// uses stack. Thus, the functions on this recursive path keep their large values
 /// in a [Box], or in functions that are not inlined. The statement is in a [Box]
 /// for the same reason.
+///
+/// `root` is the scope that the statement starts from.
 #[turso_macros::trace_stack(detail = stmt_kind(&stmt))]
 pub fn translate_inner(
     stmt: Box<ast::Stmt>,
@@ -262,6 +265,7 @@ pub fn translate_inner(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
     input: &str,
+    root: &BindScope,
 ) -> Result<()> {
     // Subqueries are numbered per program, and a trigger body or foreign-key
     // action is compiled into a program of its own with the resolver of the
@@ -270,7 +274,7 @@ pub fn translate_inner(
     // another statement is compiled.
     let callers_row_value_subqueries = std::mem::take(&mut resolver.row_value_subqueries);
     let callers_in_subquery_column_types = std::mem::take(&mut resolver.in_subquery_column_types);
-    let result = translate_statement(stmt, resolver, program, connection, input);
+    let result = translate_statement(stmt, resolver, program, connection, input, root);
     resolver.row_value_subqueries = callers_row_value_subqueries;
     resolver.in_subquery_column_types = callers_in_subquery_column_types;
     result
@@ -288,6 +292,7 @@ fn translate_statement(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
     input: &str,
+    root: &BindScope,
 ) -> Result<()> {
     let is_write = matches!(
         *stmt,
@@ -392,7 +397,7 @@ fn translate_statement(
             where_clause: _where_clause,
             returning: _returning,
             truncate: _truncate,
-        } => translate_delete_statement(stmt, resolver, program, connection)?,
+        } => translate_delete_statement(stmt, resolver, program, connection, root)?,
         ast::Stmt::Insert {
             with: _with,
             or_conflict: _or_conflict,
@@ -401,9 +406,13 @@ fn translate_statement(
             body: _body,
             returning: _returning,
             overriding_system_value: _overriding_system_value,
-        } => translate_insert_statement(stmt, resolver, program, connection)?,
-        ast::Stmt::Update(_) => translate_update_statement(stmt, resolver, program, connection)?,
-        ast::Stmt::Select(_) => translate_select_statement(stmt, resolver, program, connection)?,
+        } => translate_insert_statement(stmt, resolver, program, connection, root)?,
+        ast::Stmt::Update(_) => {
+            translate_update_statement(stmt, resolver, program, connection, root)?
+        }
+        ast::Stmt::Select(_) => {
+            translate_select_statement(stmt, resolver, program, connection, root)?
+        }
         _ => translate_other_statement(
             stmt,
             resolver,
@@ -471,8 +480,9 @@ fn translate_delete_statement(
     resolver: &mut Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
+    root: &BindScope,
 ) -> Result<()> {
-    let plan = plan_delete_statement(stmt, resolver, program, connection)?;
+    let plan = plan_delete_statement(stmt, resolver, program, connection, root)?;
     emit_program(connection, resolver, program, plan)
 }
 
@@ -486,6 +496,7 @@ fn plan_delete_statement(
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
+    root: &BindScope,
 ) -> Result<plan::Plan> {
     let ast::Stmt::Delete {
         tbl_name,
@@ -513,6 +524,7 @@ fn plan_delete_statement(
         truncate,
         program,
         connection,
+        root,
     )
 }
 
@@ -524,6 +536,7 @@ fn translate_insert_statement(
     resolver: &mut Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
+    root: &BindScope,
 ) -> Result<()> {
     let ast::Stmt::Insert {
         with,
@@ -548,6 +561,7 @@ fn translate_insert_statement(
         overriding_system_value,
         program,
         connection,
+        root,
     )
 }
 
@@ -559,8 +573,9 @@ fn translate_update_statement(
     resolver: &mut Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
+    root: &BindScope,
 ) -> Result<()> {
-    let plan = plan_update_statement(stmt, resolver, program, connection)?;
+    let plan = plan_update_statement(stmt, resolver, program, connection, root)?;
     emit_program(connection, resolver, program, plan)
 }
 
@@ -574,6 +589,7 @@ fn plan_update_statement(
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
+    root: &BindScope,
 ) -> Result<plan::Plan> {
     let ast::Stmt::Update(update) = *stmt else {
         unreachable!("plan_update_statement plans an UPDATE")
@@ -583,7 +599,7 @@ fn plan_update_statement(
             "UPDATE without a WHERE clause is not allowed when require_where (or i_am_a_dummy) is enabled"
         );
     }
-    plan_update(update, resolver, program, connection)
+    plan_update(update, resolver, program, connection, root)
 }
 
 /// Translates a SELECT for [translate_statement]. This function is not
@@ -594,6 +610,7 @@ fn translate_select_statement(
     resolver: &mut Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
+    root: &BindScope,
 ) -> Result<()> {
     let ast::Stmt::Select(select) = *stmt else {
         unreachable!("translate_select_statement translates a SELECT")
@@ -604,6 +621,7 @@ fn translate_select_statement(
         program,
         plan::QueryDestination::ResultRows,
         connection,
+        root,
     )?;
     Ok(())
 }
@@ -979,8 +997,12 @@ mod tests {
 
     #[test]
     fn view_expansion_restores_context_after_errors() {
-        let mut program =
-            ProgramBuilder::new(QueryMode::Normal, None, ProgramBuilderOpts::new(0, 0, 0));
+        let mut program = ProgramBuilder::new(
+            QueryMode::Normal,
+            crate::schema::ident::SqliteIdentRules::get(),
+            None,
+            ProgramBuilderOpts::new(0, 0, 0),
+        );
 
         let result = program.with_view_expansion(0, "v", |program| {
             // The same view name in another schema is not a circular reference.
@@ -1067,6 +1089,7 @@ mod tests {
             .unwrap();
         // CREATE TABLE sqlite_sequence(name)
         let malformed_seq = BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             3,
             SQLITE_SEQUENCE_TABLE_NAME.to_string(),
             crate::alloc::vec![],
@@ -1177,6 +1200,7 @@ mod tests {
         );
         let v = Column::new_default_text(Some("v".to_string()), "TEXT".to_string(), None);
         BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             2,
             "t".to_string(),
             crate::alloc::vec![("id".to_string(), ast::SortOrder::Asc)],

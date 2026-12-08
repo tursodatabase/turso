@@ -405,7 +405,8 @@ a join, subquery or CTE, fails with `permission denied for table` (SQLSTATE
 `SELECT` on a view is enough when its owner may read its tables. The
 engine's own tables, which have no row in `pg_class`, can only be read and
 written by a superuser: the `__turso_internal_*` tables, which hold catalogs
-such as the roles and the privileges of each table, and `sqlite_sequence`.
+such as the roles and the privileges of each table, and the counter that
+gives the oids.
 Roles read the catalogs through `pg_class`, `pg_roles` and the other
 `pg_catalog` views. Every role reads `pg_description`, and no statement of a
 user writes it. `COMMENT ON` writes it for the owner of the object.

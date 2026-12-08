@@ -1,6 +1,7 @@
 //! The catalog tables and types that the schema of every database has,
 //! whatever its dialect.
 
+use super::ident::{IdentRules, SqliteIdentRules};
 use super::{SchemaBuilder, Table};
 use crate::pragma::PragmaVirtualTable;
 use crate::sync::{Arc, OnceLock};
@@ -8,16 +9,16 @@ use crate::vtab::{VirtualTable, VirtualTableType};
 use turso_ext::VTabKind;
 
 /// Starts the schema of a database: the built-in catalog tables and, if
-/// `enable_custom_types`, the built-in types. A dialect adds its own tables
+/// `enable_custom_types`, the catalog of types. A dialect adds its own tables
 /// and types to the builder.
-pub fn schema_builder(enable_custom_types: bool) -> crate::Result<SchemaBuilder> {
-    let mut builder = SchemaBuilder::new()?.custom_types(enable_custom_types);
-    if enable_custom_types {
-        for ty in crate::types::builtin_types() {
-            builder = builder.builtin_type(ty.as_ref())?;
-        }
-    }
-    builtin_catalog(builder, enable_custom_types)
+pub fn schema_builder(
+    rules: &'static dyn IdentRules,
+    enable_custom_types: bool,
+) -> crate::Result<SchemaBuilder> {
+    let builder = SchemaBuilder::new()?
+        .ident_rules(rules)
+        .custom_types(enable_custom_types);
+    builtin_catalog(builder, rules, enable_custom_types)
 }
 
 /// Adds the standard SQLite-style catalog tables.
@@ -27,10 +28,11 @@ pub fn schema_builder(enable_custom_types: bool) -> crate::Result<SchemaBuilder>
 /// tables.
 fn builtin_catalog(
     mut builder: SchemaBuilder,
+    rules: &'static dyn IdentRules,
     enable_custom_types: bool,
 ) -> crate::Result<SchemaBuilder> {
     for (name, table) in pragma_tables()? {
-        builder = builder.table(name.clone(), Arc::clone(table));
+        builder = builder.table(name.clone(), with_rules(table, rules));
     }
 
     #[cfg(feature = "json")]
@@ -74,6 +76,7 @@ fn pragma_tables() -> crate::Result<&'static [(String, Arc<Table>)]> {
                 vtab_id: 0,
                 is_droppable: false,
                 innocuous: true,
+                ident_rules: SqliteIdentRules::get(),
             };
             Ok((vtab.name.clone(), Arc::new(Table::Virtual(Arc::new(vtab)))))
         })
@@ -81,6 +84,20 @@ fn pragma_tables() -> crate::Result<&'static [(String, Arc<Table>)]> {
     // `OnceLock` rather than `LazyLock`, so a failed build returns its error.
     // Threads that race here build the same tables; the first one wins.
     Ok(TABLES.get_or_init(|| tables))
+}
+
+/// The pragma table `table`, with `rules` to compare the names of its
+/// columns. Schemas with the rules that the shared tables have share them.
+fn with_rules(table: &Arc<Table>, rules: &'static dyn IdentRules) -> Arc<Table> {
+    let Table::Virtual(vtab) = table.as_ref() else {
+        return Arc::clone(table);
+    };
+    if vtab.ident_rules.id() == rules.id() {
+        return Arc::clone(table);
+    }
+    let mut vtab = vtab.as_ref().clone();
+    vtab.ident_rules = rules;
+    Arc::new(Table::Virtual(Arc::new(vtab)))
 }
 
 #[cfg(test)]

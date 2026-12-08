@@ -6,11 +6,11 @@ use crate::schema::{
     SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME, TEMP_SCHEMA_TABLE_NAME_ALT,
 };
 use crate::translate::catalog::CatalogContext;
-use crate::translate::expand::{expand_star, CteScope};
+use crate::translate::expand::{append_table_star, expand_star, CteScope};
 use crate::translate::plan::{
-    is_schema_table, merge_columns, resolve_unqualified_column_except, unqualified_column_sources,
-    ColumnLookup, ColumnUsedMask, NonFromClauseSubquery, OuterQueryReference, ResolvedColumn,
-    SubqueryOrigin,
+    alias_or_stored_name, is_schema_table, merge_columns, resolve_unqualified_column_except,
+    unqualified_column_sources, ColumnLookup, ColumnUsedMask, NonFromClauseSubquery,
+    OuterQueryReference, ResolvedColumn, SubqueryOrigin,
 };
 use crate::translate::planner::{add_aggregate, link_window_function};
 use crate::translate::select::aggregate_call_name;
@@ -228,6 +228,27 @@ pub(crate) struct SubqueryOuterReads {
 }
 
 impl BindScope<'_> {
+    /// The scope of the clause without its clause-specific fields: what a
+    /// name in any clause of a query here can find besides the tables of the
+    /// query. These are the CTEs of the WITH clauses around it. A statement
+    /// entry point takes such a scope, and a scope that starts again in the
+    /// middle of a statement starts from it.
+    pub(crate) fn root(&self) -> BindScope<'_> {
+        BindScope {
+            ctes: self.ctes,
+            ..BindScope::default()
+        }
+    }
+
+    /// The scope that a query in this clause starts from: its parent is this
+    /// clause.
+    pub(crate) fn nested(&self) -> BindScope<'_> {
+        BindScope {
+            parent: Some(self),
+            ..self.root()
+        }
+    }
+
     /// A copy of this scope that differs only in its clause, which is
     /// `clause`.
     pub(crate) fn in_clause(self, clause: SubqueryOrigin) -> Self {
@@ -321,9 +342,9 @@ pub(super) fn resolve_qualified_on_ref(
     normalized_id: &str,
 ) -> Result<Option<QualifiedMatch>> {
     if let Some(col_idx) = table.columns().iter().position(|c| {
-        c.name
-            .as_ref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(normalized_id))
+        c.name.as_ref().is_some_and(|name| {
+            crate::schema::ident::same(table.ident_rules(), name, normalized_id)
+        })
     }) {
         let col = table.columns().get(col_idx).unwrap();
         return Ok(Some(QualifiedMatch::Column {
@@ -524,12 +545,18 @@ fn bind_self_reference_of(
         Ok(WalkControl::Continue)
     })?;
     bind_names(expr, Some(&mut tables), &scope, resolver, None)?;
-    match place {
-        Some(place) if qualified => {
-            crate::bail_parse_error!("the \".\" operator prohibited in {place}")
-        }
-        _ => Ok(()),
+    if let Some(place) = place.filter(|_| qualified) {
+        crate::bail_parse_error!("the \".\" operator prohibited in {place}")
     }
+    // PostgreSQL checks each generated column after it binds the names of
+    // that column. It checks the expressions of an index only after it binds
+    // the names of all of them, so CREATE INDEX does that check.
+    if let (SelfReference::GeneratedColumn, Some(table)) = (kind, table.btree()) {
+        crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
+            expr, &table, kind, resolver,
+        )?;
+    }
+    Ok(())
 }
 
 #[turso_macros::trace_stack]
@@ -653,6 +680,8 @@ fn bind_call(
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
+    // The arguments are not bound yet, so a table name is still an Id.
+    bind_row_arguments(expr, binding.tables.as_deref_mut(), scope, resolver)?;
     let mut error = function_call_error(expr, scope.stored_schema, resolver);
     if let (None, Some(kind)) = (&error, scope.self_reference) {
         error = check_schema_expr_node(expr, kind, scope.stored_schema, resolver).err();
@@ -813,7 +842,7 @@ fn bind_named_window(
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    let name = normalize_ident(name.as_str());
+    let name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
     // The terms are taken out of the list while they are bound, so that no
     // borrow of `windows` is held during the binding.
     let Some(mut bound) = windows
@@ -1027,9 +1056,13 @@ fn bind_node(
             let Some(referenced_tables) = referenced_tables else {
                 crate::bail_parse_error!("no such column: {}", id.as_str());
             };
-            let normalized_id = normalize_ident(id.as_str());
+            let normalized_id = normalize_ident(resolver.schema().ident_rules(), id.as_str());
 
-            let alias = find_result_column_by_alias(scope.aliases, &normalized_id);
+            let alias = find_result_column_by_alias(
+                resolver.schema().ident_rules(),
+                scope.aliases,
+                &normalized_id,
+            );
             if alias.is_none() || !scope.aliases_before_columns {
                 let joined_tables = referenced_tables.joined_tables();
                 // First check joined tables
@@ -1179,8 +1212,9 @@ fn bind_node(
             let Some(referenced_tables) = referenced_tables else {
                 crate::bail_parse_error!("no such column: {}.{}", tbl.as_str(), id.as_str());
             };
-            let normalized_table_name = normalize_ident(tbl.as_str());
-            let normalized_id = normalize_ident(id.as_str());
+            let normalized_table_name =
+                normalize_ident(resolver.schema().ident_rules(), tbl.as_str());
+            let normalized_id = normalize_ident(resolver.schema().ident_rules(), id.as_str());
 
             let qualified_match = resolve_qualified_name(
                 referenced_tables,
@@ -1207,7 +1241,7 @@ fn bind_node(
                 // We do NOT reject ambiguous schemas at CREATE TABLE time because
                 // the combinatorial explosion (CREATE TYPE, CREATE TABLE, ALTER TABLE)
                 // makes that impractical. Deterministic precedence is sufficient.
-                let field_name = normalize_ident(id.as_str());
+                let field_name = normalize_ident(resolver.schema().ident_rules(), id.as_str());
                 if let Some(m) = find_custom_type_column(
                     referenced_tables,
                     &normalized_table_name,
@@ -1270,7 +1304,8 @@ fn bind_node(
                     col_name_str
                 );
             };
-            let normalized_col_name = normalize_ident(&col_name_str);
+            let normalized_col_name =
+                normalize_ident(resolver.schema().ident_rules(), &col_name_str);
 
             // DoublyQualified: `a.b.c` — DuckDB-style precedence:
             //   1. a=database, b=table, c=column     (tried first)
@@ -1337,15 +1372,20 @@ fn bind_node(
 
                 if let Some(table) = table {
                     let col_idx = table.columns().iter().position(|c| {
-                        c.name
-                            .as_ref()
-                            .is_some_and(|name| name.eq_ignore_ascii_case(&normalized_col_name))
+                        c.name.as_ref().is_some_and(|name| {
+                            crate::schema::ident::same(
+                                resolver.schema().ident_rules(),
+                                name,
+                                &normalized_col_name,
+                            )
+                        })
                     });
 
                     if let Some(col_idx) = col_idx {
                         let col = table.columns().get(col_idx).unwrap();
                         let is_rowid_alias = col.is_rowid_alias();
-                        let normalized_tbl_name = normalize_ident(&tbl_name_str);
+                        let normalized_tbl_name =
+                            normalize_ident(resolver.schema().ident_rules(), &tbl_name_str);
                         let matching_tbl = referenced_tables
                             .find_table_and_internal_id_by_identifier(&normalized_tbl_name)
                             .filter(|(tbl_id, _)| !excluded.contains(tbl_id));
@@ -1371,17 +1411,23 @@ fn bind_node(
             }
             if !resolved_as_db_table_col {
                 // db.table.column failed — try table.column.field for struct/union
-                let normalized_tbl_name = normalize_ident(&db_name_str);
-                let normalized_col = normalize_ident(&tbl_name_str);
-                let field_name = normalize_ident(&col_name_str);
+                let normalized_tbl_name =
+                    normalize_ident(resolver.schema().ident_rules(), &db_name_str);
+                let normalized_col =
+                    normalize_ident(resolver.schema().ident_rules(), &tbl_name_str);
+                let field_name = normalize_ident(resolver.schema().ident_rules(), &col_name_str);
                 let matching_tbl = referenced_tables
                     .find_table_and_internal_id_by_identifier(&normalized_tbl_name)
                     .filter(|(tbl_id, _)| !excluded.contains(tbl_id));
                 if let Some((tbl_id, tbl)) = matching_tbl {
                     let col_idx = tbl.columns().iter().position(|c| {
-                        c.name
-                            .as_ref()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(&normalized_col))
+                        c.name.as_ref().is_some_and(|n| {
+                            crate::schema::ident::same(
+                                resolver.schema().ident_rules(),
+                                n,
+                                &normalized_col,
+                            )
+                        })
                     });
                     if let Some(col_idx) = col_idx {
                         let col = &tbl.columns()[col_idx];
@@ -1412,9 +1458,9 @@ fn bind_node(
                 // Handles:
                 //   data.telegram.chat_id — UNION column, variant with struct type
                 //   data.sub.a            — STRUCT column, struct-typed field, sub-field
-                let col_name_norm = normalize_ident(&db_name_str);
-                let mid_name = normalize_ident(&tbl_name_str);
-                let leaf_field = normalize_ident(&col_name_str);
+                let col_name_norm = normalize_ident(resolver.schema().ident_rules(), &db_name_str);
+                let mid_name = normalize_ident(resolver.schema().ident_rules(), &tbl_name_str);
+                let leaf_field = normalize_ident(resolver.schema().ident_rules(), &col_name_str);
                 if let Some((nested_expr, tbl_id, col_idx)) = try_resolve_nested_field_access(
                     referenced_tables,
                     &col_name_norm,
@@ -2001,10 +2047,11 @@ fn bind_subquery(
         resolver,
         program,
         &outer_query_refs,
-        Some(&BindScope {
+        &BindScope {
             subquery_reads_aggregate: Some(&reads),
             ..*scope
-        }),
+        }
+        .nested(),
         query_destination,
         connection,
         false,
@@ -2229,6 +2276,201 @@ pub(crate) fn for_each_outer_read(
     Ok(())
 }
 
+/// Replaces each argument of the function call `expr` that names the row of
+/// a table with a record of the columns of the row. Only a function that
+/// takes records has such arguments. For any other function the name of a
+/// table is not a value, as in SQLite.
+fn bind_row_arguments(
+    expr: &mut ast::Expr,
+    tables: Option<&mut TableReferences>,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let ast::Expr::FunctionCall { name, args, .. } = expr else {
+        return Ok(());
+    };
+    let Some(tables) = tables else {
+        return Ok(());
+    };
+    // The number of arguments does not count: a call with a wrong number
+    // fails as a call of the function, not as a name that is not a column.
+    let takes_records = resolver
+        .catalog
+        .symbol_table
+        .function_named(name.as_str())
+        .is_some_and(|function| function.func.takes_records());
+    if !takes_records {
+        return Ok(());
+    }
+    for arg in args.iter_mut() {
+        if let Some(record) = record_of_named_row(arg, tables, scope)? {
+            **arg = record;
+        }
+    }
+    Ok(())
+}
+
+/// A record of the row that `arg` names: the row of table `t` for `t.*`, and
+/// for `t` when no column of the query has that name. A table of the query is
+/// found as `SELECT t.*` finds it, so a name that two tables have is
+/// ambiguous. The tables of the queries around it come after. The record is
+/// NULL when an outer join left the row out.
+fn record_of_named_row(
+    arg: &ast::Expr,
+    tables: &mut TableReferences,
+    scope: &BindScope<'_>,
+) -> Result<Option<ast::Expr>> {
+    let (identifier, is_star) = match arg {
+        Expr::Qualified(table, column) if column.as_str() == "*" => (table, true),
+        Expr::Id(table) => (table, false),
+        _ => return Ok(None),
+    };
+    let identifier = normalize_ident(tables.ident_rules(), identifier.as_str());
+    let excluded = scope.hidden_tables;
+    if !is_star
+        && (resolve_unqualified_column_except(tables.joined_tables(), &identifier, excluded)?
+            .is_some()
+            || resolve_unqualified_outer_name(tables, scope, &identifier)?.is_some())
+    {
+        return Ok(None);
+    }
+    let excluded_has_name = tables
+        .joined_tables()
+        .iter()
+        .any(|table| excluded.contains(&table.internal_id) && table.identifier == identifier);
+    let mut star = Vec::new();
+    if !excluded_has_name
+        && append_table_star(tables.ident_rules(), tables, &mut star, &identifier, false)?
+    {
+        let Some(table) = tables
+            .joined_tables()
+            .iter()
+            .find(|table| alias_or_stored_name(table) == identifier)
+        else {
+            crate::bail_parse_error!(
+                "the row of a table inside a parenthesized join is not supported"
+            );
+        };
+        let missing_row_marker = if tables.outer_join_may_null_extend(table.internal_id) {
+            Some(missing_row_marker(&table.table, table.internal_id)?)
+        } else {
+            None
+        };
+        let fields = star.into_iter().map(|column| {
+            let ast::ResultColumn::Expr(expr, Some(ast::As::As(name))) = column else {
+                unreachable!("a column of a qualified star has a name");
+            };
+            // A subquery renames the later of two columns with the same
+            // name. The field has the name that the query gave the column.
+            let name = name_in_query(&table.table, name.as_str())
+                .unwrap_or_else(|| name.as_str().to_string());
+            (name, expr)
+        });
+        return Ok(Some(record_of_row(fields, missing_row_marker)));
+    }
+    let Some(outer) = tables
+        .outer_query_refs()
+        .iter()
+        .find(|table| table.identifier == identifier)
+    else {
+        if is_star {
+            crate::bail_parse_error!("no such table: {}", identifier);
+        }
+        return Ok(None);
+    };
+    let (internal_id, table) = (outer.internal_id, outer.table.clone());
+    let missing_row_marker = if outer.outer_join_may_null_extend {
+        tables.mark_rowid_referenced(internal_id);
+        Some(missing_row_marker(&table, internal_id)?)
+    } else {
+        None
+    };
+    let mut fields = Vec::new();
+    for (index, column) in table.columns().iter().enumerate() {
+        if column.hidden() {
+            continue;
+        }
+        let name = table
+            .column_name_in_query(index)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("column{}", index + 1));
+        fields.push((
+            name,
+            Box::new(Expr::Column {
+                database: None,
+                table: internal_id,
+                column: index,
+                is_rowid_alias: column.is_rowid_alias(),
+            }),
+        ));
+        tables.mark_column_used(internal_id, index);
+    }
+    Ok(Some(record_of_row(fields, missing_row_marker)))
+}
+
+/// The name that the query gave the column of `table` that has the name
+/// `name`. None when `table` has no column of that name.
+fn name_in_query(table: &Table, name: &str) -> Option<String> {
+    let index = table
+        .columns()
+        .iter()
+        .position(|column| column.name.as_deref() == Some(name))?;
+    table.column_name_in_query(index).map(str::to_string)
+}
+
+/// An expression that is NULL exactly when an outer join left out the row of
+/// `table`: its rowid. A subquery, a view and a table without a rowid have
+/// nothing that tells a missing row from a row of NULLs.
+fn missing_row_marker(table: &Table, internal_id: TableInternalId) -> Result<ast::Expr> {
+    match table {
+        Table::BTree(btree) if btree.has_rowid => Ok(Expr::RowId {
+            database: None,
+            table: internal_id,
+        }),
+        _ => crate::bail_parse_error!(
+            "the row of a subquery, a view or a table without a rowid that an outer join can \
+             leave out is not supported"
+        ),
+    }
+}
+
+/// A record with a field for each name and value of `fields`, which are the
+/// columns of a row. With a `missing_row_marker`, the record is NULL when the
+/// marker is NULL.
+pub(crate) fn record_of_row(
+    fields: impl IntoIterator<Item = (String, Box<ast::Expr>)>,
+    missing_row_marker: Option<ast::Expr>,
+) -> ast::Expr {
+    let args = fields
+        .into_iter()
+        .flat_map(|(name, value)| {
+            let name = format!("'{}'", name.replace('\'', "''"));
+            [Box::new(Expr::Literal(ast::Literal::String(name))), value]
+        })
+        .collect();
+    let record = Expr::FunctionCall {
+        name: ast::Name::exact("record".to_string()),
+        distinctness: None,
+        args,
+        order_by: vec![],
+        within_group: vec![],
+        filter_over: ast::FunctionTail {
+            filter_clause: None,
+            over_clause: None,
+        },
+        // bind_call records the kind when it binds this call.
+        schema_expr: Default::default(),
+    };
+    match missing_row_marker {
+        Some(marker) => Expr::Case {
+            base: None,
+            when_then_pairs: vec![(Box::new(Expr::NotNull(Box::new(marker))), Box::new(record))],
+            else_expr: None,
+        },
+        None => record,
+    }
+}
+
 /// Fails when `expr` uses an operator that no function of its operands' types
 /// runs, such as `d * 2` for a date d, applies a COLLATE to a type that takes
 /// none, or compares two types with different orders. This runs on every
@@ -2243,7 +2485,7 @@ fn check_custom_types(
     // Only custom types and arrays refuse an operator, a COLLATE or a
     // comparison. Without custom types enabled there are neither: the type
     // registry is empty and arrays are refused.
-    if resolver.schema().type_registry.is_empty() {
+    if resolver.schema().type_registry().is_empty() {
         return Ok(());
     }
     let context = ExprContext::new(tables, resolver);
@@ -2360,7 +2602,7 @@ fn resolve_unqualified_outer_name<'s>(
     let outer_refs = table_references.outer_query_refs();
     let is_rowid_name = crate::translate::planner::ROWID_STRS
         .iter()
-        .any(|name| name.eq_ignore_ascii_case(column_name));
+        .any(|name| crate::schema::ident::same(table_references.ident_rules(), name, column_name));
     let deepest_table = outer_refs.iter().map(|r| r.scope_depth).max();
     let queries_named = scope.queries_named();
     let mut enclosing_clause = scope.parent;
@@ -2381,6 +2623,7 @@ fn resolve_unqualified_outer_name<'s>(
                 )
             });
         let found = unqualified_column_sources(
+            table_references.ident_rules(),
             &tables,
             column_name,
             |outer_ref| outer_ref.join_info.as_ref(),
@@ -2401,7 +2644,11 @@ fn resolve_unqualified_outer_name<'s>(
             return Ok(Some((column, None)));
         }
         if let Some(clause) = enclosing_clause {
-            if let Some(result_column) = find_result_column_by_alias(clause.aliases, column_name) {
+            if let Some(result_column) = find_result_column_by_alias(
+                table_references.ident_rules(),
+                clause.aliases,
+                column_name,
+            ) {
                 let value =
                     outer_result_column_value(table_references, result_column, column_name)?;
                 return Ok(Some((value, Some((clause, scope_depth + 1)))));
@@ -2473,6 +2720,7 @@ fn outer_result_column_value(
 
 /// The first result column whose alias is `name`.
 fn find_result_column_by_alias<'a>(
+    rules: &dyn crate::schema::ident::IdentRules,
     result_columns: &'a [ResultSetColumn],
     name: &str,
 ) -> Option<&'a ResultSetColumn> {
@@ -2480,7 +2728,7 @@ fn find_result_column_by_alias<'a>(
         result_column
             .alias
             .as_ref()
-            .is_some_and(|alias| alias.eq_ignore_ascii_case(name))
+            .is_some_and(|alias| crate::schema::ident::same(rules, alias, name))
     })
 }
 
@@ -2523,7 +2771,9 @@ pub(in crate::translate) fn lookup_unqualified_column(
         };
     };
     let candidates = join_columns.iter().enumerate().filter(|(_, join_column)| {
-        join_column.source.matches_column_name(column_name)
+        join_column
+            .source
+            .matches_column_name(table.ident_rules(), column_name)
             && if join_column.source.is_rowid() {
                 include_rowid
             } else {
@@ -2580,10 +2830,9 @@ fn resolve_qualified_name(
                 table_found = true;
                 if found.is_some() {
                     let duplicate_is_merged = matches!(column, QualifiedMatch::Column { .. })
-                        && joined_table
-                            .join_info
-                            .as_ref()
-                            .is_some_and(|join| join.merges_column(column_name));
+                        && joined_table.join_info.as_ref().is_some_and(|join| {
+                            join.merges_column(joined_table.table.ident_rules(), column_name)
+                        });
                     if !duplicate_is_merged {
                         return Ok(QualifiedNameMatch::Ambiguous);
                     }
@@ -2680,16 +2929,16 @@ fn qualifier_names_table(
     has_database_qualifier: bool,
 ) -> bool {
     if has_alias || !is_schema_table(table) {
-        return table_reference_name.eq_ignore_ascii_case(table_name);
+        return crate::schema::ident::same(table.ident_rules(), table_reference_name, table_name);
     }
     let main_names = [SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT];
     let temp_names = [TEMP_SCHEMA_TABLE_NAME, TEMP_SCHEMA_TABLE_NAME_ALT];
     let names_main_table = main_names
         .iter()
-        .any(|name| name.eq_ignore_ascii_case(table_name));
+        .any(|name| crate::schema::ident::same(table.ident_rules(), name, table_name));
     let names_temp_table = temp_names
         .iter()
-        .any(|name| name.eq_ignore_ascii_case(table_name));
+        .any(|name| crate::schema::ident::same(table.ident_rules(), name, table_name));
     if table_database_id == crate::TEMP_DB_ID {
         names_temp_table || (has_database_qualifier && names_main_table)
     } else {
@@ -2719,7 +2968,7 @@ fn outer_ref_merges_column(outer_ref: &OuterQueryReference, column_index: usize)
     outer_ref.table.columns()[column_index]
         .name
         .as_deref()
-        .is_some_and(|name| join_info.merges_column(name))
+        .is_some_and(|name| join_info.merges_column(outer_ref.table.ident_rules(), name))
 }
 
 /// Match a qualified name against one table reference.
@@ -2738,11 +2987,18 @@ fn match_qualified_name_in_table(
         let mut table_columns = join_columns
             .iter()
             .enumerate()
-            .filter(|(_, join_column)| join_column.source.matches_table(database_id, table_name))
+            .filter(|(_, join_column)| {
+                join_column
+                    .source
+                    .matches_table(table.ident_rules(), database_id, table_name)
+            })
             .peekable();
         let table_found = table_columns.peek().is_some();
-        let candidates = table_columns
-            .filter(|(_, join_column)| join_column.source.matches_column_name(column_name));
+        let candidates = table_columns.filter(|(_, join_column)| {
+            join_column
+                .source
+                .matches_column_name(table.ident_rules(), column_name)
+        });
         let Ok(column) = pick_parenthesized_join_column(candidates) else {
             return Ok(QualifiedTableMatch::Ambiguous);
         };
@@ -2892,7 +3148,8 @@ pub(super) fn resolve_struct_from_expr(
             filter_over: _filter_over,
             schema_expr: _schema_expr,
         } => {
-            let normalized = crate::util::normalize_ident(name.as_str());
+            let normalized =
+                crate::util::normalize_ident(resolver.schema().ident_rules(), name.as_str());
             match normalized.as_str() {
                 // union_extract(col, 'tag') → variant's type
                 "union_extract" if args.len() == 2 => {
@@ -2974,9 +3231,9 @@ pub(super) fn find_custom_type_column<'a>(
         }
         let cols = joined_table.table.columns();
         if let Some(col_idx) = cols.iter().position(|c| {
-            c.name
-                .as_ref()
-                .is_some_and(|n| n.eq_ignore_ascii_case(col_name))
+            c.name.as_ref().is_some_and(|n| {
+                crate::schema::ident::same(resolver.schema().ident_rules(), n, col_name)
+            })
         }) {
             let col = &cols[col_idx];
             let type_def = resolver.schema().get_type_def_unchecked(&col.ty_str);
@@ -3018,17 +3275,17 @@ pub(super) fn make_field_access_expr(
             crate::bail_parse_error!(
                 "no such field '{}' in struct type '{}'",
                 field_name,
-                td.name
+                td.display_name()
             );
         }
         if td.is_union() {
             crate::bail_parse_error!(
                 "no such variant '{}' in union type '{}'",
                 field_name,
-                td.name
+                td.display_name()
             );
         }
-        crate::bail_parse_error!("type '{}' is not a struct or union type", td.name);
+        crate::bail_parse_error!("type '{}' is not a struct or union type", td.display_name());
     };
     Ok(Expr::FieldAccess {
         base: Box::new(Expr::Column {
@@ -3129,7 +3386,7 @@ pub(super) fn validate_custom_type_function_call(
     args: &[Box<ast::Expr>],
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    let normalized = crate::util::normalize_ident(name);
+    let normalized = crate::util::normalize_ident(resolver.schema().ident_rules(), name);
     match normalized.as_str() {
         // Arrays
         "array" | "array_element" | "array_set_element" | "array_length" | "cardinality"
@@ -3137,6 +3394,10 @@ pub(super) fn validate_custom_type_function_call(
         | "array_position" | "array_slice" | "string_to_array" | "array_to_string"
         | "array_overlap" | "array_contains_all" => {
             resolver.require_custom_types("Array features")?;
+        }
+        // Records
+        "record" => {
+            resolver.require_custom_types("Record features")?;
         }
         // Structs
         "struct_pack" => {

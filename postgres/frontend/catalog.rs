@@ -9,12 +9,13 @@ use std::fmt::{self, Debug, Display, Formatter};
 use std::marker::PhantomData;
 use std::sync::Arc;
 use turso_core::ast::{self, NullsOrder, RefAct, SortOrder};
-use turso_core::schema::{ForeignKeyTargetProblem, RelationKind};
+use turso_core::schema::type_key::TypeKey;
+use turso_core::schema::{ForeignKeyTargetProblem, RelationKind, TypeDef};
 use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
         ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
-        ResultAliases, ScalarFuncContext, Visibility, POSTGRES_TABLE_SQL_PREFIX,
+        ForeignKeyOrder, ResultAliases, ScalarFuncContext, Visibility, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
@@ -69,6 +70,14 @@ const CONSTRAINT_OID_START: i64 = 1 << 30;
 pub struct PostgresDialect;
 
 impl Dialect for PostgresDialect {
+    fn type_of(
+        &self,
+        expr: &turso_core::ast::Expr,
+        typer: &turso_core::dialect::ExprTyper,
+    ) -> turso_core::dialect::ExprType {
+        crate::typing::type_of(expr, typer)
+    }
+
     fn name(&self) -> &'static str {
         "postgres"
     }
@@ -104,7 +113,8 @@ impl Dialect for PostgresDialect {
             Some(next) => next.stmt_location as usize,
             None => sql.len(),
         };
-        let translator = turso_pg_parser::translator::PostgreSQLTranslator::new();
+        let translator =
+            turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(sql);
         match translator.translate_with_prereqs(&parse_result) {
             Ok(translated) => Ok((Some(translated.cmd), consumed)),
             Err(_) => self.parse_internal(sql),
@@ -141,13 +151,19 @@ impl Dialect for PostgresDialect {
             else {
                 unreachable!("canonical_table_sql_ast returned a non-CREATE TABLE statement");
             };
-            let table = BTreeTable::from_create_table_ast(&tbl_name, &body, root_page, true)?;
+            let table = BTreeTable::from_create_table_ast(
+                &tbl_name,
+                &body,
+                root_page,
+                true,
+                self.ident_rules(),
+            )?;
             if !table.has_rowid {
                 return Err(sqlstate_error(
                     SQLSTATE_FEATURE_NOT_SUPPORTED,
                     format!(
                         "PostgreSQL does not support WITHOUT ROWID table '{}'",
-                        table.name.to_ascii_lowercase()
+                        table.name.key()
                     ),
                     None,
                 ));
@@ -156,13 +172,20 @@ impl Dialect for PostgresDialect {
         };
 
         let parse_result = turso_pg_parser::parse_stored_table(raw_sql).map_err(sql_parse_error)?;
-        let translator = turso_pg_parser::translator::PostgreSQLTranslator::new();
+        let translator =
+            turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(raw_sql);
         let stmt = translator
             .translate(&parse_result)
             .map_err(sql_parse_error)?;
         match stmt {
             turso_core::ast::Stmt::CreateTable { tbl_name, body, .. } => {
-                let table = BTreeTable::from_create_table_ast(&tbl_name, &body, root_page, true)?;
+                let table = BTreeTable::from_create_table_ast(
+                    &tbl_name,
+                    &body,
+                    root_page,
+                    true,
+                    self.ident_rules(),
+                )?;
                 Ok(table)
             }
             _ => Err(sqlstate_error(
@@ -181,7 +204,8 @@ impl Dialect for PostgresDialect {
         };
 
         let parse_result = turso_pg_parser::parse_stored_table(raw_sql).map_err(sql_parse_error)?;
-        let translator = turso_pg_parser::translator::PostgreSQLTranslator::new();
+        let translator =
+            turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(raw_sql);
         let stmt = translator
             .translate(&parse_result)
             .map_err(sql_parse_error)?;
@@ -260,7 +284,8 @@ impl Dialect for PostgresDialect {
         &self,
         enable_custom_types: bool,
     ) -> Result<turso_core::schema::SchemaBuilder> {
-        let builder = turso_core::schema::builtin::schema_builder(enable_custom_types)?;
+        let builder =
+            turso_core::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)?;
         if !enable_custom_types {
             return Ok(builder);
         }
@@ -311,13 +336,16 @@ impl Dialect for PostgresDialect {
 
     fn choose_common_type(
         &self,
-        results: &dyn Fn() -> Vec<turso_core::dialect::OperandType>,
+        construct: &str,
+        inputs: &dyn Fn() -> Vec<turso_core::dialect::OperandType>,
     ) -> Result<Option<turso_core::ast::Type>> {
         Ok(
-            crate::operators::common_float_type(&results()).map(|float| turso_core::ast::Type {
-                name: float.to_string(),
-                size: None,
-                array_dimensions: 0,
+            crate::operators::common_type_name(construct, &inputs())?.map(|name| {
+                turso_core::ast::Type {
+                    name: name.to_string(),
+                    size: None,
+                    array_dimensions: 0,
+                }
             }),
         )
     }
@@ -353,7 +381,7 @@ impl Dialect for PostgresDialect {
             .map(|name| {
                 pg_type_oid(name).map_or_else(
                     || name.clone(),
-                    |oid| crate::functions::format_type(oid, -1),
+                    |oid| crate::functions::format_type(oid, None),
                 )
             })
             .collect();
@@ -473,6 +501,39 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    // FIXME(pg-catalog): PostgreSQL fires the row triggers of one event in
+    // the order of their names. The trigger that a foreign key has on its
+    // parent table has the name RI_ConstraintTrigger_a_<oid>, with the OID of
+    // the trigger. PostgreSQL compares the names as text, so the keys apply
+    // in the order in which they were created only while the OIDs have the
+    // same number of digits. Turso has no such triggers. It orders the keys
+    // by the place of the child table in the schema rows, and then by the
+    // place of the key in the table. A pg_trigger row for each foreign key
+    // would replace this.
+    fn foreign_key_order(&self) -> ForeignKeyOrder {
+        ForeignKeyOrder::OldestFirst
+    }
+
+    // FIXME(pg-triggers): PostgreSQL puts the triggers of the keys that
+    // reference a deleted or updated row in a queue, and the triggers that an
+    // action fires go to the end of that queue. So `ON DELETE RESTRICT` and
+    // `ON UPDATE RESTRICT` see the actions of the older keys of the row, but
+    // not the changes that those actions cascade to. Turso runs an action
+    // together with all that it causes. RESTRICT at its turn would then pass
+    // where PostgreSQL fails, so the check comes first. It fails where
+    // PostgreSQL passes when the action of an older key changes the same
+    // child row first: PostgreSQL 18.6 updates the child row of
+    // `x REFERENCES p(u) ON UPDATE CASCADE` and a later
+    // `x REFERENCES p(u) ON UPDATE RESTRICT` when `p.u` changes. A queue of
+    // trigger events for each statement would replace this.
+    fn checks_restrict_before_actions(&self) -> bool {
+        true
+    }
+
+    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
+        crate::identifiers::PostgresIdentRules::get()
+    }
+
     fn relation_names_unique_across_kinds(&self) -> bool {
         true
     }
@@ -545,8 +606,8 @@ impl Dialect for PostgresDialect {
         crate::classes::row_security_policies(schema, namespace, name)
     }
 
-    fn default_namespaces(&self) -> &'static [&'static str] {
-        &["public"]
+    fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)] {
+        &[(crate::namespaces::PUBLIC_NAMESPACE, "public")]
     }
 
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
@@ -642,6 +703,40 @@ impl DialectChecks for PostgresDialect {
     fn check_capture_data_changes(&self) -> Result<()> {
         Err(LimboError::ParseError(
             "capture_data_changes is not supported with this frontend".to_string(),
+        ))
+    }
+
+    fn check_column_type(
+        &self,
+        column: &str,
+        type_def: &turso_core::schema::TypeDef,
+        array_dimensions: u32,
+    ) -> Result<()> {
+        if !type_def.is_pseudo {
+            return Ok(());
+        }
+        Err(sqlstate_error(
+            turso_pg_parser::sqlstate::SQLSTATE_INVALID_TABLE_DEFINITION,
+            format!(
+                "column \"{column}\" has pseudo-type {}{}",
+                type_def.display_name(),
+                "[]".repeat(array_dimensions as usize)
+            ),
+            None,
+        ))
+    }
+
+    fn check_domain_base_type(&self, type_def: &turso_core::schema::TypeDef) -> Result<()> {
+        if !type_def.is_pseudo {
+            return Ok(());
+        }
+        Err(sqlstate_error(
+            turso_pg_parser::sqlstate::SQLSTATE_DATATYPE_MISMATCH,
+            format!(
+                "\"{}\" is not a valid base type for a domain",
+                type_def.display_name()
+            ),
+            None,
         ))
     }
 
@@ -874,46 +969,32 @@ fn sqlite_type_to_pg_oid(ty_str: &str) -> i64 {
     pg_type_oid(ty_str).unwrap_or(25) // default to text
 }
 
-/// FIXME(pg-catalog): This maps type names to pg_type oids by hand, and a type it does not list reads as text elsewhere. It maps CHAR to varchar (1043), where PostgreSQL's char is bpchar (1042). A lookup in a pg_type table replaces this.
 /// The oid of the PostgreSQL type of a column declared as `ty_str`, or None
-/// for a type name tursopg does not know.
+/// for a type name tursopg does not know. A registered type is found by its
+/// name, its aliases and its name in pg_type.
 pub(crate) fn pg_type_oid(ty_str: &str) -> Option<i64> {
     let base = match ty_str.find('(') {
         Some(pos) => &ty_str[..pos],
         None => ty_str,
     };
-    let oid = match base.to_uppercase().as_str() {
-        "INTEGER" | "INT" | "INT4" => 23,
-        "SMALLINT" | "INT2" => 21,
-        "BIGINT" | "INT8" => 20,
-        "TINYINT" | "MEDIUMINT" => 23,
-        "TEXT" => 25,
-        "VARCHAR" | "CHAR" | "CLOB" | "NCHAR" | "NVARCHAR" | "CHARACTER VARYING" => 1043,
-        "REAL" | "DOUBLE" | "DOUBLE PRECISION" | "FLOAT" | "FLOAT8" => 701,
-        "FLOAT4" => 700,
-        "BLOB" | "BYTEA" => 17,
-        "NUMERIC" | "DECIMAL" => 1700,
-        "BOOLEAN" | "BOOL" => 16,
-        "UUID" => 2950,
-        "JSON" => 114,
-        "JSONB" => 3802,
-        "DATE" => 1082,
-        "TIME" => 1083,
-        "TIMESTAMP" => 1114,
-        "TIMESTAMPTZ" => 1184,
-        "INET" => 869,
-        "CIDR" => 650,
-        "MACADDR" => 829,
-        "MACADDR8" => 774,
-        "NAME" => 19,
-        "OID" => 26,
-        "REGCLASS" => 2205,
-        "REGTYPE" => 2206,
-        "INT2VECTOR" => 22,
-        "OIDVECTOR" => 30,
-        _ => return None,
+    let name = base.to_lowercase();
+    // FIXME(pg-catalog): The translator writes these SQLite names for types that it lowers: an oid or a serial as INTEGER, money as REAL, bytea as BLOB. A column keeps the PostgreSQL type when the translator stops lowering.
+    let lowered = match name.as_str() {
+        "integer" => Some(23),
+        "real" => Some(701),
+        "blob" => Some(17),
+        _ => None,
     };
-    Some(oid)
+    lowered.or_else(|| {
+        BUILT_IN_TYPES
+            .iter()
+            .find(|ty| {
+                ty.name == name
+                    || ty.support.name() == name
+                    || ty.support.aliases().contains(&name.as_str())
+            })
+            .map(|ty| ty.oid)
+    })
 }
 
 /// The oid of relation `name` of `namespace`, from its stored class row.
@@ -1092,7 +1173,7 @@ macro_rules! builtin_catalogs {
 
         fn register_builtin_catalogs(mut options: OpenOptions) -> OpenOptions {
             $(options = options.native_module(
-                $name, VTabKind::TableValuedFunction, SnapshotCatalog::<$table>(PhantomData)
+                $name, VTabKind::TableValuedFunction, SnapshotCatalog::<$table>::new()
             );)*
             options
         }
@@ -1188,8 +1269,8 @@ impl SnapshotRows for PgClassTable {
     reltoastrelid INTEGER NOT NULL, \
     relhasindex BOOLEAN NOT NULL, \
     relisshared BOOLEAN NOT NULL, \
-    relpersistence TEXT NOT NULL, \
-    relkind TEXT NOT NULL, \
+    relpersistence \"char\" NOT NULL, \
+    relkind \"char\" NOT NULL, \
     relnatts INTEGER NOT NULL, \
     relchecks INTEGER NOT NULL, \
     relhasrules BOOLEAN NOT NULL, \
@@ -1198,7 +1279,7 @@ impl SnapshotRows for PgClassTable {
     relrowsecurity BOOLEAN NOT NULL, \
     relforcerowsecurity BOOLEAN NOT NULL, \
     relispopulated BOOLEAN NOT NULL, \
-    relreplident TEXT NOT NULL, \
+    relreplident \"char\" NOT NULL, \
     relispartition BOOLEAN NOT NULL, \
     relrewrite INTEGER NOT NULL, \
     relfrozenxid INTEGER NOT NULL, \
@@ -1608,9 +1689,9 @@ fn column_type(
         |row: &[Value], column: usize| row[column].as_int().expect("pg_type holds integers");
     let Some(row) = types.get(&type_oid) else {
         return ColumnType {
-            data_type: crate::functions::format_type(type_oid, -1),
+            data_type: crate::functions::format_type(type_oid, None),
             udt_schema: "pg_catalog".to_string(),
-            udt_name: crate::functions::format_type(type_oid, -1),
+            udt_name: crate::functions::format_type(type_oid, None),
             true_type_oid: type_oid,
             domain: None,
             domain_is_not_null: false,
@@ -1629,7 +1710,7 @@ fn column_type(
     let data_type = if is_array {
         "ARRAY".to_string()
     } else if schema_of(namespace) == "pg_catalog" {
-        crate::functions::format_type(integer(resolved, columns.oid), -1)
+        crate::functions::format_type(integer(resolved, columns.oid), None)
     } else {
         "USER-DEFINED".to_string()
     };
@@ -1886,14 +1967,14 @@ impl SnapshotRows for PgAttributeTable {
             attcacheoff INTEGER,
             atttypmod INTEGER,
             attbyval BOOLEAN,
-            attstorage TEXT,
-            attalign TEXT,
-            attcompression TEXT,
+            attstorage \"char\",
+            attalign \"char\",
+            attcompression \"char\",
             attnotnull BOOLEAN,
             atthasdef BOOLEAN,
             atthasmissing BOOLEAN,
-            attidentity TEXT,
-            attgenerated TEXT,
+            attidentity \"char\",
+            attgenerated \"char\",
             attisdropped BOOLEAN,
             attislocal BOOLEAN,
             attinhcount INTEGER,
@@ -2067,28 +2148,23 @@ fn simple_attribute_row(
     ]
 }
 
-/// FIXME(pg-catalog): This hand-codes how varchartypmodin and numerictypmodin pack a modifier, and which types have one. A lookup of the typmodin function in pg_type replaces it.
 /// The type modifier of a column, which is -1 when the type has none.
 fn attribute_typmod(column: &turso_core::schema::Column) -> i64 {
-    const VARHDRSZ: i64 = 4;
-    const NUMERIC_SCALE_MASK: i64 = 0x7ff;
     let parameters: Option<Vec<i64>> = column
         .ty_params
         .iter()
         .map(|parameter| type_parameter_value(parameter))
         .collect();
-    match (sqlite_type_to_pg_oid(&column.ty_str), parameters.as_deref()) {
-        (1043, Some(&[length])) => length + VARHDRSZ,
-        (1700, Some(&[precision, scale])) => {
-            ((precision << 16) | (scale & NUMERIC_SCALE_MASK)) + VARHDRSZ
-        }
-        _ => -1,
-    }
+    parameters
+        .and_then(|parameters| {
+            crate::pg_type::type_modifier(sqlite_type_to_pg_oid(&column.ty_str), &parameters)
+        })
+        .unwrap_or(-1)
 }
 
 /// The value of a type parameter, which the schema holds as a number or, after
 /// the table SQL is read again, as a number with a sign.
-fn type_parameter_value(parameter: &ast::Expr) -> Option<i64> {
+pub(crate) fn type_parameter_value(parameter: &ast::Expr) -> Option<i64> {
     match parameter {
         ast::Expr::Literal(ast::Literal::Numeric(text)) => text.parse().ok(),
         ast::Expr::Unary(ast::UnaryOperator::Negative, inner) => {
@@ -2106,7 +2182,7 @@ fn attribute_type_oid(
     is_strict: bool,
 ) -> i64 {
     let (element, is_enum) = match schema.get_type_def(&column.ty_str, is_strict) {
-        Some(td) if !td.is_builtin => (user_type_oid(&td.name), td.enum_values().is_some()),
+        Some(td) if !td.is_builtin => (user_type_oid(td.stored_name()), td.enum_values().is_some()),
         _ => (sqlite_type_to_pg_oid(&column.ty_str), false),
     };
     if column.array_dimensions() == 0 {
@@ -2331,13 +2407,13 @@ impl SnapshotRows for PgProcTable {
             procost REAL,
             prorows REAL,
             provariadic INTEGER,
-            prokind TEXT,
+            prokind \"char\",
             prosecdef BOOLEAN,
             proleakproof BOOLEAN,
             proisstrict BOOLEAN,
             proretset BOOLEAN,
-            provolatile TEXT,
-            proparallel TEXT,
+            provolatile \"char\",
+            proparallel \"char\",
             pronargs INTEGER,
             pronargdefaults INTEGER,
             prorettype INTEGER,
@@ -2410,7 +2486,7 @@ impl SnapshotRows for PgDatabaseTable {
             datname name,
             datdba INTEGER,
             encoding INTEGER,
-            datlocprovider TEXT,
+            datlocprovider \"char\",
             datistemplate BOOLEAN,
             datallowconn BOOLEAN,
             datconnlimit INTEGER,
@@ -2471,7 +2547,7 @@ impl SnapshotRows for PgAmTable {
             oid INTEGER,
             amname name,
             amhandler TEXT,
-            amtype TEXT,
+            amtype \"char\",
             tableoid INTEGER HIDDEN
         ) STRICT";
     /// Fixed PostgreSQL OID of pg_am, which lists table and index access methods.
@@ -2624,7 +2700,7 @@ impl SnapshotRows for PgPolicyTable {
             oid INTEGER,
             polname name,
             polrelid INTEGER,
-            polcmd TEXT,
+            polcmd \"char\",
             polpermissive BOOLEAN,
             polroles INTEGER[],
             polqual TEXT,
@@ -2876,7 +2952,7 @@ impl PgTypeInfo {
     }
 }
 
-const PG_TYPE_SQL: &str = "CREATE TABLE pg_type (oid INTEGER, typname name, typnamespace INTEGER, typowner INTEGER, typlen INTEGER, typbyval BOOLEAN, typtype TEXT, typcategory TEXT, typispreferred BOOLEAN, typisdefined BOOLEAN, typdelim TEXT, typrelid INTEGER, typsubscript TEXT, typelem INTEGER, typarray INTEGER, typinput TEXT, typoutput TEXT, typreceive TEXT, typsend TEXT, typmodin TEXT, typmodout TEXT, typanalyze TEXT, typalign TEXT, typstorage TEXT, typnotnull BOOLEAN, typbasetype INTEGER, typtypmod INTEGER, typndims INTEGER, typcollation INTEGER, typdefaultbin TEXT, typdefault TEXT, typacl TEXT, tableoid INTEGER HIDDEN) STRICT";
+const PG_TYPE_SQL: &str = "CREATE TABLE pg_type (oid INTEGER, typname name, typnamespace INTEGER, typowner INTEGER, typlen INTEGER, typbyval BOOLEAN, typtype \"char\", typcategory \"char\", typispreferred BOOLEAN, typisdefined BOOLEAN, typdelim \"char\", typrelid INTEGER, typsubscript TEXT, typelem INTEGER, typarray INTEGER, typinput TEXT, typoutput TEXT, typreceive TEXT, typsend TEXT, typmodin TEXT, typmodout TEXT, typanalyze TEXT, typalign \"char\", typstorage \"char\", typnotnull BOOLEAN, typbasetype INTEGER, typtypmod INTEGER, typndims INTEGER, typcollation INTEGER, typdefaultbin TEXT, typdefault TEXT, typacl TEXT, tableoid INTEGER HIDDEN) STRICT";
 
 /// The `typname` of the built-in type with this oid.
 pub(crate) fn pg_type_name(oid: i64) -> Option<&'static str> {
@@ -2893,25 +2969,33 @@ pub(crate) fn custom_type_name(conn: &Connection, oid: i64) -> Option<String> {
     } else {
         (oid, "")
     };
-    let name = schema
-        .type_registry
-        .values()
-        .find(|ty| {
-            !ty.is_builtin
-                && user_type_oid(&ty.name) == element_oid
-                && (suffix.is_empty() || ty.enum_values().is_some())
-        })
-        .map(|ty| quote_identifier(&written_type_name(&ty.name)))?;
-    // A type is in public, and format_type names the schema when the search
-    // path does not reach it, as it does in a session of pg_dump.
-    let visible = crate::session::current_schemas(conn, true)
-        .iter()
-        .any(|schema| schema.eq_ignore_ascii_case("public"));
-    Some(if visible {
+    let ty = schema.type_registry().values().find(|ty| {
+        !ty.is_builtin
+            && user_type_oid(ty.stored_name()) == element_oid
+            && (suffix.is_empty() || ty.enum_values().is_some())
+    })?;
+    let name = quote_identifier(ty.display_name());
+    Some(if type_is_visible(conn, ty) {
         format!("{name}{suffix}")
     } else {
-        format!("public.{name}{suffix}")
+        let namespace = user_type_namespace(ty);
+        format!(
+            "{}.{name}{suffix}",
+            quote_identifier(schema_name_of(&schema, namespace))
+        )
     })
+}
+
+/// Whether the search path reaches `type_def` before any other type of its name.
+fn type_is_visible(conn: &Connection, type_def: &TypeDef) -> bool {
+    let found = crate::pg_type::resolve_type(conn, None, type_def.display_name());
+    matches!(found, Some(crate::pg_type::ResolvedType::User(found)) if found.key() == type_def.key())
+}
+
+fn user_type_namespace(type_def: &TypeDef) -> NamespaceId {
+    type_def
+        .namespace()
+        .expect("a type that a user made belongs to a namespace")
 }
 
 /// The name of a type of the registry as it was written, without the quotes
@@ -2954,7 +3038,7 @@ impl SnapshotRows for PgTypeTable {
         }
 
         let schema = conn.current_schema();
-        for td in schema.type_registry.values() {
+        for td in schema.type_registry().values() {
             if td.is_builtin {
                 continue;
             }
@@ -2970,7 +3054,7 @@ impl SnapshotRows for PgTypeTable {
             };
             let (typtype, typcategory, typbasetype) = if td.is_domain {
                 let base_oid = match schema.get_type_def_unchecked(td.base()) {
-                    Some(base) if !base.is_builtin => user_type_oid(&base.name),
+                    Some(base) if !base.is_builtin => user_type_oid(base.stored_name()),
                     _ => sqlite_type_to_pg_oid(td.base()),
                 };
                 let base_category = built_in_type(base_oid).map_or("U", |ty| ty.category);
@@ -2980,49 +3064,58 @@ impl SnapshotRows for PgTypeTable {
             } else {
                 ("b", "U", 0)
             };
-            let oid = user_type_oid(&td.name);
-            let storage = type_storage(&schema, &td.name);
+            let oid = user_type_oid(td.stored_name());
+            let storage = type_storage(&schema, td.stored_name());
             let not_null = i64::from(td.is_domain && td.not_null);
             rows.push(vec![
                 Value::from_i64(oid),                                                // oid
-                Value::Text(written_type_name(&td.name).into()),                     // typname
-                Value::from_i64(2200),          // typnamespace (public)
-                Value::from_i64(10),            // typowner
-                Value::from_i64(4),             // typlen
-                Value::from_i64(1),             // typbyval
-                Value::build_text(typtype),     // typtype
-                Value::build_text(typcategory), // typcategory
-                Value::from_i64(0),             // typispreferred
-                Value::from_i64(1),             // typisdefined
-                Value::build_text(","),         // typdelim
-                Value::from_i64(0),             // typrelid
-                Value::Null,                    // typsubscript
-                Value::from_i64(0),             // typelem
+                Value::Text(td.display_name().into()),                               // typname
+                Value::from_i64(type_namespace_oid(&schema, td)),                    // typnamespace
+                Value::from_i64(10),                                                 // typowner
+                Value::from_i64(4),                                                  // typlen
+                Value::from_i64(1),                                                  // typbyval
+                Value::build_text(typtype),                                          // typtype
+                Value::build_text(typcategory),                                      // typcategory
+                Value::from_i64(0),     // typispreferred
+                Value::from_i64(1),     // typisdefined
+                Value::build_text(","), // typdelim
+                Value::from_i64(0),     // typrelid
+                Value::Null,            // typsubscript
+                Value::from_i64(0),     // typelem
                 Value::from_i64(if is_enum { enum_array_type_oid(oid) } else { 0 }), // typarray
-                enum_proc(3506),                // typinput (enum_in)
-                enum_proc(3507),                // typoutput (enum_out)
-                enum_proc(3532),                // typreceive (enum_recv)
-                enum_proc(3533),                // typsend (enum_send)
-                Value::build_text("-"),         // typmodin
-                Value::Null,                    // typmodout
-                Value::Null,                    // typanalyze
-                Value::build_text("i"),         // typalign
-                Value::build_text(storage),     // typstorage
-                Value::from_i64(not_null),      // typnotnull
-                Value::from_i64(typbasetype),   // typbasetype
-                Value::from_i64(-1),            // typtypmod
-                Value::from_i64(0),             // typndims
-                Value::from_i64(0),             // typcollation
-                Value::Null,                    // typdefaultbin
-                Value::Null,                    // typdefault
-                Value::Null,                    // typacl
+                enum_proc(3506),        // typinput (enum_in)
+                enum_proc(3507),        // typoutput (enum_out)
+                enum_proc(3532),        // typreceive (enum_recv)
+                enum_proc(3533),        // typsend (enum_send)
+                Value::build_text("-"), // typmodin
+                Value::Null,            // typmodout
+                Value::Null,            // typanalyze
+                Value::build_text("i"), // typalign
+                Value::build_text(storage), // typstorage
+                Value::from_i64(not_null), // typnotnull
+                Value::from_i64(typbasetype), // typbasetype
+                Value::from_i64(-1),    // typtypmod
+                Value::from_i64(0),     // typndims
+                Value::from_i64(0),     // typcollation
+                Value::Null,            // typdefaultbin
+                Value::Null,            // typdefault
+                Value::Null,            // typacl
             ]);
             if is_enum {
-                rows.push(enum_array_type_row(&written_type_name(&td.name), oid));
+                rows.push(enum_array_type_row(
+                    td.display_name(),
+                    oid,
+                    type_namespace_oid(&schema, td),
+                ));
             }
         }
         rows
     }
+}
+
+/// The oid of the schema that has the type.
+fn type_namespace_oid(schema: &Schema, type_def: &TypeDef) -> i64 {
+    namespace_oid(schema, user_type_namespace(type_def))
 }
 
 /// The `pg_type` row of the array type of an enum type.
@@ -3030,11 +3123,11 @@ impl SnapshotRows for PgTypeTable {
 /// FIXME(pg-catalog): The functions of an array type are the ones that
 /// `pg_proc` lists, which tursopg does not have under their oids. A `pg_proc`
 /// with them replaces these names.
-fn enum_array_type_row(enum_name: &str, enum_oid: i64) -> Vec<Value> {
+fn enum_array_type_row(enum_name: &str, enum_oid: i64, namespace_oid: i64) -> Vec<Value> {
     vec![
         Value::from_i64(enum_array_type_oid(enum_oid)), // oid
         Value::Text(format!("_{enum_name}").into()),    // typname
-        Value::from_i64(2200),                          // typnamespace (public)
+        Value::from_i64(namespace_oid),                 // typnamespace
         Value::from_i64(10),                            // typowner
         Value::from_i64(-1),                            // typlen
         Value::from_i64(0),                             // typbyval
@@ -3234,7 +3327,7 @@ enum ConstraintKind {
     Check,
 }
 
-const PG_CONSTRAINT_SQL: &str = "CREATE TABLE pg_constraint (oid INTEGER, conname name, connamespace INTEGER, contype TEXT, condeferrable BOOLEAN, condeferred BOOLEAN, convalidated BOOLEAN, conrelid INTEGER, contypid INTEGER, conindid INTEGER, conparentid INTEGER, confrelid INTEGER, confupdtype TEXT, confdeltype TEXT, confmatchtype TEXT, conislocal BOOLEAN, coninhcount INTEGER, connoinherit BOOLEAN, conkey TEXT, confkey TEXT, conpfeqop TEXT, conppeqop TEXT, conffeqop TEXT, conexclop TEXT, conbin TEXT, tableoid INTEGER HIDDEN) STRICT";
+const PG_CONSTRAINT_SQL: &str = "CREATE TABLE pg_constraint (oid INTEGER, conname name, connamespace INTEGER, contype \"char\", condeferrable BOOLEAN, condeferred BOOLEAN, convalidated BOOLEAN, conrelid INTEGER, contypid INTEGER, conindid INTEGER, conparentid INTEGER, confrelid INTEGER, confupdtype \"char\", confdeltype \"char\", confmatchtype \"char\", conislocal BOOLEAN, coninhcount INTEGER, connoinherit BOOLEAN, conkey TEXT, confkey TEXT, conpfeqop TEXT, conppeqop TEXT, conffeqop TEXT, conexclop TEXT, conbin TEXT, tableoid INTEGER HIDDEN) STRICT";
 
 #[derive(Debug)]
 struct PgConstraintTable;
@@ -3417,7 +3510,7 @@ impl SnapshotRows for PgConstraintTable {
                     .join(" ");
 
                 let confrelid = tbl_oid_map
-                    .get(&(fk.parent_namespace, fk.parent_table.to_ascii_lowercase()))
+                    .get(&(fk.parent_namespace, fk.parent_table.key()))
                     .copied()
                     .unwrap_or(0);
 
@@ -3746,17 +3839,17 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
     options = options.native_module(
         "pg_information_schema_schemata",
         VTabKind::TableValuedFunction,
-        SnapshotCatalog::<SchemataTable>(PhantomData),
+        SnapshotCatalog::<SchemataTable>::new(),
     );
     options = options.native_module(
         "pg_information_schema_tables",
         VTabKind::TableValuedFunction,
-        SnapshotCatalog::<InformationSchemaTablesTable>(PhantomData),
+        SnapshotCatalog::<InformationSchemaTablesTable>::new(),
     );
     options = options.native_module(
         "pg_information_schema_columns",
         VTabKind::TableValuedFunction,
-        SnapshotCatalog::<InformationSchemaColumnsTable>(PhantomData),
+        SnapshotCatalog::<InformationSchemaColumnsTable>::new(),
     );
     options = options.native_module(
         "pg_get_tabledef",
@@ -3792,7 +3885,7 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
     options = options.native_module(
         "pg_trigger",
         VTabKind::TableValuedFunction,
-        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_trigger (oid INTEGER, tgrelid INTEGER, tgname name, tgfoid INTEGER, tgtype INTEGER, tgenabled TEXT, tgisinternal INTEGER, tgconstrrelid INTEGER, tgconstrindid INTEGER, tgconstraint INTEGER, tgdeferrable INTEGER, tginitdeferred INTEGER, tgnargs INTEGER, tgattr INT2VECTOR, tgargs TEXT, tgqual TEXT, tgoldtable name, tgnewtable name, tgparentid INTEGER, tableoid INTEGER HIDDEN) STRICT".to_string() },
+        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_trigger (oid INTEGER, tgrelid INTEGER, tgname name, tgfoid INTEGER, tgtype INTEGER, tgenabled \"char\", tgisinternal INTEGER, tgconstrrelid INTEGER, tgconstrindid INTEGER, tgconstraint INTEGER, tgdeferrable INTEGER, tginitdeferred INTEGER, tgnargs INTEGER, tgattr INT2VECTOR, tgargs TEXT, tgqual TEXT, tgoldtable name, tgnewtable name, tgparentid INTEGER, tableoid INTEGER HIDDEN) STRICT".to_string() },
     );
     options = options.native_module(
         "pg_statistic_ext",
@@ -3817,7 +3910,7 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
     options = options.native_module(
         "pg_partitioned_table",
         VTabKind::TableValuedFunction,
-        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_partitioned_table (partrelid INTEGER, partstrat TEXT, partnatts INTEGER, partdefid INTEGER, partattrs TEXT, partclass TEXT, partcollation TEXT, partexprs TEXT)".to_string() },
+        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_partitioned_table (partrelid INTEGER, partstrat \"char\", partnatts INTEGER, partdefid INTEGER, partattrs TEXT, partclass TEXT, partcollation TEXT, partexprs TEXT)".to_string() },
     );
     options = options.native_module(
         "pg_collation",
@@ -3825,7 +3918,7 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
         EmptyPgCatalogTable {
             create_sql: "CREATE TABLE pg_collation (
                 oid INTEGER, collname name, collnamespace INTEGER, collowner INTEGER,
-                collprovider TEXT, collisdeterministic INTEGER, collencoding INTEGER,
+                collprovider \"char\", collisdeterministic INTEGER, collencoding INTEGER,
                 collcollate TEXT, collctype TEXT, colliculocale TEXT, collicurules TEXT,
                 collversion TEXT, tableoid INTEGER HIDDEN
             ) STRICT"
@@ -3876,7 +3969,7 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
         VTabKind::TableValuedFunction,
         EmptyPgCatalogTable {
             create_sql: "CREATE TABLE pg_init_privs (
-                objoid INTEGER, classoid INTEGER, objsubid INTEGER, privtype TEXT,
+                objoid INTEGER, classoid INTEGER, objsubid INTEGER, privtype \"char\",
                 initprivs TEXT[], tableoid INTEGER HIDDEN
             )"
             .to_string(),
@@ -3957,7 +4050,7 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
         (
             "pg_default_acl",
             "CREATE TABLE pg_default_acl (
-            oid INTEGER, defaclrole INTEGER, defaclnamespace INTEGER, defaclobjtype TEXT,
+            oid INTEGER, defaclrole INTEGER, defaclnamespace INTEGER, defaclobjtype \"char\",
             defaclacl TEXT[], tableoid INTEGER HIDDEN
         )",
         ),
@@ -3981,14 +4074,14 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
             "pg_event_trigger",
             "CREATE TABLE pg_event_trigger (
             oid INTEGER, evtname name, evtevent name, evtowner INTEGER, evtfoid INTEGER,
-            evtenabled TEXT, evttags TEXT[], tableoid INTEGER HIDDEN
+            evtenabled \"char\", evttags TEXT[], tableoid INTEGER HIDDEN
         ) STRICT",
         ),
         (
             "pg_subscription",
             "CREATE TABLE pg_subscription (
             oid INTEGER, subdbid INTEGER, subskiplsn TEXT, subname name, subowner INTEGER,
-            subenabled BOOLEAN, subbinary BOOLEAN, substream TEXT, subtwophasestate TEXT,
+            subenabled BOOLEAN, subbinary BOOLEAN, substream \"char\", subtwophasestate \"char\",
             subdisableonerr BOOLEAN, subpasswordrequired BOOLEAN, subrunasowner BOOLEAN,
             subconninfo TEXT, subslotname name, subsynccommit TEXT, subpublications TEXT[],
             suborigin TEXT, tableoid INTEGER HIDDEN
@@ -4004,7 +4097,7 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
             "pg_amop",
             "CREATE TABLE pg_amop (
             oid INTEGER, amopfamily INTEGER, amoplefttype INTEGER, amoprighttype INTEGER,
-            amopstrategy INTEGER, amoppurpose TEXT, amopopr INTEGER, amopmethod INTEGER,
+            amopstrategy INTEGER, amoppurpose \"char\", amopopr INTEGER, amopmethod INTEGER,
             amopsortfamily INTEGER, tableoid INTEGER HIDDEN
         )",
         ),
@@ -4066,7 +4159,7 @@ struct PgOperatorTable;
 impl SnapshotRows for PgOperatorTable {
     const SCHEMA: &'static str = "CREATE TABLE pg_operator (
         oid INTEGER, oprname name, oprnamespace INTEGER, oprowner INTEGER,
-        oprkind TEXT, oprcanmerge BOOLEAN, oprcanhash BOOLEAN, oprleft INTEGER,
+        oprkind \"char\", oprcanmerge BOOLEAN, oprcanhash BOOLEAN, oprleft INTEGER,
         oprright INTEGER, oprresult INTEGER, oprcom INTEGER, oprnegate INTEGER,
         oprcode INTEGER, oprrest INTEGER, oprjoin INTEGER, tableoid INTEGER HIDDEN
     ) STRICT";
@@ -4110,7 +4203,7 @@ struct PgCastTable;
 impl SnapshotRows for PgCastTable {
     const SCHEMA: &'static str = "CREATE TABLE pg_cast (
         oid INTEGER, castsource INTEGER, casttarget INTEGER, castfunc INTEGER,
-        castcontext TEXT, castmethod TEXT, tableoid INTEGER HIDDEN
+        castcontext \"char\", castmethod \"char\", tableoid INTEGER HIDDEN
     )";
     const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
     const ESTIMATED_COST: f64 = 1.0;
@@ -4246,7 +4339,7 @@ struct PgDependTable;
 impl SnapshotRows for PgDependTable {
     const SCHEMA: &'static str = "CREATE TABLE pg_depend (
         classid INTEGER, objid INTEGER, objsubid INTEGER,
-        refclassid INTEGER, refobjid INTEGER, refobjsubid INTEGER, deptype TEXT,
+        refclassid INTEGER, refobjid INTEGER, refobjsubid INTEGER, deptype \"char\",
         tableoid INTEGER HIDDEN
     )";
     /// Fixed PostgreSQL OID of pg_depend, which records dependencies between objects.
@@ -4522,7 +4615,7 @@ const PG_REWRITE_OID: i64 = 2618;
 struct PgRewriteTable;
 
 impl SnapshotRows for PgRewriteTable {
-    const SCHEMA: &'static str = "CREATE TABLE pg_rewrite (oid INTEGER, rulename name, ev_class INTEGER, ev_type TEXT, ev_enabled TEXT, is_instead BOOLEAN, ev_qual TEXT, ev_action TEXT, tableoid INTEGER HIDDEN) STRICT";
+    const SCHEMA: &'static str = "CREATE TABLE pg_rewrite (oid INTEGER, rulename name, ev_class INTEGER, ev_type \"char\", ev_enabled \"char\", is_instead BOOLEAN, ev_qual TEXT, ev_action TEXT, tableoid INTEGER HIDDEN) STRICT";
     const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
     const ESTIMATED_COST: f64 = 100.0;
     const ESTIMATED_ROWS: u32 = 10;
@@ -4778,8 +4871,33 @@ trait SnapshotRows: Debug + Send + Sync + 'static {
     fn load_rows(conn: &Connection) -> Vec<Vec<Value>>;
 }
 
+/// A catalog whose rows are made in memory on each read. The rows hold the
+/// text of a `"char"` column, and the table gives the engine its byte.
 #[derive(Debug)]
-struct SnapshotCatalog<T>(PhantomData<T>);
+struct SnapshotCatalog<T> {
+    char_columns: Vec<usize>,
+    rows: PhantomData<T>,
+}
+
+impl<T: SnapshotRows> SnapshotCatalog<T> {
+    fn new() -> Self {
+        let table = PostgresDialect
+            .parse_table_sql(T::SCHEMA, 0)
+            .expect("the schema of a catalog is valid");
+        let char_columns = table
+            .columns()
+            .iter()
+            .filter(|column| !column.hidden())
+            .enumerate()
+            .filter(|(_, column)| column.ty_str.eq_ignore_ascii_case("char"))
+            .map(|(position, _)| position)
+            .collect();
+        Self {
+            char_columns,
+            rows: PhantomData,
+        }
+    }
+}
 
 impl<T: SnapshotRows> VirtualTableModule for SnapshotCatalog<T> {
     type Table = Self;
@@ -4789,7 +4907,7 @@ impl<T: SnapshotRows> VirtualTableModule for SnapshotCatalog<T> {
     }
 
     fn create(&self, _args: &[Value]) -> Result<Self::Table> {
-        Ok(Self(PhantomData))
+        Ok(Self::new())
     }
 
     fn innocuous(&self) -> bool {
@@ -4805,6 +4923,7 @@ impl<T: SnapshotRows> VirtualTable for SnapshotCatalog<T> {
             conn,
             load_rows: T::load_rows,
             table_oid: T::TABLE_OID,
+            char_columns: self.char_columns.clone(),
             rows: Vec::new(),
             current_row: 0,
         })
@@ -4838,6 +4957,7 @@ struct SnapshotCursor {
     conn: Arc<Connection>,
     load_rows: fn(&Connection) -> Vec<Vec<Value>>,
     table_oid: Option<i64>,
+    char_columns: Vec<usize>,
     rows: Vec<Vec<Value>>,
     current_row: usize,
 }
@@ -4874,6 +4994,14 @@ impl VirtualTableCursor for SnapshotCursor {
     ) -> turso_core::types::IOResultOr<bool> {
         self.current_row = 0;
         self.rows = (self.load_rows)(&self.conn);
+        for row in &mut self.rows {
+            for &column in &self.char_columns {
+                if let Some(Value::Text(text)) = row.get(column) {
+                    row[column] =
+                        Value::from_i64(i64::from(crate::pg_type::char_input(text.as_str())));
+                }
+            }
+        }
         Ok(IOResult::Done(!self.rows.is_empty()))
     }
 }
@@ -5172,9 +5300,9 @@ impl PgGetTableDefCursor {
 }
 
 /// `sql`, the stored text of table `table_name` of `namespace`, with the
-/// names a user writes: the stored text names the table and the tables its
-/// foreign keys refer to by their mangled names. A foreign key target in
-/// another schema is named with its schema.
+/// names a user writes: the stored text names the table, the tables its
+/// foreign keys refer to and the types of its columns by their mangled names.
+/// A name in another schema is written with its schema.
 fn ddl_with_user_names(
     schema: &Schema,
     namespace: NamespaceId,
@@ -5184,27 +5312,36 @@ fn ddl_with_user_names(
     let Ok(parse_result) = turso_pg_parser::parse(sql) else {
         return sql.to_string();
     };
+    let translator = turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(sql);
+    if translator.translate(&parse_result).is_err() {
+        return sql.to_string();
+    }
+    let mut names: Vec<(usize, NamespaceId, String)> =
+        turso_pg_parser::foreign_key_tables(&parse_result)
+            .into_iter()
+            .map(|table| {
+                let (target, bare) = schema.demangle_name(&table.name);
+                (table.location, target, bare.to_string())
+            })
+            .filter(|(_, target, _)| !target.is_root())
+            .collect();
+    for (location, text) in translator.written_type_keys() {
+        let key = TypeKey::parse(&text);
+        if let Some(type_namespace) = key.namespace() {
+            names.push((location, type_namespace, key.name().to_string()));
+        }
+    }
+    names.sort_by_key(|(location, ..)| std::cmp::Reverse(*location));
     let mut ddl = sql.to_string();
     // From the last name to the first, so the offsets of the others hold.
-    for table in turso_pg_parser::foreign_key_tables(&parse_result)
-        .iter()
-        .rev()
-    {
-        let (target, bare) = schema.demangle_name(&table.name);
-        if target.is_root() {
-            continue;
-        }
-        let Ok(renamed) = turso_pg_parser::name_at(&ddl, table.location, bare) else {
+    for (location, target, bare) in names {
+        let Ok(renamed) = turso_pg_parser::name_at(&ddl, location, &bare) else {
             return sql.to_string();
         };
         ddl = if target == namespace {
             renamed
         } else {
-            turso_pg_parser::qualify_create_table_name(
-                &renamed,
-                table.location,
-                schema_name_of(schema, target),
-            )
+            turso_pg_parser::qualify_name_at(&renamed, location, schema_name_of(schema, target))
         };
     }
     turso_pg_parser::name_create_table(&ddl, table_name).unwrap_or(ddl)
@@ -5252,9 +5389,7 @@ impl VirtualTableCursor for PgGetTableDefCursor {
             .run_with_row_callback_nonblock(|row| {
                 if let (Value::Text(name), Value::Text(sql)) = (row.get_value(0), row.get_value(1))
                 {
-                    // The row keeps the case that CREATE TABLE gave the
-                    // name. The lookup uses the normalized name.
-                    sql_map.insert(name.as_str().to_ascii_lowercase(), sql.as_str().to_string());
+                    sql_map.insert(name.as_str().to_string(), sql.as_str().to_string());
                 }
                 Ok(())
             })?
@@ -5393,12 +5528,8 @@ pub(crate) fn pg_get_constraintdef(conn: &Connection, target_oid: i64) -> Option
                         fk.parent_columns.iter().map(String::as_str),
                     )
                 };
-                let parent_name = relation_name(
-                    conn,
-                    &schema,
-                    fk.parent_namespace,
-                    &fk.parent_table.to_ascii_lowercase(),
-                );
+                let parent_name =
+                    relation_name(conn, &schema, fk.parent_namespace, &fk.parent_table.key());
                 let mut def =
                     format!("FOREIGN KEY ({child_cols}) REFERENCES {parent_name}({parent_cols})");
                 let on_update = ref_act_to_char(&fk.on_update);
@@ -5487,12 +5618,7 @@ fn visible_relation_oid(conn: &Connection, schema: &Schema, name: &str) -> Optio
 
 /// Whether the relation of `class` has the name `name`.
 fn is_named(class: &crate::classes::RelationClass, name: &str) -> bool {
-    // FIXME(pg-identifiers): The engine folds the name of a sequence to
-    // lowercase, so pg_class shows `ss` for `CREATE SEQUENCE "Ss"`, and the
-    // name written is not known. A sequence is found by its name in any case.
-    // PostgreSQL compares every name exactly.
     class.relname == name
-        || (class.relkind == RelationKind::Sequence && class.relname == name.to_ascii_lowercase())
 }
 
 fn constraint_column_list<'a>(
@@ -5674,7 +5800,7 @@ fn catalog_indexes(conn: &Connection, schema: &Schema) -> Vec<CatalogIndex> {
             };
             let index = schema
                 .get_indices(namespace, &table_name)
-                .find(|index| index.name.eq_ignore_ascii_case(engine_name))
+                .find(|index| index.name.is(engine_name))
                 .expect("every index class row has an index in the schema");
             let for_constraint = index
                 .name
@@ -5767,7 +5893,7 @@ pub(crate) fn unique_set_is_primary_key(table: &BTreeTable, set: &UniqueSet) -> 
             .columns
             .iter()
             .zip(&table.primary_key_columns)
-            .all(|(column, (name, _))| column.name.eq_ignore_ascii_case(name))
+            .all(|(column, (name, _))| column.name.as_str() == name)
 }
 
 // TODO: Fix tests to use correct API
@@ -6580,7 +6706,7 @@ mod tests {
         // Query pg_class for table details
         let mut stmt = conn
             .prepare(
-                "SELECT oid, relname, relkind, relnatts
+                "SELECT oid, relname, relkind::text, relnatts
              FROM pg_class
              WHERE relname = 'test_table'",
             )

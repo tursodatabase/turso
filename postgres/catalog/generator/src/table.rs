@@ -12,22 +12,23 @@ use crate::SqlValue;
 
 /// The catalogs whose built-in rows the generated file leaves out, each
 /// with the reason, which the documentation of its table gives.
-const ROWS_LEFT_OUT: [(&str, &str); 3] = [
+const ROWS_LEFT_OUT: [(&str, &str); 2] = [
     (
-        "pg_class",
-        "`postgres.bki` has rows for only the four catalogs that PostgreSQL needs to start. \
-         `initdb` makes the other rows",
+        "pg_statistic",
+        "its rows are the statistics that `initdb` collects about the catalogs of the cluster \
+         that it makes",
     ),
     (
-        "pg_attribute",
-        "`postgres.bki` has rows for only the four catalogs that PostgreSQL needs to start. \
-         `initdb` makes the other rows",
-    ),
-    (
-        "pg_database",
-        "its row has the encoding and the locale of the cluster, which only `initdb` knows",
+        "pg_rewrite",
+        "its rows hold the parse trees of the system views, which are several megabytes of \
+         text that nothing reads",
     ),
 ];
+
+/// Whether the generated file leaves out the rows of catalog `name`.
+pub(crate) fn rows_are_left_out(name: &str) -> bool {
+    ROWS_LEFT_OUT.iter().any(|(left_out, _)| *left_out == name)
+}
 
 pub(crate) struct Table<'a> {
     pub(crate) catalog: &'a Catalog,

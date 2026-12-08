@@ -1,10 +1,10 @@
 //! PostgreSQL's numeric.
 
-use super::{FormatName, RegisteredType};
+use super::{type_param, FormatName, RegisteredType};
 use turso_core::ast;
 use turso_core::schema::{OperatorArg, OperatorSignature, RangeOffsets};
 use turso_core::type_ordering::TypeOrdering;
-use turso_core::types::{Conversion, TextInput, TextOutput, Type};
+use turso_core::types::{Order, TextInput, TextOutput, Type};
 use turso_core::{
     fit_stored_numeric, format_numeric_text, stored_numeric_from_text, stored_numeric_text,
     LimboError, Numeric, Result, Value,
@@ -20,6 +20,17 @@ impl RegisteredType for NumericType {
     fn format_name(&self) -> FormatName {
         FormatName::Numeric
     }
+
+    fn type_modifier(&self, modifiers: &[i64]) -> Option<i64> {
+        const SCALE_MASK: i64 = 0x7ff;
+        match modifiers {
+            [precision] => Some((precision << 16) + super::VARHDRSZ),
+            [precision, scale] => {
+                Some(((precision << 16) | (scale & SCALE_MASK)) + super::VARHDRSZ)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Type for NumericType {
@@ -29,9 +40,9 @@ impl Type for NumericType {
 
     fn params(&self) -> Vec<ast::TypeParam> {
         vec![
-            param("value", "any"),
-            param("precision", "integer"),
-            param("scale", "integer"),
+            type_param("value", "any"),
+            type_param("precision", "integer"),
+            type_param("scale", "integer"),
         ]
     }
 
@@ -51,18 +62,12 @@ impl Type for NumericType {
         true
     }
 
-    fn coerce(&self) -> Option<Conversion> {
-        Some(Conversion::Function(|value, params| {
-            fit_stored_numeric(value, &params[0], &params[1])
-        }))
-    }
-
     fn range_offsets(&self) -> RangeOffsets {
         RangeOffsets::Numeric
     }
 
-    fn ordering(&self) -> Option<TypeOrdering> {
-        Some(TypeOrdering::numeric())
+    fn order(&self) -> Order {
+        Order::Own(TypeOrdering::numeric())
     }
 
     /// FIXME(pg-catalog): `numeric op x` and `x op numeric` for `+ - * / %`, and `-numeric`, compute exactly and give a numeric, as the rows of `pg_operator` for numeric say. With a REAL value `+ - * /` run SQLite's operator and give a REAL, as PostgreSQL gives a float8; `%` with a REAL value does not exist, and a numeric has no other operators. The rows of `pg_operator` and the implicit casts of `pg_cast` replace this.
@@ -95,6 +100,19 @@ impl Type for NumericType {
     }
 }
 
+/// `numeric(numeric, int4)` (numeric.c): `value` as a numeric with the
+/// precision and the scale that the type modifier `typmod` holds. A type
+/// modifier of -1 has none.
+pub(crate) fn numeric_modifier_coercion(value: &Value, typmod: i64) -> Result<Value> {
+    if typmod < super::VARHDRSZ {
+        return Ok(value.clone());
+    }
+    let modifier = typmod - super::VARHDRSZ;
+    let precision = (modifier >> 16) & 0xffff;
+    let scale = ((modifier & 0x7ff) ^ 1024) - 1024;
+    fit_stored_numeric(value, &Value::from_i64(precision), &Value::from_i64(scale))
+}
+
 /// The text of a numeric as it is read. An element of an array can still hold
 /// the integer or the REAL that was written.
 fn numeric_output(value: &Value) -> Result<String> {
@@ -120,12 +138,5 @@ fn call(op: &'static str, args: &[OperatorArg], func: &str) -> OperatorSignature
         args: args.to_vec(),
         func: Some(func.to_string()),
         result: Some("numeric"),
-    }
-}
-
-fn param(name: &str, ty: &str) -> ast::TypeParam {
-    ast::TypeParam {
-        name: name.to_string(),
-        ty: Some(ty.to_string()),
     }
 }

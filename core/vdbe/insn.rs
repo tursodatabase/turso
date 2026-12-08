@@ -536,7 +536,7 @@ impl ConstraintInfo {
             kind,
             constraint_name: index.constraint_name.clone(),
             index_name: Some(index.name.as_str().to_string()),
-            table_name: table.name.to_ascii_lowercase(),
+            table_name: table.name.key(),
             column_names: index.columns.iter().map(|col| col.name.clone()).collect(),
             violation_regs: regs,
             row_col_names: vec![],
@@ -1053,7 +1053,7 @@ pub enum Insn {
 
     /// Replaces the value in `reg` with what `function` gives for it and for
     /// the `param_count` values that start at `params_reg`. NULL is left as it
-    /// is. `function` is the ENCODE, COERCE or DECODE of a type that is written
+    /// is. `function` is the ENCODE or COERCE of a type that is written
     /// in Rust, and `description` names the type and the conversion.
     TypeConversion {
         function: crate::types::ConversionFn,
@@ -1212,15 +1212,6 @@ pub enum Insn {
         array_reg: usize,
         index_reg: usize,
         value_reg: usize,
-        dest: usize,
-    },
-
-    /// Extract a subslice of elements from a record-format array BLOB.
-    /// Creates a new array blob from elements[start..end].
-    ArraySlice {
-        array_reg: usize,
-        start_reg: usize,
-        end_reg: usize,
         dest: usize,
     },
 
@@ -1513,26 +1504,6 @@ pub enum Insn {
         dest_reg: usize,
         func: AccumulatorFunc,
         collation: Option<CollationSeq>,
-    },
-
-    /// Materialize an aggregate accumulator register from its persisted state
-    /// payload, read from `agg_payload_width(func)` registers starting at
-    /// `payload_start_reg`. The counterpart of AggContextStore; used by
-    /// materialized view maintenance to resume a group's aggregate state from
-    /// the view's state table.
-    AggContextLoad {
-        acc_reg: usize,
-        payload_start_reg: usize,
-        func: AccumulatorFunc,
-    },
-
-    /// Persist an aggregate accumulator's state payload into
-    /// `agg_payload_width(func)` registers starting at `payload_start_reg`,
-    /// for storage in a materialized view's state table.
-    AggContextStore {
-        acc_reg: usize,
-        payload_start_reg: usize,
-        func: AccumulatorFunc,
     },
 
     /// Add `arg_reg`'s row, `weight_reg` times, to a materialized view's
@@ -1886,12 +1857,14 @@ pub enum Insn {
         seq_name: String,
     },
     /// Name a namespace in the in-memory schema, after CREATE SCHEMA
-    /// inserted its row into the namespaces table.
+    /// stored its row.
     AddNamespace {
         /// The database the namespace is stored in
         db: usize,
-        /// The namespace being created
-        namespace: NamespaceId,
+        /// The register that holds the id of the namespace being created.
+        /// The catalog of the dialect gives the id while the statement
+        /// runs.
+        namespace_reg: usize,
         /// The name of the namespace
         name: String,
     },
@@ -2587,7 +2560,6 @@ impl InsnVariants {
             InsnVariants::BlobLen => execute::op_blob_len,
             InsnVariants::ArrayConcat => execute::op_array_concat,
             InsnVariants::ArraySetElement => execute::op_array_set_element,
-            InsnVariants::ArraySlice => execute::op_array_slice,
             InsnVariants::MakeRecord => execute::op_make_record,
             InsnVariants::ResultRow => execute::op_result_row,
             InsnVariants::Next => execute::op_next,
@@ -2628,8 +2600,6 @@ impl InsnVariants {
             InsnVariants::AggStep => execute::op_agg_step,
             InsnVariants::AggInverse => execute::op_agg_inverse,
             InsnVariants::AggFinal | InsnVariants::AggValue => execute::op_agg_final,
-            InsnVariants::AggContextLoad => execute::op_agg_context_load,
-            InsnVariants::AggContextStore => execute::op_agg_context_store,
             InsnVariants::IvmSumStep => execute::op_ivm_sum_step,
             InsnVariants::IvmSumFinalize => execute::op_ivm_sum_finalize,
             InsnVariants::SorterOpen => execute::op_sorter_open,
@@ -2661,9 +2631,9 @@ impl InsnVariants {
             InsnVariants::OpenWrite => execute::op_open_write,
             InsnVariants::Copy => execute::op_copy,
             InsnVariants::CreateBtree => execute::op_create_btree,
-            InsnVariants::IndexMethodCreate => execute::op_index_method_create,
-            InsnVariants::IndexMethodDestroy => execute::op_index_method_destroy,
-            InsnVariants::IndexMethodOptimize => execute::op_index_method_optimize,
+            InsnVariants::IndexMethodCreate => execute::op_index_method_run,
+            InsnVariants::IndexMethodDestroy => execute::op_index_method_run,
+            InsnVariants::IndexMethodOptimize => execute::op_index_method_run,
             InsnVariants::IndexMethodQuery => execute::op_index_method_query,
             InsnVariants::ClearBtree => execute::op_clear_btree,
             InsnVariants::Destroy => execute::op_destroy,

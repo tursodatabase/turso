@@ -2,7 +2,7 @@ use super::gencol::{compute_generated_columns, emit_row_from_cursor, sets_custom
 use super::new_values::{emit_input_conversion, StatementValues};
 use super::TranslateCtx;
 use crate::alloc::{TryClone, TursoIteratorExt};
-use crate::ast::{RefAct, ResolveType, TriggerEvent, TriggerTime};
+use crate::ast::{ResolveType, TriggerEvent, TriggerTime};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{Column, ColumnLayout, GeneratedType, Table};
 use crate::translate::collate::CollationSeq;
@@ -27,14 +27,14 @@ use crate::{
         },
         eqp::eqp_detail_for_table_op,
         expr::{
-            emit_constraint_values_decode, emit_dml_partial_index_where, emit_returning_results,
+            emit_constraint_values_output, emit_dml_partial_index_where, emit_returning_results,
             emit_returning_scan_back, emit_table_column, restore_returning_row_image_in_cache,
             seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
             walk_expr, NoConstantOptReason, ReturningBufferCtx, WalkControl,
         },
         fkeys::{
             affected_parent_fks_for_update, emit_fk_child_update_counters,
-            emit_fk_update_parent_actions, fire_fk_update_actions,
+            emit_fk_update_parent_actions, fire_fk_update_actions, has_post_update_fk_steps,
         },
         insert::format_unique_violation_desc,
         main_loop::{CloseLoop, InitLoop, OpenLoop},
@@ -375,14 +375,12 @@ fn open_update_loop<'a>(
                     .indexes_to_update
                     .iter()
                     .zip(&index_cursors)
-                    .find(|(idx, _)| idx.name.eq_ignore_ascii_case(index.name.as_str()))
+                    .find(|(idx, _)| idx.name.is(index.name.as_str()))
                     .map(|(_, (cursor_id, _))| *cursor_id);
 
                 let cursor = if let Some(cursor) = existing_cursor {
                     cursor
-                } else if iteration_index_name
-                    .is_some_and(|name| name.eq_ignore_ascii_case(index.name.as_str()))
-                {
+                } else if iteration_index_name.is_some_and(|name| name.is(index.name.as_str())) {
                     // This index is being used for iteration - reuse that cursor
                     program.resolve_cursor_id(&CursorKey::index(internal_id, index.clone()))
                 } else {
@@ -651,7 +649,7 @@ struct CdcUpdateRegisters {
 ///   otherwise halt with `SQLITE_CONSTRAINT_NOTNULL`.
 /// - everything else (ABORT/ROLLBACK/FAIL, or the default): halt with
 ///   `SQLITE_CONSTRAINT_NOTNULL`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_notnull_constraint_check(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
@@ -722,12 +720,11 @@ fn emit_notnull_constraint_check(
 /// a `trigger_conflict_override` pushed by an enclosing UPSERT `DO UPDATE`
 /// wins, otherwise the outer UPDATE's explicit `OR <conflict>` overrides the
 /// trigger's own conflict resolution. Without an OR clause the trigger's own
-/// resolution applies. `new_form` says which NEW registers hold stored values.
+/// resolution applies.
 fn update_trigger_context(
     program: &ProgramBuilder,
     btree_table: &Arc<BTreeTable>,
     new_registers: Option<Vec<usize>>,
-    new_form: DmlRowForm,
     old_registers: Option<Vec<usize>>,
     or_conflict: ResolveType,
 ) -> TriggerContext {
@@ -738,8 +735,7 @@ fn update_trigger_context(
             .then_some(or_conflict)
     });
 
-    let trigger_ctx =
-        TriggerContext::new(btree_table.clone(), new_registers, new_form, old_registers);
+    let trigger_ctx = TriggerContext::new(btree_table.clone(), new_registers, old_registers);
     match override_conflict {
         Some(override_conflict) => trigger_ctx.with_override_conflict(override_conflict),
         None => trigger_ctx,
@@ -753,7 +749,7 @@ fn update_trigger_context(
 ///
 /// Returns whether an unchanged column was read from the table cursor. That read
 /// happens for every row, so it finishes any pending DeferredSeek.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_update_column_values<'a>(
     program: &mut ProgramBuilder,
     table_references: &mut TableReferences,
@@ -933,10 +929,13 @@ fn emit_update_column_values<'a>(
                 GeneratedType::NotGenerated | GeneratedType::Stored { .. } => {
                     let column_idx_in_index = column_ctx.index.as_ref().and_then(|(idx, _)| {
                         idx.columns.iter().position(|c| {
-                            table_column
-                                .name
-                                .as_ref()
-                                .is_some_and(|tc_name| c.name.eq_ignore_ascii_case(tc_name))
+                            table_column.name.as_ref().is_some_and(|tc_name| {
+                                crate::schema::ident::same(
+                                    table_references.ident_rules(),
+                                    &c.name,
+                                    tc_name,
+                                )
+                            })
                         })
                     });
 
@@ -1063,7 +1062,7 @@ pub(crate) fn set_value_sources<'e>(
 }
 
 #[instrument(skip_all, level = Level::DEBUG)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 /// Emits the instructions for the UPDATE loop.
 ///
 /// `temp_cursor_id` is the cursor id of the prebuilt write set, when UPDATE is using one.
@@ -1307,12 +1306,7 @@ fn emit_update_insns<'a>(
         _ => crate::alloc::vec![],
     };
     let has_parent_fk_checks = !affected_parent_fks.is_empty();
-    let has_parent_fk_actions = affected_parent_fks.iter().any(|fk| {
-        matches!(
-            fk.fk.on_update,
-            RefAct::Cascade | RefAct::SetNull | RefAct::SetDefault
-        )
-    });
+    let has_parent_fk_actions = has_post_update_fk_steps(&t_ctx.resolver, &affected_parent_fks);
     let column_ctx = UpdateColumnCtx {
         cdc_update_alter_statement,
         target_table: &target_table,
@@ -1485,7 +1479,6 @@ fn emit_update_insns<'a>(
                     program,
                     &btree_table,
                     Some(new_registers),
-                    DmlRowForm::StoredExceptUpdated(user_value_columns.clone()),
                     Some(old_registers.clone()),
                     or_conflict,
                 );
@@ -1631,11 +1624,16 @@ fn emit_update_insns<'a>(
         let virtual_col_names: HashSet<String> = cols
             .iter()
             .filter(|c| c.is_virtual_generated())
-            .filter_map(|c| c.name.as_ref().map(|n| normalize_ident(n)))
+            .filter_map(|c| {
+                c.name
+                    .as_ref()
+                    .map(|n| normalize_ident(connection.ident_rules(), n))
+            })
             .collect();
         let expr_references_virtual = |expr: &ast::Expr| {
             !virtual_col_names.is_empty()
-                && !collect_column_dependencies_of_expr(expr).is_disjoint(&virtual_col_names)
+                && !collect_column_dependencies_of_expr(connection.ident_rules(), expr)
+                    .is_disjoint(&virtual_col_names)
         };
         let index_references_virtual_column = indexes_to_update.iter().any(|idx| {
             idx.columns.iter().any(|col| {
@@ -2103,7 +2101,7 @@ fn emit_update_insns<'a>(
                 let seq_name = crate::schema::autoincrement_sequence_name(
                     &t_ctx
                         .resolver
-                        .mangle_name(update_namespace, &table.name.to_ascii_lowercase()),
+                        .mangle_name(update_namespace, &table.name.key()),
                 );
                 let seq = t_ctx
                     .resolver
@@ -2126,7 +2124,7 @@ fn emit_update_insns<'a>(
                 )?;
             }
 
-            // Fire FK CASCADE/SET NULL actions AFTER the parent row is updated
+            // Fire FK actions and per-turn RESTRICT checks AFTER the parent row is updated
             // This ensures the new parent key exists when cascade actions update child rows
             if has_parent_fk_actions {
                 let old_values_start = preserved_old_registers
@@ -2159,7 +2157,6 @@ fn emit_update_insns<'a>(
                 .any(|s| !s.has_been_evaluated() && s.is_post_write_returning());
             if has_post_write_returning_subqueries {
                 let cache_state = seed_returning_row_image_in_cache(
-                    program,
                     table_references,
                     start,
                     effective_rowid_reg,
@@ -2235,7 +2232,6 @@ fn emit_update_insns<'a>(
                         program,
                         &btree_table,
                         Some(new_registers_after),
-                        DmlRowForm::Stored,
                         old_registers_after,
                         or_conflict,
                     );
@@ -2286,7 +2282,7 @@ fn emit_update_insns<'a>(
 /// This function is not inlined, so that its values are not in the stack frame
 /// of [emit_update_insns], which is on the recursive path of nested programs
 /// (see [crate::translate::translate_inner]).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn emit_update_index_and_fk_checks(
     connection: &Arc<Connection>,
@@ -2871,7 +2867,7 @@ fn emit_update_index_and_fk_checks(
 
 /// Delete the row that holds the new rowid, if it is not the row under update,
 /// then seek back to the row under update.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_rowid_replace<'a>(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
@@ -2982,7 +2978,7 @@ fn emit_unique_conflict_halt(
         index,
         (idx_start_reg..idx_start_reg + num_cols).collect(),
     );
-    emit_constraint_values_decode(program, resolver, btree_table, &mut constraint_info)?;
+    emit_constraint_values_output(program, resolver, btree_table, &mut constraint_info)?;
     let err_code = constraint_info.kind.sqlite_extended_result_code();
     program.emit_insn(Insn::Halt {
         constraint_info: Some(Box::new(constraint_info)),

@@ -713,7 +713,7 @@ impl DatabaseReplaySession {
                 match replay {
                     DatabaseSchemaReplay::Create { sql } | DatabaseSchemaReplay::Alter { sql } => {
                         self.generator
-                            .execute_ddl_idempotent(coro, &sql)
+                            .execute_ddl_idempotent(coro, &sql, true)
                             .await
                             .map_err(|err| {
                                 Error::DatabaseTapeError(format!(
@@ -736,7 +736,7 @@ impl DatabaseReplaySession {
                             self.conn.execute(Self::schema_drop_sql(kind, &name))?;
                         }
                         self.generator
-                            .execute_ddl_idempotent(coro, &sql)
+                            .execute_ddl_idempotent(coro, &sql, true)
                             .await
                             .map_err(refresh_error)?;
                     }
@@ -765,7 +765,7 @@ impl DatabaseReplaySession {
                         )
                     {
                         self.generator
-                            .execute_ddl_idempotent(coro, &replay_info.query)
+                            .execute_ddl_idempotent(coro, &replay_info.query, false)
                             .await?;
                     } else {
                         self.conn.execute(replay_info.query.as_str())?;

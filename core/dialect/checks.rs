@@ -1,7 +1,7 @@
 //! The decisions of a dialect to accept or refuse a statement.
 
 use super::{CastSource, TypeRef};
-use crate::schema::ForeignKeyTargetProblem;
+use crate::schema::{ForeignKeyTargetProblem, TypeDef};
 use crate::Result;
 
 /// Decisions of a dialect to accept or refuse a statement that the engine
@@ -24,6 +24,22 @@ pub trait DialectChecks {
     /// the PostgreSQL frontend would have relations missing from its
     /// relation catalog.
     fn check_capture_data_changes(&self) -> Result<()>;
+
+    /// Refuses the registered type `type_def`, with `array_dimensions` array
+    /// dimensions, as the declared type of the column `column` of a table. It
+    /// runs after the statement is known to create the column.
+    ///
+    /// PostgreSQL refuses a pseudo-type such as void or anyelement, which
+    /// types an expression and never a column. SQLite registers no such type.
+    fn check_column_type(
+        &self,
+        column: &str,
+        type_def: &TypeDef,
+        array_dimensions: u32,
+    ) -> Result<()>;
+
+    /// Refuses the registered type `type_def` as the base type of a domain.
+    fn check_domain_base_type(&self, type_def: &TypeDef) -> Result<()>;
 
     /// Checks the type of a result column of CREATE TABLE AS or SELECT INTO
     /// before the table is created. `type_name` is the custom type of the

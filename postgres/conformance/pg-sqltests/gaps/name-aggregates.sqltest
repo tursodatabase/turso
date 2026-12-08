@@ -2,8 +2,8 @@
 #
 # PostgreSQL has min and max for text, not for name. A name argument takes the
 # implicit cast name to text, so the result is text and has no subscript.
-# tursopg gives min and max the type of their argument, so the result is a
-# name.
+# tursopg casts the name too, but does not refuse the subscript of a text:
+# `(text)[0]` gives an empty string.
 #
 # Each test with a `@compat-gap "<kind>:<object>"` label records a known
 # difference: its default `expect` block is PostgreSQL 18's answer and its
@@ -22,5 +22,5 @@ test max-of-a-name-is-text {
 @sqlstate 42804
 expect error {}
 expect @tursopg {
-    a
+
 }

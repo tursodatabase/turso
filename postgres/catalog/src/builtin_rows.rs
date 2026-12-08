@@ -5,9 +5,7 @@
 //! ([`CatalogRow`]) and a [`CatalogRows`] over its table. The documentation
 //! of `turso_pg_catalog_gen` gives the value of each type.
 
-use turso_core::Value;
-
-use crate::builtin_catalog::BuiltinRows;
+use crate::builtin_catalog::{BuiltinRows, RowSink};
 
 use crate::text_out::{float4_as_f64, push_array, push_vector, Float4};
 use crate::Oid;
@@ -16,7 +14,7 @@ use crate::Oid;
 pub(crate) trait CatalogRow: Sync + 'static {
     /// Writes the values of the row, in the order of the columns of the
     /// `CREATE_SQL` of the catalog, to the end of `out`.
-    fn write_values(&self, out: &mut Vec<Value>);
+    fn write_values(&self, out: &mut dyn RowSink);
 }
 
 /// The built-in rows of a catalog, over its table.
@@ -67,7 +65,7 @@ impl<R: CatalogRow> BuiltinRows for CatalogRows<R> {
         self.rows.len()
     }
 
-    fn row(&self, index: usize, out: &mut Vec<Value>) {
+    fn row(&self, index: usize, out: &mut dyn RowSink) {
         self.rows[index].write_values(out);
     }
 
@@ -117,14 +115,14 @@ impl<R: CatalogRow> BuiltinRows for CatalogRows<R> {
     }
 }
 
-/// The value of a column of a row.
-pub(crate) fn value(value: impl ToValue) -> Value {
-    value.to_value()
+/// Writes the value of a column of a row to `out`.
+pub(crate) fn put(out: &mut dyn RowSink, value: impl ToValue) {
+    value.write(out);
 }
 
 /// A field of a row that is a column of the built-in catalog.
 pub(crate) trait ToValue {
-    fn to_value(self) -> Value;
+    fn write(self, out: &mut dyn RowSink);
 }
 
 /// An `oidvector` or `int2vector`, whose text separates the elements with
@@ -135,110 +133,117 @@ pub(crate) struct Vector<T: 'static>(pub(crate) &'static [T]);
 pub(crate) struct Array<T: 'static>(pub(crate) &'static [T]);
 
 impl<T: ToValue> ToValue for Option<T> {
-    fn to_value(self) -> Value {
-        self.map_or(Value::Null, ToValue::to_value)
+    fn write(self, out: &mut dyn RowSink) {
+        match self {
+            Some(value) => value.write(out),
+            None => out.null(),
+        }
     }
 }
 
 /// An oid or an xid.
 impl ToValue for u32 {
-    fn to_value(self) -> Value {
-        Value::from_i64(i64::from(self))
+    fn write(self, out: &mut dyn RowSink) {
+        out.integer(i64::from(self));
     }
 }
 
 impl ToValue for i16 {
-    fn to_value(self) -> Value {
-        Value::from_i64(i64::from(self))
+    fn write(self, out: &mut dyn RowSink) {
+        out.integer(i64::from(self));
     }
 }
 
 impl ToValue for i32 {
-    fn to_value(self) -> Value {
-        Value::from_i64(i64::from(self))
+    fn write(self, out: &mut dyn RowSink) {
+        out.integer(i64::from(self));
     }
 }
 
 impl ToValue for i64 {
-    fn to_value(self) -> Value {
-        Value::from_i64(self)
+    fn write(self, out: &mut dyn RowSink) {
+        out.integer(self);
     }
 }
 
 impl ToValue for f32 {
-    fn to_value(self) -> Value {
-        Value::from_f64(float4_as_f64(self))
+    fn write(self, out: &mut dyn RowSink) {
+        out.real(float4_as_f64(self));
     }
 }
 
 impl ToValue for bool {
-    fn to_value(self) -> Value {
-        Value::from_i64(i64::from(self))
+    fn write(self, out: &mut dyn RowSink) {
+        out.integer(i64::from(self));
     }
 }
 
-/// A `"char"`, which the generator makes sure is ASCII.
+/// A `"char"`, which the generator makes sure is ASCII. The zero byte is
+/// an empty text, as PostgreSQL prints it.
 impl ToValue for char {
-    fn to_value(self) -> Value {
+    fn write(self, out: &mut dyn RowSink) {
         assert!(
             self.is_ascii(),
             "a \"char\" of a catalog is ASCII: {self:?}"
         );
+        if self == '\0' {
+            return out.text("");
+        }
         let byte = self as usize;
-        Value::from_text(&ASCII[byte..byte + 1])
+        out.text(&ASCII[byte..byte + 1]);
     }
 }
 
 impl ToValue for &'static str {
-    fn to_value(self) -> Value {
-        Value::from_text(self)
+    fn write(self, out: &mut dyn RowSink) {
+        out.text(self);
     }
 }
 
 impl<T: std::fmt::Display> ToValue for Vector<T> {
-    fn to_value(self) -> Value {
+    fn write(self, out: &mut dyn RowSink) {
         let mut text = String::new();
         push_vector(self.0, &mut text);
-        Value::from_text(text)
+        out.text_owned(text);
     }
 }
 
 impl ToValue for Array<Oid> {
-    fn to_value(self) -> Value {
-        array_value(self.0)
+    fn write(self, out: &mut dyn RowSink) {
+        write_array(self.0, out);
     }
 }
 
 impl ToValue for Array<i16> {
-    fn to_value(self) -> Value {
-        array_value(self.0)
+    fn write(self, out: &mut dyn RowSink) {
+        write_array(self.0, out);
     }
 }
 
 impl ToValue for Array<char> {
-    fn to_value(self) -> Value {
-        array_value(self.0)
+    fn write(self, out: &mut dyn RowSink) {
+        write_array(self.0, out);
     }
 }
 
 impl ToValue for Array<&'static str> {
-    fn to_value(self) -> Value {
-        array_value(self.0)
+    fn write(self, out: &mut dyn RowSink) {
+        write_array(self.0, out);
     }
 }
 
 /// An array of `float4`, whose elements have the text of `float4out`.
 impl ToValue for Array<f32> {
-    fn to_value(self) -> Value {
+    fn write(self, out: &mut dyn RowSink) {
         let elements: Vec<Float4> = self.0.iter().map(|value| Float4(*value)).collect();
-        array_value(&elements)
+        write_array(&elements, out);
     }
 }
 
-fn array_value<T: std::fmt::Display>(elements: &[T]) -> Value {
+fn write_array<T: std::fmt::Display>(elements: &[T], out: &mut dyn RowSink) {
     let mut text = String::new();
     push_array(elements, &mut text);
-    Value::from_text(text)
+    out.text_owned(text);
 }
 
 /// Each ASCII character, at its own position, so that the text of a
@@ -261,40 +266,45 @@ const ASCII_BYTES: [u8; 128] = {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cell::Cell;
+
+    fn value(value: impl ToValue) -> Cell {
+        let mut out: Vec<Cell> = Vec::new();
+        put(&mut out, value);
+        assert_eq!(out.len(), 1);
+        out.remove(0)
+    }
 
     #[test]
     fn each_type_has_its_value() {
-        assert_eq!(value(16u32), Value::from_i64(16));
-        assert_eq!(value(u32::MAX), Value::from_i64(4_294_967_295));
-        assert_eq!(value(-1i16), Value::from_i64(-1));
-        assert_eq!(value(-1i32), Value::from_i64(-1));
-        assert_eq!(value(i64::MIN), Value::from_i64(i64::MIN));
-        assert_eq!(value(0.01f32), Value::from_f64(0.01));
-        assert_eq!(value(true), Value::from_i64(1));
-        assert_eq!(value(false), Value::from_i64(0));
-        assert_eq!(value('b'), Value::from_text("b"));
-        assert_eq!(value(','), Value::from_text(","));
-        assert_eq!(value("bool"), Value::from_text("bool"));
-        assert_eq!(value(None::<&'static str>), Value::Null);
-        assert_eq!(value(Some(7u32)), Value::from_i64(7));
-        assert_eq!(value(Vector::<Oid>(&[23, 23])), Value::from_text("23 23"));
-        assert_eq!(value(Vector::<Oid>(&[])), Value::from_text(""));
-        assert_eq!(value(Vector::<i16>(&[1, -2])), Value::from_text("1 -2"));
+        assert_eq!(value(16u32), Cell::Integer(16));
+        assert_eq!(value(u32::MAX), Cell::Integer(4_294_967_295));
+        assert_eq!(value(-1i16), Cell::Integer(-1));
+        assert_eq!(value(-1i32), Cell::Integer(-1));
+        assert_eq!(value(i64::MIN), Cell::Integer(i64::MIN));
+        assert_eq!(value(0.01f32), Cell::Real(0.01));
+        assert_eq!(value(true), Cell::Integer(1));
+        assert_eq!(value(false), Cell::Integer(0));
+        assert_eq!(value('b'), Cell::text("b"));
+        assert_eq!(value(','), Cell::text(","));
+        assert_eq!(value("bool"), Cell::text("bool"));
+        assert_eq!(value(None::<&'static str>), Cell::Null);
+        assert_eq!(value(Some(7u32)), Cell::Integer(7));
+        assert_eq!(value(Vector::<Oid>(&[23, 23])), Cell::text("23 23"));
+        assert_eq!(value(Vector::<Oid>(&[])), Cell::text(""));
+        assert_eq!(value(Vector::<i16>(&[1, -2])), Cell::text("1 -2"));
         assert_eq!(
             value(Array::<Oid>(&[25, 20, 1184])),
-            Value::from_text("{25,20,1184}")
+            Cell::text("{25,20,1184}")
         );
-        assert_eq!(value(Array::<i16>(&[1, 2])), Value::from_text("{1,2}"));
-        assert_eq!(value(Array(&['i', 'o'])), Value::from_text("{i,o}"));
+        assert_eq!(value(Array::<i16>(&[1, 2])), Cell::text("{1,2}"));
+        assert_eq!(value(Array(&['i', 'o'])), Cell::text("{i,o}"));
         assert_eq!(
             value(Array::<&str>(&["a b", "NULL", "x"])),
-            Value::from_text(r#"{"a b","NULL",x}"#)
+            Cell::text(r#"{"a b","NULL",x}"#)
         );
-        assert_eq!(
-            value(Array::<f32>(&[0.5, 1e10])),
-            Value::from_text("{0.5,1e+10}")
-        );
-        assert_eq!(value(Some(Array::<Oid>(&[]))), Value::from_text("{}"));
+        assert_eq!(value(Array::<f32>(&[0.5, 1e10])), Cell::text("{0.5,1e+10}"));
+        assert_eq!(value(Some(Array::<Oid>(&[]))), Cell::text("{}"));
     }
 
     #[test]
@@ -307,8 +317,8 @@ mod tests {
     struct Row(Oid);
 
     impl CatalogRow for Row {
-        fn write_values(&self, out: &mut Vec<Value>) {
-            out.push(value(self.0));
+        fn write_values(&self, out: &mut dyn RowSink) {
+            put(out, self.0);
         }
     }
 
@@ -344,8 +354,8 @@ mod tests {
         assert_eq!(by_oid.key_range(&[]), 0..3);
         assert_eq!(by_position.key_range(&[]), 0..3);
 
-        let mut out = Vec::new();
+        let mut out: Vec<Cell> = Vec::new();
         by_oid.row(2, &mut out);
-        assert_eq!(out, [Value::from_i64(30)]);
+        assert_eq!(out, [Cell::Integer(30)]);
     }
 }

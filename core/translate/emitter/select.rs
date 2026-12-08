@@ -568,6 +568,7 @@ pub(crate) fn emit_materialized_build_inputs(
             } => build_materialized_input_columns(*num_keys, payload_columns)?,
         };
         let ephemeral_table = Arc::new(BTreeTable::new(
+            resolver.schema().ident_rules(),
             0,
             format!("hash_build_input_{internal_id}"),
             crate::alloc::vec![],
@@ -933,7 +934,7 @@ fn build_materialized_input_columns(
 /// The join order is the original prefix up to (but excluding) the probe table, plus
 /// the build table itself. This filters build rows using only prior join constraints
 /// and then prunes any tables already captured by earlier key+payload materializations.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn build_materialized_build_input_plan(
     plan: &SelectPlan,
     build_table_idx: usize,

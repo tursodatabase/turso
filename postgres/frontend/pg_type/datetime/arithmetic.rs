@@ -24,6 +24,10 @@ pub(crate) fn timestamp_out_of_range() -> LimboError {
     out_of_range("timestamp out of range")
 }
 
+pub(crate) fn time_out_of_range() -> LimboError {
+    out_of_range("time out of range")
+}
+
 fn out_of_range(message: &str) -> LimboError {
     sqlstate_error(SQLSTATE_DATETIME_FIELD_OVERFLOW, message, None)
 }
@@ -45,6 +49,20 @@ pub(crate) fn date_to_timestamp(days: i32) -> Result<i64> {
         }
         days => Ok(i64::from(days) * USECS_PER_DAY),
     }
+}
+
+/// The time of day of a timestamp or a timestamptz in UTC, or None for an
+/// infinite one.
+pub(crate) fn timestamp_to_time(micros: i64) -> Result<Option<i64>> {
+    if is_infinite_timestamp(micros) {
+        return Ok(None);
+    }
+    let (tm, fsec) =
+        timestamp_to_tm(micros).ok_or_else(|| out_of_range("timestamp out of range"))?;
+    Ok(Some(
+        ((i64::from(tm.hour) * 60 + i64::from(tm.min)) * 60 + i64::from(tm.sec)) * USECS_PER_SEC
+            + i64::from(fsec),
+    ))
 }
 
 /// The date of a timestamp or a timestamptz in UTC.

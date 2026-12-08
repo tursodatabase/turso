@@ -12,13 +12,14 @@ use crate::{
             alloc_sqlite_schema_cursor, emit_open_sqlite_schema_cursor,
             open_sqlite_schema_for_write,
         },
+        sequence::emit_disk_read_nextval,
     },
     util::renamed_automatic_index_name,
     vdbe::{
         builder::ProgramBuilder,
         insn::{Insn, TypeText},
     },
-    Connection, LimboError, Result, Value,
+    Connection, LimboError, Result, Value, MAIN_DB_ID,
 };
 use std::{cell::Cell, sync::Arc};
 
@@ -77,6 +78,13 @@ pub trait Catalog: Send + Sync {
 
     /// Steps that read this catalog's own tables while a schema is loaded.
     /// The loader runs them after its own steps, at open and at reload.
+    ///
+    /// The engine has no table for namespaces. A catalog that accepts
+    /// [`CatalogCmd::CreateSchema`] stores the namespaces in a table of its
+    /// own, reads their `(id, name)` rows in a step, and gives them to
+    /// [`Schema::load_namespace_names`]. The catalog of a dialect that
+    /// supports namespaces must have such a step: the views of the schema
+    /// rows are built only when the namespaces have their names.
     fn load_steps(&self) -> Vec<Box<dyn LoadStep>> {
         Vec::new()
     }
@@ -114,6 +122,43 @@ impl<'a> CmdContext<'a> {
             sqlite_schema_cursor: Cell::new(SqliteSchemaCursor::Unallocated),
             sqlite_schema_rowid_reg: Cell::new(None),
         }
+    }
+
+    /// Emits the bytecode that takes the next value of the sequence `name`
+    /// of `namespace` in the main database, and returns the register that
+    /// holds the value.
+    ///
+    /// Under MVCC a statement that changes the schema makes its transaction
+    /// exclusive when it opens `sqlite_schema`, and that fails if another
+    /// transaction committed after this one began. The sequence commits a
+    /// transaction of its own when the outer one is not exclusive. So the
+    /// cursor of `sqlite_schema` is opened first: the outer transaction is
+    /// then exclusive, and the value is written in it. A rollback of that
+    /// transaction gives the value back, which is safe because no other
+    /// transaction can take a value in the meantime.
+    pub fn emit_sequence_nextval(
+        &self,
+        program: &mut ProgramBuilder,
+        namespace: NamespaceId,
+        name: &str,
+    ) -> Result<usize> {
+        let sequence = self.schema.get_sequence(namespace, name).ok_or_else(|| {
+            LimboError::InternalError(format!("the database has no sequence \"{name}\""))
+        })?;
+        self.sqlite_schema_cursor(program);
+        let value_reg = program.alloc_register();
+        emit_disk_read_nextval(
+            program,
+            self.resolver,
+            NamespaceRef {
+                database_id: MAIN_DB_ID,
+                id: namespace,
+            },
+            name,
+            sequence,
+            value_reg,
+        )?;
+        Ok(value_reg)
     }
 
     /// The statement's cursor for writing `sqlite_schema` of the database
@@ -507,10 +552,11 @@ pub struct DropType<'a> {
     pub name: &'a str,
 }
 
-/// A new namespace of the main database, with the id that it gets.
+/// A new namespace of the main database. The catalog stores the namespace
+/// and puts its id, which is not 0, into the register `id_reg`.
 #[derive(Debug, Clone, Copy)]
 pub struct CreateSchema<'a> {
-    pub id: NamespaceId,
+    pub id_reg: usize,
     pub name: &'a str,
 }
 

@@ -28,9 +28,13 @@ pub(crate) fn schema_state(schema: &Schema) -> Option<&SchemaState> {
     schema.dialect_schema.as_ref()?.downcast_ref()
 }
 
-/// The step that loads the frontend's schema state.
+/// The steps that load what the frontend stores: the schemas, then the
+/// frontend's schema state.
 pub(crate) fn load_steps() -> Vec<Box<dyn LoadStep>> {
-    vec![Box::new(SchemaStateRows::default())]
+    vec![
+        Box::new(crate::namespaces::NamespaceRows::default()),
+        Box::new(SchemaStateRows::default()),
+    ]
 }
 
 /// Loads the frontend's schema state. It reads three tables in order:

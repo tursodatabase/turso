@@ -9,7 +9,7 @@ use std::cell::Cell;
 use crate::ast::{Operator, SubqueryType, TableInternalId};
 
 use super::{
-    access_method::{add_where_cost, find_best_access_method_for_join_order, AccessMethod},
+    access_method::{add_where_cost, AccessMethod, AccessMethodSearch},
     constraints::{usable_constraints_for_lhs_mask, TableConstraints},
     cost_params::CostModelParams,
     multi_index::MultiIndexTableWork,
@@ -32,7 +32,7 @@ use crate::{
             cost::{
                 estimate_rows_per_seek, index_access_is_unique_point_lookup,
                 rows_per_leaf_page_for_index, where_expr_steps, AnalyzeCtx, Cost, IndexInfo,
-                RowCountEstimate,
+                RowCountEstimate, TableRows,
             },
             order::plan_satisfies_order_target,
         },
@@ -46,10 +46,9 @@ use crate::{
 };
 
 #[derive(Clone, Copy)]
-/// Small bag of planner context that needs to flow through join enumeration.
-///
-/// Keeping this as a struct avoids threading more ad-hoc parameters through the
-/// join planner as we add order-aware access path choices.
+/// The inputs of the planning of the table reads of one statement. They are
+/// the same for each table and for each join order, so the join order search
+/// and the access method search read them from here.
 pub(crate) struct JoinPlanningContext<'a> {
     pub maybe_order_target: Option<&'a OrderTarget>,
     /// Stop growing a join plan after it costs more than another query form.
@@ -57,22 +56,15 @@ pub(crate) struct JoinPlanningContext<'a> {
     /// Whether this table read may build an automatic index.
     pub allow_automatic_index: bool,
     pub resolver: &'a Resolver<'a>,
-}
-
-impl<'a> JoinPlanningContext<'a> {
-    /// Convenience constructor used by the default planner entrypoints and tests.
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn default_with_order_target(
-        maybe_order_target: Option<&'a OrderTarget>,
-        resolver: &'a Resolver<'a>,
-    ) -> Self {
-        Self {
-            maybe_order_target,
-            cost_limit: None,
-            allow_automatic_index: resolver.automatic_index,
-            resolver,
-        }
-    }
+    pub schema: &'a Schema,
+    pub analyze_stats: &'a AnalyzeStats,
+    pub available_indexes: &'a AvailableIndexes,
+    pub table_references: &'a TableReferences,
+    pub subqueries: &'a [NonFromClauseSubquery],
+    /// The WHERE terms. The constraints of a table give positions in these
+    /// terms.
+    pub where_clause: &'a [WhereTerm],
+    pub params: &'a CostModelParams,
 }
 
 // Upper bound on rowids to materialize for a hash build input.
@@ -103,7 +95,7 @@ fn constraint_output_multipliers(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn constraint_output_multipliers_for(
     rhs_constraints: &TableConstraints,
     lhs_mask: &TableMask,
@@ -165,7 +157,7 @@ fn constraint_output_multipliers_for(
 }
 
 /// Return the row count after one table and its ready filters.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn rows_after_join(
     input_cardinality: f64,
     method: &AccessMethod,
@@ -265,7 +257,7 @@ fn rows_after_join(
 }
 
 /// Count calls to each subquery when all of its outer tables have been read.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn count_subquery_calls_after_join(
     subqueries: &[NonFromClauseSubquery],
     joined_tables: &[JoinedTable],
@@ -342,7 +334,7 @@ pub(super) struct CorrelatedSubqueryEstimate {
 }
 
 /// Count subquery calls for the chosen join plan.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn count_subquery_calls_for_plan(
     plan: &JoinN,
     access_methods: &[AccessMethod],
@@ -533,23 +525,19 @@ impl JoinN {
 /// The inputs of one join order search. The search does not change them, so
 /// the search functions read them from here.
 #[derive(Clone, Copy)]
-struct JoinSearch<'a, 'p, 'w> {
+struct JoinSearch<'a, 'p> {
     joined_tables: &'a [JoinedTable],
     initial_input_cardinality: f64,
     planning_context: JoinPlanningContext<'p>,
     /// The constraints of each table, in the order of `joined_tables`.
     constraints: &'a [TableConstraints],
     base_table_rows: &'a [RowCountEstimate],
-    where_clause: &'w [WhereTerm],
-    multi_index_work: &'a [MultiIndexTableWork<'w>],
+    /// The costs of each table that depend only on its row count, in the
+    /// order of `base_table_rows`.
+    table_rows: &'a [TableRows],
+    multi_index_work: &'a [MultiIndexTableWork<'p>],
     where_terms: &'a WhereTermsInfo,
-    subqueries: &'a [NonFromClauseSubquery],
     index_method_candidates: &'a [IndexMethodCandidate],
-    params: &'a CostModelParams,
-    analyze_stats: &'a AnalyzeStats,
-    available_indexes: &'a AvailableIndexes,
-    table_references: &'a TableReferences,
-    schema: &'a Schema,
 }
 
 /// The inputs of a join of the tables of `lhs_mask` with a right table that do
@@ -591,20 +579,21 @@ fn join_lhs_and_rhs(
     let JoinSearch {
         joined_tables,
         initial_input_cardinality,
-        planning_context,
+        ref planning_context,
         constraints: all_constraints,
         base_table_rows,
-        where_clause,
+        table_rows,
         multi_index_work,
         where_terms,
-        subqueries,
         index_method_candidates,
-        params,
-        analyze_stats,
-        available_indexes,
-        table_references,
-        schema,
     } = *search;
+    let JoinPlanningContext {
+        table_references,
+        subqueries,
+        where_clause,
+        params,
+        ..
+    } = *planning_context;
     let JoinStep {
         lhs_mask,
         ready_where,
@@ -617,10 +606,11 @@ fn join_lhs_and_rhs(
     let rhs_table_number = join_order.last().unwrap().original_idx;
     let rhs_table_reference = &joined_tables[rhs_table_number];
     let rhs_constraints = &all_constraints[rhs_table_number];
-    let rhs_base_rows = base_table_rows
+    let rhs_table_rows = table_rows
         .get(rhs_table_number)
         .copied()
-        .unwrap_or_else(|| RowCountEstimate::hardcoded_fallback(params));
+        .unwrap_or_else(|| TableRows::new(RowCountEstimate::hardcoded_fallback(params), params));
+    let rhs_base_rows = rhs_table_rows.rows;
     turso_debug_assert!(lhs.map_or(lhs_mask.is_empty(), |lhs| {
         lhs.data.len() == lhs_mask.count()
             && lhs.table_numbers().all(|table_no| lhs_mask.get(table_no))
@@ -630,25 +620,18 @@ fn join_lhs_and_rhs(
         join_order.last().unwrap().table_id,
         rhs_table_reference.internal_id
     );
-    let Some(mut best_access_method) = find_best_access_method_for_join_order(
-        rhs_table_reference,
+    let search = AccessMethodSearch {
+        planning_context,
+        rhs_table: rhs_table_reference,
         rhs_constraints,
         lhs_mask,
         join_order,
-        planning_context,
-        where_clause,
         ready_where,
-        available_indexes,
-        table_references,
-        subqueries,
-        schema,
-        analyze_stats,
         input_cardinality,
-        rhs_base_rows,
-        params,
-        Some(&multi_index_work[rhs_table_number]),
-    )?
-    else {
+        table_rows: rhs_table_rows,
+        multi_index_work: Some(&multi_index_work[rhs_table_number]),
+    };
+    let Some(mut best_access_method) = search.find_best_access_method()? else {
         return Ok(None);
     };
 
@@ -1392,7 +1375,7 @@ pub struct BestJoinOrderResult {
 
 /// Compute the best way to join a given set of tables.
 /// Returns the best [JoinN] if one exists, otherwise returns None.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn compute_best_join_order<'a>(
     joined_tables: &[JoinedTable],
@@ -1414,25 +1397,30 @@ pub fn compute_best_join_order<'a>(
     compute_best_join_order_with_context(
         joined_tables,
         initial_input_cardinality,
-        JoinPlanningContext::default_with_order_target(maybe_order_target, resolver),
+        JoinPlanningContext {
+            maybe_order_target,
+            cost_limit: None,
+            allow_automatic_index: resolver.automatic_index,
+            resolver,
+            schema,
+            analyze_stats,
+            available_indexes,
+            table_references,
+            subqueries,
+            where_clause,
+            params,
+        },
         constraints,
         base_table_rows,
         access_methods_arena,
-        where_clause,
-        subqueries,
         index_method_candidates,
-        params,
-        analyze_stats,
-        available_indexes,
-        table_references,
-        schema,
     )
 }
 
-/// Enumerate join orders while carrying a small amount of planner context that
-/// influences access-path scoring, such as an order target for sort elimination
-/// or simple MIN/MAX planning.
-#[expect(clippy::too_many_arguments)]
+/// Enumerate join orders and return the best plan. `planning_context` holds the
+/// inputs of the statement, and the choices that change the cost of a table
+/// read, such as an order target for sort elimination or simple MIN/MAX
+/// planning.
 pub(crate) fn compute_best_join_order_with_context<'a>(
     joined_tables: &[JoinedTable],
     initial_input_cardinality: f64,
@@ -1440,14 +1428,7 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
     constraints: &'a [TableConstraints],
     base_table_rows: &[RowCountEstimate],
     access_methods_arena: &'a mut Vec<AccessMethod>,
-    where_clause: &mut [WhereTerm],
-    subqueries: &[NonFromClauseSubquery],
     index_method_candidates: &[IndexMethodCandidate],
-    params: &CostModelParams,
-    analyze_stats: &AnalyzeStats,
-    available_indexes: &AvailableIndexes,
-    table_references: &TableReferences,
-    schema: &Schema,
 ) -> Result<Option<BestJoinOrderResult>> {
     // Skip work if we have no tables to consider.
     if joined_tables.is_empty() {
@@ -1455,10 +1436,17 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
     }
 
     let num_tables = joined_tables.len();
+    let JoinPlanningContext {
+        table_references,
+        subqueries,
+        where_clause,
+        params,
+        resolver,
+        ..
+    } = planning_context;
 
     // The search does not change the WHERE terms, so the multi-index planning
     // work that depends only on a table and the terms is done once per table.
-    let where_clause: &[WhereTerm] = where_clause;
     let multi_index_work: Vec<MultiIndexTableWork> = joined_tables
         .iter()
         .map(|_| MultiIndexTableWork::default())
@@ -1472,25 +1460,23 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
         where_clause,
         table_references,
         subqueries,
-        planning_context.resolver,
+        resolver,
         num_tables,
     )?;
+    let table_rows: Vec<TableRows> = base_table_rows
+        .iter()
+        .map(|rows| TableRows::new(*rows, params))
+        .collect();
     let search = JoinSearch {
         joined_tables,
         initial_input_cardinality,
         planning_context,
         constraints,
         base_table_rows,
-        where_clause,
+        table_rows: &table_rows,
         multi_index_work: &multi_index_work,
         where_terms: &where_terms,
-        subqueries,
         index_method_candidates,
-        params,
-        analyze_stats,
-        available_indexes,
-        table_references,
-        schema,
     };
     if num_tables > GREEDY_JOIN_THRESHOLD {
         return compute_greedy_join_order(&search, access_methods_arena);
@@ -1914,8 +1900,12 @@ fn compute_greedy_join_order(
         constraints,
         base_table_rows,
         where_terms,
-        params,
-        analyze_stats,
+        planning_context:
+            JoinPlanningContext {
+                params,
+                analyze_stats,
+                ..
+            },
         ..
     } = *search;
     let num_tables = joined_tables.len();
@@ -3359,7 +3349,7 @@ mod tests {
         let mut access_methods_arena = Vec::new();
         let mut available_indexes = AvailableIndexes::default();
         let index = Arc::new(Index {
-            name: Ident::new("sqlite_autoindex_test_table_1".to_string()),
+            name: Ident::internal("sqlite_autoindex_test_table_1".to_string()),
             table_name: "test_table".to_string(),
             where_clause: None,
             prefilter: None,
@@ -3459,7 +3449,7 @@ mod tests {
         let mut available_indexes = AvailableIndexes::default();
         // Index on the outer table (table1)
         let index1 = Arc::new(Index {
-            name: Ident::new("index1".to_string()),
+            name: Ident::internal("index1".to_string()),
             table_name: "table1".to_string(),
             where_clause: None,
             prefilter: None,
@@ -3605,7 +3595,7 @@ mod tests {
                 // add primary key index called sqlite_autoindex_<tablename>_1
                 let index_name = format!("sqlite_autoindex_{table_name}_1");
                 let index = Arc::new(Index {
-                    name: Ident::new(index_name),
+                    name: Ident::internal(index_name),
                     where_clause: None,
                     prefilter: None,
                     table_name: table_name.to_string(),
@@ -3630,7 +3620,7 @@ mod tests {
                 );
             });
         let customer_id_idx = Arc::new(Index {
-            name: Ident::new("orders_customer_id_idx".to_string()),
+            name: Ident::internal("orders_customer_id_idx".to_string()),
             table_name: "orders".to_string(),
             where_clause: None,
             prefilter: None,
@@ -3649,7 +3639,7 @@ mod tests {
             bound: None,
         });
         let order_id_idx = Arc::new(Index {
-            name: Ident::new("order_items_order_id_idx".to_string()),
+            name: Ident::internal("order_items_order_id_idx".to_string()),
             table_name: "order_items".to_string(),
             where_clause: None,
             prefilter: None,
@@ -4166,7 +4156,7 @@ mod tests {
 
         // Create a two-column index on (x,y)
         let index = Arc::new(Index {
-            name: Ident::new("idx_xy".to_string()),
+            name: Ident::internal("idx_xy".to_string()),
             table_name: "t1".to_string(),
             where_clause: None,
             prefilter: None,
@@ -4273,7 +4263,7 @@ mod tests {
         let columns = _create_column_list(&["c1", "c2", "c3"], Type::Integer);
         let table = _create_btree_table("t1", columns);
         let index = Arc::new(Index {
-            name: Ident::new("idx1".to_string()),
+            name: Ident::internal("idx1".to_string()),
             table_name: "t1".to_string(),
             where_clause: None,
             prefilter: None,
@@ -4399,7 +4389,7 @@ mod tests {
         let columns = _create_column_list(&["c1", "c2", "c3"], Type::Integer);
         let table = _create_btree_table("t1", columns);
         let index = Arc::new(Index {
-            name: Ident::new("idx1".to_string()),
+            name: Ident::internal("idx1".to_string()),
             table_name: "t1".to_string(),
             where_clause: None,
             prefilter: None,
@@ -4568,6 +4558,7 @@ mod tests {
     /// Creates a BTreeTable with the given name and columns
     fn _create_btree_table(name: &str, columns: Vec<Column>) -> Arc<BTreeTable> {
         Arc::new(BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             1, // root_page, doesn't matter for tests
             name.to_string(),
             crate::alloc::vec![],
@@ -4587,7 +4578,7 @@ mod tests {
         unique: bool,
     ) -> Arc<Index> {
         Arc::new(Index {
-            name: Ident::new(name.to_string()),
+            name: Ident::internal(name.to_string()),
             table_name: table_name.to_string(),
             where_clause: None,
             prefilter: None,
@@ -4619,7 +4610,7 @@ mod tests {
         join_info: Option<JoinInfo>,
         internal_id: TableInternalId,
     ) -> JoinedTable {
-        let name = table.name.to_ascii_lowercase();
+        let name = table.name.key();
         let table = Table::BTree(table);
         JoinedTable {
             op: Operation::default_scan_for(&table),
@@ -4748,7 +4739,7 @@ mod tests {
         // Index on t2.a
         let mut available_indexes = AvailableIndexes::default();
         let index_t2_a = Arc::new(Index {
-            name: Ident::new("idx_t2_a".to_string()),
+            name: Ident::internal("idx_t2_a".to_string()),
             table_name: "t2".to_string(),
             where_clause: None,
             prefilter: None,

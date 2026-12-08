@@ -432,6 +432,8 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         SQLSTATE_GENERATED_ALWAYS
     } else if is_invalid_sequence_parameter(msg) {
         SQLSTATE_INVALID_PARAMETER_VALUE
+    } else if msg.starts_with("type ") && msg.ends_with(" already exists") {
+        SQLSTATE_DUPLICATE_OBJECT
     } else if is_duplicate_object_error(msg) {
         SQLSTATE_DUPLICATE_TABLE
     } else if msg.starts_with("role \"") && msg.ends_with("\" already exists") {
@@ -502,6 +504,7 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         SQLSTATE_UNDEFINED_PARAMETER
     } else if msg == "subqueries in policies are not supported"
         || (msg.contains("DISTINCT ON") && msg.ends_with(" is not supported"))
+        || (msg.starts_with("the row of ") && msg.ends_with(" is not supported"))
     {
         SQLSTATE_FEATURE_NOT_SUPPORTED
     } else if msg == "sequence must have same owner as table it is linked to" {
@@ -522,14 +525,13 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
 /// start and can end with ` already exists` when the column name does, so it
 /// is excluded.
 fn is_duplicate_object_error(msg: &str) -> bool {
-    const KINDS: [&str; 8] = [
+    const KINDS: [&str; 7] = [
         "table ",
         "view ",
         "View ",
         "index ",
         "trigger ",
         "schema ",
-        "type ",
         "sequence ",
     ];
     msg.ends_with(" already exists")
@@ -572,9 +574,7 @@ fn sql_error_sqlstate(msg: &str) -> &'static str {
 /// The SQLSTATE of a RAISE. The translator and the types of the engine check
 /// values with RAISE, and PostgreSQL gives these checks their own SQLSTATE.
 fn raise_sqlstate(msg: &str) -> &'static str {
-    if msg == "value too long for varchar" {
-        SQLSTATE_STRING_DATA_RIGHT_TRUNCATION
-    } else if msg.starts_with("cannot call ") || msg.ends_with(" must be an array of objects") {
+    if msg.starts_with("cannot call ") || msg.ends_with(" must be an array of objects") {
         SQLSTATE_INVALID_PARAMETER_VALUE
     } else {
         SQLSTATE_RAISE_EXCEPTION
@@ -757,6 +757,7 @@ mod tests {
             ),
             ("no such function: f", SQLSTATE_UNDEFINED_FUNCTION),
             ("table t already exists", SQLSTATE_DUPLICATE_TABLE),
+            ("type t already exists", SQLSTATE_DUPLICATE_OBJECT),
             ("relation \"t\" already exists", SQLSTATE_DUPLICATE_TABLE),
             ("role \"r\" already exists", SQLSTATE_DUPLICATE_OBJECT),
             (

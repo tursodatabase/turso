@@ -529,7 +529,7 @@ pub enum Expr {
     Register {
         /// The register.
         register: usize,
-        /// The custom type of the decoded column value the register holds, so
+        /// The custom type of the column value the register holds, so
         /// that operators on it work as they do on the column.
         custom_type: Option<Box<Type>>,
     },
@@ -766,7 +766,7 @@ pub enum ParameterKind {
     /// it. A statement binds the parameters of the other kinds, and the
     /// Variable opcode reads them.
     CallerColumn {
-        /// The custom type of the decoded column value.
+        /// The custom type of the column value.
         custom_type: Option<Box<Type>>,
         /// The collation of the column. Comparisons of the parameter use it
         /// like they use a column's collation.
@@ -1541,6 +1541,11 @@ impl Name {
         &self.value
     }
 
+    /// Return the string value of the name, without a copy.
+    pub fn into_string(self) -> String {
+        self.value
+    }
+
     /// Convert value to the string literal (e.g. single-quoted string with escaped single quotes)
     pub fn as_literal(&self) -> String {
         format!("'{}'", self.value.replace("'", "''"))
@@ -1885,25 +1890,6 @@ pub struct DomainConstraint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CreateTypeBody {
-    /// Custom type with encode/decode (e.g., varchar, email)
-    CustomType {
-        /// type parameters, e.g. `(value text, maxlen integer)` for varchar
-        params: Vec<TypeParam>,
-        /// base storage type: "text", "integer", "real", "blob"
-        base: String,
-        /// encode expression (called on write), uses `value` placeholder for input
-        encode: Option<Box<Expr>>,
-        /// coerce expression (called on write after encode, and by a CAST with
-        /// type parameters). Rounds or rejects the encoded `value` to fit the
-        /// type parameters, which only this expression can reference.
-        coerce: Option<Box<Expr>>,
-        /// decode expression (called on read), uses `value` placeholder for input
-        decode: Option<Box<Expr>>,
-        /// operator-to-function mappings
-        operators: Vec<TypeOperator>,
-        /// default expression for columns of this type
-        default: Option<Box<Expr>>,
-    },
     /// `CREATE TYPE name AS STRUCT(field1 type1, field2 type2, ...)`
     Struct(Vec<TypeField>),
     /// `CREATE TYPE name AS UNION(variant1 type1, variant2 type2, ...)`

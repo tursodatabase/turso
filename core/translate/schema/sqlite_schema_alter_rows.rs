@@ -560,11 +560,12 @@ fn emit_update_of_stored_sql(
         Some(tbl_name) => format!(", tbl_name = '{}'", escape_sql_string_literal(tbl_name)),
         None => String::new(),
     };
+    let name_collation = ctx.resolver.schema().ident_rules().collation().name();
     let update_stmt = format!(
         r#"
             UPDATE {schema_table}
             SET sql = '{escaped_sql}'{tbl_name_update}
-            WHERE name = '{escaped_name}' COLLATE NOCASE AND type = '{object_type}'
+            WHERE name = '{escaped_name}' COLLATE {name_collation} AND type = '{object_type}'
         "#,
     );
 

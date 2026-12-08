@@ -75,8 +75,10 @@ pub fn plan_update(
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
+    root: &BindScope,
 ) -> crate::Result<Plan> {
-    let plan = prepare_and_optimize_update_plan(program, resolver, body, connection, false, None)?;
+    let plan =
+        prepare_and_optimize_update_plan(program, resolver, body, connection, false, None, root)?;
     let Plan::Update(ref update_plan) = plan else {
         unreachable!("prepare_and_optimize_update_plan must return Plan::Update");
     };
@@ -84,6 +86,10 @@ pub fn plan_update(
 
     let opts = ProgramBuilderOpts::new(1, 20, 4);
     program.extend(&opts);
+    // Each index to update adds about fifteen instructions: the delete of
+    // its old key and the insert of its new key. Make room for them at once,
+    // so that the instructions are not copied at each doubling of the Vec.
+    program.reserve_insns(15 * update_plan.indexes_to_update.len());
     Ok(plan)
 }
 
@@ -170,6 +176,7 @@ pub fn translate_update_for_schema_change(
         connection,
         true,
         Some(ddl_query),
+        &BindScope::default(),
     )?;
     let opts = ProgramBuilderOpts::new(1, 20, 4);
     program.extend(&opts);
@@ -184,6 +191,7 @@ fn prepare_and_optimize_update_plan(
     connection: &Arc<crate::Connection>,
     is_internal_schema_change: bool,
     ddl_query_for_cdc_update: Option<&str>,
+    root: &BindScope,
 ) -> crate::Result<Plan> {
     let cte_scope = body
         .with
@@ -192,7 +200,7 @@ fn prepare_and_optimize_update_plan(
         .transpose()?;
     let scope = BindScope {
         ctes: cte_scope.as_ref(),
-        ..BindScope::default()
+        ..*root
     };
     let mut update_plan = prepare_update_plan(
         program,
@@ -367,10 +375,11 @@ fn prepare_update_plan(
     }
 
     let target_identifier = body.tbl_name.alias.as_ref().map_or_else(
-        || normalize_ident(body.tbl_name.name.as_str()),
-        |alias| normalize_ident(alias.as_str()),
+        || normalize_ident(resolver.schema().ident_rules(), body.tbl_name.name.as_str()),
+        |alias| normalize_ident(resolver.schema().ident_rules(), alias.as_str()),
     );
-    let target_table_name = normalize_ident(body.tbl_name.name.as_str());
+    let target_table_name =
+        normalize_ident(resolver.schema().ident_rules(), body.tbl_name.name.as_str());
     // The subqueries of RETURNING, and for a plain UPDATE also those of SET
     // and WHERE.
     let mut non_from_clause_subqueries = vec![];
@@ -380,8 +389,13 @@ fn prepare_update_plan(
     // Reject fairly specific cases like UPDATE t SET x=5 FROM t.
     let illegal_target_reference = from_tables.joined_tables().iter().any(|joined| {
         joined.namespace == namespace
-            && normalize_ident(joined.identifier.as_str()) == target_identifier
-            && joined.table.name().eq_ignore_ascii_case(&target_table_name)
+            && normalize_ident(resolver.schema().ident_rules(), joined.identifier.as_str())
+                == target_identifier
+            && crate::schema::ident::same(
+                resolver.schema().ident_rules(),
+                joined.table.name(),
+                &target_table_name,
+            )
     });
     if illegal_target_reference {
         bail_parse_error!(
@@ -692,7 +706,7 @@ fn apply_update_policies(
 /// the target. It reads the FROM tables joined with the target, and it writes
 /// each row to a scratch table. Each SET value then reads its column of the
 /// scratch table.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn build_update_from_select(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -794,11 +808,16 @@ fn collect_update_set_clauses(
     table_name: &str,
     resolver: &Resolver,
 ) -> crate::Result<Vec<UpdateSetClause>> {
+    let rules = resolver.schema().ident_rules();
     let column_lookup: HashMap<String, usize> = table
         .columns()
         .iter()
         .enumerate()
-        .filter_map(|(i, col)| col.name.as_ref().map(|name| (name.to_lowercase(), i)))
+        .filter_map(|(i, col)| {
+            col.name
+                .as_ref()
+                .map(|name| (rules.key(name).into_owned(), i))
+        })
         .collect();
     let mut set_clauses: Vec<UpdateSetClause> = Vec::with_capacity(sets.len());
 
@@ -808,7 +827,7 @@ fn collect_update_set_clauses(
 
         for (col_name, expr) in set.col_names.iter().zip(values.into_iter()) {
             let mut expr = Box::new(expr);
-            let ident = normalize_ident(col_name.as_str());
+            let ident = normalize_ident(resolver.schema().ident_rules(), col_name.as_str());
 
             let col_index = match column_lookup.get(&ident) {
                 Some(idx) => {
@@ -845,7 +864,10 @@ fn collect_update_set_clauses(
 }
 
 pub(crate) fn rowid_name_column_index(table: &Table, name: &str) -> Option<usize> {
-    if !ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+    if !ROWID_STRS
+        .iter()
+        .any(|s| crate::schema::ident::same(table.ident_rules(), s, name))
+    {
         return None;
     }
     Some(
@@ -1017,7 +1039,7 @@ fn check_update_from_column_ambiguity(
             _ => continue,
         };
         for using_col in using {
-            let col_name = normalize_ident(using_col.as_str());
+            let col_name = normalize_ident(connection.ident_rules(), using_col.as_str());
 
             // Count how many *other* tables expose this column without it
             // being covered by their own USING clause.
@@ -1027,9 +1049,9 @@ fn check_update_from_column_ambiguity(
                     continue;
                 }
                 let has_col = other.columns().iter().any(|c| {
-                    c.name
-                        .as_ref()
-                        .is_some_and(|n| n.eq_ignore_ascii_case(&col_name))
+                    c.name.as_ref().is_some_and(|n| {
+                        crate::schema::ident::same(connection.ident_rules(), n, &col_name)
+                    })
                 });
                 if !has_col {
                     continue;
@@ -1037,9 +1059,9 @@ fn check_update_from_column_ambiguity(
                 // If this table's own USING already covers the column,
                 // it was deduplicated by its own NATURAL/USING JOIN — skip.
                 let already_deduped = other.join_info.as_ref().is_some_and(|info| {
-                    info.using
-                        .iter()
-                        .any(|u| u.as_str().eq_ignore_ascii_case(&col_name))
+                    info.using.iter().any(|u| {
+                        crate::schema::ident::same(connection.ident_rules(), u.as_str(), &col_name)
+                    })
                 });
                 if !already_deduped {
                     found_count += 1;

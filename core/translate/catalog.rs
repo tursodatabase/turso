@@ -68,7 +68,7 @@ impl DatabaseScopeContext {
 }
 
 impl<'a> CatalogContext<'a> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         schema: &'a Schema,
         database_schemas: &'a RwLock<HashMap<usize, Arc<Schema>>>,
@@ -336,7 +336,10 @@ impl<'a> CatalogContext<'a> {
     ) -> Result<NamespaceRef> {
         if let Some(db_name) = &qualified_name.namespace {
             if self
-                .namespace_database_id(&normalize_ident(db_name.as_str()))
+                .namespace_database_id(&normalize_ident(
+                    self.schema().ident_rules(),
+                    db_name.as_str(),
+                ))
                 .is_none()
             {
                 return Err(LimboError::ParseError(format!(
@@ -456,7 +459,7 @@ impl<'a> CatalogContext<'a> {
         self.find_existing_index(qualified_name)?.ok_or_else(|| {
             LimboError::ParseError(format!(
                 "no such object: {}",
-                normalize_ident(qualified_name.name.as_str())
+                normalize_ident(self.schema().ident_rules(), qualified_name.name.as_str())
             ))
         })
     }
@@ -469,14 +472,12 @@ impl<'a> CatalogContext<'a> {
             return self.resolve_namespace(qualified_name).map(Some);
         }
 
-        let index_name = normalize_ident(qualified_name.name.as_str());
+        let index_name = normalize_ident(self.schema().ident_rules(), qualified_name.name.as_str());
         Ok(self.find_unqualified_existing(&index_name, Self::namespace_has_index))
     }
 
     fn namespace_has_index(schema: &Schema, namespace: NamespaceId, index_name: &str) -> bool {
-        schema
-            .indexes(namespace)
-            .any(|index| index.name.eq_ignore_ascii_case(index_name))
+        schema.get_index_by_name(namespace, index_name).is_some()
     }
 
     pub(crate) fn resolve_existing_trigger(
@@ -527,7 +528,9 @@ impl<'a> CatalogContext<'a> {
         let namespace_name = self
             .name_of_namespace(namespace)
             .expect("the namespace of a sequence has a name");
-        format!("{namespace_name}.{seq_name}")
+        self.schema
+            .ident_rules()
+            .text_of_names(&[namespace_name.as_str(), seq_name])
     }
 
     /// The namespace that the qualifier of `qualified_name` refers to, or
@@ -538,7 +541,7 @@ impl<'a> CatalogContext<'a> {
         qualified_name: &ast::QualifiedName,
     ) -> Result<NamespaceRef> {
         let resolved = if let Some(db_name) = &qualified_name.namespace {
-            let db_name_normalized = normalize_ident(db_name.as_str());
+            let db_name_normalized = normalize_ident(self.schema().ident_rules(), db_name.as_str());
             self.namespace_named(&db_name_normalized).ok_or_else(|| {
                 LimboError::InvalidArgument(format!("no such database: {db_name_normalized}"))
             })

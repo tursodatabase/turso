@@ -1,6 +1,6 @@
 use crate::alloc::{TryClone, TursoIteratorExt, TursoVecExt};
 use crate::ast::{self, Expr, QualifiedName, SortOrder, SortedColumn, TableInternalId};
-use crate::dialect::{CatalogCmd, CmdContext, CreateIndex, DropIndex};
+use crate::dialect::{CatalogCmd, CmdContext, CreateIndex, Dialect, DropIndex};
 use crate::error::SQLITE_CONSTRAINT_UNIQUE;
 use crate::index_method::IndexMethodConfiguration;
 use crate::namespace::{is_reserved_object_name, NamespaceRef};
@@ -137,8 +137,11 @@ pub fn translate_create_index(
         None => resolver.resolve_existing_table_named(original_tbl_name.as_str())?,
     };
     let database_id = namespace.database_id;
-    let idx_name = normalize_ident(original_idx_name.name.as_str());
-    let tbl_name = normalize_ident(original_tbl_name.as_str());
+    let idx_name = normalize_ident(
+        resolver.schema().ident_rules(),
+        original_idx_name.name.as_str(),
+    );
+    let tbl_name = normalize_ident(resolver.schema().ident_rules(), original_tbl_name.as_str());
 
     validate(
         &tbl_name,
@@ -218,6 +221,7 @@ pub fn translate_create_index(
         .as_deref()
         .map(|expr| bind(expr, SelfReference::PartialIndexWhere))
         .transpose()?;
+    let mut bound_terms = Vec::new();
     for term in columns.iter().filter(|_| !connection.is_nested_stmt()) {
         let (_, base_expr) = extract_collation(&term.expr, Some(&resolver.catalog))?;
         // SQLite's sqlite3StringToId: a string alone names a column.
@@ -235,6 +239,21 @@ pub fn translate_create_index(
             SelfReference::IndexExpression,
             resolver,
         )?;
+        bound_terms.push(expr);
+    }
+    // FIXME(pg-catalog): HACK. See refuse_timestamp_timestamptz_comparison_in_schema_expr.
+    // As in PostgreSQL's DefineIndex, the WHERE clause is checked first, and
+    // both are checked only when all the names are bound.
+    let predicate = bound_where_clause
+        .iter()
+        .map(|expr| (expr, SelfReference::PartialIndexWhere));
+    let terms = bound_terms
+        .iter()
+        .map(|expr| (expr, SelfReference::IndexExpression));
+    for (expr, kind) in predicate.chain(terms) {
+        crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
+            expr, &tbl, kind, resolver,
+        )?;
     }
     let columns = resolver.with_schema(database_id, |schema| {
         resolve_sorted_columns_with_catalog(
@@ -243,28 +262,9 @@ pub fn translate_create_index(
             Some(&resolver.catalog),
             schema,
             resolver.catalog.symbol_table,
+            resolver.catalog.dialect.as_ref(),
         )
     })?;
-
-    // FIXME(pg-catalog): HACK. See refuse_timestamp_timestamptz_comparison_in_schema_expr.
-    for expr in columns.iter().filter_map(|col| col.expression()) {
-        crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
-            expr,
-            &tbl,
-            namespace,
-            SelfReference::IndexExpression,
-            resolver,
-        )?;
-    }
-    if let Some(where_clause) = &where_clause {
-        crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
-            where_clause,
-            &tbl,
-            namespace,
-            SelfReference::PartialIndexWhere,
-            resolver,
-        )?;
-    }
 
     // Block CREATE INDEX on STRUCT/UNION columns, on types that can't be sorted
     // and on lossy types
@@ -287,9 +287,9 @@ pub fn translate_create_index(
                         && !resolver.schema().type_is_sortable(type_def)
                     {
                         bail_parse_error!(
-                            "cannot create index on column '{}' of type '{}': type does not declare OPERATOR '<'",
+                            "cannot create index on column '{}' of type '{}': type has no order",
                             col.name,
-                            type_def.name
+                            type_def.display_name()
                         );
                     }
                 }
@@ -319,7 +319,7 @@ pub fn translate_create_index(
             index_method = Some(index_module.attach(
                 connection.dialect().as_ref(),
                 &IndexMethodConfiguration {
-                    table_name: tbl.name.to_ascii_lowercase(),
+                    table_name: tbl.name.key(),
                     index_name: idx_name.clone(),
                     columns: columns.try_clone()?,
                     parameters,
@@ -340,8 +340,11 @@ pub fn translate_create_index(
     };
     let idx = Arc::new(Index {
         // The name as the statement wrote it, as in SQLite.
-        name: Ident::new(original_idx_name.name.as_str().to_string()),
-        table_name: tbl.name.to_ascii_lowercase(),
+        name: Ident::with_rules(
+            original_idx_name.name.as_str().to_string(),
+            tbl.name.rules(),
+        ),
+        table_name: tbl.name.key(),
         root_page: 0, //  we dont have access till its created, after we parse the schema table
         columns,
         unique,
@@ -463,7 +466,7 @@ fn stored_index_of_namespace(
 /// `clear_existing_root` so the existing b-tree is emptied only after all replacement
 /// records have been collected and sorted. Statement journaling is therefore required
 /// around REINDEX callers so any later refill error restores the original index b-tree.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_refill_index(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -484,7 +487,7 @@ pub(crate) fn emit_refill_index(
         column_count: tbl.columns().len(),
     }));
     let columns = &idx.columns;
-    let tbl_name = tbl.name.to_ascii_lowercase();
+    let tbl_name = tbl.name.key();
 
     let mut table_references = TableReferences::new(
         vec![JoinedTable {
@@ -854,7 +857,7 @@ fn resolve_reindex_targets(
         return Ok(collect_all_reindex_targets(resolver, connection));
     };
 
-    let normalized_name = normalize_ident(name.name.as_str());
+    let normalized_name = normalize_ident(connection.ident_rules(), name.name.as_str());
     if name.namespace.is_none() {
         let collation = CollationSeq::new(&normalized_name).ok();
         if let Some(collation) = &collation {
@@ -992,7 +995,7 @@ fn find_reindex_table_in_namespace(
         };
         Some(
             schema
-                .indices_including_backing(namespace.id, &table.name.to_ascii_lowercase())
+                .indices_including_backing(namespace.id, &table.name.key())
                 .cloned()
                 .map(|index| (namespace, table.clone(), index))
                 .collect(),
@@ -1024,10 +1027,7 @@ fn find_reindex_index_in_db(
 ) -> Option<ReindexTarget> {
     resolver.with_schema(database_id, |schema| {
         for namespace in schema.namespace_ids() {
-            if let Some(index) = schema
-                .indexes(namespace)
-                .find(|index| index.name.eq_ignore_ascii_case(index_name))
-            {
+            if let Some(index) = schema.get_index_by_name(namespace, index_name) {
                 let table = schema.get_btree_table(namespace, &index.table_name)?;
                 return Some((
                     NamespaceRef {
@@ -1071,8 +1071,9 @@ pub fn resolve_sorted_columns(
     cols: &[SortedColumn],
     schema: &Schema,
     syms: &SymbolTable,
+    dialect: &dyn Dialect,
 ) -> crate::Result<crate::alloc::Vec<IndexColumn>> {
-    resolve_sorted_columns_with_catalog(table, cols, None, schema, syms)
+    resolve_sorted_columns_with_catalog(table, cols, None, schema, syms, dialect)
 }
 
 pub fn reject_explicit_nulls(cols: &[SortedColumn]) -> crate::Result<()> {
@@ -1094,6 +1095,7 @@ fn resolve_sorted_columns_with_catalog(
     resolver: Option<&CatalogContext>,
     schema: &Schema,
     syms: &SymbolTable,
+    dialect: &dyn Dialect,
 ) -> crate::Result<crate::alloc::Vec<IndexColumn>> {
     let mut resolved =
         <crate::alloc::Vec<_> as crate::alloc::TursoTryWithCapacityExt>::try_with_capacity_ext(
@@ -1120,7 +1122,7 @@ fn resolve_sorted_columns_with_catalog(
                         crate::bail_parse_error!(
                             "cannot index the virtual column {} of enum type {}: the index would sort its ids as integers, not in the order of the enum",
                             column_name,
-                            type_def.name
+                            type_def.display_name()
                         );
                     }
                 }
@@ -1141,13 +1143,14 @@ fn resolve_sorted_columns_with_catalog(
                 table,
                 schema,
                 syms,
+                dialect,
             );
             if resolver.is_some() {
                 if let ExprType::Custom { type_def, .. } = &ty {
                     if schema.type_is_enum(type_def) {
                         crate::bail_parse_error!(
                             "cannot index an expression of enum type {}: the index would sort its ids as integers, not in the order of the enum",
-                            type_def.name
+                            type_def.display_name()
                         );
                     }
                 }
@@ -1199,8 +1202,9 @@ pub(crate) fn expression_type_ordering(
     table: &BTreeTable,
     schema: &Schema,
     syms: &SymbolTable,
+    dialect: &dyn Dialect,
 ) -> Option<TypeOrdering> {
-    type_ordering(&expression_type(expr, table, schema, syms), schema)
+    type_ordering(&expression_type(expr, table, schema, syms, dialect), schema)
 }
 
 /// The type of an index expression over `table`'s columns.
@@ -1209,8 +1213,9 @@ fn expression_type(
     table: &BTreeTable,
     schema: &Schema,
     syms: &SymbolTable,
+    dialect: &dyn Dialect,
 ) -> ExprType {
-    type_of(expr, &TypeEnv::over_table(table, schema, syms))
+    type_of(expr, &TypeEnv::over_table(table, schema, syms, dialect))
 }
 
 /// Extracts collation sequence from an expression if it is a Collate expression.
@@ -1276,7 +1281,7 @@ fn resolve_index_column<'a>(
     Some((pos, column_name, column))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_index_column_value_from_cursor(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -1358,7 +1363,10 @@ pub fn translate_drop_index(
     connection: &Arc<crate::Connection>,
     program: &mut ProgramBuilder,
 ) -> crate::Result<()> {
-    let idx_name = normalize_ident(qualified_name.name.as_str());
+    let idx_name = normalize_ident(
+        resolver.schema().ident_rules(),
+        qualified_name.name.as_str(),
+    );
     let opts = ProgramBuilderOpts::new(5, 40, 5);
     program.extend(&opts);
 
@@ -1376,16 +1384,9 @@ pub fn translate_drop_index(
     program.begin_write_on_database(database_id, schema_cookie)?;
 
     // Find the index in Schema
-    let mut maybe_index = None;
-    let indexes: Vec<_> = resolver.with_schema(database_id, |s| {
-        s.indexes(namespace.id)
-            .filter(|idx| idx.name.eq_ignore_ascii_case(&idx_name))
-            .cloned()
-            .collect()
+    let maybe_index = resolver.with_schema(database_id, |s| {
+        s.get_index_by_name(namespace.id, &idx_name).cloned()
     });
-    if let Some(idx) = indexes.first() {
-        maybe_index = Some(idx.clone());
-    }
 
     // If there's no index if_exist is true,
     // then return normaly, otherwise show an error.
@@ -1481,26 +1482,23 @@ pub fn translate_optimize(
 
     if let Some(name) = idx_name {
         // Optimize a specific index
-        let idx_name = normalize_ident(name.name.as_str());
+        let idx_name = normalize_ident(resolver.schema().ident_rules(), name.name.as_str());
         let namespace = resolver.resolve_existing_index(&name)?;
         let database_id = namespace.database_id;
         let mut found = false;
 
         resolver.with_schema(database_id, |schema| {
-            for idx in schema.indexes(namespace.id) {
-                if idx.name.eq_ignore_ascii_case(&idx_name) {
-                    if idx.index_method.is_some() && !idx.is_backing_btree_index() {
-                        indexes_to_optimize.push((database_id, idx.clone()));
-                    } else {
-                        // Not an index method index - nothing to optimize
-                        tracing::debug!(
-                            "OPTIMIZE INDEX: {} is not an index method index, nothing to optimize",
-                            idx_name
-                        );
-                    }
-                    found = true;
-                    break;
+            if let Some(idx) = schema.get_index_by_name(namespace.id, &idx_name) {
+                if idx.index_method.is_some() && !idx.is_backing_btree_index() {
+                    indexes_to_optimize.push((database_id, idx.clone()));
+                } else {
+                    // Not an index method index - nothing to optimize
+                    tracing::debug!(
+                        "OPTIMIZE INDEX: {} is not an index method index, nothing to optimize",
+                        idx_name
+                    );
                 }
+                found = true;
             }
         });
 

@@ -11,7 +11,7 @@ use crate::vdbe::insn::{Cookie, Insn};
 use crate::{bail_parse_error, Connection, Result};
 
 /// Reconstruct SQL string from CREATE TRIGGER AST
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn create_trigger_to_sql(
     temporary: bool,
     if_not_exists: bool,
@@ -86,7 +86,7 @@ pub(crate) fn create_trigger_to_sql(
 }
 
 /// Translate CREATE TRIGGER statement
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn translate_create_trigger(
     trigger_name: QualifiedName,
     resolver: &Resolver,
@@ -101,7 +101,8 @@ pub fn translate_create_trigger(
     commands: &[ast::TriggerCmd],
     when_clause: Option<&ast::Expr>,
 ) -> Result<()> {
-    let normalized_trigger_name = normalize_ident(trigger_name.name.as_str());
+    let normalized_trigger_name =
+        normalize_ident(resolver.schema().ident_rules(), trigger_name.name.as_str());
     if is_reserved_object_name(
         resolver.catalog.dialect.supports_namespaces(),
         &normalized_trigger_name,
@@ -112,7 +113,8 @@ pub fn translate_create_trigger(
             trigger_name.name.as_str()
         );
     }
-    let normalized_table_name = normalize_ident(tbl_name.name.as_str());
+    let normalized_table_name =
+        normalize_ident(resolver.schema().ident_rules(), tbl_name.name.as_str());
     let namespace =
         resolve_create_trigger_namespace(resolver, &trigger_name, &tbl_name, temporary)?;
     let database_id = namespace.database_id;
@@ -599,7 +601,8 @@ pub fn translate_drop_trigger(
     let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
     program.begin_write_on_database(database_id, schema_cookie)?;
     program.begin_write_operation()?;
-    let normalized_trigger_name = normalize_ident(trigger_name.name.as_str());
+    let normalized_trigger_name =
+        normalize_ident(resolver.schema().ident_rules(), trigger_name.name.as_str());
 
     // Check if trigger exists
     if resolver.with_schema(database_id, |s| {

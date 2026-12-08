@@ -10,7 +10,7 @@ use turso_ext::ValueDestructor;
 
 impl OpenOptions {
     pub fn extension_function(mut self, mut function: ExternalFunc) -> Self {
-        function.name = crate::util::normalize_ident(&function.name);
+        function.name = crate::util::fold_ascii_case(&function.name);
         self.native_extensions.functions.push(Arc::new(function));
         self
     }
@@ -31,7 +31,7 @@ impl ExternalFunc {
                 deterministic,
                 return_type: <<F::Call as ScalarCall>::Output as ScalarReturn>::TYPE,
                 receives_argument_types: false,
-                check_argument_types: None,
+                takes_records: false,
                 returns_argument_type: None,
                 function: Arc::new(function),
             },
@@ -54,35 +54,28 @@ impl ExternalFunc {
         self
     }
 
-    /// FIXME(pg-catalog): HACK. Its only callers are pg_timestamp_plus_interval and date_trunc in
-    /// postgres/frontend/functions.rs. It stands in for PostgreSQL choosing an
-    /// operator or function by its argument types from pg_operator or pg_proc
-    /// when it plans the statement, which tursopg cannot do yet. A pg_proc and
-    /// pg_operator lookup replaces it; remove it then.
-    ///
-    /// Sets a function that is called at compile time with the type name of
-    /// each argument, with a domain replaced by its base type, the same names
-    /// `receiving_argument_types` passes; an error refuses the statement. Needs
-    /// `receiving_argument_types`.
-    pub fn checking_argument_types(mut self, check: crate::function::ArgumentTypeCheck) -> Self {
+    /// Makes an argument of a call that names the row of a table of the
+    /// query, as `t` or `t.*`, a record of the columns of the row. Needs
+    /// `receiving_argument_types`: a record value does not say what its
+    /// fields are, and the type of the argument does.
+    pub fn taking_records(mut self) -> Self {
         let ExtFunc::NativeScalar {
             receives_argument_types,
-            check_argument_types,
+            takes_records,
             ..
         } = &mut self.func
         else {
-            panic!("only a native scalar function can check its argument types");
+            panic!("only a native scalar function can take records");
         };
         assert!(
             *receives_argument_types,
-            "checking argument types needs receiving_argument_types"
+            "a function that takes records needs receiving_argument_types"
         );
-        *check_argument_types = Some(check);
+        *takes_records = true;
         self
     }
 
-    /// FIXME(pg-catalog): HACK. Its only callers are pg_timestamp_plus_interval (index 0),
-    /// date_trunc (index 1), and jsonb_field, jsonb_extract_path and
+    /// FIXME(pg-catalog): HACK. Its only callers are date_trunc (index 1), and jsonb_field, jsonb_extract_path and
     /// jsonb_extract_path_op (index 0) in postgres/frontend/functions.rs. PostgreSQL takes
     /// a result type from prorettype in pg_proc or oprresult in pg_operator,
     /// not from an argument. A pg_proc and pg_operator lookup replaces it;

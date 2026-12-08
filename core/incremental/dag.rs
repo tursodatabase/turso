@@ -320,26 +320,7 @@ impl DagBuilder {
                 table,
                 identifier,
                 logical_id,
-            } => (
-                table
-                    .columns()
-                    .iter()
-                    .enumerate()
-                    .map(|(column_index, column)| {
-                        column.name.as_ref().map(|_| ast::Expr::Column {
-                            database: None,
-                            table: *logical_id,
-                            column: column_index,
-                            is_rowid_alias: column.is_rowid_alias(),
-                        })
-                    })
-                    .collect(),
-                vec![StreamBinding {
-                    table: table.clone(),
-                    identifier: identifier.clone(),
-                    logical_id: *logical_id,
-                }],
-            ),
+            } => table_stream_columns(table, identifier, *logical_id),
             OpNode::Filter { input, .. } => (
                 self.output_schemas[*input].columns.clone(),
                 self.output_schemas[*input].bindings.clone(),
@@ -359,26 +340,7 @@ impl DagBuilder {
                         "derived-table alias arity does not match its input stream".to_string(),
                     ));
                 }
-                (
-                    table
-                        .columns()
-                        .iter()
-                        .enumerate()
-                        .map(|(column_index, column)| {
-                            column.name.as_ref().map(|_| ast::Expr::Column {
-                                database: None,
-                                table: *logical_id,
-                                column: column_index,
-                                is_rowid_alias: column.is_rowid_alias(),
-                            })
-                        })
-                        .collect(),
-                    vec![StreamBinding {
-                        table: table.clone(),
-                        identifier: identifier.clone(),
-                        logical_id: *logical_id,
-                    }],
-                )
+                table_stream_columns(table, identifier, *logical_id)
             }
             OpNode::Join {
                 inputs,
@@ -464,6 +426,34 @@ impl DagBuilder {
     }
 }
 
+/// The columns and the one binding of a stream whose rows are rows of `table`
+/// under the name `identifier`. A column without a SQL name gets no expression.
+fn table_stream_columns(
+    table: &Arc<BTreeTable>,
+    identifier: &str,
+    logical_id: TableInternalId,
+) -> (Vec<Option<ast::Expr>>, Vec<StreamBinding>) {
+    let columns = table
+        .columns()
+        .iter()
+        .enumerate()
+        .map(|(column_index, column)| {
+            column.name.as_ref().map(|_| ast::Expr::Column {
+                database: None,
+                table: logical_id,
+                column: column_index,
+                is_rowid_alias: column.is_rowid_alias(),
+            })
+        })
+        .collect();
+    let binding = StreamBinding {
+        table: table.clone(),
+        identifier: identifier.to_string(),
+        logical_id,
+    };
+    (columns, vec![binding])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,6 +464,7 @@ mod tests {
     fn scan(name: &str, id: usize) -> OpNode {
         OpNode::Scan {
             table: Arc::new(BTreeTable::new(
+                crate::schema::ident::SqliteIdentRules::get(),
                 id as i64 + 1,
                 name.to_string(),
                 crate::alloc::vec![],

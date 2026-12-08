@@ -4,6 +4,7 @@ use crate::types::IOResultOr;
 use rustc_hash::FxHashMap as HashMap;
 
 use crate::alloc::TursoVecExt;
+use crate::schema::ident::{Ident, IdentRules, SqliteIdentRules};
 use crate::schema::Schema;
 use crate::statement::StatementOrigin;
 use crate::types::IOResult;
@@ -47,28 +48,46 @@ impl TableStat {
     /// The statistics of the index named `index_name`. The case of ASCII
     /// letters in the name does not count, and the lookup does not copy the
     /// name.
-    pub fn index_stat(&self, index_name: &str) -> Option<&IndexStat> {
+    pub fn index_stat(&self, index_name: &Ident) -> Option<&IndexStat> {
         self.index_stats
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(index_name))
-            .map(|(_, stat)| stat)
+            .get(index_name.rules().key(index_name.as_str()).as_ref())
     }
 
     /// Get or create the per-index statistics bucket for the given index name.
-    pub fn index_stats_mut(&mut self, index_name: &str) -> &mut IndexStat {
-        let index_name = normalize_ident(index_name);
+    pub fn index_stats_mut(&mut self, rules: &dyn IdentRules, index_name: &str) -> &mut IndexStat {
+        let index_name = normalize_ident(rules, index_name);
         self.index_stats.entry(index_name).or_default()
     }
 }
 
 /// Container for ANALYZE statistics across the schema.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct AnalyzeStats {
+    rules: &'static dyn IdentRules,
     /// Per-table statistics keyed by namespace and normalized table name.
     pub tables: HashMap<(NamespaceId, String), TableStat>,
 }
 
+impl Default for AnalyzeStats {
+    fn default() -> Self {
+        Self::new(SqliteIdentRules::get())
+    }
+}
+
+impl PartialEq for AnalyzeStats {
+    fn eq(&self, other: &Self) -> bool {
+        self.tables == other.tables
+    }
+}
+
 impl AnalyzeStats {
+    pub fn new(rules: &'static dyn IdentRules) -> Self {
+        Self {
+            rules,
+            tables: HashMap::default(),
+        }
+    }
+
     pub fn needs_refresh(&self) -> bool {
         self.tables.is_empty()
     }
@@ -79,26 +98,26 @@ impl AnalyzeStats {
         if self.tables.is_empty() {
             return None;
         }
-        let table_name = normalize_ident(table_name);
+        let table_name = normalize_ident(self.rules, table_name);
         self.tables.get(&(namespace, table_name))
     }
 
     /// Get or create the statistics bucket for a table.
     pub fn table_stats_mut(&mut self, namespace: NamespaceId, table_name: &str) -> &mut TableStat {
-        let table_name = normalize_ident(table_name);
+        let table_name = normalize_ident(self.rules, table_name);
         self.tables.entry((namespace, table_name)).or_default()
     }
 
     /// Remove all statistics for a table.
     pub fn remove_table(&mut self, namespace: NamespaceId, table_name: &str) {
-        let table_name = normalize_ident(table_name);
+        let table_name = normalize_ident(self.rules, table_name);
         self.tables.remove(&(namespace, table_name));
     }
 
     /// Remove statistics for a specific index on a table.
     pub fn remove_index(&mut self, namespace: NamespaceId, table_name: &str, index_name: &str) {
-        let table_name = normalize_ident(table_name);
-        let index_name = normalize_ident(index_name);
+        let table_name = normalize_ident(self.rules, table_name);
+        let index_name = normalize_ident(self.rules, index_name);
         if let Some(table_stats) = self.tables.get_mut(&(namespace, table_name)) {
             table_stats.index_stats.remove(&index_name);
         }
@@ -210,7 +229,7 @@ fn refresh_analyze_stats_nonblock_inner(
                 *st = RefreshAnalyzeStatsState::Running {
                     stmt: Box::new(stmt),
                     schema_snapshot,
-                    stats: AnalyzeStats::default(),
+                    stats: AnalyzeStats::new(conn.ident_rules()),
                 };
             }
             RefreshAnalyzeStatsState::Running {
@@ -361,7 +380,7 @@ fn load_sqlite_stat1_row(
     // Match SQLite's analysisLoader: if idx is NULL or does not name an index
     // on this table, record the first number as the table's row count.
     let idx_name = idx_name
-        .map(|name| normalize_ident(&name))
+        .map(|name| normalize_ident(schema.ident_rules(), &name))
         .filter(|name| schema.get_index(namespace, table_name, name).is_some());
     let Some(idx_name) = idx_name else {
         if let Some(total_rows) = numbers.first().copied() {
@@ -374,7 +393,7 @@ fn load_sqlite_stat1_row(
     {
         let idx_stats = stats
             .table_stats_mut(namespace, table_name)
-            .index_stats_mut(&idx_name);
+            .index_stats_mut(schema.ident_rules(), &idx_name);
         idx_stats.total_rows = total_rows;
         idx_stats.avg_rows_per_distinct_prefix = numbers.iter().skip(1).copied().collect();
     }

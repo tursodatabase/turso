@@ -79,12 +79,12 @@ pub fn insn_to_row(
     let get_table_or_index_name = |cursor_id: usize| -> String {
         let cursor_type = &program.cursor_ref[cursor_id].1;
         let name = match cursor_type {
-            CursorType::BTreeTable(table) => table.name.to_ascii_lowercase(),
+            CursorType::BTreeTable(table) => table.name.key(),
             CursorType::BTreeIndex(index) => index.name.as_str().to_string(),
             CursorType::IndexMethod(descriptor) => descriptor.definition().index_name.to_string(),
             CursorType::Pseudo(_) => "pseudo".to_string(),
             CursorType::VirtualTable(virtual_table) => virtual_table.name.clone(),
-            CursorType::MaterializedView(table, _) => table.name.to_ascii_lowercase(),
+            CursorType::MaterializedView(table, _) => table.name.key(),
             CursorType::ViewDelta { view_name, .. } => view_name.clone(),
             CursorType::Sorter => "sorter".to_string(),
         };
@@ -980,20 +980,6 @@ pub fn insn_to_row(
                 0,
                 format!("r[{value_reg}]"),
             ),
-            Insn::ArraySlice {
-                array_reg,
-                start_reg,
-                end_reg,
-                dest,
-            } => (
-                "ArraySlice",
-                *array_reg as i64,
-                *start_reg as i64,
-                *dest as i64,
-                Value::build_text(""),
-                0,
-                format!("end_reg=r[{end_reg}]"),
-            ),
             Insn::MakeRecord {
                 start_reg,
                 count,
@@ -1472,28 +1458,6 @@ pub fn insn_to_row(
                 Value::build_text(func.as_str()),
                 0,
                 format!("accum=r[{}] dest=r[{}]", *acc_reg, *dest_reg),
-            ),
-            Insn::AggContextLoad {
-                acc_reg,
-                payload_start_reg,
-                func,
-            } => (
-                "AggContextLoad",
-                *acc_reg as i64,
-                *payload_start_reg as i64,
-                0,
-                Value::build_text(func.as_str()),
-                0,
-                format!("accum=r[{}] state=r[{}..]", *acc_reg, *payload_start_reg),
-            ),
-            Insn::AggContextStore { acc_reg, payload_start_reg, func } => (
-                "AggContextStore",
-                *acc_reg as i64,
-                *payload_start_reg as i64,
-                0,
-                Value::build_text(func.as_str()),
-                0,
-                format!("accum=r[{}] state=r[{}..]", *acc_reg, *payload_start_reg),
             ),
             Insn::IvmSumStep { data } => (
                 "IvmSumStep",
@@ -2023,16 +1987,16 @@ pub fn insn_to_row(
             ),
             Insn::AddNamespace {
                 db,
-                namespace,
+                namespace_reg,
                 name,
             } => (
                 "AddNamespace",
                 *db as i64,
-                i64::from(namespace.as_u32()),
+                *namespace_reg as i64,
                 0,
                 Value::build_text(name.clone()),
                 0,
-                format!("CREATE SCHEMA {name} id={}", namespace.as_u32()),
+                format!("CREATE SCHEMA {name} id=r[{namespace_reg}]"),
             ),
             Insn::DropNamespace { db, namespace } => (
                 "DropNamespace",

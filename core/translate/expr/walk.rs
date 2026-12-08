@@ -216,6 +216,182 @@ define_walk_expr! {
     walk_expr_mut(&'a mut), iter_mut, F: FnMut(&mut ast::Expr) -> Result<WalkControl>
 }
 
+/// Walks a mutable expression with each sub-expression before the expression
+/// that holds it, so that `func` sees its children after it changed them.
+#[turso_macros::trace_stack]
+pub fn walk_expr_mut_post<F>(expr: &mut ast::Expr, func: &mut F) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<()>,
+{
+    for_each_child_mut(expr, &mut |child| walk_expr_mut_post(child, func))?;
+    func(expr)
+}
+
+/// Calls `visit` on each direct sub-expression of `expr`, in the order that
+/// [walk_expr_mut] visits them.
+fn for_each_child_mut(
+    expr: &mut ast::Expr,
+    visit: &mut dyn FnMut(&mut ast::Expr) -> Result<()>,
+) -> Result<()> {
+    fn over_clause(
+        over: &mut ast::Over,
+        visit: &mut dyn FnMut(&mut ast::Expr) -> Result<()>,
+    ) -> Result<()> {
+        let ast::Over::Window(window) = over else {
+            return Ok(());
+        };
+        for part_expr in window.partition_by.iter_mut() {
+            visit(part_expr)?;
+        }
+        for sort_col in window.order_by.iter_mut() {
+            visit(&mut sort_col.expr)?;
+        }
+        if let Some(frame_clause) = &mut window.frame_clause {
+            frame_bound(&mut frame_clause.start, visit)?;
+            if let Some(end_bound) = &mut frame_clause.end {
+                frame_bound(end_bound, visit)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn frame_bound(
+        bound: &mut ast::FrameBound,
+        visit: &mut dyn FnMut(&mut ast::Expr) -> Result<()>,
+    ) -> Result<()> {
+        match bound {
+            ast::FrameBound::Following(expr) | ast::FrameBound::Preceding(expr) => visit(expr),
+            ast::FrameBound::CurrentRow
+            | ast::FrameBound::UnboundedFollowing
+            | ast::FrameBound::UnboundedPreceding => Ok(()),
+        }
+    }
+
+    match expr {
+        ast::Expr::SubqueryResult { lhs, .. } => {
+            if let Some(lhs) = lhs {
+                visit(lhs)?;
+            }
+        }
+        ast::Expr::Between {
+            lhs, start, end, ..
+        } => {
+            visit(lhs)?;
+            visit(start)?;
+            visit(end)?;
+        }
+        ast::Expr::Binary(lhs, _, rhs) => {
+            visit(lhs)?;
+            visit(rhs)?;
+        }
+        ast::Expr::Case {
+            base,
+            when_then_pairs,
+            else_expr,
+        } => {
+            if let Some(base_expr) = base {
+                visit(base_expr)?;
+            }
+            for (when_expr, then_expr) in when_then_pairs.iter_mut() {
+                visit(when_expr)?;
+                visit(then_expr)?;
+            }
+            if let Some(else_expr) = else_expr {
+                visit(else_expr)?;
+            }
+        }
+        ast::Expr::Cast { expr, .. } | ast::Expr::Collate(expr, _) => visit(expr)?,
+        ast::Expr::Exists(_) | ast::Expr::Subquery(_) => {}
+        ast::Expr::FunctionCall {
+            args,
+            order_by,
+            within_group,
+            filter_over,
+            ..
+        } => {
+            for arg in args.iter_mut() {
+                visit(arg)?;
+            }
+            for sort_col in order_by.iter_mut() {
+                visit(&mut sort_col.expr)?;
+            }
+            for sort_col in within_group.iter_mut() {
+                visit(&mut sort_col.expr)?;
+            }
+            if let Some(filter_clause) = &mut filter_over.filter_clause {
+                visit(filter_clause)?;
+            }
+            if let Some(over) = &mut filter_over.over_clause {
+                over_clause(over, visit)?;
+            }
+        }
+        ast::Expr::FunctionCallStar { filter_over, .. } => {
+            if let Some(filter_clause) = &mut filter_over.filter_clause {
+                visit(filter_clause)?;
+            }
+            if let Some(over) = &mut filter_over.over_clause {
+                over_clause(over, visit)?;
+            }
+        }
+        ast::Expr::MergedColumn(columns) => {
+            for column in columns.iter_mut() {
+                visit(column)?;
+            }
+        }
+        ast::Expr::InList { lhs, rhs, .. } => {
+            visit(lhs)?;
+            for expr in rhs.iter_mut() {
+                visit(expr)?;
+            }
+        }
+        ast::Expr::InSelect { lhs, .. } => visit(lhs)?,
+        ast::Expr::InTable { lhs, args, .. } => {
+            visit(lhs)?;
+            for expr in args.iter_mut() {
+                visit(expr)?;
+            }
+        }
+        ast::Expr::IsNull(expr) | ast::Expr::NotNull(expr) | ast::Expr::Unary(_, expr) => {
+            visit(expr)?
+        }
+        ast::Expr::Like {
+            lhs, rhs, escape, ..
+        } => {
+            visit(lhs)?;
+            visit(rhs)?;
+            if let Some(esc_expr) = escape {
+                visit(esc_expr)?;
+            }
+        }
+        ast::Expr::Parenthesized(exprs) => {
+            for expr in exprs.iter_mut() {
+                visit(expr)?;
+            }
+        }
+        ast::Expr::Raise(_, expr) => {
+            if let Some(raise_expr) = expr {
+                visit(raise_expr)?;
+            }
+        }
+        ast::Expr::FieldAccess { base, .. } => visit(base)?,
+        ast::Expr::Array { .. } | ast::Expr::Subscript { .. } => {
+            unreachable!("Array and Subscript are desugared into function calls by the parser")
+        }
+        ast::Expr::Id(_)
+        | ast::Expr::Column { .. }
+        | ast::Expr::RowId { .. }
+        | ast::Expr::Literal(_)
+        | ast::Expr::DoublyQualified(..)
+        | ast::Expr::Name(_)
+        | ast::Expr::Qualified(..)
+        | ast::Expr::Parameter(_)
+        | ast::Expr::Register { .. }
+        | ast::Expr::AggregateOfEnclosingQuery { .. }
+        | ast::Expr::Default => {}
+    }
+    Ok(())
+}
+
 pub fn expr_references_subquery_id(expr: &ast::Expr, subquery_id: TableInternalId) -> bool {
     let mut found = false;
     let _ = walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
@@ -398,4 +574,77 @@ pub(super) fn expr_contains_function(
     })?;
 
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(name: &str) -> ast::Expr {
+        ast::Expr::Id(ast::Name::exact(name.to_string()))
+    }
+
+    fn call(name: &str, args: Vec<ast::Expr>) -> ast::Expr {
+        ast::Expr::FunctionCall {
+            name: ast::Name::exact(name.to_string()),
+            distinctness: None,
+            args: args.into_iter().map(Box::new).collect(),
+            order_by: vec![],
+            within_group: vec![],
+            filter_over: ast::FunctionTail {
+                filter_clause: None,
+                over_clause: None,
+            },
+            schema_expr: Default::default(),
+        }
+    }
+
+    fn sample() -> ast::Expr {
+        ast::Expr::Binary(
+            Box::new(call("f", vec![call("g", vec![id("a")]), id("b")])),
+            ast::Operator::Add,
+            Box::new(id("c")),
+        )
+    }
+
+    fn label(expr: &ast::Expr) -> String {
+        match expr {
+            ast::Expr::Id(name) => name.as_str().to_string(),
+            ast::Expr::FunctionCall { name, .. } => format!("{}()", name.as_str()),
+            ast::Expr::Binary(..) => "+".to_string(),
+            other => unreachable!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_post_order_walk_visits_the_arguments_of_a_call_before_the_call() {
+        let mut expr = sample();
+        let mut post = vec![];
+        walk_expr_mut_post(&mut expr, &mut |expr| {
+            post.push(label(expr));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(post, ["a", "g()", "b", "f()", "c", "+"]);
+    }
+
+    #[test]
+    fn the_post_order_walk_visits_the_nodes_that_the_walk_visits() {
+        let mut expr = sample();
+        let mut pre = vec![];
+        walk_expr_mut(&mut expr, &mut |expr| {
+            pre.push(label(expr));
+            Ok(WalkControl::Continue)
+        })
+        .unwrap();
+        let mut post = vec![];
+        walk_expr_mut_post(&mut expr, &mut |expr| {
+            post.push(label(expr));
+            Ok(())
+        })
+        .unwrap();
+        pre.sort();
+        post.sort();
+        assert_eq!(pre, post);
+    }
 }

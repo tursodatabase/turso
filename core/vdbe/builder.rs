@@ -101,9 +101,7 @@ impl CursorKey {
             return false;
         }
         match (self.index.as_ref(), other.index.as_ref()) {
-            (Some(self_index), Some(other_index)) => self_index
-                .name
-                .eq_ignore_ascii_case(other_index.name.as_str()),
+            (Some(self_index), Some(other_index)) => self_index.name.is(other_index.name.as_str()),
             (None, None) => true,
             _ => false,
         }
@@ -138,9 +136,7 @@ enum DmlColumnRegisters {
 }
 
 /// Which form the registers of a row being written hold. A custom-type column
-/// holds either the value the user sees or the value ENCODE produced, and an
-/// expression that reads the column, such as a generated column `val * 2`,
-/// must see the user's value. Reading a stored value therefore runs DECODE.
+/// holds either the value the user wrote or the value ENCODE produced.
 #[derive(Clone, Debug)]
 pub enum DmlRowForm {
     /// Every column holds the user's value, as before ENCODE in INSERT.
@@ -349,6 +345,8 @@ pub struct ProgramBuilder {
     capture_data_changes_info: Option<CaptureDataChangesInfo>,
     /// Whether the main database uses MVCC journal mode, set once at translation time from the connection.
     mvcc_enabled: bool,
+    /// The rules that compare the names of schema objects, columns and scopes in the statement.
+    ident_rules: &'static dyn crate::schema::ident::IdentRules,
     // TODO: when we support multiple dbs, this should be a write mask to track which DBs need to be written
     txn_mode: TransactionMode,
     /// Set of database IDs that need write transactions (for attached databases).
@@ -362,7 +360,7 @@ pub struct ProgramBuilder {
     /// Temporary cursor mappings for code that reads a source through a second cursor.
     /// A later mapping takes priority, which permits nested translation scopes.
     cursor_overrides: Vec<(CursorKey, CursorID)>,
-    /// Maps identifier names to registers for custom type encode/decode expressions.
+    /// Maps identifier names to registers for custom type encode expressions.
     /// When set, `Expr::Id("value")` resolves to the register holding the input value,
     /// and type parameter names resolve to registers holding their concrete values.
     pub id_register_overrides: HashMap<String, usize>,
@@ -412,7 +410,7 @@ pub struct ProgramBuilder {
     /// the target column, so the type must come from the INSERT/UPDATE/UPSERT context.
     ///
     /// This follows the same save/restore pattern as `id_register_overrides`
-    /// (ENCODE/DECODE context).
+    /// (ENCODE context).
     /// Callers must save with `.take()`, set the new value, translate the expression,
     /// then restore the saved value. For nested unions (union-in-union), the
     /// `UnionValueFunc` handler in expr.rs saves/restores this to the inner union
@@ -441,7 +439,6 @@ impl ProgramBuilderFlags {
     const READONLY: u16 = 1 << 3;
     const IS_SUBPROGRAM: u16 = 1 << 4;
     const HAS_STATEMENT_CONFLICT: u16 = 1 << 5;
-    const SUPPRESS_CUSTOM_TYPE_DECODE: u16 = 1 << 6;
     const SUPPRESS_COLUMN_DEFAULT: u16 = 1 << 7;
     const SKIP_EXPRESSION_INDEX_VALUES: u16 = 1 << 8;
     const READS_STORED_VALUES: u16 = 1 << 9;
@@ -554,20 +551,7 @@ impl ProgramBuilderFlags {
     }
 
     #[inline]
-    /// When set, a custom-type column is read in its stored form, without
-    /// DECODE. Set when an ORDER BY key is such a column, so the sorter
-    /// compares stored values.
-    pub const fn suppress_custom_type_decode(self) -> bool {
-        self.get(Self::SUPPRESS_CUSTOM_TYPE_DECODE)
-    }
-    #[inline]
-    pub const fn set_suppress_custom_type_decode(&mut self, v: bool) {
-        self.set(Self::SUPPRESS_CUSTOM_TYPE_DECODE, v)
-    }
-
-    #[inline]
-    /// When set, a custom-type column is read as its stored value, without
-    /// DECODE, and an array result stays a record blob instead of becoming
+    /// When set, an array result stays a record blob instead of becoming
     /// display text. Engine-internal statements (e.g. VACUUM's table copy)
     /// write these values back to storage as they are.
     pub const fn reads_stored_values(self) -> bool {
@@ -588,12 +572,6 @@ impl ProgramBuilderFlags {
     #[inline]
     pub const fn set_hides_constraint_values(&mut self, v: bool) {
         self.set(Self::HIDES_CONSTRAINT_VALUES, v)
-    }
-
-    #[inline]
-    /// Whether reading a custom-type column runs its DECODE.
-    pub const fn decodes_custom_type_columns(self) -> bool {
-        !self.suppress_custom_type_decode() && !self.reads_stored_values()
     }
 
     #[inline]
@@ -849,11 +827,13 @@ impl ProgramBuilder {
 
     pub fn new(
         query_mode: QueryMode,
+        ident_rules: &'static dyn crate::schema::ident::IdentRules,
         capture_data_changes_info: Option<CaptureDataChangesInfo>,
         opts: ProgramBuilderOpts,
     ) -> Self {
         ProgramBuilder::_new(
             query_mode,
+            ident_rules,
             capture_data_changes_info,
             opts,
             None,
@@ -871,6 +851,7 @@ impl ProgramBuilder {
     /// than the level of the program that fires the trigger.
     pub fn new_for_trigger(
         query_mode: QueryMode,
+        ident_rules: &'static dyn crate::schema::ident::IdentRules,
         capture_data_changes_info: Option<CaptureDataChangesInfo>,
         opts: ProgramBuilderOpts,
         trigger: Arc<Trigger>,
@@ -879,6 +860,7 @@ impl ProgramBuilder {
     ) -> Self {
         ProgramBuilder::_new(
             query_mode,
+            ident_rules,
             capture_data_changes_info,
             opts,
             Some(trigger),
@@ -900,6 +882,7 @@ impl ProgramBuilder {
     /// program executes.
     pub fn new_for_subprogram(
         query_mode: QueryMode,
+        ident_rules: &'static dyn crate::schema::ident::IdentRules,
         capture_data_changes_info: Option<CaptureDataChangesInfo>,
         opts: ProgramBuilderOpts,
         mvcc_enabled: bool,
@@ -907,6 +890,7 @@ impl ProgramBuilder {
     ) -> Self {
         ProgramBuilder::_new(
             query_mode,
+            ident_rules,
             capture_data_changes_info,
             opts,
             None,
@@ -917,9 +901,10 @@ impl ProgramBuilder {
     }
 
     #[turso_macros::trace_stack]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn _new(
         query_mode: QueryMode,
+        ident_rules: &'static dyn crate::schema::ident::IdentRules,
         capture_data_changes_info: Option<CaptureDataChangesInfo>,
         opts: ProgramBuilderOpts,
         trigger: Option<Arc<Trigger>>,
@@ -952,6 +937,7 @@ impl ProgramBuilder {
             start_offset: BranchOffset::Placeholder,
             capture_data_changes_info,
             mvcc_enabled,
+            ident_rules,
             txn_mode: TransactionMode::None,
             write_databases: BitSet::default(),
             read_databases: BitSet::default(),
@@ -1197,6 +1183,10 @@ impl ProgramBuilder {
         self.mvcc_enabled
     }
 
+    pub fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
+        self.ident_rules
+    }
+
     pub fn set_mvcc_enabled(&mut self, enabled: bool) {
         self.mvcc_enabled = enabled;
     }
@@ -1214,8 +1204,11 @@ impl ProgramBuilder {
     pub fn extend(&mut self, opts: &ProgramBuilderOpts) {
         let needed = self.insns.len() + opts.approx_num_insns;
         if needed > self.insns.capacity() {
-            // At least double the capacity, as `Vec::reserve` does.
-            self.move_insns_to_capacity(needed.max(2 * self.insns.capacity()));
+            // At least double the capacity, as `Vec::reserve` does. Round up
+            // to a power of two, as `reserve_insns` does, so that an estimate
+            // that is a little too small often needs no doubling. Each
+            // doubling copies all the instructions.
+            self.move_insns_to_capacity(needed.next_power_of_two().max(2 * self.insns.capacity()));
         }
         self.cursor_ref.reserve(opts.num_cursors);
         self.label_to_resolved_offset
@@ -2910,8 +2903,12 @@ mod tests {
 
     #[test]
     fn cursor_override_scope_restores_prior_mapping_after_error() {
-        let mut builder =
-            ProgramBuilder::new(QueryMode::Normal, None, ProgramBuilderOpts::new(3, 0, 0));
+        let mut builder = ProgramBuilder::new(
+            QueryMode::Normal,
+            crate::schema::ident::SqliteIdentRules::get(),
+            None,
+            ProgramBuilderOpts::new(3, 0, 0),
+        );
         let table_id = TableInternalId::default();
         let table_key = CursorKey::table(table_id);
         let main_cursor = builder.alloc_cursor_id_keyed(table_key.clone(), CursorType::Sorter);

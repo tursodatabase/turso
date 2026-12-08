@@ -49,7 +49,7 @@ pub(super) fn translate_between_expr(
     between_resolver.enable_expr_to_reg_cache();
     for idx in 0..lhs_len {
         let component = row_value_component_expr(lhs, idx)?.into_owned();
-        between_resolver.cache_expr_reg(std::borrow::Cow::Owned(component), lhs_reg + idx, false);
+        between_resolver.cache_expr_reg(std::borrow::Cow::Owned(component), lhs_reg + idx);
     }
 
     let (lower_expr, upper_expr, combine_op) = build_between_terms(
