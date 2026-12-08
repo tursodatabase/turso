@@ -25,6 +25,8 @@ mod options;
 mod pg_type;
 mod policies;
 mod procs;
+#[allow(dead_code)]
+mod resolve;
 mod role_keywords;
 mod roles;
 mod schema_init;
