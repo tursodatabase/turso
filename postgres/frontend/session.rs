@@ -893,10 +893,16 @@ enum CommandContext {
     DropSchema {
         schema: String,
     },
-    /// One statement of a DROP of tables or views with CASCADE.
-    Cascade,
+    /// One statement of a DROP of tables or views with CASCADE. `dropped`
+    /// has the relations that the DROP drops.
+    Cascade {
+        dropped: Arc<[Relation]>,
+    },
     /// One statement of a DROP of several tables or views without CASCADE.
-    DropSeveral,
+    /// `dropped` has the relations that the DROP drops.
+    DropSeveral {
+        dropped: Arc<[Relation]>,
+    },
 }
 
 enum DeferredWork {
@@ -1031,12 +1037,18 @@ impl DeferredExecution {
                 }
                 result.map_err(|error| unsupported_cascade_to_other_schemas(&schema, error))
             }
-            CommandContext::Cascade => self
-                .run_phase_inner(inner)
-                .map_err(unsupported_cascade_to_other_objects),
-            CommandContext::DropSeveral => self
-                .run_phase_inner(inner)
-                .map_err(crate::error::several_dropped_objects_have_dependents),
+            CommandContext::Cascade { dropped } => {
+                conn.set_relations_being_dropped(dropped.to_vec());
+                let result = self.run_phase_inner(inner);
+                conn.set_relations_being_dropped(Vec::new());
+                result.map_err(unsupported_cascade_to_other_objects)
+            }
+            CommandContext::DropSeveral { dropped } => {
+                conn.set_relations_being_dropped(dropped.to_vec());
+                let result = self.run_phase_inner(inner);
+                conn.set_relations_being_dropped(Vec::new());
+                result.map_err(crate::error::several_dropped_objects_have_dependents)
+            }
         }
     }
 
@@ -2878,7 +2890,7 @@ fn drop_relations_commands(
         }
     }
     let relations: Vec<Relation> = targets.iter().map(|(target, _)| target.clone()).collect();
-    let dropped = in_drop_order(&schema, &relations, stmt.cascade);
+    let dropped = in_drop_order(conn, &schema, &relations, stmt.cascade);
     if stmt.cascade {
         if let Some((table, referenced)) = foreign_key_from_outside(&schema, &dropped) {
             return Err(sqlstate_error(
@@ -2892,21 +2904,26 @@ fn drop_relations_commands(
             ));
         }
     }
-    for relation in dropped {
+    for relation in &dropped {
         let target_sql = targets
             .iter()
-            .find(|(target, _)| *target == relation)
+            .find(|(target, _)| target == relation)
             .map(|(_, sql)| sql.clone());
-        statements.extend(target_sql.or_else(|| drop_view_sql(&schema, &relation)));
+        statements.extend(target_sql.or_else(|| drop_view_sql(&schema, relation)));
     }
+    let dropped: Arc<[Relation]> = dropped.into();
     Ok(statements
         .into_iter()
         .map(|sql| DeferredStatement {
             command: DeferredCommand::Postgres(sql),
             context: if stmt.cascade {
-                CommandContext::Cascade
+                CommandContext::Cascade {
+                    dropped: Arc::clone(&dropped),
+                }
             } else {
-                CommandContext::DropSeveral
+                CommandContext::DropSeveral {
+                    dropped: Arc::clone(&dropped),
+                }
             },
         })
         .collect())
@@ -2974,21 +2991,69 @@ fn foreign_key_from_outside(schema: &Schema, dropped: &[Relation]) -> Option<(St
 }
 
 /// `relations` in an order in which they can be dropped: each one after the
-/// views that depend on it in pg_depend. With `with_dependents` those views
-/// are all in the result; otherwise only the ones among `relations` are.
-fn in_drop_order(schema: &Schema, relations: &[Relation], with_dependents: bool) -> Vec<Relation> {
-    let mut order: Vec<Relation> = Vec::new();
-    for relation in relations {
-        for dependent in crate::catalog::relation_dependents(schema, relation.0, &relation.1) {
-            let DependentObject::View { namespace, name } = dependent.object;
-            let view = (namespace, name);
-            if (with_dependents || relations.contains(&view)) && !order.contains(&view) {
-                order.push(view);
+/// views that depend on it in pg_depend, and after the tables among
+/// `relations` whose foreign keys reference it. With `with_dependents` those
+/// views are all in the result; otherwise only the ones among `relations`
+/// are.
+///
+/// A table is dropped after the tables that reference it, so that the
+/// statement that drops it does not check or change the rows of a table
+/// that the same DROP drops. Tables whose foreign keys reference each other
+/// cannot all be in such an order, and one of them comes first.
+fn in_drop_order(
+    conn: &Connection,
+    schema: &Schema,
+    relations: &[Relation],
+    with_dependents: bool,
+) -> Vec<Relation> {
+    fn add(
+        conn: &Connection,
+        schema: &Schema,
+        relation: &Relation,
+        relations: &[Relation],
+        with_dependents: bool,
+        visiting: &mut Vec<Relation>,
+        order: &mut Vec<Relation>,
+    ) {
+        if order.contains(relation) || visiting.contains(relation) {
+            return;
+        }
+        visiting.push(relation.clone());
+        for dependent in crate::catalog::relation_dependents(conn, schema, relation.0, &relation.1)
+        {
+            let (dependent_relation, is_view) = match dependent.object {
+                DependentObject::View { namespace, name } => ((namespace, name), true),
+                DependentObject::ForeignKey {
+                    namespace, table, ..
+                } => ((namespace, table), false),
+            };
+            if (is_view && with_dependents) || relations.contains(&dependent_relation) {
+                add(
+                    conn,
+                    schema,
+                    &dependent_relation,
+                    relations,
+                    with_dependents,
+                    visiting,
+                    order,
+                );
             }
         }
-        if !order.contains(relation) {
-            order.push(relation.clone());
-        }
+        visiting.pop();
+        order.push(relation.clone());
+    }
+
+    let mut order: Vec<Relation> = Vec::new();
+    for relation in relations {
+        add(
+            conn,
+            schema,
+            relation,
+            relations,
+            with_dependents,
+            &mut Vec::new(),
+            &mut order,
+        );
     }
     order
 }
@@ -3039,7 +3104,7 @@ fn views_of_other_schemas_that_read(
             SchemaObject::Sequence(_) | SchemaObject::Type(_) => None,
         })
         .collect();
-    in_drop_order(&current, &relations, true)
+    in_drop_order(conn, &current, &relations, true)
         .iter()
         .filter(|view| view.0 != namespace)
         .filter_map(|view| drop_view_sql(&current, view))
