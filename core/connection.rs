@@ -2103,6 +2103,18 @@ impl Connection {
         })
     }
 
+    /// Returns a consistent copy of the MVCC logical log, or `None` when the
+    /// database does not use MVCC. See [`MvStore::read_logical_log`].
+    #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
+    pub fn read_mvcc_logical_log(
+        &self,
+    ) -> Result<Option<crate::mvcc::persistent_storage::LogicalLogCopy>> {
+        let Some(mv_store) = self.mv_store().clone() else {
+            return Ok(None);
+        };
+        mv_store.read_logical_log(self.db.io.as_ref()).map(Some)
+    }
+
     /// Insert `frame` (header included) at the position `frame_no` in the WAL
     /// If WAL already has frame at that position - turso-db will compare content of the page and either report conflict or return OK
     /// If attempt to write frame at the position `frame_no` will create gap in the WAL - method will return error

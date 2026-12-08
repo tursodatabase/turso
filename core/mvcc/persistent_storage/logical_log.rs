@@ -483,7 +483,7 @@ impl LogHeader {
         }
     }
 
-    fn encode(&self) -> [u8; LOG_HDR_SIZE] {
+    pub(crate) fn encode(&self) -> [u8; LOG_HDR_SIZE] {
         let mut buf = [0u8; LOG_HDR_SIZE];
         buf[0..4].copy_from_slice(&LOG_MAGIC.to_le_bytes());
         buf[4] = self.version;
@@ -1164,6 +1164,22 @@ impl LogicalLog {
             self.file.truncate(LOG_HDR_SIZE as u64, c)
         })?;
         Ok(group.build())
+    }
+
+    /// Returns the header and the end offset of the written frames. The header
+    /// is `None` only while the log holds no frame and no header was set yet.
+    /// Returns `Busy` while a header write or truncate is in flight, because
+    /// either can still change the header and the offset.
+    pub(crate) fn header_and_written_end(&mut self) -> Result<(Option<LogHeader>, u64)> {
+        self.publish_finished_header_change();
+        if self.pending_header_change.is_some() {
+            return Err(LimboError::Busy);
+        }
+        turso_assert!(
+            self.header.is_some() || self.offset == 0,
+            "logical log has frames but no header"
+        );
+        Ok((self.header.clone(), self.offset))
     }
 
     /// Publishes a finished header write or truncate and checks that none is
@@ -7031,6 +7047,116 @@ mod tests {
         );
     }
 
+    /// Holds a write at offset 0 while `hold` is set, until the test calls
+    /// `finish_header_write`.
+    #[cfg(feature = "conn_raw_api")]
+    struct HeldHeaderWriteFile {
+        inner: Arc<dyn crate::File>,
+        hold: std::sync::atomic::AtomicBool,
+        held: std::sync::Mutex<Option<(Arc<Buffer>, Completion)>>,
+    }
+
+    #[cfg(feature = "conn_raw_api")]
+    impl HeldHeaderWriteFile {
+        fn finish_header_write(&self) {
+            let (buffer, c) = self.held.lock().unwrap().take().unwrap();
+            let len = buffer.len() as i32;
+            let inner_c = self
+                .inner
+                .pwrite(0, buffer, Completion::new_write(|_| {}))
+                .unwrap();
+            assert!(inner_c.succeeded());
+            c.complete(len);
+        }
+    }
+
+    #[cfg(feature = "conn_raw_api")]
+    impl crate::File for HeldHeaderWriteFile {
+        fn lock_file(&self, exclusive: bool) -> crate::Result<()> {
+            self.inner.lock_file(exclusive)
+        }
+        fn unlock_file(&self) -> crate::Result<()> {
+            self.inner.unlock_file()
+        }
+        fn pread(&self, pos: u64, c: Completion) -> crate::Result<Completion> {
+            self.inner.pread(pos, c)
+        }
+        fn pwrite(
+            &self,
+            pos: u64,
+            buffer: Arc<Buffer>,
+            c: Completion,
+        ) -> crate::Result<Completion> {
+            if pos == 0 && self.hold.load(std::sync::atomic::Ordering::SeqCst) {
+                *self.held.lock().unwrap() = Some((buffer, c.clone()));
+                return Ok(c);
+            }
+            self.inner.pwrite(pos, buffer, c)
+        }
+        fn sync(
+            &self,
+            c: Completion,
+            sync_type: crate::io::FileSyncType,
+        ) -> crate::Result<Completion> {
+            self.inner.sync(c, sync_type)
+        }
+        fn size(&self) -> crate::Result<u64> {
+            self.inner.size()
+        }
+        fn truncate(&self, len: u64, c: Completion) -> crate::Result<Completion> {
+            self.inner.truncate(len, c)
+        }
+    }
+
+    /// What this test checks: while the LML2 to LML3 header upgrade is in
+    /// flight, the header and end offset of the log are Busy, because the
+    /// header in the file can be either version. After the write succeeds
+    /// they are the LML3 header and the same offset.
+    #[cfg(feature = "conn_raw_api")]
+    #[test]
+    fn test_header_and_end_are_busy_while_header_upgrade_is_in_flight() {
+        init_tracing();
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let inner = io
+            .open_file("held-lml3-upgrade.db-log", OpenFlags::Create, false)
+            .unwrap();
+        let file = Arc::new(HeldHeaderWriteFile {
+            inner,
+            hold: std::sync::atomic::AtomicBool::new(false),
+            held: std::sync::Mutex::new(None),
+        });
+        let tx = crate::mvcc::database::LogRecord::for_test(
+            10,
+            &[make_test_row_version((-2).into(), 1, "visible", 10)],
+            None,
+        );
+        let mut log = non_empty_lml2_logical_log(file.clone(), &io, tx);
+        let (_, end_before) = log.header_and_written_end().unwrap();
+
+        let mut portable_tx = crate::mvcc::database::LogRecord::for_test(
+            20,
+            &[make_test_row_version((-2).into(), 2, "visible", 20)],
+            None,
+        );
+        portable_tx.portable_changes_enabled = true;
+        portable_tx.portable_changes = crate::alloc::vec![0x1a, 0x00];
+        file.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+        let c = log
+            .upgrade_header_for_log_tx(&portable_tx)
+            .unwrap()
+            .unwrap();
+        assert!(!c.finished());
+        assert!(matches!(
+            log.header_and_written_end(),
+            Err(crate::LimboError::Busy)
+        ));
+
+        file.finish_header_write();
+        let (header, end) = log.header_and_written_end().unwrap();
+        assert_eq!(header.unwrap().version, LOG_VERSION);
+        assert_eq!(end, end_before);
+    }
+
     #[cfg(feature = "conn_raw_api")]
     #[test]
     fn test_failed_lml3_header_upgrade_keeps_lml2_header_and_retries() {
@@ -7247,6 +7373,46 @@ mod tests {
         assert_eq!(offset, inner.size().unwrap());
         assert_ne!(running_crc, before.1);
         assert_eq!(commit_timestamps(inner, &io), vec![20]);
+    }
+
+    /// What this test checks: while a truncate is in flight, the header and
+    /// end offset of the log are Busy, because the truncate can still change
+    /// both. After it succeeds they are the new header and offset 0.
+    #[test]
+    fn test_header_and_end_are_busy_while_truncate_is_in_flight() {
+        use crate::mvcc::persistent_storage::{DurableStorage, Storage};
+        init_tracing();
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let inner = io
+            .open_file("held-truncate-copy.db-log", OpenFlags::Create, false)
+            .unwrap();
+        let file = Arc::new(HeldTruncateFile::new(inner));
+        let storage = Storage::new(file.clone(), io.clone(), None);
+        let tx = crate::mvcc::database::LogRecord::for_test(
+            10,
+            &[table_row_version((-2).into(), 10, 10, "row")],
+            None,
+        );
+        let (c, bytes) = storage.log_tx(tx, None).unwrap();
+        io.wait_for_completion(c).unwrap();
+        storage
+            .advance_logical_log_offset_after_success(bytes)
+            .unwrap();
+        let (header, end) = storage.logical_log_header_and_end().unwrap();
+        let old_salt = header.unwrap().salt;
+        assert_eq!(end, bytes);
+
+        let (truncate_c, _) = storage.truncate(u64::MAX).unwrap();
+        assert!(!truncate_c.finished());
+        assert!(matches!(
+            storage.logical_log_header_and_end(),
+            Err(crate::LimboError::Busy)
+        ));
+
+        file.finish_truncate(true);
+        let (header, end) = storage.logical_log_header_and_end().unwrap();
+        assert_ne!(header.unwrap().salt, old_salt);
+        assert_eq!(end, 0);
     }
 
     /// What this test checks: a truncate whose completion fails leaves the log

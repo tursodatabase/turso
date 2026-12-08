@@ -4907,6 +4907,15 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     experimental_mvcc_passive_checkpoint: bool,
 }
 
+/// Releases a read lock of `blocking_checkpoint_lock` that the caller took, on drop.
+struct CheckpointReadGuard<'a>(&'a TursoRwLock);
+
+impl Drop for CheckpointReadGuard<'_> {
+    fn drop(&mut self) {
+        self.0.unlock();
+    }
+}
+
 impl<Clock: LogicalClock> MvStore<Clock> {
     /// Creates a new database backed by the default [`TursoAllocator`].
     pub fn new(
@@ -8496,12 +8505,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let _ckpt_guard = if self.experimental_mvcc_passive_checkpoint {
             None
         } else if self.blocking_checkpoint_lock.read() {
-            struct CheckpointReadGuard<'a>(&'a TursoRwLock);
-            impl Drop for CheckpointReadGuard<'_> {
-                fn drop(&mut self) {
-                    self.0.unlock();
-                }
-            }
             Some(CheckpointReadGuard(&self.blocking_checkpoint_lock))
         } else {
             return 0;
@@ -9323,6 +9326,81 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     pub fn logical_log_offset(&self) -> u64 {
         self.storage.logical_log_offset()
+    }
+
+    /// Returns a consistent copy of the logical log: the in-memory header and
+    /// the frames written up to the end offset. Written frames are not always
+    /// synced yet. The copy holds `blocking_checkpoint_lock` in read mode, so
+    /// no blocking checkpoint or VACUUM can empty the log while it reads.
+    ///
+    /// Returns [`LimboError::Busy`] while a blocking checkpoint or VACUUM holds
+    /// the lock, or while a header write or truncate of the log is in flight.
+    /// Returns an error when passive checkpoints are on, because a passive
+    /// checkpoint empties the log without this lock.
+    ///
+    /// The read waits for its I/O on `io`, so do not call it from code that
+    /// must not block.
+    #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
+    #[spec(ensures: |out| match out {
+        Ok(copy) => copy.frames.len() as u64
+            == copy.end_offset.saturating_sub(LOG_HDR_SIZE as u64)
+            && (copy.header.is_some() || copy.end_offset == 0),
+        Err(_) => true,
+    })]
+    pub fn read_logical_log(
+        &self,
+        io: &dyn crate::IO,
+    ) -> Result<crate::mvcc::persistent_storage::LogicalLogCopy> {
+        use crate::mvcc::persistent_storage::LogicalLogCopy;
+
+        if self.uses_passive_checkpoint() {
+            return Err(LimboError::InternalError(
+                "cannot copy the logical log when passive checkpoints are on".to_string(),
+            ));
+        }
+        if !self.blocking_checkpoint_lock.read() {
+            return Err(LimboError::Busy);
+        }
+        let _ckpt_guard = CheckpointReadGuard(&self.blocking_checkpoint_lock);
+        // The end offset comes from the log itself, read together with the
+        // header, not from the shadow offset. A commit can append after it
+        // while the read runs, but cannot change bytes before it.
+        let (header, end_offset) = self.storage.logical_log_header_and_end()?;
+        turso_assert!(
+            end_offset == 0 || end_offset >= LOG_HDR_SIZE as u64,
+            "logical log end offset is inside the header"
+        );
+        let file = self.storage.get_logical_log_file();
+        // With offset 0 the header can be in the file (after the bootstrap
+        // wrote it) or only in memory (after a TRUNCATE checkpoint emptied the
+        // file), so look at the file size.
+        let header_in_file = end_offset > 0 || file.size()? >= LOG_HDR_SIZE as u64;
+        // An end offset of LOG_HDR_SIZE means a header and no frame: recovery
+        // found no whole frame after the header.
+        let frames_len =
+            usize::try_from(end_offset.saturating_sub(LOG_HDR_SIZE as u64)).map_err(|_| {
+                LimboError::InternalError("logical log is too large to copy".to_string())
+            })?;
+        let Some(frames) = crate::io::read_exact_bytes_from_file(
+            io,
+            file.as_ref(),
+            LOG_HDR_SIZE as u64,
+            frames_len,
+        )?
+        else {
+            // Only code that rewrites the log without the checkpoint lock,
+            // such as a reset after an external restore, can shorten it.
+            return Err(LimboError::InternalError(format!(
+                "logical log is shorter than its end offset {end_offset}"
+            )));
+        };
+        Ok(LogicalLogCopy {
+            header: header.as_ref().map(|header| header.encode()),
+            salt: header.as_ref().map(|header| header.salt),
+            header_in_file,
+            frames,
+            end_offset,
+        })
     }
 
     /// Replace the logical log with a fresh valid header after the database
