@@ -1349,7 +1349,7 @@ pub struct NamespaceSchema {
     /// The name of a namespace. The root namespace has none: it is
     /// named by its database.
     name: Option<String>,
-    tables: HashMap<String, Arc<Table>>,
+    tables: HashMap<Arc<str>, Arc<Table>>,
 
     /// The materialized views, by name, with the definitions that
     /// the compiled incremental view maintenance programs use. Each one is
@@ -1424,7 +1424,7 @@ impl SchemaBuilder {
         let mut table_names_by_root_page = HashMap::default();
         #[allow(clippy::arc_with_non_send_sync)]
         root.tables.insert(
-            SCHEMA_TABLE_NAME.to_string(),
+            SCHEMA_TABLE_NAME.into(),
             Arc::new(Table::BTree(sqlite_schema_table()?.into())),
         );
         #[cfg(feature = "conn_raw_api")]
@@ -1535,7 +1535,7 @@ impl SchemaBuilder {
     }
 
     /// Adds `table` to the root namespace under `name`.
-    pub fn table(mut self, name: String, table: Arc<Table>) -> Self {
+    pub fn table(mut self, name: impl Into<Arc<str>>, table: Arc<Table>) -> Self {
         self.schema.insert_table(NamespaceId::ROOT, name, table);
         self
     }
@@ -1773,7 +1773,7 @@ impl Schema {
         let mut relations = vec![];
         for (namespace, objects) in &self.namespaces {
             for (name, table) in &objects.tables {
-                let kind = if objects.incremental_views.contains_key(name) {
+                let kind = if objects.incremental_views.contains_key(&**name) {
                     RelationKind::MaterializedView
                 } else {
                     RelationKind::Table
@@ -1781,7 +1781,7 @@ impl Schema {
                 if !is_user_relation_name(kind, name) || table.btree().is_none() {
                     continue;
                 }
-                relations.push((*namespace, name.clone(), kind));
+                relations.push((*namespace, name.to_string(), kind));
             }
             for name in objects.views.keys() {
                 if !is_user_relation_name(RelationKind::View, name) {
@@ -1855,7 +1855,7 @@ impl Schema {
             objects
                 .tables
                 .iter_mut()
-                .map(move |(name, table)| (*namespace, name.as_str(), table))
+                .map(move |(name, table)| (*namespace, &**name, table))
         })
     }
 
@@ -1886,7 +1886,7 @@ impl Schema {
     }
 
     pub fn table_names(&self, namespace: NamespaceId) -> impl Iterator<Item = &str> {
-        self.namespace(namespace).tables.keys().map(String::as_str)
+        self.namespace(namespace).tables.keys().map(|name| &**name)
     }
 
     pub fn tables_mut(
@@ -1896,7 +1896,7 @@ impl Schema {
         self.namespace_mut(namespace)
             .tables
             .iter_mut()
-            .map(|(name, table)| (name.as_str(), table))
+            .map(|(name, table)| (&**name, table))
     }
 
     pub fn has_table(&self, namespace: NamespaceId, name: &str) -> bool {
@@ -1910,14 +1910,21 @@ impl Schema {
 
     /// Puts `table` in the namespace under `name`, replacing a table of
     /// that name.
-    pub fn insert_table(&mut self, namespace: NamespaceId, name: String, table: Arc<Table>) {
-        self.namespace_mut(namespace).tables.insert(name, table);
+    pub fn insert_table(
+        &mut self,
+        namespace: NamespaceId,
+        name: impl Into<Arc<str>>,
+        table: Arc<Table>,
+    ) {
+        self.namespace_mut(namespace)
+            .tables
+            .insert(name.into(), table);
     }
 
     /// Takes the table named `name` out of the namespace.
     pub fn take_table(&mut self, namespace: NamespaceId, name: &str) -> Option<Arc<Table>> {
         let name = normalize_ident(self.ident_rules, name);
-        self.namespace_mut(namespace).tables.remove(&name)
+        self.namespace_mut(namespace).tables.remove(name.as_str())
     }
 
     /// The views of the namespace, as the names they are looked up by and the views.
@@ -1995,7 +2002,11 @@ impl Schema {
         let name = normalize_ident(self.ident_rules, name);
         let mut found = None;
         for (namespace, objects) in &self.namespaces {
-            let Some(table) = objects.tables.get(&name).and_then(|table| table.btree()) else {
+            let Some(table) = objects
+                .tables
+                .get(name.as_str())
+                .and_then(|table| table.btree())
+            else {
                 continue;
             };
             if root_page != 0 && table.root_page != root_page {
@@ -2193,7 +2204,7 @@ impl Schema {
         let lookup_name = normalize_ident(rules, &name);
         objects
             .tables
-            .insert(lookup_name, Arc::new(Table::Virtual(vtab)));
+            .insert(lookup_name.into(), Arc::new(Table::Virtual(vtab)));
         Ok(name)
     }
 
@@ -2795,8 +2806,7 @@ impl Schema {
     /// Call this after loading user-defined types from __turso_internal_types
     /// so that columns declared with custom types use the BASE type's affinity.
     pub fn resolve_all_custom_type_affinities(&mut self) -> Result<()> {
-        let mut tables: SmallVec<[(NamespaceId, String, Arc<Table>); 8]> =
-            SmallVec::with_capacity(8);
+        let mut tables: SmallVec<[_; 8]> = SmallVec::with_capacity(8);
         for (namespace, name, table) in self
             .namespaces
             .iter()
@@ -2846,7 +2856,7 @@ impl Schema {
         #[cfg(feature = "conn_raw_api")]
         self.register_table_root_page(&name, table.as_ref());
         let objects = self.namespace_mut(namespace);
-        objects.tables.insert(name.clone(), table);
+        objects.tables.insert(name.as_str().into(), table);
 
         // Store the definition used to compile maintenance programs.
         objects
@@ -2875,7 +2885,7 @@ impl Schema {
         let view_name = normalize_ident(self.ident_rules, view_name);
         objects
             .tables
-            .contains_key(&dbsp_version_marker_table_name(&view_name))
+            .contains_key(dbsp_version_marker_table_name(&view_name).as_str())
             && !self.dbsp_storage_version_mismatch(namespace, &view_name)
     }
 
@@ -2991,7 +3001,7 @@ impl Schema {
                 .filter(|table_name| {
                     crate::incremental::view::state_table_belongs_to_view(table_name, &view_key)
                 })
-                .cloned()
+                .map(|table_name| table_name.to_string())
                 .try_collect()?;
             // Remove from tables
             self.remove_table(namespace, &name);
@@ -3227,7 +3237,7 @@ impl Schema {
         // Check once whether this schema has a table with the same name.
         // If it does, unqualified triggers resolve to that local table,
         // not to the one being dropped in `target_db`.
-        let has_shadow_table = objects.tables.contains_key(&table_name);
+        let has_shadow_table = objects.tables.contains_key(table_name.as_str());
         bucket.retain(|trigger| {
             match trigger.target_database_id {
                 Some(db) => db != target_db,
@@ -3292,7 +3302,7 @@ impl Schema {
             .insert(table.root_page, name.clone());
         self.namespace_mut(namespace)
             .tables
-            .insert(name, Table::BTree(table).into());
+            .insert(name.into(), Table::BTree(table).into());
         Ok(())
     }
 
@@ -3305,7 +3315,7 @@ impl Schema {
         let name = normalize_ident(self.ident_rules, &table.name);
         self.namespace_mut(namespace)
             .tables
-            .insert(name, Table::Virtual(table).into());
+            .insert(name.into(), Table::Virtual(table).into());
         Ok(())
     }
 
@@ -3325,9 +3335,9 @@ impl Schema {
         let name = normalize_ident(self.ident_rules, table_name);
         let objects = self.namespace_mut(namespace);
         #[cfg(feature = "conn_raw_api")]
-        let removed = objects.tables.remove(&name);
+        let removed = objects.tables.remove(name.as_str());
         #[cfg(not(feature = "conn_raw_api"))]
-        objects.tables.remove(&name);
+        objects.tables.remove(name.as_str());
 
         // If this was a materialized view, also clean up the metadata
         objects.incremental_views.remove(&name);
@@ -4370,9 +4380,9 @@ impl Schema {
         type Checks = Vec<Option<Expr>>;
         // The position of each generated column, and its bound expression.
         type GeneratedColumns = Vec<(usize, Expr)>;
-        let mut bound_checks: Vec<(NamespaceId, String, Checks)> = vec![];
-        let mut bound_generated: Vec<(NamespaceId, String, GeneratedColumns)> = vec![];
-        let mut bound_defaults: Vec<(NamespaceId, String, GeneratedColumns)> = vec![];
+        let mut bound_checks: Vec<(NamespaceId, Arc<str>, Checks)> = vec![];
+        let mut bound_generated: Vec<(NamespaceId, Arc<str>, GeneratedColumns)> = vec![];
+        let mut bound_defaults: Vec<(NamespaceId, Arc<str>, GeneratedColumns)> = vec![];
         let mut bound_indexes: Vec<(NamespaceId, String, usize, BoundIndexExpressions)> = vec![];
         {
             let database_schemas = RwLock::new(HashMap::default());
@@ -4494,7 +4504,7 @@ impl Schema {
                         if index.bound.is_some() || !index.has_expressions() {
                             continue;
                         }
-                        let Some(table) = namespace.tables.get(table_name) else {
+                        let Some(table) = namespace.tables.get(table_name.as_str()) else {
                             continue;
                         };
                         let name = index.name.as_str();
@@ -4636,7 +4646,7 @@ impl Schema {
             .keys()
             .filter_map(|name| {
                 let seq_name = name.strip_prefix(SEQ_BACKING_TABLE_PREFIX)?;
-                Some((name.clone(), seq_name.to_string()))
+                Some((name.to_string(), seq_name.to_string()))
             })
             .try_collect()
             .expect(crate::alloc::ALLOC_ERR_MSG)
@@ -5414,7 +5424,7 @@ impl Schema {
         ));
         self.namespace_mut(NamespaceId::ROOT)
             .tables
-            .remove(&backing_table);
+            .remove(backing_table.as_str());
     }
 
     /// Returns the type of schema object with the given name, if one exists.
