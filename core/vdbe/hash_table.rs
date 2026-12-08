@@ -1653,35 +1653,29 @@ impl HashTable {
 
     /// Clear all entries and reset spill state.
     pub fn clear(&mut self) -> Result<()> {
-        if self.num_entries == 0 && self.spill_state.is_none() {
-            self.state = HashTableState::Building;
-            self.current_probe_keys = None;
-            self.current_probe_hash = None;
-            self.probe_bucket_idx = 0;
-            self.probe_entry_idx = 0;
-            self.current_spill_partition_idx = 0;
-            self.loaded_partitions_lru.borrow_mut().clear();
-            self.non_empty_buckets.clear();
-            self.probe_spill_state = None;
-            self.grace_state = None;
-            return Ok(());
-        }
-
-        if self.spill_state.is_some() {
-            // Drop spilled partitions and reset buckets.
-            self.spill_state = None;
-            let bucket_count = self.initial_buckets.max(1);
-            self.buckets = (0..bucket_count).map(|_| HashBucket::new()).try_collect()?;
-            self.non_empty_buckets.clear();
-        } else {
-            for &idx in &self.non_empty_buckets {
-                self.buckets[idx].entries.clear();
+        if self.num_entries != 0 || self.spill_state.is_some() {
+            if self.spill_state.is_some() {
+                // Drop spilled partitions and reset buckets. The spill dropped the
+                // matched bits, so each new bucket gets an empty list of bits.
+                self.spill_state = None;
+                let bucket_count = self.initial_buckets.max(1);
+                self.buckets = (0..bucket_count).map(|_| HashBucket::new()).try_collect()?;
+                if self.track_matched {
+                    self.matched_bits = (0..bucket_count).map(|_| vec![]).try_collect()?;
+                }
+            } else {
+                for &idx in &self.non_empty_buckets {
+                    self.buckets[idx].entries.clear();
+                    if self.track_matched {
+                        self.matched_bits[idx].clear();
+                    }
+                }
             }
-            self.non_empty_buckets.clear();
+            self.num_entries = 0;
+            self.mem_used = 0;
         }
-
-        self.num_entries = 0;
-        self.mem_used = 0;
+        self.non_empty_buckets.clear();
+        self.begin_unmatched_scan();
         self.state = HashTableState::Building;
         self.current_probe_keys = None;
         self.current_probe_hash = None;
@@ -1689,6 +1683,8 @@ impl HashTable {
         self.probe_entry_idx = 0;
         self.current_spill_partition_idx = 0;
         self.loaded_partitions_lru.borrow_mut().clear();
+        self.probe_spill_state = None;
+        self.grace_state = None;
         Ok(())
     }
 
@@ -5471,6 +5467,71 @@ mod hashtests {
         expected_unmatched.sort_unstable();
         actual_unmatched.sort_unstable();
         assert_eq!(actual_unmatched, expected_unmatched);
+    }
+
+    #[test]
+    fn test_clear_resets_grace_and_matched_state_after_spilled_join() {
+        // Given a spilled outer-join hash table in grace processing with buffered probe rows and matched marks
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            initial_buckets: 4,
+            mem_budget: 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Default,
+            track_matched: true,
+            partition_count: Some(4),
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        for key in 0..200 {
+            while let IOResult::IO(_) = ht
+                .insert(vec![Value::from_i64(key)], key, vec![], None)
+                .unwrap()
+            {}
+        }
+        while let IOResult::IO(_) = ht.finalize_build(None).unwrap() {}
+        assert!(ht.has_spilled());
+
+        for key in 0..200 {
+            let probe_key = vec![Value::from_i64(key)];
+            let partition_idx = ht.partition_for_keys(&probe_key).unwrap();
+            if !ht.is_partition_loaded(partition_idx) {
+                while let IOResult::IO(_) = ht
+                    .buffer_probe_row(probe_key.clone(), key, None)
+                    .unwrap()
+                {}
+            } else if ht
+                .probe_partition(partition_idx, &probe_key, None)
+                .unwrap()
+                .is_some()
+            {
+                ht.mark_current_matched();
+            }
+        }
+        while let IOResult::IO(_) = ht.finalize_probe_spill(None).unwrap() {}
+        assert!(ht.grace_begin().unwrap());
+        assert!(ht.has_grace_partitions());
+
+        // When clear resets the table and a small in-memory build is inserted and finalized
+        ht.clear().unwrap();
+        for key in 10..15 {
+            while let IOResult::IO(_) = ht
+                .insert(vec![Value::from_i64(key)], key * 10, vec![], None)
+                .unwrap()
+            {}
+        }
+        while let IOResult::IO(_) = ht.finalize_build(None).unwrap() {}
+
+        // Then grace state is cleared and unmatched scan emits every new build row
+        assert!(!ht.has_spilled());
+        assert!(!ht.has_grace_partitions());
+        assert!(ht.grace_state.is_none());
+        let mut unmatched = vec![];
+        while let Some(entry) = ht.next_unmatched() {
+            unmatched.push(entry.rowid);
+        }
+        unmatched.sort_unstable();
+        assert_eq!(unmatched, vec![100, 110, 120, 130, 140]);
     }
 
     #[test]
