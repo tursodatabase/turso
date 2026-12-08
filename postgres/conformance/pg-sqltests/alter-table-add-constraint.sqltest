@@ -5,9 +5,7 @@
 # - that the statement checks the rows of the table
 # - that later writes check the new constraint
 #
-# A PostgreSQL session of tursopg checks foreign keys only when they are on.
-# This is gap D-01. So the tests here do not write rows that a new foreign key
-# checks. The tests of such rows are in
+# The tests of writes that a new foreign key checks are in
 # tests/integration/postgres/cross_schema_foreign_keys/schema_changes.rs.
 
 @database :memory:
@@ -785,8 +783,8 @@ expect {
     nodes_parent_fkey|FOREIGN KEY (parent) REFERENCES nodes(id)
 }
 
-# The statement checks the rows even though a tursopg session does not check
-# foreign keys when it writes (gap D-01).
+# The statement checks the rows that the table has before the foreign key
+# exists.
 @setup owners_and_pets
 test add-foreign-key-over-a-row-without-a-parent {
     INSERT INTO pets VALUES (1, 5, NULL);

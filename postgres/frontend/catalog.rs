@@ -616,6 +616,10 @@ impl Dialect for PostgresDialect {
         crate::pg_type::foreign_key_conversion(child, parent)
     }
 
+    fn enforces_foreign_keys_by_default(&self) -> bool {
+        true
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         crate::identifiers::PostgresIdentRules::get()
     }
