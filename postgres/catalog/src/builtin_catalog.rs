@@ -32,8 +32,31 @@ pub trait CatalogTable: 'static {
     /// columns of `CREATE_SQL`. `CREATE_SQL` declares SQLite types, so this
     /// is where the PostgreSQL type of a column is.
     const COLUMN_TYPES: &'static [&'static str];
+    /// The object that a row belongs to. None for a catalog without `oid`
+    /// whose rows the generator gave no object, which has no built-in rows.
+    const OBJECT: Option<RowObject>;
     /// The built-in rows of the catalog.
     const ROWS: &'static dyn BuiltinRows;
+}
+
+/// The object that a row of a catalog belongs to, by the columns of the row.
+/// A row with an `oid` is its own object. A row without one belongs to the
+/// object that it describes: a comment to the object with the comment, a
+/// column to its relation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowObject {
+    pub catalog: ObjectCatalog,
+    /// The position of the column with the oid of the object.
+    pub oid_column: usize,
+}
+
+/// Where the catalog of the object of a row is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectCatalog {
+    /// The catalog with this oid, for every row.
+    Fixed(Oid),
+    /// The catalog whose oid is in the column at this position.
+    Column(usize),
 }
 
 /// Where a built-in row writes its values, one call for each column in

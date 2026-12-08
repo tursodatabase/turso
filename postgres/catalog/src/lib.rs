@@ -59,7 +59,9 @@ mod float_out;
 mod pinned;
 mod text_out;
 
-pub use builtin_catalog::{BuiltinCatalog, BuiltinRows, CatalogTable, RowSink};
+pub use builtin_catalog::{
+    BuiltinCatalog, BuiltinRows, CatalogTable, ObjectCatalog, RowObject, RowSink,
+};
 pub use float_out::{float4_text, float8_text, float_numeric_text};
 pub use generated::*;
 pub use pinned::PinRule;
@@ -77,6 +79,33 @@ pub use pinned::PinRule;
 /// ```
 pub const fn is_pinned_object(catalog: Oid, oid: Oid) -> bool {
     PIN_RULE.is_pinned(catalog, oid)
+}
+
+/// Whether a statement may write a row that belongs to the object with the
+/// oid `oid` in the catalog with the oid `catalog`: insert it, delete it or
+/// replace it.
+///
+/// A row of a pinned object is not written. A row of an object with an oid
+/// from [`FIRST_GENBKI_OBJECT_ID`] up to [`FIRST_NORMAL_OBJECT_ID`] is not
+/// written either: each release of PostgreSQL gives these oids again, so
+/// the oid can be that of another object in a later release, and a record
+/// that says the row is deleted would then hide that object. A smaller oid
+/// is written by hand in PostgreSQL and stays the oid of its object. A
+/// larger one is the oid of an object that a statement created.
+///
+/// ```
+/// use turso_pg_catalog::{is_writable_object, CatalogTable, PgNamespace, PG_PUBLIC_NAMESPACE};
+///
+/// assert!(is_writable_object(PgNamespace::OID, PG_PUBLIC_NAMESPACE));
+/// assert!(is_writable_object(PgNamespace::OID, 16384));
+/// // pg_catalog is pinned.
+/// assert!(!is_writable_object(PgNamespace::OID, 11));
+/// // information_schema is not pinned, and its oid is that of one release.
+/// assert!(!is_writable_object(PgNamespace::OID, 13293));
+/// ```
+pub const fn is_writable_object(catalog: Oid, oid: Oid) -> bool {
+    let oid_of_one_release = FIRST_GENBKI_OBJECT_ID <= oid && oid < FIRST_NORMAL_OBJECT_ID;
+    !is_pinned_object(catalog, oid) && !oid_of_one_release
 }
 
 #[cfg(test)]
@@ -142,6 +171,73 @@ mod tests {
         assert!(is_pinned_object(PgType::OID, 16));
         assert!(!is_pinned_object(PgType::OID, FIRST_UNPINNED_OBJECT_ID));
         assert!(!is_pinned_object(PgClass::OID, FIRST_NORMAL_OBJECT_ID));
+    }
+
+    #[test]
+    fn a_catalog_names_the_columns_of_the_object_of_a_row() {
+        assert_eq!(
+            PgNamespace::OBJECT,
+            Some(RowObject {
+                catalog: ObjectCatalog::Fixed(PgNamespace::OID),
+                oid_column: 0
+            })
+        );
+        // objoid is the first column of pg_description, and classoid the
+        // second one.
+        assert_eq!(
+            PgDescription::OBJECT,
+            Some(RowObject {
+                catalog: ObjectCatalog::Column(1),
+                oid_column: 0
+            })
+        );
+        assert_eq!(
+            PgAttribute::OBJECT,
+            Some(RowObject {
+                catalog: ObjectCatalog::Fixed(PgClass::OID),
+                oid_column: 0
+            })
+        );
+        // A catalog without rows and without oid, which has no object yet.
+        assert_eq!(PgInherits::OBJECT, None);
+    }
+
+    /// The built-in rows that a statement may write are few, and each has
+    /// an oid that PostgreSQL writes by hand.
+    #[test]
+    fn the_writable_built_in_rows_are_those_of_public_and_of_the_databases() {
+        let writable = |catalog: &BuiltinCatalog, object: RowObject| {
+            catalog_rows(catalog)
+                .into_iter()
+                .filter(|row| {
+                    let oid =
+                        |position: usize| Oid::try_from(row[position].as_int().unwrap()).unwrap();
+                    let class = match object.catalog {
+                        ObjectCatalog::Fixed(class) => class,
+                        ObjectCatalog::Column(position) => oid(position),
+                    };
+                    is_writable_object(class, oid(object.oid_column))
+                })
+                .count()
+        };
+        assert_eq!(
+            writable(&PG_NAMESPACE_CATALOG, PgNamespace::OBJECT.unwrap()),
+            1
+        );
+        assert_eq!(
+            writable(&PG_DESCRIPTION_CATALOG, PgDescription::OBJECT.unwrap()),
+            1
+        );
+        assert_eq!(
+            writable(&PG_INIT_PRIVS_CATALOG, PgInitPrivs::OBJECT.unwrap()),
+            1
+        );
+        assert_eq!(
+            writable(&PG_DATABASE_CATALOG, PgDatabase::OBJECT.unwrap()),
+            3
+        );
+        assert_eq!(writable(&PG_CLASS_CATALOG, PgClass::OBJECT.unwrap()), 0);
+        assert_eq!(writable(&PG_PROC_CATALOG, PgProc::OBJECT.unwrap()), 0);
     }
 
     #[test]

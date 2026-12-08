@@ -15,7 +15,7 @@ pub(crate) const HEADER: &str = "\
 // `cargo run -p turso_pg_catalog_gen`.
 
 use crate::builtin_rows::{put, Array, CatalogRow, CatalogRows, Vector};
-use crate::builtin_catalog::{CatalogTable, BuiltinRows, BuiltinCatalog, RowSink};
+use crate::builtin_catalog::{CatalogTable, BuiltinRows, BuiltinCatalog, ObjectCatalog, RowObject, RowSink};
 use crate::pinned::PinRule;
 use crate::Oid;
 ";
@@ -188,18 +188,39 @@ fn emit_builtin_catalog(
             table.lookup_key.len()
         )
     };
-    // The catalog and the oid of the object of a row, for the pin rule.
-    let object = match table.object {
-        None => "None".to_string(),
+    // The object of a row, for the pin rule: as a function of a built-in
+    // row, and as the positions of its columns for a row of another source.
+    let (object, object_columns) = match table.object {
+        None => ("None".to_string(), "None".to_string()),
         Some(object) => {
-            let catalog = match object.catalog {
-                ObjectCatalog::Own => format!("<{struct_name} as CatalogTable>::OID"),
-                ObjectCatalog::Named(name) => {
-                    format!("<{} as CatalogTable>::OID", self::struct_name(name))
-                }
-                ObjectCatalog::Column(column) => format!("row.{column}"),
+            let position = |column: &str| {
+                table
+                    .fields
+                    .iter()
+                    .position(|field| field.name == column)
+                    .expect("Table::of_catalog checks the columns of the object")
             };
-            format!("Some(|row| ({catalog}, row.{}))", object.oid_column)
+            let (catalog, catalog_column) = match object.catalog {
+                ObjectCatalog::Own => {
+                    let oid = format!("<{struct_name} as CatalogTable>::OID");
+                    (oid.clone(), format!("ObjectCatalog::Fixed({oid})"))
+                }
+                ObjectCatalog::Named(name) => {
+                    let oid = format!("<{} as CatalogTable>::OID", self::struct_name(name));
+                    (oid.clone(), format!("ObjectCatalog::Fixed({oid})"))
+                }
+                ObjectCatalog::Column(column) => (
+                    format!("row.{column}"),
+                    format!("ObjectCatalog::Column({})", position(column)),
+                ),
+            };
+            (
+                format!("Some(|row| ({catalog}, row.{}))", object.oid_column),
+                format!(
+                    "Some(RowObject {{ catalog: {catalog_column}, oid_column: {} }})",
+                    position(object.oid_column)
+                ),
+            )
         }
     };
     let catalog_oid = table.catalog.oid;
@@ -232,6 +253,7 @@ impl CatalogTable for {struct_name} {{
     const CREATE_SQL: &'static str = {struct_name}::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = {struct_name}::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &[{column_types}];
+    const OBJECT: Option<RowObject> = {object_columns};
     const ROWS: &'static dyn BuiltinRows = {table_name}_CATALOG.rows;
 }}
 ",
