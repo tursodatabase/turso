@@ -1500,7 +1500,7 @@ impl BTreeCursor {
             loop {
                 // Resume hook: if a previous backwards-iteration call yielded
                 // for spill IO mid-descent, the loop-top mutations
-                // (cell_idx set, `stack.retreat()` for IndexInterior) have
+                // (cell_idx set, `stack.retreat()` for TableInterior) have
                 // already been applied. Retry the read+descend without
                 // re-running them.
                 if let Some(IterationPendingDescent::Backwards(target)) =
@@ -1574,8 +1574,8 @@ impl BTreeCursor {
                         if self.stack.has_parent() {
                             let child_page_id = self.stack.top_ref().get().id();
                             self.pop_upwards();
-                            // A forward seek, such as the one in restore_context, leaves an
-                            // index interior page at the cell whose left child we came from.
+                            // Descending into an index interior cell's left child (via forward
+                            // seek or backward iteration) leaves the parent at that cell.
                             // That cell sorts after the child, so step back to the one before it.
                             let came_from_left_child_of_current_cell = {
                                 let contents = self.stack.top_ref().get_contents();
@@ -1617,19 +1617,13 @@ impl BTreeCursor {
                     .unwrap()
                     .cell_interior_read_left_child_page(cell_idx)?;
 
-                if page_type == PageType::IndexInterior {
-                    // In backwards iteration, if we haven't just moved to this interior node from the
-                    // right child, but instead are about to move to the left child, we need to retreat
-                    // so that we don't come back to this node again.
-                    // For example:
-                    // this parent: key 666
-                    // left child has: key 663, key 664, key 665
-                    // we need to move to the previous parent (with e.g. key 662) when iterating backwards.
-                    self.stack.retreat();
-                }
-
+                // Keep the parent IndexInterior cell index pointing at the divider whose
+                // left child we are entering, matching forward seek/iteration. When
+                // backwards iteration finishes this child and pops back up, the
+                // `came_from_left_child_of_current_cell` check retreats past the divider.
+                //
                 // The loop-top mutations (cell_idx set above, optional
-                // `stack.retreat()` for IndexInterior) have already been
+                // `stack.retreat()` for TableInterior) have already been
                 // applied for this step. Route a spill yield through
                 // `iteration_pending_descent` so the resume hook at the top
                 // of the loop replays only the read+descend on re-entry.
@@ -14879,6 +14873,147 @@ mod tests {
         .unwrap();
         assert_eq!(found, SeekResult::NotFound);
         assert!(!cursor.has_record());
+    }
+
+    #[test]
+    fn index_prev_then_next_reverses_across_interior_dividers() {
+        let count = 150i64;
+        let (pager, mut cursor) = create_populated_index_cursor(count);
+
+        run_until_done(|| cursor.last(), pager.deref()).unwrap();
+        let mut expected = count - 1;
+        assert_eq!(read_index_key_i64(&mut cursor, pager.deref()), expected);
+
+        while expected > 0 {
+            run_until_done(|| cursor.prev(), pager.deref()).unwrap();
+            assert!(cursor.has_record());
+            assert_eq!(read_index_key_i64(&mut cursor, pager.deref()), expected - 1);
+
+            run_until_done(|| cursor.next(), pager.deref()).unwrap();
+            assert!(
+                cursor.has_record(),
+                "next() after prev() from key {expected} lost record"
+            );
+            assert_eq!(
+                read_index_key_i64(&mut cursor, pager.deref()),
+                expected,
+                "next() after prev() must return to key {expected}"
+            );
+
+            run_until_done(|| cursor.prev(), pager.deref()).unwrap();
+            assert!(cursor.has_record());
+            assert_eq!(read_index_key_i64(&mut cursor, pager.deref()), expected - 1);
+            expected -= 1;
+        }
+    }
+
+    #[test]
+    fn index_delete_during_backward_scan_preserves_remaining_keys() {
+        let count = 150i64;
+        let (pager, mut cursor) = create_populated_index_cursor(count);
+        let mut remaining: std::collections::BTreeSet<i64> = (0..count).collect();
+
+        // Walk backwards across interior dividers into the leftmost leaf and
+        // delete keys under `count / 5` across two backward scans until leaf
+        // underflow triggers `balance_non_root` while positioned from `prev()`.
+        for _ in 0..2 {
+            run_until_done(|| cursor.last(), pager.deref()).unwrap();
+            while cursor.has_record() {
+                let key = read_index_key_i64(&mut cursor, pager.deref());
+                if key < count / 5 {
+                    run_until_done(|| cursor.delete(), pager.deref()).unwrap();
+                    assert!(remaining.remove(&key));
+                }
+                run_until_done(|| cursor.prev(), pager.deref()).unwrap();
+            }
+        }
+
+        let mut observed = Vec::new();
+        run_until_done(|| cursor.rewind(), pager.deref()).unwrap();
+        while cursor.has_record() {
+            observed.push(read_index_key_i64(&mut cursor, pager.deref()));
+            run_until_done(|| cursor.next(), pager.deref()).unwrap();
+        }
+        assert_eq!(observed, remaining.into_iter().collect::<Vec<_>>());
+        let db_size = pager
+            .io
+            .block(|| pager.with_header(|header| header.database_size.get()))
+            .unwrap() as usize;
+        let mut check_state = IntegrityCheckState::new(db_size);
+        let mut errors = crate::alloc::vec![];
+        check_state
+            .start(cursor.root_page(), PageCategory::Normal, &mut errors)
+            .unwrap();
+        run_until_done(
+            || integrity_check(&mut check_state, &mut errors, &pager, None),
+            pager.deref(),
+        )
+        .unwrap();
+        assert!(errors.is_empty(), "integrity errors: {errors:?}");
+    }
+
+    fn create_populated_index_cursor(count: i64) -> (Arc<Pager>, BTreeCursor) {
+        let (pager, _) = empty_btree();
+        let root_page = run_until_done(
+            || pager.btree_create(&crate::storage::pager::CreateBTreeFlags::new_index()),
+            pager.deref(),
+        )
+        .unwrap() as i64;
+        let index = Index {
+            name: Ident::new("test_index".to_string()),
+            where_clause: None,
+            prefilter: None,
+            columns: IndexColumn::new_many(["k".to_string(), "pad".to_string()]),
+            table_name: "test_table".to_string(),
+            root_page,
+            unique: false,
+            ephemeral: false,
+            has_rowid: false,
+            index_method: None,
+            on_conflict: None,
+            constraint_name: None,
+            bound: None,
+        };
+        let mut cursor = BTreeCursor::new_index(pager.clone(), root_page, &index, 2).unwrap();
+        let pad = "x".repeat(96);
+        for key in 0..count {
+            let regs = [
+                Register::Value(Value::from_i64(key)),
+                Register::Value(Value::Text(Text::new(pad.clone()))),
+            ];
+            let record = ImmutableRecord::from_registers(&regs, regs.len()).unwrap();
+            run_until_done(
+                || {
+                    cursor.seek(
+                        SeekKey::IndexKey(record.as_record_ref()),
+                        SeekOp::GE { eq_only: true },
+                    )
+                },
+                pager.deref(),
+            )
+            .unwrap();
+            run_until_done(
+                || cursor.insert(&BTreeKey::new_index_key(record.as_record_ref())),
+                pager.deref(),
+            )
+            .unwrap();
+        }
+        (pager, cursor)
+    }
+
+    fn read_index_key_i64(cursor: &mut BTreeCursor, pager: &Pager) -> i64 {
+        loop {
+            match cursor.record().unwrap() {
+                IOResult::Done(record) => {
+                    let record = record.unwrap();
+                    return match record.get_value(0).unwrap() {
+                        ValueRef::Numeric(Numeric::Integer(v)) => v,
+                        other => panic!("expected integer index key, got {other:?}"),
+                    };
+                }
+                IOResult::IO(io) => io.wait(&*pager.io).unwrap(),
+            }
+        }
     }
 
     #[test]
