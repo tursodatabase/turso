@@ -154,11 +154,17 @@ bytes of its elements.
   one, and a NULL element is appended. `||` chooses append, prepend or cat from
   the types of its operands, and not from the values. `array_append` and
   `array_prepend` of an array of more than one dimension fail with 22000.
+- `= ANY`, `@>`, `<@` and `&&` read every element of every dimension.
+  `NULL = ANY(array)` is NULL unless the array is empty, a miss in an array with
+  a NULL is NULL, and a NULL never matches in `@>` and `&&`. `= ANY` of a
+  constructor of arrays is not an IN list of arrays. `array_position` and
+  `array_remove` of an array of more than one dimension fail with 0A000.
 
 ## Comparison, ordering and hashing
 
-Arrays compare element by element, then by length, then by lower bound, as
-`array_cmp` of PostgreSQL does. A NULL element is greater than every other
+Arrays compare their elements in every dimension, then the number of
+dimensions, the length of each dimension, and the lower bounds, as `array_cmp`
+of PostgreSQL does. A NULL element is greater than every other
 element and equal to another NULL. Two arrays with the same elements and
 different lower bounds are different values.
 

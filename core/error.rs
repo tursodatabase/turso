@@ -256,6 +256,9 @@ pub enum LimboError {
     /// A function that takes only an array of one dimension, given another: SQLSTATE 22000.
     #[error("{0}")]
     ArrayOperand(String),
+    /// A function that does not search or change an array of more than one dimension: 0A000.
+    #[error("{0}")]
+    ArrayDimensionsUnsupported(String),
     /// An array would have more dimensions than arrays can have: SQLSTATE 54000 in PostgreSQL.
     #[error("number of array dimensions ({dimensions}) exceeds the maximum allowed ({maximum})")]
     ArrayTooManyDimensions { dimensions: u32, maximum: u32 },

@@ -1094,10 +1094,7 @@ pub fn call_builtin_scalar(
         }
         ScalarFunc::ArrayPosition => {
             check_arg_count(args, 2)?;
-            Ok(exec_array_position(
-                args[0].get_value(),
-                args[1].get_value(),
-            ))
+            exec_array_position(args[0].get_value(), args[1].get_value())
         }
         ScalarFunc::ArrayLength => {
             let dim = if args.len() >= 2 {

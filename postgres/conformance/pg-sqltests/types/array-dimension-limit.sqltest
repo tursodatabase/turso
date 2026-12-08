@@ -213,4 +213,21 @@ test an-element-appended-to-a-six-dimensional-array-is-refused {
 }
 @sqlstate 22000
 expect error {}
+
+
+test six-dimensional-arrays-are-equal {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a = a, a < a, a @> a, 2 = ANY(a) FROM t;
+}
+expect {
+    t|f|t|t
+}
+
+test array_position-in-a-six-dimensional-array-is-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT array_position(a, 1) FROM t;
+}
+@sqlstate 0A000
 expect error {}

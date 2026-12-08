@@ -206,6 +206,11 @@ pub(crate) fn exec_array_remove(arr: &Value, target: &Value) -> Result<Value> {
     let Some(array) = array_from_any(arr) else {
         return Ok(Value::Null);
     };
+    if array.dimensions > 1 {
+        return Err(LimboError::ArrayDimensionsUnsupported(
+            "removing elements from multidimensional arrays is not supported".to_string(),
+        ));
+    }
     let result: Vec<Value> = array.elements.into_iter().filter(|e| e != target).collect();
     encode_array_of(array.dimensions, array.lower_bound, &result)
 }
@@ -214,22 +219,40 @@ pub(crate) fn exec_array_contains(arr: &Value, target: &Value) -> Value {
     if matches!(arr, Value::Null) {
         return Value::Null;
     }
-    if let Value::Blob(blob) = arr {
-        return array_find_streaming(blob, |vref| vref == *target)
-            .map(|_| Value::from_i64(1))
-            .unwrap_or_else(|| Value::from_i64(0));
+    if let (Value::Blob(blob), false) = (arr, matches!(target, Value::Null)) {
+        let is_flat = ArrayView::parse(blob).is_ok_and(|view| view.dimensions() == 1);
+        if is_flat && array_find_streaming(blob, |vref| vref == *target).is_some() {
+            return Value::from_i64(1);
+        }
     }
-    let Some(elements) = array_values_from_any(arr) else {
+    let Some(elements) = array_leaves(arr) else {
         return Value::Null;
     };
-    let found = elements.iter().any(|e| e == target);
-    Value::from_i64(found as i64)
+    if !matches!(target, Value::Null) && elements.iter().any(|e| e == target) {
+        return Value::from_i64(1);
+    }
+    let unknown = matches!(target, Value::Null) && !elements.is_empty()
+        || elements.iter().any(|e| matches!(e, Value::Null));
+    if unknown {
+        Value::Null
+    } else {
+        Value::from_i64(0)
+    }
 }
 
-pub(crate) fn exec_array_position(arr: &Value, target: &Value) -> Value {
+pub(crate) fn exec_array_position(arr: &Value, target: &Value) -> Result<Value> {
     if matches!(arr, Value::Null) {
-        return Value::Null;
+        return Ok(Value::Null);
     }
+    if array_from_any(arr).is_some_and(|array| array.dimensions > 1) {
+        return Err(LimboError::ArrayDimensionsUnsupported(
+            "searching for elements in multidimensional arrays is not supported".to_string(),
+        ));
+    }
+    Ok(position_in_one_dimension(arr, target))
+}
+
+fn position_in_one_dimension(arr: &Value, target: &Value) -> Value {
     if let Value::Blob(blob) = arr {
         return array_find_streaming(blob, |vref| vref == *target)
             .map(Value::from_i64)
@@ -445,14 +468,17 @@ pub(crate) fn exec_array_overlap(a: &Value, b: &Value) -> Value {
     if matches!(a, Value::Null) || matches!(b, Value::Null) {
         return Value::Null;
     }
-    let Some(elems_a) = array_values_from_any(a) else {
+    let Some(elems_a) = array_leaves(a) else {
         return Value::Null;
     };
-    let Some(elems_b) = array_values_from_any(b) else {
+    let Some(elems_b) = array_leaves(b) else {
         return Value::Null;
     };
     // O(n log n + m log n) via BTreeSet instead of O(n*m)
-    let set: BTreeSet<&Value> = elems_a.iter().collect();
+    let set: BTreeSet<&Value> = elems_a
+        .iter()
+        .filter(|e| !matches!(e, Value::Null))
+        .collect();
     let found = elems_b.iter().any(|eb| set.contains(eb));
     Value::from_i64(found as i64)
 }
@@ -473,10 +499,13 @@ pub fn array_contains_all(a: &Value, b: &Value) -> Option<bool> {
     if matches!(a, Value::Null) || matches!(b, Value::Null) {
         return None;
     }
-    let elems_a = array_values_from_any(a)?;
-    let elems_b = array_values_from_any(b)?;
+    let elems_a = array_leaves(a)?;
+    let elems_b = array_leaves(b)?;
     // O(n log n + m log n) via BTreeSet instead of O(n*m)
-    let set: BTreeSet<&Value> = elems_a.iter().collect();
+    let set: BTreeSet<&Value> = elems_a
+        .iter()
+        .filter(|e| !matches!(e, Value::Null))
+        .collect();
     Some(elems_b.iter().all(|eb| set.contains(eb)))
 }
 
@@ -590,7 +619,7 @@ mod tests {
     #[test]
     fn test_array_position_null_array_returns_null() {
         assert_eq!(
-            exec_array_position(&Value::Null, &Value::from_i64(1)),
+            exec_array_position(&Value::Null, &Value::from_i64(1)).unwrap(),
             Value::Null,
         );
     }
@@ -649,10 +678,13 @@ mod tests {
         .unwrap();
         // 1-based: element 20 is at position 2
         assert_eq!(
-            exec_array_position(&arr, &Value::from_i64(20)),
+            exec_array_position(&arr, &Value::from_i64(20)).unwrap(),
             Value::from_i64(2)
         );
-        assert_eq!(exec_array_position(&arr, &Value::from_i64(99)), Value::Null);
+        assert_eq!(
+            exec_array_position(&arr, &Value::from_i64(99)).unwrap(),
+            Value::Null
+        );
     }
 
     #[test]
@@ -734,7 +766,7 @@ mod tests {
     fn position_is_a_subscript() {
         let array = ints(0, &[10, 20, 30]);
         for (target, expected) in [(10, Some(0)), (20, Some(1)), (30, Some(2)), (99, None)] {
-            let position = exec_array_position(&array, &Value::from_i64(target));
+            let position = exec_array_position(&array, &Value::from_i64(target)).unwrap();
             assert_eq!(position, expected.map_or(Value::Null, Value::from_i64));
         }
     }
@@ -743,7 +775,7 @@ mod tests {
     fn position_in_a_text_array_with_a_lower_bound_is_a_subscript() {
         let array = Value::build_text("[5:6]={10,20}");
         assert_eq!(
-            exec_array_position(&array, &Value::from_i64(20)),
+            exec_array_position(&array, &Value::from_i64(20)).unwrap(),
             Value::from_i64(6)
         );
     }
