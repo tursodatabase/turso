@@ -306,6 +306,27 @@ pub enum DependentObject {
         namespace: NamespaceId,
         name: String,
     },
+    /// The foreign key `name` of the table `table` of `namespace`, which
+    /// references the relation or uses it as the index of its referenced
+    /// key.
+    ForeignKey {
+        namespace: NamespaceId,
+        table: String,
+        name: String,
+    },
+}
+
+impl DependentObject {
+    /// The namespace and name of the relation that is this object or that
+    /// has it.
+    pub fn relation(&self) -> (NamespaceId, &str) {
+        match self {
+            DependentObject::View { namespace, name } => (*namespace, name),
+            DependentObject::ForeignKey {
+                namespace, table, ..
+            } => (*namespace, table),
+        }
+    }
 }
 
 /// An index of a PRIMARY KEY or UNIQUE constraint, with the register that

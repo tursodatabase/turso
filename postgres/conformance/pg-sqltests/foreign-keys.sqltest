@@ -610,3 +610,361 @@ test fk-parent-update-keeping-key-accepted {
 expect {
     1|new
 }
+
+# A foreign key without a list of referenced columns references the primary
+# key of the parent. pg_constraint gives the primary key columns in confkey
+# and the primary key index in conindid. The tests compare the arrays with
+# the conkey of the primary key, because tursopg shows arrays differently.
+test fk-without-referenced-columns-in-pg-constraint {
+    CREATE TABLE p (z int, x int, y int, PRIMARY KEY (x, y));
+    CREATE TABLE c (a int, b int, CONSTRAINT f1 FOREIGN KEY (a, b) REFERENCES p);
+    SELECT f.confkey = k.conkey, f.conindid = k.conindid, f.conindid::regclass::text
+    FROM pg_constraint f, pg_constraint k
+    WHERE f.conname = 'f1' AND k.conname = 'p_pkey';
+}
+expect {
+    t|t|p_pkey
+}
+
+test fk-added-without-referenced-columns-in-pg-constraint {
+    CREATE TABLE p (z int, x int, y int, PRIMARY KEY (x, y));
+    CREATE TABLE c (a int, b int);
+    ALTER TABLE c ADD CONSTRAINT f1 FOREIGN KEY (a, b) REFERENCES p;
+    SELECT f.confkey = k.conkey, f.conindid = k.conindid, f.conindid::regclass::text
+    FROM pg_constraint f, pg_constraint k
+    WHERE f.conname = 'f1' AND k.conname = 'p_pkey';
+}
+expect {
+    t|t|p_pkey
+}
+
+# conindid of a foreign key is the index of the referenced key.
+test fk-conindid-is-referenced-key-index {
+    CREATE TABLE p (id int PRIMARY KEY, u int UNIQUE, v text, w text, UNIQUE (v, w));
+    CREATE TABLE c (
+        a int CONSTRAINT fa REFERENCES p (id),
+        b int CONSTRAINT fb REFERENCES p (u),
+        v text, w text, CONSTRAINT fvw FOREIGN KEY (v, w) REFERENCES p (v, w)
+    );
+    SELECT conname, conindid::regclass::text FROM pg_constraint
+    WHERE conrelid = 'c'::regclass ORDER BY conname;
+}
+expect {
+    fa|p_pkey
+    fb|p_u_key
+    fvw|p_v_w_key
+}
+
+# When several unique indexes have the referenced columns, conindid is the
+# oldest one that existed when the foreign key was made. Indexes made later
+# do not change it.
+test fk-conindid-is-oldest-matching-index {
+    CREATE TABLE p (id int, u int);
+    CREATE TABLE c (b int);
+    CREATE UNIQUE INDEX z ON p (u);
+    CREATE UNIQUE INDEX a ON p (u);
+    ALTER TABLE c ADD CONSTRAINT f FOREIGN KEY (b) REFERENCES p (u);
+    CREATE UNIQUE INDEX m ON p (u);
+    ALTER TABLE p ADD CONSTRAINT k UNIQUE (u);
+    SELECT conindid::regclass::text FROM pg_constraint WHERE conname = 'f';
+}
+expect {
+    z
+}
+
+# An index matches when it has the referenced columns in any order.
+test fk-conindid-matches-index-columns-in-any-order {
+    CREATE TABLE p (x int, y int);
+    CREATE UNIQUE INDEX r ON p (y, x);
+    ALTER TABLE p ADD CONSTRAINT k UNIQUE (x, y);
+    CREATE TABLE c (a int, b int, CONSTRAINT f FOREIGN KEY (a, b) REFERENCES p (x, y));
+    SELECT conindid::regclass::text FROM pg_constraint WHERE conname = 'f';
+}
+expect {
+    r
+}
+
+# A partial unique index cannot be the index of a referenced key.
+test fk-conindid-skips-partial-index {
+    CREATE TABLE p (id int, u int);
+    CREATE UNIQUE INDEX pp ON p (u) WHERE u > 0;
+    CREATE UNIQUE INDEX pu ON p (u);
+    CREATE TABLE c (b int CONSTRAINT f REFERENCES p (u));
+    SELECT conindid::regclass::text FROM pg_constraint WHERE conname = 'f';
+}
+expect {
+    pu
+}
+
+# A foreign key that names no columns uses the primary key index, also
+# when other unique indexes have the same columns.
+test fk-conindid-prefers-primary-key-index {
+    CREATE TABLE p (id int PRIMARY KEY, UNIQUE (id));
+    CREATE UNIQUE INDEX pi ON p (id);
+    CREATE TABLE c (a int CONSTRAINT fa REFERENCES p (id), b int CONSTRAINT fb REFERENCES p);
+    SELECT conname, conindid::regclass::text FROM pg_constraint
+    WHERE conrelid = 'c'::regclass ORDER BY conname;
+}
+expect {
+    fa|p_pkey
+    fb|p_pkey
+}
+
+test fk-without-referenced-columns-to-itself-in-pg-constraint {
+    CREATE TABLE t (x int, y int, px int, py int, PRIMARY KEY (x, y),
+        CONSTRAINT f FOREIGN KEY (px, py) REFERENCES t);
+    SELECT f.confkey = k.conkey, f.conindid::regclass::text
+    FROM pg_constraint f, pg_constraint k
+    WHERE f.conname = 'f' AND k.conname = 't_pkey';
+}
+expect {
+    t|t_pkey
+}
+
+test fk-without-referenced-columns-to-other-schema-in-pg-constraint {
+    CREATE SCHEMA s;
+    CREATE TABLE s.p (z int, x int, y int, PRIMARY KEY (x, y));
+    CREATE TABLE c (a int, b int, CONSTRAINT f FOREIGN KEY (a, b) REFERENCES s.p);
+    SELECT f.confkey = k.conkey, f.conindid::regclass::text
+    FROM pg_constraint f, pg_constraint k
+    WHERE f.conname = 'f' AND k.conname = 'p_pkey';
+}
+expect {
+    t|s.p_pkey
+}
+
+# pg_depend has the dependencies of a foreign key on the referenced columns
+# and on the index in conindid.
+test fk-without-referenced-columns-in-pg-depend {
+    CREATE TABLE p (z int, x int, y int, PRIMARY KEY (x, y));
+    CREATE UNIQUE INDEX pxy ON p (x, y);
+    CREATE TABLE c (a int, b int, CONSTRAINT f FOREIGN KEY (a, b) REFERENCES p);
+    SELECT refobjid::regclass::text, refobjsubid, deptype FROM pg_depend
+    WHERE classid = 'pg_constraint'::regclass
+      AND objid = (SELECT oid FROM pg_constraint WHERE conname = 'f')
+      AND refobjid <> 'c'::regclass
+    ORDER BY 1, 2;
+}
+expect {
+    p|2|n
+    p|3|n
+    p_pkey|0|n
+}
+
+# The dependency of a foreign key on an index in pg_depend is the index in
+# conindid, not a partial index on the same columns.
+test fk-pg-depend-index-is-conindid {
+    CREATE TABLE p (id int, u int);
+    CREATE UNIQUE INDEX pp ON p (u) WHERE u > 0;
+    CREATE UNIQUE INDEX pu ON p (u);
+    CREATE TABLE c (b int CONSTRAINT f REFERENCES p (u));
+    SELECT refobjid::regclass::text, refobjsubid, deptype FROM pg_depend
+    WHERE classid = 'pg_constraint'::regclass
+      AND objid = (SELECT oid FROM pg_constraint WHERE conname = 'f')
+      AND refobjid <> 'c'::regclass
+    ORDER BY 1, 2;
+}
+expect {
+    p|2|n
+    pu|0|n
+}
+
+# A foreign key depends on its referenced table and on the index in
+# conindid. DROP without CASCADE refuses to drop them while the foreign key
+# exists.
+
+test fk-drop-index-of-foreign-key {
+    CREATE TABLE p (id int, u int);
+    CREATE UNIQUE INDEX pu ON p (u);
+    CREATE TABLE c (b int REFERENCES p (u));
+    DROP INDEX pu;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index pu because other objects depend on it
+}
+
+test fk-drop-index-if-exists-of-foreign-key {
+    CREATE TABLE p (id int, u int);
+    CREATE UNIQUE INDEX pu ON p (u);
+    CREATE TABLE c (b int REFERENCES p (u));
+    DROP INDEX IF EXISTS pu;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index pu because other objects depend on it
+}
+
+test fk-drop-index-of-foreign-key-in-other-schema {
+    CREATE SCHEMA s;
+    CREATE TABLE s.p (id int, u int);
+    CREATE UNIQUE INDEX pu ON s.p (u);
+    CREATE TABLE c (b int REFERENCES s.p (u));
+    DROP INDEX s.pu;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index s.pu because other objects depend on it
+}
+
+test fk-drop-index-of-self-referencing-foreign-key {
+    CREATE TABLE t (id int, u int, r int);
+    CREATE UNIQUE INDEX tu ON t (u);
+    ALTER TABLE t ADD FOREIGN KEY (r) REFERENCES t (u);
+    DROP INDEX tu;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index tu because other objects depend on it
+}
+
+# Only the index in conindid is a dependency. Another index with the same
+# columns can be dropped.
+test fk-drop-older-of-two-indexes-of-foreign-key {
+    CREATE TABLE p (id int, u int);
+    CREATE UNIQUE INDEX z ON p (u);
+    CREATE UNIQUE INDEX a ON p (u);
+    CREATE TABLE c (b int REFERENCES p (u));
+    DROP INDEX z;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index z because other objects depend on it
+}
+
+test fk-drop-newer-of-two-indexes-of-foreign-key {
+    CREATE TABLE p (id int, u int);
+    CREATE UNIQUE INDEX z ON p (u);
+    CREATE UNIQUE INDEX a ON p (u);
+    CREATE TABLE c (b int REFERENCES p (u));
+    DROP INDEX a;
+    SELECT conindid::regclass::text FROM pg_constraint WHERE contype = 'f';
+}
+expect {
+    z
+}
+
+test fk-drop-unique-index-when-foreign-key-uses-primary-key {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE UNIQUE INDEX pid ON p (id);
+    CREATE TABLE c (b int REFERENCES p);
+    CREATE TABLE d (b int REFERENCES p (id));
+    DROP INDEX pid;
+    SELECT conrelid::regclass::text, conindid::regclass::text FROM pg_constraint
+    WHERE contype = 'f' ORDER BY 1;
+}
+expect {
+    c|p_pkey
+    d|p_pkey
+}
+
+test fk-drop-index-after-drop-of-child {
+    CREATE TABLE p (id int, u int);
+    CREATE UNIQUE INDEX pu ON p (u);
+    CREATE TABLE c (b int REFERENCES p (u));
+    DROP TABLE c;
+    DROP INDEX pu;
+    SELECT count(*) FROM pg_class WHERE relname = 'pu';
+}
+expect {
+    0
+}
+
+test fk-drop-referenced-table {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (b int REFERENCES p);
+    DROP TABLE p;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop table p because other objects depend on it
+}
+
+test fk-drop-table-referenced-from-other-schema {
+    CREATE SCHEMA s;
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE s.c (b int REFERENCES p);
+    DROP TABLE p;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop table p because other objects depend on it
+}
+
+test fk-drop-table-referenced-by-added-foreign-key {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (b int);
+    ALTER TABLE c ADD CONSTRAINT f FOREIGN KEY (b) REFERENCES p;
+    DROP TABLE p;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop table p because other objects depend on it
+}
+
+test fk-drop-self-referencing-table {
+    CREATE TABLE t (id int PRIMARY KEY, parent int REFERENCES t);
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    DROP TABLE t;
+    SELECT count(*) FROM pg_class WHERE relname = 't';
+}
+expect {
+    0
+}
+
+test fk-drop-parent-and-child-in-one-statement {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (b int REFERENCES p);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    DROP TABLE p, c;
+    SELECT count(*) FROM pg_class WHERE relname IN ('p', 'c');
+}
+expect {
+    0
+}
+
+test fk-drop-child-and-parent-in-one-statement {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (b int REFERENCES p);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    DROP TABLE c, p;
+    SELECT count(*) FROM pg_class WHERE relname IN ('p', 'c');
+}
+expect {
+    0
+}
+
+test fk-drop-two-tables-that-reference-each-other {
+    CREATE TABLE p (id int PRIMARY KEY, cid int);
+    CREATE TABLE c (id int PRIMARY KEY, pid int REFERENCES p);
+    ALTER TABLE p ADD FOREIGN KEY (cid) REFERENCES c;
+    DROP TABLE p, c;
+    SELECT count(*) FROM pg_class WHERE relname IN ('p', 'c');
+}
+expect {
+    0
+}
+
+test fk-drop-referenced-table-and-other-table {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE x (id int);
+    CREATE TABLE c (b int REFERENCES p);
+    DROP TABLE x, p;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop desired object\(s\) because other objects depend on them
+}
+
+test fk-drop-referenced-table-and-one-of-its-children {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (b int REFERENCES p);
+    CREATE TABLE d (b int REFERENCES p);
+    DROP TABLE p, c;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop desired object\(s\) because other objects depend on them
+}

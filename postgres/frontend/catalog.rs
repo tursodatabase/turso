@@ -5,12 +5,13 @@ use crate::pg_type::{
 };
 use crate::roles::{connection_roles, schema_roles, Role, RoleCatalog};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::collections::BTreeSet;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::marker::PhantomData;
 use std::sync::Arc;
 use turso_core::ast::{self, NullsOrder, RefAct, SortOrder};
 use turso_core::schema::type_key::TypeKey;
-use turso_core::schema::{ForeignKeyTargetProblem, RelationKind, TypeDef};
+use turso_core::schema::{ForeignKey, ForeignKeyTargetProblem, RelationKind, TypeDef};
 use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
@@ -55,8 +56,6 @@ pub(crate) const PG_DATABASE_OWNER_OID: i64 = 6171;
 pub(crate) const PG_DATABASE_OWNER_NAME: &str = "pg_database_owner";
 /// pg_depend uses column zero for a whole object; table columns are numbered from one.
 const WHOLE_OBJECT_COLUMN_NUMBER: i64 = 0;
-/// Catalog BOOLEAN values are stored as integers; one means true.
-const CATALOG_BOOLEAN_TRUE: i64 = 1;
 
 /// The name prefix of a table's automatic indexes.
 const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";
@@ -490,11 +489,12 @@ impl Dialect for PostgresDialect {
 
     fn relation_dependents(
         &self,
+        connection: &Connection,
         schema: &Schema,
         namespace: NamespaceId,
         name: &str,
     ) -> Vec<Dependent> {
-        relation_dependents(schema, namespace, name)
+        relation_dependents(connection, schema, namespace, name)
     }
 
     fn supports_namespaces(&self) -> bool {
@@ -1147,8 +1147,9 @@ pub(crate) fn regclass_text(conn: &Connection, oid: i64) -> String {
     if relation.relnamespace.is_root() {
         return quote_identifier(&relation.relname);
     }
-    let engine_name = relation.engine_name.as_deref().unwrap_or(&relation.relname);
-    relation_name(conn, &schema, relation.relnamespace, engine_name)
+    // The primary key index of a rowid table has no engine name, so
+    // relation_name, which finds the class by its engine name, cannot name it.
+    class_name(conn, &schema, relation)
 }
 
 /// The oid that the text of a regclass names: digits are an oid, and anything
@@ -3536,11 +3537,7 @@ impl SnapshotRows for PgConstraintTable {
 
             // FK constraints from foreign_keys
             for fk in &btree.foreign_keys {
-                let child_cols = fk.child_columns.join("_");
-                let conname = fk
-                    .constraint_name
-                    .clone()
-                    .unwrap_or_else(|| format!("{table_name}_{child_cols}_fkey"));
+                let conname = foreign_key_name(btree, fk);
 
                 let conkey: String = fk
                     .child_columns
@@ -3559,21 +3556,22 @@ impl SnapshotRows for PgConstraintTable {
                     .copied()
                     .unwrap_or(0);
 
-                let confkey: String = fk
-                    .parent_columns
-                    .iter()
+                let parent = schema.get_btree_table(fk.parent_namespace, fk.parent_table.as_str());
+                let confkey: String = foreign_key_referenced_columns(fk, parent.as_deref())
+                    .into_iter()
                     .map(|name| {
-                        schema
-                            .get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
-                            .and_then(|parent_bt| {
-                                parent_bt
-                                    .get_column(name)
-                                    .map(|(pos, _)| (pos + 1).to_string())
-                            })
+                        parent
+                            .as_ref()
+                            .and_then(|parent| parent.get_column(name))
+                            .map(|(pos, _)| (pos + 1).to_string())
                             .unwrap_or_else(|| "0".to_string())
                     })
                     .collect::<Vec<_>>()
                     .join(" ");
+                let conindid = parent
+                    .as_deref()
+                    .and_then(|parent| foreign_key_index(&indexes, confrelid, fk, parent))
+                    .map_or(0, |index| index.oid);
 
                 let contype: &'static str = ConstraintKind::ForeignKey.into();
                 rows.push(vec![
@@ -3586,7 +3584,7 @@ impl SnapshotRows for PgConstraintTable {
                     Value::from_i64(1),                                // convalidated
                     Value::from_i64(table_oid),                        // conrelid
                     Value::from_i64(0),                                // contypid
-                    Value::from_i64(0),                                // conindid
+                    Value::from_i64(conindid),                         // conindid
                     Value::from_i64(0),                                // conparentid
                     Value::from_i64(confrelid),                        // confrelid
                     Value::build_text(ref_act_to_char(&fk.on_update)), // confupdtype
@@ -4398,7 +4396,6 @@ struct ConstraintRow<'a> {
 struct IndexRow {
     oid: i64,
     table_oid: i64,
-    is_unique: bool,
     column_numbers: Option<String>,
 }
 
@@ -4496,26 +4493,20 @@ impl SnapshotRows for PgDependTable {
                 ));
             }
             if constraint.referenced_table_oid != PG_INVALID_OID {
-                let referenced_columns =
-                    catalog_column_numbers(constraint.referenced_column_numbers);
                 // Foreign keys have normal dependencies on their referenced columns.
-                for &column_number in &referenced_columns {
+                for column_number in catalog_column_numbers(constraint.referenced_column_numbers) {
                     rows.push(dependency_row(
                         ObjectAddress::whole::<PgConstraintTable>(constraint.oid),
                         ObjectAddress::column(constraint.referenced_table_oid, column_number),
                         DependencyKind::Normal,
                     ));
                 }
-                // Also report a normal dependency on a matching unique index for the referenced key.
-                if let Some(index) = indexes.clone().find(|index| {
-                    index.table_oid == constraint.referenced_table_oid
-                        && index.is_unique
-                        && catalog_column_numbers(index.column_numbers.as_deref())
-                            == referenced_columns
-                }) {
+                // A foreign key has a normal dependency on the index of its
+                // referenced key, which pg_constraint gives in conindid.
+                if constraint.index_oid != PG_INVALID_OID {
                     rows.push(dependency_row(
                         ObjectAddress::whole::<PgConstraintTable>(constraint.oid),
-                        ObjectAddress::whole::<PgClassTable>(index.oid),
+                        ObjectAddress::whole::<PgClassTable>(constraint.index_oid),
                         DependencyKind::Normal,
                     ));
                 }
@@ -4613,10 +4604,17 @@ fn view_rule_dependencies(schema: &Schema) -> Vec<Dependency> {
     dependencies
 }
 
-/// The views that depend on the table or view `name` of `namespace` in
-/// pg_depend, directly or through other views, each before the relations it
-/// reads.
+/// The objects that depend on the table, view or index `name` of
+/// `namespace` in pg_depend, directly or through other objects, each before
+/// the objects it depends on: the views that read it, and the foreign keys
+/// that depend on it (see [foreign_keys_that_depend_on]).
+///
+/// PostgreSQL finds the dependents of an object in descending oid order
+/// (findDependentObjects), and reports them in the reverse order, which is
+/// mostly the order in which they were made. Here the oid of a foreign key
+/// is the oid of its table, because tursopg keeps no oid for a constraint.
 pub(crate) fn relation_dependents(
+    conn: &Connection,
     schema: &Schema,
     namespace: NamespaceId,
     name: &str,
@@ -4624,6 +4622,7 @@ pub(crate) fn relation_dependents(
     fn visit(
         relation_oid: i64,
         dependencies: &[Dependency],
+        foreign_keys: &[(i64, usize, DependentObject)],
         classes: &crate::classes::ClassCatalog,
         seen: &mut HashSet<i64>,
         dependents: &mut Vec<Dependent>,
@@ -4636,30 +4635,49 @@ pub(crate) fn relation_dependents(
                 && dependency.referenced == ObjectAddress::whole::<PgClassTable>(relation_oid)
                 && dependency.dependent.catalog_oid == PG_REWRITE_OID
         });
-        let mut view_oids: Vec<i64> = rules_that_read
+        let view_oids = rules_that_read
             .filter_map(|read| {
                 dependencies.iter().find(|dependency| {
                     dependency.kind == DependencyKind::Internal
                         && dependency.dependent == read.dependent
                 })
             })
-            .map(|rule_of_view| rule_of_view.referenced.object_oid)
+            .map(|rule_of_view| rule_of_view.referenced.object_oid);
+        // The foreign keys of one table are ordered as the table declares
+        // them, which is the order in which they were made.
+        let mut objects: Vec<(i64, usize, Option<&DependentObject>)> = view_oids
+            .map(|view_oid| (view_oid, 0, None))
+            .chain(
+                foreign_keys
+                    .iter()
+                    .map(|(table_oid, decl_order, foreign_key)| {
+                        (*table_oid, *decl_order, Some(foreign_key))
+                    }),
+            )
             .collect();
-        view_oids.sort_unstable();
-        for view_oid in view_oids {
-            let Some(view) = classes.get_by_oid(view_oid) else {
-                continue;
-            };
-            if !seen.insert(view_oid) {
+        objects.sort_by_key(|(oid, decl_order, _)| std::cmp::Reverse((*oid, *decl_order)));
+        for (oid, _, foreign_key) in objects {
+            let depends_on = (relation.relnamespace, relation.relname.clone());
+            if let Some(foreign_key) = foreign_key {
+                dependents.push(Dependent {
+                    object: foreign_key.clone(),
+                    depends_on,
+                });
                 continue;
             }
-            visit(view_oid, dependencies, classes, seen, dependents);
+            let Some(view) = classes.get_by_oid(oid) else {
+                continue;
+            };
+            if !seen.insert(oid) {
+                continue;
+            }
+            visit(oid, dependencies, &[], classes, seen, dependents);
             dependents.push(Dependent {
                 object: DependentObject::View {
                     namespace: view.relnamespace,
                     name: view.relname.clone(),
                 },
-                depends_on: (relation.relnamespace, relation.relname.clone()),
+                depends_on,
             });
         }
     }
@@ -4676,11 +4694,71 @@ pub(crate) fn relation_dependents(
     visit(
         relation.oid,
         &view_rule_dependencies(schema),
+        &foreign_keys_that_depend_on(conn, schema, classes, relation),
         classes,
         &mut seen,
         &mut dependents,
     );
     dependents
+}
+
+/// The foreign keys that depend on `relation` in pg_depend, each with the
+/// oid of its table and its `decl_order` in the table. For a table, they are the foreign keys of other tables
+/// that reference it. A foreign key of the table itself is part of the
+/// table and is dropped with it. For an index, they are the foreign keys
+/// whose referenced key uses the index (conindid), also those of its own
+/// table.
+fn foreign_keys_that_depend_on(
+    conn: &Connection,
+    schema: &Schema,
+    classes: &crate::classes::ClassCatalog,
+    relation: &crate::classes::RelationClass,
+) -> Vec<(i64, usize, DependentObject)> {
+    let (parent_oid, index) = match relation.relkind {
+        RelationKind::Table => (relation.oid, None),
+        RelationKind::Index => {
+            let indexes = catalog_indexes(conn, schema);
+            (relation.relindrelid, Some((relation.oid, indexes)))
+        }
+        _ => return Vec::new(),
+    };
+    let Some(parent) = classes.get_by_oid(parent_oid).and_then(|parent| {
+        schema.get_btree_table(parent.relnamespace, parent.engine_name.as_deref()?)
+    }) else {
+        return Vec::new();
+    };
+    let mut foreign_keys = Vec::new();
+    for (namespace, _, table, table_oid) in user_tables_with_oids(schema) {
+        let Table::BTree(btree) = table.as_ref() else {
+            continue;
+        };
+        if index.is_none() && table_oid == parent_oid {
+            continue;
+        }
+        for fk in &btree.foreign_keys {
+            if stored_relation_oid(schema, fk.parent_namespace, &fk.parent_table.key())
+                != Some(parent_oid)
+            {
+                continue;
+            }
+            if let Some((index_oid, indexes)) = &index {
+                let fk_index = foreign_key_index(indexes, parent_oid, fk, &parent);
+                if fk_index.is_none_or(|fk_index| fk_index.oid != *index_oid) {
+                    continue;
+                }
+            }
+            foreign_keys.push((
+                table_oid,
+                fk.decl_order,
+                DependentObject::ForeignKey {
+                    namespace,
+                    table: btree.name.as_str().to_string(),
+                    name: foreign_key_name(btree, fk),
+                },
+            ));
+        }
+    }
+    foreign_keys
 }
 
 /// Fixed PostgreSQL OID of pg_rewrite, which has the rewrite rules of views.
@@ -4886,7 +4964,6 @@ impl IndexRow {
     // Zero-based positions in PgIndexTable's SQL column order.
     const OID_COLUMN: usize = 0;
     const TABLE_OID_COLUMN: usize = 1;
-    const IS_UNIQUE_COLUMN: usize = 4;
     const COLUMN_NUMBERS_COLUMN: usize = 15;
 
     fn from_row(row: &[Value]) -> Self {
@@ -4897,10 +4974,6 @@ impl IndexRow {
             table_oid: row[Self::TABLE_OID_COLUMN]
                 .as_int()
                 .expect("catalog OIDs are integers"),
-            is_unique: row[Self::IS_UNIQUE_COLUMN]
-                .as_int()
-                .expect("catalog index uniqueness is an integer")
-                == CATALOG_BOOLEAN_TRUE,
             column_numbers: catalog_vector_text(&row[Self::COLUMN_NUMBERS_COLUMN]),
         }
     }
@@ -5595,22 +5668,10 @@ pub(crate) fn pg_get_constraintdef(conn: &Connection, target_oid: i64) -> Option
                     Some(btree),
                     fk.child_columns.iter().map(String::as_str),
                 );
-                let parent_cols = if fk.parent_columns.is_empty() {
-                    parent.as_ref().map_or_else(String::new, |parent| {
-                        constraint_column_list(
-                            Some(parent),
-                            parent
-                                .primary_key_columns
-                                .iter()
-                                .map(|(name, _)| name.as_str()),
-                        )
-                    })
-                } else {
-                    constraint_column_list(
-                        parent.as_deref(),
-                        fk.parent_columns.iter().map(String::as_str),
-                    )
-                };
+                let parent_cols = constraint_column_list(
+                    parent.as_deref(),
+                    foreign_key_referenced_columns(fk, parent.as_deref()),
+                );
                 let parent_name =
                     relation_name(conn, &schema, fk.parent_namespace, &fk.parent_table.key());
                 let mut def =
@@ -5643,6 +5704,79 @@ pub(crate) fn pg_get_constraintdef(conn: &Connection, target_oid: i64) -> Option
     None
 }
 
+/// The columns of the parent table that the foreign key `fk` references. A
+/// foreign key that names no columns references the primary key of the
+/// parent, as PostgreSQL decides when it creates the foreign key
+/// (transformFkeyGetPrimaryKey).
+fn foreign_key_referenced_columns<'a>(
+    fk: &'a ForeignKey,
+    parent: Option<&'a BTreeTable>,
+) -> Vec<&'a str> {
+    if !fk.parent_columns.is_empty() {
+        return fk.parent_columns.iter().map(String::as_str).collect();
+    }
+    parent
+        .into_iter()
+        .flat_map(|parent| parent.primary_key_columns.iter())
+        .map(|(name, _)| name.as_str())
+        .collect()
+}
+
+/// The name of the foreign key `fk` of `table` in pg_constraint.
+fn foreign_key_name(table: &BTreeTable, fk: &ForeignKey) -> String {
+    fk.constraint_name.clone().unwrap_or_else(|| {
+        format!(
+            "{}_{}_fkey",
+            table.name.as_str(),
+            fk.child_columns.join("_")
+        )
+    })
+}
+
+/// The index of `parent` that the foreign key `fk` depends on, which
+/// pg_constraint gives in conindid. `parent_oid` is the oid of `parent`.
+///
+/// PostgreSQL chooses the index when it creates the foreign key. When the
+/// foreign key names no columns, it is the primary key index
+/// (transformFkeyGetPrimaryKey). Otherwise it is the first index in oid order
+/// that is unique, has no WHERE clause and no expressions, and has the
+/// referenced columns in any order (transformFkeyCheckAttrs). An index that
+/// is made later has a higher oid, so this function gives the index of the
+/// creation while that index exists.
+fn foreign_key_index<'a>(
+    indexes: &'a [CatalogIndex],
+    parent_oid: i64,
+    fk: &ForeignKey,
+    parent: &BTreeTable,
+) -> Option<&'a CatalogIndex> {
+    let mut parent_indexes = indexes.iter().filter(|index| index.table_oid == parent_oid);
+    if fk.parent_columns.is_empty() {
+        return parent_indexes.find(|index| index.primary);
+    }
+    let columns = fk
+        .parent_columns
+        .iter()
+        .map(|name| parent.get_column(name).map(|(pos, _)| pos))
+        .collect::<Option<BTreeSet<usize>>>()?;
+    parent_indexes
+        .filter(|index| {
+            index.unique
+                && index.where_clause.is_none()
+                && index.columns.len() == fk.parent_columns.len()
+                && index
+                    .columns
+                    .iter()
+                    .all(|column| column.expression.is_none())
+                && index
+                    .columns
+                    .iter()
+                    .map(|column| column.position)
+                    .collect::<BTreeSet<usize>>()
+                    == columns
+        })
+        .min_by_key(|index| index.oid)
+}
+
 /// The name of relation `name` of `namespace` as PostgreSQL writes it in
 /// definitions and messages: bare when the search path finds this relation
 /// by that name, and qualified with its schema otherwise, each part quoted
@@ -5655,23 +5789,35 @@ pub(crate) fn relation_name(
 ) -> String {
     let class = crate::classes::class_catalog(schema)
         .and_then(|catalog| catalog.get_by_name(namespace, name));
-    let declared_name = match class {
-        Some(class) => class.relname.clone(),
-        None => schema
-            .get_btree_table(namespace, name)
-            .map_or_else(|| name.to_string(), |table| table.name.as_str().to_string()),
-    };
-    // The name alone finds this relation when the exact lookup of the name
-    // does, as the cast to regclass does it.
-    if class
-        .is_some_and(|class| visible_relation_oid(conn, schema, &declared_name) == Some(class.oid))
-    {
-        return quote_identifier(&declared_name);
+    if let Some(class) = class {
+        return class_name(conn, schema, class);
     }
+    let declared_name = schema
+        .get_btree_table(namespace, name)
+        .map_or_else(|| name.to_string(), |table| table.name.as_str().to_string());
     format!(
         "{}.{}",
         quote_identifier(schema_name_of(schema, namespace)),
         quote_identifier(&declared_name)
+    )
+}
+
+/// The name of the relation of the pg_class row `class`, as
+/// [relation_name] writes it.
+pub(crate) fn class_name(
+    conn: &Connection,
+    schema: &Schema,
+    class: &crate::classes::RelationClass,
+) -> String {
+    // The name alone finds this relation when the exact lookup of the name
+    // does, as the cast to regclass does it.
+    if visible_relation_oid(conn, schema, &class.relname) == Some(class.oid) {
+        return quote_identifier(&class.relname);
+    }
+    format!(
+        "{}.{}",
+        quote_identifier(schema_name_of(schema, class.relnamespace)),
+        quote_identifier(&class.relname)
     )
 }
 

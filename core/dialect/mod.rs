@@ -423,20 +423,22 @@ pub trait Dialect: Send + Sync + 'static {
         name.to_string()
     }
 
-    /// The objects that depend on the table or view `name` of `namespace`,
-    /// directly or through other objects, which DROP without CASCADE refuses
-    /// to leave without it. Each object comes before the objects that it
-    /// depends on, so they can be dropped in this order.
+    /// The objects that depend on the table, view or index `name` of
+    /// `namespace`, directly or through other objects, which DROP without
+    /// CASCADE refuses to leave without it. Each object comes before the
+    /// objects that it depends on, so they can be dropped in this order.
     ///
     /// SQLite records no dependencies: it drops the relation, and a view
-    /// that reads it fails when it is read.
+    /// that reads it fails when it is read. A foreign key whose parent table
+    /// or index is gone fails with "foreign key mismatch".
     fn relation_dependents(
         &self,
+        connection: &Connection,
         schema: &Schema,
         namespace: NamespaceId,
         name: &str,
     ) -> Vec<Dependent> {
-        let _ = (schema, namespace, name);
+        let _ = (connection, schema, namespace, name);
         Vec::new()
     }
 

@@ -1480,6 +1480,23 @@ pub fn translate_drop_index(
             ));
         }
     }
+    let dependents = crate::translate::view::dependents_blocking_drop(
+        resolver, connection, namespace, &idx_name,
+    );
+    if !dependents.is_empty() {
+        let index_name = resolver.with_schema(database_id, |schema| {
+            connection.dialect().relation_name_in_messages(
+                connection,
+                schema,
+                namespace.id,
+                &idx_name,
+            )
+        });
+        return Err(crate::LimboError::dependent_objects(
+            format!("index {index_name}"),
+            dependents,
+        ));
+    }
 
     let cmd_context = CmdContext::new(connection, resolver, database_id);
     resolver.catalog.dialect.catalog().emit(
