@@ -5,12 +5,13 @@ use crate::pg_type::{
 };
 use crate::roles::{connection_roles, schema_roles, Role, RoleCatalog};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::collections::BTreeSet;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::marker::PhantomData;
 use std::sync::Arc;
 use turso_core::ast::{self, NullsOrder, RefAct, SortOrder};
 use turso_core::schema::type_key::TypeKey;
-use turso_core::schema::{ForeignKeyTargetProblem, RelationKind, TypeDef};
+use turso_core::schema::{ForeignKey, ForeignKeyTargetProblem, RelationKind, TypeDef};
 use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
@@ -3560,21 +3561,22 @@ impl SnapshotRows for PgConstraintTable {
                     .copied()
                     .unwrap_or(0);
 
-                let confkey: String = fk
-                    .parent_columns
-                    .iter()
+                let parent = schema.get_btree_table(fk.parent_namespace, fk.parent_table.as_str());
+                let confkey: String = foreign_key_referenced_columns(fk, parent.as_deref())
+                    .into_iter()
                     .map(|name| {
-                        schema
-                            .get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
-                            .and_then(|parent_bt| {
-                                parent_bt
-                                    .get_column(name)
-                                    .map(|(pos, _)| (pos + 1).to_string())
-                            })
+                        parent
+                            .as_ref()
+                            .and_then(|parent| parent.get_column(name))
+                            .map(|(pos, _)| (pos + 1).to_string())
                             .unwrap_or_else(|| "0".to_string())
                     })
                     .collect::<Vec<_>>()
                     .join(" ");
+                let conindid = parent
+                    .as_deref()
+                    .and_then(|parent| foreign_key_index(&indexes, confrelid, fk, parent))
+                    .map_or(0, |index| index.oid);
 
                 let contype: &'static str = ConstraintKind::ForeignKey.into();
                 rows.push(vec![
@@ -3587,7 +3589,7 @@ impl SnapshotRows for PgConstraintTable {
                     Value::from_i64(1),                                // convalidated
                     Value::from_i64(table_oid),                        // conrelid
                     Value::from_i64(0),                                // contypid
-                    Value::from_i64(0),                                // conindid
+                    Value::from_i64(conindid),                         // conindid
                     Value::from_i64(0),                                // conparentid
                     Value::from_i64(confrelid),                        // confrelid
                     Value::build_text(ref_act_to_char(&fk.on_update)), // confupdtype
@@ -5596,22 +5598,10 @@ pub(crate) fn pg_get_constraintdef(conn: &Connection, target_oid: i64) -> Option
                     Some(btree),
                     fk.child_columns.iter().map(String::as_str),
                 );
-                let parent_cols = if fk.parent_columns.is_empty() {
-                    parent.as_ref().map_or_else(String::new, |parent| {
-                        constraint_column_list(
-                            Some(parent),
-                            parent
-                                .primary_key_columns
-                                .iter()
-                                .map(|(name, _)| name.as_str()),
-                        )
-                    })
-                } else {
-                    constraint_column_list(
-                        parent.as_deref(),
-                        fk.parent_columns.iter().map(String::as_str),
-                    )
-                };
+                let parent_cols = constraint_column_list(
+                    parent.as_deref(),
+                    foreign_key_referenced_columns(fk, parent.as_deref()),
+                );
                 let parent_name =
                     relation_name(conn, &schema, fk.parent_namespace, &fk.parent_table.key());
                 let mut def =
@@ -5642,6 +5632,68 @@ pub(crate) fn pg_get_constraintdef(conn: &Connection, target_oid: i64) -> Option
     }
 
     None
+}
+
+/// The columns of the parent table that the foreign key `fk` references. A
+/// foreign key that names no columns references the primary key of the
+/// parent, as PostgreSQL decides when it creates the foreign key
+/// (transformFkeyGetPrimaryKey).
+fn foreign_key_referenced_columns<'a>(
+    fk: &'a ForeignKey,
+    parent: Option<&'a BTreeTable>,
+) -> Vec<&'a str> {
+    if !fk.parent_columns.is_empty() {
+        return fk.parent_columns.iter().map(String::as_str).collect();
+    }
+    parent
+        .into_iter()
+        .flat_map(|parent| parent.primary_key_columns.iter())
+        .map(|(name, _)| name.as_str())
+        .collect()
+}
+
+/// The index of `parent` that the foreign key `fk` depends on, which
+/// pg_constraint gives in conindid. `parent_oid` is the oid of `parent`.
+///
+/// PostgreSQL chooses the index when it creates the foreign key. When the
+/// foreign key names no columns, it is the primary key index
+/// (transformFkeyGetPrimaryKey). Otherwise it is the first index in oid order
+/// that is unique, has no WHERE clause and no expressions, and has the
+/// referenced columns in any order (transformFkeyCheckAttrs). An index that
+/// is made later has a higher oid, so this function gives the index of the
+/// creation while that index exists.
+fn foreign_key_index<'a>(
+    indexes: &'a [CatalogIndex],
+    parent_oid: i64,
+    fk: &ForeignKey,
+    parent: &BTreeTable,
+) -> Option<&'a CatalogIndex> {
+    let mut parent_indexes = indexes.iter().filter(|index| index.table_oid == parent_oid);
+    if fk.parent_columns.is_empty() {
+        return parent_indexes.find(|index| index.primary);
+    }
+    let columns = fk
+        .parent_columns
+        .iter()
+        .map(|name| parent.get_column(name).map(|(pos, _)| pos))
+        .collect::<Option<BTreeSet<usize>>>()?;
+    parent_indexes
+        .filter(|index| {
+            index.unique
+                && index.where_clause.is_none()
+                && index.columns.len() == fk.parent_columns.len()
+                && index
+                    .columns
+                    .iter()
+                    .all(|column| column.expression.is_none())
+                && index
+                    .columns
+                    .iter()
+                    .map(|column| column.position)
+                    .collect::<BTreeSet<usize>>()
+                    == columns
+        })
+        .min_by_key(|index| index.oid)
 }
 
 /// The name of relation `name` of `namespace` as PostgreSQL writes it in
