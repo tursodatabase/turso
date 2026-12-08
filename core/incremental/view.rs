@@ -7,7 +7,7 @@ use crate::schema::ident::Ident;
 use crate::schema::view::{extract_view_columns, ViewColumnSchema};
 use crate::schema::{BTreeTable, Schema};
 use crate::sync::atomic::{AtomicUsize, Ordering};
-use crate::sync::{Arc, Mutex};
+use crate::sync::{Arc, Mutex, OnceLock};
 use crate::types::{IOCompletions, IOResult, ImmutableRecord, Value};
 use crate::{turso_assert, LimboError, Result, TempStore};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -489,11 +489,24 @@ impl ViewChangeSubscription {
 }
 
 /// Connection-scoped transaction change stream and its consumer subscriptions.
-#[derive(Debug, Clone)]
 pub struct TransactionChanges {
-    change_log: Arc<SharedChangeLog>,
+    /// The IO that a spill of the log writes its temporary file with.
+    io: Arc<dyn IO>,
+    /// The log, which the first change or subscription makes. Each connection
+    /// has these changes, and most connections never write a table that a
+    /// materialized view reads, so most never make the log. No log is an
+    /// empty log.
+    change_log: OnceLock<Arc<SharedChangeLog>>,
 }
 crate::assert::assert_send_sync!(TransactionChanges);
+
+impl std::fmt::Debug for TransactionChanges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransactionChanges")
+            .field("change_log", &self.change_log)
+            .finish()
+    }
+}
 
 impl TransactionChanges {
     /// Create a transaction-wide change stream.
@@ -503,7 +516,8 @@ impl TransactionChanges {
 
     pub(crate) fn with_io(io: Arc<dyn IO>) -> Self {
         Self {
-            change_log: Arc::new(SharedChangeLog::new(io)),
+            io,
+            change_log: OnceLock::new(),
         }
     }
 
@@ -511,13 +525,14 @@ impl TransactionChanges {
     pub fn view_subscription(&self, view_name: &str) -> Arc<ViewChangeSubscription> {
         Arc::new(ViewChangeSubscription::new(
             view_name.to_string(),
-            self.change_log.clone(),
+            self.log().clone(),
         ))
     }
 
     /// Get a handle only when the view has subscribed to at least one table.
     pub fn get(&self, view_name: &str) -> Option<Arc<ViewChangeSubscription>> {
         self.change_log
+            .get()?
             .subscriptions
             .lock()
             .contains_key(view_name)
@@ -526,22 +541,27 @@ impl TransactionChanges {
 
     /// Clear the transaction-wide stream and all subscriptions.
     pub fn clear(&self) {
-        let mut changes = self.change_log.changes.lock();
+        let Some(change_log) = self.change_log.get() else {
+            return;
+        };
+        let mut changes = change_log.changes.lock();
         changes.tail = Arc::new(Vec::new());
         changes.in_memory_bytes = 0;
         changes.spilled.clear();
-        self.change_log.event_count.store(0, Ordering::Release);
+        change_log.event_count.store(0, Ordering::Release);
         drop(changes);
-        self.change_log.subscriptions.lock().clear();
-        self.change_log.pending_spill.lock().take();
-        self.change_log.temp_file.lock().take();
-        *self.change_log.next_spill_offset.lock() = 0;
-        *self.change_log.revision.lock() = 0;
+        change_log.subscriptions.lock().clear();
+        change_log.pending_spill.lock().take();
+        change_log.temp_file.lock().take();
+        *change_log.next_spill_offset.lock() = 0;
+        *change_log.revision.lock() = 0;
     }
 
     /// Check if the shared transaction log has no captured changes.
     pub fn is_empty(&self) -> bool {
-        self.change_log.is_empty()
+        self.change_log
+            .get()
+            .is_none_or(|change_log| change_log.is_empty())
     }
 
     /// Monotonic revision of the transaction-wide logical change log.
@@ -551,13 +571,17 @@ impl TransactionChanges {
     /// delta until its upstream view is maintained, but a read must still
     /// drive the dependency-ordered maintenance batch inside the transaction.
     pub fn change_revision(&self) -> u64 {
-        *self.change_log.revision.lock()
+        self.change_log
+            .get()
+            .map_or(0, |change_log| *change_log.revision.lock())
     }
 
     /// Get all views subscribed to the transaction stream.
     pub fn get_view_names(&self) -> Result<crate::alloc::Vec<String>> {
-        Ok(self
-            .change_log
+        let Some(change_log) = self.change_log.get() else {
+            return Ok(crate::alloc::vec![]);
+        };
+        Ok(change_log
             .subscriptions
             .lock()
             .keys()
@@ -577,9 +601,9 @@ impl TransactionChanges {
         temp_store: TempStore,
     ) -> Result<bool> {
         let table_id = TableChangeId::RootPage(table.root_page);
-        self.change_log.subscribe_views(view_names, &table_id);
-        self.change_log
-            .record_insert(table_id, key, values, temp_store)
+        let change_log = self.log();
+        change_log.subscribe_views(view_names, &table_id);
+        change_log.record_insert(table_id, key, values, temp_store)
     }
 
     /// Record a deletion once and subscribe every dependent view. See
@@ -593,9 +617,9 @@ impl TransactionChanges {
         temp_store: TempStore,
     ) -> Result<bool> {
         let table_id = TableChangeId::RootPage(table.root_page);
-        self.change_log.subscribe_views(view_names, &table_id);
-        self.change_log
-            .record_delete(table_id, key, values, temp_store)
+        let change_log = self.log();
+        change_log.subscribe_views(view_names, &table_id);
+        change_log.record_delete(table_id, key, values, temp_store)
     }
 
     /// Record an arbitrary signed contribution once and subscribe every
@@ -615,15 +639,24 @@ impl TransactionChanges {
             return Ok(false);
         }
         let table_id = TableChangeId::RootPage(table.root_page);
-        self.change_log.subscribe_views(view_names, &table_id);
-        self.change_log
-            .record_change(table_id, key, values, weight, temp_store)
+        let change_log = self.log();
+        change_log.subscribe_views(view_names, &table_id);
+        change_log.record_change(table_id, key, values, weight, temp_store)
     }
 
     /// Wait for a spill that `insert`/`delete`/`change` started. The caller
     /// must not record another change until this returns `Done`.
     pub fn finish_spill(&self) -> Result<IOResult<()>> {
-        self.change_log.finish_pending_spill()
+        match self.change_log.get() {
+            Some(change_log) => change_log.finish_pending_spill(),
+            None => Ok(IOResult::Done(())),
+        }
+    }
+
+    /// The log, made at the first call.
+    fn log(&self) -> &Arc<SharedChangeLog> {
+        self.change_log
+            .get_or_init(|| Arc::new(SharedChangeLog::new(self.io.clone())))
     }
 }
 
@@ -783,7 +816,7 @@ mod tests {
         );
         assert!(matches!(result, Ok(false)));
 
-        let changes = states.change_log.changes.lock();
+        let changes = states.log().changes.lock();
         assert_eq!(changes.tail.len(), 1, "the base row is captured only once");
         drop(changes);
         let first = states.get("first").unwrap().table_delta(&table);
@@ -858,7 +891,7 @@ mod tests {
             Ok(false)
         ));
 
-        let changes = states.change_log.changes.lock();
+        let changes = states.log().changes.lock();
         assert_eq!(changes.tail.len(), 3);
         assert_eq!(
             changes.tail[0].table_id,
@@ -964,7 +997,7 @@ mod tests {
             }
         }
 
-        let changes = states.change_log.changes.lock();
+        let changes = states.log().changes.lock();
         assert_eq!(
             changes.spilled.len(),
             2,
@@ -1016,7 +1049,7 @@ mod tests {
         // ever collected.
         states.clear();
 
-        let changes = states.change_log.changes.lock();
+        let changes = states.log().changes.lock();
         assert!(
             changes.spilled.is_empty(),
             "an uncollected spill must not become a recorded segment"
