@@ -1497,6 +1497,11 @@ impl BTreeCursor {
     #[cfg_attr(debug_assertions, instrument(skip(self), level = Level::DEBUG, name = "prev"))]
     pub fn get_prev_record(&mut self) -> IOResultOr<()> {
         let mut inner = || {
+            if self.stack.current_page == -1 {
+                // A peer write released the stack of a cursor that was not on
+                // a row (see try_save_position_for_external_balance).
+                return Ok::<_, Box<crate::LimboError>>(IOResult::Done(false));
+            }
             loop {
                 // Resume hook: if a previous backwards-iteration call yielded
                 // for spill IO mid-descent, the loop-top mutations
@@ -7984,11 +7989,36 @@ impl CursorTrait for BTreeCursor {
         // Idempotent, so safe across IO re-entry into this function.
         self.move_to_right_state.1 = None;
         self.invalidate_count_cache();
-        if self.valid_state != CursorValidState::Valid || !(self.has_record() || self.skip_advance)
-        {
-            // Nothing to save: cursor has no live position. No invalidation
-            // needed either — the stack is already in a state where the next
-            // entry point will re-navigate from the root.
+        if self.valid_state != CursorValidState::Valid {
+            // The position is already saved, or the cursor has none.
+            return Ok(IOResult::Done(SavePositionResult::Saved));
+        }
+        if !(self.has_record() || self.skip_advance) {
+            // The cursor is not on a row, for example past the last row. Its
+            // page stack goes stale when the peer writes, and a later next()
+            // on that stack can skip a new row or return one. Release the
+            // stack, so that next() and prev() find no row, as in SQLite:
+            // saveCursorsOnList (btree.c) releases the pages of a cursor that
+            // is not CURSOR_VALID or CURSOR_SKIPNEXT, and btreeNext returns
+            // SQLITE_DONE for it. A cursor that yielded in an operation (for
+            // example a rewind that read the root page) keeps its stack: the
+            // operation continues on it. A cursor with an empty stack has
+            // nothing to release.
+            let idle = matches!(self.state, CursorState::None)
+                && matches!(self.seek_state, CursorSeekState::Start)
+                && matches!(self.rewind_state, RewindState::Start)
+                && matches!(self.advance_state, AdvanceState::Start)
+                && matches!(self.seek_to_last_state, SeekToLastState::Start)
+                && matches!(self.move_to_right_state.0, MoveToRightState::Start)
+                && matches!(self.seek_end_state, SeekEndState::Start)
+                && matches!(self.move_to_state, MoveToState::Start)
+                && matches!(self.count_state, CountState::Start)
+                && matches!(self.is_empty_table_state, EmptyTableState::Start)
+                && self.read_overflow_state.is_none()
+                && self.iteration_pending_descent.is_none();
+            if self.stack.current_page >= 0 && idle {
+                return Ok(IOResult::Done(SavePositionResult::MustInvalidate));
+            }
             return Ok(IOResult::Done(SavePositionResult::Saved));
         }
         // A peer mid-Insert/Delete may not yet have reached its own
@@ -8004,9 +8034,6 @@ impl CursorTrait for BTreeCursor {
             return Ok(IOResult::Done(SavePositionResult::MustInvalidate));
         }
         let cell_idx = self.stack.current_cell_index();
-        if cell_idx < 0 {
-            return Ok(IOResult::Done(SavePositionResult::MustInvalidate));
-        }
         let (is_table, is_leaf, cell_count) = {
             let page = self.stack.top_ref();
             let contents = page.get_contents();
@@ -8023,7 +8050,15 @@ impl CursorTrait for BTreeCursor {
         //   gap after the leaf's last cell K: SeekTo(K, GT)
         // restore_context sees the non-exact op and puts the cursor back in
         // the gap. Without skip_advance, save the exact row as before.
-        let (key_cell, seek_op) = if !self.skip_advance {
+        // A delete steps the cursor back from the deleted cell, so after the
+        // delete of the first cell of a leaf the cursor is at -1, and next()
+        // goes to cell 0: that is the gap before cell 0.
+        let (key_cell, seek_op) = if cell_idx < 0 {
+            if !is_leaf || cell_count == 0 {
+                return Ok(IOResult::Done(SavePositionResult::MustInvalidate));
+            }
+            (0, SeekOp::GE { eq_only: false })
+        } else if !self.skip_advance {
             if (cell_idx as usize) >= cell_count {
                 return Ok(IOResult::Done(SavePositionResult::MustInvalidate));
             }
@@ -8050,9 +8085,10 @@ impl CursorTrait for BTreeCursor {
             return Ok(IOResult::Done(SavePositionResult::Saved));
         }
         // record() only reads the cell when has_record is set. A cursor in a
-        // gap has no record, so point it at key_cell to copy the key, then
-        // move it back (also when the read yields IO).
-        let in_gap = !self.has_record();
+        // gap has no record or is not on key_cell, so point it at key_cell to
+        // copy the key, then move it back (also when the read yields IO).
+        let had_record = self.has_record();
+        let in_gap = !had_record || cell_idx != key_cell as i32;
         if in_gap {
             self.stack.set_cell_index(key_cell as i32);
             self.set_has_record(true);
@@ -8061,7 +8097,7 @@ impl CursorTrait for BTreeCursor {
         let cloned = self.copy_current_index_record();
         if in_gap {
             self.stack.set_cell_index(cell_idx);
-            self.set_has_record(false);
+            self.set_has_record(had_record);
             self.invalidate_record();
         }
         let cloned = return_if_io!(cloned);
@@ -15907,6 +15943,161 @@ mod tests {
                 Some(5),
                 "peer must observe its saved rowid after a left-of-it peer insert"
             );
+        }
+
+        /// A cursor that ran past the last row stays there when a peer appends
+        /// rows: `next` finds no row. SQLite does the same: saveCursorsOnList
+        /// (btree.c) releases the pages of a cursor that is not on a row, and
+        /// btreeNext returns SQLITE_DONE for it.
+        #[test]
+        fn next_from_end_after_peer_append_finds_no_row() {
+            let mut bad = crate::alloc::vec![];
+            for &(n, big) in &[(3i64, false), (8, true), (60, false), (40, true)] {
+                for &k in &[1i64, 2, 3, 8, 30, 300] {
+                    let (pager, root_page) = empty_btree();
+                    let mut writer = make_registered_cursor(&pager, root_page, 1);
+                    let mut reader = make_registered_cursor(&pager, root_page, 1);
+                    let val = |r: i64| {
+                        if big {
+                            Value::Blob(crate::alloc::vec![0u8; 1000])
+                        } else {
+                            Value::from_i64(r)
+                        }
+                    };
+                    for r in 1..=n {
+                        insert_record(&mut writer, &pager, r, val(r)).unwrap();
+                    }
+                    run_until_done(|| reader.rewind(), pager.deref()).unwrap();
+                    while reader.has_record() {
+                        run_until_done(|| reader.next(), pager.deref()).unwrap();
+                    }
+                    for r in n + 1..=n + k {
+                        insert_record(&mut writer, &pager, r, val(r)).unwrap();
+                    }
+                    run_until_done(|| reader.next(), pager.deref()).unwrap();
+                    let land = if reader.has_record() {
+                        run_until_done(|| reader.rowid(), pager.deref()).unwrap()
+                    } else {
+                        None
+                    };
+                    if land.is_some() {
+                        bad.push((n, big, k, land));
+                    }
+                }
+            }
+            assert!(bad.is_empty(), "(n, big, k, land): {bad:?}");
+        }
+
+        /// A rewind that yielded after it read the root page has no row yet.
+        /// A peer insert at that time must not release its page stack: the
+        /// rewind continues on that stack and must find the rows.
+        #[test]
+        fn rewind_that_yielded_finds_rows_after_peer_insert() {
+            let (pager, root_page) = empty_btree();
+            let mut writer = make_registered_cursor(&pager, root_page, 1);
+            let mut reader = make_registered_cursor(&pager, root_page, 1);
+            for r in 1..=3 {
+                insert_record(&mut writer, &pager, r, Value::from_i64(r)).unwrap();
+            }
+            // The state of a rewind that yielded after the root page read.
+            run_until_done(|| reader.move_to_root_nonblock(), pager.deref()).unwrap();
+            reader.rewind_state = RewindState::NextRecord;
+            insert_record(&mut writer, &pager, 4, Value::from_i64(4)).unwrap();
+            run_until_done(|| reader.rewind(), pager.deref()).unwrap();
+            assert!(reader.has_record(), "rewind of a 4-row table found no row");
+        }
+
+        /// Cursor `a` is on row i and cursor `b` is on a later row m. Then `a`
+        /// deletes its row, or a peer writes rows (case `w`). After that,
+        /// `a.next()` must find a row in (i, m]: row m is still in the table.
+        /// A delete of the first cell of a leaf leaves `a` at cell index -1.
+        /// A peer append must keep that position (the gap before cell 0) and
+        /// must not drop it.
+        #[test]
+        fn next_with_peer_on_a_later_row_finds_a_row() {
+            let mut bad = crate::alloc::vec![];
+            for &(n, big) in &[(3i64, false), (8, true), (60, false), (40, true)] {
+                for &(i, m) in &[
+                    (1i64, 2i64),
+                    (1, n),
+                    (n / 2, n / 2 + 1),
+                    (1, n / 2 + 1),
+                    (n - 1, n),
+                ] {
+                    for w in 0..6 {
+                        let (pager, root_page) = empty_btree();
+                        let mut writer = make_registered_cursor(&pager, root_page, 1);
+                        let mut a = make_registered_cursor(&pager, root_page, 1);
+                        let mut b = make_registered_cursor(&pager, root_page, 1);
+                        let val = |r: i64| {
+                            if big {
+                                Value::Blob(crate::alloc::vec![r as u8; 1000])
+                            } else {
+                                Value::from_i64(r)
+                            }
+                        };
+                        for r in 1..=n {
+                            insert_record(&mut writer, &pager, 10 * r, val(r)).unwrap();
+                        }
+                        let to_row = |c: &mut BTreeCursor, k: i64| {
+                            run_until_done(|| c.rewind(), pager.deref()).unwrap();
+                            while run_until_done(|| c.rowid(), pager.deref()).unwrap()
+                                != Some(10 * k)
+                            {
+                                run_until_done(|| c.next(), pager.deref()).unwrap();
+                            }
+                        };
+                        to_row(&mut a, i);
+                        to_row(&mut b, m);
+                        let del = |c: &mut BTreeCursor, k: i64| {
+                            run_until_done(
+                                || {
+                                    c.seek(
+                                        SeekKey::TableRowId(10 * k),
+                                        SeekOp::GE { eq_only: true },
+                                    )
+                                },
+                                pager.deref(),
+                            )
+                            .unwrap();
+                            run_until_done(|| c.delete(), pager.deref()).unwrap();
+                        };
+                        match w {
+                            1 | 5 => run_until_done(|| a.delete(), pager.deref()).unwrap(),
+                            2 => {
+                                if i + 1 < m {
+                                    del(&mut writer, i + 1);
+                                } else if i > 1 {
+                                    del(&mut writer, 1);
+                                } else if m < n {
+                                    del(&mut writer, n);
+                                }
+                            }
+                            4 => {
+                                for j in 1..=9 {
+                                    insert_record(&mut writer, &pager, 10 * i + j, val(j)).unwrap();
+                                }
+                            }
+                            _ => {}
+                        }
+                        if w == 3 || w == 5 {
+                            for r in n + 1..=n + 300 {
+                                insert_record(&mut writer, &pager, 10 * r, val(r)).unwrap();
+                            }
+                        }
+                        run_until_done(|| a.next(), pager.deref()).unwrap();
+                        let land = if a.has_record() {
+                            run_until_done(|| a.rowid(), pager.deref()).unwrap()
+                        } else {
+                            None
+                        };
+                        if !matches!(land, Some(x) if x > 10 * i && x <= 10 * m) {
+                            bad.push((n, big, i, m, w, land));
+                        }
+                    }
+                }
+            }
+            assert!(bad.is_empty(), "(n, big, i, m, w, land): {bad:?}");
         }
     }
 
