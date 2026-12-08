@@ -271,6 +271,7 @@ pub(super) fn translate_pragma(
     };
 
     let schema_was_explicit = name.namespace.is_some();
+    let main_is_readonly = connection.is_readonly(crate::MAIN_DB_ID);
 
     let mode = match body {
         None => query_pragma(
@@ -325,7 +326,7 @@ pub(super) fn translate_pragma(
         }
         TransactionMode::Write => {
             program.begin_write_on_database(database_id, resolver)?;
-            program.begin_write_operation()?;
+            program.begin_schema_write_on_main(main_is_readonly)?;
         }
         TransactionMode::Concurrent => {
             program.begin_concurrent_operation();
