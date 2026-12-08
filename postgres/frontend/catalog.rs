@@ -5727,6 +5727,10 @@ fn foreign_key_index<'a>(
     fk: &ForeignKey,
     parent: &BTreeTable,
 ) -> Option<&'a CatalogIndex> {
+    // FIXME(pg-constraint): PostgreSQL stores conindid in the pg_constraint
+    // row when it creates the foreign key. Turso stores no pg_constraint rows,
+    // so this function chooses the index again on each read, with the rules
+    // of the creation. A conindid stored at creation would replace it.
     let mut parent_indexes = indexes.iter().filter(|index| index.table_oid == parent_oid);
     if fk.parent_columns.is_empty() {
         return parent_indexes.find(|index| index.primary);
