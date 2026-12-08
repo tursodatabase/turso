@@ -17408,15 +17408,15 @@ pub fn op_drop_column(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(
-        DropColumn {
-            db,
-            namespace,
-            table,
-            column_index
-        },
-        insn
-    );
+    load_insn!(DropColumn { data }, insn);
+    let crate::vdbe::insn::DropColumnData {
+        db,
+        namespace,
+        table,
+        column_index,
+        check_constraints,
+    } = &**data;
+    let new_check_constraints = check_constraints.try_to_vec()?;
 
     let conn = connection.clone();
 
@@ -17459,13 +17459,7 @@ pub fn op_drop_column(
             &conn.syms.read(),
             |btree, indexes| {
                 btree.columns_mut().remove(*column_index);
-                // Remove column-level CHECK constraints for the dropped column
-                btree.check_constraints.retain(|c| {
-                    c.column.as_ref().is_none_or(|col| {
-                        normalize_ident(connection.ident_rules(), col)
-                            != normalize_ident(connection.ident_rules(), &column_name)
-                    })
-                });
+                btree.check_constraints = new_check_constraints;
                 btree.drop_foreign_keys_of_column(&column_name);
 
                 // Shift left pos_in_table in all indexes to account for the dropped column.

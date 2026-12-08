@@ -1,4 +1,6 @@
-use crate::alloc::{TursoFromIterator, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
+use crate::alloc::{
+    TursoFromIterator, TursoIteratorExt, TursoSliceExt, TursoTryWithCapacityExt, TursoVecExt,
+};
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, CatalogCmd, CmdContext,
@@ -49,7 +51,10 @@ use crate::{
     vdbe::{
         affinity::Affinity,
         builder::{CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder},
-        insn::{to_u32, AddColumnData, AddConstraintData, Cookie, Insn, RegisterOrLiteral},
+        insn::{
+            to_u32, AddColumnData, AddConstraintData, Cookie, DropColumnData, Insn,
+            RegisterOrLiteral,
+        },
     },
     vtab::VirtualTable,
     LimboError, Numeric, Result, Value, ValueRef,
@@ -965,10 +970,13 @@ pub fn translate_alter_table(
             });
 
             program.emit_insn(Insn::DropColumn {
-                db: database_id,
-                namespace: namespace.id,
-                table: btree.name.key(),
-                column_index: dropped_index,
+                data: Box::new(DropColumnData {
+                    db: database_id,
+                    namespace: namespace.id,
+                    table: btree.name.key(),
+                    column_index: dropped_index,
+                    check_constraints: btree.check_constraints.try_to_vec()?,
+                }),
             });
         }
         ast::AlterTableBody::AddColumn(col_def) => {

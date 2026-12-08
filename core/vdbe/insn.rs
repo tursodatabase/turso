@@ -318,6 +318,18 @@ pub struct AddColumnData {
     pub foreign_keys: Vec<Arc<ForeignKey>>,
 }
 
+/// Data for DropColumn instruction (boxed to keep Insn small).
+#[derive(Debug, Clone)]
+pub struct DropColumnData {
+    pub db: usize,
+    pub namespace: NamespaceId,
+    pub table: String,
+    pub column_index: usize,
+    /// The CHECK constraints of the table after the drop, as translation
+    /// decided them.
+    pub check_constraints: crate::alloc::Vec<CheckConstraint>,
+}
+
 /// Data for AddConstraint instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
 pub struct AddConstraintData {
@@ -2237,10 +2249,7 @@ pub enum Insn {
         data: Box<RenameTableData>,
     },
     DropColumn {
-        db: usize,
-        namespace: NamespaceId,
-        table: String,
-        column_index: usize,
+        data: Box<DropColumnData>,
     },
     AddColumn {
         data: Box<AddColumnData>,

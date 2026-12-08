@@ -2594,19 +2594,14 @@ pub fn insn_to_row(
                 0,
                 format!("rename_table({}, {})", data.from, data.to),
             ),
-            Insn::DropColumn {
-                db: _,
-                namespace: _,
-                table,
-                column_index,
-            } => (
+            Insn::DropColumn { data } => (
                 "DropColumn",
                 0,
                 0,
                 0,
                 Value::build_text(""),
                 0,
-                format!("drop_column({table}, {column_index})"),
+                format!("drop_column({}, {})", data.table, data.column_index),
             ),
             Insn::AddColumn { data } => (
                 "AddColumn",
