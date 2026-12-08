@@ -6075,9 +6075,8 @@ pub fn op_integer(
 
 pub enum OpProgramState {
     Start,
-    /// Step state tracks whether we're executing a trigger subprogram (vs FK action subprogram)
+    /// The subprogram executes.
     Step {
-        is_trigger: bool,
         statement: DynBox<Statement>,
         /// Saved last_insert_rowid to restore after trigger subprogram completes.
         /// Per SQLite docs, trigger-body INSERTs must not overwrite the top-level rowid.
@@ -6099,8 +6098,6 @@ fn finish_subprogram(
     connection: &Arc<Connection>,
     parent_state: &mut ProgramState,
     statement: &mut Statement,
-    is_trigger: bool,
-    subprogram_aborted: bool,
     saved_last_insert_rowid: Option<i64>,
     saved_changes_value: Option<i64>,
 ) {
@@ -6116,12 +6113,6 @@ fn finish_subprogram(
     let pending_changes = statement.n_total_change();
     if pending_changes != 0 {
         connection.add_total_changes(pending_changes);
-    }
-
-    // Only end trigger execution for normal completion. Error paths
-    // already called `executing_triggers.pop()` via abort() in the subprogram.
-    if is_trigger && !subprogram_aborted {
-        connection.executing_triggers.pop();
     }
 
     // Restore last_insert_rowid after trigger execution, per SQLite semantics:
@@ -6206,6 +6197,22 @@ pub fn op_program(
     loop {
         match std::mem::take(state.active_op_state.program()) {
             OpProgramState::Start => {
+                // A trigger does not fire while its own program executes. SQLite
+                // does the same when recursive triggers are off (the P5 operand of
+                // OP_Program). The compiler skips a trigger that fires inside its
+                // own compilation. But a foreign key action program that calls
+                // itself can call the trigger again when it executes.
+                if let Some(trigger) = &subprogram.trigger {
+                    if state
+                        .trigger_frames
+                        .iter()
+                        .any(|frame| Arc::ptr_eq(frame, trigger))
+                    {
+                        state.pc += 1;
+                        state.active_op_state.clear();
+                        return Ok(InsnFunctionStepResult::Step);
+                    }
+                }
                 // The compiler stops at the same depth. But a foreign key action
                 // that cascades to its own table executes one program for each
                 // level of the cascade, with no compilation.
@@ -6218,27 +6225,31 @@ pub fn op_program(
                 // When we have triggers or fk-actions with multi-row inserts, we can re-use
                 // cached statements by storing them key'd by the state.pc if we are in a loop
                 let pc_key = state.pc as usize;
-                let mut statement =
-                    if let Some(mut cached) = state.subprogram_stmt_cache.remove(&pc_key) {
-                        cached.reset_for_subprogram_reuse();
-                        cached
-                    } else {
-                        new_subprogram_statement(&subprogram, connection, pager)?
-                    };
+                let mut statement = if let Some(mut cached) =
+                    state.subprogram_stmt_cache.remove(&pc_key)
+                {
+                    // The statement keeps its trigger frames. It runs again
+                    // from the same instruction of this program, so the
+                    // frames are the same.
+                    cached.reset_for_subprogram_reuse();
+                    cached
+                } else {
+                    let mut statement = new_subprogram_statement(&subprogram, connection, pager)?;
+                    statement.set_trigger_frames(&state.trigger_frames);
+                    statement
+                };
                 statement.set_subprogram_depth(state.subprogram_depth + 1);
 
-                // Check if this is a trigger subprogram - if so, track execution
-                // and save last_insert_rowid so it can be restored after the trigger finishes.
-                let (is_trigger, saved_last_insert_rowid, saved_last_changes_value) =
-                    if let Some(ref trigger) = statement.get_trigger() {
-                        connection.executing_triggers.push(trigger.clone());
+                // If this is a trigger subprogram, save last_insert_rowid and
+                // changes() so that they can be restored after the trigger finishes.
+                let (saved_last_insert_rowid, saved_last_changes_value) =
+                    if statement.get_trigger().is_some() {
                         (
-                            true,
                             Some(connection.last_insert_rowid()),
                             Some(connection.changes()),
                         )
                     } else {
-                        (false, None, None)
+                        (None, None)
                     };
 
                 // Move the parent statement's immediate FK violation state into
@@ -6247,22 +6258,20 @@ pub fn op_program(
                 statement.set_fk_immediate_violations(state.take_fk_immediate_violations());
 
                 *state.active_op_state.program() = OpProgramState::Step {
-                    is_trigger,
                     statement,
                     saved_last_insert_rowid,
                     saved_changes_value: saved_last_changes_value,
                 };
             }
             OpProgramState::Step {
-                is_trigger,
                 mut statement,
                 saved_last_insert_rowid,
                 saved_changes_value: saved_last_changes_value,
             } => {
                 let mut raise_ignore = false;
-                // Track whether the subprogram aborted with an error. When abort()
-                // runs inside the subprogram, it already calls `executing_triggers.pop()`,
-                // so we must not call it again after the loop.
+                // True when the subprogram stops with an error that this
+                // program ignores. Its statement is then not kept for reuse
+                // (see below).
                 let mut subprogram_aborted = false;
                 loop {
                     let now = *state
@@ -6286,7 +6295,6 @@ pub fn op_program(
                                     .take_io_completions()
                                     .unwrap_or_else(|| IOCompletions(Completion::new_yield()));
                                 *state.active_op_state.program() = OpProgramState::Step {
-                                    is_trigger,
                                     statement,
                                     saved_last_insert_rowid,
                                     saved_changes_value: saved_last_changes_value,
@@ -6300,8 +6308,6 @@ pub fn op_program(
                                     connection,
                                     state,
                                     &mut statement,
-                                    is_trigger,
-                                    true,
                                     saved_last_insert_rowid,
                                     saved_last_changes_value,
                                 );
@@ -6309,7 +6315,6 @@ pub fn op_program(
                             }
                             StepResult::Busy => {
                                 *state.active_op_state.program() = OpProgramState::Step {
-                                    is_trigger,
                                     statement,
                                     saved_last_insert_rowid,
                                     saved_changes_value: saved_last_changes_value,
@@ -6322,13 +6327,10 @@ pub fn op_program(
                                 && !error.is_foreign_key_constraint() =>
                         {
                             if program.resolve_type != ResolveType::Ignore {
-                                subprogram_aborted = true;
                                 finish_subprogram(
                                     connection,
                                     state,
                                     &mut statement,
-                                    is_trigger,
-                                    subprogram_aborted,
                                     saved_last_insert_rowid,
                                     saved_last_changes_value,
                                 );
@@ -6343,13 +6345,10 @@ pub fn op_program(
                             break;
                         }
                         Err(err) => {
-                            subprogram_aborted = true;
                             finish_subprogram(
                                 connection,
                                 state,
                                 &mut statement,
-                                is_trigger,
-                                subprogram_aborted,
                                 saved_last_insert_rowid,
                                 saved_last_changes_value,
                             );
@@ -6361,8 +6360,6 @@ pub fn op_program(
                     connection,
                     state,
                     &mut statement,
-                    is_trigger,
-                    subprogram_aborted,
                     saved_last_insert_rowid,
                     saved_last_changes_value,
                 );
@@ -6427,7 +6424,6 @@ pub(super) fn abort_active_subprogram(
     let subprogram = std::mem::take(subprogram);
     state.active_op_state.clear();
     if let OpProgramState::Step {
-        is_trigger,
         mut statement,
         saved_last_insert_rowid,
         saved_changes_value,
@@ -6438,8 +6434,6 @@ pub(super) fn abort_active_subprogram(
             connection,
             state,
             &mut statement,
-            is_trigger,
-            true,
             saved_last_insert_rowid,
             saved_changes_value,
         );

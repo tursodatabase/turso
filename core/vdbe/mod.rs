@@ -1282,6 +1282,10 @@ pub struct ProgramState {
     /// Number of trigger and foreign key action programs that execute this
     /// program, one inside the other. It is 0 for the program of a statement.
     pub(crate) subprogram_depth: usize,
+    /// The triggers whose programs execute this program, one inside the
+    /// other, and the trigger of this program. A trigger in this list does
+    /// not fire again (see `op_program`).
+    pub(crate) trigger_frames: Vec<Arc<Trigger>>,
     /// RowSet objects stored by register index
     rowsets: FxHashMap<usize, RowSet>,
     // Cache of unused allocated Vecs
@@ -1439,6 +1443,7 @@ impl ProgramState {
             pending_cdc_info: None,
             subprogram_stmt_cache: FxHashMap::default(),
             subprogram_depth: 0,
+            trigger_frames: Vec::new(),
             mv_store_cache: None,
             pending_fresh_tx: None,
         }
@@ -4159,13 +4164,6 @@ impl Program {
             execute::index_method_abort_statement_all(state);
         }
 
-        // Only end trigger execution if the subprogram was actually running.
-        // Cached (pooled) statements may be dropped after their trigger execution
-        // was already ended by op_program; calling end again would pop the wrong
-        // entry from the executing_triggers stack.
-        if self.is_trigger_subprogram() && state.execution_state.is_running() {
-            connection.executing_triggers.pop();
-        }
         // Roll back any in-flight autonomous sequence inner-tx and restore
         // the connection's `mv_tx` slot to the saved outer tx BEFORE the
         // statement-savepoint rollback path runs below. Without this, the

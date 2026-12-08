@@ -421,6 +421,33 @@ expect {
     y changed
 }
 
+# Trigger t inserts two rows into b, so the program of tb runs two times from
+# one instruction of the program of t. The second run reuses the statement of
+# the first run, with the same frames. tb inserts into a, which fires t, and t
+# is in the frames of both runs. Thus t does not fire inside its own program.
+@cross-check-integrity
+test trigger-does-not-fire-inside-itself-for-each-row {
+    CREATE TABLE a(x);
+    CREATE TABLE b(x);
+    CREATE TABLE log(x);
+    CREATE TRIGGER t AFTER INSERT ON a BEGIN
+        INSERT INTO log VALUES (new.x);
+        INSERT INTO b VALUES (new.x * 10), (new.x * 10 + 1);
+    END;
+    CREATE TRIGGER tb AFTER INSERT ON b BEGIN
+        INSERT INTO a VALUES (new.x);
+    END;
+    INSERT INTO a VALUES (1);
+    SELECT 'log', x FROM log ORDER BY rowid;
+    SELECT 'a', x FROM a ORDER BY rowid;
+}
+expect {
+    log|1
+    a|1
+    a|10
+    a|11
+}
+
 # Recursive trigger - AFTER INSERT inserting into same table
 @cross-check-integrity
 test trigger-recursive-after-insert {

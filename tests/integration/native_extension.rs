@@ -597,7 +597,6 @@ fn native_scalar_helper_queries_release_nested_trigger_state_on_cancellation() {
                     _ => unreachable!(),
                 }
                 assert!(!conn.is_nested_stmt(), "{mode}: {explicit}: {cancellation}");
-                assert!(conn.executing_triggers.is_empty());
                 // An I/O error rolls back the whole transaction, like SQLite
                 // on SQLITE_IOERR, so the explicit transaction (and its 503
                 // row) is already gone and COMMIT has nothing to commit.
@@ -1161,7 +1160,6 @@ fn abort_releases_nested_trigger_calls_and_restores_trigger_state() {
         .unwrap();
         let mut stmt = conn.prepare("INSERT INTO parent VALUES (7)").unwrap();
         assert!(matches!(stmt.step().unwrap(), StepResult::IO));
-        assert_eq!(conn.executing_triggers.len(), 2);
         assert_eq!(conn.last_insert_rowid(), 97);
         if fail_completion {
             queue
@@ -1177,7 +1175,6 @@ fn abort_releases_nested_trigger_calls_and_restores_trigger_state() {
             stmt.reset().unwrap();
         }
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
-        assert!(conn.executing_triggers.is_empty());
         assert_eq!(conn.last_insert_rowid(), 7);
         assert!(conn
             .prepare("SELECT id FROM parent")
@@ -1199,6 +1196,47 @@ fn abort_releases_nested_trigger_calls_and_restores_trigger_state() {
             vec![vec![Value::from_i64(501)], vec![Value::from_i64(502)]]
         );
     }
+}
+
+/// A function in the body of trigger t runs a nested statement, and the
+/// nested statement fires t again. SQLite fires t in the nested statement,
+/// because the check for a recursive trigger uses only the frames of the
+/// statement, and the frames of the nested statement do not contain t. A
+/// check on all the triggers that execute on the connection does not fire t.
+#[test]
+fn nested_statement_fires_the_trigger_that_runs_it() {
+    let conn = connection(
+        OpenOptions::new(Arc::new(SqliteDialect)).extension_function(
+            ExternalFunc::new_native_scalar(
+                "insert_into_a".into(),
+                FunctionArity::Exact(1),
+                false,
+                NestedInsert,
+            )
+            .unwrap(),
+        ),
+    );
+    conn.execute("CREATE TABLE a(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE log(id)").unwrap();
+    conn.execute(
+        "CREATE TRIGGER t AFTER INSERT ON a BEGIN \
+         INSERT INTO log VALUES (NEW.id); \
+         SELECT insert_into_a(NEW.id + 1) WHERE NEW.id < 3; END",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO a VALUES (1)").unwrap();
+    assert_eq!(
+        conn.prepare("SELECT id FROM log ORDER BY rowid")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        vec![
+            vec![Value::from_i64(1)],
+            vec![Value::from_i64(2)],
+            vec![Value::from_i64(3)]
+        ]
+    );
 }
 
 #[test]
@@ -2468,6 +2506,45 @@ impl ScalarCall for NestedSumCall {
             return Err(LimboError::InvalidArgument("negative offset".into()).into());
         }
         Ok(IOResult::Done(Value::from_i64(self.total + offset)))
+    }
+}
+
+/// `insert_into_a(id)` inserts the row `id` into table `a` with a nested
+/// statement, and returns `id`.
+#[derive(Debug)]
+struct NestedInsert;
+
+impl ScalarFunction for NestedInsert {
+    type Call = NestedInsertCall;
+
+    fn create_call(&self) -> Result<Self::Call> {
+        Ok(NestedInsertCall { statement: None })
+    }
+}
+
+struct NestedInsertCall {
+    statement: Option<Statement>,
+}
+
+impl ScalarCall for NestedInsertCall {
+    type Output = Value;
+
+    fn step(&mut self, context: &ScalarFuncContext<'_>, args: &[Register]) -> IOResultOr<Value> {
+        let id = integer(args[0].get_value());
+        if self.statement.is_none() {
+            self.statement = Some(
+                context
+                    .connection
+                    .prepare_internal(format!("INSERT INTO a VALUES ({id})"))?,
+            );
+        }
+        turso_core::return_if_io!(self
+            .statement
+            .as_mut()
+            .unwrap()
+            .run_with_row_callback_nonblock(|_| Ok(())));
+        self.statement = None;
+        Ok(IOResult::Done(Value::from_i64(id)))
     }
 }
 

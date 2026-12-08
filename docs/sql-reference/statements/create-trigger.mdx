@@ -149,6 +149,24 @@ BEGIN
 END;
 ```
 
+## Recursion
+
+In one statement, a trigger does not fire while its own body executes. If the body changes the table of the trigger, the trigger does not fire for that change. This is also true when the change comes from another trigger or from a foreign key action that the body starts. SQLite does the same when `PRAGMA recursive_triggers` is off, which is its default. `PRAGMA recursive_triggers` has no effect in Turso.
+
+```sql
+CREATE TABLE counter (n INTEGER);
+
+CREATE TRIGGER count_up
+    AFTER INSERT ON counter
+BEGIN
+    -- This INSERT does not fire count_up again.
+    INSERT INTO counter VALUES (NEW.n + 1);
+END;
+
+INSERT INTO counter VALUES (1);
+-- counter holds the rows 1 and 2.
+```
+
 ## Examples
 
 ### Audit Logging Trigger

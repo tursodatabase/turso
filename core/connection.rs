@@ -370,47 +370,29 @@ impl StorageStatsRead {
     }
 }
 
-/// A stack of triggers. A connection has one stack for the triggers that it
-/// compiles and one for the triggers that it executes.
+/// The triggers that a connection compiles, one inside the other.
+#[derive(Default)]
 pub struct TriggerStack {
-    /// "compilation" or "execution", for the debug logs.
-    kind: &'static str,
     triggers: RwLock<Vec<Arc<Trigger>>>,
 }
 
 impl TriggerStack {
-    pub(crate) fn new(kind: &'static str) -> Self {
-        Self {
-            kind,
-            triggers: RwLock::new(Vec::new()),
-        }
-    }
-
     /// True if `trigger` is on the stack.
     pub(crate) fn contains(&self, trigger: &Arc<Trigger>) -> bool {
         self.triggers.read().iter().any(|t| Arc::ptr_eq(t, trigger))
     }
 
     pub(crate) fn push(&self, trigger: Arc<Trigger>) {
-        tracing::debug!("Starting trigger {}: {}", self.kind, trigger.name);
+        tracing::debug!("Starting trigger compilation: {}", trigger.name);
         self.triggers.write().push(trigger);
     }
 
     pub(crate) fn pop(&self) {
         let trigger = self.triggers.write().pop();
         tracing::debug!(
-            "Ending trigger {}: {:?}",
-            self.kind,
+            "Ending trigger compilation: {:?}",
             trigger.as_ref().map(|t| &t.name)
         );
-    }
-
-    pub fn len(&self) -> usize {
-        self.triggers.read().len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.triggers.read().is_empty()
     }
 }
 
@@ -595,9 +577,6 @@ pub struct Connection {
     nestedness: AtomicI32,
     /// Stack of currently compiling triggers to prevent recursive trigger subprogram compilation
     pub(super) compiling_triggers: TriggerStack,
-    /// Stack of currently executing triggers to prevent recursive trigger execution
-    /// Only prevents the same trigger from firing again, allowing different triggers on the same table to fire
-    pub executing_triggers: TriggerStack,
     pub(crate) encryption_key: Option<EncryptionKey>,
     sync_mode: AtomicSyncMode,
     temp_store: AtomicTempStore,
@@ -849,8 +828,7 @@ impl Connection {
                 crate::incremental::vdbe_maintenance::MaintenanceProgramCache::new(),
             metrics: RwLock::new(ConnectionMetrics::new()),
             nestedness: AtomicI32::new(0),
-            compiling_triggers: crate::connection::TriggerStack::new("compilation"),
-            executing_triggers: crate::connection::TriggerStack::new("execution"),
+            compiling_triggers: crate::connection::TriggerStack::default(),
             encryption_key,
             sync_mode: AtomicSyncMode::new(SyncMode::Full),
             temp_store: AtomicTempStore::new(crate::TempStore::Default),

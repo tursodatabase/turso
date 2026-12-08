@@ -1711,10 +1711,20 @@ impl Statement {
         self.state.subprogram_depth = depth;
     }
 
+    /// Sets the triggers whose programs execute this statement, one inside
+    /// the other: `parent_frames`, then the trigger of this statement.
+    pub(crate) fn set_trigger_frames(&mut self, parent_frames: &[Arc<Trigger>]) {
+        let frames = &mut self.state.trigger_frames;
+        frames.clear();
+        frames.extend_from_slice(parent_frames);
+        frames.extend(self.program.trigger.clone());
+    }
+
     /// Lightweight reset for reusing a cached subprogram statement.
-    /// Skips transaction handling and abort(): the caller (op_program) has
-    /// already handled trigger execution tracking. Only resets ProgramState
-    /// fields so the subprogram can run again from the beginning.
+    /// Skips transaction handling and abort(): the subprogram runs in the
+    /// transactions of the program that calls it. Only resets ProgramState
+    /// fields so the subprogram can run again from the beginning. The trigger
+    /// frames stay (see `op_program`).
     pub fn reset_for_subprogram_reuse(&mut self) {
         self.cleanup_orphaned_seq_inner_tx();
         self.state.reset(None, None);

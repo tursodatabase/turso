@@ -345,3 +345,35 @@ test after-trigger-child-does-not-cancel-other-deferred-violation {
 expect error {
     FOREIGN KEY constraint failed
 }
+
+# Trigger t deletes a parent row, and the ON DELETE CASCADE action deletes a
+# row of c, which fires t again. A trigger does not fire while its own program
+# executes, thus t does not log the rows 2 and 4. For row 2, t starts the
+# action. For row 4, u starts the action, the action fires t, and t starts the
+# action again.
+@cross-check-integrity
+test fk-cascade-trigger-does-not-fire-inside-itself {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE);
+    CREATE TABLE q(x);
+    CREATE TABLE log(name, x);
+    CREATE TRIGGER t AFTER DELETE ON c BEGIN
+        INSERT INTO log VALUES ('t', old.id);
+        DELETE FROM p WHERE id = old.id + 100;
+    END;
+    CREATE TRIGGER u AFTER INSERT ON q BEGIN
+        DELETE FROM c WHERE id = new.x;
+        DELETE FROM p WHERE id = new.x + 1000;
+    END;
+    INSERT INTO p VALUES (101), (1001), (103);
+    INSERT INTO c VALUES (1, NULL), (2, 101), (3, 1001), (4, 103);
+    INSERT INTO q VALUES (1);
+    SELECT name, x FROM log ORDER BY rowid;
+    SELECT (SELECT count(*) FROM p), (SELECT count(*) FROM c);
+}
+expect {
+    t|1
+    t|3
+    0|0
+}
