@@ -21,3 +21,30 @@ test drop-only-column-still-refused {
 expect error {
     cannot drop column "a": no other columns exist
 }
+
+# SQLite and Turso word the PRIMARY KEY and UNIQUE refusals differently, so the
+# patterns below match both.
+
+test drop-only-column-that-is-primary-key {
+    CREATE TABLE t (a PRIMARY KEY);
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    cannot drop .*PRIMARY KEY
+}
+
+test drop-only-column-that-is-unique {
+    CREATE TABLE t (a UNIQUE);
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    cannot drop .*UNIQUE
+}
+
+test drop-only-column-named-in-table-unique {
+    CREATE TABLE t (a, UNIQUE (a));
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    cannot drop column "a": no other columns exist
+}

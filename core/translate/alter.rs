@@ -642,12 +642,6 @@ pub fn translate_alter_table(
                 LimboError::ParseError(format!("no such column: \"{column_name}\""))
             })?;
 
-            if btree.columns().len() == 1 {
-                return Err(LimboError::ParseError(format!(
-                    "cannot drop column \"{column_name}\": no other columns exist"
-                )));
-            }
-
             // Column cannot be dropped if:
             // The column is a PRIMARY KEY or part of one.
             // The column has a UNIQUE constraint.
@@ -665,13 +659,26 @@ pub fn translate_alter_table(
                 )));
             }
 
-            if column.unique()
-                || btree.unique_sets.iter().any(|set| {
-                    set.columns.iter().any(|c| {
-                        c.name == normalize_ident(resolver.schema().ident_rules(), column_name)
-                    })
+            if column.unique() {
+                return Err(LimboError::ParseError(format!(
+                    "cannot drop column \"{column_name}\": UNIQUE"
+                )));
+            }
+
+            // SQLite refuses a column with its own PRIMARY KEY or UNIQUE before it
+            // checks that another column would remain, and a column named in a
+            // UNIQUE table constraint after.
+            if btree.columns().len() == 1 {
+                return Err(LimboError::ParseError(format!(
+                    "cannot drop column \"{column_name}\": no other columns exist"
+                )));
+            }
+
+            if btree.unique_sets.iter().any(|set| {
+                set.columns.iter().any(|c| {
+                    c.name == normalize_ident(resolver.schema().ident_rules(), column_name)
                 })
-            {
+            }) {
                 return Err(LimboError::ParseError(format!(
                     "cannot drop column \"{column_name}\": UNIQUE"
                 )));
