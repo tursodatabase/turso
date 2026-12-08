@@ -1409,6 +1409,48 @@ expect {
     5|0
 }
 
+test drop-column-drops-a-check-of-a-column-named-oid {
+    CREATE TABLE ck_drop_o (a int, oid int, CHECK (oid > 0));
+    ALTER TABLE ck_drop_o DROP COLUMN oid;
+    INSERT INTO ck_drop_o VALUES (1);
+    SELECT a, (SELECT count(*) FROM pg_constraint WHERE conrelid = 'ck_drop_o'::regclass AND contype = 'c') FROM ck_drop_o;
+}
+expect {
+    1|0
+}
+
+test drop-column-drops-a-check-of-a-quoted-column {
+    CREATE TABLE ck_drop_q (a int, "Bee" int, CHECK ("Bee" > a));
+    ALTER TABLE ck_drop_q DROP COLUMN "Bee";
+    SELECT count(*) FROM pg_constraint WHERE conrelid = 'ck_drop_q'::regclass AND contype = 'c';
+}
+expect {
+    0
+}
+
+test drop-column-keeps-the-check-after-a-rollback {
+    CREATE TABLE ck_drop_r (a int, b int, CHECK (b > 0));
+    BEGIN;
+    ALTER TABLE ck_drop_r DROP COLUMN b;
+    ROLLBACK;
+    INSERT INTO ck_drop_r VALUES (1, -1);
+}
+@sqlstate 23514
+expect error {
+    new row for relation "ck_drop_r" violates check constraint "ck_drop_r_b_check"
+}
+
+test drop-column-frees-the-name-of-its-check {
+    CREATE TABLE ck_drop_n (a int, b int, CHECK (b > 0));
+    ALTER TABLE ck_drop_n DROP COLUMN b;
+    ALTER TABLE ck_drop_n ADD COLUMN b int;
+    ALTER TABLE ck_drop_n ADD CHECK (b > 0);
+    SELECT conname FROM pg_constraint WHERE conrelid = 'ck_drop_n'::regclass AND contype = 'c';
+}
+expect {
+    ck_drop_n_b_check
+}
+
 test drop-table-refuses-when-a-view-reads-it {
     CREATE TABLE dv_t (id int, a int);
     CREATE VIEW dv_v AS SELECT a FROM dv_t;
