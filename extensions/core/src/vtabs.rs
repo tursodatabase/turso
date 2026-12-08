@@ -729,7 +729,7 @@ impl Stmt {
 /// This function is unsafe because it derefs a raw pointer, this fn
 /// should only be called with the pointer returned from get_column_names
 /// only when they will no longer be used.
-pub unsafe fn free_column_names(names: *mut *mut c_char, count: i32) {
+unsafe fn free_column_names(names: *mut *mut c_char, count: i32) {
     if names.is_null() || count < 1 {
         return;
     }
