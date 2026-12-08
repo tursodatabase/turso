@@ -629,6 +629,93 @@ fn dropped_waiter_after_log_tx_still_commits() {
     );
 }
 
+/// A transaction reads the row of a group waiter while the waiter is in
+/// `Preparing`, so it gets a commit dependency on the waiter. The waiter's
+/// COMMIT is dropped after the leader issued its log record. When the leader
+/// finishes the waiter, it must notify the dependent transaction.
+#[test]
+fn dropped_waiter_notifies_its_commit_dependents() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let setup = db.connect();
+    setup
+        .execute("CREATE TABLE t (pk INTEGER PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    setup.execute("PRAGMA mvcc_group_commit = yes").unwrap();
+    setup.close().unwrap();
+    drop(setup);
+
+    let conn_a = db.connect();
+    let conn_b = db.connect();
+    conn_a.execute("BEGIN CONCURRENT").unwrap();
+    conn_b.execute("BEGIN CONCURRENT").unwrap();
+    conn_a.execute("INSERT INTO t VALUES (1, 1)").unwrap();
+    conn_b.execute("INSERT INTO t VALUES (2, 1)").unwrap();
+    conn_a.set_yield_injector(Some(FixedYieldInjector::new([
+        CommitYieldPoint::LogRecordPrepared.point(),
+        CommitYieldPoint::LogicalLogWriteIssued.point(),
+    ])));
+    conn_b.set_yield_injector(Some(FixedYieldInjector::new([
+        CommitYieldPoint::LogRecordPrepared.point(),
+        CommitYieldPoint::LogicalLogWriteIssued.point(),
+    ])));
+
+    let store = db.get_mvcc_store();
+    assert!(
+        store.lock_commits_for_testing(),
+        "hold the commit lock so both enqueue"
+    );
+    let mut commit_a = conn_a.prepare("COMMIT").unwrap();
+    let mut commit_b = conn_b.prepare("COMMIT").unwrap();
+    assert!(matches!(
+        step_until_yield_or_done(&mut commit_a),
+        StepResult::Yield
+    ));
+    assert!(matches!(
+        step_until_yield_or_done(&mut commit_b),
+        StepResult::Yield
+    ));
+    assert!(matches!(commit_a.step().unwrap(), StepResult::IO));
+    assert!(matches!(commit_b.step().unwrap(), StepResult::IO));
+    store.unlock_commits_for_testing();
+    assert!(
+        matches!(step_until_yield_or_done(&mut commit_a), StepResult::Yield),
+        "leader should yield after issuing log_tx for the waiter"
+    );
+    assert!(
+        store.last_group_commit_size() >= 2,
+        "both commits must be in one batch"
+    );
+
+    // Begins after the end timestamp of conn_b, so it reads the row of conn_b
+    // while conn_b is in Preparing and gets a commit dependency on conn_b.
+    let conn_c = db.connect();
+    conn_c.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(
+        get_rows(&conn_c, "SELECT pk FROM t ORDER BY pk"),
+        vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]],
+    );
+
+    drop(commit_b);
+    conn_a.set_yield_injector(None);
+    step_until_done(&mut commit_a);
+
+    // The log record of conn_b is written, so conn_b committed and conn_c can
+    // commit too.
+    conn_c.execute("INSERT INTO t VALUES (3, 1)").unwrap();
+    let mut commit_c = conn_c.prepare("COMMIT").unwrap();
+    step_until_done(&mut commit_c);
+
+    let reader = db.connect();
+    assert_eq!(
+        get_rows(&reader, "SELECT pk FROM t ORDER BY pk"),
+        vec![
+            vec![Value::from_i64(1)],
+            vec![Value::from_i64(2)],
+            vec![Value::from_i64(3)]
+        ],
+    );
+}
+
 fn step_until_done(stmt: &mut Statement) {
     for _ in 0..10_000 {
         match stmt.step().unwrap() {
