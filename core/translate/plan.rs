@@ -3456,11 +3456,13 @@ impl JoinedTable {
         let (columns, column_types, renamed_columns) =
             subquery_output_columns(&plan, None, OutputColumnNames::AsWritten, resolver)?;
 
+        let dialect_column_types = query_dialect_column_types(&plan, resolver)?;
         let table = Table::FromClauseSubquery(Arc::new(FromClauseSubquery {
             name: identifier.clone(),
             plan: Box::new(plan),
             columns,
             column_types,
+            dialect_column_types,
             renamed_columns,
             parenthesized_join_columns: None,
             result_columns_start_reg: None,
@@ -3510,6 +3512,7 @@ impl JoinedTable {
         // materialize_hint is set true for explicit WITH ... AS MATERIALIZED hint.
         // Multi-reference CTEs are also detected at emission time via reference counting,
         // and they may be materialized regardless of explicit keyword usage.
+        let dialect_column_types = query_dialect_column_types(&plan, resolver)?;
         let cte = cte_id.map(|id| crate::schema::FromClauseSubqueryCteMetadata {
             id,
             shared_materialization: false,
@@ -3524,6 +3527,7 @@ impl JoinedTable {
                 plan: Box::new(plan),
                 columns,
                 column_types,
+                dialect_column_types,
                 renamed_columns,
                 parenthesized_join_columns: None,
                 result_columns_start_reg: None,
@@ -3956,6 +3960,51 @@ impl JoinedTable {
     pub fn column_is_used(&self, index: usize) -> bool {
         self.col_used_mask.get(index)
     }
+}
+
+/// The type the dialect assigns to each output column of `plan`. A column of
+/// a compound SELECT or a VALUES list has a type when every SELECT and row
+/// gives it the same one. cast_compound_columns and cast_values_columns
+/// convert them to their common type before this runs.
+pub(crate) fn query_dialect_column_types(
+    plan: &Plan,
+    resolver: &Resolver,
+) -> Result<alloc::Vec<Option<ast::DialectType>>> {
+    let arms: Vec<&SelectPlan> = match plan {
+        Plan::Select(select) => vec![select],
+        Plan::CompoundSelect {
+            left, right_most, ..
+        } => left
+            .iter()
+            .map(|(select, _)| select)
+            .chain([right_most.as_ref()])
+            .collect(),
+        // FIXME(pg-catalog): the columns of a recursive CTE get no type,
+        // because PostgreSQL types them from the non-recursive term and
+        // checks the recursive term against it.
+        Plan::RecursiveCte(_) => {
+            return Ok(std::iter::repeat_n(None, naming_select(plan).0.len())
+                .try_collect::<alloc::Vec<_>>()?);
+        }
+        Plan::Delete(_) | Plan::Update(_) => {
+            unreachable!("DELETE/UPDATE plans cannot define query output columns")
+        }
+    };
+    Ok((0..naming_select(plan).0.len())
+        .map(|column| {
+            let mut types = arms.iter().flat_map(|select| {
+                select.column_exprs(column).map(|expr| {
+                    crate::translate::expr::expr_dialect_type(
+                        expr,
+                        Some(&select.table_references),
+                        resolver,
+                    )
+                })
+            });
+            let first = types.next()??;
+            types.all(|ty| ty == Some(first)).then_some(first)
+        })
+        .try_collect::<alloc::Vec<_>>()?)
 }
 
 /// A definition of a rowid/index search.

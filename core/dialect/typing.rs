@@ -1,5 +1,6 @@
 //! How a dialect types expressions.
 
+use super::CastContext;
 use crate::{ast, Result};
 
 /// How a dialect types expressions with its own types.
@@ -27,4 +28,21 @@ pub trait DialectTyping {
     // PostgreSQL stores an oid and a typmod (pg_attribute.atttypid, atttypmod).
     // Remove it when columns do too.
     fn declared_type(&self, name: &str) -> Option<ast::DialectType>;
+
+    /// The common type of values of types `inputs`, as of a column of a UNION
+    /// or a VALUES list, or None to leave the column to the engine's rules.
+    /// The engine calls it only with types that this dialect assigned.
+    fn common_type(&self, inputs: &[ast::DialectType]) -> Option<ast::DialectType>;
+
+    /// `expr`, of type `from`, converted to `to` as the dialect does in
+    /// `context`, or None to leave the conversion to the engine's rules.
+    /// The engine calls it only with types that this dialect assigned.
+    fn coerce(
+        &self,
+        expr: &ast::Expr,
+        from: ast::DialectType,
+        to: ast::DialectType,
+        context: CastContext,
+        engine: &dyn ast::TypingContext,
+    ) -> Option<ast::Expr>;
 }

@@ -149,9 +149,18 @@ fn insert_value_sources(
         crate::translate::plan::OutputColumnNames::AsWritten,
         resolver,
     )?;
+    let dialect_types = crate::translate::plan::query_dialect_column_types(plan, resolver)?;
     Ok(types
         .into_iter()
-        .map(|ty| crate::translate::expr::expr_type::dialect_cast_source(ty, resolver.schema()))
+        .zip(dialect_types)
+        .map(|(ty, dialect_type)| {
+            let mut source =
+                crate::translate::expr::expr_type::dialect_cast_source(ty, resolver.schema());
+            if let crate::dialect::CastSource::Typed(_, source_dialect_type) = &mut source {
+                *source_dialect_type = dialect_type;
+            }
+            source
+        })
         .collect())
 }
 

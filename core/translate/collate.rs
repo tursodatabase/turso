@@ -1,7 +1,7 @@
 use std::{borrow::Borrow, cmp::Ordering, collections::HashMap, hash::Hasher, str::FromStr as _};
 
 use crate::ast::{self, Expr, UnaryOperator};
-use crate::dialect::{Dialect, OperandType, OperatorChoice};
+use crate::dialect::{CastContext, Dialect, OperandType, OperatorChoice};
 use icu_collator::{options::CollatorOptions, Collator, CollatorBorrowed};
 use icu_locale::Locale;
 use smallvec::SmallVec;
@@ -15,12 +15,12 @@ use crate::{
         catalog::CatalogContext,
         emitter::Resolver,
         expr::{
-            check_in_subquery_operator, common_type_input,
+            check_in_subquery_operator, common_type_input, expr_dialect_type,
             expr_type::{
                 first_and_third_arguments, iif_values, query_column_type, same_type_def, type_of,
                 type_ordering, ExprType,
             },
-            row_value_component_expr, row_value_len,
+            row_value_component_expr, row_value_len, typing_context,
         },
         expr_context::{ExprContext, ExprProperties},
         plan::{Plan, SelectPlan, TableReferences},
@@ -651,10 +651,16 @@ pub fn cast_compound_columns(
         .map(|(select, _)| select)
         .chain([&*right_most])
         .any(|select| !select.values.is_empty());
+    // FIXME(pg-catalog): PostgreSQL gives a VALUES list in a compound the
+    // common type of its rows, and then the compound the common type of its
+    // SELECTs. Here such a compound keeps the types of its inputs.
     if has_values {
         return Ok(());
     }
     for column in 0..right_most.result_columns.len() {
+        if cast_compound_column_to_dialect_type(left, right_most, column, resolver) {
+            continue;
+        }
         let inputs: Vec<OperandType> = left
             .iter()
             .map(|(select, _)| select)
@@ -709,6 +715,9 @@ pub fn cast_values_columns(
     let columns = values.first().map_or(0, Vec::len);
     let context = ExprContext::new(Some(table_references), resolver);
     for column in 0..columns {
+        if cast_values_column_to_dialect_type(values, column, table_references, resolver) {
+            continue;
+        }
         let inputs: Vec<OperandType> = values
             .iter()
             .filter_map(|row| row.get(column))
@@ -729,6 +738,123 @@ pub fn cast_values_columns(
         }
     }
     Ok(())
+}
+
+/// Converts column `column` of every SELECT of a compound query to the common
+/// dialect type of the SELECTs, as PostgreSQL types a tree of set operations
+/// from the left: the common type of the first and second SELECT, then of that
+/// type and the third, and so on, where a change of the common type converts
+/// the SELECTs before it again. Returns false, and changes nothing, when a
+/// SELECT has no dialect type for the column or the dialect converts none.
+// FIXME(pg-catalog): a column that the typer can't type for every SELECT
+// falls back to the engine's rules (fold_common_type), which give the same
+// errors as PostgreSQL for types that can't be matched. Return SQLSTATE 0A000
+// instead once the typer covers every node.
+fn cast_compound_column_to_dialect_type(
+    left: &mut [(SelectPlan, ast::CompoundOperator)],
+    right_most: &mut SelectPlan,
+    column: usize,
+    resolver: &Resolver,
+) -> bool {
+    let dialect = resolver.catalog.dialect.typing();
+    let arms: Vec<&SelectPlan> = left
+        .iter()
+        .map(|(select, _)| select)
+        .chain([&*right_most])
+        .collect();
+    let mut exprs = Vec::with_capacity(arms.len());
+    for select in &arms {
+        let expr = &select.result_columns[column].expr;
+        let Some(ty) = expr_dialect_type(expr, Some(&select.table_references), resolver) else {
+            return false;
+        };
+        exprs.push((expr.clone(), ty));
+    }
+    let mut common = exprs[0].1;
+    for index in 1..exprs.len() {
+        let Some(next) = dialect.common_type(&[common, exprs[index].1]) else {
+            return false;
+        };
+        let changed = if next == common {
+            index..=index
+        } else {
+            0..=index
+        };
+        for (arm, (expr, ty)) in arms
+            .iter()
+            .zip(exprs.iter_mut())
+            .take(index + 1)
+            .skip(*changed.start())
+        {
+            let engine = typing_context(Some(&arm.table_references), resolver);
+            let Some(converted) = dialect.coerce(expr, *ty, next, CastContext::Implicit, &engine)
+            else {
+                return false;
+            };
+            *expr = converted;
+            *ty = next;
+        }
+        common = next;
+    }
+    for (select, (expr, _)) in left
+        .iter_mut()
+        .map(|(select, _)| select)
+        .chain([&mut *right_most])
+        .zip(exprs)
+    {
+        let result_column = &mut select.result_columns[column];
+        if result_column.alias.is_none() {
+            result_column.alias = result_column
+                .name(&select.table_references)
+                .map(str::to_string);
+        }
+        result_column.expr = expr;
+    }
+    true
+}
+
+/// Converts column `column` of every row of a VALUES list to the common dialect
+/// type of the rows, as PostgreSQL does (transformValuesClause). Returns false,
+/// and changes nothing, when a row has no dialect type for the column or the
+/// dialect converts none.
+// FIXME(pg-catalog): a column that the typer can't type for every row
+// falls back to the engine's rules (fold_common_type), which give the same
+// errors as PostgreSQL for types that can't be matched. Return SQLSTATE 0A000
+// instead once the typer covers every node.
+#[allow(clippy::vec_box)]
+fn cast_values_column_to_dialect_type(
+    values: &mut [Vec<Box<Expr>>],
+    column: usize,
+    table_references: &TableReferences,
+    resolver: &Resolver,
+) -> bool {
+    let dialect = resolver.catalog.dialect.typing();
+    let mut types = Vec::with_capacity(values.len());
+    for row in values.iter() {
+        let Some(ty) = row
+            .get(column)
+            .and_then(|value| expr_dialect_type(value, Some(table_references), resolver))
+        else {
+            return false;
+        };
+        types.push(ty);
+    }
+    let Some(common) = dialect.common_type(&types) else {
+        return false;
+    };
+    let engine = typing_context(Some(table_references), resolver);
+    let mut converted = Vec::with_capacity(values.len());
+    for (row, ty) in values.iter().zip(&types) {
+        let Some(value) = dialect.coerce(&row[column], *ty, common, CastContext::Implicit, &engine)
+        else {
+            return false;
+        };
+        converted.push(value);
+    }
+    for (row, value) in values.iter_mut().zip(converted) {
+        *row[column] = value;
+    }
+    true
 }
 
 /// The collation of a compound SELECT's ORDER BY term `column COLLATE name`,

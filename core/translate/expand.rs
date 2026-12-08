@@ -1370,6 +1370,8 @@ fn add_join_group_table(
     let identifier = normalize_ident(resolver.schema().ident_rules(), alias.name().as_str());
     let (columns, column_types, join_columns) =
         parenthesized_join_output_columns(&mut subplan, resolver)?;
+    let dialect_column_types =
+        crate::translate::plan::query_dialect_column_types(&subplan, resolver)?;
     let mut joined_table = JoinedTable::new_from_clause_subquery(
         identifier.clone(),
         None,
@@ -1379,6 +1381,7 @@ fn add_join_group_table(
             plan: Box::new(subplan),
             columns,
             column_types,
+            dialect_column_types,
             // The source columns of the join keep the names.
             renamed_columns: crate::alloc::vec![],
             parenthesized_join_columns: Some(join_columns),

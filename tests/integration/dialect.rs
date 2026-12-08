@@ -331,6 +331,28 @@ impl DialectTyping for TestDialect {
         name.eq_ignore_ascii_case("INT")
             .then_some(TestDialect::TYPED)
     }
+
+    /// The dialect has one type, so it is the common type of any inputs.
+    fn common_type(
+        &self,
+        inputs: &[turso_core::ast::DialectType],
+    ) -> Option<turso_core::ast::DialectType> {
+        assert!(inputs.iter().all(|ty| *ty == TestDialect::TYPED));
+        Some(TestDialect::TYPED)
+    }
+
+    /// The dialect has one type, so a conversion changes nothing.
+    fn coerce(
+        &self,
+        expr: &turso_core::ast::Expr,
+        from: turso_core::ast::DialectType,
+        to: turso_core::ast::DialectType,
+        _context: turso_core::dialect::CastContext,
+        _engine: &dyn turso_core::ast::TypingContext,
+    ) -> Option<turso_core::ast::Expr> {
+        assert!(from == TestDialect::TYPED && to == TestDialect::TYPED);
+        Some(expr.clone())
+    }
 }
 
 /// Stores table definitions in syntax that SQLite cannot parse and always

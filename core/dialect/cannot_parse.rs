@@ -92,6 +92,21 @@ impl DialectTyping for DialectThatCannotParse {
     fn declared_type(&self, _name: &str) -> Option<crate::ast::DialectType> {
         None
     }
+
+    fn common_type(&self, _inputs: &[crate::ast::DialectType]) -> Option<crate::ast::DialectType> {
+        unreachable!("DialectThatCannotParse assigns no dialect types")
+    }
+
+    fn coerce(
+        &self,
+        _expr: &crate::ast::Expr,
+        _from: crate::ast::DialectType,
+        _to: crate::ast::DialectType,
+        _context: crate::dialect::CastContext,
+        _engine: &dyn crate::ast::TypingContext,
+    ) -> Option<crate::ast::Expr> {
+        unreachable!("DialectThatCannotParse assigns no dialect types")
+    }
 }
 
 /// Unit tests attach databases through the API, so ATTACH is permitted. This

@@ -1208,7 +1208,9 @@ pub enum CastContext {
 pub enum CastSource {
     /// A string literal or a parameter. Its type comes from where it is used.
     Untyped,
-    Typed(TypeRef),
+    /// A value of a known type, and the type the dialect assigns to it when
+    /// the dialect typed the expression of the value.
+    Typed(TypeRef, Option<ast::DialectType>),
     /// A value that nothing declares a type for, such as NULL.
     Unnamed,
 }

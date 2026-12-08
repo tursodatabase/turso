@@ -337,6 +337,9 @@ fn cast_on_assignment(
     if column.ty_str.is_empty() {
         return Ok(None);
     }
+    if let Some(converted) = dialect_assignment_cast(value, source, column, resolver) {
+        return Ok(Some(converted));
+    }
     let target = crate::translate::expr::expr_type::type_ref_of_name(
         &column.ty_str,
         0,
@@ -352,4 +355,28 @@ fn cast_on_assignment(
         CastDecision::Applied(converted) => Some(converted),
         CastDecision::EngineRules => None,
     })
+}
+
+/// `value` converted to the type that the dialect assigns to `column`, when
+/// the dialect typed the expression of `value` and converts it.
+// FIXME(pg-catalog): a value that the typer did not type, or a conversion it
+// does not support, falls back to the dialect's apply_cast. Return SQLSTATE
+// 0A000 instead once the typer covers every node.
+#[turso_macros::funnel(id = "input-conversion")]
+fn dialect_assignment_cast(
+    value: &ast::Expr,
+    source: &dyn Fn() -> CastSource,
+    column: &Column,
+    resolver: &Resolver,
+) -> Option<ast::Expr> {
+    let CastSource::Typed(_, Some(from)) = source() else {
+        return None;
+    };
+    let to = crate::translate::expr::column_dialect_type(column, resolver)?;
+    let engine = crate::translate::expr::typing_context(None, resolver);
+    resolver
+        .catalog
+        .dialect
+        .typing()
+        .coerce(value, from, to, CastContext::Assignment, &engine)
 }

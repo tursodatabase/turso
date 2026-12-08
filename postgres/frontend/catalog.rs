@@ -766,6 +766,24 @@ impl DialectTyping for PostgresDialect {
     fn declared_type(&self, _name: &str) -> Option<turso_core::ast::DialectType> {
         None
     }
+
+    fn common_type(
+        &self,
+        _inputs: &[turso_core::ast::DialectType],
+    ) -> Option<turso_core::ast::DialectType> {
+        unreachable!("PostgresDialect assigns no dialect types")
+    }
+
+    fn coerce(
+        &self,
+        _expr: &turso_core::ast::Expr,
+        _from: turso_core::ast::DialectType,
+        _to: turso_core::ast::DialectType,
+        _context: turso_core::dialect::CastContext,
+        _engine: &dyn turso_core::ast::TypingContext,
+    ) -> Option<turso_core::ast::Expr> {
+        unreachable!("PostgresDialect assigns no dialect types")
+    }
 }
 
 impl DialectChecks for PostgresDialect {

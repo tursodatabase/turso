@@ -630,6 +630,44 @@ impl ast::TypingContext for BoundNames<'_, '_> {
     }
 }
 
+/// What the engine tells the dialect about `tables` while the dialect types or
+/// converts an expression whose names are bound to them.
+pub(crate) fn typing_context<'a, 'r>(
+    tables: Option<&'a TableReferences>,
+    resolver: &'a Resolver<'r>,
+) -> impl ast::TypingContext + 'a {
+    BoundNames { tables, resolver }
+}
+
+/// The type the dialect assigns to `expr`, whose names are bound to `tables`.
+pub(crate) fn expr_dialect_type(
+    expr: &Expr,
+    tables: Option<&TableReferences>,
+    resolver: &Resolver,
+) -> Option<ast::DialectType> {
+    match expr {
+        Expr::TypedConst { value: _value, ty } => Some(*ty),
+        Expr::TypedCall {
+            function: _function,
+            args: _args,
+            result,
+        } => Some(ast::DialectType {
+            id: *result,
+            modifier: ast::TypeMod::NONE,
+        }),
+        Expr::Column {
+            database: _database,
+            table,
+            column,
+            is_rowid_alias: _is_rowid_alias,
+        } => {
+            let (_, table) = tables?.find_table_by_internal_id(*table)?;
+            table_column_dialect_type(table, *column, resolver)
+        }
+        _ => None,
+    }
+}
+
 /// The type the dialect assigns to column `column` of `table`.
 fn table_column_dialect_type(
     table: &Table,
@@ -638,11 +676,12 @@ fn table_column_dialect_type(
 ) -> Option<ast::DialectType> {
     let table = match table {
         Table::BTree(table) => table,
-        // FIXME(pg-catalog): columns of subqueries, of virtual tables and of
-        // the input of a recursive CTE get no type.
-        Table::FromClauseSubquery(_) | Table::Virtual(_) | Table::RecursiveCteInput(_) => {
-            return None
+        Table::FromClauseSubquery(subquery) => {
+            return subquery.dialect_column_types.get(column).copied().flatten();
         }
+        // FIXME(pg-catalog): columns of virtual tables and of the input of a
+        // recursive CTE get no type.
+        Table::Virtual(_) | Table::RecursiveCteInput(_) => return None,
     };
     // FIXME(pg-ctas-strict): CREATE TABLE AS makes a non-STRICT table, whose
     // columns can hold values of any type. Remove this check when those
@@ -654,7 +693,10 @@ fn table_column_dialect_type(
 }
 
 /// The type the dialect assigns to the declared type of `column`.
-fn column_dialect_type(column: &Column, resolver: &Resolver) -> Option<ast::DialectType> {
+pub(crate) fn column_dialect_type(
+    column: &Column,
+    resolver: &Resolver,
+) -> Option<ast::DialectType> {
     // FIXME(pg-catalog): a column stores only its type name, which drops the
     // array dimensions and the type modifier. Remove this check when columns
     // store an oid and a typmod.
