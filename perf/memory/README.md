@@ -286,7 +286,8 @@ The JSON report gives bytes per row at four points:
 Setup, which writes and checkpoints the rows for `update` and `delete`, is not
 measured. Before the committed measurement, the tool runs 1000 small read transactions.
 The MVCC skip maps free removed entries only after later transactions, so without
-these reads the measurement also counts the write set of the finished transaction.
+these reads the measurement also counts the entries that the finished transaction
+removed, such as the transaction itself.
 The dhat file shows the live allocations at the committed measurement as "At exit".
 The values count the bytes that the code requests, so they are the same for debug
 and optimized builds. The process RSS is higher because the allocator rounds sizes.
