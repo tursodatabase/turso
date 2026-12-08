@@ -682,6 +682,7 @@ fn delete_cascade_from_a_char_parent_row_keeps_a_longer_text_child_row(db: TempD
     // child row 'abcdefg' that references no parent row. The rows are
     // inserted before the checks are on.
     let conn = db.connect_postgres();
+    conn.inner().set_foreign_keys_enabled(false);
     conn.execute(
         "CREATE TABLE p (k char(5) PRIMARY KEY);
          CREATE TABLE c (id int PRIMARY KEY, k text REFERENCES p (k) ON DELETE CASCADE);

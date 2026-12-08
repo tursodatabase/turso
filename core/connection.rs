@@ -897,7 +897,7 @@ impl Connection {
                 crate::connection::SubqueryUnnestingMode::Auto,
             ),
             enable_load_extension: AtomicBool::new(db.can_load_extensions()),
-            fk_pragma: CompiledFlag::new(false),
+            fk_pragma: CompiledFlag::new(db.dialect_ref().enforces_foreign_keys_by_default()),
             removal_scope: RwLock::new(None),
             defer_fk_pragma: CompiledFlag::new(false),
             fk_deferred_violations: AtomicIsize::new(0),

@@ -1,16 +1,14 @@
-# Known tursopg gaps against PostgreSQL: core foreign key enforcement and
-# referential actions.
+# Foreign key enforcement and referential actions in tursopg, against
+# PostgreSQL.
 #
-# All tests here currently fail while foreign keys are off by default (see D-01
-# in gaps/errors.sqltest). Several cases (RESTRICT SQLSTATE 23001 in PG 18,
-# cross-type int->numeric and date->timestamp lookups) also guard against
-# semantic bugs that must pass once enforcement is turned on.
+# The PostgreSQL frontend checks foreign keys by default, as PostgreSQL does.
+# Most tests here match PostgreSQL and guard against regressions. The tests
+# with `@compat-gap` record the differences that remain.
 
 @database :memory:
 
 # Composite keys and MATCH SIMPLE semantics.
 
-@compat-gap "syntax:foreign-key"
 test fk-composite-match-simple-rejects-missing-parent {
     CREATE TABLE p (a int, b int, c int, PRIMARY KEY (a, b, c));
     CREATE TABLE ch (a int, b int, c int, FOREIGN KEY (a, b, c) REFERENCES p (a, b, c));
@@ -21,10 +19,7 @@ test fk-composite-match-simple-rejects-missing-parent {
 expect error {
     insert or update on table "ch" violates foreign key constraint "ch_a_b_c_fkey"
 }
-expect @tursopg {
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-composite-match-simple-delete-cascade-skips-partial-nulls {
     CREATE TABLE p (a int, b int, PRIMARY KEY (a, b));
     CREATE TABLE c (id int PRIMARY KEY, a int, b int, FOREIGN KEY (a, b) REFERENCES p (a, b) ON DELETE CASCADE);
@@ -38,14 +33,7 @@ expect {
     3|1|
     4||99
 }
-expect @tursopg {
-    1|1|2
-    2||2
-    3|1|
-    4||99
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-composite-on-update-cascade-skips-partial-nulls {
     CREATE TABLE p (a int, b int, PRIMARY KEY (a, b));
     CREATE TABLE c (id int PRIMARY KEY, a int, b int, FOREIGN KEY (a, b) REFERENCES p (a, b) ON UPDATE CASCADE);
@@ -59,13 +47,7 @@ expect {
     2||2
     3|1|
 }
-expect @tursopg {
-    1|1|2
-    2||2
-    3|1|
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-composite-on-update-set-null-clears-all-fk-columns {
     CREATE TABLE p (a int, b int, PRIMARY KEY (a, b));
     CREATE TABLE c (id int PRIMARY KEY, a int, b int, FOREIGN KEY (a, b) REFERENCES p (a, b) ON UPDATE SET NULL);
@@ -78,12 +60,7 @@ expect {
     1||
     2||2
 }
-expect @tursopg {
-    1|1|2
-    2||2
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-composite-on-delete-set-null-clears-all-fk-columns {
     CREATE TABLE p (a int, b int, PRIMARY KEY (a, b));
     CREATE TABLE c (id int PRIMARY KEY, a int, b int, FOREIGN KEY (a, b) REFERENCES p (a, b) ON DELETE SET NULL);
@@ -96,13 +73,8 @@ expect {
     1||
     2||2
 }
-expect @tursopg {
-    1|1|2
-    2||2
-}
 
 # Primary key columns at later column positions than the FK columns.
-@compat-gap "syntax:foreign-key"
 test fk-pk-at-later-column-positions-blocks-parent-delete {
     CREATE TABLE p (a int, b int, c int, d int, e int, PRIMARY KEY (d, e));
     CREATE TABLE ch (d int, e int, FOREIGN KEY (d, e) REFERENCES p);
@@ -114,10 +86,7 @@ test fk-pk-at-later-column-positions-blocks-parent-delete {
 expect error {
     update or delete on table "p" violates foreign key constraint "ch_d_e_fkey" on table "ch"
 }
-expect @tursopg {
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-pk-at-later-column-positions-blocks-parent-update {
     CREATE TABLE p (a int, b int, c int, d int, e int, PRIMARY KEY (d, e));
     CREATE TABLE ch (d int, e int, FOREIGN KEY (d, e) REFERENCES p);
@@ -129,12 +98,9 @@ test fk-pk-at-later-column-positions-blocks-parent-update {
 expect error {
     update or delete on table "p" violates foreign key constraint "ch_d_e_fkey" on table "ch"
 }
-expect @tursopg {
-}
 
 # SET DEFAULT, NO ACTION, and RESTRICT semantics.
 
-@compat-gap "syntax:foreign-key"
 test fk-parent-update-key-blocked {
     CREATE TABLE p (id int PRIMARY KEY);
     CREATE TABLE c (id int PRIMARY KEY, pid int REFERENCES p (id));
@@ -146,10 +112,7 @@ test fk-parent-update-key-blocked {
 expect error {
     update or delete on table "p" violates foreign key constraint "c_pid_fkey" on table "c"
 }
-expect @tursopg {
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-on-delete-set-default-moves-to-default-parent {
     CREATE TABLE p (id int PRIMARY KEY);
     CREATE TABLE c (id int PRIMARY KEY, pid int DEFAULT 0 REFERENCES p (id) ON DELETE SET DEFAULT);
@@ -161,11 +124,7 @@ test fk-on-delete-set-default-moves-to-default-parent {
 expect {
     10|0
 }
-expect @tursopg {
-    10|1
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-on-delete-set-default-missing-default-parent-fails {
     CREATE TABLE p (id int PRIMARY KEY);
     CREATE TABLE c (id int PRIMARY KEY, pid int DEFAULT 0 REFERENCES p (id) ON DELETE SET DEFAULT);
@@ -177,10 +136,7 @@ test fk-on-delete-set-default-missing-default-parent-fails {
 expect error {
     insert or update on table "c" violates foreign key constraint "c_pid_fkey"
 }
-expect @tursopg {
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-on-delete-set-default-without-default-sets-null {
     CREATE TABLE p (id int PRIMARY KEY);
     CREATE TABLE c (id int PRIMARY KEY, pid int REFERENCES p (id) ON DELETE SET DEFAULT);
@@ -192,11 +148,7 @@ test fk-on-delete-set-default-without-default-sets-null {
 expect {
     10|
 }
-expect @tursopg {
-    10|1
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-on-update-set-default-moves-to-default-parent {
     CREATE TABLE p (id int PRIMARY KEY);
     CREATE TABLE c (id int PRIMARY KEY, pid int DEFAULT 0 REFERENCES p (id) ON UPDATE SET DEFAULT);
@@ -208,11 +160,7 @@ test fk-on-update-set-default-moves-to-default-parent {
 expect {
     10|0
 }
-expect @tursopg {
-    10|1
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-on-update-set-default-missing-default-parent-fails {
     CREATE TABLE p (id int PRIMARY KEY);
     CREATE TABLE c (id int PRIMARY KEY, pid int DEFAULT 0 REFERENCES p (id) ON UPDATE SET DEFAULT);
@@ -224,12 +172,9 @@ test fk-on-update-set-default-missing-default-parent-fails {
 expect error {
     insert or update on table "c" violates foreign key constraint "c_pid_fkey"
 }
-expect @tursopg {
-}
 
 # PostgreSQL 18 reports RESTRICT violations with SQLSTATE 23001
 # (restrict_violation) rather than 23503.
-@compat-gap "syntax:foreign-key"
 test fk-on-delete-restrict-returns-23001 {
     CREATE TABLE p (id int PRIMARY KEY);
     CREATE TABLE c (pid int REFERENCES p (id) ON DELETE RESTRICT);
@@ -241,12 +186,9 @@ test fk-on-delete-restrict-returns-23001 {
 expect error {
     update or delete on table "p" violates RESTRICT setting of foreign key constraint "c_pid_fkey" on table "c"
 }
-expect @tursopg {
-}
 
 # Contrast with fk-on-update-no-action-allows-single-statement-key-shift:
 # ON UPDATE RESTRICT checks each updated row immediately and blocks the shift.
-@compat-gap "syntax:foreign-key"
 test fk-on-update-restrict-blocks-single-statement-key-shift {
     CREATE TABLE p (id int PRIMARY KEY);
     CREATE TABLE c (pid int REFERENCES p (id) ON UPDATE RESTRICT);
@@ -258,13 +200,10 @@ test fk-on-update-restrict-blocks-single-statement-key-shift {
 expect error {
     update or delete on table "p" violates RESTRICT setting of foreign key constraint "c_pid_fkey" on table "c"
 }
-expect @tursopg {
-}
 
 # Multiple foreign keys on the same row, cascade chains, and self-references.
 
 # Several RI-induced updates on the same child row must all apply.
-@compat-gap "syntax:foreign-key"
 test fk-multiple-fks-on-same-row-update-cascade-and-delete-set-null {
     CREATE TABLE users (id int PRIMARY KEY);
     CREATE TABLE tasks (
@@ -286,15 +225,8 @@ expect {
     1|1||
     3|||
 }
-expect @tursopg {
-    1|1||
-    3|3|3|3
-    1|1||
-    3|3|3|3
-}
 
 # Self-referential FK with ON UPDATE CASCADE (PostgreSQL bug #6268).
-@compat-gap "syntax:foreign-key"
 test fk-self-reference-on-update-cascade {
     CREATE TABLE selfref (
         a int PRIMARY KEY,
@@ -309,12 +241,7 @@ expect {
     1|1
     456|456
 }
-expect @tursopg {
-    1|1
-    456|0
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-self-reference-on-delete-cascade-chain {
     CREATE TABLE t (id int PRIMARY KEY, pid int REFERENCES t (id) ON DELETE CASCADE);
     INSERT INTO t VALUES (1, NULL), (2, 1), (3, 2), (4, NULL);
@@ -324,13 +251,7 @@ test fk-self-reference-on-delete-cascade-chain {
 expect {
     4
 }
-expect @tursopg {
-    2
-    3
-    4
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-self-reference-rejects-missing-parent {
     CREATE TABLE t (id int PRIMARY KEY, pid int REFERENCES t (id));
     INSERT INTO t VALUES (1, 99);
@@ -339,10 +260,7 @@ test fk-self-reference-rejects-missing-parent {
 expect error {
     insert or update on table "t" violates foreign key constraint "t_pid_fkey"
 }
-expect @tursopg {
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-self-reference-no-action-blocks-orphaning-update {
     CREATE TABLE t (a int PRIMARY KEY, b int REFERENCES t (a));
     INSERT INTO t VALUES (1, 1);
@@ -352,10 +270,7 @@ test fk-self-reference-no-action-blocks-orphaning-update {
 expect error {
     update or delete on table "t" violates foreign key constraint "t_b_fkey" on table "t"
 }
-expect @tursopg {
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-three-level-on-delete-cascade {
     CREATE TABLE gp (id int PRIMARY KEY);
     CREATE TABLE p (id int PRIMARY KEY, gpid int REFERENCES gp (id) ON DELETE CASCADE);
@@ -369,12 +284,7 @@ test fk-three-level-on-delete-cascade {
 expect {
     20|200
 }
-expect @tursopg {
-    10|100
-    20|200
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-cascade-blocked-by-grandchild-no-action {
     CREATE TABLE gp (id int PRIMARY KEY);
     CREATE TABLE p (id int PRIMARY KEY, gpid int REFERENCES gp (id) ON DELETE CASCADE);
@@ -388,14 +298,12 @@ test fk-cascade-blocked-by-grandchild-no-action {
 expect error {
     update or delete on table "p" violates foreign key constraint "c_pid_fkey" on table "c"
 }
-expect @tursopg {
-}
 
-# Cross-type, stored generated column, and enum runtime enforcement.
-# Matching-row cases live in foreign-keys.sqltest so turning FKs on catches
-# both false rejections and missed rejections.
+# Cross-type, stored generated column, and enum runtime enforcement. A test
+# that a row without a parent is refused goes with a test that a row with a
+# parent is accepted, so that both false rejections and missed rejections
+# show. Most tests of rows with a parent are in foreign-keys.sqltest.
 
-@compat-gap "syntax:foreign-key"
 test fk-cross-type-int-to-numeric-rejects-orphan {
     CREATE TABLE p (id numeric PRIMARY KEY);
     CREATE TABLE c (pid int REFERENCES p (id));
@@ -406,10 +314,7 @@ test fk-cross-type-int-to-numeric-rejects-orphan {
 expect error {
     insert or update on table "c" violates foreign key constraint "c_pid_fkey"
 }
-expect @tursopg {
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-cross-type-int8-to-int4-rejects-orphan {
     CREATE TABLE p (id int4 PRIMARY KEY);
     CREATE TABLE c (pid int8 REFERENCES p (id));
@@ -420,10 +325,7 @@ test fk-cross-type-int8-to-int4-rejects-orphan {
 expect error {
     insert or update on table "c" violates foreign key constraint "c_pid_fkey"
 }
-expect @tursopg {
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-cross-type-int8-outside-int4-range-rejected {
     CREATE TABLE p (id int4 PRIMARY KEY);
     CREATE TABLE c (pid int8 REFERENCES p (id));
@@ -434,10 +336,7 @@ test fk-cross-type-int8-outside-int4-range-rejected {
 expect error {
     insert or update on table "c" violates foreign key constraint "c_pid_fkey"
 }
-expect @tursopg {
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-cross-type-date-to-timestamp-rejects-orphan {
     CREATE TABLE p (ts timestamp PRIMARY KEY);
     CREATE TABLE c (d date REFERENCES p (ts));
@@ -448,10 +347,27 @@ test fk-cross-type-date-to-timestamp-rejects-orphan {
 expect error {
     insert or update on table "c" violates foreign key constraint "c_d_fkey"
 }
-expect @tursopg {
-}
 
+# ON UPDATE CASCADE gives the date child row the date of its new timestamp
+# parent key, which here is the date it already had. PostgreSQL checks the
+# child row only when its key changes (RI_FKey_fk_upd_check_required), so it
+# keeps the row although no parent row is at its midnight now. tursopg
+# checks the cascaded row and refuses the UPDATE.
 @compat-gap "syntax:foreign-key"
+test fk-cross-type-date-to-timestamp-cascade-within-the-same-day {
+    CREATE TABLE p (ts timestamp PRIMARY KEY);
+    CREATE TABLE c (d date REFERENCES p (ts) ON UPDATE CASCADE);
+    INSERT INTO p VALUES ('2024-01-01 00:00:00');
+    INSERT INTO c VALUES ('2024-01-01');
+    UPDATE p SET ts = '2024-01-01 12:00:00';
+    SELECT d FROM c;
+}
+expect {
+    2024-01-01
+}
+@sqlstate 23503
+expect @tursopg error {}
+
 test fk-cross-type-text-to-varchar-rejects-orphan {
     CREATE TABLE p (code varchar(4) PRIMARY KEY);
     CREATE TABLE c (code text REFERENCES p (code));
@@ -462,10 +378,7 @@ test fk-cross-type-text-to-varchar-rejects-orphan {
 expect error {
     insert or update on table "c" violates foreign key constraint "c_code_fkey"
 }
-expect @tursopg {
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-generated-column-child-rejects-orphan {
     CREATE TABLE p (x int PRIMARY KEY);
     CREATE TABLE c (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED REFERENCES p (x));
@@ -476,10 +389,7 @@ test fk-generated-column-child-rejects-orphan {
 expect error {
     insert or update on table "c" violates foreign key constraint "c_b_fkey"
 }
-expect @tursopg {
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-enum-child-rejects-orphan {
     CREATE TYPE fk_color AS ENUM ('red', 'blue');
     CREATE TABLE p (id fk_color PRIMARY KEY);
@@ -491,10 +401,7 @@ test fk-enum-child-rejects-orphan {
 expect error {
     insert or update on table "c" violates foreign key constraint "c_pid_fkey"
 }
-expect @tursopg {
-}
 
-@compat-gap "syntax:foreign-key"
 test fk-enum-parent-delete-blocked {
     CREATE TYPE fk_color AS ENUM ('red', 'blue');
     CREATE TABLE p (id fk_color PRIMARY KEY);
@@ -506,6 +413,4 @@ test fk-enum-parent-delete-blocked {
 @sqlstate 23503
 expect error {
     update or delete on table "p" violates foreign key constraint "c_pid_fkey" on table "c"
-}
-expect @tursopg {
 }

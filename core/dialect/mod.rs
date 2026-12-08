@@ -597,6 +597,13 @@ pub trait Dialect: Send + Sync + 'static {
     /// the keys were created.
     fn foreign_key_order(&self) -> ForeignKeyOrder;
 
+    /// Whether a new connection checks foreign keys. The connection can
+    /// change it later with [crate::Connection::set_foreign_keys_enabled].
+    ///
+    /// PostgreSQL always checks foreign keys. SQLite checks them only after
+    /// `PRAGMA foreign_keys = ON`.
+    fn enforces_foreign_keys_by_default(&self) -> bool;
+
     /// Whether `ON DELETE RESTRICT` and `ON UPDATE RESTRICT` fail a statement
     /// before the row is deleted or updated and before the action of any
     /// other key runs, when a child row references the old key.
