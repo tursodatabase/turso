@@ -5427,7 +5427,6 @@ pub fn op_auto_commit(
     // checking the main DB is sufficient to choose the MVCC vs WAL path.
     let mv_store = connection.mv_store();
     let conn = connection.clone();
-    let fk_on = conn.foreign_keys_enabled();
     let had_autocommit = conn.auto_commit.load(Ordering::SeqCst); // true, not in tx
 
     // Drive any multi-step commit/rollback that's already in progress.
@@ -5443,25 +5442,11 @@ pub fn op_auto_commit(
             *rollback,
         );
         let res = state.done_or_suspend(res);
-        // Only clear after a final, successful non-rollback COMMIT.
-        if fk_on
-            && !*rollback
-            && matches!(
-                res,
-                Ok(InsnFunctionStepResult::Step | InsnFunctionStepResult::Done)
-            )
-        {
-            conn.clear_deferred_foreign_key_violations();
-        }
         if matches!(
             res,
             Ok(InsnFunctionStepResult::Step | InsnFunctionStepResult::Done)
         ) {
-            if !*rollback {
-                conn.index_methods_on_transaction_committed();
-            }
-            conn.clear_tx_poison();
-            conn.clear_named_savepoints();
+            conn.finish_transaction(pager, *rollback)?;
         }
         return res;
     }
@@ -5620,26 +5605,7 @@ pub fn op_auto_commit(
         IOResult::Done(_) => InsnFunctionStepResult::Done,
         IOResult::IO(io) => return Ok(state.suspend_on_io(io)),
     };
-
-    if mv_store.is_none() {
-        // A stale savepoint with the same name from a previous transaction
-        // can be matched by a future ROLLBACK TO and undo unrelated pages.
-        // See fuzz regression in `named_savepoint_differential_fuzz`.
-        conn.clear_pager_savepoints(pager)?;
-    }
-
-    // Clear deferred FK counters only after FINAL success of COMMIT/ROLLBACK.
-    if fk_on {
-        conn.clear_deferred_foreign_key_violations();
-    }
-
-    // Reset CDC transaction ID after successful COMMIT or ROLLBACK.
-    conn.set_cdc_transaction_id(-1);
-    if matches!(tx_op, TxOp::Commit) {
-        conn.index_methods_on_transaction_committed();
-    }
-    conn.clear_tx_poison();
-    conn.clear_named_savepoints();
+    conn.finish_transaction(pager, *rollback)?;
 
     Ok(res)
 }
