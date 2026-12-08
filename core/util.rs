@@ -2191,10 +2191,7 @@ pub fn visit_expr_with_subqueries<V: AstVisitor>(expr: &ast::Expr, visitor: &mut
 
 /// Rewrite all expressions in a SELECT tree, including CTEs, compounds, ORDER BY,
 /// LIMIT/OFFSET, FROM/JOIN subqueries, and window clauses.
-pub(crate) fn rewrite_select_expressions<F>(
-    select: &mut ast::Select,
-    rewrite_expr: &mut F,
-) -> Result<()>
+pub fn rewrite_select_expressions<F>(select: &mut ast::Select, rewrite_expr: &mut F) -> Result<()>
 where
     F: FnMut(&mut ast::Expr) -> Result<()>,
 {
