@@ -238,3 +238,12 @@ test a-prepend-cannot-pass-the-smallest-subscript {
 }
 @sqlstate 22003
 expect error {}
+
+test array-length-of-an-empty-array-is-null {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{}');
+    SELECT array_length(a, 1) IS NULL, cardinality(a) FROM t;
+}
+expect {
+    t|0
+}

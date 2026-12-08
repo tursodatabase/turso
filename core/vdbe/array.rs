@@ -357,8 +357,7 @@ pub(crate) fn compute_array_lower_bound(val: &Value) -> Option<i64> {
 /// walker recurses into element zero `dim - 1` times.
 ///
 /// Returns `None` for NULL or non-array input, for `dim < 1`, for an empty
-/// array when `dim > 1` (no element zero to peek into), and for `dim` deeper
-/// than the array's actual nesting. Matches PostgreSQL's
+/// array, and for `dim` deeper than the array's actual nesting. Matches PostgreSQL's
 /// `array_length(arr, dim)` contract — except Turso doesn't track per-
 /// dimension lower bounds, so `array_upper(arr, dim)` equals this function
 /// for all valid `dim`.
@@ -367,7 +366,7 @@ pub(crate) fn compute_array_length_at_dim(val: &Value, dim: i64) -> Option<i64> 
         return None;
     }
     if dim == 1 {
-        return compute_array_length(val);
+        return compute_array_length(val).filter(|length| *length > 0);
     }
     // dim > 1: peek into element zero and recurse. Uniform-shape arrays let
     // us answer "length at depth N" by looking at any element at depth 1;
