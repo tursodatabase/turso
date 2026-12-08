@@ -250,6 +250,7 @@ pub enum CatalogCmd<'a> {
     AlterColumn(AlterColumn<'a>),
     AddColumn(AddColumn<'a>),
     DropColumn(DropColumn<'a>),
+    AddConstraint(AddConstraint<'a>),
     CreateTrigger(CreateTrigger<'a>),
     DropTrigger(DropTrigger<'a>),
     CreateVirtualTable(CreateVirtualTable<'a>),
@@ -487,6 +488,22 @@ pub struct AddColumn<'a> {
     pub namespace: NamespaceId,
     pub name: &'a str,
     pub table: &'a BTreeTable,
+    pub statement: &'a str,
+}
+
+/// A table that gets a new constraint. `table` is the table with the new
+/// constraint. A new UNIQUE constraint has an automatic index that enforces it.
+/// The statement creates the storage of that index before it gives this command
+/// to the catalog.
+#[derive(Debug, Clone, Copy)]
+pub struct AddConstraint<'a> {
+    pub namespace: NamespaceId,
+    pub name: &'a str,
+    pub table: &'a BTreeTable,
+    /// The name of the new constraint, None when the statement gave none.
+    pub constraint_name: Option<&'a str>,
+    /// The automatic index of a new UNIQUE constraint.
+    pub automatic_index: Option<&'a AutomaticIndex>,
     pub statement: &'a str,
 }
 

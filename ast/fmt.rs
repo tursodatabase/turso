@@ -1666,6 +1666,10 @@ impl WriteSql for AlterTableBody {
                 s.keyword("COLUMN")?;
                 name.write_sql(s, context)
             }
+            Self::AddConstraint(constraint) => {
+                s.keyword("ADD")?;
+                constraint.write_sql(s, context)
+            }
             Self::OwnerTo { role, .. } => {
                 s.text("OWNER")?;
                 s.keyword("TO")?;

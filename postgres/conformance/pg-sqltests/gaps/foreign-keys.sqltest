@@ -382,3 +382,17 @@ expect error {
 expect @tursopg error {
     domain constraint REFERENCES is not supported
 }
+
+# PostgreSQL refuses a foreign key if it cannot compare the key columns with the
+# columns that the key references. tursopg does not check the types of the key
+# columns, in CREATE TABLE or in ALTER TABLE.
+@compat-gap "syntax:foreign-key"
+test add-foreign-key-with-key-columns-of-incompatible-types {
+    CREATE TABLE owners (id int PRIMARY KEY);
+    CREATE TABLE pets (owner_email text);
+    ALTER TABLE pets ADD FOREIGN KEY (owner_email) REFERENCES owners (id);
+}
+@sqlstate 42804
+expect error {foreign key constraint "pets_owner_email_fkey" cannot be implemented}
+expect @tursopg {
+}

@@ -103,6 +103,21 @@ impl DialectChecks for DialectThatCannotParse {
     ) -> Result<()> {
         Ok(())
     }
+
+    fn check_condition_type(
+        &self,
+        _construct: &str,
+        _condition: &ast::Expr,
+        _source: &dyn Fn() -> CastSource,
+        _domain: &dyn Fn() -> Option<String>,
+        _condition_type: &TypeRef,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_index_key_type(&self, _column_type: &TypeRef, _base_type: &TypeRef) -> Result<()> {
+        Ok(())
+    }
 }
 
 fn asked_to_parse(sql: &str) -> LimboError {
