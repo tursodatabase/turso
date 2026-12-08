@@ -1067,13 +1067,9 @@ impl DialectChecks for PostgresDialect {
         table: &str,
     ) -> Result<()> {
         let dropped_namespace = connection.namespace_being_dropped();
-        let truncated_tables = (removal == TableRemoval::Truncate)
-            .then(|| {
-                connection
-                    .context::<crate::settings::PgSessionState>()
-                    .and_then(crate::settings::PgSessionState::truncated_tables)
-            })
-            .flatten();
+        let removed_together = connection
+            .context::<crate::settings::PgSessionState>()
+            .and_then(crate::settings::PgSessionState::removed_together);
         let mut referencing = Vec::new();
         for child_namespace in schema.namespace_ids() {
             if dropped_namespace == Some(child_namespace) {
@@ -1086,7 +1082,7 @@ impl DialectChecks for PostgresDialect {
                 if child_namespace == namespace && btree.name.is(table) {
                     continue;
                 }
-                if truncated_tables.as_deref().is_some_and(|tables| {
+                if removed_together.as_deref().is_some_and(|tables| {
                     tables
                         .iter()
                         .any(|(ns, name)| *ns == child_namespace && btree.name.is(name))

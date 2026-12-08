@@ -699,6 +699,17 @@ test fk-drop-several-tables-refuses-when-outside-fk-references-one {
 @sqlstate 2BP01
 expect error {cannot drop desired object\(s\) because other objects depend on them}
 
+test fk-drop-tables-in-a-foreign-key-cycle-in-one-statement {
+    CREATE TABLE a (id int PRIMARY KEY, bid int);
+    CREATE TABLE b (id int PRIMARY KEY, aid int REFERENCES a(id));
+    ALTER TABLE a ADD CONSTRAINT a_bid_fkey FOREIGN KEY (bid) REFERENCES b(id);
+    DROP TABLE a, b;
+    SELECT count(*) FROM pg_class WHERE relname IN ('a', 'b');
+}
+expect {
+    0
+}
+
 test fk-self-reference-truncate-and-drop {
     CREATE TABLE t (id int PRIMARY KEY, parent int REFERENCES t(id));
     INSERT INTO t VALUES (1, NULL), (2, 1);
@@ -761,6 +772,20 @@ test fk-truncate-several-refuses-when-outside-fk-references-one {
 }
 @sqlstate 0A000
 expect error {cannot truncate a table referenced in a foreign key constraint}
+
+test fk-truncate-tables-in-a-foreign-key-cycle-in-one-statement {
+    CREATE TABLE a (id int PRIMARY KEY, bid int);
+    CREATE TABLE b (id int PRIMARY KEY, aid int REFERENCES a(id));
+    ALTER TABLE a ADD CONSTRAINT a_bid_fkey FOREIGN KEY (bid) REFERENCES b(id);
+    INSERT INTO a VALUES (1, NULL);
+    INSERT INTO b VALUES (1, 1);
+    UPDATE a SET bid = 1;
+    TRUNCATE a, b;
+    SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b);
+}
+expect {
+    0|0
+}
 
 test fk-truncate-duplicate-table-in-list {
     CREATE TABLE a (id int);

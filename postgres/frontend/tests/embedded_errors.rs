@@ -3125,3 +3125,40 @@ fn truncate_of_several_tables_rolls_back_and_rechecks_when_prepared() {
     assert_eq!(exec_err(&conn, "TRUNCATE p, c").sqlstate, "25006");
     conn.execute("ROLLBACK").unwrap();
 }
+
+#[test]
+fn removal_of_tables_in_a_foreign_key_cycle_together_succeeds() {
+    let (_io, conn) = pg_connection_with_fk();
+    let create_cycle = |conn: &Connection| {
+        conn.execute("CREATE TABLE a (id INT PRIMARY KEY, bid INT)")
+            .unwrap();
+        conn.execute("CREATE TABLE b (id INT PRIMARY KEY, aid INT REFERENCES a(id))")
+            .unwrap();
+        conn.execute("ALTER TABLE a ADD CONSTRAINT a_bid_fkey FOREIGN KEY (bid) REFERENCES b(id)")
+            .unwrap();
+        conn.execute("INSERT INTO a VALUES (1, NULL)").unwrap();
+        conn.execute("INSERT INTO b VALUES (1, 1)").unwrap();
+        conn.execute("UPDATE a SET bid = 1").unwrap();
+    };
+    create_cycle(&conn);
+
+    conn.execute("TRUNCATE a, b").unwrap();
+    for table in ["a", "b"] {
+        let rows = conn
+            .prepare(format!("SELECT count(*) FROM {table}"))
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows[0][0], Value::from_i64(0), "{table} must be empty");
+    }
+
+    conn.execute("DROP TABLE a, b").unwrap();
+    create_cycle(&conn);
+    conn.execute("DROP TABLE b, a").unwrap();
+    let rows = conn
+        .prepare("SELECT count(*) FROM pg_class WHERE relname IN ('a', 'b')")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(rows[0][0], Value::from_i64(0));
+}

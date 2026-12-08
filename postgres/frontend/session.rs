@@ -916,13 +916,18 @@ enum CommandContext {
     DropSchema {
         schema: String,
     },
-    /// One statement of a DROP of tables or views with CASCADE.
-    Cascade,
+    /// One statement of a DROP of tables or views with CASCADE. `relations`
+    /// are all the relations that the DROP removes.
+    Cascade {
+        relations: Arc<[Relation]>,
+    },
     /// One statement of a DROP of several tables or views without CASCADE.
-    DropSeveral,
+    DropSeveral {
+        relations: Arc<[Relation]>,
+    },
     /// One statement of a TRUNCATE of several tables.
     TruncateSeveral {
-        tables: Arc<[Relation]>,
+        relations: Arc<[Relation]>,
     },
 }
 
@@ -1058,21 +1063,47 @@ impl DeferredExecution {
                 }
                 result.map_err(|error| unsupported_cascade_to_other_schemas(&schema, error))
             }
-            CommandContext::Cascade => self
-                .run_phase_inner(inner)
-                .map_err(unsupported_cascade_to_other_objects),
-            CommandContext::DropSeveral => self
-                .run_phase_inner(inner)
-                .map_err(crate::error::several_dropped_objects_have_dependents),
-            CommandContext::TruncateSeveral { tables } => {
-                let tables = Arc::clone(tables);
-                let state = session_state(&conn)?;
-                state.set_truncated_tables(Some(tables));
-                let result = self.run_phase_inner(inner);
-                state.set_truncated_tables(None);
-                result
+            CommandContext::Cascade { relations } => {
+                let relations = Arc::clone(relations);
+                self.run_removing_together(inner, relations)
+                    .map_err(unsupported_cascade_to_other_objects)
+            }
+            CommandContext::DropSeveral { relations } => {
+                let relations = Arc::clone(relations);
+                self.run_removing_together(inner, relations)
+                    .map_err(crate::error::several_dropped_objects_have_dependents)
+            }
+            CommandContext::TruncateSeveral { relations } => {
+                let relations = Arc::clone(relations);
+                self.run_removing_together(inner, relations)
             }
         }
+    }
+
+    /// Runs one statement of a DROP or TRUNCATE that removes `relations`
+    /// together. As in PostgreSQL, a foreign key between two of them does not
+    /// stop the removal, even in a cycle, so the statement runs without
+    /// foreign key enforcement. `check_table_removal` refuses foreign keys
+    /// from tables outside `relations`, and the savepoint around the
+    /// statements undoes the ones that ran before a refusal.
+    fn run_removing_together(
+        &mut self,
+        inner: &mut Statement,
+        relations: Arc<[Relation]>,
+    ) -> Result<IOResult<()>> {
+        let conn = Arc::clone(&self.pg_conn.conn);
+        let state = session_state(&conn)?;
+        state.set_removed_together(Some(relations));
+        let foreign_keys_enabled = conn.foreign_keys_enabled();
+        if foreign_keys_enabled {
+            conn.set_foreign_keys_enabled(false);
+        }
+        let result = self.run_phase_inner(inner);
+        if foreign_keys_enabled {
+            conn.set_foreign_keys_enabled(true);
+        }
+        state.set_removed_together(None);
+        result
     }
 
     fn run_phase_inner(&mut self, inner: &mut Statement) -> Result<IOResult<()>> {
@@ -2945,21 +2976,26 @@ fn drop_relations_commands(
             ));
         }
     }
-    for relation in dropped {
+    for relation in &dropped {
         let target_sql = targets
             .iter()
-            .find(|(target, _)| *target == relation)
+            .find(|(target, _)| target == relation)
             .map(|(_, sql)| sql.clone());
-        statements.extend(target_sql.or_else(|| drop_view_sql(&schema, &relation)));
+        statements.extend(target_sql.or_else(|| drop_view_sql(&schema, relation)));
     }
+    let relations: Arc<[Relation]> = dropped.into();
     Ok(statements
         .into_iter()
         .map(|sql| DeferredStatement {
             command: DeferredCommand::Postgres(sql),
             context: if stmt.cascade {
-                CommandContext::Cascade
+                CommandContext::Cascade {
+                    relations: Arc::clone(&relations),
+                }
             } else {
-                CommandContext::DropSeveral
+                CommandContext::DropSeveral {
+                    relations: Arc::clone(&relations),
+                }
             },
         })
         .collect())
@@ -2981,13 +3017,13 @@ fn truncate_commands(
             statements.push(sql.clone());
         }
     }
-    let tables: Arc<[Relation]> = ordered.into();
+    let relations: Arc<[Relation]> = ordered.into();
     Ok(statements
         .into_iter()
         .map(|sql| DeferredStatement {
             command: DeferredCommand::Postgres(sql),
             context: CommandContext::TruncateSeveral {
-                tables: Arc::clone(&tables),
+                relations: Arc::clone(&relations),
             },
         })
         .collect())
