@@ -753,36 +753,64 @@ impl Dialect for PostgresDialect {
 impl DialectTyping for PostgresDialect {
     fn type_expr(
         &self,
-        _expr: &mut turso_core::ast::Expr,
-        _context: &dyn turso_core::ast::TypingContext,
+        expr: &mut turso_core::ast::Expr,
+        context: &dyn turso_core::ast::TypingContext,
     ) -> Result<()> {
+        crate::typing_hook::type_expr(expr, context);
         Ok(())
     }
 
-    fn is_strict(&self, _function: turso_core::ast::FunctionId) -> bool {
-        unreachable!("PostgresDialect writes no typed calls yet")
+    fn is_strict(&self, function: turso_core::ast::FunctionId) -> bool {
+        use turso_pg_typing::Catalog;
+        // The typer takes each function of a typed call from
+        // pg_operator.oprcode or pg_cast.castfunc, so pg_proc has it.
+        turso_pg_typing::Builtins
+            .function(function.0)
+            .expect("the function of a typed call is a pg_proc row")
+            .strict
     }
 
-    fn declared_type(&self, _name: &str) -> Option<turso_core::ast::DialectType> {
-        None
+    // FIXME(pg-catalog): looks up the stored type name in pg_type, because
+    // columns don't store an oid (pg_attribute.atttypid, atttypmod). The
+    // translator writes int8, int2, bool and text as bigint, smallint,
+    // boolean and TEXT, in columns and in casts, and the frontend registers
+    // these types under those names. They are not typnames, so columns and
+    // casts of these types get no type, and the typer types no expression
+    // that has one. Names that are typnames in the translator and in the
+    // registry, and columns that store an oid and a typmod, replace this.
+    fn declared_type(&self, name: &str) -> Option<turso_core::ast::DialectType> {
+        turso_pg_typing::type_named(name, &turso_pg_typing::Builtins)
     }
 
     fn common_type(
         &self,
-        _inputs: &[turso_core::ast::DialectType],
+        inputs: &[turso_core::ast::DialectType],
     ) -> Option<turso_core::ast::DialectType> {
-        unreachable!("PostgresDialect assigns no dialect types")
+        turso_pg_typing::common_type(inputs, &turso_pg_typing::Builtins)
     }
 
     fn coerce(
         &self,
-        _expr: &turso_core::ast::Expr,
-        _from: turso_core::ast::DialectType,
-        _to: turso_core::ast::DialectType,
-        _context: turso_core::dialect::CastContext,
-        _engine: &dyn turso_core::ast::TypingContext,
+        expr: &turso_core::ast::Expr,
+        from: turso_core::ast::DialectType,
+        to: turso_core::ast::DialectType,
+        context: turso_core::dialect::CastContext,
+        engine: &dyn turso_core::ast::TypingContext,
     ) -> Option<turso_core::ast::Expr> {
-        unreachable!("PostgresDialect assigns no dialect types")
+        let context = match context {
+            turso_core::dialect::CastContext::Implicit => turso_pg_typing::Coercion::Implicit,
+            turso_core::dialect::CastContext::Assignment => turso_pg_typing::Coercion::Assignment,
+            turso_core::dialect::CastContext::Explicit => turso_pg_typing::Coercion::Explicit,
+        };
+        turso_pg_typing::coerce(
+            expr.clone(),
+            from,
+            to,
+            context,
+            &turso_pg_typing::Builtins,
+            engine,
+        )
+        .ok()
     }
 }
 

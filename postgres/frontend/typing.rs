@@ -175,8 +175,10 @@ fn literal_type(literal: &ast::Literal, typer: &ExprTyper) -> ExprType {
     }
 }
 
-/// The engine's type for the type `ty` that the typer gave: the type that the
-/// schema registers under the `typname` of its pg_type row.
+/// The engine's type for pg_type oid `ty`, looked up by its typname.
+// FIXME(pg-catalog): exists only because the hand-written type_of still runs on
+// typed nodes and the schema registers types by name. Remove it with type_of
+// once the typer types every node.
 fn registered_type_of(ty: ast::TypeId, typer: &ExprTyper) -> ExprType {
     let row = turso_pg_catalog::PgType::by_oid(ty.0).expect("the typer gives only pg_type oids");
     registered(typer, row.typname)
