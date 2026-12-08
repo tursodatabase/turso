@@ -747,8 +747,13 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                     // Fast path: serialize the visible version straight into our
                     // reusable record — like the btree cursor does with a cell —
                     // instead of cloning a `Row` first.
-                    self.db
-                        .read_visible_into_record(self.snapshot, row_id, versions, record)?
+                    self.db.read_visible_into_record(
+                        self.snapshot,
+                        row_id,
+                        versions,
+                        record,
+                        cursor_work(&self.work),
+                    )?
                 } else {
                     // Cold fallback (seek-positioned, no cached chain): point
                     // lookup, then serialize.
@@ -756,10 +761,12 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                         MvccCursorType::Index(_) => Some(self.table_id),
                         MvccCursorType::Table => None,
                     };
-                    match self
-                        .db
-                        .read_from_table_or_index(self.tx_id, row_id, maybe_index_id)?
-                    {
+                    match self.db.read_from_table_or_index_counted(
+                        self.tx_id,
+                        row_id,
+                        maybe_index_id,
+                        cursor_work(&self.work),
+                    )? {
                         Some(row) => {
                             record.invalidate();
                             record.start_serialization(row.payload())?;
@@ -810,16 +817,23 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         // Scan path: the range iterator already resolved this row's version
         // chain, so read it directly instead of a second skiplist lookup.
         if let Some(versions) = versions {
-            return self
-                .db
-                .read_visible_from_versions(self.snapshot, row_id, versions);
+            return self.db.read_visible_from_versions(
+                self.snapshot,
+                row_id,
+                versions,
+                cursor_work(&self.work),
+            );
         }
         let maybe_index_id = match &self.mv_cursor_type {
             MvccCursorType::Index(_) => Some(self.table_id),
             MvccCursorType::Table => None,
         };
-        self.db
-            .read_from_table_or_index(self.tx_id, row_id, maybe_index_id)
+        self.db.read_from_table_or_index_counted(
+            self.tx_id,
+            row_id,
+            maybe_index_id,
+            cursor_work(&self.work),
+        )
     }
 
     pub fn close(self) -> Result<()> {
@@ -1371,7 +1385,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 work.visibility_check();
                 let versions = entry.value().read();
                 let ChainView::Visible(version) =
-                    db.view_of_versions(snapshot, table_id, key, &versions)?
+                    db.view_of_versions(snapshot, table_id, key, &versions, work)?
                 else {
                     continue;
                 };
@@ -1405,7 +1419,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             let row = if comes_first(key) {
                 work.visibility_check();
                 if db
-                    .find_visible_version(snapshot, &entry.value().read())?
+                    .find_visible_version(snapshot, &entry.value().read(), work)?
                     .is_none()
                 {
                     continue;
@@ -1476,6 +1490,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             key,
             versions,
             self.take_eq_payload(),
+            cursor_work(&self.work),
         )
     }
 
@@ -2030,7 +2045,12 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                         self.query_btree_version_is_valid(&row_id.row_id)?
                     } else {
                         self.db
-                            .read_from_table_or_index(self.tx_id, row_id, maybe_index_id)?
+                            .read_from_table_or_index_counted(
+                                self.tx_id,
+                                row_id,
+                                maybe_index_id,
+                                cursor_work(&self.work),
+                            )?
                             .is_some()
                     };
                     if visible {
@@ -2190,7 +2210,12 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
         // FIXME: set btree to somewhere close to this rowid?
         if self
             .db
-            .read_from_table_or_index(self.tx_id, &row.id, maybe_index_id)?
+            .read_from_table_or_index_counted(
+                self.tx_id,
+                &row.id,
+                maybe_index_id,
+                cursor_work(&self.work),
+            )?
             .is_some()
         {
             let updated = self

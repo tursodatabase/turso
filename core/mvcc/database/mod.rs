@@ -41,7 +41,7 @@ use crate::types::ImmutableRecord;
 use crate::types::ImmutableRecordRef;
 use crate::types::IndexInfo;
 use crate::types::SeekResult;
-use crate::vdbe::metrics::CursorWorkRef;
+use crate::vdbe::metrics::{cursor_work, new_cursor_work_handle, CursorWorkRef};
 use crate::Completion;
 use crate::File;
 use crate::IOExt;
@@ -6177,6 +6177,23 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         id: &RowID,
         maybe_index_id: Option<MVTableId>,
     ) -> Result<Option<Row>> {
+        self.read_from_table_or_index_counted(
+            tx_id,
+            id,
+            maybe_index_id,
+            cursor_work(&new_cursor_work_handle()),
+        )
+    }
+
+    /// Same as [`Self::read_from_table_or_index`], for a cursor that counts its work in
+    /// `work`.
+    pub(crate) fn read_from_table_or_index_counted(
+        &self,
+        tx_id: TxID,
+        id: &RowID,
+        maybe_index_id: Option<MVTableId>,
+        work: CursorWorkRef<'_>,
+    ) -> Result<Option<Row>> {
         tracing::trace!("read(tx_id={}, id={:?})", tx_id, id);
 
         let tx = self
@@ -6195,11 +6212,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 let row_versions_opt = rows.get(&IndexKeyProbe::new(&**sortable_key));
                 if let Some(ref row_versions) = row_versions_opt {
                     let row_versions = row_versions.value().read();
-                    if let Some(rv) = row_versions
-                        .iter()
-                        .rev()
-                        .find(|rv| rv.is_visible_to(tx, &self.txs, &self.finalized_tx_states))
-                    {
+                    if let Some(rv) = row_versions.iter().rev().find(|rv| {
+                        work.mvcc_version_examined();
+                        rv.is_visible_to(tx, &self.txs, &self.finalized_tx_states)
+                    }) {
                         return Ok(Some(rv.row(id)));
                     }
                 }
@@ -6208,7 +6224,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             None => {
                 if let Some(row_versions) = self.rows.get(id) {
                     let row_versions = row_versions.value().read();
-                    if let Some(row) = self.skipmap_row_while_uncovered(tx, id, &row_versions) {
+                    if let Some(row) = self.skipmap_row_while_uncovered(tx, id, &row_versions, work)
+                    {
                         return Ok(Some(row));
                     }
                 }
@@ -6223,6 +6240,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         tx: &Transaction<A>,
         id: &RowID,
         versions: &[RowVersion],
+        work: CursorWorkRef<'_>,
     ) -> Option<Row> {
         if versions.is_empty() {
             return None;
@@ -6230,10 +6248,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         if self.btree_covers_chain_for_tx(tx, id.table_id, versions) {
             return None;
         }
-        versions
-            .iter()
-            .rev()
-            .find(|rv| rv.is_visible_to(tx, &self.txs, &self.finalized_tx_states))
+        self.newest_version_visible_to(tx, versions, work)
             .map(|rv| rv.row(id))
     }
 
@@ -6246,9 +6261,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         snapshot: MvccReadSnapshot,
         id: &RowID,
         versions: &RowVersions<A>,
+        work: CursorWorkRef<'_>,
     ) -> Result<Option<Row>> {
         let versions = versions.read();
-        if let Some(rv) = self.find_visible_version(snapshot, &versions)? {
+        if let Some(rv) = self.find_visible_version(snapshot, &versions, work)? {
             return Ok(Some(rv.row(id)));
         }
         Ok(None)
@@ -6265,9 +6281,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         id: &RowID,
         versions: &RowVersions<A>,
         record: &mut ImmutableRecord,
+        work: CursorWorkRef<'_>,
     ) -> Result<bool> {
         let versions = versions.read();
-        if let Some(rv) = self.find_visible_version(snapshot, &versions)? {
+        if let Some(rv) = self.find_visible_version(snapshot, &versions, work)? {
             record.invalidate();
             record.start_serialization(rv.payload(id))?;
             return Ok(true);
@@ -6440,8 +6457,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         &self,
         snapshot: MvccReadSnapshot,
         versions: &'a [RowVersion],
+        work: CursorWorkRef<'_>,
     ) -> Result<Option<&'a RowVersion>> {
         for version in versions.iter().rev() {
+            work.mvcc_version_examined();
             match version.is_visible_at(snapshot.begin_ts) {
                 Some(true) => return Ok(Some(version)),
                 Some(false) => {}
@@ -6451,13 +6470,27 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     })?;
                     let tx = tx.value();
                     turso_assert_eq!(tx.state, TransactionState::Active);
-                    return Ok(versions.iter().rev().find(|version| {
-                        version.is_visible_to(tx, &self.txs, &self.finalized_tx_states)
-                    }));
+                    return Ok(self.newest_version_visible_to(tx, versions, work));
                 }
             }
         }
         Ok(None)
+    }
+
+    /// The version in `versions` that the active transaction `tx` sees, if any.
+    fn newest_version_visible_to<'a>(
+        &self,
+        tx: &Transaction<A>,
+        versions: &'a [RowVersion],
+        work: CursorWorkRef<'_>,
+    ) -> Option<&'a RowVersion> {
+        for rv in versions.iter().rev() {
+            work.mvcc_version_examined();
+            if rv.is_visible_to(tx, &self.txs, &self.finalized_tx_states) {
+                return Some(rv);
+            }
+        }
+        None
     }
 
     fn find_last_visible_version(
@@ -6465,6 +6498,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         snapshot: MvccReadSnapshot,
         row: &TableRowEntry<'_, A>,
         take_payload: bool,
+        work: CursorWorkRef<'_>,
     ) -> Option<(RowID, RowVersions<A>, Option<Row>)> {
         let view = self
             .cursor_view_of_chain(
@@ -6473,6 +6507,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 &row.key().row_id,
                 row.value(),
                 take_payload,
+                work,
             )
             .expect("transaction should exist while its cursor is active");
         match view {
@@ -6494,10 +6529,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         key: &RowKey,
         versions: &RowVersions<A>,
         take_payload: bool,
+        work: CursorWorkRef<'_>,
     ) -> Result<ChainView> {
         let versions = versions.read();
         Ok(
-            match self.view_of_versions(snapshot, table_id, key, &versions)? {
+            match self.view_of_versions(snapshot, table_id, key, &versions, work)? {
                 ChainView::Visible(version) => ChainView::Visible(take_payload.then(|| {
                     version.row(&RowID {
                         table_id,
@@ -6520,13 +6556,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         table_id: MVTableId,
         key: &RowKey,
         versions: &'v [RowVersion],
+        work: CursorWorkRef<'_>,
     ) -> Result<ChainView<&'v RowVersion>> {
         if matches!(key, RowKey::Int(_))
             && self.btree_covers_chain_for_snapshot(snapshot, table_id, versions)
         {
             return Ok(ChainView::BtreeCovers);
         }
-        Ok(match self.find_visible_version(snapshot, versions)? {
+        Ok(match self.find_visible_version(snapshot, versions, work)? {
             Some(version) => ChainView::Visible(version),
             None => ChainView::Hidden,
         })
@@ -6549,7 +6586,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 return None;
             }
             work.visibility_check();
-            if let Some(visible_row) = self.find_last_visible_version(snapshot, &row, take_payload)
+            if let Some(visible_row) =
+                self.find_last_visible_version(snapshot, &row, take_payload, work)
             {
                 return Some(visible_row);
             }

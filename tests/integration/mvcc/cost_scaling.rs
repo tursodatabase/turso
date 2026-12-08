@@ -126,7 +126,7 @@ impl Class {
 }
 
 /// The counters of [`CursorWork`] with their names.
-fn counters(work: &CursorWork) -> [(&'static str, u64); 6] {
+fn counters(work: &CursorWork) -> [(&'static str, u64); 7] {
     [
         ("mvcc_entries", work.mvcc_entries_examined),
         ("btree_rows", work.btree_rows_examined),
@@ -134,6 +134,7 @@ fn counters(work: &CursorWork) -> [(&'static str, u64); 6] {
         ("btree_seeks", work.btree_seeks),
         ("visibility_checks", work.visibility_checks),
         ("mvcc_point_lookups", work.mvcc_point_lookups),
+        ("mvcc_versions", work.mvcc_versions_examined),
     ]
 }
 
