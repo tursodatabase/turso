@@ -106,6 +106,34 @@ All output goes to `simulator-output/` directory:
 
 A LIMIT without ORDER BY that returns different rows in the two engines is a warning, not a failure.
 
+## PostgreSQL Mode
+
+`--dialect postgres` compares Turso's PostgreSQL frontend (`turso_pg`, in
+process, foreign keys on) with a real PostgreSQL server. It needs a server URL
+in `PG_DSN` or `--pg-dsn`; `with-postgres.sh` starts one in Docker:
+
+```bash
+postgres/conformance/with-postgres.sh cargo run -p differential-fuzzer --bin differential_fuzzer -- \
+    --dialect postgres --seed 12345 --profile foreign-keys -n 1000
+```
+
+Each run creates and drops its own database (`dfz_<seed>_<pid>`) with the
+schemas `public`, `auth` and `billing`. The oracle compares outcome kind,
+SQLSTATE (known gaps are allow-listed in `fuzzer/pg/oracle.rs`), rows as
+multisets, and transaction state; after writes and DDL it compares the
+catalogs and every table, and checks that tursopg has no orphan rows. There
+is no shrinker: on a divergence `simulator-output/test.sql` holds the full
+history, with the command that reproduces the run, the setup statements and
+the divergence, and `psql -f` replays it on an empty database.
+
+The generator writes valid, type-correct PostgreSQL: PostgreSQL types,
+schema-qualified tables (also tables of the same name in two schemas) and
+typed expressions. `--profile foreign-keys` (or `--foreign-keys`) adds
+cross-schema foreign keys, upserts and child values that hit parent keys; in
+PostgreSQL mode that profile keeps to writes, upserts, transactions,
+savepoints and DDL with simple conditions and SELECTs, which tursopg handles
+like PostgreSQL.
+
 ## Known Gaps
 
 Known Turso and tursopg bugs are listed in `sql_gen/src/known_gap.rs`
@@ -115,7 +143,7 @@ how often each avoidance changed a statement (`Avoided ...`) or accepted a
 difference (`Accepted ...`). To see whether a gap still reproduces:
 
 ```bash
-cargo run --bin differential_fuzzer -- --list-known-gaps
+cargo run --bin differential_fuzzer -- --dialect postgres --list-known-gaps
 cargo run --bin differential_fuzzer -- --profile foreign-keys --seed 1 -n 800 \
     --no-avoid-known-gap FailedStatementKeepsDeferredViolations
 cargo run --bin differential_fuzzer -- --profile foreign-keys --no-avoid-known-gaps
