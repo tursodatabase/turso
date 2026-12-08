@@ -1,0 +1,188 @@
+//! The nodes the typer writes, over the PostgreSQL 18 catalog and a mock
+//! engine.
+
+use turso_ast::{
+    self as ast, DialectType, FunctionId, TableInternalId, TypeId, TypeMod, TypingContext,
+};
+use turso_pg_typing::{type_expr, Builtins, Unsupported};
+
+const INT2: u32 = 21;
+const INT4: u32 = 23;
+const INT8: u32 = 20;
+
+/// One table with columns of these types. The engine runs only int4pl(int4,
+/// int4), int24pl(int2, int4) and int8(int4).
+struct Engine(&'static [u32]);
+
+impl TypingContext for Engine {
+    fn column_type(&self, _table: TableInternalId, column: usize) -> Option<DialectType> {
+        self.0.get(column).map(|&id| ty(id))
+    }
+
+    fn has_function(&self, function: FunctionId, _arg_count: usize) -> bool {
+        [
+            proc("int4pl", &[INT4, INT4]),
+            proc("int24pl", &[INT2, INT4]),
+            proc("int8", &[INT4]),
+        ]
+        .contains(&function)
+    }
+}
+
+/// The pg_proc row with this name and these argument types.
+fn proc(name: &str, arguments: &[u32]) -> FunctionId {
+    turso_pg_catalog::PG_PROC
+        .iter()
+        .find(|row| row.proname == name && row.proargtypes == arguments)
+        .map(|row| FunctionId(row.oid))
+        .expect("pg_proc has the function")
+}
+
+fn ty(id: u32) -> DialectType {
+    DialectType {
+        id: TypeId(id),
+        modifier: TypeMod::NONE,
+    }
+}
+
+fn number(text: &str) -> ast::Expr {
+    ast::Expr::Literal(ast::Literal::Numeric(text.to_string()))
+}
+
+fn column(index: usize) -> ast::Expr {
+    ast::Expr::Column {
+        database: None,
+        table: TableInternalId::from(1),
+        column: index,
+        is_rowid_alias: false,
+    }
+}
+
+fn cast(expr: ast::Expr, name: &str) -> ast::Expr {
+    ast::Expr::Cast {
+        expr: Box::new(expr),
+        type_name: Some(ast::Type {
+            name: name.to_string(),
+            size: None,
+            array_dimensions: 0,
+        }),
+    }
+}
+
+fn plus(left: ast::Expr, right: ast::Expr) -> ast::Expr {
+    ast::Expr::Binary(Box::new(left), ast::Operator::Add, Box::new(right))
+}
+
+fn typed_const(text: &str, id: u32) -> ast::Expr {
+    ast::Expr::TypedConst {
+        value: ast::Literal::Numeric(text.to_string()),
+        ty: ty(id),
+    }
+}
+
+fn call(function: FunctionId, args: Vec<ast::Expr>, id: u32) -> ast::Expr {
+    ast::Expr::TypedCall {
+        function,
+        args: args.into_iter().map(Box::new).collect(),
+        result: TypeId(id),
+    }
+}
+
+fn typed(
+    expr: ast::Expr,
+    columns: &'static [u32],
+) -> Result<(ast::Expr, DialectType), Unsupported> {
+    type_expr(&expr, &Builtins, &Engine(columns))
+}
+
+#[test]
+fn an_integer_constant_is_int4_when_it_fits_in_32_bits() {
+    assert_eq!(
+        typed(number("1"), &[]),
+        Ok((typed_const("1", INT4), ty(INT4)))
+    );
+    assert_eq!(
+        typed(number("-2147483648"), &[]),
+        Ok((typed_const("-2147483648", INT4), ty(INT4)))
+    );
+    assert_eq!(
+        typed(number("3000000000"), &[]),
+        Ok((typed_const("3000000000", INT8), ty(INT8)))
+    );
+}
+
+#[test]
+fn an_operator_runs_the_function_of_its_pg_operator_row() {
+    assert_eq!(
+        typed(plus(column(0), number("1")), &[INT4]),
+        Ok((
+            call(
+                proc("int4pl", &[INT4, INT4]),
+                vec![column(0), typed_const("1", INT4)],
+                INT4
+            ),
+            ty(INT4)
+        ))
+    );
+    assert_eq!(
+        typed(plus(column(0), column(1)), &[INT2, INT4]),
+        Ok((
+            call(
+                proc("int24pl", &[INT2, INT4]),
+                vec![column(0), column(1)],
+                INT4
+            ),
+            ty(INT4)
+        ))
+    );
+}
+
+#[test]
+fn a_cast_to_the_type_of_its_operand_is_the_operand() {
+    assert_eq!(
+        typed(cast(number("2"), "int4"), &[]),
+        Ok((typed_const("2", INT4), ty(INT4)))
+    );
+}
+
+#[test]
+fn a_cast_runs_the_function_of_its_pg_cast_row() {
+    assert_eq!(
+        typed(cast(column(0), "int8"), &[INT4]),
+        Ok((call(proc("int8", &[INT4]), vec![column(0)], INT8), ty(INT8)))
+    );
+}
+
+#[test]
+fn a_function_that_the_engine_does_not_run_is_unsupported() {
+    // int8pl is PostgreSQL's int8 + int8.
+    assert_eq!(
+        typed(plus(column(0), column(0)), &[INT8]),
+        Err(Unsupported::NotImplemented)
+    );
+}
+
+#[test]
+fn a_node_outside_the_rules_makes_the_whole_expression_unsupported() {
+    let string = ast::Expr::Literal(ast::Literal::String("'1'".to_string()));
+    assert_eq!(
+        typed(plus(column(0), string), &[INT4]),
+        Err(Unsupported::Node)
+    );
+    assert_eq!(typed(column(0), &[]), Err(Unsupported::ColumnType));
+    assert_eq!(
+        typed(cast(number("1"), "bigint"), &[]),
+        Err(Unsupported::TypeName)
+    );
+}
+
+/// The binder types an aggregate call before the expression that holds it,
+/// so the typer sees typed nodes again and keeps them.
+#[test]
+fn a_typed_expression_keeps_its_nodes() {
+    let (typed_once, ty_once) = typed(plus(column(0), number("1")), &[INT4]).unwrap();
+    assert_eq!(
+        typed(typed_once.clone(), &[INT4]),
+        Ok((typed_once, ty_once))
+    );
+}

@@ -7581,6 +7581,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "turso_pg_typing"
+version = "0.9.0-pre.9"
+dependencies = [
+ "turso_ast",
+ "turso_pg_catalog",
+]
+
+[[package]]
 name = "turso_sdk_kit"
 version = "0.9.0-pre.9"
 dependencies = [
