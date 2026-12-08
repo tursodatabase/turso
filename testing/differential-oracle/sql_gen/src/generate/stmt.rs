@@ -4,17 +4,34 @@ use crate::SqlGen;
 use crate::ast::{
     AlterTableAction, AlterTableActionKind, AlterTableStmt, BinOp, ColumnDefStmt, ConflictClause,
     CreateIndexStmt, CreateTableStmt, CreateTriggerStmt, DeleteStmt, DropIndexStmt, DropTableStmt,
-    DropTriggerStmt, Expr, InsertStmt, Literal, PragmaForeignKeyListStmt, Stmt, TemporaryKeyword,
-    TriggerBodyStmtKind, TriggerEvent, TriggerEventKind, TriggerStmt, TriggerTiming, UpdateStmt,
+    DropTriggerStmt, Expr, InsertStmt, Literal, PragmaForeignKeyListStmt, Stmt, TableConstraint,
+    TemporaryKeyword, TriggerBodyStmtKind, TriggerEvent, TriggerEventKind, TriggerStmt,
+    TriggerTiming, UpdateStmt,
 };
 use crate::capabilities::Capabilities;
 use crate::context::{Context, TransactionState};
 use crate::error::GenError;
+use crate::fk_shape::FkShape;
 use crate::generate::expr::{generate_condition, generate_expr};
-use crate::generate::literal::generate_literal;
+use crate::generate::fk_shapes::{build_shape, choose_missing_shape, shape_database};
+use crate::generate::fk_trigger::generate_key_table_trigger;
+use crate::generate::foreign_key::{
+    NewTable, add_recreated_parent_keys, choose_dropped_parent, generate_column_value,
+    generate_foreign_key, generate_key_condition, is_constrained_column,
+    is_referenced_by_another_table,
+};
+use crate::generate::literal::{
+    PgValueLimit, generate_integer, generate_literal, generate_pg_literal,
+};
 use crate::generate::select::{generate_select, generate_with_clause};
-use crate::policy::AlterTableConfig;
-use crate::schema::{ColumnDef, DataType, Table};
+use crate::generate::typed::{
+    PG_TYPES, generate_typed_expr, pg_limited_type_names, pg_type_name, stored_literal_table_key,
+    typed_literal_expr,
+};
+use crate::generate::upsert::generate_upsert;
+use crate::known_gap::KnownGap;
+use crate::policy::{AlterTableConfig, Dialect, Policy};
+use crate::schema::{ColumnDef, DataType, FkAction, ForeignKey, Index, Schema, Table};
 use crate::trace::{Origin, StmtKind};
 use sql_gen_macros::trace_gen;
 
@@ -51,8 +68,10 @@ fn build_stmt_candidates<C: Capabilities>(
 
     let weighted_candidates = filter_by_policy_weight(generator, capability_candidates);
 
+    let dialect = generator.policy().dialect;
     let valid_candidates: Vec<StmtKind> = filter_by_schema_validity(generator, weighted_candidates)
-        .filter(|kind| is_stmt_valid_for_transaction(*kind, ctx.transaction()))
+        .filter(|kind| is_stmt_valid_for_dialect(*kind, dialect))
+        .filter(|kind| is_stmt_valid_for_transaction(*kind, ctx.transaction(), dialect))
         .collect();
 
     if valid_candidates.is_empty() {
@@ -205,12 +224,52 @@ fn is_stmt_valid_for_schema(
     }
 }
 
+/// Check if a statement kind exists in the dialect. PostgreSQL has no PRAGMA
+/// and no SQLite trigger syntax (its triggers call functions). Views, VACUUM,
+/// REINDEX and ANALYZE are not generated in either dialect.
+fn is_stmt_valid_for_dialect(kind: StmtKind, dialect: Dialect) -> bool {
+    match dialect {
+        Dialect::Sqlite => true,
+        Dialect::Postgres => match kind {
+            StmtKind::Select
+            | StmtKind::Insert
+            | StmtKind::Update
+            | StmtKind::Delete
+            | StmtKind::CreateTable
+            | StmtKind::DropTable
+            | StmtKind::AlterTable
+            | StmtKind::CreateIndex
+            | StmtKind::DropIndex
+            | StmtKind::Begin
+            | StmtKind::Commit
+            | StmtKind::Rollback
+            | StmtKind::Savepoint
+            | StmtKind::Release => true,
+            StmtKind::PragmaForeignKeyList
+            | StmtKind::CreateTrigger
+            | StmtKind::DropTrigger
+            | StmtKind::CreateView
+            | StmtKind::DropView
+            | StmtKind::Vacuum
+            | StmtKind::Reindex
+            | StmtKind::Analyze => false,
+        },
+    }
+}
+
 /// Check if a statement kind can succeed in the current transaction state.
-fn is_stmt_valid_for_transaction(kind: StmtKind, transaction: &TransactionState) -> bool {
+/// SQLite's SAVEPOINT starts a transaction when none is open; PostgreSQL's
+/// fails outside a transaction block.
+fn is_stmt_valid_for_transaction(
+    kind: StmtKind,
+    transaction: &TransactionState,
+    dialect: Dialect,
+) -> bool {
     match kind {
         StmtKind::Begin => !transaction.is_open(),
         StmtKind::Commit | StmtKind::Rollback => transaction.is_open(),
         StmtKind::Release => !transaction.savepoints().is_empty(),
+        StmtKind::Savepoint => dialect == Dialect::Sqlite || transaction.is_open(),
         _ => true,
     }
 }
@@ -296,11 +355,13 @@ pub fn generate_insert<C: Capabilities>(
         // All columns
         table.columns.iter().map(|c| c.name.clone()).collect()
     } else {
-        // Subset (but always include non-nullable columns)
+        // Subset (but always include non-nullable columns). A PostgreSQL
+        // primary key has no rowid to fill it, so it is always included.
+        let postgres = generator.policy().dialect == Dialect::Postgres;
         table
             .columns
             .iter()
-            .filter(|c| !c.nullable || ctx.gen_bool())
+            .filter(|c| (postgres && c.primary_key) || !c.nullable || ctx.gen_bool())
             .map(|c| c.name.clone())
             .collect()
     };
@@ -317,6 +378,14 @@ pub fn generate_insert<C: Capabilities>(
         insert_config.or_ignore_probability,
         true,
     );
+    let conflict = without_conflict_gap(
+        ctx,
+        generator.policy(),
+        generator.schema(),
+        &table,
+        conflict,
+        Write::Insert,
+    );
 
     // Generate values (push table into scope for expression generation)
     let values = ctx.with_table_scope([(table.clone(), None)], |ctx| {
@@ -328,10 +397,12 @@ pub fn generate_insert<C: Capabilities>(
         return generate_insert_select(generator, ctx).map(|_| unreachable!());
     }
 
-    // --- Upsert (not yet implemented) ---
-    if ctx.gen_bool_with_prob(insert_config.upsert_probability) {
-        let _ = generate_upsert(generator, ctx);
-    }
+    // --- Upsert ---
+    let upsert = if ctx.gen_bool_with_prob(insert_config.upsert_probability) {
+        generate_upsert(generator, ctx, &table, &columns)?
+    } else {
+        None
+    };
 
     // --- DEFAULT VALUES (not yet implemented) ---
     if ctx.gen_bool_with_prob(insert_config.default_values_probability) {
@@ -349,6 +420,7 @@ pub fn generate_insert<C: Capabilities>(
         columns,
         values,
         conflict,
+        upsert,
     }))
 }
 
@@ -357,6 +429,8 @@ pub fn generate_insert<C: Capabilities>(
 /// Each cell may be a literal or a full expression, controlled by
 /// `InsertConfig::expression_value_probability`. Expressions use `column_ref: 0`
 /// since INSERT VALUES has no implicit table scope for bare column refs.
+/// In the PostgreSQL dialect, each value has the type of its column and fits
+/// the column's declared range or length.
 #[trace_gen(Origin::InsertValues)]
 fn generate_insert_values<C: Capabilities>(
     generator: &SqlGen<C>,
@@ -380,30 +454,63 @@ fn generate_insert_values<C: Capabilities>(
         None
     };
 
-    // Read table columns from scope
-    let table_columns = ctx.tables_in_scope()[0].table.columns.clone();
-    let table_name = ctx.tables_in_scope()[0].table.name.clone();
+    // Read the table from scope
+    let table = ctx.tables_in_scope()[0].table.clone();
+    let table_key = stored_literal_table_key(generator.policy(), &table);
+    let postgres = generator.policy().dialect == Dialect::Postgres;
 
     for _ in 0..num_rows {
         let mut row = Vec::with_capacity(columns.len());
         for col_name in columns {
-            let col = table_columns.iter().find(|c| &c.name == col_name).unwrap();
-            if let Some(ref expr_gen) = insert_expr_gen {
+            let col = table.columns.iter().find(|c| &c.name == col_name).unwrap();
+            if let Some(expr_gen) = &insert_expr_gen {
                 if ctx.gen_bool_with_prob(expr_prob) {
-                    if let Ok(expr) = generate_expr(expr_gen, ctx, 0) {
+                    let expr = if postgres {
+                        // A subquery in VALUES cannot read the target table,
+                        // so the expression sees an empty scope.
+                        ctx.with_table_scope([], |ctx| {
+                            generate_typed_expr(expr_gen, ctx, 0, col.data_type)
+                        })
+                    } else {
+                        generate_expr(expr_gen, ctx, 0)
+                    };
+                    if let Ok(expr) = expr {
                         row.push(expr);
                         continue;
                     }
                 }
             }
-            let lit = generate_literal(ctx, col.data_type, generator.policy());
-            ctx.remember_stored_literal(&table_name, &col.name, &lit);
+            let lit = generate_column_value(generator, ctx, &table, col);
+            let lit = with_rowid_value(ctx, generator.policy(), &table, col, lit);
+            ctx.remember_stored_literal(&table_key, &col.name, &lit);
             row.push(Expr::literal(ctx, lit));
         }
         values.push(row);
     }
 
     values
+}
+
+/// `lit`, or an integer in place of a NULL for the INTEGER PRIMARY KEY of
+/// `table` while the policy avoids [`KnownGap::MvccAssignsOtherRowids`]: a
+/// NULL rowid lets the engine choose it. Every INSERT already names the
+/// primary key columns, which are NOT NULL in the schema.
+pub(super) fn with_rowid_value(
+    ctx: &mut Context,
+    policy: &Policy,
+    table: &Table,
+    column: &ColumnDef,
+    lit: Literal,
+) -> Literal {
+    let gap = KnownGap::MvccAssignsOtherRowids;
+    let is_rowid = column.primary_key
+        && column.data_type == DataType::Integer
+        && table.primary_key_columns().len() == 1;
+    if !matches!(lit, Literal::Null) || !is_rowid || !policy.avoids(gap) {
+        return lit;
+    }
+    ctx.record_avoided_gap(gap);
+    generate_integer(ctx, &policy.literal_config)
 }
 
 /// Generate an UPDATE statement.
@@ -478,6 +585,14 @@ pub fn generate_update<C: Capabilities>(
             update_config.or_ignore_probability,
             false,
         );
+        let conflict = without_conflict_gap(
+            ctx,
+            generator.policy(),
+            generator.schema(),
+            &table,
+            conflict,
+            Write::Update,
+        );
 
         // Generate SET clause
         let sets = generate_update_sets(generator, ctx)?;
@@ -485,16 +600,25 @@ pub fn generate_update<C: Capabilities>(
         // Generate optional WHERE clause
         let where_clause =
             if let (Some(fc), Some(from_table)) = (&from_clause, &from_table_for_scope) {
+                // PostgreSQL hides the name of an aliased target table.
+                let target_qualifier = match (generator.policy().dialect, &target_alias) {
+                    (Dialect::Postgres, Some(alias)) => alias.clone(),
+                    (Dialect::Sqlite | Dialect::Postgres, _) => table.name.clone(),
+                };
                 generate_update_from_where_clause(
                     generator,
                     ctx,
                     &table,
+                    target_qualifier,
                     from_table,
                     fc.alias.as_deref(),
                     update_config.where_probability,
                 )?
             } else if ctx.gen_bool_with_prob(update_config.where_probability) {
-                Some(generate_condition(generator, ctx)?)
+                match generate_key_condition(generator, ctx, &table) {
+                    Some(condition) => Some(condition),
+                    None => Some(generate_condition(generator, ctx)?),
+                }
             } else {
                 None
             };
@@ -520,7 +644,8 @@ pub fn generate_update<C: Capabilities>(
             // source rows uses one of them, chosen by scan order. Force a table
             // scan on the target and sources so SQLite and Turso pick the same
             // one. Plain UPDATEs are order-independent and keep their coverage.
-            not_indexed: from_clause.is_some(),
+            // PostgreSQL has no NOT INDEXED.
+            not_indexed: from_clause.is_some() && generator.policy().dialect == Dialect::Sqlite,
         }))
     })
 }
@@ -546,9 +671,11 @@ fn generate_update_sets<C: Capabilities>(
     let expr_max_depth = update_config.expression_value_max_depth;
     let from_ref_prob = update_config.from_set_reference_probability;
 
-    // Read table columns from scope
-    let table_columns = ctx.tables_in_scope()[0].table.columns.clone();
-    let table_name = ctx.tables_in_scope()[0].table.name.clone();
+    // Read the target table from scope
+    let table = ctx.tables_in_scope()[0].table.clone();
+    let table_columns = table.columns.clone();
+    let table_key = stored_literal_table_key(generator.policy(), &table);
+    let postgres = generator.policy().dialect == Dialect::Postgres;
 
     // Collect FROM-side tables for cross-table references
     let from_tables: Vec<_> = if ctx.tables_in_scope().len() > 1 {
@@ -568,7 +695,7 @@ fn generate_update_sets<C: Capabilities>(
         .collect();
 
     // If all PK columns were filtered out and there are no others, fall back to all columns
-    let candidates = if candidates.is_empty() {
+    let mut candidates = if candidates.is_empty() {
         table_columns
     } else {
         candidates
@@ -590,7 +717,14 @@ fn generate_update_sets<C: Capabilities>(
     };
 
     for _ in 0..num_sets {
-        let col = ctx.choose(&candidates).unwrap();
+        // PostgreSQL rejects two assignments to one column, so each column
+        // is set at most once.
+        let col = if postgres {
+            candidates.remove(ctx.gen_range(candidates.len()))
+        } else {
+            ctx.choose(&candidates).unwrap().clone()
+        };
+        let col = &col;
 
         // For array columns, 50% chance of read-modify-write expression
         if col.data_type.is_array() && ctx.gen_bool_with_prob(0.5) {
@@ -637,16 +771,21 @@ fn generate_update_sets<C: Capabilities>(
             }
         }
 
-        if let Some(ref expr_gen) = update_expr_gen {
+        if let Some(expr_gen) = &update_expr_gen {
             if ctx.gen_bool_with_prob(expr_prob) {
-                if let Ok(expr) = generate_expr(expr_gen, ctx, 0) {
+                let expr = if postgres {
+                    generate_typed_expr(expr_gen, ctx, 0, col.data_type)
+                } else {
+                    generate_expr(expr_gen, ctx, 0)
+                };
+                if let Ok(expr) = expr {
                     sets.push((col.name.clone(), expr));
                     continue;
                 }
             }
         }
-        let lit = generate_literal(ctx, col.data_type, generator.policy());
-        ctx.remember_stored_literal(&table_name, &col.name, &lit);
+        let lit = generate_column_value(generator, ctx, &table, col);
+        ctx.remember_stored_literal(&table_key, &col.name, &lit);
         sets.push((col.name.clone(), Expr::literal(ctx, lit)));
     }
 
@@ -657,6 +796,8 @@ fn generate_update_sets<C: Capabilities>(
 ///
 /// Tries to find a type-compatible column from one of the FROM tables. Falls back
 /// to any column if no exact type match exists. Returns None if no columns available.
+/// PostgreSQL does not convert between type families on assignment, so in
+/// that dialect there is no fallback.
 fn generate_from_column_ref(
     ctx: &mut Context,
     target_col: &crate::schema::ColumnDef,
@@ -676,6 +817,9 @@ fn generate_from_column_ref(
         .collect();
     let non_array: Vec<_> = columns.iter().filter(|c| !c.data_type.is_array()).collect();
     let source_col = if compatible.is_empty() {
+        if policy.dialect == Dialect::Postgres {
+            return None;
+        }
         // Fall back to any non-array column
         ctx.choose(&non_array)?
     } else {
@@ -685,17 +829,57 @@ fn generate_from_column_ref(
     // 50% bare ref, 50% expression wrapping the ref (e.g. src.col + 1)
     let col_ref = Expr::column_ref(ctx, Some(qualifier.clone()), source_col.name.clone());
     if ctx.gen_bool_with_prob(0.5) {
-        Some(col_ref)
-    } else {
-        let lit = generate_literal(ctx, source_col.data_type, policy);
-        let lit_expr = Expr::literal(ctx, lit);
-        let op = if source_col.data_type == DataType::Text {
-            BinOp::Concat
-        } else {
-            *ctx.choose(&[BinOp::Add, BinOp::Sub, BinOp::Mul]).unwrap()
-        };
-        Some(Expr::binary_op(ctx, col_ref, op, lit_expr))
+        return Some(col_ref);
     }
+    if policy.dialect == Dialect::Postgres {
+        return Some(pg_from_column_expr(
+            ctx,
+            col_ref,
+            source_col.data_type,
+            policy,
+        ));
+    }
+    let lit = generate_literal(ctx, source_col.data_type, policy);
+    let lit_expr = Expr::literal(ctx, lit);
+    let op = if source_col.data_type == DataType::Text {
+        BinOp::Concat
+    } else {
+        *ctx.choose(&[BinOp::Add, BinOp::Sub, BinOp::Mul]).unwrap()
+    };
+    Some(Expr::binary_op(ctx, col_ref, op, lit_expr))
+}
+
+/// Combine `col_ref`, a column of type `data_type`, with a literal of the same
+/// type: `||` for text, `+`, `-` or `*` for numbers, and AND or OR for
+/// booleans.
+fn pg_from_column_expr(
+    ctx: &mut Context,
+    col_ref: Expr,
+    data_type: DataType,
+    policy: &Policy,
+) -> Expr {
+    let literal = generate_pg_literal(
+        ctx,
+        data_type,
+        PgValueLimit::Unlimited,
+        &policy.literal_config,
+    );
+    let literal = typed_literal_expr(ctx, literal, data_type);
+    let operators: &[BinOp] = match data_type {
+        DataType::Text => &[BinOp::Concat],
+        DataType::Boolean => &[BinOp::And, BinOp::Or],
+        DataType::Integer
+        | DataType::Numeric
+        | DataType::Real
+        | DataType::Blob
+        | DataType::Null
+        | DataType::Any
+        | DataType::IntegerArray
+        | DataType::RealArray
+        | DataType::TextArray => &[BinOp::Add, BinOp::Sub, BinOp::Mul],
+    };
+    let op = operators[ctx.gen_range(operators.len())];
+    Expr::binary_op(ctx, col_ref, op, literal)
 }
 
 /// Generate an optional conflict clause (OR ABORT/FAIL/IGNORE/REPLACE/ROLLBACK).
@@ -744,6 +928,110 @@ fn generate_conflict_clause(
     ctx.weighted_index(&weights).map(|idx| items[idx].0)
 }
 
+/// The statement that a conflict clause belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Write {
+    Insert,
+    Update,
+}
+
+/// `conflict`, or no conflict clause when it would show on `table` a known
+/// gap that the policy avoids. UPDATE OR ROLLBACK on a STRICT table shows
+/// [`KnownGap::OrRollbackRollsBackOnTypeError`] too, but every profile has
+/// generated it since before this gap was found, so only INSERT avoids it:
+/// avoiding it in UPDATE would change the SQL of the other profiles.
+pub(super) fn without_conflict_gap(
+    ctx: &mut Context,
+    policy: &Policy,
+    schema: &Schema,
+    table: &Table,
+    conflict: Option<ConflictClause>,
+    write: Write,
+) -> Option<ConflictClause> {
+    let gap = match conflict? {
+        ConflictClause::Replace if sqlite_may_keep_orphan(schema, table) => {
+            KnownGap::ReplaceOrUpsertSkipsCheckInSqlite
+        }
+        ConflictClause::Ignore if table.strict && write == Write::Insert => {
+            KnownGap::StrictTypeCheckBeforeRowidConflict
+        }
+        ConflictClause::Rollback if table.strict && write == Write::Insert => {
+            KnownGap::OrRollbackRollsBackOnTypeError
+        }
+        ConflictClause::Replace
+        | ConflictClause::Ignore
+        | ConflictClause::Rollback
+        | ConflictClause::Abort
+        | ConflictClause::Fail => return conflict,
+    };
+    if !policy.avoids(gap) {
+        return conflict;
+    }
+    ctx.record_avoided_gap(gap);
+    None
+}
+
+/// Whether SQLite may store an orphan that a REPLACE or an upsert's DO
+/// UPDATE writes to `table`
+/// ([`KnownGap::ReplaceOrUpsertSkipsCheckInSqlite`]): a foreign key of
+/// `table` references a table whose rows the write can change, or `table`
+/// has a SET NULL key and a table whose rows the write can change has a
+/// trigger, whose writes can fire the action.
+pub(super) fn sqlite_may_keep_orphan(schema: &Schema, table: &Table) -> bool {
+    let changed = tables_changed_by_write(schema, table);
+    let references_changed = table.foreign_keys.iter().any(|fk| {
+        schema
+            .parent_of(fk)
+            .is_some_and(|parent| changed.iter().any(|t| same_table(t, parent)))
+    });
+    let sets_null = table
+        .foreign_keys
+        .iter()
+        .any(|fk| fk.on_delete == FkAction::SetNull || fk.on_update == FkAction::SetNull);
+    references_changed || (sets_null && changed.iter().any(|t| schema.has_trigger(t)))
+}
+
+/// The tables whose rows a write to `table` can change: `table` itself, and
+/// every table with a foreign key whose action changes its rows when the
+/// parent row, in a table that the write changes, is deleted or updated.
+fn tables_changed_by_write<'a>(schema: &'a Schema, table: &'a Table) -> Vec<&'a Table> {
+    let mut changed = vec![table];
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for child in &schema.tables {
+            let acted_on = !changed.iter().any(|t| same_table(t, child))
+                && child.foreign_keys.iter().any(|fk| {
+                    changes_children(fk)
+                        && schema
+                            .parent_of(fk)
+                            .is_some_and(|parent| changed.iter().any(|t| same_table(t, parent)))
+                });
+            if acted_on {
+                changed.push(child);
+                grew = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Whether the ON DELETE or ON UPDATE action of `fk` changes child rows.
+fn changes_children(fk: &ForeignKey) -> bool {
+    [fk.on_delete, fk.on_update]
+        .into_iter()
+        .any(|action| match action {
+            FkAction::Cascade | FkAction::SetNull | FkAction::SetDefault => true,
+            FkAction::NoAction | FkAction::Restrict => false,
+        })
+}
+
+/// Whether `a` and `b` are the same table. The generator works on clones of
+/// the schema's tables, so the names decide.
+fn same_table(a: &Table, b: &Table) -> bool {
+    a.name == b.name && a.database == b.database
+}
+
 /// Generate a DELETE statement.
 #[trace_gen(Origin::Delete)]
 pub fn generate_delete<C: Capabilities>(
@@ -768,7 +1056,10 @@ pub fn generate_delete<C: Capabilities>(
     ctx.with_table_scope([(table.clone(), None)], |ctx| {
         // Generate optional WHERE clause (almost always have one to avoid deleting everything)
         let where_clause = if ctx.gen_bool_with_prob(delete_config.where_probability) {
-            Some(generate_condition(generator, ctx)?)
+            match generate_key_condition(generator, ctx, &table) {
+                Some(condition) => Some(condition),
+                None => Some(generate_condition(generator, ctx)?),
+            }
         } else {
             None
         };
@@ -792,23 +1083,66 @@ pub fn generate_create_table<C: Capabilities>(
     ctx: &mut Context,
 ) -> Result<Stmt, GenError> {
     let create_table_config = &generator.policy().create_table_config;
+    let postgres = generator.policy().dialect == Dialect::Postgres;
 
+    // A table that builds a missing foreign key shape goes where the shape
+    // needs it.
+    let shape = choose_missing_shape(generator, ctx);
     let attached = &generator.schema().attached_databases;
-    let target_db = {
-        let mut choices: Vec<Option<&str>> = vec![None];
-        choices.push(Some("temp"));
-        for db in attached {
-            if db == "temp" {
-                continue;
+    let target_db = match shape {
+        Some(shape) => shape_database(generator, ctx, shape),
+        None => {
+            let mut choices: Vec<Option<&str>> = vec![None];
+            // PostgreSQL has no `temp` schema to name: a TEMP table lives in
+            // a schema of the session.
+            if !postgres {
+                choices.push(Some("temp"));
             }
-            choices.push(Some(db.as_str()));
+            for db in attached {
+                if db == "temp" {
+                    continue;
+                }
+                choices.push(Some(db.as_str()));
+            }
+            ctx.choose(&choices).copied().flatten()
         }
-        ctx.choose(&choices).copied().flatten()
     };
 
-    // Generate a unique table name in the target schema.
+    // Generate a unique table name in the target schema, or create again a
+    // dropped parent that a foreign key still references. In PostgreSQL, the
+    // name is sometimes the name of a table in another schema. A table that
+    // builds a shape creates a parent again only for a mutual reference, so
+    // that the other builders can change its keys.
     let existing_names = generator.schema().table_names_in_database(target_db);
-    let table_name = ctx.gen_unique_name("tbl", &existing_names);
+    let recreated_parent = match shape {
+        None => choose_dropped_parent(generator, ctx, target_db, false),
+        Some(FkShape::MutualReference) => choose_dropped_parent(generator, ctx, target_db, true),
+        Some(_) => None,
+    };
+    let reused_name = if recreated_parent.is_none()
+        && postgres
+        && ctx.gen_bool_with_prob(
+            generator
+                .policy()
+                .postgres_config
+                .same_name_table_probability,
+        ) {
+        let mut names: Vec<String> = generator
+            .schema()
+            .table_names()
+            .difference(&existing_names)
+            .cloned()
+            .collect();
+        names.sort();
+        ctx.choose(&names).cloned()
+    } else {
+        None
+    };
+    let table_name = match (&recreated_parent, reused_name) {
+        (Some((name, _)), _) => name.clone(),
+        (None, Some(name)) => name,
+        (None, None) => ctx.gen_unique_name("tbl", &existing_names),
+    };
 
     // Generate columns
     let num_cols = ctx.gen_range_inclusive(
@@ -818,19 +1152,26 @@ pub fn generate_create_table<C: Capabilities>(
     let mut columns = Vec::with_capacity(num_cols);
     let mut col_names: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    // First column is usually the primary key
+    // First column is usually the primary key. In PostgreSQL it is a plain
+    // integer key, without SQLite's rowid behavior.
     let pk_name = ctx.gen_unique_name("col", &col_names);
     col_names.insert(pk_name.clone());
+    let pk_type_name = if postgres {
+        choose_pg_type_name(ctx, DataType::Integer, generator.policy())
+    } else {
+        None
+    };
     columns.push(ColumnDefStmt {
         name: pk_name,
         data_type: DataType::Integer,
-        type_name: None,
+        type_name: pk_type_name,
         primary_key: true,
         not_null: true,
         unique: false,
         default: None,
         check: None,
         generated: None,
+        references: None,
     });
 
     // Generate additional columns
@@ -845,6 +1186,8 @@ pub fn generate_create_table<C: Capabilities>(
                 DataType::TextArray,
             ];
             *ctx.choose(&array_types).unwrap()
+        } else if postgres {
+            PG_TYPES[ctx.gen_range(PG_TYPES.len())]
         } else {
             // Pick a non-array type
             let base_types = [
@@ -857,11 +1200,24 @@ pub fn generate_create_table<C: Capabilities>(
             ];
             *ctx.choose(&base_types).unwrap()
         };
-        let type_name = choose_type_name(ctx, data_type);
+        let type_name = if postgres {
+            choose_pg_type_name(ctx, data_type, generator.policy())
+        } else {
+            choose_type_name(ctx, data_type)
+        };
         let mut not_null = ctx.gen_bool_with_prob(create_table_config.not_null_probability);
         let mut unique = ctx.gen_bool_with_prob(create_table_config.unique_probability);
         let default = if ctx.gen_bool_with_prob(create_table_config.default_probability) {
-            let lit = generate_literal(ctx, data_type, generator.policy());
+            let lit = if postgres {
+                generate_pg_literal(
+                    ctx,
+                    data_type,
+                    PgValueLimit::of(type_name),
+                    &generator.policy().literal_config,
+                )
+            } else {
+                generate_literal(ctx, data_type, generator.policy())
+            };
             Some(Expr::literal(ctx, lit))
         } else {
             None
@@ -911,6 +1267,7 @@ pub fn generate_create_table<C: Capabilities>(
             default,
             check,
             generated,
+            references: None,
         });
     }
 
@@ -919,10 +1276,56 @@ pub fn generate_create_table<C: Capabilities>(
         return generate_create_table_as_select(generator, ctx);
     }
 
-    // --- Table-level constraints (not yet implemented) ---
-    if ctx.gen_bool_with_prob(create_table_config.foreign_key_probability) {
-        let _ = generate_foreign_key(generator, ctx);
+    let mut table = NewTable {
+        database: target_db,
+        name: &table_name,
+        columns,
+        col_names,
+        constraints: Vec::new(),
+        deferral: None,
+    };
+    if let Some((_, keys)) = &recreated_parent {
+        add_recreated_parent_keys(
+            &mut table.columns,
+            &mut table.col_names,
+            &mut table.constraints,
+            keys,
+        );
     }
+    let fk_config = &generator.policy().foreign_key_config;
+    if fk_config.composite_unique_probability > 0.0
+        && ctx.gen_bool_with_prob(fk_config.composite_unique_probability)
+    {
+        let eligible: Vec<String> = table
+            .columns
+            .iter()
+            .filter(|c| c.generated.is_none() && !c.data_type.is_array())
+            .map(|c| c.name.clone())
+            .collect();
+        if eligible.len() >= 2 {
+            table
+                .constraints
+                .push(TableConstraint::Unique(ctx.subsequence(&eligible, 2..=2)));
+        }
+    }
+
+    if let Some(shape) = shape {
+        build_shape(
+            generator,
+            ctx,
+            shape,
+            &mut table,
+            recreated_parent.is_some(),
+        );
+    }
+    if ctx.gen_bool_with_prob(create_table_config.foreign_key_probability) {
+        generate_foreign_key(generator, ctx, &mut table);
+    }
+    let NewTable {
+        mut columns,
+        constraints,
+        ..
+    } = table;
 
     let temporary = match target_db {
         Some("temp") => Some(if ctx.gen_bool() {
@@ -937,6 +1340,13 @@ pub fn generate_create_table<C: Capabilities>(
         Some(db) => format!("{db}.{table_name}"),
         None => table_name,
     };
+    if postgres {
+        for column in &columns {
+            if let Some(type_name) = column.type_name {
+                ctx.set_column_type_name(&qualified_table_name, &column.name, type_name);
+            }
+        }
+    }
 
     // Force STRICT when any column has an array type (arrays require STRICT tables).
     let has_array_column = columns.iter().any(|c| c.data_type.is_array());
@@ -961,6 +1371,7 @@ pub fn generate_create_table<C: Capabilities>(
     Ok(Stmt::CreateTable(CreateTableStmt {
         table: qualified_table_name,
         columns,
+        constraints,
         if_not_exists: ctx.gen_bool_with_prob(create_table_config.if_not_exists_probability),
         strict,
         temporary,
@@ -984,20 +1395,60 @@ fn choose_type_name(ctx: &mut Context, data_type: DataType) -> Option<&'static s
     }
 }
 
+/// Pick the PostgreSQL type name of a column of type family `data_type`:
+/// with `PostgresConfig::limited_type_probability` a type with a range or
+/// length limit, otherwise the widest type of the family.
+pub(super) fn choose_pg_type_name(
+    ctx: &mut Context,
+    data_type: DataType,
+    policy: &Policy,
+) -> Option<&'static str> {
+    let widest = pg_type_name(data_type)?;
+    let limited = pg_limited_type_names(data_type);
+    if !limited.is_empty()
+        && ctx.gen_bool_with_prob(policy.postgres_config.limited_type_probability)
+    {
+        Some(limited[ctx.gen_range(limited.len())])
+    } else {
+        Some(widest)
+    }
+}
+
+/// A PostgreSQL type name, as the generator writes it, in the form that
+/// PostgreSQL's `format_type` prints it.
+pub(super) fn pg_format_type(type_name: &str) -> String {
+    match type_name.strip_prefix("varchar") {
+        Some(length) => format!("character varying{length}"),
+        None => type_name.to_string(),
+    }
+}
+
 /// Generate a DROP TABLE statement.
 pub fn generate_drop_table<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Stmt, GenError> {
-    let drop_table_config = &generator.policy().drop_table_config;
-
+    let policy = generator.policy();
+    let schema = generator.schema();
+    let all: Vec<&Table> = schema.tables.iter().collect();
+    let mut candidates = all.clone();
+    if policy.avoids(KnownGap::TursopgDropsReferencedTable) {
+        candidates.retain(|table| !is_referenced_by_another_table(schema, table));
+        // Only a cycle of foreign keys leaves no unreferenced table. Such a
+        // DROP diverges on the known gap, which is rare enough to accept.
+        if candidates.is_empty() {
+            candidates = all;
+        } else if candidates.len() < all.len() {
+            ctx.record_avoided_gap(KnownGap::TursopgDropsReferencedTable);
+        }
+    }
     let table = ctx
-        .choose(&generator.schema().tables)
+        .choose(&candidates)
         .ok_or_else(|| GenError::schema_empty("tables"))?;
 
     Ok(Stmt::DropTable(DropTableStmt {
         table: table.qualified_name(),
-        if_exists: ctx.gen_bool_with_prob(drop_table_config.if_exists_probability),
+        if_exists: ctx.gen_bool_with_prob(policy.drop_table_config.if_exists_probability),
     }))
 }
 
@@ -1032,8 +1483,14 @@ fn generate_alter_table_action<C: Capabilities>(
 ) -> Result<AlterTableAction, GenError> {
     let weights = &config.action_weights;
 
-    // Check which actions are possible
-    let droppable_columns: Vec<_> = table.columns.iter().filter(|c| !c.primary_key).collect();
+    let policy = generator.policy();
+    let postgres = policy.dialect == Dialect::Postgres;
+    let unkeyed_columns: Vec<_> = table.columns.iter().filter(|c| !c.primary_key).collect();
+    let mut droppable_columns = unkeyed_columns.clone();
+    if policy.avoids(KnownGap::TursopgRefusesDropConstrainedColumn) {
+        droppable_columns.retain(|c| !is_constrained_column(generator.schema(), table, &c.name));
+    }
+    let drop_column_narrowed = droppable_columns.len() < unkeyed_columns.len();
     let can_drop_column = !droppable_columns.is_empty();
     let can_rename_column = !table.columns.is_empty();
 
@@ -1076,26 +1533,47 @@ fn generate_alter_table_action<C: Capabilities>(
     match items[idx].0 {
         AlterTableActionKind::RenameTo => {
             let new_name = ctx.gen_unique_name_excluding("tbl", &existing_table_names, &table.name);
+            if postgres {
+                let renamed = Table {
+                    name: new_name.clone(),
+                    ..table.clone()
+                };
+                ctx.rename_table_type_names(&table.qualified_name(), &renamed.qualified_name());
+            }
             Ok(AlterTableAction::RenameTo(new_name))
         }
         AlterTableActionKind::AddColumn => {
             let col_name = ctx.gen_unique_name("col", &existing_col_names);
 
-            let types = [
-                DataType::Integer,
-                DataType::Real,
-                DataType::Text,
-                DataType::Blob,
-                DataType::Numeric,
-                DataType::Any,
-            ];
-            let data_type = *ctx.choose(&types).unwrap();
-            let type_name = match data_type {
-                DataType::Any if table.strict => Some("ANY"),
-                DataType::Numeric if table.strict => Some("INTEGER"),
-                _ => choose_type_name(ctx, data_type),
+            let (data_type, type_name) = if postgres {
+                let data_type = PG_TYPES[ctx.gen_range(PG_TYPES.len())];
+                let type_name = choose_pg_type_name(ctx, data_type, generator.policy());
+                if let Some(type_name) = type_name {
+                    ctx.set_column_type_name(&table.qualified_name(), &col_name, type_name);
+                }
+                (data_type, type_name)
+            } else {
+                let types = [
+                    DataType::Integer,
+                    DataType::Real,
+                    DataType::Text,
+                    DataType::Blob,
+                    DataType::Numeric,
+                    DataType::Any,
+                ];
+                let data_type = *ctx.choose(&types).unwrap();
+                let type_name = match data_type {
+                    DataType::Any if table.strict => Some("ANY"),
+                    DataType::Numeric if table.strict => Some("INTEGER"),
+                    _ => choose_type_name(ctx, data_type),
+                };
+                (data_type, type_name)
             };
-            let not_null = ctx.gen_bool_with_prob(config.not_null_probability);
+            let mut not_null = ctx.gen_bool_with_prob(config.not_null_probability);
+            if not_null && policy.avoids(KnownGap::TursopgRefusesAddColumnNotNull) {
+                not_null = false;
+                ctx.record_avoided_gap(KnownGap::TursopgRefusesAddColumnNotNull);
+            }
 
             Ok(AlterTableAction::AddColumn(Box::new(ColumnDefStmt {
                 name: col_name,
@@ -1107,15 +1585,22 @@ fn generate_alter_table_action<C: Capabilities>(
                 default: None,
                 check: None,
                 generated: None,
+                references: None,
             })))
         }
         AlterTableActionKind::DropColumn => {
+            if drop_column_narrowed {
+                ctx.record_avoided_gap(KnownGap::TursopgRefusesDropConstrainedColumn);
+            }
             let col = ctx.choose(&droppable_columns).unwrap();
             Ok(AlterTableAction::DropColumn(col.name.clone()))
         }
         AlterTableActionKind::RenameColumn => {
             let col = ctx.choose(&table.columns).unwrap();
             let new_name = ctx.gen_unique_name("col", &existing_col_names);
+            if postgres {
+                ctx.rename_column_type_name(&table.qualified_name(), &col.name, &new_name);
+            }
 
             Ok(AlterTableAction::RenameColumn {
                 old_name: col.name.clone(),
@@ -1124,6 +1609,9 @@ fn generate_alter_table_action<C: Capabilities>(
         }
     }
 }
+
+/// The longest identifier that PostgreSQL keeps whole, in bytes.
+pub const PG_MAX_IDENTIFIER_BYTES: usize = 63;
 
 /// Generate a CREATE INDEX statement.
 pub fn generate_create_index<C: Capabilities>(
@@ -1146,11 +1634,24 @@ pub fn generate_create_index<C: Capabilities>(
     let existing_names = generator
         .schema()
         .index_names_in_database(table.database.as_deref());
-    let prefix = format!("idx_{}", table.name);
-    let index_name = ctx.gen_unique_name(&prefix, &existing_names);
-    let qualified_index_name = match table.database.as_deref() {
-        Some(db) => format!("{db}.{index_name}"),
-        None => index_name,
+    let postgres = generator.policy().dialect == Dialect::Postgres;
+    let mut index_name = ctx.gen_unique_name(&format!("idx_{}", table.name), &existing_names);
+    // PostgreSQL cuts identifiers at 63 bytes and tursopg does not, so a
+    // longer name leaves out the table name.
+    if index_name.len() > PG_MAX_IDENTIFIER_BYTES
+        && generator
+            .policy()
+            .avoids(KnownGap::TursopgKeepsLongIdentifiers)
+    {
+        index_name = ctx.gen_unique_name("idx", &existing_names);
+        ctx.record_avoided_gap(KnownGap::TursopgKeepsLongIdentifiers);
+    }
+    // PostgreSQL creates the index in the schema of its table and accepts no
+    // schema on the index name; SQLite takes the schema from the index name.
+    let (qualified_index_name, table_name) = match (table.database.as_deref(), postgres) {
+        (Some(db), false) => (format!("{db}.{index_name}"), table.name.clone()),
+        (None, false) => (index_name, table.name.clone()),
+        (_, true) => (index_name, table.qualified_name()),
     };
 
     // Select columns for the index
@@ -1174,13 +1675,64 @@ pub fn generate_create_index<C: Capabilities>(
         let _ = generate_expression_index(generator, ctx);
     }
 
+    let mut unique = ctx.gen_bool_with_prob(create_index_config.unique_probability);
+    let if_not_exists = ctx.gen_bool_with_prob(create_index_config.if_not_exists_probability);
+    if unique && let Some(gap) = unique_index_gap(generator, &table, &columns) {
+        unique = false;
+        ctx.record_avoided_gap(gap);
+    }
+
     Ok(Stmt::CreateIndex(CreateIndexStmt {
         name: qualified_index_name,
-        table: table.unqualified_name().to_string(),
+        table: table_name,
         columns,
-        unique: ctx.gen_bool_with_prob(create_index_config.unique_probability),
-        if_not_exists: ctx.gen_bool_with_prob(create_index_config.if_not_exists_probability),
+        unique,
+        if_not_exists,
     }))
+}
+
+/// The avoided gap that a new unique index on `columns` of `table` would
+/// show through a foreign key that references `table`, if any.
+fn unique_index_gap<C: Capabilities>(
+    generator: &SqlGen<C>,
+    table: &Table,
+    columns: &[String],
+) -> Option<KnownGap> {
+    let schema = generator.schema();
+    let policy = generator.policy();
+    let parent_keys: Vec<Vec<String>> = schema
+        .tables
+        .iter()
+        .flat_map(|child| &child.foreign_keys)
+        .filter(|fk| fk.parent_table == table.name && fk.parent_database == table.database)
+        .filter_map(|fk| schema.referenced_columns(fk))
+        .collect();
+    let repeats_column = columns
+        .iter()
+        .enumerate()
+        .any(|(i, c)| columns[..i].contains(c));
+    // SQLite matches an index to a parent key when every index column is
+    // in the key, so an index (c, c) matches the key (c, d).
+    let matches_with_repeat = |key: &Vec<String>| {
+        repeats_column && key.len() == columns.len() && columns.iter().all(|c| key.contains(c))
+    };
+    let repeated_gap = KnownGap::RepeatedParentColumnChecksOneChildColumnInSqlite;
+    if policy.avoids(repeated_gap) && parent_keys.iter().any(matches_with_repeat) {
+        return Some(repeated_gap);
+    }
+    let existing_keys = schema.candidate_keys(table);
+    let only_permutation = |key: &Vec<String>| {
+        !repeats_column
+            && key.as_slice() != columns
+            && key.len() == columns.len()
+            && columns.iter().all(|c| key.contains(c))
+            && !existing_keys.contains(key)
+    };
+    let permuted_gap = KnownGap::PermutedParentKeyIsMismatch;
+    if policy.avoids(permuted_gap) && parent_keys.iter().any(only_permutation) {
+        return Some(permuted_gap);
+    }
+    None
 }
 
 /// Generate a DROP INDEX statement.
@@ -1188,11 +1740,28 @@ pub fn generate_drop_index<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Stmt, GenError> {
-    let drop_index_config = &generator.policy().drop_index_config;
-    let ident_config = &generator.policy().identifier_config;
+    let policy = generator.policy();
+    let schema = generator.schema();
+    let drop_index_config = &policy.drop_index_config;
+    let ident_config = &policy.identifier_config;
 
+    let mut indexes: Vec<&Index> = schema.indexes.iter().collect();
+    let mut hold_back = |gap: KnownGap, shows_gap: fn(&Schema, &Index) -> bool| {
+        if policy.avoids(gap) {
+            let count = indexes.len();
+            indexes.retain(|index| !shows_gap(schema, index));
+            if indexes.len() < count {
+                ctx.record_avoided_gap(gap);
+            }
+        }
+    };
+    hold_back(KnownGap::TursopgDropsIndexOfForeignKey, is_parent_key_index);
+    hold_back(
+        KnownGap::PermutedParentKeyIsMismatch,
+        leaves_permuted_parent_key,
+    );
     // Try to use an existing index, or generate a plausible name
-    let index_name = if let Some(index) = ctx.choose(&generator.schema().indexes) {
+    let index_name = if let Some(index) = ctx.choose(&indexes) {
         index.qualified_name()
     } else {
         format!("idx_{}", ctx.gen_range(ident_config.name_suffix_range))
@@ -1202,6 +1771,48 @@ pub fn generate_drop_index<C: Capabilities>(
         name: index_name,
         if_exists: ctx.gen_bool_with_prob(drop_index_config.if_exists_probability),
     }))
+}
+
+/// Whether `index` is a unique index on the parent key of a foreign key,
+/// which the foreign key then depends on.
+fn is_parent_key_index(schema: &Schema, index: &Index) -> bool {
+    let same_columns = |columns: &[String]| {
+        columns.len() == index.columns.len() && columns.iter().all(|c| index.columns.contains(c))
+    };
+    index.unique
+        && schema
+            .tables
+            .iter()
+            .flat_map(|table| &table.foreign_keys)
+            .any(|fk| {
+                fk.parent_table == index.table_name
+                    && fk.parent_database == index.database
+                    && same_columns(&fk.parent_columns)
+            })
+}
+
+/// Whether dropping `index` leaves a foreign key whose parent key only
+/// matches a remaining key in another column order.
+fn leaves_permuted_parent_key(schema: &Schema, index: &Index) -> bool {
+    if !index.unique {
+        return false;
+    }
+    let Some(parent) = schema.table_in_database(&index.table_name, index.database.as_deref())
+    else {
+        return false;
+    };
+    let remaining = schema.candidate_keys_after_drop(parent, &index.name);
+    let same_columns =
+        |a: &[String], b: &[String]| a.len() == b.len() && a.iter().all(|c| b.contains(c));
+    schema
+        .tables
+        .iter()
+        .flat_map(|table| &table.foreign_keys)
+        .filter(|fk| fk.parent_table == parent.name && fk.parent_database == parent.database)
+        .filter_map(|fk| schema.referenced_columns(fk))
+        .any(|key| {
+            !remaining.contains(&key) && remaining.iter().any(|other| same_columns(other, &key))
+        })
 }
 
 /// Generate a PRAGMA foreign_key_list statement.
@@ -1220,12 +1831,16 @@ pub fn generate_pragma_foreign_key_list<C: Capabilities>(
     }))
 }
 
-/// Generate a CREATE TRIGGER statement.
+/// Generate a CREATE TRIGGER statement. In foreign key runs it is often a
+/// trigger on a key table (`generate_key_table_trigger`).
 #[trace_gen(Origin::CreateTrigger)]
 pub fn generate_create_trigger<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Stmt, GenError> {
+    if let Some(trigger) = generate_key_table_trigger(generator, ctx) {
+        return Ok(Stmt::CreateTrigger(trigger));
+    }
     let trigger_config = &generator.policy().trigger_config;
     let ident_config = &generator.policy().identifier_config;
 
@@ -1459,14 +2074,6 @@ fn generate_insert_select<C: Capabilities>(
     todo!("INSERT ... SELECT generation")
 }
 
-#[trace_gen(Origin::Upsert)]
-fn generate_upsert<C: Capabilities>(
-    _generator: &SqlGen<C>,
-    _ctx: &mut Context,
-) -> Result<(), GenError> {
-    todo!("ON CONFLICT (upsert) generation")
-}
-
 #[trace_gen(Origin::InsertDefaultValues)]
 fn generate_insert_default_values<C: Capabilities>(
     _generator: &SqlGen<C>,
@@ -1577,15 +2184,19 @@ struct UpdateFromResult {
     joins: Vec<crate::ast::JoinClause>,
 }
 
+/// Generate the WHERE clause of an UPDATE ... FROM: an equality between a
+/// target column, written after `target_qualifier`, and a FROM column of the
+/// same type, and sometimes another condition.
 fn generate_update_from_where_clause<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
     target_table: &crate::schema::Table,
+    target_qualifier: String,
     from_table: &crate::schema::Table,
     from_alias: Option<&str>,
     extra_where_probability: f64,
 ) -> Result<Option<Expr>, GenError> {
-    let target_qualifier = Some(target_table.name.clone());
+    let target_qualifier = Some(target_qualifier);
     let source_qualifier = Some(
         from_alias
             .map(str::to_string)
@@ -1630,12 +2241,16 @@ fn generate_update_from_where_clause<C: Capabilities>(
 /// Generate a RETURNING clause for an UPDATE statement.
 ///
 /// Produces 1-3 column references from the target table (scope position 0).
+/// In PostgreSQL, a FROM table can have a column of the same name, so the
+/// columns are qualified when other tables are in scope.
 #[trace_gen(Origin::UpdateReturning)]
 fn generate_update_returning<C: Capabilities>(
-    _generator: &SqlGen<C>,
+    generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Vec<Expr>, GenError> {
     let columns = ctx.tables_in_scope()[0].table.columns.clone();
+    let qualifier = (generator.policy().dialect == Dialect::Postgres && ctx.has_multiple_tables())
+        .then(|| ctx.tables_in_scope()[0].qualifier.clone());
 
     if columns.is_empty() {
         return Err(GenError::schema_empty("returning columns"));
@@ -1645,7 +2260,7 @@ fn generate_update_returning<C: Capabilities>(
     let mut exprs = Vec::with_capacity(num_cols);
     for _ in 0..num_cols {
         let col = ctx.choose(&columns).unwrap();
-        exprs.push(Expr::column_ref(ctx, None, col.name.clone()));
+        exprs.push(Expr::column_ref(ctx, qualifier.clone(), col.name.clone()));
     }
     Ok(exprs)
 }
@@ -1766,18 +2381,11 @@ fn generate_check_constraint<C: Capabilities>(
         | DataType::Null
         | DataType::Numeric
         | DataType::Any
+        | DataType::Boolean
         | DataType::IntegerArray
         | DataType::RealArray
         | DataType::TextArray => Ok(None),
     }
-}
-
-#[trace_gen(Origin::ForeignKey)]
-fn generate_foreign_key<C: Capabilities>(
-    _generator: &SqlGen<C>,
-    _ctx: &mut Context,
-) -> Result<(), GenError> {
-    todo!("FOREIGN KEY generation")
 }
 
 #[trace_gen(Origin::Autoincrement)]

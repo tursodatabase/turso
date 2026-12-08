@@ -6139,11 +6139,13 @@ name = "sql_gen"
 version = "0.9.0-pre.8"
 dependencies = [
  "anarchist-readable-name-generator-lib",
+ "pg_query",
  "proptest",
  "rand 0.9.4",
  "serde",
  "sql_gen_macros",
  "strum",
+ "turso_pg_client",
 ]
 
 [[package]]
