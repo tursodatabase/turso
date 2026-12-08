@@ -1417,9 +1417,20 @@ impl WalCoordination for InProcessWalCoordination {
             .store(frame_id, Ordering::Release);
     }
 
+    #[spec(requires: frame_cache_is_ordered(&self.shared.read()))]
     fn rollback_cache(&self, max_frame: u64) {
         let shared = self.shared.read();
         let mut frame_cache = shared.runtime.frame_cache.lock();
+        // No cached frame is above `frame_cache_high_water`, so when the mark
+        // is at or below `max_frame` there is nothing to remove.
+        if shared
+            .runtime
+            .frame_cache_high_water
+            .load(Ordering::Acquire)
+            <= max_frame
+        {
+            return;
+        }
         frame_cache.retain(|_page_id, frames| {
             while frames.last().is_some_and(|&frame| frame > max_frame) {
                 frames.pop();
@@ -1428,17 +1439,10 @@ impl WalCoordination for InProcessWalCoordination {
         });
         // Keep the high-water consistent with the truncation so a subsequent
         // append at `max_frame + 1` is not misread as a rewind.
-        if shared
+        shared
             .runtime
             .frame_cache_high_water
-            .load(Ordering::Acquire)
-            > max_frame
-        {
-            shared
-                .runtime
-                .frame_cache_high_water
-                .store(max_frame, Ordering::Release);
-        }
+            .store(max_frame, Ordering::Release);
     }
 
     fn should_checkpoint_on_close(&self) -> bool {
@@ -3011,14 +3015,16 @@ pub struct WalSharedRuntime {
     // we don't need WAL's index file. So we can do stuff like this without shared memory.
     // TODO: this will need refactoring because this is incredible memory inefficient.
     pub frame_cache: Arc<SpinLock<FxHashMap<u64, Vec<u64>>>>,
-    /// Highest frame number currently recorded in `frame_cache` for the active
-    /// WAL generation. Used to detect frame-slot reuse / append-position
-    /// rewinds: within a generation frames are appended with strictly
-    /// increasing numbers, so caching a frame that is not above this watermark
-    /// means the slots from that frame upward are being overwritten and any
-    /// stale `page -> frame` mappings for them must be purged (otherwise
-    /// `find_frame` can return a frame slot that now holds a different page).
-    /// Only read/written while holding the `frame_cache` lock.
+    /// Upper bound on the frame numbers in `frame_cache` for the active WAL
+    /// generation. `cache_frame` sets it to the frame that it caches, and
+    /// `rollback_cache` lowers it to the rollback target, which can be above
+    /// every frame that stays in the cache. Used to detect frame-slot reuse /
+    /// append-position rewinds: within a generation frames are appended with
+    /// strictly increasing numbers, so caching a frame that is not above this
+    /// watermark means the slots from that frame upward are being overwritten
+    /// and any stale `page -> frame` mappings for them must be purged
+    /// (otherwise `find_frame` can return a frame slot that now holds a
+    /// different page). Only read/written while holding the `frame_cache` lock.
     pub frame_cache_high_water: AtomicU64,
     pub file: Option<Arc<dyn File>>,
     /// Read locks advertise the maximum WAL frame a reader may access.
@@ -7912,6 +7918,29 @@ pub mod test {
         assert_eq!(
             shared.read().runtime.frame_cache.lock().get(&7),
             Some(&vec![2])
+        );
+        assert_eq!(
+            shared
+                .read()
+                .runtime
+                .frame_cache_high_water
+                .load(Ordering::Acquire),
+            4
+        );
+
+        // Rolling back at or above the current high-water mark is a no-op that
+        // preserves every cached mapping and the high-water mark itself.
+        coordination.rollback_cache(4);
+        coordination.rollback_cache(10);
+        assert_eq!(coordination.find_frame(7, 0, 10, None), Some(2));
+        assert_eq!(coordination.find_frame(9, 0, 10, None), Some(4));
+        assert_eq!(
+            shared
+                .read()
+                .runtime
+                .frame_cache_high_water
+                .load(Ordering::Acquire),
+            4
         );
     }
 
