@@ -4191,9 +4191,12 @@ impl JsonbValidator<'_> {
         }
     }
 
-    /// Validates the payload of the scalar element at `start`, whose header the
-    /// caller has read and checked against the bounds of the element.
+    /// Validates the payload of the scalar element at `start` with the strict
+    /// check. The caller has read the header of the element and checked it
+    /// against the bounds of the element. [check_lenient_scalar] is the
+    /// lenient check of a scalar.
     #[inline(never)]
+    #[turso_macros::spec(requires: self.strict)]
     fn validate_scalar_payload(
         &self,
         start: usize,
@@ -4212,7 +4215,7 @@ impl JsonbValidator<'_> {
                 // SQLite accepts these only as their bare one-byte headers
                 // (jsonbValidityCheck requires n+sz==1), so an extended-size
                 // encoding of the empty payload like x'C000' is malformed.
-                if self.strict && header_offset != 1 {
+                if header_offset != 1 {
                     return Err(start + 1);
                 }
                 Ok(())
@@ -4220,9 +4223,6 @@ impl JsonbValidator<'_> {
             ElementType::INT => {
                 if payload_size == 0 {
                     return Err(start + 1);
-                }
-                if !self.strict {
-                    return Ok(());
                 }
                 let mut pos = payload_start;
                 if self.data.get(pos) == Some(&b'-') {
@@ -4241,9 +4241,6 @@ impl JsonbValidator<'_> {
             ElementType::INT5 => {
                 if payload_size == 0 {
                     return Err(start + 1);
-                }
-                if !self.strict {
-                    return Ok(());
                 }
                 // An INT5 payload is a hexadecimal literal: [-]0x<hex digits>.
                 if payload_size < 3 {
@@ -4274,9 +4271,6 @@ impl JsonbValidator<'_> {
                 if payload_size == 0 {
                     return Err(start + 1);
                 }
-                if !self.strict {
-                    return Ok(());
-                }
                 validate_float_payload(self.data, start, payload_start, payload_end, element_type)
             }
             element_type @ (ElementType::TEXT
@@ -4286,15 +4280,7 @@ impl JsonbValidator<'_> {
                 // Like SQLite, both checks accept text payloads that are not
                 // UTF-8 (a raw 0xFF passes in every text type). Readers
                 // decode such bytes as U+FFFD.
-                if self.strict {
-                    return validate_text_payload(
-                        self.data,
-                        payload_start,
-                        payload_end,
-                        element_type,
-                    );
-                }
-                Ok(())
+                validate_text_payload(self.data, payload_start, payload_end, element_type)
             }
             _ => Err(start + 1),
         }
