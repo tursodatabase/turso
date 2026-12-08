@@ -1053,6 +1053,10 @@ pub struct HashCtx {
     /// These references may point at multiple tables when a build input was
     /// materialized from a join prefix.
     pub payload_columns: Vec<MaterializedColumnRef>,
+    /// Indexes into `payload_columns` of the values whose text subtype the hash
+    /// table stores. `payload_start_reg + payload_columns.len() + j` holds the
+    /// subtype of `payload_columns[payload_subtypes[j]]`.
+    pub payload_subtypes: Vec<usize>,
     pub build_table_cursor_id: Option<CursorID>,
     pub join_type: HashJoinType,
     /// Gosub register for the inner-loop subroutine wrapping subsequent tables.

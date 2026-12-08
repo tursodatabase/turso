@@ -1152,3 +1152,81 @@ expect {
     a|1
     b|1
 }
+
+# =============================================================================
+# JSON text of a virtual generated column in the hash join payload
+# =============================================================================
+# The hash build computes jr.b and stores it in the payload, a record that has
+# no place for the JSON subtype. The probe side must still read jr.b as JSON,
+# as it does when it reads jr.b from the table.
+
+setup hash-join-json-generated-column {
+    CREATE TABLE jl(k);
+    CREATE TABLE jr(k, a, b AS (json_array(a)));
+    INSERT INTO jl VALUES (1), (2);
+    INSERT INTO jr VALUES (1, 1), (3, 3);
+}
+
+@setup hash-join-json-generated-column
+@skip-if sqlite "SQLite does not have a hash join plan"
+test hash-join-json-generated-column-uses-a-hash-join {
+    EXPLAIN QUERY PLAN SELECT json_array(jr.b) FROM jr JOIN jl ON jl.k = jr.k;
+}
+expect pattern {
+    HASH JOIN jl
+}
+
+@setup hash-join-json-generated-column
+test hash-join-json-generated-column-inner {
+    SELECT json_array(jr.b) FROM jr JOIN jl ON jl.k = jr.k;
+}
+expect {
+    [[1]]
+}
+
+@setup hash-join-json-generated-column
+test hash-join-json-generated-column-left {
+    SELECT json_array(jr.b), jl.k FROM jr LEFT JOIN jl ON jl.k = jr.k ORDER BY jr.k;
+}
+expect {
+    [[1]]|1
+    [[3]]|
+}
+
+@setup hash-join-json-generated-column
+@var join_type { JOIN | LEFT JOIN | RIGHT JOIN | FULL OUTER JOIN }
+matrix hash-join-json-generated-column-matrix {
+    SELECT jl.k, jr.k, json_array(jr.b), jr.b -> '$[0]'
+    FROM jr $join_type jl ON jl.k = jr.k
+    ORDER BY 1, 2;
+}
+
+# Enough rows to spill the hash table (32KB budget in debug builds), so the
+# payload also goes through the spill files and the grace loop. The setup does
+# not use generate_series, which the SQLite oracle of the matrix lacks.
+setup hash-join-json-generated-column-spill {
+    CREATE TABLE jl(k);
+    CREATE TABLE jr(k, a, pad, b AS (json_array(a, pad)));
+    INSERT INTO jl
+    WITH RECURSIVE s(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM s WHERE v < 3000)
+    SELECT v FROM s WHERE v % 3 <> 0;
+    INSERT INTO jr
+    WITH RECURSIVE s(v) AS (SELECT 2 UNION ALL SELECT v + 1 FROM s WHERE v < 3001)
+    SELECT v, v, hex(zeroblob(50)) FROM s WHERE v % 5 <> 0;
+}
+
+@setup hash-join-json-generated-column-spill
+test hash-join-json-generated-column-spill-inner {
+    SELECT count(*), sum(json_array(jr.b) = '[' || jr.b || ']')
+    FROM jr JOIN jl ON jl.k = jr.k;
+}
+expect {
+    1599|1599
+}
+
+@setup hash-join-json-generated-column-spill
+@var join_type { JOIN | LEFT JOIN | RIGHT JOIN | FULL OUTER JOIN }
+matrix hash-join-json-generated-column-spill-matrix {
+    SELECT count(*), count(jl.k), count(jr.k), sum(json_array(jr.b) = '[' || jr.b || ']')
+    FROM jr $join_type jl ON jl.k = jr.k;
+}
