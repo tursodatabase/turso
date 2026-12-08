@@ -7597,6 +7597,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "turso_pg_tz"
+version = "0.9.0-pre.9"
+
+[[package]]
+name = "turso_pg_tz_gen"
+version = "0.9.0-pre.9"
+dependencies = [
+ "clap",
+ "tempfile",
+]
+
+[[package]]
 name = "turso_sdk_kit"
 version = "0.9.0-pre.9"
 dependencies = [
