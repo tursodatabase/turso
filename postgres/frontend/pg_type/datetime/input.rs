@@ -1,13 +1,14 @@
 //! Reads the text of a date or a timestamp: PostgreSQL's `ParseDateTime` and
-//! `DecodeDateTime` of datetime.c with the DateStyle `ISO, MDY` and a session
-//! time zone of UTC.
+//! `DecodeDateTime` of datetime.c with the DateStyle `ISO, MDY`.
 
 use super::super::is_c_space;
 use super::calendar::{
-    date2j, days_in_month, j2date, time_overflows, timestamp_to_tm, Tm, HOURS_PER_DAY,
-    SECS_PER_MINUTE, USECS_PER_DAY, USECS_PER_SEC,
+    date2j, days_in_month, is_valid_julian, j2date, time_overflows, timestamp_to_tm, Tm,
+    HOURS_PER_DAY, SECS_PER_MINUTE, UNIX_EPOCH_JDATE, UNIX_TO_POSTGRES_SECONDS, USECS_PER_DAY,
+    USECS_PER_SEC,
 };
 use super::zones::{abbreviation, Abbreviation};
+use turso_pg_tz::{FoundZone, Zone};
 
 pub(super) enum DateTimeError {
     BadFormat,
@@ -198,17 +199,27 @@ fn lookup_token(word: &str) -> Option<Token> {
 /// The date and time that `text` says. `buffer_len` is the size of the buffer
 /// that PostgreSQL reads the fields into, which limits the length of the text.
 /// `now` is the clock as a timestamp, for `now`, `today`, `tomorrow` and
-/// `yesterday`.
-pub(super) fn decode(text: &str, buffer_len: usize, now: Option<i64>) -> Parsed<Decoded> {
+/// `yesterday`. `session` is the time zone of a text that has none.
+pub(super) fn decode(
+    text: &str,
+    buffer_len: usize,
+    now: Option<i64>,
+    session: &Zone,
+) -> Parsed<Decoded> {
     let fields = parse_fields(text, buffer_len)?;
-    decode_fields(&fields, now)
+    decode_fields(&fields, now, session)
 }
 
 /// The time of day that `text` says, in microseconds, as `time_in` reads it:
 /// `DecodeTimeOnly`. A date and a time zone are read and left out.
-pub(super) fn decode_time_of_day(text: &str, buffer_len: usize, now: Option<i64>) -> Parsed<i64> {
+pub(super) fn decode_time_of_day(
+    text: &str,
+    buffer_len: usize,
+    now: Option<i64>,
+    session: &Zone,
+) -> Parsed<i64> {
     let fields = parse_fields(text, buffer_len)?;
-    time_of_day(&fields, now)
+    time_of_day(&fields, now, session)
 }
 
 fn is_c_punct(byte: u8) -> bool {
@@ -363,7 +374,7 @@ enum DecodedKind {
     Early,
 }
 
-fn decode_fields(fields: &[Field], now: Option<i64>) -> Parsed<Decoded> {
+fn decode_fields(fields: &[Field], now: Option<i64>, session: &Zone) -> Parsed<Decoded> {
     let mut fmask = 0u32;
     let mut prefix = Prefix::None;
     let mut meridian: Option<bool> = None;
@@ -372,6 +383,7 @@ fn decode_fields(fields: &[Field], now: Option<i64>) -> Parsed<Decoded> {
     let mut bc = false;
     let mut parts = Parts::default();
     let mut tz = 0i32;
+    let mut named_zone: Option<FoundZone> = None;
     let mut kind = DecodedKind::Date;
 
     for field in fields {
@@ -411,7 +423,7 @@ fn decode_fields(fields: &[Field], now: Option<i64>) -> Parsed<Decoded> {
                         let mask = decode_number_field(&field.text[..dash], fmask, &mut parts)?;
                         tmask = mask | BIT_TZ;
                     } else {
-                        tz = zone_name_offset(&field.text)?;
+                        named_zone = Some(find_zone(&field.text)?);
                         tmask = BIT_TZ;
                     }
                 } else {
@@ -504,11 +516,22 @@ fn decode_fields(fields: &[Field], now: Option<i64>) -> Parsed<Decoded> {
                     }
                 } else {
                     match lookup_token(&field.text) {
-                        None => return Err(DateTimeError::BadFormat),
+                        None => {
+                            named_zone = Some(
+                                turso_pg_tz::lookup(&field.text).ok_or(DateTimeError::BadFormat)?,
+                            );
+                            mask = BIT_TZ;
+                        }
                         Some(Token::Ignore) => continue,
                         Some(token) => match token {
                             Token::Now | Token::Today | Token::Tomorrow | Token::Yesterday => {
-                                let Some((now_tm, now_fsec)) = now.and_then(timestamp_to_tm) else {
+                                let clock = if matches!(token, Token::Now) {
+                                    now
+                                } else {
+                                    now.map(|now| in_zone(now, session))
+                                };
+                                let Some((now_tm, now_fsec)) = clock.and_then(timestamp_to_tm)
+                                else {
                                     return Err(DateTimeError::NotSupported(format!(
                                         "the value \"{}\" is not supported",
                                         field.text
@@ -641,6 +664,15 @@ fn decode_fields(fields: &[Field], now: Option<i64>) -> Parsed<Decoded> {
         return Err(DateTimeError::BadFormat);
     }
 
+    if let Some(found) = &named_zone {
+        if fmask & BIT_DTZMOD != 0 {
+            return Err(DateTimeError::BadFormat);
+        }
+        tz = seconds_west(found.zone(), &parts.tm);
+    } else if fmask & BIT_TZ == 0 {
+        tz = seconds_west(session, &parts.tm);
+    }
+
     Ok(Decoded::Date {
         tm: parts.tm,
         fsec: parts.fsec,
@@ -648,7 +680,7 @@ fn decode_fields(fields: &[Field], now: Option<i64>) -> Parsed<Decoded> {
     })
 }
 
-fn time_of_day(fields: &[Field], now: Option<i64>) -> Parsed<i64> {
+fn time_of_day(fields: &[Field], now: Option<i64>, session: &Zone) -> Parsed<i64> {
     let count = fields.len();
     let mut fmask = 0u32;
     let mut prefix = Prefix::None;
@@ -656,6 +688,7 @@ fn time_of_day(fields: &[Field], now: Option<i64>) -> Parsed<i64> {
     let mut is_julian = false;
     let mut bc = false;
     let mut parts = Parts::default();
+    let mut named_zone: Option<FoundZone> = None;
 
     for (index, field) in fields.iter().enumerate() {
         let tmask: u32;
@@ -679,7 +712,7 @@ fn time_of_day(fields: &[Field], now: Option<i64>) -> Parsed<i64> {
                         decode_number_field(&field.text[..dash], fmask | DATE_MASK, &mut parts)?;
                     tmask = mask | BIT_TZ;
                 } else {
-                    zone_name_offset(&field.text)?;
+                    named_zone = Some(find_zone(&field.text)?);
                     tmask = BIT_TZ;
                 }
             }
@@ -766,10 +799,16 @@ fn time_of_day(fields: &[Field], now: Option<i64>) -> Parsed<i64> {
                     }
                 } else {
                     match lookup_token(&field.text) {
-                        None => return Err(DateTimeError::BadFormat),
+                        None => {
+                            named_zone = Some(
+                                turso_pg_tz::lookup(&field.text).ok_or(DateTimeError::BadFormat)?,
+                            );
+                            mask = BIT_TZ;
+                        }
                         Some(Token::Ignore) => continue,
                         Some(Token::Now) => {
-                            let Some((now_tm, now_fsec)) = now.and_then(timestamp_to_tm) else {
+                            let clock = now.map(|now| in_zone(now, session));
+                            let Some((now_tm, now_fsec)) = clock.and_then(timestamp_to_tm) else {
                                 return Err(DateTimeError::NotSupported(format!(
                                     "the value \"{}\" is not supported",
                                     field.text
@@ -842,6 +881,15 @@ fn time_of_day(fields: &[Field], now: Option<i64>) -> Parsed<i64> {
 
     if fmask & TIME_MASK != TIME_MASK {
         return Err(DateTimeError::BadFormat);
+    }
+
+    if let Some(found) = &named_zone {
+        if fmask & BIT_DTZMOD != 0 {
+            return Err(DateTimeError::BadFormat);
+        }
+        if found.zone().fixed_offset().is_none() && fmask & DATE_MASK != DATE_MASK {
+            return Err(DateTimeError::BadFormat);
+        }
     }
 
     Ok(
@@ -1296,77 +1344,25 @@ fn decode_timezone(text: &str) -> Parsed<i32> {
     Ok(-tz)
 }
 
-/// The seconds west of UTC that the zone `name` says, which is a POSIX time zone
-/// of a name and an offset, such as `pst8` or `utc+3`. A zone of tzdb, such as
-/// `europe/helsinki`, is not supported, and a text that is no zone fails.
-///
-/// FIXME(pg-timezone): PostgreSQL also reads the zones of the time zone database, and the rules of a POSIX zone that has a daylight saving part. tursopg has no time zone database, so it reads names with `/` as unsupported and the POSIX zones that have no daylight saving part.
-fn zone_name_offset(name: &str) -> Parsed<i32> {
-    let bad = || DateTimeError::BadTimeZone(name.to_string());
-    if name.contains('/') {
-        return Err(DateTimeError::NotSupported(format!(
-            "time zone \"{name}\" is not supported"
-        )));
-    }
-    let rest = if let Some(quoted) = name.strip_prefix('<') {
-        let end = quoted.find('>').ok_or_else(bad)?;
-        &quoted[end + 1..]
-    } else {
-        let end = name
-            .find(|c: char| c.is_ascii_digit() || matches!(c, ',' | '-' | '+'))
-            .unwrap_or(name.len());
-        &name[end..]
-    };
-    if rest.is_empty() {
-        return Err(bad());
-    }
-    let (negative, digits) = match rest.as_bytes()[0] {
-        b'-' => (true, &rest[1..]),
-        b'+' => (false, &rest[1..]),
-        _ => (false, rest),
-    };
-    let (seconds, remaining) = zone_seconds(digits).ok_or_else(bad)?;
-    if !remaining.is_empty() {
-        let daylight_saving_name = remaining
-            .bytes()
-            .take_while(|byte| !byte.is_ascii_digit() && !matches!(byte, b',' | b'-' | b'+'));
-        if remaining.starts_with('<') || daylight_saving_name.count() > 0 {
-            return Err(DateTimeError::NotSupported(format!(
-                "time zone \"{name}\" is not supported"
-            )));
-        }
-        return Err(bad());
-    }
-    Ok(if negative { -seconds } else { seconds })
+/// The zone that `name` says in a text: a zone of the database or a POSIX
+/// time zone, such as `europe/helsinki` or `pst8`.
+fn find_zone(name: &str) -> Parsed<FoundZone> {
+    turso_pg_tz::lookup(name).ok_or_else(|| DateTimeError::BadTimeZone(name.to_string()))
 }
 
-fn zone_seconds(text: &str) -> Option<(i32, &str)> {
-    let (hours, mut rest) = zone_number(text, 24 * 7 - 1)?;
-    let mut seconds = hours * 3600;
-    if let Some(after) = rest.strip_prefix(':') {
-        let (minutes, after) = zone_number(after, 59)?;
-        seconds += minutes * 60;
-        rest = after;
-        if let Some(after) = rest.strip_prefix(':') {
-            let (secs, after) = zone_number(after, 60)?;
-            seconds += secs;
-            rest = after;
-        }
+/// The seconds west of UTC that `zone` has at the local time `tm`.
+fn seconds_west(zone: &Zone, tm: &Tm) -> i32 {
+    if !is_valid_julian(tm.year, tm.mon) {
+        return 0;
     }
-    Some((seconds, rest))
+    let days = i64::from(date2j(tm.year, tm.mon, tm.mday) - UNIX_EPOCH_JDATE);
+    let local =
+        days * 86400 + i64::from(tm.hour) * 3600 + i64::from(tm.min) * 60 + i64::from(tm.sec);
+    -zone.resolve_local(local).offset.utc_offset
 }
 
-fn zone_number(text: &str, max: i32) -> Option<(i32, &str)> {
-    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
-    if digits == 0 {
-        return None;
-    }
-    let mut value = 0i32;
-    for byte in text.bytes().take(digits) {
-        value = value * 10 + i32::from(byte - b'0');
-        if value > max {
-            return None;
-        }
-    }
-    Some((value, &text[digits..]))
+/// The timestamp `instant` as the local time of `zone`, as a timestamp.
+fn in_zone(instant: i64, zone: &Zone) -> i64 {
+    let unix_seconds = instant.div_euclid(USECS_PER_SEC) + UNIX_TO_POSTGRES_SECONDS;
+    instant + i64::from(zone.offset_at(unix_seconds).utc_offset) * USECS_PER_SEC
 }

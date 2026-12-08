@@ -1,0 +1,819 @@
+# Date and time texts that name a time zone, read in the session zone UTC.
+# The answers are those of PostgreSQL 18, from generated texts around the
+# changes of daylight saving time and with zone names of the database,
+# POSIX zones and abbreviations.
+
+@database :memory:
+
+test zone-text-1 {
+    SELECT '2026-07-01 est5edt'::timestamptz::text;
+}
+expect {
+    2026-07-01 04:00:00+00
+}
+
+test zone-with-rules-that-changed-in-2026-edmonton {
+    SELECT '2026-12-01 12:00 America/Edmonton'::timestamptz::text;
+}
+expect {
+    2026-12-01 18:00:00+00
+}
+
+test zone-with-rules-that-changed-in-2026-winnipeg {
+    SELECT '2026-12-01 12:00 America/Winnipeg'::timestamptz::text;
+}
+expect {
+    2026-12-01 17:00:00+00
+}
+
+test zone-with-rules-that-changed-in-2026-havana {
+    SELECT '2026-12-01 12:00 America/Havana'::timestamptz::text;
+}
+expect {
+    2026-12-01 16:00:00+00
+}
+
+test zone-text-2 {
+    SELECT '2026-10-25 02:30 a1b,60,300'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-3 {
+    SELECT '2026-07-01 10:00 nonsense'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-4 {
+    SELECT '2026-11-01 01:30 Europe/Helsinki'::timestamptz::text;
+}
+expect {
+    2026-10-31 23:30:00+00
+}
+
+test zone-text-5 {
+    SELECT '2026-01-15 10:00 gmt+5 dst'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-6 {
+    SELECT '2026-01-15 10:00 TURKEY dst'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-7 {
+    SELECT '2026-07-01 10:00 a1b,M3.2.0/-1,M11.1.0/26'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-8 {
+    SELECT '2026-07-01 10:00 Europe/Helsinki'::timestamptz::text;
+}
+expect {
+    2026-07-01 07:00:00+00
+}
+
+test zone-text-10 {
+    SELECT '2026-01-15 <-03>3<-02>,M3.5.0/-2,M10.5.0/-1'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-11 {
+    SELECT '2026-03-08 01:59:59 a1b,M3.2.0,M11.1.0'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-12 {
+    SELECT '2026-07-01 10:00 <-03>3<-02>,M3.5.0/-2,M10.5.0/-1'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-13 {
+    SELECT '2026-07-01 10:00 <+03>-3'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-14 {
+    SELECT '2026-01-15 10:00 pst8pdt pst8pdt'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-15 {
+    SELECT '2050-03-13 02:30 nonsense'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-16 {
+    SELECT 'PST8 2026-01-15 10:00'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-17 {
+    SELECT '2026-07-01 10:00 a1b,60,300'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-18 {
+    SELECT '2026-09-06 01:30 nonsense'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-19 {
+    SELECT '2026-04-05 02:30 ab5'::timestamptz::text;
+}
+expect {
+    2026-04-05 07:30:00+00
+}
+
+test zone-text-20 {
+    SELECT '2026-01-15 10:00 EST5EDT dst'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-21 {
+    SELECT '2026-11-01 02:00 abc+167'::timestamptz::text;
+}
+expect {
+    2026-11-08 01:00:00+00
+}
+
+test zone-text-22 {
+    SELECT 'Nowhere/Land 2026-01-15 10:00'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-23 {
+    SELECT '2026-01-01 10:00 est5edt'::timestamptz::text;
+}
+expect {
+    2026-01-01 15:00:00+00
+}
+
+test zone-text-24 {
+    SELECT '2026-11-01 01:30 a1b,M3.2.0,M11.1.0'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-25 {
+    SELECT 'est5edt 2026-01-15 10:00'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-26 {
+    SELECT '2026-01-15 UTC-3'::timestamptz::text;
+}
+expect {
+    2026-01-14 21:00:00+00
+}
+
+test zone-text-27 {
+    SELECT 'ab5 2026-01-15 10:00'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-28 {
+    SELECT '2026-10-04 02:30 a1b,J60,J300'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-29 {
+    SELECT '2026-01-01 10:00 ab5'::timestamptz::text;
+}
+expect {
+    2026-01-01 15:00:00+00
+}
+
+test zone-text-30 {
+    SELECT '2026-01-15 10:00 abc-1:30:15 dst'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-33 {
+    SELECT '2026-01-15 10:00 abc-1:30:15 abc-1:30:15'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-34 {
+    SELECT '2026-01-15 10:00 a1b,J60,J300 a1b,J60,J300'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-35 {
+    SELECT 'nonsense 2026-01-15 10:00'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-37 {
+    SELECT '2026-01-15 a1b2,M3.2.0,M11.1.0'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-38 {
+    SELECT '2026-03-29 03:30 Nowhere/Land'::timestamptz::text;
+}
+@sqlstate 22023
+expect error {}
+
+test zone-text-39 {
+    SELECT '2026-01-15 10:00 a1b,M3.2.0,M11.1.0 dst'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-40 {
+    SELECT '2026-01-15 EST5EDT'::timestamptz::text;
+}
+expect {
+    2026-01-15 05:00:00+00
+}
+
+test zone-text-41 {
+    SELECT '2026-01-15 10:00 a1b,M3.2.0/-1,M11.1.0/26 a1b,M3.2.0/-1,M11.1.0/26'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-42 {
+    SELECT '2026-01-15 10:00 Portugal Portugal'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-43 {
+    SELECT '2026-01-15 ab5'::timestamptz::text;
+}
+expect {
+    2026-01-15 05:00:00+00
+}
+
+test zone-text-45 {
+    SELECT '2026-01-31 23:59:59.999999 gmt+5'::timestamptz::text;
+}
+expect {
+    2026-02-01 04:59:59.999999+00
+}
+
+test zone-text-46 {
+    SELECT '3000-07-01 12:00 Nowhere/Land'::timestamptz::text;
+}
+@sqlstate 22023
+expect error {}
+
+test zone-text-47 {
+    SELECT '20260101 120000 abc+168'::timestamptz::text;
+}
+@sqlstate 22023
+expect error {}
+
+test zone-text-48 {
+    SELECT '2026-03-29 03:30 ab5'::timestamptz::text;
+}
+expect {
+    2026-03-29 08:30:00+00
+}
+
+test zone-text-49 {
+    SELECT '2026-04-05 02:30 x-1'::timestamptz::text;
+}
+expect {
+    2026-04-05 01:30:00+00
+}
+
+test zone-text-50 {
+    SELECT '2026-03-29 03:30 a1b,M3.2.0,M11.1.0'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-52 {
+    SELECT '2026-01-15 10:00 UTC-3 dst'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-53 {
+    SELECT '2026-01-15 10:00 abc+167 dst'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-54 {
+    SELECT '2026-01-15 10:00 <-03>3<-02>,M3.5.0/-2,M10.5.0/-1 dst'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-55 {
+    SELECT '2026-01-15 z10:00'::timestamptz::text;
+}
+expect {
+    2026-01-15 10:00:00+00
+}
+
+test zone-text-56 {
+    SELECT '2026-01-15 10:00 nonsense nonsense'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-57 {
+    SELECT 'UTC-3 2026-01-15 10:00'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-58 {
+    SELECT '2026-01-15 10:00 Nowhere/Land Nowhere/Land'::timestamptz::text;
+}
+@sqlstate 22023
+expect error {}
+
+test zone-text-59 {
+    SELECT '2026-01-31 23:59:59.999999 a1b,J60,J300'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-60 {
+    SELECT '2026-11-01 02:00 abc+168'::timestamptz::text;
+}
+@sqlstate 22023
+expect error {}
+
+test zone-text-61 {
+    SELECT '2026-01-15 10:00 a1b,M3.2.0,M11.1.0 a1b,M3.2.0,M11.1.0'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-62 {
+    SELECT '2026-07-01 10:00 z10:00'::timestamptz::text;
+}
+expect {
+    2026-07-01 20:00:00+00
+}
+
+test zone-text-63 {
+    SELECT '1950-06-01 12:00 <-03>3<-02>,M3.5.0/-2,M10.5.0/-1'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-64 {
+    SELECT '2026-03-08 02:30 x-1'::timestamptz::text;
+}
+expect {
+    2026-03-08 01:30:00+00
+}
+
+test zone-text-66 {
+    SELECT '12/25/2026 10:00 EST5EDT'::timestamptz::text;
+}
+expect {
+    2026-12-25 15:00:00+00
+}
+
+test zone-text-67 {
+    SELECT '2026-01-15 a1b,J60,J300'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-68 {
+    SELECT '2026-01-15 10:00 Portugal dst'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-69 {
+    SELECT '2026-01-15 PST8'::timestamptz::text;
+}
+expect {
+    2026-01-15 08:00:00+00
+}
+
+test zone-text-70 {
+    SELECT 'abc+168 2026-01-15 10:00'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-71 {
+    SELECT '2026-01-15 pst8pdt'::timestamptz::text;
+}
+expect {
+    2026-01-15 08:00:00+00
+}
+
+test zone-text-72 {
+    SELECT '2026-01-15 x-1'::timestamptz::text;
+}
+expect {
+    2026-01-14 23:00:00+00
+}
+
+test zone-text-73 {
+    SELECT '2026-01-15 10:00 abc+168 dst'::timestamptz::text;
+}
+@sqlstate 22023
+expect error {}
+
+test zone-text-74 {
+    SELECT '2026-07-01 10:00 <a>1<b>;M3.2.0,M11.1.0'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-75 {
+    SELECT '2026-01-15 est5edt'::timestamptz::text;
+}
+expect {
+    2026-01-15 05:00:00+00
+}
+
+test zone-text-76 {
+    SELECT '2026-01-15 10:00 z10:00 dst'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-77 {
+    SELECT '2026-01-15 10:00 a1b,60,300 dst'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-78 {
+    SELECT '2026-07-01 10:00 x-1'::timestamptz::text;
+}
+expect {
+    2026-07-01 09:00:00+00
+}
+
+test zone-text-79 {
+    SELECT '2026-01-01 10:00 <-03>3<-02>,M3.5.0/-2,M10.5.0/-1'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-81 {
+    SELECT 'a1b2,M3.2.0,M11.1.0 2026-01-15 10:00'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-82 {
+    SELECT '2026-11-01 00:59:59 abc+167'::timestamptz::text;
+}
+expect {
+    2026-11-07 23:59:59+00
+}
+
+test zone-text-83 {
+    SELECT '2050-11-06 01:30 UTC-3'::timestamptz::text;
+}
+expect {
+    2050-11-05 22:30:00+00
+}
+
+test zone-text-84 {
+    SELECT '2026-01-15 abc+167'::timestamptz::text;
+}
+expect {
+    2026-01-21 23:00:00+00
+}
+
+test zone-text-85 {
+    SELECT '2050-03-13 02:30 a1b,60,300'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-86 {
+    SELECT '2026-01-15 10:00 PST8 PST8'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-87 {
+    SELECT 'a1b,60,300 2026-01-15 10:00'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-88 {
+    SELECT '2026-01-15 nonsense'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-89 {
+    SELECT '2026-01-15 utc+3'::timestamptz::text;
+}
+expect {
+    2026-01-15 03:00:00+00
+}
+
+test zone-text-90 {
+    SELECT '2026-01-15 10:00 UTC-3 UTC-3'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-91 {
+    SELECT '2026-01-15 10:00 <+03>-3 dst'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-92 {
+    SELECT '2026-10-25 03:30 abc+167'::timestamptz::text;
+}
+expect {
+    2026-11-01 02:30:00+00
+}
+
+test zone-text-93 {
+    SELECT '<a>1<b>;M3.2.0,M11.1.0 2026-01-15 10:00'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-94 {
+    SELECT '2026-01-15 10:00 ab5 dst'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-95 {
+    SELECT 'Europe/Helsinki 2026-01-15 10:00'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-96 {
+    SELECT '2026-11-01 01:30 <-03>3<-02>,M3.5.0/-2,M10.5.0/-1'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-97 {
+    SELECT '2026-01-15 10:00 x-1 x-1'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-98 {
+    SELECT '2026-03-08 02:30 abc+167'::timestamptz::text;
+}
+expect {
+    2026-03-15 01:30:00+00
+}
+
+test zone-text-99 {
+    SELECT '2026-04-05 00:30 ab5'::timestamptz::text;
+}
+expect {
+    2026-04-05 05:30:00+00
+}
+
+test zone-text-100 {
+    SELECT '2026-03-08 02:30 abc-1:30:15'::timestamptz::text;
+}
+expect {
+    2026-03-08 00:59:45+00
+}
+
+test zone-text-101 {
+    SELECT '2026-04-05 02:30 a1b2,M3.2.0,M11.1.0'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-102 {
+    SELECT '2026-01-31 23:59:59.999999 a1b2,M3.2.0,M11.1.0'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-103 {
+    SELECT '2026-09-06 01:30 a1b,60,300'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-104 {
+    SELECT '12/25/2026 10:00 Europe/Helsinki'::timestamptz::text;
+}
+expect {
+    2026-12-25 08:00:00+00
+}
+
+test zone-text-105 {
+    SELECT '2026-04-05 00:30 EST5EDT'::timestamptz::text;
+}
+expect {
+    2026-04-05 04:30:00+00
+}
+
+test zone-text-106 {
+    SELECT '2026-01-15 Europe/Helsinki'::timestamptz::text;
+}
+expect {
+    2026-01-14 22:00:00+00
+}
+
+test zone-text-107 {
+    SELECT 'EST5EDT 2026-01-15 10:00'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-108 {
+    SELECT '3000-07-01 12:00 gmt+5'::timestamptz::text;
+}
+expect {
+    3000-07-01 17:00:00+00
+}
+
+test zone-text-109 {
+    SELECT '2026-01-15 10:00 utc+3 dst'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-110 {
+    SELECT '2026-01-15 10:00 est5edt dst'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-111 {
+    SELECT '2026-01-15 10:00 Europe/Helsinki Europe/Helsinki'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-112 {
+    SELECT '2026-01-15 10:00 gmt+5 gmt+5'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-113 {
+    SELECT '2026-03-08 01:59:59 est5edt'::timestamptz::text;
+}
+expect {
+    2026-03-08 06:59:59+00
+}
+
+test zone-text-114 {
+    SELECT '2026-11-01 00:59:59 nonsense'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-115 {
+    SELECT '2026-01-15 Nowhere/Land'::timestamptz::text;
+}
+@sqlstate 22023
+expect error {}
+
+test zone-text-117 {
+    SELECT '2026-07-01 10:00 a1b2,M3.2.0,M11.1.0'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-118 {
+    SELECT '2026-01-15 abc+168'::timestamptz::text;
+}
+@sqlstate 22023
+expect error {}
+
+test zone-text-119 {
+    SELECT '2026-09-06 01:30 UTC-3'::timestamptz::text;
+}
+expect {
+    2026-09-05 22:30:00+00
+}
+
+test zone-text-120 {
+    SELECT '2026-03-08 02:30 <a>1<b>;M3.2.0,M11.1.0'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-121 {
+    SELECT '2026-11-01 02:00 a1b2,M3.2.0,M11.1.0'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-122 {
+    SELECT '2026-07-01 10:00 UTC-3'::timestamptz::text;
+}
+expect {
+    2026-07-01 07:00:00+00
+}
+
+test zone-text-123 {
+    SELECT '1800-01-01 00:00 a1b,60,300'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-124 {
+    SELECT '2026-03-08 03:00 <+03>-3'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-125 {
+    SELECT '2026-01-15 10:00 pst8pdt dst'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-126 {
+    SELECT '2050-03-13 02:30 x-1'::timestamptz::text;
+}
+expect {
+    2050-03-13 01:30:00+00
+}
+
+test zone-text-127 {
+    SELECT '2026-11-01 01:30 ab5'::timestamptz::text;
+}
+expect {
+    2026-11-01 06:30:00+00
+}
+
+test zone-text-128 {
+    SELECT '2026-01-15 10:00 <-03>3<-02>,M3.5.0/-2,M10.5.0/-1 <-03>3<-02>,M3.5.0/-2,M10.5.0/-1'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-129 {
+    SELECT '2026-01-15 10:00 <+03>-3 <+03>-3'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-130 {
+    SELECT 'abc+167 2026-01-15 10:00'::timestamptz::text;
+}
+@sqlstate 22007
+expect error {}
+
+test zone-text-131 {
+    SELECT '2024-07-05 10:00 abc0000005'::timestamptz::text;
+}
+expect {
+    2024-07-05 15:00:00+00
+}
+
+test zone-text-132 {
+    SELECT '2024-07-05 10:00 abc5:0000030'::timestamptz::text;
+}
+expect {
+    2024-07-05 15:30:00+00
+}
+
+test zone-text-133 {
+    SELECT '2024-07-05 10:00 abc5xyz0000004'::timestamptz::text;
+}
+expect {
+    2024-07-05 14:00:00+00
+}
+
+test zone-text-134 {
+    SELECT '2024-07-05 10:00 abc0000168'::timestamptz::text;
+}
+@sqlstate 22023
+expect error {}

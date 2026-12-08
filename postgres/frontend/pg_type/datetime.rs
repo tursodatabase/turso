@@ -150,8 +150,13 @@ impl RegisteredType for DateTime {
 }
 
 fn date_input(connection: Option<&Arc<Connection>>, text: &str) -> Result<Value> {
-    let days = match input::decode(text, DATE_BUFFER_LEN, clock(connection))
-        .map_err(|error| parse_error(error, text, DateTime::Date))?
+    let days = match input::decode(
+        text,
+        DATE_BUFFER_LEN,
+        clock(connection),
+        session_zone(connection),
+    )
+    .map_err(|error| parse_error(error, text, DateTime::Date))?
     {
         Decoded::Date { tm, .. } => tm_to_days(&tm).ok_or_else(|| out_of_range("date", text))?,
         Decoded::Epoch => UNIX_EPOCH_JDATE - POSTGRES_EPOCH_JDATE,
@@ -162,9 +167,14 @@ fn date_input(connection: Option<&Arc<Connection>>, text: &str) -> Result<Value>
 }
 
 fn time_input(connection: Option<&Arc<Connection>>, text: &str) -> Result<Value> {
-    input::decode_time_of_day(text, TIMESTAMP_BUFFER_LEN, clock(connection))
-        .map(Value::from_i64)
-        .map_err(|error| parse_error(error, text, DateTime::Time))
+    input::decode_time_of_day(
+        text,
+        TIMESTAMP_BUFFER_LEN,
+        clock(connection),
+        session_zone(connection),
+    )
+    .map(Value::from_i64)
+    .map_err(|error| parse_error(error, text, DateTime::Time))
 }
 
 fn timestamp_value(
@@ -172,8 +182,13 @@ fn timestamp_value(
     text: &str,
     kind: DateTime,
 ) -> Result<Value> {
-    let micros = match input::decode(text, TIMESTAMP_BUFFER_LEN, clock(connection))
-        .map_err(|error| parse_error(error, text, kind))?
+    let micros = match input::decode(
+        text,
+        TIMESTAMP_BUFFER_LEN,
+        clock(connection),
+        session_zone(connection),
+    )
+    .map_err(|error| parse_error(error, text, kind))?
     {
         Decoded::Date { tm, fsec, tz } => {
             let tz = (kind == DateTime::TimestampTz).then_some(tz);
@@ -184,6 +199,14 @@ fn timestamp_value(
         Decoded::Early => TIMESTAMP_NOBEGIN,
     };
     Ok(Value::from_i64(micros))
+}
+
+/// The time zone of the session that reads a text.
+///
+/// FIXME(pg-timezone): This is always UTC, because tursopg has no TimeZone setting. The setting of the session would replace it.
+fn session_zone(_connection: Option<&Arc<Connection>>) -> &'static turso_pg_tz::Zone {
+    static UTC: std::sync::OnceLock<&'static turso_pg_tz::Zone> = std::sync::OnceLock::new();
+    UTC.get_or_init(|| turso_pg_tz::zone("UTC").expect("the database has UTC").zone)
 }
 
 /// The clock as a timestamp.
@@ -552,10 +575,11 @@ mod tests {
             ("2024-01-05 10:00 +16", DateTime::TimestampTz, "22009"),
             ("2024-01-05 10:00 amutc+", DateTime::TimestampTz, "22023"),
             (
-                "2024-01-05 10:00 Europe/Helsinki",
+                "2024-01-05 10:00 Nowhere/Land",
                 DateTime::TimestampTz,
-                "0A000",
+                "22023",
             ),
+            ("10:00 Europe/Helsinki", DateTime::Time, "22007"),
             ("now", DateTime::Timestamp, "0A000"),
         ] {
             assert_eq!(sqlstate(text, kind), expected, "{text}");
@@ -563,8 +587,19 @@ mod tests {
     }
 
     #[test]
-    fn a_posix_zone_with_daylight_saving_rules_is_not_supported() {
-        assert!(stored(DateTime::TimestampTz, "2024-01-05 est5edt").is_err());
+    fn a_zone_name_is_read_with_its_rules() {
+        assert_eq!(
+            stored(DateTime::TimestampTz, "2024-01-05 est5edt"),
+            stored(DateTime::Timestamp, "2024-01-05 05:00:00")
+        );
+        assert_eq!(
+            stored(DateTime::TimestampTz, "2024-07-05 10:00 Europe/Helsinki"),
+            stored(DateTime::Timestamp, "2024-07-05 07:00:00")
+        );
+        assert_eq!(
+            stored(DateTime::TimestampTz, "2024-01-05 10:00 europe/helsinki"),
+            stored(DateTime::Timestamp, "2024-01-05 08:00:00")
+        );
         assert_eq!(
             stored(DateTime::TimestampTz, "2024-01-05 10:00 utc+3"),
             stored(DateTime::Timestamp, "2024-01-05 13:00:00")

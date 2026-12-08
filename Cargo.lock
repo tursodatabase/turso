@@ -7469,6 +7469,7 @@ dependencies = [
  "turso_pg_client",
  "turso_pg_parser",
  "turso_pg_typing",
+ "turso_pg_tz",
  "turso_sqlite",
 ]
 
