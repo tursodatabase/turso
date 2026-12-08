@@ -610,3 +610,47 @@ test fk-parent-update-keeping-key-accepted {
 expect {
     1|new
 }
+
+# A foreign key without a list of referenced columns references the primary
+# key of the parent. pg_constraint gives the primary key columns in confkey
+# and the primary key index in conindid. The tests compare the arrays with
+# the conkey of the primary key, because tursopg shows arrays differently.
+test fk-without-referenced-columns-in-pg-constraint {
+    CREATE TABLE p (z int, x int, y int, PRIMARY KEY (x, y));
+    CREATE TABLE c (a int, b int, CONSTRAINT f1 FOREIGN KEY (a, b) REFERENCES p);
+    SELECT f.confkey = k.conkey, f.conindid = k.conindid, f.conindid::regclass::text
+    FROM pg_constraint f, pg_constraint k
+    WHERE f.conname = 'f1' AND k.conname = 'p_pkey';
+}
+expect {
+    t|t|p_pkey
+}
+
+test fk-added-without-referenced-columns-in-pg-constraint {
+    CREATE TABLE p (z int, x int, y int, PRIMARY KEY (x, y));
+    CREATE TABLE c (a int, b int);
+    ALTER TABLE c ADD CONSTRAINT f1 FOREIGN KEY (a, b) REFERENCES p;
+    SELECT f.confkey = k.conkey, f.conindid = k.conindid, f.conindid::regclass::text
+    FROM pg_constraint f, pg_constraint k
+    WHERE f.conname = 'f1' AND k.conname = 'p_pkey';
+}
+expect {
+    t|t|p_pkey
+}
+
+# conindid of a foreign key is the index of the referenced key.
+test fk-conindid-is-referenced-key-index {
+    CREATE TABLE p (id int PRIMARY KEY, u int UNIQUE, v text, w text, UNIQUE (v, w));
+    CREATE TABLE c (
+        a int CONSTRAINT fa REFERENCES p (id),
+        b int CONSTRAINT fb REFERENCES p (u),
+        v text, w text, CONSTRAINT fvw FOREIGN KEY (v, w) REFERENCES p (v, w)
+    );
+    SELECT conname, conindid::regclass::text FROM pg_constraint
+    WHERE conrelid = 'c'::regclass ORDER BY conname;
+}
+expect {
+    fa|p_pkey
+    fb|p_u_key
+    fvw|p_v_w_key
+}
