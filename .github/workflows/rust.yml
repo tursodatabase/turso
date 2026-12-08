@@ -643,8 +643,19 @@ jobs:
   # investigate and does not block an unrelated pull request. A failure on main
   # is filed as an issue.
   differential-fuzzer:
+    # Without flags, keep the job names of before the foreign key entries.
+    name: differential-fuzzer (${{ matrix.profile }}${{ matrix.flags != '' && format(', {0}', matrix.flags) || '' }})
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
+    # Foreign key mode entries block pull requests: their fixed seeds pass,
+    # and the foreign-keys profile also requires every foreign key shape
+    # (--require-fk-shapes), so a generator change that stops covering one
+    # fails too. On other runs (random seeds) they do not block and file no
+    # issue yet, because random seeds still reach open foreign key bugs
+    # often enough to file an issue for most pushes. Known engine gaps are
+    # avoided (sql_gen KnownGap); the differential-fuzzer-known-gaps job
+    # shows which of them still reproduce.
+    continue-on-error: ${{ matrix.foreign_key_mode && github.event_name != 'pull_request' }}
     permissions:
       contents: read
       issues: write
@@ -656,6 +667,25 @@ jobs:
         # Each profile focuses a different workload so CI covers more than the
         # default statement distribution.
         profile: [balanced, ddl, triggers, writes, correlated-subqueries, joins, ordered-aggregates]
+        flags: [""]
+        foreign_key_mode: [false]
+        include:
+          # Foreign key mode (PRAGMA foreign_keys=ON, generated foreign keys
+          # and upserts, foreign key checks after every statement). The
+          # foreign-keys profile turns it on by itself.
+          - profile: foreign-keys
+            flags: --require-fk-shapes
+            foreign_key_mode: true
+          - profile: writes
+            flags: --foreign-keys
+            foreign_key_mode: true
+          - profile: ddl
+            flags: --foreign-keys
+            foreign_key_mode: true
+          # MVCC with foreign keys (KnownGap::MvccAssignsOtherRowids).
+          - profile: foreign-keys
+            flags: --mvcc --require-fk-shapes
+            foreign_key_mode: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -674,7 +704,7 @@ jobs:
         run: |
           # Reproduce a failure locally with:
           #   cargo run -p differential-fuzzer --bin differential_fuzzer -- \
-          #     --seed <seed> --profile ${{ matrix.profile }} -n 1000
+          #     --seed <seed> --profile ${{ matrix.profile }} ${{ matrix.flags }} -n 1000
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             seeds=(1 2 3 4 5 6)
           else
@@ -687,29 +717,38 @@ jobs:
           set -o pipefail
           log="$RUNNER_TEMP/fuzzer-output.log"
           for seed in "${seeds[@]}"; do
-            echo "Starting fuzzer run. Seed: $seed. Profile: ${{ matrix.profile }}."
+            echo "Starting fuzzer run. Seed: $seed. Profile: ${{ matrix.profile }} ${{ matrix.flags }}."
             exit_code=0
             # One slow statement must not consume the complete CI job.
             timeout --kill-after=10s "${DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS}s" \
               target/debug/differential_fuzzer \
-                --seed "$seed" --profile ${{ matrix.profile }} -n 1000 2>&1 \
+                --seed "$seed" --profile ${{ matrix.profile }} ${{ matrix.flags }} -n 1000 2>&1 \
               | tee "$log" \
               || exit_code=$?
             if [ "$exit_code" -eq 124 ] || [ "$exit_code" -eq 137 ]; then
-              echo "::error::Differential fuzzer timed out after ${DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS} seconds. Seed: $seed. Profile: ${{ matrix.profile }}."
+              echo "::error::Differential fuzzer timed out after ${DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS} seconds. Seed: $seed. Profile: ${{ matrix.profile }} ${{ matrix.flags }}."
             fi
             if [ "$exit_code" -ne 0 ]; then
-              if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; then
+              if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ] \
+                && [ "${{ matrix.foreign_key_mode }}" = false ]; then
                 # GitHub rejects issue bodies over 65536 characters.
                 tail -n 100 "$log" | tail -c 60000 > "$log.tail"
                 gh issue create --label fuzzing \
-                  --title "differential fuzzer ${{ matrix.profile }} failure seed $seed" \
-                  --body "$(printf 'Exit code %s in %s/%s/actions/runs/%s\n\n```\ncargo run -p differential-fuzzer --bin differential_fuzzer -- --seed %s --profile %s -n 1000\n```\n\nLast 100 lines of output:\n\n````\n%s\n````\n' \
-                    "$exit_code" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$seed" "${{ matrix.profile }}" "$(cat "$log.tail")")"
+                  --title "differential fuzzer ${{ matrix.profile }} ${{ matrix.flags }} failure seed $seed" \
+                  --body "$(printf 'Exit code %s in %s/%s/actions/runs/%s\n\n```\ncargo run -p differential-fuzzer --bin differential_fuzzer -- --seed %s --profile %s %s -n 1000\n```\n\nLast 100 lines of output:\n\n````\n%s\n````\n' \
+                    "$exit_code" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$seed" "${{ matrix.profile }}" "${{ matrix.flags }}" "$(cat "$log.tail")")"
               fi
               exit "$exit_code"
             fi
           done
+      - name: Upload the statement history of a failed foreign key run
+        if: failure() && matrix.foreign_key_mode
+        uses: actions/upload-artifact@v4
+        with:
+          name: differential-fuzzer-${{ matrix.profile }}-${{ strategy.job-index }}
+          path: simulator-output/
+          if-no-files-found: ignore
+          retention-days: 7
 
   # Same fixed-seed idea as differential-fuzzer above, but with materialized
   # views turned on (--ivm): the fuzzer creates views over the generated
@@ -762,6 +801,196 @@ jobs:
               exit "$exit_code"
             fi
           done
+
+  # The differential fuzzer in PostgreSQL mode (--dialect postgres): Turso's
+  # PostgreSQL frontend against a PostgreSQL server that with-postgres.sh
+  # starts in Docker. Pull requests run fixed seeds, other runs random ones.
+  # The generator writes valid, type-correct PostgreSQL, so a failure is a
+  # difference between tursopg and PostgreSQL. Only the foreign-keys profile
+  # runs: its fixed seeds pass, because the generator avoids the known
+  # tursopg foreign key gaps (sql_gen KnownGap), and it requires every
+  # foreign key shape (--require-fk-shapes). It blocks pull requests; random
+  # seeds on other runs do not block, as in the SQLite foreign key entries.
+  # The other profiles (balanced, ddl, writes) stop within a few dozen
+  # statements on other tursopg differences (for example integer overflow
+  # that does not fail, and aggregates that tursopg refuses), so they would
+  # only add a failed check to every pull request. Add each one when its
+  # fixed seeds pass.
+  differential-fuzzer-postgres:
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 30
+    continue-on-error: ${{ github.event_name != 'pull_request' }}
+    env:
+      # A foreign-keys seed runs a PostgreSQL round trip and the foreign key
+      # checks after every statement: seed 2 takes about 70 seconds on a
+      # fast laptop, so 180 seconds would leave little room on a CI runner.
+      DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: foreign-keys
+            flags: --require-fk-shapes
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Setup mold linker
+        uses: "./.github/shared/setup-mold"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v1-rust"
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build differential_fuzzer
+        run: cargo build -p differential-fuzzer --bin differential_fuzzer
+      # The sql_gen tests check that the generator writes type-correct
+      # PostgreSQL; they skip without a server (PG_DSN), as in the workspace
+      # test jobs.
+      - name: Check the PostgreSQL mode comparison logic, smoke test and generator
+        run: |
+          postgres/conformance/with-postgres.sh bash -c '
+            cargo test -p differential-fuzzer pg &&
+              cargo test -p sql_gen --test postgres_dialect type_correct
+          '
+      - name: Run differential_fuzzer in PostgreSQL mode on ${{ github.event_name == 'pull_request' && 'fixed' || 'random' }} seeds
+        run: |
+          # Reproduce a failure locally with:
+          #   postgres/conformance/with-postgres.sh cargo run -p differential-fuzzer \
+          #     --bin differential_fuzzer -- --dialect postgres --seed <seed> \
+          #     --profile ${{ matrix.profile }} -n 1000 ${{ matrix.flags }}
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            seeds="1 2 3"
+          else
+            seeds=""
+            for _ in 1 2 3; do
+              seeds="$seeds $(od -An -N8 -tu8 /dev/urandom | tr -d ' ')"
+            done
+          fi
+          # One PostgreSQL server for all seeds; each run uses its own database.
+          postgres/conformance/with-postgres.sh bash -c '
+            for seed in $0; do
+              echo "Starting fuzzer run. Seed: $seed. Profile: $1. Flags: $2."
+              exit_code=0
+              # One slow statement must not consume the complete CI job.
+              # $2 is unquoted so that it splits into flags, or none.
+              timeout --kill-after=10s "${DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS}s" \
+                target/debug/differential_fuzzer --dialect postgres \
+                  --seed "$seed" --profile "$1" -n 1000 $2 \
+                || exit_code=$?
+              if [ "$exit_code" -eq 124 ] || [ "$exit_code" -eq 137 ]; then
+                echo "::error::Differential fuzzer (PostgreSQL) timed out after ${DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS} seconds. Seed: $seed. Profile: $1."
+              fi
+              if [ "$exit_code" -ne 0 ]; then
+                exit "$exit_code"
+              fi
+            done
+          ' "$seeds" ${{ matrix.profile }} "${{ matrix.flags }}"
+      - name: Upload the statement history of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: differential-fuzzer-postgres-${{ matrix.profile }}
+          path: simulator-output/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Canary for the known gaps (sql_gen/src/known_gap.rs) that the foreign
+  # key profiles steer around. For each gap of the dialect, the fixed seeds
+  # run with only that gap not avoided, until one fails; a seed that fails
+  # there but passes with every gap avoided shows that the gap still
+  # reproduces. A gap that does not reproduce is fixed, or the seeds do not
+  # reach it. Gaps that need MVCC run in a second pass with --mvcc. The job
+  # only reports, it never fails. A PostgreSQL run takes about a minute, so
+  # a gap that does not reproduce costs several minutes and the whole
+  # PostgreSQL canary more than half an hour: it runs only outside pull
+  # requests.
+  differential-fuzzer-known-gaps:
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 90
+    continue-on-error: true
+    env:
+      DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        dialect: ${{ github.event_name == 'pull_request' && fromJSON('["sqlite"]') || fromJSON('["sqlite", "postgres"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Setup mold linker
+        uses: "./.github/shared/setup-mold"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v1-rust"
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build differential_fuzzer
+        run: cargo build -p differential-fuzzer --bin differential_fuzzer
+      - name: Report which known gaps reproduce
+        run: |
+          # Reproduce one gap locally with:
+          #   [postgres/conformance/with-postgres.sh] cargo run -p differential-fuzzer \
+          #     --bin differential_fuzzer -- --dialect <dialect> --profile foreign-keys \
+          #     --seed <seed> -n 800 [--mvcc] --no-avoid-known-gap <gap>
+          # Only the PostgreSQL dialect needs a server.
+          wrapper=()
+          if [ "${{ matrix.dialect }}" = postgres ]; then
+            wrapper=(postgres/conformance/with-postgres.sh)
+          fi
+          "${wrapper[@]}" bash -c '
+            dialect=$0
+            seeds="1 2 3 4"
+            log="$RUNNER_TEMP/known-gap-run.log"
+            run() {
+              timeout --kill-after=10s "${DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS}s" \
+                target/debug/differential_fuzzer --dialect "$dialect" \
+                  --profile foreign-keys -n 800 "$@" >"$log" 2>&1
+            }
+            # tursopg always uses MVCC and refuses --mvcc.
+            modes=("")
+            if [ "$dialect" = sqlite ]; then modes+=("--mvcc"); fi
+            checked=" "
+            for mode in "${modes[@]}"; do
+              # $mode is unquoted so that an empty mode adds no argument.
+              passing=""
+              for seed in $seeds; do
+                if run $mode --seed "$seed"; then passing="$passing $seed"; fi
+              done
+              echo "Seeds that pass with every gap avoided${mode:+ ($mode)}:$passing"
+              for gap in $(target/debug/differential_fuzzer --dialect "$dialect" $mode --list-known-gaps); do
+                # The --mvcc pass lists every gap; check only the new ones.
+                case "$checked" in *" $gap "*) continue ;; esac
+                checked="$checked$gap "
+                if [ -z "$passing" ]; then
+                  echo "::warning::Known gap $gap was not checked: no seed passes with every gap avoided${mode:+ ($mode)}."
+                  continue
+                fi
+                reproduced=""
+                timed_out=""
+                for seed in $passing; do
+                  status=0
+                  run $mode --seed "$seed" --no-avoid-known-gap "$gap" || status=$?
+                  # A timeout (124, or 137 after --kill-after) says nothing about the gap.
+                  if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+                    timed_out="$timed_out $seed"
+                  elif [ "$status" -ne 0 ]; then
+                    reproduced=" $seed"
+                    break
+                  fi
+                done
+                if [ -n "$reproduced" ]; then
+                  # Not avoiding a gap changes the random stream, so the
+                  # failure can be another bug: print it to check.
+                  echo "REPRODUCED $gap (seed$reproduced${mode:+ $mode}):"
+                  grep -m 3 -E "Oracle failure|differs after statement|Panic" "$log" || tail -n 5 "$log"
+                elif [ -n "$timed_out" ]; then
+                  echo "::warning::Known gap $gap did not reproduce; seeds$timed_out timed out."
+                else
+                  echo "::warning::Known gap $gap did not reproduce on seeds$passing${mode:+ ($mode)}; it is fixed, or the seeds do not reach it."
+                fi
+              done
+            done
+          ' ${{ matrix.dialect }}
 
   test-limbo:
     runs-on: blacksmith-4vcpu-ubuntu-2404
