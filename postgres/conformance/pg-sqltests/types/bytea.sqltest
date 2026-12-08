@@ -422,7 +422,6 @@ expect {
     \x6162
 }
 
-@compat-gap "operator:bytea || bytea"
 test bytea-default-reads-a-literal-as-bytea {
     CREATE TABLE d (id int, b bytea DEFAULT ('\x01'::bytea || '\x02'));
     INSERT INTO d (id) VALUES (1);
@@ -431,8 +430,6 @@ test bytea-default-reads-a-literal-as-bytea {
 expect {
     \x0102
 }
-@sqlstate 42804
-expect @tursopg error {}
 
 test bytea-casts-to-an-integer-from-big-endian-bytes {
     SELECT '\x0100'::bytea::int2, '\x00000100'::bytea::int4,

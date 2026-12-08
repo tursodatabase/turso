@@ -1805,6 +1805,9 @@ pub fn translate_create_table(
     resolver.with_schema(database_id, |schema| {
         table.resolve_types_and_domains(schema)
     })?;
+    for column in table.columns_mut().iter_mut() {
+        column.bind_default(resolver)?;
+    }
     for column in table.columns() {
         check_default_type(column, resolver)?;
     }
@@ -1964,7 +1967,7 @@ pub fn translate_create_table(
 
 /// Asks the dialect whether the DEFAULT of `column` can be written to it.
 pub(crate) fn check_default_type(column: &Column, resolver: &Resolver) -> Result<()> {
-    let Some(default) = column.default.as_deref() else {
+    let Some(default) = column.bound_default() else {
         return Ok(());
     };
     if column.ty_str.is_empty() {
