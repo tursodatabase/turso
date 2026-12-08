@@ -556,20 +556,6 @@ impl PostgreSQLTranslator {
             }
         }
 
-        // Check for table-level PK (to suppress column-level PK emission)
-        let mut has_table_pk = false;
-        for elt in &create.table_elts {
-            let Some(ref inner) = elt.node else { continue };
-            if let Node::Constraint(constraint) = inner {
-                let contype =
-                    ConstrType::try_from(constraint.contype).unwrap_or(ConstrType::Undefined);
-                if contype == ConstrType::ConstrPrimary {
-                    has_table_pk = true;
-                    break;
-                }
-            }
-        }
-
         validate_generated_columns(
             &create.table_elts,
             relation,
@@ -585,7 +571,6 @@ impl PostgreSQLTranslator {
                 Node::ColumnDef(col_def) => {
                     let col = self.translate_create_table_column(
                         col_def,
-                        has_table_pk,
                         &tbl_name,
                         &mut serial_sequences,
                         &mut check_names,
@@ -813,7 +798,6 @@ impl PostgreSQLTranslator {
     fn translate_create_table_column(
         &self,
         col_def: &pg_query::protobuf::ColumnDef,
-        has_table_pk: bool,
         tbl_name: &ast::QualifiedName,
         serial_sequences: &mut Vec<SerialSequence>,
         check_names: &mut std::collections::HashSet<String>,
@@ -832,6 +816,7 @@ impl PostgreSQLTranslator {
 
         // Serial does NOT imply PRIMARY KEY in PostgreSQL
         let mut is_primary_key = false;
+        let mut primary_key_clauses = 0;
         let mut pk_conname: Option<ast::Name> = None;
         let mut is_not_null = col_def.is_not_null || is_serial;
         let mut is_unique = false;
@@ -856,6 +841,7 @@ impl PostgreSQLTranslator {
             match contype {
                 ConstrType::ConstrPrimary => {
                     is_primary_key = true;
+                    primary_key_clauses += 1;
                     if !constraint.conname.is_empty() {
                         pk_conname = Some(exact_name(constraint.conname.clone()));
                     }
@@ -1001,10 +987,11 @@ impl PostgreSQLTranslator {
             ));
         }
 
-        // PRIMARY KEY (only on column level if there's no table-level PK)
-        if is_primary_key && !has_table_pk {
+        // PRIMARY KEY, one per clause: a second clause, like a table-level
+        // PRIMARY KEY next to this one, is for the engine to refuse.
+        for _ in 0..primary_key_clauses {
             constraints.push(ast::NamedColumnConstraint {
-                name: pk_conname,
+                name: pk_conname.clone(),
                 constraint: ast::ColumnConstraint::PrimaryKey {
                     order: None,
                     conflict_clause: None,

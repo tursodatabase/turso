@@ -1402,6 +1402,39 @@ expect error {
     column "nosuch" named in key does not exist
 }
 
+test second-table-level-primary-key-is-refused-before-its-columns-are-checked {
+    CREATE TABLE two_pks (a int, b int, PRIMARY KEY (a), PRIMARY KEY (b, nosuch));
+}
+@sqlstate 42P16
+expect error {
+    multiple primary keys for table "two_pks" are not allowed
+}
+
+test column-level-and-table-level-primary-key-are-refused {
+    CREATE TABLE two_pks_mixed (a int PRIMARY KEY, b int, PRIMARY KEY (b));
+}
+@sqlstate 42P16
+expect error {
+    multiple primary keys for table "two_pks_mixed" are not allowed
+}
+
+test two-primary-key-constraints-on-one-column-are-refused {
+    CREATE TABLE two_pks_one_col (a int PRIMARY KEY PRIMARY KEY);
+}
+@sqlstate 42P16
+expect error {
+    multiple primary keys for table "two_pks_one_col" are not allowed
+}
+
+test if-not-exists-on-an-existing-table-skips-the-primary-key-check {
+    CREATE TABLE ine_pks (a int);
+    CREATE TABLE IF NOT EXISTS ine_pks (a int PRIMARY KEY, b int, PRIMARY KEY (b));
+    SELECT count(*) FROM ine_pks;
+}
+expect {
+    0
+}
+
 @skip-if postgres "PostgreSQL needs range columns for PERIOD"
 test foreign-key-period {
     CREATE TABLE fk_period_parent (a int, b int, PRIMARY KEY (a, b));

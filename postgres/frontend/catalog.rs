@@ -36,8 +36,8 @@ use turso_pg_parser::functions::is_system_column;
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::sqlstate::{
     SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
-    SQLSTATE_INVALID_FOREIGN_KEY, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_OBJECT,
-    SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE,
+    SQLSTATE_INVALID_FOREIGN_KEY, SQLSTATE_INVALID_TABLE_DEFINITION, SQLSTATE_UNDEFINED_COLUMN,
+    SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE,
 };
 
 use crate::error::{not_supported, sql_parse_error, sqlstate_error};
@@ -912,21 +912,48 @@ impl DialectChecks for PostgresDialect {
 
     fn check_table_keys(
         &self,
-        _table: &str,
+        table: &str,
         columns: &[ast::ColumnDefinition],
         constraints: &[ast::NamedTableConstraint],
     ) -> Result<()> {
+        // PostgreSQL refuses the second PRIMARY KEY of the statement before it
+        // checks that key's columns. The AST holds the column-level keys apart
+        // from the table-level ones, so they count first.
+        let column_primary_keys = columns
+            .iter()
+            .flat_map(|c| &c.constraints)
+            .filter(|c| matches!(c.constraint, ast::ColumnConstraint::PrimaryKey { .. }))
+            .count();
+        if column_primary_keys > 1 {
+            return Err(multiple_primary_keys(table));
+        }
+        let mut primary_key_seen = column_primary_keys == 1;
         let column_names: Vec<&str> = columns.iter().map(|c| c.col_name.as_str()).collect();
         for constraint in constraints {
             let keys = match &constraint.constraint {
-                ast::TableConstraint::PrimaryKey { columns, .. }
-                | ast::TableConstraint::Unique { columns, .. } => columns,
+                ast::TableConstraint::PrimaryKey { columns, .. } => {
+                    if primary_key_seen {
+                        return Err(multiple_primary_keys(table));
+                    }
+                    primary_key_seen = true;
+                    columns
+                }
+                ast::TableConstraint::Unique { columns, .. } => columns,
                 _ => continue,
             };
             check_key_columns(keys, &column_names)?;
         }
         Ok(())
     }
+}
+
+/// The error PostgreSQL gives for a second PRIMARY KEY in a CREATE TABLE.
+fn multiple_primary_keys(table: &str) -> LimboError {
+    sqlstate_error(
+        SQLSTATE_INVALID_TABLE_DEFINITION,
+        format!("multiple primary keys for table \"{table}\" are not allowed"),
+        None,
+    )
 }
 
 /// Refuses a PRIMARY KEY or UNIQUE table constraint that names a column the table
