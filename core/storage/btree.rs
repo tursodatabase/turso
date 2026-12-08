@@ -1617,10 +1617,11 @@ impl BTreeCursor {
                     .unwrap()
                     .cell_interior_read_left_child_page(cell_idx)?;
 
-                // Keep the parent IndexInterior cell index pointing at the divider whose
-                // left child we are entering, matching forward seek/iteration. When
-                // backwards iteration finishes this child and pops back up, the
-                // `came_from_left_child_of_current_cell` check retreats past the divider.
+                // Do not move the parent here. It stays at the cell whose left child
+                // we enter, as it does after a seek and in forward iteration.
+                // `next()` and `balance_non_root()` read that index. When backward
+                // iteration leaves this child, the
+                // `came_from_left_child_of_current_cell` check steps back past the cell.
                 //
                 // The loop-top mutations (cell_idx set above, optional
                 // `stack.retreat()` for TableInterior) have already been
@@ -14905,9 +14906,11 @@ mod tests {
         let (pager, mut cursor) = create_populated_index_cursor(count);
         let mut remaining: std::collections::BTreeSet<i64> = (0..count).collect();
 
-        // Walk backwards across interior dividers into the leftmost leaf and
-        // delete keys under `count / 5` across two backward scans until leaf
-        // underflow triggers `balance_non_root` while positioned from `prev()`.
+        // The leftmost leaf holds the keys below the first divider. Delete keys
+        // below `count / 5` from it in backward scans, so that it underflows and
+        // `balance_non_root` runs on a leaf that `prev()` entered.
+        // One scan is not enough: after a delete that does not balance, `prev()`
+        // skips one key, so each scan deletes only every second key.
         for _ in 0..2 {
             run_until_done(|| cursor.last(), pager.deref()).unwrap();
             while cursor.has_record() {
