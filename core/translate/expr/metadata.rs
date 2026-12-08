@@ -199,27 +199,6 @@ macro_rules! expect_arguments_max {
     }};
 }
 
-/// Translate a function that is desugared into a dedicated variadic-argument instruction.
-/// Evaluates all args into consecutive registers, then emits the instruction.
-/// The instruction must have fields `start_reg`, `count`, and `dest`.
-///
-/// Used by: Array (MakeArray), struct_pack (also MakeArray).
-macro_rules! translate_variadic_insn {
-    ($program:expr, $referenced_tables:expr, $resolver:expr, $args:expr, $dest:expr,
-     $Insn:ident) => {{
-        let start_reg = $program.alloc_registers($args.len());
-        for (i, arg) in $args.iter().enumerate() {
-            translate_expr($program, $referenced_tables, arg, start_reg + i, $resolver)?;
-        }
-        $program.emit_insn(Insn::$Insn {
-            start_reg,
-            count: $args.len(),
-            dest: $dest,
-        });
-        Ok($dest)
-    }};
-}
-
 /// Translate a function that is desugared into a dedicated fixed-argument instruction.
 /// Evaluates each arg into its own register, then emits the instruction using a
 /// caller-provided expression that can reference the allocated registers by index.

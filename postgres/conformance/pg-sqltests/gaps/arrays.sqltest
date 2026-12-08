@@ -44,8 +44,6 @@ expect @tursopg {
 
 }
 
-# tursopg returns the bytes of the binary record as text.
-@compat-gap "cast:int[] -> text"
 @setup t_arr
 test array-column-cast-to-text {
     SELECT CASE WHEN a::text = '{5,6}' THEN '{5,6}' ELSE 'other text' END FROM t WHERE id = 1;
@@ -53,19 +51,12 @@ test array-column-cast-to-text {
 expect {
     {5,6}
 }
-expect @tursopg {
-    other text
-}
 
-@compat-gap "cast:int[] -> integer"
 test array-cast-to-int {
     SELECT CAST(ARRAY[1,2] AS int);
 }
 @sqlstate 42846
 expect error {}
-expect @tursopg {
-    0
-}
 
 @compat-gap "syntax:create table as with array column"
 @setup t_arr
@@ -83,9 +74,6 @@ expect @tursopg {
 }
 
 # An array of more than one dimension is an array of arrays in a record.
-# tursopg accepts inner arrays of different lengths and reads the length of
-# a dimension from the first inner array.
-@compat-gap "type:_int4"
 test ragged-array-is-refused {
     SELECT array_length(ARRAY[ARRAY[1,2],ARRAY[3]], 2);
 }
@@ -93,35 +81,20 @@ test ragged-array-is-refused {
 expect error {
     multidimensional arrays must have array expressions with matching dimensions
 }
-expect @tursopg {
-    2
-}
 
-# tursopg has no text form for an array of more than one dimension. It
-# refuses the text of one, and it prints each inner array as the bytes of
-# its record. The texts below are joined from parts, because the test files
-# read two braces in a row as a macro.
-@compat-gap "type:_int4"
+# The texts below are joined from parts, because the test files read two braces in a row as a macro.
 test two-dimensional-array-text-input {
     SELECT array_length(('{' || '{1,2},{3,4}' || '}')::int[][], 1);
 }
 expect {
     2
 }
-@sqlstate 23000
-expect @tursopg error {
-    cannot cast a non-array value to an array
-}
 
-@compat-gap "type:_bool"
 test two-dimensional-boolean-array-text-output {
     SELECT ARRAY[ARRAY[true,false],ARRAY[false,true]];
 }
 expect {
     {{repeat:1:{}}{t,f},{f,t}}
-}
-expect @tursopg {
-    {"\\\\x030908","\\\\x030809"}
 }
 
 test boolean-array-prints-t-and-f {
@@ -131,15 +104,11 @@ expect {
     {t,f}|{t}
 }
 
-@compat-gap "type:_int4"
 test two-dimensional-array-text-output {
     SELECT ARRAY[ARRAY[1,2],ARRAY[3,4]]::text = '{' || '{1,2},{3,4}' || '}';
 }
 expect {
     t
-}
-expect @tursopg {
-    f
 }
 
 @compat-gap "function:array_dims"

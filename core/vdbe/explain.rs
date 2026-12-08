@@ -812,6 +812,7 @@ pub fn insn_to_row(
                 array_reg,
                 index_reg,
                 dest,
+                inner: _,
                 subscript,
             } => (
                 "ArrayElement",
@@ -831,8 +832,8 @@ pub fn insn_to_row(
                 0,
                 String::new(),
             ),
-            Insn::ArrayLowerBound { reg, dest } => (
-                "ArrayLowerBound",
+            Insn::ArrayLeafCount { reg, dest } => (
+                "ArrayLeafCount",
                 *reg as i64,
                 *dest as i64,
                 0,
@@ -840,10 +841,23 @@ pub fn insn_to_row(
                 0,
                 String::new(),
             ),
-            Insn::ArraySetLowerBound { reg, bound_reg } => (
-                "ArraySetLowerBound",
+            Insn::ArrayLeaf {
+                reg,
+                index_reg,
+                dest,
+            } => (
+                "ArrayLeaf",
                 *reg as i64,
-                *bound_reg as i64,
+                *index_reg as i64,
+                *dest as i64,
+                Value::build_text(""),
+                0,
+                String::new(),
+            ),
+            Insn::ArraySetLeaves { reg, leaves_reg } => (
+                "ArraySetLeaves",
+                *reg as i64,
+                *leaves_reg as i64,
                 0,
                 Value::build_text(""),
                 0,
@@ -852,6 +866,7 @@ pub fn insn_to_row(
             Insn::MakeArray {
                 start_reg,
                 count,
+                dimensions,
                 dest,
             } => (
                 "MakeArray",
@@ -859,7 +874,7 @@ pub fn insn_to_row(
                 *count as i64,
                 *dest as i64,
                 Value::build_text(""),
-                0,
+                *dimensions as i64,
                 String::new(),
             ),
             Insn::StructField {
@@ -957,13 +972,18 @@ pub fn insn_to_row(
                 0,
                 format!("r[{dest}]=byte length of blob(cur={cursor} col={column})"),
             ),
-            Insn::ArrayConcat { lhs, rhs, dest } => (
+            Insn::ArrayConcat {
+                lhs,
+                rhs,
+                dest,
+                mode,
+            } => (
                 "ArrayConcat",
                 *lhs as i64,
                 *rhs as i64,
                 *dest as i64,
                 Value::build_text(""),
-                0,
+                *mode as i64,
                 String::new(),
             ),
             Insn::ArraySetElement {

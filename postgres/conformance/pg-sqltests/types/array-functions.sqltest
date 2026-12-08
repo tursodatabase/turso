@@ -1,0 +1,175 @@
+@database :memory:
+
+test an-array-constructor-of-uneven-arrays-is-refused {
+    SELECT ARRAY[ARRAY[1,2],ARRAY[3]];
+}
+@sqlstate 2202E
+expect error {}
+
+test an-array-constructor-of-arrays-of-different-lengths-in-a-column-is-refused {
+    SELECT ARRAY[ARRAY[1,2],ARRAY[3,4,5]];
+}
+@sqlstate 2202E
+expect error {}
+
+test an-array-constructor-of-empty-arrays-is-empty {
+    SELECT cardinality(ARRAY['{}'::int[], '{}'::int[]]);
+}
+expect {
+    0
+}
+
+test array-append-to-an-array-of-two-dimensions-is-refused {
+    SELECT array_append(ARRAY[ARRAY[1,2]], 3);
+}
+@sqlstate 22000
+expect error {}
+
+test array-prepend-to-an-array-of-two-dimensions-is-refused {
+    SELECT array_prepend(3, ARRAY[ARRAY[1,2]]);
+}
+@sqlstate 22000
+expect error {}
+
+test concatenation-of-a-row-to-an-array-of-two-dimensions {
+    SELECT ARRAY[ARRAY[1,2]] || ARRAY[3,4];
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test concatenation-of-an-array-of-two-dimensions-to-a-row {
+    SELECT ARRAY[3,4] || ARRAY[ARRAY[1,2]];
+}
+expect {
+    {{repeat:1:{}}{3,4},{1,2}}
+}
+
+test concatenation-of-arrays-of-two-dimensions {
+    SELECT ARRAY[ARRAY[1,2]] || ARRAY[ARRAY[3,4]];
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test concatenation-of-arrays-of-different-rows-is-refused {
+    SELECT ARRAY[ARRAY[1,2]] || ARRAY[ARRAY[3,4,5]];
+}
+@sqlstate 2202E
+expect error {}
+
+test concatenation-of-a-row-of-another-length-is-refused {
+    SELECT ARRAY[ARRAY[1,2]] || ARRAY[3,4,5];
+}
+@sqlstate 2202E
+expect error {}
+
+test concatenation-of-null-and-an-array {
+    SELECT NULL::int[] || ARRAY[1], ARRAY[1] || NULL::int[], array_cat(NULL::int[], ARRAY[1]);
+}
+expect {
+    {1}|{1}|{1}
+}
+
+test appending-null-to-an-array-keeps-it {
+    SELECT ARRAY[1] || NULL::int, NULL::int || ARRAY[1], array_append(ARRAY[1], NULL::int);
+}
+expect {
+    {1,NULL}|{NULL,1}|{1,NULL}
+}
+
+test appending-an-element-to-a-null-array-makes-one {
+    SELECT NULL::int[] || 1, 0 || NULL::int[], array_append(NULL::int[], 1);
+}
+expect {
+    {1}|{0}|{1}
+}
+
+test any-reads-every-element-of-an-array-of-two-dimensions {
+    SELECT 3 = ANY(ARRAY[ARRAY[1,2],ARRAY[3,4]]), 3 = ANY('{{repeat:1:{}}{1,2},{3,4}}'::int[]), 9 = ANY('{{repeat:1:{}}{1,2},{3,4}}'::int[]);
+}
+expect {
+    t|t|f
+}
+
+test any-of-a-null-value-is-null-unless-the-array-is-empty {
+    SELECT NULL::int = ANY(ARRAY[1,2]), NULL::int = ANY('{}'::int[]);
+}
+expect {
+    |f
+}
+
+test any-with-a-null-element-and-no-match-is-null {
+    SELECT 3 = ANY(ARRAY[1,NULL]), 1 = ANY(ARRAY[1,NULL]);
+}
+expect {
+    |t
+}
+
+test contains-reads-every-element-of-an-array-of-two-dimensions {
+    SELECT ARRAY[ARRAY[1,2],ARRAY[3,4]] @> ARRAY[4,1], ARRAY[1,4] <@ ARRAY[ARRAY[1,2],ARRAY[3,4]], ARRAY[ARRAY[1,2]] && ARRAY[2,9];
+}
+expect {
+    t|t|t
+}
+
+test contains-and-overlap-never-match-a-null {
+    SELECT ARRAY['a',NULL] @> ARRAY['a',NULL], ARRAY[NULL::int] && ARRAY[NULL::int];
+}
+expect {
+    f|f
+}
+
+test array-position-in-an-array-of-two-dimensions-is-refused {
+    SELECT array_position(ARRAY[ARRAY[1,2],ARRAY[3,4]], 2);
+}
+@sqlstate 0A000
+expect error {}
+
+test array-remove-from-an-array-of-two-dimensions-is-refused {
+    SELECT array_remove(ARRAY[ARRAY[1,2],ARRAY[3,4]], 2);
+}
+@sqlstate 0A000
+expect error {}
+
+test cardinality-of-the-text-of-an-array-of-two-dimensions {
+    SELECT cardinality('{{repeat:1:{}}{1,2},{3,4}}'::int[]);
+}
+expect {
+    4
+}
+
+test arrays-compare-their-elements-in-every-dimension {
+    SELECT ARRAY[ARRAY[1],ARRAY[2],ARRAY[3]] < ARRAY[1,NULL,3], ARRAY[3] < ARRAY[ARRAY[1,2]];
+}
+expect {
+    t|f
+}
+
+test arrays-with-the-same-elements-and-other-shapes-differ {
+    SELECT ARRAY[ARRAY[1,2],ARRAY[3,4]] = ARRAY[ARRAY[1,2],ARRAY[3,4]], '{{repeat:1:{}}{1,2,3,4}}'::int[] = '{{repeat:1:{}}{1,2},{3,4}}'::int[];
+}
+expect {
+    t|f
+}
+
+test a-slice-of-an-array-of-two-dimensions-has-the-bounds-one {
+    SELECT ('[1:2][0:1]={{repeat:1:{}}{1,2},{3,4}}'::int[])[1:2];
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test a-slice-of-each-dimension {
+    SELECT (ARRAY[ARRAY[1,2,3],ARRAY[4,5,6]])[1:2][2:3], (ARRAY[ARRAY[1,2,3],ARRAY[4,5,6]])[2:2][1:2];
+}
+expect {
+    {{repeat:1:{}}{2,3},{5,6}}|{{repeat:1:{}}{4,5}}
+}
+
+test a-slice-of-a-dimension-the-array-does-not-have-is-empty {
+    SELECT (ARRAY[1,2,3])[1:2][1:2];
+}
+expect {
+    {}
+}

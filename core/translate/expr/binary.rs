@@ -685,13 +685,23 @@ pub(super) fn emit_binary_insn(
             })
         }
         ast::Operator::Concat => {
-            if is_array(lhs_expr, referenced_tables, resolver)
-                || is_array(rhs_expr, referenced_tables, resolver)
-            {
+            let lhs_is_array = is_array(lhs_expr, referenced_tables, resolver);
+            let rhs_is_array = is_array(rhs_expr, referenced_tables, resolver);
+            if lhs_is_array || rhs_is_array {
+                let mode = match (lhs_is_array, rhs_is_array) {
+                    (true, false) if !is_null_literal(rhs_expr) => {
+                        crate::vdbe::insn::ArrayConcatMode::Append
+                    }
+                    (false, true) if !is_null_literal(lhs_expr) => {
+                        crate::vdbe::insn::ArrayConcatMode::Prepend
+                    }
+                    _ => crate::vdbe::insn::ArrayConcatMode::Cat,
+                };
                 program.emit_insn(Insn::ArrayConcat {
                     lhs,
                     rhs,
                     dest: target_register,
+                    mode,
                 });
             } else {
                 program.emit_insn(Insn::Concat {
@@ -904,6 +914,10 @@ fn containment_func(
 
 /// Whether `expr` is an array, or a value of a type whose values are arrays,
 /// such as int2vector.
+fn is_null_literal(expr: &Expr) -> bool {
+    matches!(expr, Expr::Literal(ast::Literal::Null))
+}
+
 fn is_array(expr: &Expr, referenced_tables: Option<&TableReferences>, resolver: &Resolver) -> bool {
     array_valued_type(
         type_of(expr, &TypeEnv::new(referenced_tables, resolver)),

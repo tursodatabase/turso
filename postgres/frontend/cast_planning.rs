@@ -2,11 +2,14 @@
 //!
 //! FIXME(pg-catalog): This file is temporary. An expression does not carry its type, so this file reads the type of a cast operand from the type core gives it, which for a type that is not registered is only a name (`cast_rule`, `named_cast_type`), and it has no way to convert a value where the cast is but to rewrite the expression into a call of the function `pg_cast` (`conversion_call`). Once text is a registered type and the expression tree is typed, the engine asks the target type for the cast with the source type in hand, calls `resolve` and `convert` of casts.rs itself, and this file goes away.
 
+mod arrays;
+
 use crate::casts::{
     convert, modifier_coercion_function, resolve, CastType, CastType::*, Resolution,
 };
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::format_type;
+use crate::text::output_function_call;
 use std::sync::Arc;
 use turso_core::ast;
 use turso_core::dialect::{CastContext, CastDecision, CastSource, TypeIdentity, TypeRef};
@@ -25,6 +28,9 @@ pub(crate) fn apply_cast(
     context: CastContext,
 ) -> Result<CastDecision> {
     check_enum_cast(source, target, context)?;
+    if let Some(decision) = arrays::plan(operand, source, target, context)? {
+        return Ok(decision);
+    }
     let Some(cast) = table_cast(source, target, context)? else {
         return Ok(match numeric_to_domain_base(source, target) {
             Some(base) => CastDecision::Applied(conversion_call(operand, Numeric, base)),
@@ -75,18 +81,7 @@ fn coerce_to_modifier(
     if target.array_dimensions > 0 {
         return operand;
     }
-    let Some(function) = modifier_coercion_function(ty) else {
-        return operand;
-    };
-    let Some(modifiers) = target
-        .modifiers
-        .iter()
-        .map(crate::catalog::type_parameter_value)
-        .collect::<Option<Vec<_>>>()
-    else {
-        return operand;
-    };
-    let Some(typmod) = crate::pg_type::type_modifier(ty.oid(), &modifiers) else {
+    let Some((function, typmod)) = modifier_typmod(ty, target) else {
         return operand;
     };
     let number = |value: i64| ast::Expr::Literal(ast::Literal::Numeric(value.to_string()));
@@ -106,6 +101,19 @@ fn coerce_to_modifier(
         },
         schema_expr: Default::default(),
     }
+}
+
+/// The function that coerces to the type `ty`, and the type modifier that
+/// `target` writes for it, when `ty` has such a function.
+fn modifier_typmod(ty: CastType, target: &TypeRef) -> Option<(&'static crate::procs::Proc, i64)> {
+    let function = modifier_coercion_function(ty)?;
+    let modifiers = target
+        .modifiers
+        .iter()
+        .map(crate::catalog::type_parameter_value)
+        .collect::<Option<Vec<_>>>()?;
+    let typmod = crate::pg_type::type_modifier(ty.oid(), &modifiers)?;
+    Some((function, typmod))
 }
 
 /// Fails for a cast of a typed value from or to an enum type, unless it is a cast to the same enum
@@ -144,8 +152,17 @@ fn check_enum_cast(
     if allowed {
         return Ok(());
     }
-    let (source, target) = (type_in_message(&source), type_in_message(target));
-    Err(match context {
+    Err(cannot_cast(
+        type_in_message(&source),
+        type_in_message(target),
+        context,
+    ))
+}
+
+/// The error of a cast that PostgreSQL has no cast for, written with the
+/// names of the two types.
+fn cannot_cast(source: String, target: String, context: CastContext) -> LimboError {
+    match context {
         CastContext::Assignment => sqlstate_error(
             SQLSTATE_DATATYPE_MISMATCH,
             format!("a value of type {source} cannot be assigned to type {target}"),
@@ -156,7 +173,7 @@ fn check_enum_cast(
             format!("cannot cast type {source} to {target}"),
             None,
         ),
-    })
+    }
 }
 
 /// The enum type that `ty` is, when it is one and not an array of one.
@@ -175,13 +192,14 @@ fn enum_type(ty: &TypeRef) -> Option<&Arc<TypeDef>> {
 
 /// The name of `ty` as PostgreSQL writes it in an error message.
 fn type_in_message(ty: &TypeRef) -> String {
-    match &ty.identity {
+    let name = match &ty.identity {
         TypeIdentity::Registered(type_def) if !type_def.is_builtin => {
             turso_pg_parser::quote_identifier(type_def.display_name())
         }
         _ => crate::catalog::pg_type_oid(ty.name())
             .map_or_else(|| ty.name().to_string(), |oid| format_type(oid, None)),
-    }
+    };
+    format!("{name}{}", "[]".repeat(ty.array_dimensions as usize))
 }
 
 /// FIXME(pg-catalog): The engine casts a domain by its own rules, which read the text of a numeric as input of the base type. PostgreSQL casts a domain as the type it is based on. pg_type rows with typbasetype let the cast table decide a domain.
@@ -226,6 +244,7 @@ pub(crate) fn check_column_default(
     source: &dyn Fn() -> CastSource,
     column_type: &TypeRef,
 ) -> Result<()> {
+    arrays::check_default(column_name, source, column_type)?;
     let Some(cast) = table_cast(source, column_type, CastContext::Assignment)? else {
         return Ok(());
     };
@@ -235,16 +254,23 @@ pub(crate) fn check_column_default(
     let type_oid = |name: &str| {
         crate::catalog::pg_type_oid(name).expect("a type with casts has a pg_type oid")
     };
-    Err(LimboError::Dialect(Box::new(DialectError {
+    Err(default_type_mismatch(
+        column_name,
+        &format_type(type_oid(column_type.name()), None),
+        &format_type(type_oid(cast.source.name()), None),
+    ))
+}
+
+/// The error for a DEFAULT whose type cannot be assigned to the column.
+fn default_type_mismatch(column_name: &str, column_type: &str, default_type: &str) -> LimboError {
+    LimboError::Dialect(Box::new(DialectError {
         code: SQLSTATE_DATATYPE_MISMATCH,
         message: format!(
-            "column \"{column_name}\" is of type {} but default expression is of type {}",
-            format_type(type_oid(column_type.name()), None),
-            format_type(type_oid(cast.source.name()), None),
+            "column \"{column_name}\" is of type {column_type} but default expression is of type {default_type}"
         ),
         detail: None,
         hint: Some("You will need to rewrite or cast the expression.".to_string()),
-    })))
+    }))
 }
 
 /// Fails as PostgreSQL does when `condition` has a type with no assignment cast
@@ -470,8 +496,12 @@ fn is_jsonb(source: CastSource) -> bool {
 }
 
 fn conversion_call(operand: &ast::Expr, source: CastType, target: CastType) -> ast::Expr {
+    conversion_call_by_name(operand, source.name(), target.name())
+}
+
+fn conversion_call_by_name(operand: &ast::Expr, source: &str, target: &str) -> ast::Expr {
     let name = |name: &str| ast::Expr::Literal(ast::Literal::String(format!("'{name}'")));
-    let args = [operand.clone(), name(source.name()), name(target.name())]
+    let args = [operand.clone(), name(source), name(target)]
         .into_iter()
         .map(Box::new)
         .collect();
@@ -493,6 +523,41 @@ fn conversion_call(operand: &ast::Expr, source: CastType, target: CastType) -> a
 /// `source` to the type named `target`.
 pub(crate) fn exec_pg_cast(connection: &Arc<Connection>, args: &[Register]) -> Result<Value> {
     let value = args[0].get_value();
+    if let Some(target) = array_cast_arg(&args[2]) {
+        let Some(source) = array_cast_arg(&args[1]) else {
+            return Err(LimboError::InternalError(
+                "pg_cast needs the names of two array types".to_string(),
+            ));
+        };
+        let modifier = match args {
+            [_, _, _] => None,
+            [_, _, _, typmod, is_explicit] => {
+                let (Some(typmod), Some(is_explicit)) = (
+                    typmod.get_value().as_int(),
+                    is_explicit.get_value().as_int(),
+                ) else {
+                    return Err(LimboError::InternalError(
+                        "pg_cast needs a type modifier and a flag that are integers".to_string(),
+                    ));
+                };
+                Some((typmod, is_explicit != 0))
+            }
+            _ => unreachable!("pg_cast takes three or five arguments"),
+        };
+        return arrays::convert_array(connection, value, source, target, modifier);
+    }
+    if args.len() != 3 {
+        return Err(LimboError::InternalError(
+            "pg_cast takes three arguments for a cast of anything but an array to an array"
+                .to_string(),
+        ));
+    }
+    if let (Some(array), Some(target)) = (array_type_arg(&args[1]), type_arg(&args[2])) {
+        assert!(target.is_string(), "an array is only cast to a string type");
+        return Ok(
+            output_function_call(connection, value, &array)?.map_or(Value::Null, Value::build_text)
+        );
+    }
     let (Some(source), Some(target)) = (type_arg(&args[1]), type_arg(&args[2])) else {
         return Err(LimboError::InternalError(
             "pg_cast needs the names of two types".to_string(),
@@ -502,6 +567,22 @@ pub(crate) fn exec_pg_cast(connection: &Arc<Connection>, args: &[Register]) -> R
         return Ok(Value::Null);
     }
     convert(connection, value, source, target)
+}
+
+fn array_cast_arg(arg: &Register) -> Option<CastType> {
+    match arg.get_value() {
+        Value::Text(name) => arrays::array_type_of_name(name.as_str()),
+        _ => None,
+    }
+}
+
+fn array_type_arg(arg: &Register) -> Option<String> {
+    match arg.get_value() {
+        Value::Text(name) => {
+            arrays::split_array_name(name.as_str()).map(|_| name.as_str().to_string())
+        }
+        _ => None,
+    }
 }
 
 fn type_arg(arg: &Register) -> Option<CastType> {
@@ -535,7 +616,7 @@ enum CastRule {
 /// 0A000. `place` says where the name of a type that is not registered is
 /// written.
 fn cast_rule(ty: &TypeRef, place: NamePlace) -> Result<CastRule> {
-    // FIXME(pg-catalog): pg_cast has rows for some arrays, but the engine casts every array by its own rules. Array types registered in pg_type, with typelem, let CASTS list them.
+    // FIXME(pg-catalog): pg_cast has no row for an array: PostgreSQL casts an array through the cast of its elements, or through `array_out` and `array_in` for a string type, which `arrays::plan` does for the types of `CASTS`. An array of an enum, a domain or another type the engine decides is cast by the engine, and so is a string read as an array. Array types registered in pg_type, with typelem, let this find the element cast.
     if ty.array_dimensions > 0 {
         return Ok(CastRule::Engine);
     }

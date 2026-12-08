@@ -448,6 +448,10 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         }
         LimboError::TooBig => SQLSTATE_STRING_DATA_RIGHT_TRUNCATION,
         LimboError::ArrayBoundTooLarge { .. } => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+        LimboError::ArrayShape(_) => SQLSTATE_ARRAY_SUBSCRIPT_ERROR,
+        LimboError::ArrayOperand(_) => SQLSTATE_DATA_EXCEPTION,
+        LimboError::ArrayDimensionsUnsupported(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
+        LimboError::MalformedArrayLiteral(_) => SQLSTATE_INVALID_TEXT_REPRESENTATION,
         LimboError::InvalidDate(_)
         | LimboError::InvalidTime(_)
         | LimboError::InvalidModifier(_) => SQLSTATE_INVALID_DATETIME_FORMAT,

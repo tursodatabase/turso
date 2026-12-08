@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
-use std::fmt::Write;
 
-use super::array_value::{encode_array, ArrayValue, ArrayView, DEFAULT_LOWER_BOUND};
-use crate::dialect::Dialect;
+use super::array_value::{
+    encode_array, encode_array_of, ArrayValue, ArrayView, DEFAULT_LOWER_BOUND,
+};
 use crate::numeric::Numeric;
-use crate::types::{TextOutput, Value};
+use crate::types::array_text::{parse_text_array, parse_text_array_value};
+use crate::types::Value;
 use crate::{LimboError, Result};
 
 /// Extract elements from any Value that represents an array.
@@ -14,6 +15,12 @@ pub fn array_values_from_any(arr: &Value) -> Option<Vec<Value>> {
     array_from_any(arr).map(|array| array.elements)
 }
 
+/// The elements of the array `arr` that are not arrays, in the order it is written, whatever its
+/// dimensions. None if the value is not an array.
+pub fn array_leaves(arr: &Value) -> Option<Vec<Value>> {
+    array_from_any(arr)?.leaves().ok()
+}
+
 /// [array_values_from_any] with the lower bound of the array.
 pub(crate) fn array_from_any(arr: &Value) -> Option<ArrayValue> {
     match arr {
@@ -21,306 +28,6 @@ pub(crate) fn array_from_any(arr: &Value) -> Option<ArrayValue> {
         Value::Text(text) => parse_text_array_value(text.as_str()),
         Value::Null => Some(ArrayValue::new(Vec::new())),
         _ => None,
-    }
-}
-
-/// Parse a text array literal in PG format `{1, hello, NULL}` into a Vec<Value>.
-/// Handles integers, floats, strings (quoted and unquoted), and NULL.
-pub(crate) fn parse_text_array(text: &str) -> Option<Vec<Value>> {
-    parse_text_array_value(text).map(|array| array.elements)
-}
-
-/// [parse_text_array] with the lower bound that the text gives.
-pub(crate) fn parse_text_array_value(text: &str) -> Option<ArrayValue> {
-    parse_text_array_as(text, UnquotedElements::Numbers)
-}
-
-/// [parse_text_array] for an array whose elements are texts, such as a
-/// `text[]`: an unquoted `1.0` stays the text `1.0`.
-pub fn parse_text_array_of_texts(text: &str) -> Option<Vec<Value>> {
-    parse_text_array_of_texts_value(text).map(|array| array.elements)
-}
-
-/// [parse_text_array_of_texts] with the lower bound that the text gives.
-pub(crate) fn parse_text_array_of_texts_value(text: &str) -> Option<ArrayValue> {
-    parse_text_array_as(text, UnquotedElements::Texts)
-}
-
-/// How an unquoted element other than NULL is read.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UnquotedElements {
-    /// As an integer, then a float, then a text.
-    Numbers,
-    Texts,
-}
-
-fn parse_text_array_as(text: &str, unquoted: UnquotedElements) -> Option<ArrayValue> {
-    let (bounds, body) = split_bounds(text.trim())?;
-    if !(body.starts_with('{') && body.ends_with('}')) {
-        return None;
-    }
-    let elements = parse_pg_text_array(body, unquoted)?;
-    let Some((lower_bound, upper_bound)) = bounds else {
-        return Some(ArrayValue::new(elements));
-    };
-    let length = i64::from(upper_bound) - i64::from(lower_bound) + 1;
-    if upper_bound < lower_bound || upper_bound == i32::MAX || length != elements.len() as i64 {
-        return None;
-    }
-    Some(ArrayValue {
-        lower_bound,
-        elements,
-    })
-}
-
-/// Splits the bounds of `[0:1]={1,2}` from its braces, where `[2]` stands for `[1:2]`.
-fn split_bounds(text: &str) -> Option<(Option<(i32, i32)>, &str)> {
-    let Some(rest) = text.strip_prefix('[') else {
-        return Some((None, text));
-    };
-    let (range, body) = rest.split_once(']')?;
-    let (lower, upper) = match range.split_once(':') {
-        Some((lower, upper)) => (lower.parse().ok()?, upper.parse().ok()?),
-        None => (DEFAULT_LOWER_BOUND, range.parse().ok()?),
-    };
-    let body = body.trim_start().strip_prefix('=')?.trim_start();
-    Some((Some((lower, upper)), body))
-}
-
-/// Parse a PG-style text array like `{1, hello, NULL, 3.14}` into a Vec<Value>.
-/// Unquoted `NULL` (case-insensitive) → Value::Null.
-/// Quoted strings use `"..."` with `\"` and `\\` escapes.
-/// Unquoted tokens are read as `unquoted` says.
-fn parse_pg_text_array(text: &str, unquoted: UnquotedElements) -> Option<Vec<Value>> {
-    let inner = text[1..text.len() - 1].trim();
-    if inner.is_empty() {
-        return Some(Vec::new());
-    }
-    let bytes = inner.as_bytes();
-    let mut pos = 0;
-    let mut elements = Vec::new();
-
-    loop {
-        // Skip whitespace
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if pos >= bytes.len() {
-            break;
-        }
-
-        if bytes[pos] == b'"' {
-            // Quoted string
-            pos += 1;
-            let mut s = String::new();
-            loop {
-                if pos >= bytes.len() {
-                    return None;
-                }
-                match bytes[pos] {
-                    b'\\' => {
-                        pos += 1;
-                        if pos >= bytes.len() {
-                            return None;
-                        }
-                        match bytes[pos] {
-                            b'n' => s.push('\n'),
-                            b't' => s.push('\t'),
-                            b'r' => s.push('\r'),
-                            other => s.push(other as char),
-                        }
-                    }
-                    b'"' => {
-                        pos += 1;
-                        break;
-                    }
-                    _ => {
-                        let remaining = &inner[pos..];
-                        let ch = remaining.chars().next().unwrap_or('\u{FFFD}');
-                        s.push(ch);
-                        pos += ch.len_utf8();
-                        continue;
-                    }
-                }
-                pos += 1;
-            }
-            elements.push(Value::build_text(s));
-        } else {
-            // Unquoted token: read until comma, whitespace, or end
-            let start = pos;
-            while pos < bytes.len() && bytes[pos] != b',' && !bytes[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
-            let token = &inner[start..pos];
-            if token.eq_ignore_ascii_case("null") {
-                elements.push(Value::Null);
-            } else if unquoted == UnquotedElements::Texts {
-                elements.push(Value::build_text(token.to_string()));
-            } else if let Ok(i) = token.parse::<i64>() {
-                elements.push(Value::from_i64(i));
-            } else if let Ok(f) = token.parse::<f64>() {
-                if !f.is_finite() {
-                    return None; // reject Infinity and NaN
-                }
-                elements.push(Value::from_f64(f));
-            } else {
-                elements.push(Value::build_text(token.to_string()));
-            }
-        }
-
-        // Skip whitespace
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if pos >= bytes.len() {
-            break;
-        }
-        if bytes[pos] == b',' {
-            pos += 1;
-            // Reject trailing commas: after consuming ',' there must be another element
-            let mut peek = pos;
-            while peek < bytes.len() && bytes[peek].is_ascii_whitespace() {
-                peek += 1;
-            }
-            if peek >= bytes.len() {
-                return None; // trailing comma
-            }
-        } else if pos < bytes.len() {
-            return None;
-        }
-    }
-
-    Some(elements)
-}
-
-/// Serialize a record-format array blob to PostgreSQL text representation.
-/// Uses `{...}` delimiters and PG quoting rules:
-/// - NULL elements → uppercase `NULL` (unquoted)
-/// - Text elements → double-quoted if they contain special chars, unquoted otherwise
-/// - Numeric elements → unquoted
-/// - Blob elements → as `dialect` writes them
-/// - Other elements → as `element_output` writes them, when there is one
-pub(crate) fn serialize_array_from_blob(
-    blob: &[u8],
-    dialect: &dyn Dialect,
-    element_output: Option<TextOutput>,
-) -> Result<String> {
-    let view = ArrayView::parse(blob)?;
-    let mut result = String::new();
-    if view.lower_bound() != DEFAULT_LOWER_BOUND {
-        let count = view.elements().count() as i64;
-        let upper_bound = i64::from(view.lower_bound()) + count - 1;
-        let _ = write!(result, "[{}:{upper_bound}]=", view.lower_bound());
-    }
-    result.push('{');
-    let mut first = true;
-    for vref in view.elements() {
-        let vref = vref?;
-        if !first {
-            result.push(',');
-        }
-        first = false;
-        write_value_ref_pg(&mut result, &vref, dialect, element_output.as_ref())?;
-    }
-    result.push('}');
-    Ok(result)
-}
-
-/// The PostgreSQL text of the array `array`, as `array_out` writes it, with
-/// each element written by `element_output` when there is one. None when
-/// `array` is not an array.
-pub fn array_text(
-    array: &Value,
-    dialect: &dyn Dialect,
-    element_output: Option<TextOutput>,
-) -> Option<Result<String>> {
-    match array {
-        Value::Blob(blob) if blob.is_empty() => Some(Ok("{}".to_string())),
-        Value::Blob(blob) => Some(serialize_array_from_blob(blob, dialect, element_output)),
-        _ => None,
-    }
-}
-
-/// Formats texts as an array literal in the same format, such as
-/// `{a,"b c"}`.
-pub fn text_array_literal<'a>(elements: impl IntoIterator<Item = &'a str>) -> String {
-    let mut result = String::from("{");
-    for (i, element) in elements.into_iter().enumerate() {
-        if i > 0 {
-            result.push(',');
-        }
-        write_pg_text_element(&mut result, element);
-    }
-    result.push('}');
-    result
-}
-
-fn write_value_ref_pg(
-    result: &mut String,
-    val: &crate::ValueRef<'_>,
-    dialect: &dyn Dialect,
-    element_output: Option<&TextOutput>,
-) -> Result<()> {
-    if let (Some(output), false) = (element_output, matches!(val, crate::ValueRef::Null)) {
-        let text = output.write(&Value::try_from(*val)?)?;
-        write_pg_text_element(result, &text);
-        return Ok(());
-    }
-    match val {
-        crate::ValueRef::Null => result.push_str("NULL"),
-        crate::ValueRef::Numeric(Numeric::Integer(n)) => {
-            let _ = write!(result, "{n}");
-        }
-        crate::ValueRef::Numeric(Numeric::Float(f)) => {
-            let fval: f64 = (*f).into();
-            // Normalize -0.0 to 0.0 for display
-            let fval = if fval == 0.0 { 0.0 } else { fval };
-            if fval.fract() == 0.0 && fval.is_finite() {
-                let _ = write!(result, "{fval:.1}");
-            } else {
-                let _ = write!(result, "{fval}");
-            }
-        }
-        crate::ValueRef::Text(t) => {
-            write_pg_text_element(result, t.as_str());
-        }
-        crate::ValueRef::Blob(b) => dialect.write_array_blob_element(result, b),
-    }
-    Ok(())
-}
-
-/// Write a text element in PG array format.
-/// Simple values are unquoted; values with special chars are double-quoted.
-fn write_pg_text_element(result: &mut String, s: &str) {
-    let needs_quoting = s.is_empty()
-        || s.eq_ignore_ascii_case("null")
-        || s.contains(|c: char| {
-            c == ','
-                || c == '{'
-                || c == '}'
-                || c == '"'
-                || c == '\\'
-                || c.is_whitespace()
-                || c.is_control()
-        });
-    if needs_quoting {
-        result.push('"');
-        for ch in s.chars() {
-            match ch {
-                '"' => result.push_str("\\\""),
-                '\\' => result.push_str("\\\\"),
-                '\n' => result.push_str("\\n"),
-                '\r' => result.push_str("\\r"),
-                '\t' => result.push_str("\\t"),
-                c if c.is_control() => {
-                    let _ = write!(result, "\\u{:04x}", c as u32);
-                }
-                c => result.push(c),
-            }
-        }
-        result.push('"');
-    } else {
-        result.push_str(s);
     }
 }
 
@@ -339,26 +46,13 @@ pub(crate) fn compute_array_length(val: &Value) -> Option<i64> {
     }
 }
 
-/// The subscript of the first element of an array value. None for NULL and
-/// for a value that is not an array.
-pub(crate) fn compute_array_lower_bound(val: &Value) -> Option<i64> {
-    match val {
-        Value::Blob(b) => ArrayView::parse(b)
-            .ok()
-            .map(|view| i64::from(view.lower_bound())),
-        Value::Text(t) => parse_text_array_value(t.as_str()).map(|a| i64::from(a.lower_bound)),
-        _ => None,
-    }
-}
-
 /// Compute the element count at array dimension `dim` (1-based). For `dim == 1`,
 /// returns the same value as [`compute_array_length`]. For `dim > 1`, the array
 /// is assumed to be uniform — each outer element is itself an array — and the
 /// walker recurses into element zero `dim - 1` times.
 ///
 /// Returns `None` for NULL or non-array input, for `dim < 1`, for an empty
-/// array when `dim > 1` (no element zero to peek into), and for `dim` deeper
-/// than the array's actual nesting. Matches PostgreSQL's
+/// array, and for `dim` deeper than the array's actual nesting. Matches PostgreSQL's
 /// `array_length(arr, dim)` contract — except Turso doesn't track per-
 /// dimension lower bounds, so `array_upper(arr, dim)` equals this function
 /// for all valid `dim`.
@@ -367,7 +61,7 @@ pub(crate) fn compute_array_length_at_dim(val: &Value, dim: i64) -> Option<i64> 
         return None;
     }
     if dim == 1 {
-        return compute_array_length(val);
+        return compute_array_length(val).filter(|length| *length > 0);
     }
     // dim > 1: peek into element zero and recurse. Uniform-shape arrays let
     // us answer "length at depth N" by looking at any element at depth 1;
@@ -376,22 +70,13 @@ pub(crate) fn compute_array_length_at_dim(val: &Value, dim: i64) -> Option<i64> 
     compute_array_length_at_dim(&first, dim - 1)
 }
 
-/// The number of elements of an array of `dimensions` dimensions: the product
-/// of the lengths of its dimensions. None for NULL and for a value that is not
-/// an array. The lengths of the inner dimensions are read from the first
-/// element, as [compute_array_length_at_dim] does.
-pub(crate) fn compute_cardinality(val: &Value, dimensions: i64) -> Option<i64> {
+/// The number of elements of an array in all its dimensions. None for NULL and for a value that is
+/// not an array.
+pub(crate) fn compute_cardinality(val: &Value) -> Option<i64> {
     if matches!(val, Value::Null) {
         return None;
     }
-    let mut total = array_from_any(val)?.elements.len() as i64;
-    for dim in 2..=dimensions {
-        match array_dimension(val, dim) {
-            Some((_, length)) => total *= length,
-            None => return Some(0),
-        }
-    }
-    Some(total)
+    array_leaves(val).map(|leaves| leaves.len() as i64)
 }
 
 /// The lower bound of array dimension `dim` (1-based). None for NULL, for a
@@ -421,10 +106,21 @@ fn array_dimension(val: &Value, dim: i64) -> Option<(i64, i64)> {
     array_dimension(first, dim - 1)
 }
 
+/// Fails unless `array` is empty or has one dimension, as array_append and array_prepend need.
+fn check_one_dimension(array: &ArrayValue) -> Result<()> {
+    if array.dimensions > 1 {
+        return Err(LimboError::ArrayOperand(
+            "argument must be empty or one-dimensional array".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn exec_array_append(arr: &Value, elem: &Value) -> Result<Value> {
     let Some(mut array) = array_from_any(arr) else {
         return Ok(Value::Null);
     };
+    check_one_dimension(&array)?;
     array.elements.push(elem.clone());
     array.encode()
 }
@@ -433,18 +129,24 @@ pub(crate) fn exec_array_prepend(arr: &Value, elem: &Value) -> Result<Value> {
     let Some(array) = array_from_any(arr) else {
         return Ok(Value::Null);
     };
+    check_one_dimension(&array)?;
     if array.lower_bound == i32::MIN && !array.elements.is_empty() {
         return Err(LimboError::IntegerOverflow);
     }
     let mut elements = Vec::with_capacity(array.elements.len() + 1);
     elements.push(elem.clone());
     elements.extend(array.elements);
-    encode_array(array.lower_bound, &elements)
+    encode_array_of(array.dimensions, array.lower_bound, &elements)
 }
 
 pub(crate) fn exec_array_cat(a: &Value, b: &Value) -> Result<Value> {
-    if matches!(a, Value::Null) || matches!(b, Value::Null) {
-        return Ok(Value::Null);
+    match (a, b) {
+        (Value::Null, Value::Null) => return Ok(Value::Null),
+        (Value::Null, other) | (other, Value::Null) => {
+            return Ok(array_from_any(other)
+                .map_or(Value::Null, |array| array.encode().unwrap_or(Value::Null)));
+        }
+        _ => {}
     }
     let Some(mut array_a) = array_from_any(a) else {
         return Ok(Value::Null);
@@ -453,9 +155,38 @@ pub(crate) fn exec_array_cat(a: &Value, b: &Value) -> Result<Value> {
         return Ok(Value::Null);
     };
     if array_a.elements.is_empty() {
-        array_a.lower_bound = array_b.lower_bound;
+        return array_b.encode();
     }
-    array_a.elements.extend(array_b.elements);
+    if array_b.elements.is_empty() {
+        return array_a.encode();
+    }
+    let incompatible =
+        || LimboError::ArrayShape("cannot concatenate incompatible arrays".to_string());
+    let (shape_a, shape_b) = (array_a.shape()?, array_b.shape()?);
+    if array_a.dimensions == array_b.dimensions {
+        if shape_a[1..] != shape_b[1..] {
+            return Err(incompatible());
+        }
+        array_a.elements.extend(array_b.elements);
+    } else if array_a.dimensions == array_b.dimensions + 1 {
+        if shape_a[1..] != shape_b[..] {
+            return Err(incompatible());
+        }
+        array_a.elements.push(array_b.encode()?);
+    } else if array_a.dimensions + 1 == array_b.dimensions {
+        if shape_a[..] != shape_b[1..] {
+            return Err(incompatible());
+        }
+        let mut elements = vec![array_a.encode()?];
+        elements.extend(array_b.elements);
+        array_a = ArrayValue {
+            dimensions: array_b.dimensions,
+            lower_bound: array_b.lower_bound,
+            elements,
+        };
+    } else {
+        return Err(incompatible());
+    }
     array_a.encode()
 }
 
@@ -466,30 +197,53 @@ pub(crate) fn exec_array_remove(arr: &Value, target: &Value) -> Result<Value> {
     let Some(array) = array_from_any(arr) else {
         return Ok(Value::Null);
     };
+    if array.dimensions > 1 {
+        return Err(LimboError::ArrayDimensionsUnsupported(
+            "removing elements from multidimensional arrays is not supported".to_string(),
+        ));
+    }
     let result: Vec<Value> = array.elements.into_iter().filter(|e| e != target).collect();
-    encode_array(array.lower_bound, &result)
+    encode_array_of(array.dimensions, array.lower_bound, &result)
 }
 
 pub(crate) fn exec_array_contains(arr: &Value, target: &Value) -> Value {
     if matches!(arr, Value::Null) {
         return Value::Null;
     }
-    if let Value::Blob(blob) = arr {
-        return array_find_streaming(blob, |vref| vref == *target)
-            .map(|_| Value::from_i64(1))
-            .unwrap_or_else(|| Value::from_i64(0));
+    if let (Value::Blob(blob), false) = (arr, matches!(target, Value::Null)) {
+        let is_flat = ArrayView::parse(blob).is_ok_and(|view| view.dimensions() == 1);
+        if is_flat && array_find_streaming(blob, |vref| vref == *target).is_some() {
+            return Value::from_i64(1);
+        }
     }
-    let Some(elements) = array_values_from_any(arr) else {
+    let Some(elements) = array_leaves(arr) else {
         return Value::Null;
     };
-    let found = elements.iter().any(|e| e == target);
-    Value::from_i64(found as i64)
+    if !matches!(target, Value::Null) && elements.iter().any(|e| e == target) {
+        return Value::from_i64(1);
+    }
+    let unknown = matches!(target, Value::Null) && !elements.is_empty()
+        || elements.iter().any(|e| matches!(e, Value::Null));
+    if unknown {
+        Value::Null
+    } else {
+        Value::from_i64(0)
+    }
 }
 
-pub(crate) fn exec_array_position(arr: &Value, target: &Value) -> Value {
+pub(crate) fn exec_array_position(arr: &Value, target: &Value) -> Result<Value> {
     if matches!(arr, Value::Null) {
-        return Value::Null;
+        return Ok(Value::Null);
     }
+    if array_from_any(arr).is_some_and(|array| array.dimensions > 1) {
+        return Err(LimboError::ArrayDimensionsUnsupported(
+            "searching for elements in multidimensional arrays is not supported".to_string(),
+        ));
+    }
+    Ok(position_in_one_dimension(arr, target))
+}
+
+fn position_in_one_dimension(arr: &Value, target: &Value) -> Value {
     if let Value::Blob(blob) = arr {
         return array_find_streaming(blob, |vref| vref == *target)
             .map(Value::from_i64)
@@ -523,12 +277,24 @@ fn array_find_streaming(
     None
 }
 
-pub(crate) fn exec_array_slice(arr: &Value, start: &Value, end: &Value) -> Result<Value> {
+/// `array[start:end]`, or with a pair of bounds for each dimension that is sliced: `array[a:b][c:d]`.
+/// A dimension the array does not have, or a range with no element, gives an empty array.
+pub(crate) fn exec_array_slice(arr: &Value, bounds: &[(&Value, &Value)]) -> Result<Value> {
     if matches!(arr, Value::Null) {
         return Ok(Value::Null);
     }
     let Some(array) = array_from_any(arr) else {
         return Ok(Value::Null);
+    };
+    match slice_level(array, bounds)? {
+        Some(sliced) => sliced.with_default_lower_bounds()?.encode(),
+        None => encode_array(DEFAULT_LOWER_BOUND, Vec::<Value>::new()),
+    }
+}
+
+fn slice_level(array: ArrayValue, bounds: &[(&Value, &Value)]) -> Result<Option<ArrayValue>> {
+    let Some(((start, end), inner_bounds)) = bounds.split_first() else {
+        return Ok(Some(array));
     };
     let lower_bound = i64::from(array.lower_bound);
     let start = match start {
@@ -543,7 +309,27 @@ pub(crate) fn exec_array_slice(arr: &Value, start: &Value, end: &Value) -> Resul
     };
     let end = end.clamp(0, array.elements.len() as i64) as usize;
     let start = (start.max(0) as usize).min(end);
-    encode_array(DEFAULT_LOWER_BOUND, &array.elements[start..end])
+    let kept = &array.elements[start..end];
+    if kept.is_empty() || (!inner_bounds.is_empty() && array.dimensions < 2) {
+        return Ok(None);
+    }
+    let mut elements = Vec::with_capacity(kept.len());
+    for element in kept {
+        match (inner_bounds.is_empty(), element) {
+            (false, Value::Blob(blob)) => {
+                let Some(inner) = slice_level(ArrayValue::decode(blob)?, inner_bounds)? else {
+                    return Ok(None);
+                };
+                elements.push(inner.encode()?);
+            }
+            _ => elements.push(element.clone()),
+        }
+    }
+    Ok(Some(ArrayValue {
+        dimensions: array.dimensions,
+        lower_bound: DEFAULT_LOWER_BOUND,
+        elements,
+    }))
 }
 
 /// Split a string into an array using a delimiter.
@@ -701,14 +487,17 @@ pub(crate) fn exec_array_overlap(a: &Value, b: &Value) -> Value {
     if matches!(a, Value::Null) || matches!(b, Value::Null) {
         return Value::Null;
     }
-    let Some(elems_a) = array_values_from_any(a) else {
+    let Some(elems_a) = array_leaves(a) else {
         return Value::Null;
     };
-    let Some(elems_b) = array_values_from_any(b) else {
+    let Some(elems_b) = array_leaves(b) else {
         return Value::Null;
     };
     // O(n log n + m log n) via BTreeSet instead of O(n*m)
-    let set: BTreeSet<&Value> = elems_a.iter().collect();
+    let set: BTreeSet<&Value> = elems_a
+        .iter()
+        .filter(|e| !matches!(e, Value::Null))
+        .collect();
     let found = elems_b.iter().any(|eb| set.contains(eb));
     Value::from_i64(found as i64)
 }
@@ -729,10 +518,13 @@ pub fn array_contains_all(a: &Value, b: &Value) -> Option<bool> {
     if matches!(a, Value::Null) || matches!(b, Value::Null) {
         return None;
     }
-    let elems_a = array_values_from_any(a)?;
-    let elems_b = array_values_from_any(b)?;
+    let elems_a = array_leaves(a)?;
+    let elems_b = array_leaves(b)?;
     // O(n log n + m log n) via BTreeSet instead of O(n*m)
-    let set: BTreeSet<&Value> = elems_a.iter().collect();
+    let set: BTreeSet<&Value> = elems_a
+        .iter()
+        .filter(|e| !matches!(e, Value::Null))
+        .collect();
     Some(elems_b.iter().all(|eb| set.contains(eb)))
 }
 
@@ -741,46 +533,43 @@ pub(crate) fn make_array_from_registers(
     registers: &[super::Register],
     start_reg: usize,
     count: usize,
+    dimensions: u32,
 ) -> Result<Value> {
-    encode_array(
-        DEFAULT_LOWER_BOUND,
-        registers[start_reg..start_reg + count]
-            .iter()
-            .map(|register| register.get_value()),
-    )
+    let elements: Vec<&Value> = registers[start_reg..start_reg + count]
+        .iter()
+        .map(|register| register.get_value())
+        .collect();
+    if dimensions == 1 {
+        return encode_array(DEFAULT_LOWER_BOUND, elements);
+    }
+    let mismatch = || {
+        LimboError::ArrayShape(
+            "multidimensional arrays must have array expressions with matching dimensions"
+                .to_string(),
+        )
+    };
+    let mut inner = Vec::with_capacity(elements.len());
+    for element in &elements {
+        let Value::Blob(blob) = element else {
+            return Err(mismatch());
+        };
+        inner.push(ArrayValue::decode(blob)?);
+    }
+    if inner.iter().all(|array| array.elements.is_empty()) {
+        return encode_array(DEFAULT_LOWER_BOUND, Vec::<Value>::new());
+    }
+    let first = inner[0].shape()?;
+    for array in &inner {
+        if array.dimensions != inner[0].dimensions || array.shape()? != first {
+            return Err(mismatch());
+        }
+    }
+    encode_array_of(inner[0].dimensions + 1, DEFAULT_LOWER_BOUND, elements)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_parse_text_array_multibyte_utf8() {
-        let input = r#"{"café","naïve","über"}"#;
-        let result = parse_text_array(input).unwrap();
-        assert_eq!(result.len(), 3);
-        assert_eq!(result[0], Value::build_text("café"));
-        assert_eq!(result[1], Value::build_text("naïve"));
-        assert_eq!(result[2], Value::build_text("über"));
-    }
-
-    #[test]
-    fn test_parse_text_array_emoji() {
-        let input = r#"{"hello 🌍","test 🚀"}"#;
-        let result = parse_text_array(input).unwrap();
-        assert_eq!(result.len(), 2);
-        assert_eq!(result[0], Value::build_text("hello 🌍"));
-        assert_eq!(result[1], Value::build_text("test 🚀"));
-    }
-
-    #[test]
-    fn test_parse_text_array_cjk() {
-        let input = r#"{"你好","世界"}"#;
-        let result = parse_text_array(input).unwrap();
-        assert_eq!(result.len(), 2);
-        assert_eq!(result[0], Value::build_text("你好"));
-        assert_eq!(result[1], Value::build_text("世界"));
-    }
 
     #[test]
     fn test_compute_array_length_null_returns_none() {
@@ -837,7 +626,7 @@ mod tests {
     #[test]
     fn test_array_position_null_array_returns_null() {
         assert_eq!(
-            exec_array_position(&Value::Null, &Value::from_i64(1)),
+            exec_array_position(&Value::Null, &Value::from_i64(1)).unwrap(),
             Value::Null,
         );
     }
@@ -847,25 +636,6 @@ mod tests {
         // A random blob that is not a valid record should return None
         let invalid = Value::from_slice(&[0xFF, 0xFE, 0xFD]).expect(crate::alloc::ALLOC_ERR_MSG);
         assert_eq!(compute_array_length(&invalid), None);
-    }
-
-    #[test]
-    fn test_parse_text_array_rejects_json_format() {
-        // JSON [1,2,3] format is no longer accepted — only PG {1,2,3}
-        assert!(parse_text_array("[1,2,3]").is_none());
-        assert!(parse_text_array(r#"["hello"]"#).is_none());
-    }
-
-    #[test]
-    fn test_parse_text_array_rejects_trailing_comma() {
-        assert!(parse_text_array("{1,2,}").is_none());
-        assert!(parse_text_array("{1, 2, }").is_none());
-    }
-
-    #[test]
-    fn test_parse_text_array_rejects_infinity() {
-        assert!(parse_text_array("{1e309}").is_none());
-        assert!(parse_text_array("{-1e309}").is_none());
     }
 
     #[test]
@@ -915,10 +685,13 @@ mod tests {
         .unwrap();
         // 1-based: element 20 is at position 2
         assert_eq!(
-            exec_array_position(&arr, &Value::from_i64(20)),
+            exec_array_position(&arr, &Value::from_i64(20)).unwrap(),
             Value::from_i64(2)
         );
-        assert_eq!(exec_array_position(&arr, &Value::from_i64(99)), Value::Null);
+        assert_eq!(
+            exec_array_position(&arr, &Value::from_i64(99)).unwrap(),
+            Value::Null
+        );
     }
 
     #[test]
@@ -950,7 +723,7 @@ mod tests {
     #[test]
     fn test_dc4_array_slice_null_returns_null() {
         assert_eq!(
-            exec_array_slice(&Value::Null, &Value::from_i64(0), &Value::from_i64(2)).unwrap(),
+            exec_array_slice(&Value::Null, &[(&Value::from_i64(0), &Value::from_i64(2))]).unwrap(),
             Value::Null,
         );
     }
@@ -965,26 +738,6 @@ mod tests {
             exec_array_cat(&Value::Null, &Value::from_i64(1)).unwrap(),
             Value::Null,
         );
-    }
-
-    fn bounded_blob(lower_bound: i32, elements: &[Value]) -> Vec<u8> {
-        match encode_array(lower_bound, elements).unwrap() {
-            Value::Blob(blob) => blob.to_vec(),
-            other => panic!("expected a blob, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn serialize_prints_the_bounds_of_an_array_that_does_not_start_at_one() {
-        let elements = [Value::from_i64(1), Value::from_i64(2)];
-        let dialect = crate::dialect::cannot_parse::DialectThatCannotParse;
-        for (lower_bound, expected) in [(1, "{1,2}"), (0, "[0:1]={1,2}"), (-3, "[-3:-2]={1,2}")] {
-            let blob = bounded_blob(lower_bound, &elements);
-            assert_eq!(
-                serialize_array_from_blob(&blob, &dialect, None).unwrap(),
-                expected
-            );
-        }
     }
 
     fn ints(lower_bound: i32, values: &[i64]) -> Value {
@@ -1011,7 +764,8 @@ mod tests {
             (1, 0, vec![]),
         ] {
             let slice =
-                exec_array_slice(&array, &Value::from_i64(start), &Value::from_i64(end)).unwrap();
+                exec_array_slice(&array, &[(&Value::from_i64(start), &Value::from_i64(end))])
+                    .unwrap();
             assert_eq!(slice, ints(1, &expected), "[{start}:{end}]");
         }
     }
@@ -1020,7 +774,7 @@ mod tests {
     fn position_is_a_subscript() {
         let array = ints(0, &[10, 20, 30]);
         for (target, expected) in [(10, Some(0)), (20, Some(1)), (30, Some(2)), (99, None)] {
-            let position = exec_array_position(&array, &Value::from_i64(target));
+            let position = exec_array_position(&array, &Value::from_i64(target)).unwrap();
             assert_eq!(position, expected.map_or(Value::Null, Value::from_i64));
         }
     }
@@ -1029,104 +783,9 @@ mod tests {
     fn position_in_a_text_array_with_a_lower_bound_is_a_subscript() {
         let array = Value::build_text("[5:6]={10,20}");
         assert_eq!(
-            exec_array_position(&array, &Value::from_i64(20)),
+            exec_array_position(&array, &Value::from_i64(20)).unwrap(),
             Value::from_i64(6)
         );
-    }
-
-    #[test]
-    fn parse_reads_the_bounds_of_an_array_text() {
-        for (text, lower_bound, count) in [
-            ("{1,2}", 1, 2),
-            ("[1:2]={1,2}", 1, 2),
-            ("[2]={1,2}", 1, 2),
-            ("[0:1]={1,2}", 0, 2),
-            (" [-2:0] = {1,2,3} ", -2, 3),
-            ("[2147483646:2147483646]={1}", 2147483646, 1),
-        ] {
-            let array = parse_text_array_value(text).unwrap();
-            assert_eq!(
-                (array.lower_bound, array.elements.len()),
-                (lower_bound, count)
-            );
-        }
-    }
-
-    #[test]
-    fn parse_refuses_bounds_that_do_not_fit_the_elements() {
-        for text in [
-            "[0:3]={1,2}",
-            "[0:1]={1,2,3}",
-            "[1:0]={}",
-            "[0:-1]={}",
-            "[2147483647:2147483647]={1}",
-            "[2147483647:2147483648]={1,2}",
-            "[x:1]={1,2}",
-            "[ 0:1]={1,2}",
-            "[0 :1]={1,2}",
-            "[0: 1]={1,2}",
-            "[0:1 ]={1,2}",
-            "[0:1]",
-            "[0:1]{1,2}",
-            "[2]={1}",
-            "[0]={}",
-            "[]={}",
-            "[1:2][0:1]={{1,2},{3,4}}",
-        ] {
-            assert!(parse_text_array_value(text).is_none(), "{text}");
-        }
-    }
-
-    #[test]
-    fn test_serialize_array_from_blob() {
-        let arr = encode_array(
-            DEFAULT_LOWER_BOUND,
-            &[
-                Value::from_i64(1),
-                Value::build_text("hello"),
-                Value::Null,
-                Value::Blob(crate::alloc::vec![b'a', b'b']),
-            ],
-        )
-        .unwrap();
-        let Value::Blob(blob) = &arr else {
-            panic!("Expected Blob");
-        };
-        let text = serialize_array_from_blob(
-            blob,
-            &crate::dialect::cannot_parse::DialectThatCannotParse,
-            None,
-        )
-        .unwrap();
-        assert_eq!(text, r#"{1,hello,NULL,"X'6162'"}"#);
-    }
-
-    #[test]
-    fn serialize_writes_elements_with_the_output_of_their_type() {
-        fn yes_no(value: &Value) -> Result<String> {
-            Ok(if value.exec_if(false, false) {
-                "yes"
-            } else {
-                "no"
-            }
-            .to_string())
-        }
-        let arr = encode_array(
-            DEFAULT_LOWER_BOUND,
-            &[Value::from_i64(1), Value::Null, Value::from_i64(0)],
-        )
-        .unwrap();
-        let Value::Blob(blob) = &arr else {
-            panic!("Expected Blob");
-        };
-        let dialect = crate::dialect::cannot_parse::DialectThatCannotParse;
-        let text = serialize_array_from_blob(
-            blob,
-            &dialect,
-            Some(crate::types::TextOutput::from_fn(yes_no)),
-        )
-        .unwrap();
-        assert_eq!(text, "{yes,NULL,no}");
     }
 
     #[test]
@@ -1137,7 +796,7 @@ mod tests {
             Register::Value(Value::build_text("two")),
             Register::Value(Value::from_i64(3)),
         ];
-        let result = make_array_from_registers(&registers, 0, 3).unwrap();
+        let result = make_array_from_registers(&registers, 0, 3, 1).unwrap();
         let Value::Blob(blob) = &result else {
             panic!("Expected Blob");
         };

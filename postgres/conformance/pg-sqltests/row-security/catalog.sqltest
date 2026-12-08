@@ -308,3 +308,22 @@ test pg-policies-follows-renamed-and-dropped-tables {
 expect {
     pp_renamed_8|kept|(id = 1)
 }
+
+# roles is a stored text[] array, so array functions, casts, subscripts and ||
+# work on it.
+test pg-policies-roles-is-a-text-array {
+    CREATE ROLE pp_alice_15;
+    CREATE ROLE pp_bob_15;
+    CREATE TABLE pp_docs_15 (id INT);
+    CREATE POLICY p1 ON pp_docs_15 TO pp_bob_15, pp_alice_15 USING (true);
+    SELECT array_length(roles, 1),
+           array_to_string(roles, ','),
+           roles::text[],
+           roles[1],
+           roles || '{extra}'::text[]
+    FROM pg_policies
+    WHERE tablename = 'pp_docs_15';
+}
+expect {
+    2|pp_alice_15,pp_bob_15|{pp_alice_15,pp_bob_15}|pp_alice_15|{pp_alice_15,pp_bob_15,extra}
+}
