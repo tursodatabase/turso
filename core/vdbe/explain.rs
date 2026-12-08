@@ -1968,9 +1968,9 @@ pub fn insn_to_row(
                 data.db as i64,
                 0,
                 0,
-                Value::build_text(data.name.clone()),
+                Value::build_text(data.sequence.name.clone()),
                 0,
-                format!("ADD SEQUENCE {}", data.name),
+                format!("ADD SEQUENCE {}", data.sequence.name),
             ),
             Insn::DropSequence {
                 db,
