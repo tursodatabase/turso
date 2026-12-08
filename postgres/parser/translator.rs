@@ -578,12 +578,11 @@ impl PostgreSQLTranslator {
             self.is_scalar_function.as_deref(),
         )?;
 
-        reject_column_reference_after_table_foreign_key(&create.table_elts)?;
         for elt in &create.table_elts {
             let Some(ref inner) = elt.node else { continue };
             match inner {
                 Node::ColumnDef(col_def) => {
-                    let col = self.translate_create_table_column(
+                    let (col, foreign_key) = self.translate_create_table_column(
                         col_def,
                         has_table_pk,
                         &tbl_name,
@@ -591,6 +590,17 @@ impl PostgreSQLTranslator {
                         &mut check_names,
                     )?;
                     columns.push(col);
+                    // PostgreSQL applies the foreign keys of a table in the
+                    // order in which it creates them, which is the order of
+                    // the text. Turso, as SQLite, puts the keys of REFERENCES
+                    // clauses before the FOREIGN KEY table constraints. As a
+                    // table constraint, the key keeps its place in the text.
+                    if let Some(fk) = foreign_key {
+                        table_constraints.push(self.pg_fk_to_table_constraint(
+                            &fk,
+                            std::slice::from_ref(&col_def.colname),
+                        ));
+                    }
                 }
                 Node::Constraint(constraint) => {
                     reject_constraint_attributes(constraint)?;
@@ -808,7 +818,8 @@ impl PostgreSQLTranslator {
     }
 
     /// Translate a single PG column definition for CREATE TABLE to a Turso AST ColumnDefinition.
-    /// Handles SERIAL/BIGSERIAL as NOT NULL + DEFAULT nextval(), column-level PK/FK, and type mapping.
+    /// Handles SERIAL/BIGSERIAL as NOT NULL + DEFAULT nextval(), column-level PK, and type mapping.
+    /// Returns the foreign key of the column's REFERENCES clause apart from the definition.
     fn translate_create_table_column(
         &self,
         col_def: &pg_query::protobuf::ColumnDef,
@@ -816,7 +827,7 @@ impl PostgreSQLTranslator {
         tbl_name: &ast::QualifiedName,
         serial_sequences: &mut Vec<SerialSequence>,
         check_names: &mut std::collections::HashSet<String>,
-    ) -> Result<ast::ColumnDefinition, ParseError> {
+    ) -> Result<(ast::ColumnDefinition, Option<PgForeignKey>), ParseError> {
         use pg_query::protobuf::node::Node;
         use pg_query::protobuf::ConstrType;
 
@@ -1039,18 +1050,6 @@ impl PostgreSQLTranslator {
             });
         }
 
-        // REFERENCES (column-level FK)
-        if let Some(ref fk) = foreign_key {
-            let clause = self.pg_fk_to_fk_clause(fk);
-            constraints.push(ast::NamedColumnConstraint {
-                name: fk.name.clone().map(exact_name),
-                constraint: ast::ColumnConstraint::ForeignKey {
-                    clause,
-                    defer_clause: None,
-                },
-            });
-        }
-
         constraints.extend(check_constraints);
 
         if let Some(gen) = stored_generated_constraint {
@@ -1064,11 +1063,14 @@ impl PostgreSQLTranslator {
             });
         }
 
-        Ok(ast::ColumnDefinition {
-            col_name: exact_name(name),
-            col_type,
-            constraints,
-        })
+        Ok((
+            ast::ColumnDefinition {
+                col_name: exact_name(name),
+                col_type,
+                constraints,
+            },
+            foreign_key,
+        ))
     }
 
     /// The name of the sequence of serial column `column` of table
@@ -9130,122 +9132,6 @@ fn reject_foreign_key_actions_on_generated_column(
     Ok(())
 }
 
-/// Refuses a CREATE TABLE that writes a `FOREIGN KEY` table constraint before
-/// a column whose `REFERENCES` clause names the same table, when the order of
-/// the two keys can change the result of a DELETE or UPDATE on that table.
-///
-/// FIXME(pg-catalog): PostgreSQL creates the foreign keys of a CREATE TABLE
-/// in the order of the text, and applies the keys to a parent row in the
-/// order of their creation. PostgreSQL 18.6 gives
-/// `FOREIGN KEY (x) REFERENCES p ON DELETE SET DEFAULT` of
-/// `CREATE TABLE a(id int, FOREIGN KEY (x) REFERENCES p ON DELETE SET DEFAULT,
-/// x int DEFAULT 2 REFERENCES p ON DELETE SET NULL)` the lower pg_constraint
-/// OID, and a DELETE of the parent row leaves x = 2. Turso stores the table
-/// as SQLite text, where the keys of the columns come before the table
-/// constraints, so the key of the column would apply first. The creation
-/// order of each key in pg_constraint would replace this.
-fn reject_column_reference_after_table_foreign_key(
-    table_elts: &[pg_query::protobuf::Node],
-) -> Result<(), ParseError> {
-    use pg_query::protobuf::node::Node;
-
-    let mut table_constraints: Vec<TableForeignKeyRef<'_>> = Vec::new();
-
-    for elt in table_elts {
-        match &elt.node {
-            Some(Node::Constraint(_)) => {
-                if let Some(fk) = extract_table_fk_ref(elt)? {
-                    table_constraints.push(fk);
-                }
-            }
-            Some(Node::ColumnDef(col)) => {
-                for constraint in &col.constraints {
-                    let Some(col_fk) = extract_table_fk_ref(constraint)? else {
-                        continue;
-                    };
-
-                    let conflicts = table_constraints
-                        .iter()
-                        .any(|table_fk| table_fk.conflicts_before(&col_fk));
-                    if !conflicts {
-                        continue;
-                    }
-
-                    let table_name = bare_table_name(col_fk.parent_table);
-                    let parent = if col_fk.parent_schema.is_empty() {
-                        table_name.to_string()
-                    } else {
-                        format!("{}.{table_name}", col_fk.parent_schema)
-                    };
-
-                    return Err(ParseError::not_supported(format!(
-                        "a REFERENCES clause of column \"{}\" to table \"{parent}\" after a FOREIGN KEY constraint to the same table with conflicting actions",
-                        col.colname
-                    )));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    Ok(())
-}
-
-/// Foreign key target and actions extracted from a `CREATE TABLE` element, for
-/// checking whether reordering a column `REFERENCES` before a table
-/// `FOREIGN KEY` changes the outcome.
-struct TableForeignKeyRef<'a> {
-    parent_schema: &'a str,
-    parent_table: &'a str,
-    on_delete: PgFkAction,
-    on_update: PgFkAction,
-}
-
-impl TableForeignKeyRef<'_> {
-    /// Whether placing `self` (a table constraint) after `col_fk` (a column
-    /// constraint) changes the result on DELETE or UPDATE.
-    fn conflicts_before(&self, col_fk: &TableForeignKeyRef<'_>) -> bool {
-        self.parent_schema == col_fk.parent_schema
-            && self.parent_table == col_fk.parent_table
-            && (fk_event_order_matters(self.on_delete, col_fk.on_delete)
-                || fk_event_order_matters(self.on_update, col_fk.on_update))
-    }
-}
-
-fn extract_table_fk_ref(
-    node: &pg_query::protobuf::Node,
-) -> Result<Option<TableForeignKeyRef<'_>>, ParseError> {
-    use pg_query::protobuf::node::Node;
-    use pg_query::protobuf::ConstrType;
-
-    let Some(Node::Constraint(c)) = &node.node else {
-        return Ok(None);
-    };
-    if c.contype != ConstrType::ConstrForeign as i32 {
-        return Ok(None);
-    }
-    let Some(pktable) = &c.pktable else {
-        return Ok(None);
-    };
-
-    Ok(Some(TableForeignKeyRef {
-        parent_schema: pktable.schemaname.as_str(),
-        parent_table: pktable.relname.as_str(),
-        on_delete: PgFkAction::parse(&c.fk_del_action)?,
-        on_update: PgFkAction::parse(&c.fk_upd_action)?,
-    }))
-}
-
-/// Reordering a table constraint (`first`) after a column constraint (`second`)
-/// changes the result on an event only when `first` mutates child rows
-/// (CASCADE, SET NULL, SET DEFAULT) and `second` also mutates child rows or
-/// checks RESTRICT. NO ACTION runs at statement end, and PostgresDialect checks
-/// RESTRICT before all actions anyway, so a table RESTRICT before a column
-/// action already runs RESTRICT first as in PostgreSQL.
-fn fk_event_order_matters(first: PgFkAction, second: PgFkAction) -> bool {
-    first.mutates_child_rows() && (second.mutates_child_rows() || second == PgFkAction::Restrict)
-}
-
 /// Extract a foreign key constraint from a PG Constraint node.
 fn extract_foreign_key(
     constraint: &pg_query::protobuf::Constraint,
@@ -9276,7 +9162,7 @@ fn extract_foreign_key(
 /// Referential action of a PostgreSQL foreign key constraint.
 /// PG protobuf codes: `""` / `"a"` = NO ACTION, `"r"` = RESTRICT,
 /// `"c"` = CASCADE, `"n"` = SET NULL, `"d"` = SET DEFAULT.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum PgFkAction {
     NoAction,
     Restrict,
@@ -9297,10 +9183,6 @@ impl PgFkAction {
                 "unknown foreign key action: {other}"
             ))),
         }
-    }
-
-    fn mutates_child_rows(self) -> bool {
-        matches!(self, Self::Cascade | Self::SetNull | Self::SetDefault)
     }
 
     fn to_sql(self) -> Option<String> {

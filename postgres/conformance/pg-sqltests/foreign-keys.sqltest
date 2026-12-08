@@ -540,6 +540,20 @@ expect {
     FOREIGN KEY (pid) REFERENCES p(id)
 }
 
+# CREATE TABLE creates the foreign keys in the order of the text, for
+# REFERENCES clauses and FOREIGN KEY table constraints alike, so the OIDs of
+# their pg_constraint rows have that order.
+test fk-create-table-keys-in-text-order {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (x int REFERENCES p, y int, FOREIGN KEY (y) REFERENCES p, z int REFERENCES p);
+    SELECT conname FROM pg_constraint WHERE conrelid = 'c'::regclass AND contype = 'f' ORDER BY oid;
+}
+expect {
+    c_x_fkey
+    c_y_fkey
+    c_z_fkey
+}
+
 # MATCH SIMPLE allows partial NULLs in a composite FK even when the non-NULL
 # part does not match any parent row.
 test fk-composite-match-simple-accepts-partial-nulls {
