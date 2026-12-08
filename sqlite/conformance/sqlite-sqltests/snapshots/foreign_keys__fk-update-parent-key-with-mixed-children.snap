@@ -14,7 +14,7 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode               p1  p2  p3  p4                 p5  comment
-   0  Init                  0  89   0                      0  Start at 89
+   0  Init                  0  92   0                      0  Start at 92
    1  OpenEphemeral         0   1   0                      0  cursor=0 is_table=true
    2  OpenRead              1   2   0  k(2,B,B)            0  table=parent, root=2, iDb=0
    3  SeekRowid             1   2   7                      0  if (r[2]!=cursor 1 for table parent.rowid) goto 7
@@ -23,9 +23,9 @@ addr  opcode               p1  p2  p3  p4                 p5  comment
    6    Insert              0   3   1  ephemeral_scratch   6  intkey=r[1] data=r[3]
    7    OpenWrite           1   2   0                      0  root=2; iDb=0
    8    OpenWrite           2   3   0                      0  root=3; iDb=0
-   9    Rewind              0  88   0                      0  Rewind table ephemeral(ephemeral_scratch)
+   9    Rewind              0  91   0                      0  Rewind table ephemeral(ephemeral_scratch)
   10      RowId             0   5   0                      0  r[5]=ephemeral(ephemeral_scratch).rowid
-  11      NotExists         1  87   5                      0
+  11      NotExists         1  90   5                      0
   12      Null              0   6   0                      0  r[6]=NULL
   13        Column          1   1   8                      0  r[8]=parent.k
   14        Add             8   9   7                      0  r[7]=r[8]+r[9]
@@ -42,7 +42,7 @@ addr  opcode               p1  p2  p3  p4                 p5  comment
   25        Halt         2067   0   0  parent.k            0
   26        Column          1   1  15                      0  r[15]=parent.k
   27        Copy            7  16   0                      0  r[16]=r[7]
-  28        Eq             15  16  74  Binary              0  if r[15]==r[16] goto 74
+  28        Eq             15  16  50  Binary              0  if r[15]==r[16] goto 50
   29        Goto            0  30   0                      0
   30        IsNull         15  40   0                      0  if (r[15]==NULL) goto 40
   31        OpenRead        3   5   0  k(2,B,B)            0  =child_cascade, root=5, iDb=0
@@ -64,49 +64,52 @@ addr  opcode               p1  p2  p3  p4                 p5  comment
   47          FkCounter     1   0   0                      0
   48        Next            4  43   0                      0
   49        Close           4   0   0                      0
-  50        FkIfZero       62   0   0                      0
-  51        IsNull         16  62   0                      0  if (r[16]==NULL) goto 62
-  52        OpenRead        5   5   0  k(2,B,B)            0  =child_cascade, root=5, iDb=0
-  53        Rewind          5  61   0                      0  Rewind  child_cascade
-  54          Column        5   1  19                      0  r[19]=child_cascade.pk
-  55          IsNull       19  60   0                      0  if (r[19]==NULL) goto 60
-  56          Eq           19  16  58  Binary              0  if r[19]==r[16] goto 58
-  57          Goto          0  60   0                      0
-  58          FkIfZero     60   0   0                      0
-  59          FkCounter    -1   0   0                      0
-  60        Next            5  54   0                      0
-  61        Close           5   0   0                      0
-  62        FkIfZero       74   0   0                      0
-  63        IsNull         16  74   0                      0  if (r[16]==NULL) goto 74
-  64        OpenRead        6   4   0  k(2,B,B)            0  =child_no_action, root=4, iDb=0
-  65        Rewind          6  73   0                      0  Rewind  child_no_action
-  66          Column        6   1  20                      0  r[20]=child_no_action.pk
-  67          IsNull       20  72   0                      0  if (r[20]==NULL) goto 72
-  68          Eq           20  16  70  Binary              0  if r[20]==r[16] goto 70
-  69          Goto          0  72   0                      0
-  70          FkIfZero     72   0   0                      0
-  71          FkCounter    -1   0   0                      0
-  72        Next            6  66   0                      0
-  73        Close           6   0   0                      0
-  74        Column          1   1  21                      0  r[21]=parent.k
-  75        RowId           1  22   0                      0  r[22]=parent.rowid
-  76        IdxDelete       2  21   2                      1
-  77        IdxInsert       2   4  12                      2  key=r[4]
-  78        MakeRecord      6   2  23                      0  r[23]=mkrec(r[6..7])
-  79        NotExists       1  87   5                      0
-  80        Delete          1   0   0  parent              0
-  81        Insert          1  23   5  parent              3  intkey=r[5] data=r[23]
-  82        Copy           11  24   0                      0  r[24]=r[11]
-  83        Copy            7  25   0                      0  r[25]=r[7]
-  84        Eq             24  25  87  Binary              0  if r[24]==r[25] goto 87
-  85        Goto            0  86   0                      0
-  86        Program        24  87   2  fk cascade update   0  subprogram=fk cascade update
-  87      Next              0  10   0                      1
-  88      Halt              0   0   0                      0
-  89      Transaction       0   2   3                      0  iDb=0 tx_mode=Write
-  90      Integer           1   2   0                      0  r[2]=1
-  91      Integer           1   9   0                      0  r[9]=1
-  92      Goto              0   1   0                      0
+  50        FkIfZero       77   0   0                      0
+  51        Eq             15  16  77  Binary              0  if r[15]==r[16] goto 77
+  52        Goto            0  53   0                      0
+  53        FkIfZero       65   0   0                      0
+  54        IsNull         16  65   0                      0  if (r[16]==NULL) goto 65
+  55        OpenRead        5   5   0  k(2,B,B)            0  =child_cascade, root=5, iDb=0
+  56        Rewind          5  64   0                      0  Rewind  child_cascade
+  57          Column        5   1  19                      0  r[19]=child_cascade.pk
+  58          IsNull       19  63   0                      0  if (r[19]==NULL) goto 63
+  59          Eq           19  16  61  Binary              0  if r[19]==r[16] goto 61
+  60          Goto          0  63   0                      0
+  61          FkIfZero     63   0   0                      0
+  62          FkCounter    -1   0   0                      0
+  63        Next            5  57   0                      0
+  64        Close           5   0   0                      0
+  65        FkIfZero       77   0   0                      0
+  66        IsNull         16  77   0                      0  if (r[16]==NULL) goto 77
+  67        OpenRead        6   4   0  k(2,B,B)            0  =child_no_action, root=4, iDb=0
+  68        Rewind          6  76   0                      0  Rewind  child_no_action
+  69          Column        6   1  20                      0  r[20]=child_no_action.pk
+  70          IsNull       20  75   0                      0  if (r[20]==NULL) goto 75
+  71          Eq           20  16  73  Binary              0  if r[20]==r[16] goto 73
+  72          Goto          0  75   0                      0
+  73          FkIfZero     75   0   0                      0
+  74          FkCounter    -1   0   0                      0
+  75        Next            6  69   0                      0
+  76        Close           6   0   0                      0
+  77        Column          1   1  21                      0  r[21]=parent.k
+  78        RowId           1  22   0                      0  r[22]=parent.rowid
+  79        IdxDelete       2  21   2                      1
+  80        IdxInsert       2   4  12                      2  key=r[4]
+  81        MakeRecord      6   2  23                      0  r[23]=mkrec(r[6..7])
+  82        NotExists       1  90   5                      0
+  83        Delete          1   0   0  parent              0
+  84        Insert          1  23   5  parent              3  intkey=r[5] data=r[23]
+  85        Copy           11  24   0                      0  r[24]=r[11]
+  86        Copy            7  25   0                      0  r[25]=r[7]
+  87        Eq             24  25  90  Binary              0  if r[24]==r[25] goto 90
+  88        Goto            0  89   0                      0
+  89        Program        24  90   2  fk cascade update   0  subprogram=fk cascade update
+  90      Next              0  10   0                      1
+  91      Halt              0   0   0                      0
+  92      Transaction       0   2   3                      0  iDb=0 tx_mode=Write
+  93      Integer           1   2   0                      0  r[2]=1
+  94      Integer           1   9   0                      0  r[9]=1
+  95      Goto              0   1   0                      0
    0      Init              0   1   0                      0  Start at 1
    1      OpenEphemeral     0   1   0                      0  cursor=0 is_table=true
    2      OpenRead          1   5   0  k(2,B,B)            0  table=child_cascade, root=5, iDb=0

@@ -650,48 +650,6 @@ pub fn emit_fk_update_checks(
         resolver,
     )?;
 
-    // Fast path for a parent-only table with a single parent key group: run
-    // Parent OLD then Parent NEW under one key-change check.
-    if child_fks.is_empty() && prepared.runs.len() == 1 {
-        let (key_idx, fks) = prepared.runs[0];
-        let key = &prepared.keys[key_idx];
-        let skip = program.allocate_label();
-        let changed = program.allocate_label();
-        emit_key_change_check(
-            program,
-            key.old_key_start,
-            key.new_key_start,
-            key.collations,
-            skip,
-            changed,
-        );
-
-        program.preassign_label_to_next_insn(changed);
-        emit_fk_parent_old_probes(
-            program,
-            fks,
-            table_btree,
-            key.old_key_start,
-            old_rowid_reg,
-            new_start_reg,
-            new_rowid_reg,
-            layout,
-            database_id,
-            resolver,
-        )?;
-        emit_fk_parent_new_probes(
-            program,
-            fks,
-            table_btree,
-            key.new_key_start,
-            old_rowid_reg,
-            database_id,
-            resolver,
-        )?;
-        program.preassign_label_to_next_insn(skip);
-        return Ok(());
-    }
-
     // Phase 2: Parent OLD checks, in dialect.foreign_key_order().
     for &(key_idx, fks) in &prepared.runs {
         let key = &prepared.keys[key_idx];
