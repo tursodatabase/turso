@@ -508,8 +508,8 @@ expect {
     1
 }
 
-# ON DELETE CASCADE deletes the child row without writing the generated column,
-# so PostgreSQL accepts it on a stored generated column.
+# ON DELETE CASCADE deletes the child row without writing the generated column.
+# Unlike stored_generated.sqltest, this also inserts a matching row.
 test fk-generated-column-on-delete-cascade-accepted {
     CREATE TABLE p (x int PRIMARY KEY);
     CREATE TABLE c (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED REFERENCES p (x) ON DELETE CASCADE);
@@ -528,11 +528,12 @@ test fk-generated-column-table-constraint-on-update-cascade-fails {
 @sqlstate 42601
 expect error {invalid ON UPDATE action for foreign key constraint containing generated column}
 
-# Dropping an unrelated column before the referenced key preserves the FK.
 test fk-drop-unrelated-parent-column-preserves-constraint {
     CREATE TABLE p (x int, id int PRIMARY KEY);
     CREATE TABLE c (pid int REFERENCES p (id));
     ALTER TABLE p DROP COLUMN x;
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
     SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f';
 }
 expect {

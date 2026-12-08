@@ -134,11 +134,11 @@ expect error {
 expect @tursopg {
 }
 
-# int4 implicitly promotes to real, so int4 -> real is valid, but real -> int4
+# int implicitly promotes to real, so int -> real is valid, but real -> int
 # is rejected by PostgreSQL.
 @compat-gap "syntax:foreign-key"
 test fk-rejects-real-referencing-int {
-    CREATE TABLE p (id int4 PRIMARY KEY);
+    CREATE TABLE p (id int PRIMARY KEY);
     CREATE TABLE c (pid real REFERENCES p (id));
 }
 @sqlstate 42804
@@ -234,7 +234,7 @@ expect @tursopg {
 
 @compat-gap "syntax:alter-table"
 test fk-drop-referenced-parent-column {
-    CREATE TABLE p (id int PRIMARY KEY, code int UNIQUE, x int);
+    CREATE TABLE p (id int PRIMARY KEY, code int UNIQUE);
     CREATE TABLE c (code int REFERENCES p (code));
     ALTER TABLE p DROP COLUMN code;
 }
@@ -308,7 +308,6 @@ test fk-truncates-long-constraint-names {
     CREATE TABLE pktable2 (a int, b int, PRIMARY KEY (a, b));
     CREATE TABLE fktable2 (
         a int,
-        b int,
         very_very_long_column_name_to_exceed_63_characters int,
         FOREIGN KEY (very_very_long_column_name_to_exceed_63_characters) REFERENCES pktable1,
         FOREIGN KEY (a, very_very_long_column_name_to_exceed_63_characters) REFERENCES pktable2,
@@ -329,7 +328,7 @@ expect @tursopg {
 
 @compat-gap "syntax:foreign-key"
 test fk-rejects-system-column-in-referencing-list {
-    CREATE TABLE p (id int PRIMARY KEY, someoid oid UNIQUE);
+    CREATE TABLE p (someoid oid PRIMARY KEY);
     CREATE TABLE c (a int, FOREIGN KEY (tableoid) REFERENCES p (someoid));
 }
 @sqlstate 0A000
