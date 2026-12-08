@@ -1160,6 +1160,8 @@ pub struct ProgramState {
     pub(crate) index_method_finalize_subprogram_keys: Option<Vec<usize>>,
     pub(crate) index_method_finalize_subprogram: usize,
     pub(crate) index_methods_finalized: bool,
+    /// The sequence counter of each cursor. Empty until a Sequence or
+    /// SequenceTest instruction reads one, because most programs have none.
     cursor_seqs: Vec<i64>,
     registers: registers::Registers,
     /// The registers of the program that runs this program as a subprogram,
@@ -1358,7 +1360,6 @@ impl ProgramState {
     ) -> Self {
         let cursors: Vec<Option<Cursor>> = (0..max_cursors).map(|_| None).collect();
         let cursor_databases = vec![None; max_cursors];
-        let cursor_seqs = vec![0i64; max_cursors];
         let registers = registers::Registers::new(max_registers, nan_policy);
         Self {
             check_countdown: 1,
@@ -1376,7 +1377,7 @@ impl ProgramState {
             index_method_finalize_subprogram_keys: None,
             index_method_finalize_subprogram: 0,
             index_methods_finalized: false,
-            cursor_seqs,
+            cursor_seqs: Vec::new(),
             registers,
             caller: None,
             pre_op_registers: None,
@@ -1554,7 +1555,9 @@ impl ProgramState {
             self.cursors.resize_with(max_cursors, || None);
             self.cursor_databases.resize(max_cursors, None);
             self.index_method_contexts.resize_with(max_cursors, || None);
-            self.cursor_seqs.resize(max_cursors, 0);
+            if !self.cursor_seqs.is_empty() {
+                self.cursor_seqs.resize(max_cursors, 0);
+            }
             self.deferred_seeks.resize(max_cursors, None);
         }
         self.result_row = None;
@@ -1654,6 +1657,17 @@ impl ProgramState {
         self.pending_cdc_info = None;
         self.subprogram_stmt_cache.clear();
         self.pending_fresh_tx = None;
+    }
+
+    /// The sequence counter of cursor `cursor_id`. The first call makes a
+    /// counter for each cursor of the program.
+    fn cursor_seq_mut(&mut self, cursor_id: CursorID) -> &mut i64 {
+        if self.cursor_seqs.is_empty() {
+            self.cursor_seqs.resize(self.cursors.len(), 0);
+        }
+        self.cursor_seqs
+            .get_mut(cursor_id)
+            .expect("cursor_id should be valid")
     }
 
     /// Removes this statement from the connection's counts of reading and

@@ -11798,10 +11798,7 @@ pub fn op_sequence(
         },
         insn
     );
-    let cursor_seq = state
-        .cursor_seqs
-        .get_mut(*cursor_id)
-        .expect("cursor_id should be valid");
+    let cursor_seq = state.cursor_seq_mut(*cursor_id);
     let seq_num = *cursor_seq;
     *cursor_seq += 1;
     state.registers.set_int(*target_reg, seq_num);
@@ -11824,10 +11821,7 @@ pub fn op_sequence_test(
         },
         insn
     );
-    let cursor_seq = state
-        .cursor_seqs
-        .get_mut(*cursor_id)
-        .expect("cursor_id should be valid");
+    let cursor_seq = state.cursor_seq_mut(*cursor_id);
     let was_zero = *cursor_seq == 0;
     *cursor_seq += 1;
     state.pc = if was_zero {
