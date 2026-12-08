@@ -770,8 +770,7 @@ pub(crate) fn translate_access_statement(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    let schema = resolver.schema();
-    program.begin_write_on_database(MAIN_DB_ID, schema.schema_version)?;
+    program.begin_write_on_database(MAIN_DB_ID, resolver)?;
     let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);
     resolver
         .catalog

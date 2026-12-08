@@ -119,8 +119,7 @@ pub fn plan_delete(
         connection,
     )?;
 
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
 
     let cte_scope = with
         .map(|with| CteScope::new(with, None, &[], program))

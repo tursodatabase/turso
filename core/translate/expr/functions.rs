@@ -237,8 +237,7 @@ pub(super) fn translate_sequence_function(
         translate_expr(program, referenced_tables, arg, start_reg + i, resolver)?;
     }
 
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
 
     if is_nextval {
         crate::translate::sequence::emit_disk_read_nextval(

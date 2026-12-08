@@ -314,8 +314,7 @@ pub fn translate_insert(
 
     let fk_enabled = connection.foreign_keys_enabled();
     if let Some(virtual_table) = &table.virtual_table() {
-        let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-        program.begin_write_on_database(database_id, schema_cookie)?;
+        program.begin_write_on_database(database_id, resolver)?;
         translate_virtual_table_insert(
             program,
             resolver,
@@ -368,8 +367,7 @@ pub fn translate_insert(
         Some(&lowercase_name),
     )?;
 
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
 
     let updates_on_conflict = upsert_actions
         .iter()
