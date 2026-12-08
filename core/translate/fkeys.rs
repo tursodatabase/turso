@@ -627,10 +627,10 @@ pub fn emit_fk_update_checks(
                 s.resolved_fks_for_child(namespace.id, table_name, Some(updated_cols))
             })?
         } else {
-            Vec::new()
+            crate::alloc::vec![]
         }
     } else {
-        Vec::new()
+        crate::alloc::vec![]
     };
 
     // Phase 1: Child OLD decrements.
