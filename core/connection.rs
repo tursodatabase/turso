@@ -2805,7 +2805,7 @@ impl Connection {
     }
 
     /// Clear the poison marker after BEGIN, COMMIT, or ROLLBACK.
-    pub(crate) fn clear_tx_poison(&self) {
+    fn clear_tx_poison(&self) {
         self.poisoned_tx.store(false, Ordering::SeqCst);
     }
 
@@ -4891,7 +4891,7 @@ impl Connection {
         Some(info)
     }
 
-    pub(crate) fn clear_named_savepoints(&self) {
+    fn clear_named_savepoints(&self) {
         self.named_savepoints.write().clear();
     }
 
@@ -4908,7 +4908,7 @@ impl Connection {
     /// attached pagers. The non-main pagers accumulate savepoints from the
     /// mirror path, and the main pager's commit or rollback does not clear
     /// them.
-    pub(crate) fn clear_pager_savepoints(&self, main_pager: &Pager) -> Result<()> {
+    fn clear_pager_savepoints(&self, main_pager: &Pager) -> Result<()> {
         main_pager.clear_savepoints()?;
         self.with_all_attached_pagers_with_index(|pagers| -> Result<()> {
             for (_, attached_pager) in pagers {
@@ -5095,10 +5095,8 @@ impl Connection {
             self.set_defer_foreign_keys(false);
         }
 
-        self.clear_tx_poison();
-        self.set_cdc_transaction_id(-1);
-        self.clear_named_savepoints();
-        self.clear_deferred_foreign_key_violations();
+        self.finish_transaction(pager, true)
+            .expect("clear_savepoints uses memory IO, which completes immediately");
     }
 
     /// Clear the state of the transaction that a COMMIT or a ROLLBACK ended:
