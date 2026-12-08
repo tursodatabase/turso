@@ -9,6 +9,7 @@
 //! 6. Re-introspecting schemas after DDL statements
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::panic::RefUnwindSafe;
 use std::path::PathBuf;
@@ -21,75 +22,28 @@ use comfy_table::{Attribute, Cell, Color, ContentArrangement, Table};
 use parking_lot::Mutex;
 use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use sql_gen::{AvoidedGaps, KnownGap};
 use turso_core::Database;
 
+use crate::fk_coverage::{FkCoverage, check_required_shapes};
 use crate::generate::{
-    GeneratedStatement, GeneratorKind, PropTestBackend, SqlGenBackend, SqlGenerator, WeightProfile,
+    GeneratedStatement, GeneratorKind, PropTestBackend, SqlGenBackend, SqlGenOptions, SqlGenerator,
+    WeightProfile,
 };
 use crate::ivm::{IvmCreateOutcome, IvmState, collation_probe_bootstrap_sql};
 use crate::memory::{MemorySimIO, SimIO};
 use crate::oracle::{
-    DifferentialOracle, OracleResult, QueryResult, QueryValue, check_differential,
-    transaction_ended,
+    DifferentialOracle, HiddenRowids, OracleResult, QueryResult, QueryValue, check_differential,
+    foreign_key_violations_differ, transaction_ended,
 };
-use crate::schema::SchemaIntrospector;
+use crate::schema::{Keys, SchemaIntrospector, TextRows, foreign_key_mismatch};
 pub use sql_gen::TreeMode;
 use turso_core::SessionRole;
 
 const MAX_GENERATED_SQL_BYTES: usize = 64 * 1024;
 
-fn generated_sql_is_too_large(sql: &str) -> bool {
+pub(crate) fn generated_sql_is_too_large(sql: &str) -> bool {
     sql.len() > MAX_GENERATED_SQL_BYTES
-}
-
-/// Run `sql` on Turso and return each row as a vector of `ncols` text columns.
-/// Used by the failure-state dumper, whose queries only ever select text.
-fn turso_text_rows(
-    conn: &Arc<turso_core::Connection>,
-    sql: &str,
-    ncols: usize,
-) -> Vec<Vec<String>> {
-    let mut out = Vec::new();
-    let Ok(mut stmt) = conn.prepare(sql) else {
-        return out;
-    };
-    let _ = stmt.run_with_row_callback(|row| {
-        let mut cols = Vec::with_capacity(ncols);
-        for c in 0..ncols {
-            cols.push(match row.get_value(c).clone() {
-                turso_core::Value::Text(s) => s.as_str().to_string(),
-                turso_core::Value::Null => String::new(),
-                other => format!("{other:?}"),
-            });
-        }
-        out.push(cols);
-        Ok(())
-    });
-    out
-}
-
-/// Same as [`turso_text_rows`] but for the SQLite reference connection.
-fn sqlite_text_rows(conn: &rusqlite::Connection, sql: &str, ncols: usize) -> Vec<Vec<String>> {
-    let mut out = Vec::new();
-    let Ok(mut stmt) = conn.prepare(sql) else {
-        return out;
-    };
-    let Ok(mut rows) = stmt.query([]) else {
-        return out;
-    };
-    while let Ok(Some(r)) = rows.next() {
-        let mut cols = Vec::with_capacity(ncols);
-        for c in 0..ncols {
-            cols.push(
-                r.get::<_, Option<String>>(c)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default(),
-            );
-        }
-        out.push(cols);
-    }
-    out
 }
 
 /// The sqlite_master query for one object kind in one database.
@@ -123,18 +77,22 @@ fn rewrite_state_ddl(db: &str, name: &str, sql: &str, keyword: &str) -> String {
 /// Build a self-contained SQL script that reconstructs one engine's full state
 /// (main, temp, and aux tables with all rows), followed by the failing
 /// statement as a comment. `query` runs a text-only query against that engine.
+/// With `foreign_keys`, the data is inserted with foreign keys off, so that
+/// the order of the tables does not matter, and the script then turns them
+/// on: a replay of the script then has them on, as the run had.
 fn build_state_dump(
     schema: &sql_gen::Schema,
     failing_sql: &str,
-    query: &dyn Fn(&str, usize) -> Vec<Vec<String>>,
+    query: &dyn Fn(&str) -> Vec<Vec<String>>,
+    foreign_keys: bool,
 ) -> String {
     let mut out = String::new();
     out.push_str("-- Reconstructed engine state captured at an oracle failure.\n");
-    out.push_str("ATTACH ':memory:' AS aux;\n\n-- tables\n");
+    out.push_str(&format!("{ATTACH_AUX};\n\n-- tables\n"));
 
     // Tables first, so the data inserts below have somewhere to go.
     for db in ["main", "temp", "aux"] {
-        for row in query(&state_ddl_query(db, "table"), 2) {
+        for row in query(&state_ddl_query(db, "table")) {
             out.push_str(&rewrite_state_ddl(db, &row[0], &row[1], "TABLE"));
             out.push_str(";\n");
         }
@@ -142,6 +100,9 @@ fn build_state_dump(
 
     // Data. qualified_name() already carries the temp./aux. prefix.
     out.push_str("\n-- data\n");
+    if foreign_keys {
+        out.push_str("PRAGMA foreign_keys=OFF;\n");
+    }
     for table in &schema.tables {
         if table.columns.is_empty() {
             continue;
@@ -156,17 +117,20 @@ fn build_state_dump(
             "SELECT 'INSERT INTO {qname} VALUES(' || {} || ');' FROM {qname}",
             quoted.join(" || ',' || ")
         );
-        for row in query(&insert_query, 1) {
+        for row in query(&insert_query) {
             out.push_str(&row[0]);
             out.push('\n');
         }
+    }
+    if foreign_keys {
+        out.push_str("PRAGMA foreign_keys=ON;\n");
     }
 
     // Indexes and triggers last, so inserting the data above did not fire them.
     out.push_str("\n-- indexes and triggers\n");
     for db in ["main", "temp", "aux"] {
         for (kind, keyword) in [("index", "INDEX"), ("trigger", "TRIGGER")] {
-            for row in query(&state_ddl_query(db, kind), 2) {
+            for row in query(&state_ddl_query(db, kind)) {
                 out.push_str(&rewrite_state_ddl(db, &row[0], &row[1], keyword));
                 out.push_str(";\n");
             }
@@ -221,6 +185,15 @@ pub struct SimConfig {
     /// Run `PRAGMA integrity_check` on both engines after each committed
     /// write and at the end of the run, and require "ok".
     pub integrity_check: bool,
+    /// Run with `PRAGMA foreign_keys=ON`, generate foreign keys and upserts,
+    /// and compare the foreign keys and `PRAGMA foreign_key_check` of both
+    /// engines after every statement.
+    pub foreign_keys: bool,
+    /// In foreign key mode, fail a completed run in which no statement wrote
+    /// to a table of a foreign key shape that the run must reach.
+    pub require_fk_shapes: bool,
+    /// The known gaps that generation steers around.
+    pub avoided_gaps: AvoidedGaps,
 }
 
 impl Default for SimConfig {
@@ -242,6 +215,9 @@ impl Default for SimConfig {
             ivm: false,
             reexecution_check: true,
             integrity_check: true,
+            foreign_keys: false,
+            require_fk_shapes: false,
+            avoided_gaps: AvoidedGaps::all(),
         }
     }
 }
@@ -261,6 +237,15 @@ pub struct SimStats {
     pub errors: usize,
     /// Correlated SELECTs checked with unnesting forced and disabled.
     pub unnesting_invariants_checked: usize,
+    /// In foreign key mode, the writes to the tables of each foreign key
+    /// shape.
+    pub fk_coverage: Option<FkCoverage>,
+    /// For each avoided known gap, how often avoiding it changed a choice of
+    /// the generator, which shows what the avoidance costs in coverage.
+    pub avoided_gaps: BTreeMap<KnownGap, usize>,
+    /// For each known gap, how often the comparison accepted a difference
+    /// that the gap causes.
+    pub accepted_gap_differences: BTreeMap<KnownGap, usize>,
 }
 
 impl SimStats {
@@ -342,6 +327,21 @@ impl SimStats {
             Cell::new("Unnesting invariants").fg(Color::Blue),
             Cell::new(self.unnesting_invariants_checked).fg(Color::Blue),
         ]);
+        if let Some(fk_coverage) = &self.fk_coverage {
+            fk_coverage.add_rows(&mut table);
+        }
+        for (gap, count) in &self.avoided_gaps {
+            table.add_row(vec![
+                Cell::new(format!("Avoided {gap:?}")).fg(Color::Magenta),
+                Cell::new(count).fg(Color::Magenta),
+            ]);
+        }
+        for (gap, count) in &self.accepted_gap_differences {
+            table.add_row(vec![
+                Cell::new(format!("Accepted {gap:?}")).fg(Color::Magenta),
+                Cell::new(count).fg(Color::Magenta),
+            ]);
+        }
 
         table
     }
@@ -418,10 +418,10 @@ impl Fuzzer {
 
         // Attach an in-memory database on both connections
         turso_conn
-            .execute("ATTACH ':memory:' AS aux")
+            .execute(ATTACH_AUX)
             .context("Failed to ATTACH on Turso")?;
         sqlite_conn
-            .execute("ATTACH ':memory:' AS aux", [])
+            .execute(ATTACH_AUX, [])
             .context("Failed to ATTACH on SQLite")?;
         tracing::info!("Attached ':memory:' AS aux on both connections");
 
@@ -430,6 +430,10 @@ impl Fuzzer {
             turso_conn
                 .execute("PRAGMA journal_mode = 'mvcc'")
                 .context("Failed to enable MVCC mode")?;
+        }
+
+        if config.foreign_keys {
+            Self::enable_foreign_keys(&turso_conn, &sqlite_conn)?;
         }
 
         Ok(Self {
@@ -442,6 +446,42 @@ impl Fuzzer {
             out_dir,
             panic_context: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Turn foreign keys on in both engines, and check that Turso can run
+    /// `PRAGMA foreign_key_check`, which foreign key mode compares after
+    /// every statement.
+    fn enable_foreign_keys(
+        turso_conn: &Arc<turso_core::Connection>,
+        sqlite_conn: &rusqlite::Connection,
+    ) -> Result<()> {
+        turso_conn
+            .execute(FOREIGN_KEYS_ON)
+            .context("Failed to enable foreign keys on Turso")?;
+        sqlite_conn
+            .execute(FOREIGN_KEYS_ON, [])
+            .context("Failed to enable foreign keys on SQLite")?;
+        match DifferentialOracle::execute_turso(turso_conn, "PRAGMA foreign_key_check") {
+            QueryResult::Error(error) => {
+                bail!("Turso cannot run PRAGMA foreign_key_check: {error}")
+            }
+            QueryResult::Ok | QueryResult::Rows(_) => Ok(()),
+        }
+    }
+
+    /// Whether the oracle compares the hidden rowids, see `HiddenRowids`.
+    fn hidden_rowids(&self) -> HiddenRowids {
+        HiddenRowids::for_run(self.config.mvcc, &self.config.avoided_gaps)
+    }
+
+    /// Whether schema introspection reads table keys: only foreign key mode
+    /// uses them.
+    fn schema_keys(&self) -> Keys {
+        if self.config.foreign_keys {
+            Keys::Read
+        } else {
+            Keys::Skip
+        }
     }
 
     /// Persist the in-memory database files to disk.
@@ -461,7 +501,7 @@ impl Fuzzer {
     /// "the schema I run integrity checks against" could silently
     /// diverge when attached databases are present.
     pub fn get_schema(&self) -> Result<sql_gen::Schema> {
-        SchemaIntrospector::from_turso_with_attached(&self.turso_conn)
+        SchemaIntrospector::from_turso_with_attached(&self.turso_conn, self.schema_keys())
             .context("Failed to introspect Turso schema (with attached)")
     }
 
@@ -471,7 +511,13 @@ impl Fuzzer {
         let mut executed_sql = Vec::new();
         let mut coverage = None;
 
-        let result = self.run_inner(&mut stats, &mut executed_sql, &mut coverage);
+        // A run that stopped on a failure reports the failure, not missing
+        // coverage.
+        let result = self
+            .run_inner(&mut stats, &mut executed_sql, &mut coverage)
+            .and_then(|()| {
+                check_required_shapes(stats.fk_coverage.as_ref(), self.config.require_fk_shapes)
+            });
 
         // Always write SQL file and print stats, even on error
         if let Err(e) = self.write_sql_file(&executed_sql) {
@@ -520,11 +566,18 @@ impl Fuzzer {
     /// SQLite-side dump, which the shrinker uses as its replay baseline.
     fn dump_failure_state(&self, schema: &sql_gen::Schema, failing_sql: &str) -> String {
         let turso_conn = self.turso_conn.clone();
-        let turso_query = move |sql: &str, ncols: usize| turso_text_rows(&turso_conn, sql, ncols);
-        let turso_dump = build_state_dump(schema, failing_sql, &turso_query);
-        let sqlite_query =
-            |sql: &str, ncols: usize| sqlite_text_rows(&self.sqlite_conn, sql, ncols);
-        let sqlite_dump = build_state_dump(schema, failing_sql, &sqlite_query);
+        let turso_query =
+            move |sql: &str| dump_rows(SchemaIntrospector::turso_text_query(&turso_conn, sql));
+        let turso_dump =
+            build_state_dump(schema, failing_sql, &turso_query, self.config.foreign_keys);
+        let sqlite_query = |sql: &str| {
+            dump_rows(SchemaIntrospector::sqlite_text_query(
+                &self.sqlite_conn,
+                sql,
+            ))
+        };
+        let sqlite_dump =
+            build_state_dump(schema, failing_sql, &sqlite_query, self.config.foreign_keys);
         for (name, body) in [
             ("turso-state.sql", turso_dump.as_str()),
             ("sqlite-state.sql", sqlite_dump.as_str()),
@@ -544,13 +597,7 @@ impl Fuzzer {
     /// and write the result (state script + minimized statement) to
     /// minimized.sql.
     fn shrink_and_write(&self, state_dump: &str, executed_sql: &[String], failing_sql: &str) {
-        // The executed statements double as a replay script. Skip comment
-        // lines (skipped/warning markers) the runner interleaves.
-        let history: String = executed_sql
-            .iter()
-            .filter(|s| !s.trim_start().starts_with("--"))
-            .map(|s| format!("{s};\n"))
-            .collect();
+        let history = replay_history(executed_sql);
         match crate::shrink::shrink_statement(state_dump, &history, failing_sql) {
             Ok(Some(minimized)) => {
                 let path = self.out_dir.join("minimized.sql");
@@ -574,6 +621,29 @@ impl Fuzzer {
         }
     }
 
+    /// Record a failure that a check after the statement `sql` found, once
+    /// the statement itself passed the oracle: mark the statement as failed
+    /// in the history, dump both states, and shrink. Returns the error that
+    /// ends the run.
+    fn fail_after_statement(
+        &self,
+        stats: &mut SimStats,
+        executed_sql: &mut Vec<String>,
+        schema: &sql_gen::Schema,
+        sql: &str,
+        reason: String,
+    ) -> anyhow::Error {
+        stats.oracle_failures += 1;
+        if executed_sql.last().is_some_and(|last| last == sql) {
+            executed_sql.pop();
+        }
+        executed_sql.push(format!("-- FAILED: {sql}"));
+        tracing::error!("{reason}");
+        let state_dump = self.dump_failure_state(schema, sql);
+        self.shrink_and_write(&state_dump, executed_sql, sql);
+        anyhow::anyhow!("Oracle failure: {reason}")
+    }
+
     /// Run one statement the IVM mode adds on its own (not drawn from the
     /// generator) on both engines, then check every materialized view.
     fn run_ivm_statement(
@@ -592,6 +662,7 @@ impl Fuzzer {
             has_unordered_limit: false,
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
+            written_table: None,
         };
         match check_differential(
             &self.turso_conn,
@@ -599,6 +670,7 @@ impl Fuzzer {
             schema,
             &stmt,
             self.config.reexecution_check,
+            self.hidden_rowids(),
         ) {
             OracleResult::Fail(reason) => {
                 stats.oracle_failures += 1;
@@ -644,9 +716,15 @@ impl Fuzzer {
                 let seed: u64 = self.rng.borrow_mut().next_u64();
                 Box::new(SqlGenBackend::new_with_options(
                     seed,
-                    self.config.window_function_probability,
-                    self.config.weight_profile,
-                    self.config.ivm,
+                    SqlGenOptions {
+                        window_function_probability: self.config.window_function_probability,
+                        profile: self.config.weight_profile,
+                        ivm: self.config.ivm,
+                        foreign_keys: self.config.foreign_keys,
+                        dialect: sql_gen::Dialect::Sqlite,
+                        avoided_gaps: self.config.avoided_gaps.clone(),
+                        mvcc: self.config.mvcc,
+                    },
                 ))
             }
             GeneratorKind::SqlGenProp => {
@@ -663,6 +741,12 @@ impl Fuzzer {
             }
         };
 
+        if self.config.foreign_keys {
+            // The history doubles as a replay script, so it starts with the
+            // setting the run has.
+            executed_sql.push(FOREIGN_KEYS_ON.to_string());
+            stats.fk_coverage = Some(FkCoverage::new(sql_gen::Dialect::Sqlite));
+        }
         let mut schema = self.introspect_and_verify_schemas()?;
         let mut ivm_state = self.config.ivm.then(IvmState::new);
 
@@ -813,6 +897,7 @@ impl Fuzzer {
             let in_transaction = !self.turso_conn.get_auto_commit();
             generator.set_transaction_open(in_transaction);
             let stmt = generator.generate(&schema)?;
+            stats.avoided_gaps = generator.avoided_gap_counts();
 
             // A generated expression can branch into several subqueries at
             // each level. This occasionally produces hundreds of kilobytes of
@@ -854,6 +939,7 @@ impl Fuzzer {
                     &schema,
                     &stmt,
                     self.config.reexecution_check,
+                    self.hidden_rowids(),
                 );
                 if result.is_fail() {
                     return result;
@@ -930,6 +1016,30 @@ impl Fuzzer {
                 }
             }
 
+            if let Some(fk_coverage) = &mut stats.fk_coverage {
+                fk_coverage.record(&schema, stmt.written_table.as_deref());
+            }
+
+            if self.config.foreign_keys {
+                if let Some(diff) = foreign_key_violations_differ(
+                    &self.turso_conn,
+                    &self.sqlite_conn,
+                    self.hidden_rowids(),
+                ) {
+                    let reason = format!(
+                        "PRAGMA foreign_key_check differs after statement {i}:\n  SQL: {}\n{diff}",
+                        stmt.sql
+                    );
+                    return Err(self.fail_after_statement(
+                        stats,
+                        executed_sql,
+                        &schema,
+                        &stmt.sql,
+                        reason,
+                    ));
+                }
+            }
+
             let rollback_ended_transaction = transaction_ended(&self.turso_conn, in_transaction);
             unchecked_write |= stmt.is_ddl || stmt.mutates_data || rollback_ended_transaction;
             if unchecked_write && self.turso_conn.get_auto_commit() {
@@ -937,12 +1047,22 @@ impl Fuzzer {
                 self.run_integrity_check(stats, executed_sql, &format!("statement {i}"))?;
             }
             if stmt.is_ddl || rollback_ended_transaction {
-                schema = self.introspect_and_verify_schemas().map_err(|e| {
-                    anyhow::anyhow!(
-                        "Schema mismatch after DDL statement {i} ({}): {e}",
-                        stmt.sql
-                    )
-                })?;
+                schema = match self.introspect_and_verify_schemas() {
+                    Ok(schema) => schema,
+                    Err(e) => {
+                        let reason = format!(
+                            "Schema mismatch after DDL statement {i} ({}): {e:#}",
+                            stmt.sql
+                        );
+                        return Err(self.fail_after_statement(
+                            stats,
+                            executed_sql,
+                            &schema,
+                            &stmt.sql,
+                            reason,
+                        ));
+                    }
+                };
                 tracing::debug!(
                     "Schema updated after DDL: {} tables, {} indexes",
                     schema.tables.len(),
@@ -1016,9 +1136,9 @@ impl Fuzzer {
     /// Introspect schemas from both databases and verify they match.
     fn introspect_and_verify_schemas(&self) -> Result<sql_gen::Schema> {
         let (turso_schema, sqlite_schema) = (
-            SchemaIntrospector::from_turso_with_attached(&self.turso_conn)
+            SchemaIntrospector::from_turso_with_attached(&self.turso_conn, self.schema_keys())
                 .context("Failed to introspect Turso schema (with attached)")?,
-            SchemaIntrospector::from_sqlite_with_attached(&self.sqlite_conn)
+            SchemaIntrospector::from_sqlite_with_attached(&self.sqlite_conn, self.schema_keys())
                 .context("Failed to introspect SQLite schema (with attached)")?,
         );
 
@@ -1155,8 +1275,49 @@ impl Fuzzer {
             }
         }
 
+        if let Some(mismatch) = foreign_key_mismatch(&turso_schema, &sqlite_schema) {
+            bail!("{mismatch}");
+        }
+
         Ok(turso_schema)
     }
+}
+
+/// The rows of a state dump query with NULL as an empty string. The dump is
+/// best effort, so a query that fails gives no rows.
+fn dump_rows(rows: Result<TextRows>) -> Vec<Vec<String>> {
+    match rows {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|row| row.into_iter().map(Option::unwrap_or_default).collect())
+            .collect(),
+        Err(e) => {
+            tracing::warn!("State dump query failed: {e:#}");
+            Vec::new()
+        }
+    }
+}
+
+/// The statement that turns foreign keys on in foreign key mode.
+const FOREIGN_KEYS_ON: &str = "PRAGMA foreign_keys=ON";
+
+/// The statement that attaches the `aux` database on both engines.
+const ATTACH_AUX: &str = "ATTACH ':memory:' AS aux";
+
+/// The executed statements as a replay script. Comment lines (skipped and
+/// warning markers) that the runner interleaves are left out. The run
+/// attached `aux` before its first statement, so the script does too; in
+/// foreign key mode the history itself starts with `FOREIGN_KEYS_ON`.
+fn replay_history(executed_sql: &[String]) -> String {
+    std::iter::once(ATTACH_AUX)
+        .chain(
+            executed_sql
+                .iter()
+                .map(String::as_str)
+                .filter(|s| !s.trim_start().starts_with("--")),
+        )
+        .map(|s| format!("{s};\n"))
+        .collect()
 }
 
 fn push_warning_comments(executed_sql: &mut Vec<String>, stmt_idx: usize, reason: &str) {
@@ -1198,6 +1359,9 @@ mod tests {
             ivm: false,
             reexecution_check: true,
             integrity_check: true,
+            foreign_keys: false,
+            require_fk_shapes: false,
+            avoided_gaps: AvoidedGaps::all(),
         };
         let sim = Fuzzer::new(config);
         assert!(sim.is_ok());
@@ -1222,8 +1386,8 @@ mod tests {
              CREATE INDEX temp.idx_plain ON tbl_a (c2);",
         )
         .unwrap();
-        let query = |sql: &str, ncols: usize| sqlite_text_rows(&conn, sql, ncols);
-        let dump = build_state_dump(&sql_gen::Schema::default(), "SELECT 1", &query);
+        let query = |sql: &str| dump_rows(SchemaIntrospector::sqlite_text_query(&conn, sql));
+        let dump = build_state_dump(&sql_gen::Schema::default(), "SELECT 1", &query, false);
 
         let pair = crate::shrink::EnginePair::build_strict(&dump).unwrap();
         for sql in ["DROP INDEX temp.idx_unique", "DROP INDEX temp.idx_plain"] {
@@ -1233,6 +1397,50 @@ mod tests {
                 "{sql}: turso {turso:?}, sqlite {sqlite:?}"
             );
         }
+    }
+
+    #[test]
+    fn foreign_key_state_dump_replays_with_foreign_keys_on() {
+        // The dump inserts rows in table-name order, so the child "c" comes
+        // before its parent "p".
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE p (id INTEGER PRIMARY KEY);
+             CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id));
+             INSERT INTO p VALUES (1);
+             INSERT INTO c VALUES (1, 1);",
+        )
+        .unwrap();
+        let schema = SchemaIntrospector::from_sqlite_with_attached(&conn, Keys::Read).unwrap();
+        let query = |sql: &str| dump_rows(SchemaIntrospector::sqlite_text_query(&conn, sql));
+        let dump = build_state_dump(&schema, "SELECT 1", &query, true);
+
+        let pair = crate::shrink::EnginePair::build_strict(&dump).unwrap();
+        let (turso, sqlite) = pair.run_both("DELETE FROM p");
+        assert!(
+            turso.is_error() && sqlite.is_error(),
+            "the replay must enforce foreign keys: turso {turso:?}, sqlite {sqlite:?}"
+        );
+    }
+
+    #[test]
+    fn foreign_key_history_replays_with_foreign_keys_on() {
+        let executed = [
+            FOREIGN_KEYS_ON.to_string(),
+            "CREATE TABLE p (id INTEGER PRIMARY KEY)".to_string(),
+            "-- SKIPPED: SELECT 1".to_string(),
+            "CREATE TABLE c (pid INTEGER REFERENCES p(id))".to_string(),
+        ];
+        // Without the mode line the engines would differ here: the bundled
+        // SQLite enforces foreign keys by default, and Turso does not.
+        let history = replay_history(&executed);
+        let pair = crate::shrink::EnginePair::build_from_history(&history).unwrap();
+        let (turso, sqlite) = pair.run_both("INSERT INTO c VALUES (1)");
+        assert!(
+            turso.is_error() && sqlite.is_error(),
+            "the replay must enforce foreign keys: turso {turso:?}, sqlite {sqlite:?}"
+        );
     }
 
     #[test]

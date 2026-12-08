@@ -3,10 +3,12 @@
 //! Provides a trait-based interface to switch between different SQL generation
 //! backends (sql_gen and sql_gen_prop) via a config flag.
 
+use std::collections::BTreeMap;
+
 use anyhow::Result;
 use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::TestRunner;
-use sql_gen::{Full, Policy, SqlGen, StmtKind, WindowFramePolicy};
+use sql_gen::{AvoidedGaps, Dialect, Full, KnownGap, Policy, SqlGen, StmtKind, WindowFramePolicy};
 
 /// Output of SQL generation with metadata needed by the oracle.
 #[derive(Debug, Clone)]
@@ -19,6 +21,10 @@ pub struct GeneratedStatement {
     /// The generator added an outer-column dependency to a subquery, so the
     /// forced-rewrite and disabled-rewrite plans should return the same result.
     pub check_unnesting_invariant: bool,
+    /// The table that the statement writes to, as it names it: the target
+    /// of an INSERT, UPDATE or DELETE, or the table of a DROP TABLE. The
+    /// foreign key coverage report counts these writes.
+    pub written_table: Option<String>,
 }
 
 impl std::fmt::Display for GeneratedStatement {
@@ -56,9 +62,30 @@ pub enum WeightProfile {
     /// SELECT-heavy workload with chained joins of every join type.
     Joins,
     OrderedAggregates,
+    /// Foreign key workload: tables with foreign keys, DROP TABLE and
+    /// re-creation of parents and children, parent and child writes,
+    /// upserts, nested transactions and savepoints, and some triggers. It
+    /// implies foreign key mode (see `requires_foreign_keys`).
+    ForeignKeys,
 }
 
 impl WeightProfile {
+    /// Whether the profile runs only in foreign key mode. The foreign-keys
+    /// profile does: without `PRAGMA foreign_keys=ON` its foreign keys would
+    /// not be enforced, and the actions it is built to test would never run.
+    pub fn requires_foreign_keys(self) -> bool {
+        match self {
+            WeightProfile::ForeignKeys => true,
+            WeightProfile::Balanced
+            | WeightProfile::Ddl
+            | WeightProfile::Triggers
+            | WeightProfile::Writes
+            | WeightProfile::CorrelatedSubqueries
+            | WeightProfile::Joins
+            | WeightProfile::OrderedAggregates => false,
+        }
+    }
+
     /// The top-level statement weights for this profile. Transaction
     /// statements keep the sql_gen default weights, and not-yet-implemented
     /// statements stay at 0.
@@ -103,6 +130,17 @@ impl WeightProfile {
             // Use fewer inserts because each row can multiply a chained join.
             WeightProfile::OrderedAggregates => base(80, 15, 0, 0, 2, 0, 0, 2, 0, 0, 0, 0),
             WeightProfile::Joins => base(80, 4, 0, 0, 3, 0, 0, 2, 0, 0, 0, 0),
+            // Parents are dropped and created again often, and transactions
+            // and savepoints are frequent, so that a failed DROP TABLE or a
+            // deferred violation inside a transaction is common.
+            WeightProfile::ForeignKeys => sql_gen::StmtWeights {
+                begin: 6,
+                commit: 3,
+                rollback: 3,
+                savepoint: 5,
+                release: 3,
+                ..base(8, 30, 20, 16, 12, 7, 1, 3, 1, 2, 3, 1)
+            },
         }
     }
 
@@ -168,7 +206,71 @@ impl WeightProfile {
             config.join_config.self_join_probability = 0.25;
             config.join_config.parenthesized_group_probability = 0.3;
         }
+
+        if self == WeightProfile::ForeignKeys {
+            // Parent keys change often so that ON UPDATE actions run.
+            policy.update_config.primary_key_update_probability = 0.4;
+            policy.insert_config.max_rows = 3;
+            // INSERT OR REPLACE deletes the rows that a new row conflicts
+            // with, which runs their ON DELETE actions; INSERT OR IGNORE
+            // skips the new row instead. Rows are applied in VALUES order, so
+            // both results are deterministic. The PostgreSQL dialect has no
+            // OR clause and turns both off.
+            policy.insert_config.or_replace_probability = 0.1;
+            policy.insert_config.or_ignore_probability = 0.1;
+            // This profile tests what foreign keys do to rows. Keep queries
+            // and expressions small, so that runs reach deep foreign key
+            // states before an unrelated expression difference stops them.
+            policy.max_expr_depth = 2;
+            policy.max_subquery_depth = 1;
+            policy.expr_weights.subquery = 0;
+            policy.expr_weights.in_subquery = 0;
+            policy.expr_weights.exists = 0;
+            policy.expr_weights.window_function = 0;
+            let select = &mut policy.select_config;
+            select.group_by_probability = 0.0;
+            select.distinct_probability = 0.0;
+            select.join_config.join_probability = 0.0;
+            if policy.dialect == Dialect::Postgres {
+                keep_to_what_tursopg_handles(policy);
+            }
+        }
     }
+}
+
+/// Narrow the foreign-keys profile in PostgreSQL mode to what tursopg
+/// handles like PostgreSQL: writes, upserts, transactions, savepoints and
+/// DDL, with only literals and column references as operands and simple
+/// SELECTs. tursopg still differs from PostgreSQL in many functions,
+/// casts, arithmetic and compound SELECTs, and each of these would stop a
+/// run long before it reaches deep foreign key states.
+fn keep_to_what_tursopg_handles(policy: &mut Policy) {
+    // A condition is a predicate over column references and literals.
+    policy.max_expr_depth = 1;
+    policy.max_subquery_depth = 0;
+    let weights = &mut policy.expr_weights;
+    weights.unary_op = 0;
+    weights.function_call = 0;
+    weights.case_expr = 0;
+    weights.cast = 0;
+    let categories = &mut policy.expr_config.binop_category_weights;
+    categories.arithmetic = 0;
+    categories.bitwise = 0;
+    let binops = &mut policy.binop_weights;
+    binops.add = 0;
+    binops.sub = 0;
+    binops.mul = 0;
+    binops.div = 0;
+    binops.modulo = 0;
+    let select = &mut policy.select_config;
+    select.expression_list_weight = 0;
+    select.order_by_expr_weight = 0;
+    select.compound_probability = 0.0;
+    select.having_probability = 0.0;
+    select.subquery_where_probability = 0.0;
+    // When several source rows match a target row, PostgreSQL updates it
+    // from any one of them, so the engines may differ without a bug.
+    policy.update_config.from_probability = 0.0;
 }
 
 /// Trait abstracting SQL generation backends.
@@ -184,12 +286,53 @@ pub trait SqlGenerator {
     fn take_coverage(&mut self) -> Option<sql_gen::Coverage> {
         None
     }
+
+    /// For each known gap that the backend avoids, how often avoiding it
+    /// changed a choice so far.
+    fn avoided_gap_counts(&self) -> BTreeMap<KnownGap, usize> {
+        BTreeMap::new()
+    }
 }
 
 /// sql_gen (type-state) backend.
 pub struct SqlGenBackend {
     ctx: sql_gen::Context,
     policy: Policy,
+}
+
+/// How [`SqlGenBackend`] generates statements.
+#[derive(Debug, Clone)]
+pub struct SqlGenOptions {
+    /// Probability that each expression-list SELECT column is a window
+    /// function.
+    pub window_function_probability: f64,
+    /// Named statement-weight mix.
+    pub profile: WeightProfile,
+    /// Leave out DROP TABLE and ALTER TABLE, which materialized views do not
+    /// follow.
+    pub ivm: bool,
+    /// Generate foreign keys, upserts and values that hit parent keys.
+    pub foreign_keys: bool,
+    /// The SQL dialect to generate.
+    pub dialect: Dialect,
+    /// The known gaps that generation steers around.
+    pub avoided_gaps: AvoidedGaps,
+    /// Turso runs in MVCC mode, where some known gaps show.
+    pub mvcc: bool,
+}
+
+impl Default for SqlGenOptions {
+    fn default() -> Self {
+        Self {
+            window_function_probability: 0.0,
+            profile: WeightProfile::default(),
+            ivm: false,
+            foreign_keys: false,
+            dialect: Dialect::Sqlite,
+            avoided_gaps: AvoidedGaps::all(),
+            mvcc: false,
+        }
+    }
 }
 
 fn disable_alter_actions_that_revalidate_schema(policy: &mut Policy) {
@@ -218,6 +361,12 @@ fn schema_has_a_shadowed_table_name(schema: &sql_gen::Schema) -> bool {
 }
 
 impl SqlGenBackend {
+    /// Record the declared type name of `column` of the table with
+    /// qualified name `table`, which limits the values generated for it.
+    pub fn set_column_type_name(&mut self, table: &str, column: &str, type_name: &str) {
+        self.ctx.set_column_type_name(table, column, type_name);
+    }
+
     pub fn new(seed: u64) -> Self {
         Self::new_with_window_weight(seed, 0.0, WeightProfile::default())
     }
@@ -230,15 +379,26 @@ impl SqlGenBackend {
         window_function_probability: f64,
         profile: WeightProfile,
     ) -> Self {
-        Self::new_with_options(seed, window_function_probability, profile, false)
+        Self::new_with_options(
+            seed,
+            SqlGenOptions {
+                window_function_probability,
+                profile,
+                ..SqlGenOptions::default()
+            },
+        )
     }
 
-    pub fn new_with_options(
-        seed: u64,
-        window_function_probability: f64,
-        profile: WeightProfile,
-        ivm: bool,
-    ) -> Self {
+    pub fn new_with_options(seed: u64, options: SqlGenOptions) -> Self {
+        let SqlGenOptions {
+            window_function_probability,
+            profile,
+            ivm,
+            foreign_keys,
+            dialect,
+            avoided_gaps,
+            mvcc,
+        } = options;
         let ctx = sql_gen::Context::new_with_seed(seed);
         let mut stmt_weights = profile.stmt_weights();
         if ivm {
@@ -251,6 +411,7 @@ impl SqlGenBackend {
         }
         tracing::info!("Statement weight profile {profile:?}: {stmt_weights:?}");
         let mut policy = Policy::default()
+            .with_dialect(dialect)
             .with_stmt_weights(stmt_weights)
             .with_function_config(
                 sql_gen::FunctionConfig::deterministic()
@@ -258,7 +419,11 @@ impl SqlGenBackend {
                     .without_order_dependent_aggregates(),
             );
         policy.select_config.require_order_by_with_limit = true;
-        profile.configure_policy(&mut policy);
+        if foreign_keys {
+            policy = policy.with_foreign_keys();
+        }
+        policy.avoided_gaps = avoided_gaps;
+        policy.mvcc = mvcc;
         policy.select_config.window_function_probability = window_function_probability;
         if window_function_probability > 0.0 {
             policy.select_config.window_frame_policy = WindowFramePolicy::Exclude;
@@ -290,6 +455,8 @@ impl SqlGenBackend {
         policy.update_config.subquery_from_probability = 0.0;
         policy.update_config.target_alias_probability = 0.2;
         policy.update_config.from_set_reference_probability = 0.5;
+        // The profile comes last, so that it can change any setting above.
+        profile.configure_policy(&mut policy);
         Self { ctx, policy }
     }
 }
@@ -301,7 +468,11 @@ impl SqlGenerator for SqlGenBackend {
 
     fn generate(&mut self, schema: &sql_gen::Schema) -> Result<GeneratedStatement> {
         let mut policy = self.policy.clone();
-        if !schema.triggers.is_empty() || schema_has_a_shadowed_table_name(schema) {
+        // The reasons below are SQLite's; PostgreSQL resolves a table name
+        // through its schema, and the PostgreSQL dialect has no triggers.
+        let revalidates = self.policy.dialect == Dialect::Sqlite
+            && (!schema.triggers.is_empty() || schema_has_a_shadowed_table_name(schema));
+        if revalidates {
             // SQLite re-resolves every stored index and trigger during a table
             // rename, column rename, or column drop. Turso does not, so it may
             // accept an ALTER that SQLite rejects. Two situations hit this:
@@ -345,11 +516,21 @@ impl SqlGenerator for SqlGenBackend {
             has_unordered_limit,
             unordered_limit_reason,
             check_unnesting_invariant,
+            written_table: stmt.written_table().map(str::to_string),
         })
     }
 
     fn take_coverage(&mut self) -> Option<sql_gen::Coverage> {
         Some(self.ctx.take_coverage())
+    }
+
+    fn avoided_gap_counts(&self) -> BTreeMap<KnownGap, usize> {
+        self.policy
+            .avoided_gaps
+            .iter()
+            .filter(|gap| self.policy.avoids(*gap))
+            .map(|gap| (gap, self.ctx.avoided_gap_count(gap)))
+            .collect()
     }
 }
 
@@ -456,6 +637,7 @@ impl SqlGenerator for PropTestBackend {
             has_unordered_limit,
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
+            written_table: None,
         })
     }
 }
@@ -675,6 +857,147 @@ mod tests {
         assert_eq!(sql_gen.policy.update_config.self_join_probability, 0.0);
     }
 
+    /// The INSERT conflict clauses (`OR REPLACE`, `OR IGNORE`) that
+    /// `options` generates on a one-table schema, each once.
+    fn insert_conflict_clauses(options: SqlGenOptions) -> std::collections::BTreeSet<String> {
+        use sql_gen::{ColumnDef, DataType, Schema, Table};
+        let schema = Schema {
+            tables: vec![Table::new(
+                "t",
+                vec![ColumnDef::new("id", DataType::Integer).primary_key()],
+            )],
+            ..Default::default()
+        };
+        let mut generator = SqlGenBackend::new_with_options(1, options);
+        let weights = &mut generator.policy.stmt_weights;
+        *weights = sql_gen::StmtWeights::select_only();
+        weights.select = 0;
+        weights.insert = 1;
+        (0..500)
+            .filter_map(|_| {
+                let sql = generator.generate(&schema).unwrap().sql;
+                ["OR REPLACE", "OR IGNORE"]
+                    .into_iter()
+                    .find(|clause| sql.starts_with(&format!("INSERT {clause}")))
+                    .map(str::to_string)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_the_sqlite_foreign_keys_profile_inserts_or_replace_and_or_ignore() {
+        let foreign_keys = |dialect| SqlGenOptions {
+            profile: WeightProfile::ForeignKeys,
+            foreign_keys: true,
+            dialect,
+            ..SqlGenOptions::default()
+        };
+        assert_eq!(
+            insert_conflict_clauses(foreign_keys(Dialect::Sqlite)),
+            ["OR IGNORE", "OR REPLACE"].map(str::to_string).into()
+        );
+        assert!(insert_conflict_clauses(foreign_keys(Dialect::Postgres)).is_empty());
+        for profile in [WeightProfile::Writes, WeightProfile::Balanced] {
+            let options = SqlGenOptions {
+                profile,
+                ..SqlGenOptions::default()
+            };
+            assert!(insert_conflict_clauses(options).is_empty(), "{profile:?}");
+        }
+    }
+
+    #[test]
+    fn foreign_key_triggers_write_to_the_other_key_table_in_sqlite() {
+        use crate::shrink::EnginePair;
+        use sql_gen::{ColumnDef, DataType, FkAction, ForeignKey, Schema, Table};
+        let state = "PRAGMA foreign_keys=ON;
+            CREATE TABLE p (id INTEGER PRIMARY KEY, v INTEGER);
+            CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id));";
+        let schema = Schema {
+            tables: vec![
+                Table::new(
+                    "p",
+                    vec![
+                        ColumnDef::new("id", DataType::Integer).primary_key(),
+                        ColumnDef::new("v", DataType::Integer),
+                    ],
+                ),
+                Table::new(
+                    "c",
+                    vec![
+                        ColumnDef::new("id", DataType::Integer).primary_key(),
+                        ColumnDef::new("pid", DataType::Integer),
+                    ],
+                )
+                .with_foreign_key(ForeignKey {
+                    columns: vec!["pid".to_string()],
+                    parent_database: None,
+                    parent_table: "p".to_string(),
+                    parent_columns: vec!["id".to_string()],
+                    on_delete: FkAction::NoAction,
+                    on_update: FkAction::NoAction,
+                    deferred: false,
+                }),
+            ],
+            ..Default::default()
+        };
+        let mut generator = SqlGenBackend::new_with_options(
+            1,
+            SqlGenOptions {
+                profile: WeightProfile::ForeignKeys,
+                foreign_keys: true,
+                ..SqlGenOptions::default()
+            },
+        );
+        generator
+            .policy
+            .foreign_key_config
+            .key_table_trigger_probability = 1.0;
+        let weights = &mut generator.policy.stmt_weights;
+        *weights = sql_gen::StmtWeights::select_only();
+        weights.select = 0;
+        weights.create_trigger = 1;
+        // Each kind of trigger, and statements that the foreign key fails
+        // without the trigger.
+        let kinds = [
+            (
+                "BEFORE DELETE ON p",
+                "DELETE FROM c WHERE pid = OLD.id",
+                &[
+                    "INSERT INTO p VALUES (1, 0)",
+                    "INSERT INTO c VALUES (1, 1)",
+                    "DELETE FROM p",
+                ][..],
+            ),
+            (
+                "AFTER INSERT ON c",
+                "INTO p (id) VALUES (NEW.pid)",
+                &["INSERT INTO c VALUES (1, 5)"][..],
+            ),
+            (
+                "ON c FOR EACH ROW WHEN NEW.pid IS NOT NULL",
+                "UPDATE p SET ",
+                &[][..],
+            ),
+            ("BEFORE UPDATE", "SELECT RAISE(", &[][..]),
+        ];
+        let mut seen = [false; 4];
+        for _ in 0..100 {
+            let sql = generator.generate(&schema).unwrap().sql;
+            let kind = kinds
+                .iter()
+                .position(|(head, body, _)| sql.contains(head) && sql.contains(body))
+                .unwrap_or_else(|| panic!("not a trigger on a key table: {sql}"));
+            seen[kind] = true;
+            let pair = EnginePair::build_strict(state).unwrap();
+            for statement in std::iter::once(sql.as_str()).chain(kinds[kind].2.iter().copied()) {
+                let (_, sqlite) = pair.run_both(statement);
+                assert!(!sqlite.is_error(), "{sql}: {statement}: {sqlite:?}");
+            }
+        }
+        assert_eq!(seen, [true; 4]);
+    }
+
     #[test]
     fn aggregates_that_depend_on_input_order_are_disabled() {
         let sql_gen = SqlGenBackend::new(1);
@@ -752,6 +1075,7 @@ mod tests {
             WeightProfile::CorrelatedSubqueries,
             WeightProfile::OrderedAggregates,
             WeightProfile::Joins,
+            WeightProfile::ForeignKeys,
         ] {
             let w = profile.stmt_weights();
             assert!(w.select > 0, "{profile:?} never selects");
@@ -767,6 +1091,7 @@ mod tests {
             WeightProfile::Triggers,
             WeightProfile::Writes,
             WeightProfile::CorrelatedSubqueries,
+            WeightProfile::ForeignKeys,
         ] {
             let w = profile.stmt_weights();
             assert!(w.update > 0, "{profile:?} never updates");

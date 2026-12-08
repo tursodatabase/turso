@@ -6,11 +6,12 @@
 use std::io::{IsTerminal, stdin};
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use differential_fuzzer::{Fuzzer, GeneratorKind, SimConfig, TreeMode, WeightProfile};
 use rand::RngCore;
 use serde::Serialize;
+use sql_gen::{AvoidedGaps, Dialect, KnownGap};
 
 /// SQLancer-style differential testing fuzzer for Turso.
 #[derive(Parser, Debug)]
@@ -90,6 +91,36 @@ struct Args {
     /// end of the run.
     #[arg(long)]
     no_integrity_check: bool,
+
+    /// Foreign key mode: run with `PRAGMA foreign_keys=ON`, generate foreign
+    /// keys, upserts and values that hit parent keys, and compare the
+    /// foreign keys and `PRAGMA foreign_key_check` of both engines after
+    /// every statement. `--profile foreign-keys` turns it on by itself.
+    #[arg(long)]
+    foreign_keys: bool,
+
+    /// After a run that completes, fail when no statement wrote to a table
+    /// of a foreign key shape that applies to the dialect. Needs foreign key
+    /// mode.
+    #[arg(long)]
+    require_fk_shapes: bool,
+
+    /// Avoid no known gap: generate what each known bug needs and compare
+    /// without the normalizations that accept its differences, to see which
+    /// known bugs still reproduce. By default every known gap is avoided.
+    #[arg(long)]
+    no_avoid_known_gaps: bool,
+
+    /// Stop avoiding one known gap, by its name in `--list-known-gaps`.
+    /// Repeat the flag for more gaps.
+    #[arg(long, value_name = "GAP")]
+    no_avoid_known_gap: Vec<KnownGap>,
+
+    /// Print the known gaps that can show in the run, one name per line,
+    /// and exit: those of the dialect, and those that need MVCC only with
+    /// `--mvcc`, because without it they change nothing.
+    #[arg(long)]
+    list_known_gaps: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -129,6 +160,8 @@ struct ConfigRecord {
     recursive_cte_focus: bool,
     profile: String,
     ivm: bool,
+    foreign_keys: bool,
+    avoided_gaps: Vec<KnownGap>,
 }
 
 /// Summary written to the JSON report file.
@@ -150,6 +183,8 @@ impl ConfigRecord {
             recursive_cte_focus: args.recursive_cte_focus,
             profile: format!("{:?}", args.profile),
             ivm: args.ivm,
+            foreign_keys: foreign_keys_enabled(args),
+            avoided_gaps: avoided_gaps(args).iter().collect(),
         }
     }
 }
@@ -182,6 +217,16 @@ fn fuzzer_main() -> Result<()> {
     subscriber.init();
 
     let mut args = Args::parse();
+    if args.list_known_gaps {
+        let dialect = Dialect::Sqlite;
+        for gap in AvoidedGaps::all()
+            .iter()
+            .filter(|gap| gap.applies_to(dialect) && (args.mvcc || !gap.needs_mvcc()))
+        {
+            println!("{gap:?}");
+        }
+        return Ok(());
+    }
 
     match args.command {
         Some(Commands::Loop {
@@ -278,6 +323,14 @@ fn fuzzer_main() -> Result<()> {
 /// Run a single fuzzer iteration, returning stats on success.
 /// Does NOT call `process::exit` — the caller decides what to do with failures.
 fn run_single_inner(args: &Args) -> Result<differential_fuzzer::SimStats> {
+    if args.require_fk_shapes {
+        if !foreign_keys_enabled(args) {
+            bail!("--require-fk-shapes requires --foreign-keys or --profile foreign-keys");
+        }
+        if matches!(args.generator, GeneratorKind::SqlGenProp) {
+            bail!("--require-fk-shapes requires --generator sql-gen, which builds the shapes");
+        }
+    }
     if args.recursive_cte_focus && !matches!(args.generator, GeneratorKind::SqlGenProp) {
         anyhow::bail!("--recursive-cte-focus requires --generator sql-gen-prop");
     }
@@ -302,6 +355,9 @@ fn run_single_inner(args: &Args) -> Result<differential_fuzzer::SimStats> {
         ivm: args.ivm,
         reexecution_check: !args.no_reexecution_check,
         integrity_check: !args.no_integrity_check,
+        foreign_keys: foreign_keys_enabled(args),
+        require_fk_shapes: args.require_fk_shapes,
+        avoided_gaps: avoided_gaps(args),
     };
 
     tracing::info!("Starting differential_fuzzer with config: {:?}", config);
@@ -336,4 +392,23 @@ fn run_single(args: &Args) -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// Whether the run is in foreign key mode: asked for with `--foreign-keys`,
+/// or required by the profile. This is the one place that decides it.
+fn foreign_keys_enabled(args: &Args) -> bool {
+    args.foreign_keys || args.profile.requires_foreign_keys()
+}
+
+/// The known gaps that the run avoids: all of them, but none with
+/// `--no-avoid-known-gaps` and not those named with `--no-avoid-known-gap`.
+fn avoided_gaps(args: &Args) -> AvoidedGaps {
+    if args.no_avoid_known_gaps {
+        return AvoidedGaps::none();
+    }
+    let mut avoided = AvoidedGaps::all();
+    for gap in &args.no_avoid_known_gap {
+        avoided.remove(*gap);
+    }
+    avoided
 }

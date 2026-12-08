@@ -27,7 +27,11 @@ use turso_parser::parser::Parser;
 use turso_sqlite::SqliteDialect;
 
 use crate::memory::MemorySimIO;
-use crate::oracle::{DifferentialOracle, QueryResult, QueryValue, chosen_value_columns};
+use crate::oracle::{
+    DifferentialOracle, HiddenRowids, QueryResult, QueryValue, chosen_value_columns,
+    foreign_key_violations_differ,
+};
+use crate::schema::{Keys, SchemaIntrospector, foreign_key_mismatch};
 use query_result_oracle::diff_result_sets_with_chosen_values;
 use turso_core::SessionRole;
 
@@ -57,6 +61,20 @@ fn error_prefix(msg: &str) -> String {
     msg.chars().take(40).collect()
 }
 
+/// What a replay does when a statement of the replayed script fails.
+#[derive(Clone, Copy)]
+enum ReplayErrors {
+    /// Go on: the script is a reduction candidate, so a statement may refer
+    /// to something that a dropped line used to define.
+    Ignore,
+    /// Fail: the script ran without errors when it was produced.
+    Reject,
+    /// Fail only when one engine fails and the other does not: the script is
+    /// a run's history, where a statement that failed on both engines is
+    /// part of what happened.
+    RejectDisagreement,
+}
+
 /// A fresh pair of engines with the failure state loaded.
 pub struct EnginePair {
     turso: Arc<turso_core::Connection>,
@@ -71,21 +89,27 @@ impl EnginePair {
     /// or drop statements, so a later statement referencing something a
     /// dropped line used to define is expected to fail.
     pub fn build(state_sql: &str) -> Result<Self> {
-        Self::build_with(state_sql, false)
+        Self::build_with(state_sql, ReplayErrors::Ignore)
     }
 
     /// Like `build`, but a statement that errors during replay fails the
     /// build instead of being silently ignored. Use this for a script known
-    /// to have run successfully when it was produced (a state dump or the
-    /// run's executed-statement history): an error there means replay itself
-    /// is broken relative to the original run (for example, a database
-    /// option the original run had enabled that replay does not), not an
-    /// expected casualty of shrinking.
+    /// to have run successfully when it was produced (a state dump): an
+    /// error there means replay itself is broken relative to the original
+    /// run (for example, a database option the original run had enabled
+    /// that replay does not), not an expected casualty of shrinking.
     pub fn build_strict(state_sql: &str) -> Result<Self> {
-        Self::build_with(state_sql, true)
+        Self::build_with(state_sql, ReplayErrors::Reject)
     }
 
-    fn build_with(state_sql: &str, surface_errors: bool) -> Result<Self> {
+    /// Like `build_strict`, for a run's executed-statement history: a
+    /// statement that failed on both engines in the run fails on both again,
+    /// and only a statement that fails on one engine fails the build.
+    pub fn build_from_history(history_sql: &str) -> Result<Self> {
+        Self::build_with(history_sql, ReplayErrors::RejectDisagreement)
+    }
+
+    fn build_with(state_sql: &str, replay_errors: ReplayErrors) -> Result<Self> {
         static NEXT_DATABASE_ID: AtomicU64 = AtomicU64::new(0);
         let database_id = NEXT_DATABASE_ID.fetch_add(1, Ordering::Relaxed);
         let io = Arc::new(MemorySimIO::new(0));
@@ -112,15 +136,26 @@ impl EnginePair {
             }
             let turso_result = DifferentialOracle::execute_turso(&turso, stmt);
             let sqlite_result = DifferentialOracle::execute_sqlite(&sqlite, stmt);
-            if surface_errors {
+            let reject = match replay_errors {
+                ReplayErrors::Ignore => false,
+                ReplayErrors::Reject => turso_result.is_error() || sqlite_result.is_error(),
+                ReplayErrors::RejectDisagreement => {
+                    turso_result.is_error() != sqlite_result.is_error()
+                }
+            };
+            if reject {
+                let expected = match replay_errors {
+                    ReplayErrors::RejectDisagreement => "the other engine succeeded",
+                    ReplayErrors::Ignore | ReplayErrors::Reject => "the original run succeeded",
+                };
                 if let QueryResult::Error(err) = &turso_result {
                     anyhow::bail!(
-                        "replay statement {stmt:?} failed on turso though the original run succeeded: {err}"
+                        "replay statement {stmt:?} failed on turso though {expected}: {err}"
                     );
                 }
                 if let QueryResult::Error(err) = &sqlite_result {
                     anyhow::bail!(
-                        "replay statement {stmt:?} failed on sqlite though the original run succeeded: {err}"
+                        "replay statement {stmt:?} failed on sqlite though {expected}: {err}"
                     );
                 }
             }
@@ -146,8 +181,13 @@ impl EnginePair {
         let t = DifferentialOracle::execute_turso(&self.turso, sql);
         let s = DifferentialOracle::execute_sqlite(&self.sqlite, sql);
         match (&t, &s) {
-            // Both rejected the candidate; not a divergence.
-            (QueryResult::Error(_), QueryResult::Error(_)) => None,
+            // Both rejected the candidate. That is a divergence only when the
+            // failed statement left the engines in different states, for
+            // example when one engine kept a schema change of the failed
+            // statement.
+            (QueryResult::Error(_), QueryResult::Error(_)) => {
+                self.states_differ().then_some(Divergence::ResultMismatch)
+            }
             (QueryResult::Error(te), _) => Some(Divergence::TursoErr(error_prefix(te))),
             (_, QueryResult::Error(se)) => Some(Divergence::SqliteErr(error_prefix(se))),
             _ => {
@@ -174,8 +214,13 @@ impl EnginePair {
         }
     }
 
-    /// Compare the full contents of every table on both engines.
+    /// Compare the full contents of every table on both engines. With
+    /// foreign keys on, also compare the foreign keys of every table and the
+    /// violations that `PRAGMA foreign_key_check` reports.
     pub fn states_differ(&self) -> bool {
+        if self.turso.foreign_keys_enabled() && self.foreign_key_state_differs() {
+            return true;
+        }
         for db in ["main", "temp", "aux"] {
             let master = if db == "main" {
                 "sqlite_master".to_string()
@@ -204,6 +249,25 @@ impl EnginePair {
             }
         }
         false
+    }
+
+    /// Whether the foreign keys of the tables or the reported foreign key
+    /// violations differ between the engines. A schema that one engine
+    /// cannot read counts as different.
+    fn foreign_key_state_differs(&self) -> bool {
+        // The engines replay without MVCC, so they choose the same rowids.
+        if foreign_key_violations_differ(&self.turso, &self.sqlite, HiddenRowids::Compare).is_some()
+        {
+            return true;
+        }
+        match (
+            SchemaIntrospector::from_turso_with_attached(&self.turso, Keys::Read),
+            SchemaIntrospector::from_sqlite_with_attached(&self.sqlite, Keys::Read),
+        ) {
+            (Ok(turso), Ok(sqlite)) => foreign_key_mismatch(&turso, &sqlite).is_some(),
+            (Err(_), Err(_)) => false,
+            (Ok(_), Err(_)) | (Err(_), Ok(_)) => true,
+        }
     }
 }
 
@@ -1015,7 +1079,11 @@ fn shrink_with(initial: &str, mut judge: impl FnMut(&str) -> Result<bool>) -> Re
 
 /// Classic ddmin-style list reduction: repeatedly try dropping chunks of
 /// lines from the state script, keeping a deletion when `judge` still accepts
-/// the remaining script. Halves the chunk size down to single lines.
+/// the remaining script. Halves the chunk size down to single lines. Lines
+/// that turn foreign keys on or off stay: they set the mode in which the
+/// rest of the script and the failing statement run, and a script without
+/// them replays in another mode than the run had, whether or not the
+/// divergence still shows there.
 fn reduce_state_lines(
     state_sql: &str,
     mut judge: impl FnMut(&str) -> Result<bool>,
@@ -1031,14 +1099,25 @@ fn reduce_state_lines(
         let mut deleted_any = false;
         while i < lines.len() && attempts < MAX_CANDIDATES {
             let end = (i + chunk).min(lines.len());
+            let kept: Vec<&str> = lines[i..end]
+                .iter()
+                .copied()
+                .filter(|line| sets_foreign_key_mode(line))
+                .collect();
+            if kept.len() == end - i {
+                i = end;
+                continue;
+            }
             let mut candidate: Vec<&str> = Vec::with_capacity(lines.len());
             candidate.extend_from_slice(&lines[..i]);
+            candidate.extend_from_slice(&kept);
             candidate.extend_from_slice(&lines[end..]);
             attempts += 1;
             if judge(&candidate.join("\n"))? {
                 lines = candidate;
                 deleted_any = true;
-                // Do not advance: the next chunk slid into position i.
+                // The next chunk slid into position i, after the kept lines.
+                i += kept.len();
             } else {
                 i = end;
             }
@@ -1049,6 +1128,14 @@ fn reduce_state_lines(
         chunk = (chunk / 2).max(1);
     }
     Ok(lines.join("\n"))
+}
+
+/// Whether `line` is a `PRAGMA foreign_keys=...` statement.
+fn sets_foreign_key_mode(line: &str) -> bool {
+    line.split_whitespace()
+        .collect::<String>()
+        .to_ascii_lowercase()
+        .starts_with("pragmaforeign_keys=")
 }
 
 /// The minimized reproduction for an oracle failure.
@@ -1080,7 +1167,7 @@ pub fn shrink_statement(
         pair.classify(failing_sql)
     };
     if baseline.is_none() {
-        let pair = EnginePair::build_strict(history_sql)?;
+        let pair = EnginePair::build_from_history(history_sql)?;
         baseline = pair.classify(failing_sql);
         if baseline.is_some() {
             tracing::info!(
@@ -1139,6 +1226,26 @@ mod tests {
         let (turso, sqlite) = first.run_both("INSERT INTO t VALUES (1)");
         assert!(!turso.is_error() && !sqlite.is_error());
         assert!(!second.states_differ());
+    }
+
+    #[test]
+    fn state_reduction_keeps_the_foreign_key_mode() {
+        let state = "ATTACH ':memory:' AS aux;
+            PRAGMA foreign_keys=ON;
+            CREATE TABLE t (x);
+            PRAGMA foreign_keys = OFF;
+            INSERT INTO t VALUES (1);
+            PRAGMA foreign_keys=ON;";
+        // Every deletion is accepted, so only the lines that must stay do.
+        let reduced = reduce_state_lines(state, |_| Ok(true)).unwrap();
+        assert_eq!(
+            reduced.lines().map(str::trim).collect::<Vec<_>>(),
+            [
+                "PRAGMA foreign_keys=ON;",
+                "PRAGMA foreign_keys = OFF;",
+                "PRAGMA foreign_keys=ON;"
+            ]
+        );
     }
 
     #[test]
