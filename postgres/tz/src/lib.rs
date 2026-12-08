@@ -6,6 +6,19 @@
 //! the length of its TZif data and the data), the link count, and each link
 //! (its name and the name of its target).
 
+mod civil;
+mod data;
+mod posix;
+mod reader;
+mod tzif;
+mod zone;
+
+pub use data::{zone, NamedZone};
+pub use zone::{Offset, Resolved, Zone};
+
 pub const MAGIC: &[u8; 4] = b"TZDB";
 
-pub static ZONES: &[u8] = include_bytes!("../zones.bin");
+static ZONES: &[u8] = include_bytes!("../zones.bin");
+
+#[cfg(test)]
+mod tests;

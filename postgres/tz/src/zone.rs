@@ -1,0 +1,192 @@
+use crate::civil::{year_from_days, SECONDS_PER_DAY};
+use crate::posix::PosixRule;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ZoneType {
+    pub(crate) utc_offset: i32,
+    pub(crate) is_dst: bool,
+    pub(crate) abbreviation: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Transition {
+    pub(crate) at: i64,
+    pub(crate) type_index: usize,
+}
+
+/// The offset from UTC that a zone has during one period.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Offset<'a> {
+    pub utc_offset: i32,
+    pub is_dst: bool,
+    pub abbreviation: &'a str,
+}
+
+/// The UTC instant that a local time stands for, and the offset that applies to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resolved<'a> {
+    pub utc: i64,
+    pub offset: Offset<'a>,
+}
+
+/// The rules of a time zone.
+#[derive(Debug, Clone)]
+pub struct Zone {
+    transitions: Vec<Transition>,
+    types: Vec<ZoneType>,
+    default_type: usize,
+    rule: Option<PosixRule>,
+}
+
+struct Segment<'a> {
+    current: &'a ZoneType,
+    next: Option<(i64, &'a ZoneType)>,
+}
+
+impl ZoneType {
+    fn offset(&self) -> Offset<'_> {
+        Offset {
+            utc_offset: self.utc_offset,
+            is_dst: self.is_dst,
+            abbreviation: &self.abbreviation,
+        }
+    }
+}
+
+impl Zone {
+    pub(crate) fn new(
+        transitions: Vec<Transition>,
+        types: Vec<ZoneType>,
+        default_type: usize,
+        rule: Option<PosixRule>,
+    ) -> Zone {
+        assert!(default_type < types.len());
+        assert!(transitions.iter().all(|t| t.type_index < types.len()));
+        Zone {
+            transitions,
+            types,
+            default_type,
+            rule,
+        }
+    }
+
+    /// The zone of a POSIX TZ string, such as `EST5EDT,M3.2.0,M11.1.0`.
+    pub fn from_posix(spec: &str) -> Option<Zone> {
+        let rule = PosixRule::parse(spec)?;
+        let mut types = vec![rule.standard.clone()];
+        if let Some(daylight) = &rule.daylight {
+            types.push(daylight.zone_type.clone());
+        }
+        Some(Zone::new(Vec::new(), types, 0, Some(rule)))
+    }
+
+    /// The offset in effect at the UTC instant `utc`, in seconds since 1970-01-01.
+    pub fn offset_at(&self, utc: i64) -> Offset<'_> {
+        self.segment(utc).current.offset()
+    }
+
+    /// The UTC instant of a local time, given as seconds since 1970-01-01 as if it were UTC.
+    pub fn resolve_local(&self, local: i64) -> Resolved<'_> {
+        let utc_fallback = Resolved {
+            utc: local,
+            offset: Offset {
+                utc_offset: 0,
+                is_dst: false,
+                abbreviation: "UTC",
+            },
+        };
+        let Some(previous_day) = local.checked_sub(SECONDS_PER_DAY) else {
+            return utc_fallback;
+        };
+        let segment = self.segment(previous_day);
+        let before = segment.current;
+        let Some((boundary, after)) = segment.next else {
+            return Self::resolve_with(local, before).unwrap_or(utc_fallback);
+        };
+        let (Some(before_time), Some(after_time)) = (
+            Self::resolve_with(local, before),
+            Self::resolve_with(local, after),
+        ) else {
+            return utc_fallback;
+        };
+        if before_time.utc < boundary && after_time.utc < boundary {
+            before_time
+        } else if before_time.utc > boundary && after_time.utc >= boundary {
+            after_time
+        } else if before_time.utc > after_time.utc {
+            before_time
+        } else {
+            after_time
+        }
+    }
+
+    fn resolve_with(local: i64, zone_type: &ZoneType) -> Option<Resolved<'_>> {
+        let utc = local.checked_sub(i64::from(zone_type.utc_offset))?;
+        Some(Resolved {
+            utc,
+            offset: zone_type.offset(),
+        })
+    }
+
+    fn segment(&self, utc: i64) -> Segment<'_> {
+        let (Some(first), Some(last)) = (self.transitions.first(), self.transitions.last()) else {
+            return self.segment_from_rule(utc, &self.types[self.default_type], i64::MIN);
+        };
+        if utc < first.at {
+            return Segment {
+                current: &self.types[self.default_type],
+                next: Some((first.at, &self.types[first.type_index])),
+            };
+        }
+        if utc >= last.at {
+            return self.segment_from_rule(utc, &self.types[last.type_index], last.at);
+        }
+        let after = self.transitions.partition_point(|t| t.at <= utc);
+        Segment {
+            current: &self.types[self.transitions[after - 1].type_index],
+            next: Some((
+                self.transitions[after].at,
+                &self.types[self.transitions[after].type_index],
+            )),
+        }
+    }
+
+    fn segment_from_rule<'a>(&'a self, utc: i64, base: &'a ZoneType, after: i64) -> Segment<'a> {
+        let Some((rule, daylight)) = self
+            .rule
+            .as_ref()
+            .and_then(|rule| Some((rule, rule.daylight.as_ref()?)))
+        else {
+            return Segment {
+                current: base,
+                next: None,
+            };
+        };
+        let year = year_from_days(utc.div_euclid(SECONDS_PER_DAY));
+        let mut segment = Segment {
+            current: base,
+            next: None,
+        };
+        for candidate_year in year - 1..=year + 1 {
+            let Some(changes) = rule.changes_in_year(candidate_year) else {
+                continue;
+            };
+            for (at, starts_daylight) in changes {
+                if at <= after {
+                    continue;
+                }
+                let zone_type = if starts_daylight {
+                    &daylight.zone_type
+                } else {
+                    &rule.standard
+                };
+                if at <= utc {
+                    segment.current = zone_type;
+                } else if segment.next.is_none() {
+                    segment.next = Some((at, zone_type));
+                }
+            }
+        }
+        segment
+    }
+}
