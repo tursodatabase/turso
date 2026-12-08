@@ -451,6 +451,7 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         | LimboError::ArrayTooManyDimensions { .. }
         | LimboError::ArraySizeTooLarge => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
         LimboError::ArrayShape(_) => SQLSTATE_ARRAY_SUBSCRIPT_ERROR,
+        LimboError::ArrayOperand(_) => SQLSTATE_DATA_EXCEPTION,
         LimboError::MalformedArrayLiteral(_) => SQLSTATE_INVALID_TEXT_REPRESENTATION,
         LimboError::InvalidDate(_)
         | LimboError::InvalidTime(_)

@@ -33,14 +33,9 @@ expect error {
     malformed array literal: "3"
 }
 
-# The engine drops a NULL element that it appends.
-@compat-gap "operator:_text || text"
 test array-concatenation-with-a-null-element {
     SELECT ARRAY['a','b']::text[] || NULL::text;
 }
 expect {
     {a,b,NULL}
-}
-expect @tursopg {
-    {a,b}
 }

@@ -187,4 +187,30 @@ test a-bad-bound-is-refused-before-the-braces-are-read {
 }
 @sqlstate 2202E
 expect error {}
+
+test a-six-dimensional-array-concatenated-to-another {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a || a FROM t;
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}},{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
+}
+
+test array_cat-of-two-six-dimensional-arrays {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT array_cat(a, a) FROM t;
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}},{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
+}
+
+test an-element-appended-to-a-six-dimensional-array-is-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT array_append(a, 3) FROM t;
+}
+@sqlstate 22000
+expect error {}
 expect error {}

@@ -19,6 +19,72 @@ expect {
     0
 }
 
+test array-append-to-an-array-of-two-dimensions-is-refused {
+    SELECT array_append(ARRAY[ARRAY[1,2]], 3);
+}
+@sqlstate 22000
+expect error {}
+
+test array-prepend-to-an-array-of-two-dimensions-is-refused {
+    SELECT array_prepend(3, ARRAY[ARRAY[1,2]]);
+}
+@sqlstate 22000
+expect error {}
+
+test concatenation-of-a-row-to-an-array-of-two-dimensions {
+    SELECT ARRAY[ARRAY[1,2]] || ARRAY[3,4];
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test concatenation-of-an-array-of-two-dimensions-to-a-row {
+    SELECT ARRAY[3,4] || ARRAY[ARRAY[1,2]];
+}
+expect {
+    {{repeat:1:{}}{3,4},{1,2}}
+}
+
+test concatenation-of-arrays-of-two-dimensions {
+    SELECT ARRAY[ARRAY[1,2]] || ARRAY[ARRAY[3,4]];
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test concatenation-of-arrays-of-different-rows-is-refused {
+    SELECT ARRAY[ARRAY[1,2]] || ARRAY[ARRAY[3,4,5]];
+}
+@sqlstate 2202E
+expect error {}
+
+test concatenation-of-a-row-of-another-length-is-refused {
+    SELECT ARRAY[ARRAY[1,2]] || ARRAY[3,4,5];
+}
+@sqlstate 2202E
+expect error {}
+
+test concatenation-of-null-and-an-array {
+    SELECT NULL::int[] || ARRAY[1], ARRAY[1] || NULL::int[], array_cat(NULL::int[], ARRAY[1]);
+}
+expect {
+    {1}|{1}|{1}
+}
+
+test appending-null-to-an-array-keeps-it {
+    SELECT ARRAY[1] || NULL::int, NULL::int || ARRAY[1], array_append(ARRAY[1], NULL::int);
+}
+expect {
+    {1,NULL}|{NULL,1}|{1,NULL}
+}
+
+test appending-an-element-to-a-null-array-makes-one {
+    SELECT NULL::int[] || 1, 0 || NULL::int[], array_append(NULL::int[], 1);
+}
+expect {
+    {1}|{0}|{1}
+}
+
 test a-second-subscript-of-an-array-of-one-dimension-is-null {
     SELECT (ARRAY['\x0209'::bytea])[1][1] IS NULL, (ARRAY[1,2])[1][1] IS NULL;
 }

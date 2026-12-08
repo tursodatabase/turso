@@ -3442,40 +3442,23 @@ pub fn op_array_concat(
     _connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(ArrayConcat { lhs, rhs, dest }, insn);
+    load_insn!(
+        ArrayConcat {
+            lhs,
+            rhs,
+            dest,
+            mode
+        },
+        insn
+    );
 
-    // Check NULL before cloning to avoid unnecessary allocation
     let lhs_ref = state.registers[*lhs].get_value();
     let rhs_ref = state.registers[*rhs].get_value();
-
-    // PG-compatible NULL handling for arrays:
-    // array || NULL = array, NULL || array = array, NULL || NULL = NULL
-    if matches!(lhs_ref, Value::Null) && matches!(rhs_ref, Value::Null) {
-        state.registers.set_null(*dest);
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-    if matches!(lhs_ref, Value::Null) {
-        state.registers.set_value(*dest, rhs_ref.clone());
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-    if matches!(rhs_ref, Value::Null) {
-        state.registers.set_value(*dest, lhs_ref.clone());
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-
-    let result = match (lhs_ref, rhs_ref) {
-        (Value::Blob(_), Value::Blob(_)) => exec_array_cat(lhs_ref, rhs_ref)?,
-        (Value::Blob(_), _) => exec_array_append(lhs_ref, rhs_ref)?,
-        (_, Value::Blob(_)) => exec_array_prepend(rhs_ref, lhs_ref)?,
-        _ => {
-            // Neither is an array blob — fall back to string concat
-            Value::build_text(format!("{lhs_ref}{rhs_ref}"))
-        }
+    let result = match mode {
+        crate::vdbe::insn::ArrayConcatMode::Cat => exec_array_cat(lhs_ref, rhs_ref)?,
+        crate::vdbe::insn::ArrayConcatMode::Append => exec_array_append(lhs_ref, rhs_ref)?,
+        crate::vdbe::insn::ArrayConcatMode::Prepend => exec_array_prepend(rhs_ref, lhs_ref)?,
     };
-
     state.registers.set_value(*dest, result);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)

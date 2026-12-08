@@ -1099,6 +1099,8 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
         } => (without_domain(*element, schema), dimensions),
         scalar => (scalar, 0),
     };
+    // FIXME(pg-catalog): PostgreSQL types have no dimensions, so every array is one type, such as int4[]. An expression tree that carries PostgreSQL types replaces this clamp.
+    let dimensions = dimensions.min(1);
     let registered = |name: &str| {
         OperandType::Registered(ast::Type {
             name: name.to_string(),

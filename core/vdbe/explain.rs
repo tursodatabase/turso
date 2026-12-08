@@ -972,13 +972,18 @@ pub fn insn_to_row(
                 0,
                 format!("r[{dest}]=byte length of blob(cur={cursor} col={column})"),
             ),
-            Insn::ArrayConcat { lhs, rhs, dest } => (
+            Insn::ArrayConcat {
+                lhs,
+                rhs,
+                dest,
+                mode,
+            } => (
                 "ArrayConcat",
                 *lhs as i64,
                 *rhs as i64,
                 *dest as i64,
                 Value::build_text(""),
-                0,
+                *mode as i64,
                 String::new(),
             ),
             Insn::ArraySetElement {

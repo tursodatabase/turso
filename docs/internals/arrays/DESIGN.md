@@ -149,6 +149,11 @@ bytes of its elements.
   subscripts the element `a[i]`, which PostgreSQL refuses unless the element is
   an array. tursopg gives NULL for it. `unnest` and `array_to_string` list the
   leaves.
+- `array_cat` and `||` take arrays of N and N-1 dimensions, and refuse arrays
+  whose shapes do not fit with 2202E. An operand that is NULL gives the other
+  one, and a NULL element is appended. `||` chooses append, prepend or cat from
+  the types of its operands, and not from the values. `array_append` and
+  `array_prepend` of an array of more than one dimension fail with 22000.
 
 ## Comparison, ordering and hashing
 

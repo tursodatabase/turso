@@ -115,10 +115,21 @@ fn array_dimension(val: &Value, dim: i64) -> Option<(i64, i64)> {
     array_dimension(first, dim - 1)
 }
 
+/// Fails unless `array` is empty or has one dimension, as array_append and array_prepend need.
+fn check_one_dimension(array: &ArrayValue) -> Result<()> {
+    if array.dimensions > 1 {
+        return Err(LimboError::ArrayOperand(
+            "argument must be empty or one-dimensional array".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn exec_array_append(arr: &Value, elem: &Value) -> Result<Value> {
     let Some(mut array) = array_from_any(arr) else {
         return Ok(Value::Null);
     };
+    check_one_dimension(&array)?;
     array.elements.push(elem.clone());
     array.encode()
 }
@@ -127,6 +138,7 @@ pub(crate) fn exec_array_prepend(arr: &Value, elem: &Value) -> Result<Value> {
     let Some(array) = array_from_any(arr) else {
         return Ok(Value::Null);
     };
+    check_one_dimension(&array)?;
     if array.lower_bound == i32::MIN && !array.elements.is_empty() {
         return Err(LimboError::IntegerOverflow);
     }
@@ -137,8 +149,13 @@ pub(crate) fn exec_array_prepend(arr: &Value, elem: &Value) -> Result<Value> {
 }
 
 pub(crate) fn exec_array_cat(a: &Value, b: &Value) -> Result<Value> {
-    if matches!(a, Value::Null) || matches!(b, Value::Null) {
-        return Ok(Value::Null);
+    match (a, b) {
+        (Value::Null, Value::Null) => return Ok(Value::Null),
+        (Value::Null, other) | (other, Value::Null) => {
+            return Ok(array_from_any(other)
+                .map_or(Value::Null, |array| array.encode().unwrap_or(Value::Null)));
+        }
+        _ => {}
     }
     let Some(mut array_a) = array_from_any(a) else {
         return Ok(Value::Null);
@@ -147,10 +164,38 @@ pub(crate) fn exec_array_cat(a: &Value, b: &Value) -> Result<Value> {
         return Ok(Value::Null);
     };
     if array_a.elements.is_empty() {
-        array_a.dimensions = array_b.dimensions;
-        array_a.lower_bound = array_b.lower_bound;
+        return array_b.encode();
     }
-    array_a.elements.extend(array_b.elements);
+    if array_b.elements.is_empty() {
+        return array_a.encode();
+    }
+    let incompatible =
+        || LimboError::ArrayShape("cannot concatenate incompatible arrays".to_string());
+    let (shape_a, shape_b) = (array_a.shape()?, array_b.shape()?);
+    if array_a.dimensions == array_b.dimensions {
+        if shape_a[1..] != shape_b[1..] {
+            return Err(incompatible());
+        }
+        array_a.elements.extend(array_b.elements);
+    } else if array_a.dimensions == array_b.dimensions + 1 {
+        if shape_a[1..] != shape_b[..] {
+            return Err(incompatible());
+        }
+        array_a.elements.push(array_b.encode()?);
+    } else if array_a.dimensions + 1 == array_b.dimensions {
+        if shape_a[..] != shape_b[1..] {
+            return Err(incompatible());
+        }
+        let mut elements = vec![array_a.encode()?];
+        elements.extend(array_b.elements);
+        array_a = ArrayValue {
+            dimensions: array_b.dimensions,
+            lower_bound: array_b.lower_bound,
+            elements,
+        };
+    } else {
+        return Err(incompatible());
+    }
     array_a.encode()
 }
 

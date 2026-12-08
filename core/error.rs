@@ -253,6 +253,9 @@ pub enum LimboError {
     /// Arrays whose shapes do not fit: SQLSTATE 2202E in PostgreSQL.
     #[error("{0}")]
     ArrayShape(String),
+    /// A function that takes only an array of one dimension, given another: SQLSTATE 22000.
+    #[error("{0}")]
+    ArrayOperand(String),
     /// An array would have more dimensions than arrays can have: SQLSTATE 54000 in PostgreSQL.
     #[error("number of array dimensions ({dimensions}) exceeds the maximum allowed ({maximum})")]
     ArrayTooManyDimensions { dimensions: u32, maximum: u32 },
