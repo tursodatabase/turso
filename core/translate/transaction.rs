@@ -3,12 +3,14 @@ use crate::schema::Schema;
 use crate::translate::emitter::{emit_cdc_explicit_commit_insns, Resolver, TransactionMode};
 use crate::translate::{ProgramBuilder, ProgramBuilderOpts};
 use crate::vdbe::insn::Insn;
-use crate::Result;
+use crate::{Connection, Result};
+use std::sync::Arc;
 
 pub fn translate_tx_begin(
     tx_type: Option<TransactionType>,
     _tx_name: Option<Name>,
     access_mode: Option<AccessMode>,
+    connection: &Arc<Connection>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
 ) -> Result<()> {
@@ -36,22 +38,31 @@ pub fn translate_tx_begin(
             // on BEGIN IMMEDIATE / EXCLUSIVE. We match that exactly. As in SQLite, the temp
             // Transaction is a no-op in op_transaction while the temp database has not been
             // created yet, so BEGIN IMMEDIATE alone never materializes it.
+            // Also as in SQLite, a read-only database gets a read transaction, so that
+            // BEGIN succeeds and only a write in the transaction fails.
+            let tx_mode = |db_id: usize| {
+                if connection.is_readonly(db_id) {
+                    TransactionMode::Read
+                } else {
+                    TransactionMode::Write
+                }
+            };
             program.emit_insn(Insn::Transaction {
                 db: crate::MAIN_DB_ID,
-                tx_mode: TransactionMode::Write,
+                tx_mode: tx_mode(crate::MAIN_DB_ID),
                 schema_cookie: schema.schema_version,
             });
             let temp_schema_cookie = temp_schema_cookie(resolver);
             program.emit_insn(Insn::Transaction {
                 db: crate::TEMP_DB_ID,
-                tx_mode: TransactionMode::Write,
+                tx_mode: tx_mode(crate::TEMP_DB_ID),
                 schema_cookie: temp_schema_cookie,
             });
             for db_id in resolver.attached_database_ids_in_search_order()? {
                 let cookie = resolver.with_schema(db_id, |s| s.schema_version);
                 program.emit_insn(Insn::Transaction {
                     db: db_id,
-                    tx_mode: TransactionMode::Write,
+                    tx_mode: tx_mode(db_id),
                     schema_cookie: cookie,
                 });
             }

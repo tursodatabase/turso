@@ -676,7 +676,7 @@ fn translate_other_statement(
             typ,
             name,
             access_mode,
-        } => translate_tx_begin(typ, name, access_mode, resolver, program)?,
+        } => translate_tx_begin(typ, name, access_mode, connection, resolver, program)?,
         ast::Stmt::Commit { name } => {
             translate_tx_commit(name, resolver.schema(), resolver, program)?
         }
