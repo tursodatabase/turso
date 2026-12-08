@@ -87,3 +87,24 @@ expect error {
 expect @tursopg {
     2147483648
 }
+
+# The query lists an aggregate with a copy of its call, so the operators in
+# the arguments and FILTER of the call are typed in the copy too.
+test aggregate-of-typed-integer-expressions {
+    CREATE TABLE t (a int4, c int4);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    SELECT sum(c + a), sum(c * 2) FILTER (WHERE c * 2 > 20) FROM t;
+}
+expect {
+    33|40
+}
+
+test window-function-of-a-typed-integer-expression {
+    CREATE TABLE t (a int4, c int4);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    SELECT a, sum(c + a) OVER (ORDER BY a) FROM t ORDER BY a;
+}
+expect {
+    1|11
+    2|33
+}

@@ -184,3 +184,46 @@ fn column_of_a_type_that_tursopg_does_not_have_is_refused() {
         );
     }
 }
+
+/// PostgreSQL types each operator from its operands only, so an operator
+/// that the typer types runs its function also under one that it can't
+/// type, such as a comparison.
+#[test]
+fn typed_operator_under_an_untyped_comparison_runs_its_function() {
+    assert_typed(&connect(), "SELECT n::int4 * 2 > 4 FROM t");
+}
+
+/// An index on `n * 2` holds the typed call of int4mul, so a WHERE term must
+/// type `n * 2` the same way to use the index.
+#[test]
+fn comparison_with_a_typed_expression_uses_its_index() {
+    let conn = connect();
+    conn.execute("CREATE INDEX t_n2 ON t ((n * 2))").unwrap();
+    let program = program(&conn, "SELECT n FROM t WHERE n * 2 = 4");
+    assert!(
+        program.iter().any(|insn| insn.starts_with("Seek")),
+        "{program:#?}"
+    );
+}
+
+/// int4mul is strict (pg_proc.proisstrict), so `u.m * 2 > 4` is never true
+/// for the NULL row of u, and the LEFT JOIN runs as an inner join.
+#[test]
+fn typed_strict_call_turns_an_outer_join_into_an_inner_join() {
+    let conn = connect();
+    conn.execute("CREATE TABLE u (k int4, m int4)").unwrap();
+    let program = program(
+        &conn,
+        "SELECT t.n FROM t LEFT JOIN u ON u.k = t.n WHERE u.m * 2 > 4",
+    );
+    assert!(
+        program
+            .iter()
+            .any(|insn| insn.starts_with("Function") && insn.contains("int4mul")),
+        "{program:#?}"
+    );
+    assert!(
+        !program.iter().any(|insn| insn.starts_with("NullRow")),
+        "{program:#?}"
+    );
+}

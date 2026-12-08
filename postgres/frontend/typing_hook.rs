@@ -1,18 +1,37 @@
 //! `DialectTyping::type_expr` for PostgreSQL.
 
-use turso_core::ast;
+use turso_core::{ast, walk_expr_mut, Result, WalkControl};
 use turso_pg_typing::{Builtins, CastRow, Catalog, FunctionRow, OperatorRow};
 
-/// Types `expr` with the PostgreSQL 18 typer. Leaves it unchanged if the typer
-/// can't type all of it.
-pub(crate) fn type_expr(expr: &mut ast::Expr, context: &dyn ast::TypingContext) {
-    // FIXME(pg-catalog): an expression the typer can't type falls back to the
+/// Types `expr` with the PostgreSQL 18 typer. If the typer can't type all of
+/// `expr`, it types each operator and cast in `expr` that it can type.
+///
+/// PostgreSQL types an operator or a cast from its operands only
+/// (transformExpr works from the leaves up). A string literal or a parameter
+/// is the exception: it gets its type from where it is used. The typer types
+/// neither, so a subexpression that it types has the type that PostgreSQL
+/// gives it in any place.
+pub(crate) fn type_expr(expr: &mut ast::Expr, context: &dyn ast::TypingContext) -> Result<()> {
+    if let Ok((typed, _)) = turso_pg_typing::type_expr(expr, &RegisteredNames, context) {
+        *expr = typed;
+        return Ok(());
+    }
+    // FIXME(pg-catalog): the parts that the typer can't type fall back to the
     // hand-written rules (read_literal_operands, check_custom_types,
     // typing::type_of). Return SQLSTATE 0A000 instead once the typer covers
     // every node.
-    if let Ok((typed, _)) = turso_pg_typing::type_expr(expr, &RegisteredNames, context) {
-        *expr = typed;
-    }
+    walk_expr_mut(expr, &mut |node| {
+        // A constant or a column alone keeps its node, because the
+        // hand-written rules of the expression that holds it read that node.
+        match turso_pg_typing::type_expr(node, &RegisteredNames, context) {
+            Ok((typed @ ast::Expr::TypedCall { .. }, _)) => {
+                *node = typed;
+                Ok(WalkControl::SkipChildren)
+            }
+            _ => Ok(WalkControl::Continue),
+        }
+    })?;
+    Ok(())
 }
 
 /// The type that a column declared as `name` has: the built-in type that
