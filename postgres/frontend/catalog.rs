@@ -489,11 +489,12 @@ impl Dialect for PostgresDialect {
 
     fn relation_dependents(
         &self,
+        connection: &Connection,
         schema: &Schema,
         namespace: NamespaceId,
         name: &str,
     ) -> Vec<Dependent> {
-        relation_dependents(schema, namespace, name)
+        relation_dependents(connection, schema, namespace, name)
     }
 
     fn supports_namespaces(&self) -> bool {
@@ -3536,11 +3537,7 @@ impl SnapshotRows for PgConstraintTable {
 
             // FK constraints from foreign_keys
             for fk in &btree.foreign_keys {
-                let child_cols = fk.child_columns.join("_");
-                let conname = fk
-                    .constraint_name
-                    .clone()
-                    .unwrap_or_else(|| format!("{table_name}_{child_cols}_fkey"));
+                let conname = foreign_key_name(btree, fk);
 
                 let conkey: String = fk
                     .child_columns
@@ -4607,10 +4604,17 @@ fn view_rule_dependencies(schema: &Schema) -> Vec<Dependency> {
     dependencies
 }
 
-/// The views that depend on the table or view `name` of `namespace` in
-/// pg_depend, directly or through other views, each before the relations it
-/// reads.
+/// The objects that depend on the table, view or index `name` of
+/// `namespace` in pg_depend, directly or through other objects, each before
+/// the objects it depends on: the views that read it, and the foreign keys
+/// that depend on it (see [foreign_keys_that_depend_on]).
+///
+/// PostgreSQL finds the dependents of an object in descending oid order
+/// (findDependentObjects), and reports them in the reverse order, which is
+/// mostly the order in which they were made. Here the oid of a foreign key
+/// is the oid of its table, because tursopg keeps no oid for a constraint.
 pub(crate) fn relation_dependents(
+    conn: &Connection,
     schema: &Schema,
     namespace: NamespaceId,
     name: &str,
@@ -4618,6 +4622,7 @@ pub(crate) fn relation_dependents(
     fn visit(
         relation_oid: i64,
         dependencies: &[Dependency],
+        foreign_keys: &[(i64, usize, DependentObject)],
         classes: &crate::classes::ClassCatalog,
         seen: &mut HashSet<i64>,
         dependents: &mut Vec<Dependent>,
@@ -4630,30 +4635,49 @@ pub(crate) fn relation_dependents(
                 && dependency.referenced == ObjectAddress::whole::<PgClassTable>(relation_oid)
                 && dependency.dependent.catalog_oid == PG_REWRITE_OID
         });
-        let mut view_oids: Vec<i64> = rules_that_read
+        let view_oids = rules_that_read
             .filter_map(|read| {
                 dependencies.iter().find(|dependency| {
                     dependency.kind == DependencyKind::Internal
                         && dependency.dependent == read.dependent
                 })
             })
-            .map(|rule_of_view| rule_of_view.referenced.object_oid)
+            .map(|rule_of_view| rule_of_view.referenced.object_oid);
+        // The foreign keys of one table are ordered as the table declares
+        // them, which is the order in which they were made.
+        let mut objects: Vec<(i64, usize, Option<&DependentObject>)> = view_oids
+            .map(|view_oid| (view_oid, 0, None))
+            .chain(
+                foreign_keys
+                    .iter()
+                    .map(|(table_oid, decl_order, foreign_key)| {
+                        (*table_oid, *decl_order, Some(foreign_key))
+                    }),
+            )
             .collect();
-        view_oids.sort_unstable();
-        for view_oid in view_oids {
-            let Some(view) = classes.get_by_oid(view_oid) else {
-                continue;
-            };
-            if !seen.insert(view_oid) {
+        objects.sort_by_key(|(oid, decl_order, _)| std::cmp::Reverse((*oid, *decl_order)));
+        for (oid, _, foreign_key) in objects {
+            let depends_on = (relation.relnamespace, relation.relname.clone());
+            if let Some(foreign_key) = foreign_key {
+                dependents.push(Dependent {
+                    object: foreign_key.clone(),
+                    depends_on,
+                });
                 continue;
             }
-            visit(view_oid, dependencies, classes, seen, dependents);
+            let Some(view) = classes.get_by_oid(oid) else {
+                continue;
+            };
+            if !seen.insert(oid) {
+                continue;
+            }
+            visit(oid, dependencies, &[], classes, seen, dependents);
             dependents.push(Dependent {
                 object: DependentObject::View {
                     namespace: view.relnamespace,
                     name: view.relname.clone(),
                 },
-                depends_on: (relation.relnamespace, relation.relname.clone()),
+                depends_on,
             });
         }
     }
@@ -4670,11 +4694,71 @@ pub(crate) fn relation_dependents(
     visit(
         relation.oid,
         &view_rule_dependencies(schema),
+        &foreign_keys_that_depend_on(conn, schema, classes, relation),
         classes,
         &mut seen,
         &mut dependents,
     );
     dependents
+}
+
+/// The foreign keys that depend on `relation` in pg_depend, each with the
+/// oid of its table and its `decl_order` in the table. For a table, they are the foreign keys of other tables
+/// that reference it. A foreign key of the table itself is part of the
+/// table and is dropped with it. For an index, they are the foreign keys
+/// whose referenced key uses the index (conindid), also those of its own
+/// table.
+fn foreign_keys_that_depend_on(
+    conn: &Connection,
+    schema: &Schema,
+    classes: &crate::classes::ClassCatalog,
+    relation: &crate::classes::RelationClass,
+) -> Vec<(i64, usize, DependentObject)> {
+    let (parent_oid, index) = match relation.relkind {
+        RelationKind::Table => (relation.oid, None),
+        RelationKind::Index => {
+            let indexes = catalog_indexes(conn, schema);
+            (relation.relindrelid, Some((relation.oid, indexes)))
+        }
+        _ => return Vec::new(),
+    };
+    let Some(parent) = classes.get_by_oid(parent_oid).and_then(|parent| {
+        schema.get_btree_table(parent.relnamespace, parent.engine_name.as_deref()?)
+    }) else {
+        return Vec::new();
+    };
+    let mut foreign_keys = Vec::new();
+    for (namespace, _, table, table_oid) in user_tables_with_oids(schema) {
+        let Table::BTree(btree) = table.as_ref() else {
+            continue;
+        };
+        if index.is_none() && table_oid == parent_oid {
+            continue;
+        }
+        for fk in &btree.foreign_keys {
+            if stored_relation_oid(schema, fk.parent_namespace, &fk.parent_table.key())
+                != Some(parent_oid)
+            {
+                continue;
+            }
+            if let Some((index_oid, indexes)) = &index {
+                let fk_index = foreign_key_index(indexes, parent_oid, fk, &parent);
+                if fk_index.is_none_or(|fk_index| fk_index.oid != *index_oid) {
+                    continue;
+                }
+            }
+            foreign_keys.push((
+                table_oid,
+                fk.decl_order,
+                DependentObject::ForeignKey {
+                    namespace,
+                    table: btree.name.as_str().to_string(),
+                    name: foreign_key_name(btree, fk),
+                },
+            ));
+        }
+    }
+    foreign_keys
 }
 
 /// Fixed PostgreSQL OID of pg_rewrite, which has the rewrite rules of views.
@@ -5636,6 +5720,17 @@ fn foreign_key_referenced_columns<'a>(
         .flat_map(|parent| parent.primary_key_columns.iter())
         .map(|(name, _)| name.as_str())
         .collect()
+}
+
+/// The name of the foreign key `fk` of `table` in pg_constraint.
+fn foreign_key_name(table: &BTreeTable, fk: &ForeignKey) -> String {
+    fk.constraint_name.clone().unwrap_or_else(|| {
+        format!(
+            "{}_{}_fkey",
+            table.name.as_str(),
+            fk.child_columns.join("_")
+        )
+    })
 }
 
 /// The index of `parent` that the foreign key `fk` depends on, which
