@@ -2667,10 +2667,7 @@ impl Pager {
     // also skips pages tagged before a checkpoint that another connection ran
     // during this transaction.
     #[spec(
-        requires: [
-            !matches!(&*self.spill_state.read(), SpillState::WritingToWal { completions, .. }
-                if completions.iter().any(|c| !c.finished()))
-        ],
+        requires: [self.no_wal_spill_write_in_flight()],
         ensures: |out| out.is_err() || match (&self.wal, savepoint.wal_pos) {
             (Some(wal), Some(wal_pos)) => {
                 let epoch = wal.checkpoint_epoch() & EPOCH_MAX;
@@ -6396,10 +6393,7 @@ impl Pager {
 
     #[instrument(skip_all, level = Level::DEBUG)]
     #[spec(
-        requires: [
-            !matches!(&*self.spill_state.read(), SpillState::WritingToWal { completions, .. }
-                if completions.iter().any(|c| !c.finished()))
-        ],
+        requires: [self.no_wal_spill_write_in_flight()],
     )]
     pub fn rollback(&self, schema_did_change: bool, connection: &Connection, is_write: bool) {
         tracing::debug!(schema_did_change);
@@ -6424,6 +6418,18 @@ impl Pager {
             // back to the number they were prepared with.
             connection.bump_prepare_context_generation();
         }
+    }
+
+    /// Returns true if no spill write to the WAL is in flight. A rollback
+    /// drops the spill state without waiting for its writes, and then rewinds
+    /// the WAL. A write that finishes after that writes a frame above the new
+    /// `max_frame` and tags its page with that frame. A completion that
+    /// finished cannot become unfinished again, so a true result stays true
+    /// even when another thread finishes completions.
+    #[cfg(anodized_panic)]
+    fn no_wal_spill_write_in_flight(&self) -> bool {
+        !matches!(&*self.spill_state.read(), SpillState::WritingToWal { completions, .. }
+            if completions.iter().any(|c| !c.finished()))
     }
 
     /// pagerRollbackWal (pager.c): drop only the pages the transaction
