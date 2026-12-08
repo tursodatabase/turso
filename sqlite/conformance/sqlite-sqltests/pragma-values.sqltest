@@ -241,3 +241,38 @@ expect {
     8
     8
 }
+
+# SQLite's tokenizer makes a number with a digit separator a QNUMBER token.
+# Only an expression accepts it, so a PRAGMA value refuses it.
+test pragma-value-digit-separator {
+    PRAGMA busy_timeout = 1_000;
+}
+expect error {
+    near "1_000": syntax error
+}
+
+test pragma-value-signed-digit-separator {
+    PRAGMA user_version = -1_000;
+}
+expect error {
+    near "1_000": syntax error
+}
+
+test pragma-argument-digit-separator {
+    PRAGMA table_info(1_0);
+}
+expect error {
+    near "1_0": syntax error
+}
+
+# SQLite refuses a type size with a digit separator, but older Turso versions
+# accepted it and stored it in sqlite_schema. Turso keeps accepting it, so
+# that those databases still open.
+@skip-if sqlite "sqlite refuses a digit separator in a type size"
+test type-size-digit-separator {
+    CREATE TABLE t(a VARCHAR(1_0));
+    SELECT sql FROM sqlite_schema WHERE name = 't';
+}
+expect {
+    CREATE TABLE t (a VARCHAR (1_0))
+}

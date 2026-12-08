@@ -1315,6 +1315,10 @@ impl<'a> Parser<'a> {
                     || token.as_bytes().eq_ignore_ascii_case(b"intersect"))
     }
 
+    /// Reads a number with an optional sign, as SQLite's `signed` rule does.
+    /// Unlike SQLite, it accepts a number with a digit separator, because older
+    /// Turso versions stored such type sizes in sqlite_schema and those
+    /// databases must still open. A PRAGMA value refuses the separator itself.
     fn parse_signed(&mut self) -> Result<Box<Expr>> {
         peek_expect!(self, TK_FLOAT, TK_INTEGER, TK_PLUS, TK_MINUS);
 
@@ -4091,7 +4095,30 @@ impl<'a> Parser<'a> {
                 self.eat()?; // consume the peeked token
                 Ok(Box::new(Expr::Literal(Literal::Keyword(keyword))))
             }
-            _ => self.parse_signed(),
+            _ => {
+                let expr = self.parse_signed()?;
+                let number = match expr.as_ref() {
+                    Expr::Unary(_, inner) => inner.as_ref(),
+                    number => number,
+                };
+                // SQLite's tokenizer makes a number with a digit separator a
+                // QNUMBER token, and its `signed` rule does not accept QNUMBER.
+                if let Expr::Literal(Literal::Numeric(text)) = number {
+                    if text.contains('_') {
+                        // The number is the last token that parse_signed consumed.
+                        let offset = self.offset() - text.len();
+                        return Err(Error::ParseUnexpectedToken {
+                            parsed_offset: (offset, text.len()).into(),
+                            token_text: text.clone(),
+                            offset,
+                            expected_display: TokenType::format_expected_tokens(&[
+                                TK_FLOAT, TK_INTEGER,
+                            ]),
+                        });
+                    }
+                }
+                Ok(expr)
+            }
         }
     }
 

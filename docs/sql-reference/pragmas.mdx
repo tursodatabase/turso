@@ -16,7 +16,8 @@ PRAGMA pragma-name = value;
 PRAGMA pragma-name(value);
 ```
 
-As in SQLite, the value can be a number, a name or a quoted string.
+As in SQLite, the value can be a number, a name or a quoted string. A number cannot
+contain the digit separator `_`: `PRAGMA busy_timeout = 1_000` is a syntax error.
 
 - An integer PRAGMA (for example `user_version`, `cache_size` or `busy_timeout`) reads
   the leading digits of the value after an optional sign, or the hexadecimal digits after
