@@ -560,11 +560,14 @@ fn test_repeated_spills_of_a_page_overwrite_its_frame() -> anyhow::Result<()> {
     conn.execute("COMMIT")?;
 
     // The spills write each page once, and the commit writes the dirty pages
-    // again. Without the overwrite, each spill of a page appends a frame.
+    // again, so the WAL holds about 2 frames per page. Without the overwrite,
+    // each spill of a page appends a frame: about 9 frames per page here. The
+    // bound leaves room for changes in B-tree balancing.
     let frames = wal_frame_count(&tmp_db, SPILL_TEST_PAGE_SIZE);
     assert!(
-        frames <= 2 * page_count,
-        "WAL has {frames} frames for a database of {page_count} pages"
+        frames <= 3 * page_count,
+        "WAL has {frames} frames for a database of {page_count} pages: \
+         a spill must write over the frame of a page that spilled before"
     );
 
     let (_dir, sqlite) = open_copy_with_sqlite(&tmp_db);
