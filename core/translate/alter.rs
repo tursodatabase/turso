@@ -2,7 +2,7 @@ use crate::alloc::{TursoFromIterator, TursoIteratorExt, TursoTryWithCapacityExt,
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, CatalogCmd, CmdContext,
-    Dialect, DropColumn, DropColumnInTableForeignKey, ForeignKeyColumnCountCheck, NewOwner,
+    Dialect, DropColumn, DropColumnInConstraint, ForeignKeyColumnCountCheck, NewOwner,
     RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
@@ -728,8 +728,8 @@ pub fn translate_alter_table(
             // A REFERENCES clause of the dropped column goes away with the
             // column. A FOREIGN KEY table constraint on it refuses the drop or
             // goes away too, as the dialect says.
-            match resolver.catalog.dialect.drop_column_in_table_foreign_key() {
-                DropColumnInTableForeignKey::Refuse => {
+            match resolver.catalog.dialect.drop_column_in_constraint() {
+                DropColumnInConstraint::Refuse => {
                     if let Some(child) = btree
                         .foreign_keys
                         .iter()
@@ -749,7 +749,7 @@ pub fn translate_alter_table(
                         )));
                     }
                 }
-                DropColumnInTableForeignKey::DropConstraint => {}
+                DropColumnInConstraint::DropConstraint => {}
             }
             btree.drop_foreign_keys_of_column(column_name);
 

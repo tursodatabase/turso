@@ -957,10 +957,10 @@ pub trait Dialect: Send + Sync + 'static {
         LimboError::ParseError(undefined_operator_message(op, operand_types))
     }
 
-    /// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
-    /// constraint that names the dropped column.
-    fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
-        DropColumnInTableForeignKey::Refuse
+    /// What ALTER TABLE DROP COLUMN does with a constraint that uses the
+    /// dropped column. See [DropColumnInConstraint].
+    fn drop_column_in_constraint(&self) -> DropColumnInConstraint {
+        DropColumnInConstraint::Refuse
     }
 
     /// Decides a cast of `operand` to the type `target`, as written. `source`
@@ -1256,11 +1256,12 @@ pub enum ForeignKeyOrder {
     /// The oldest key comes first, as in PostgreSQL.
     OldestFirst,
 }
-/// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
-/// constraint that names the dropped column. A `REFERENCES` clause in the
-/// definition of the column always goes away with the column.
+/// What ALTER TABLE DROP COLUMN does with a constraint that uses the dropped
+/// column: a `FOREIGN KEY (...)` table constraint that names the column. A
+/// `REFERENCES` clause in the definition of the column always goes away with
+/// the column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DropColumnInTableForeignKey {
+pub enum DropColumnInConstraint {
     /// The statement fails, as in SQLite.
     Refuse,
     /// The constraint goes away with the column, as in PostgreSQL.
