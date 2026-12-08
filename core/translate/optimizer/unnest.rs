@@ -131,9 +131,9 @@ use crate::sync::Arc;
 use crate::translate::{
     emitter::Resolver,
     expr::{
-        expr_contains_nondeterministic_scalar_function, expr_references_any_subquery,
-        expr_references_subquery_id, expr_type::TypeEnv, expression_can_fail_on_input,
-        get_expr_affinity, walk_expr, walk_expr_mut, WalkControl,
+        expr_is_nondeterministic, expr_references_any_subquery, expr_references_subquery_id,
+        expr_type::TypeEnv, expression_can_fail_on_input, get_expr_affinity, walk_expr,
+        walk_expr_mut, WalkControl,
     },
     plan::{
         plan_is_correlated, Distinctness, GroupBy, JoinInfo, JoinOrigin, JoinType, JoinedTable,
@@ -858,7 +858,7 @@ fn find_direct_aggregate_comparison(
     let mut found = None;
     for (index, term) in plan.where_clause.iter().enumerate() {
         if !expr_references_subquery_id(&term.expr, subquery_id) {
-            if expr_contains_nondeterministic_scalar_function(&term.expr, resolver)?
+            if expr_is_nondeterministic(&term.expr, resolver)?
                 || expr_references_correlated_subquery(&term.expr, plan)
             {
                 return Ok(None);
@@ -967,12 +967,12 @@ fn can_rewrite_single_value_aggregate(plan: &SelectPlan, resolver: &Resolver<'_>
         return Ok(false);
     }
     for column in &plan.result_columns {
-        if expr_contains_nondeterministic_scalar_function(&column.expr, resolver)? {
+        if expr_is_nondeterministic(&column.expr, resolver)? {
             return Ok(false);
         }
     }
     for term in &plan.where_clause {
-        if expr_contains_nondeterministic_scalar_function(&term.expr, resolver)? {
+        if expr_is_nondeterministic(&term.expr, resolver)? {
             return Ok(false);
         }
     }
@@ -1317,7 +1317,7 @@ fn can_rewrite_as_semi_join(plan: &SelectPlan, resolver: &Resolver<'_>) -> Resul
     let env = TypeEnv::new(Some(&plan.table_references), resolver);
     for term in &plan.where_clause {
         if expression_can_fail_on_input(&term.expr, &env)
-            || expr_contains_nondeterministic_scalar_function(&term.expr, resolver)?
+            || expr_is_nondeterministic(&term.expr, resolver)?
         {
             return Ok(false);
         }

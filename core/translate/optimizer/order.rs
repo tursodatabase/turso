@@ -1263,7 +1263,7 @@ fn column_fixed_by_equality(
                 Some(ast::Operator::Equals | ast::Operator::Is)
             )
             && constraint.lhs_mask.is_empty()
-            && !constraint.constraining_expr_changes_within_statement
+            && !constraint.constraining_expr_is_volatile
             && constraint.collation.as_ref() == Some(collation)
             && constraint.satisfies_index_affinity(column_affinity)
     })

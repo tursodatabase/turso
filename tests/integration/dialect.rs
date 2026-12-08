@@ -59,6 +59,10 @@ impl Dialect for TestDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
+    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
+        false
+    }
+
     fn type_of(
         &self,
         expr: &turso_core::ast::Expr,
@@ -180,6 +184,10 @@ impl StrictTestDialect {
 impl Dialect for StrictTestDialect {
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
+        false
     }
 
     fn type_of(
@@ -588,6 +596,10 @@ impl Dialect for NoFunctionsDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
+    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
+        false
+    }
+
     fn type_of(
         &self,
         expr: &turso_core::ast::Expr,
@@ -671,6 +683,10 @@ struct ShoutingUpperDialect;
 impl Dialect for ShoutingUpperDialect {
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
+        false
     }
 
     fn type_of(
@@ -790,6 +806,10 @@ struct NoMinusForTextDialect;
 impl Dialect for NoMinusForTextDialect {
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
+        false
     }
 
     fn type_of(
@@ -1618,6 +1638,10 @@ impl Dialect for NamespacesAndOwnBuilderDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
+    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
+        false
+    }
+
     fn type_of(
         &self,
         expr: &turso_core::ast::Expr,
@@ -1815,6 +1839,10 @@ struct DialectWithCatalog<C> {
 impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
+        false
     }
 
     fn type_of(
@@ -2144,6 +2172,10 @@ impl Dialect for DialectThatKeepsNan {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
+    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
+        false
+    }
+
     fn type_of(
         &self,
         expr: &turso_core::ast::Expr,
@@ -2343,6 +2375,10 @@ struct LabelledDialect(TypeOrdering);
 impl Dialect for LabelledDialect {
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
+        false
     }
 
     fn type_of(

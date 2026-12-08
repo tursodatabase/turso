@@ -298,6 +298,12 @@ impl Dialect for PostgresDialect {
         register_catalog_modules(options)
     }
 
+    fn is_stable_function(&self, func: &Func) -> bool {
+        // The functions of the frontend are extension functions to the
+        // engine.
+        matches!(func, Func::External(function) if crate::procs::is_stable(&function.name))
+    }
+
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
         // FIXME(pg-catalog): A name that has no row in `PROCS` is not in
         // pg_proc yet, and is left to the SQLite functions.

@@ -994,6 +994,10 @@ mod tests {
             crate::schema::ident::SqliteIdentRules::get()
         }
 
+        fn is_stable_function(&self, _func: &crate::function::Func) -> bool {
+            false
+        }
+
         fn type_of(
             &self,
             expr: &crate::ast::Expr,

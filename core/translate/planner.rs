@@ -12,10 +12,7 @@ use crate::translate::plan::BitSet;
 use crate::translate::plan::{Window, WindowFunction};
 use crate::translate::{
     emitter::Resolver,
-    expr::{
-        expr_contains_function_that_changes_within_statement,
-        expr_contains_nondeterministic_scalar_function, expr_vector_size, BindScope, WalkControl,
-    },
+    expr::{expr_is_nondeterministic, expr_is_volatile, expr_vector_size, BindScope, WalkControl},
     plan::{NonFromClauseSubquery, SubqueryOrigin, SubqueryState},
     select::{bare_name, clause_visibility},
 };
@@ -262,7 +259,7 @@ pub(crate) fn link_window_function(
         // Two equivalent window expressions can share one `WindowFunction`
         // entry unless they contain nondeterministic calls like `random()`,
         // which SQLite evaluates separately at each SQL occurrence.
-        let deduplicate = !expr_contains_nondeterministic_scalar_function(expr, resolver)?;
+        let deduplicate = !expr_is_nondeterministic(expr, resolver)?;
         if deduplicate
             && window
                 .functions
@@ -729,9 +726,7 @@ pub fn rewrite_between_exprs(expr: &mut Expr, resolver: Option<&Resolver<'_>>) -
                     Ok(WalkControl::Continue)
                 })?;
                 let lhs_is_nondeterministic = match resolver {
-                    Some(resolver) => {
-                        expr_contains_nondeterministic_scalar_function(lhs, resolver)?
-                    }
+                    Some(resolver) => expr_is_nondeterministic(lhs, resolver)?,
                     None => false,
                 };
                 if lhs_has_subquery || lhs_is_nondeterministic {
@@ -808,8 +803,7 @@ pub fn determine_where_to_eval_term(
     // SQLite we run it once per row of the outermost loop instead of once before the loops.
     // A call with the wrong number of arguments fails to resolve here. Callers drop a term whose
     // placement fails, so leave that error to the normal translation of the term instead.
-    let changes_per_call =
-        expr_contains_function_that_changes_within_statement(&term.expr, resolver).unwrap_or(false);
+    let changes_per_call = expr_is_volatile(&term.expr, resolver).unwrap_or(false);
     if changes_per_call && !join_order.is_empty() {
         eval_at = eval_at.max(EvalAt::Loop(0));
     }

@@ -195,6 +195,33 @@ pub(crate) fn is_native(name: &str) -> bool {
         .any(|proc| proc.name.eq_ignore_ascii_case(name) && NATIVE_SOURCES.contains(&proc.source))
 }
 
+/// The oid of the schema pg_catalog in `pg_namespace`.
+pub(crate) const PG_CATALOG: turso_pg_catalog::Oid = 11;
+
+/// Whether PostgreSQL has a built-in function `name` and declares each
+/// function of that name STABLE or IMMUTABLE (pg_proc.provolatile), like
+/// `now()` and `current_setting()`: two calls with the same arguments in one
+/// statement return the same value. `random()` and `clock_timestamp()` are
+/// VOLATILE.
+// FIXME(pg-catalog): PostgreSQL's func_volatile reads the row of the one
+// function that the call names, by its oid. The engine knows only the name
+// here, so every function of the name has to be stable. The oid of the
+// function in the call would replace the search by name.
+//
+// FIXME(pg-catalog): `current_role` and `user` are SQL value functions in
+// PostgreSQL, not rows of pg_proc, and its planner treats each SQL value
+// function as stable (contain_mutable_functions). The translator gives them
+// to the engine as calls of functions with these names, which this search
+// does not find, so they still count as volatile. A node of the syntax tree
+// for an SQL value function would replace those calls.
+pub(crate) fn is_stable(name: &str) -> bool {
+    let mut functions = turso_pg_catalog::PG_PROC
+        .iter()
+        .filter(|function| function.pronamespace == PG_CATALOG && function.proname == name)
+        .peekable();
+    functions.peek().is_some() && functions.all(|function| function.provolatile != 'v')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
