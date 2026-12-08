@@ -592,8 +592,10 @@ fn percent_decode(input: &str) -> Option<String> {
 }
 
 /// Parse a URI filename (when SQLITE_OPEN_URI is set).
-/// Returns (path, is_memory) where path is the file path extracted from the URI
-/// and is_memory indicates whether the database should be in-memory.
+/// Returns (path, is_memory, cache_shared, flags). `path` is the file path
+/// extracted from the URI, `is_memory` tells if the database is in-memory, and
+/// `flags` are the open flags after the `mode` parameters. An error is the
+/// result code for `sqlite3_open_v2`.
 ///
 /// Supported URI forms (per SQLite docs):
 ///   file::memory:           -> in-memory
@@ -601,7 +603,10 @@ fn percent_decode(input: &str) -> Option<String> {
 ///   file:path               -> real file at path
 ///   file:///path             -> real file at /path (authority form)
 ///   file://localhost/path    -> real file at /path
-fn parse_uri_filename(uri: &str) -> Result<(String, bool, bool), ()> {
+fn parse_uri_filename(
+    uri: &str,
+    mut flags: ffi::c_int,
+) -> Result<(String, bool, bool, ffi::c_int), ffi::c_int> {
     // Must start with "file:"
     let after_file = &uri[5..];
 
@@ -625,20 +630,19 @@ fn parse_uri_filename(uri: &str) -> Result<(String, bool, bool), ()> {
             Some(pos) => {
                 let authority = &after_slashes[..pos];
                 if !authority.is_empty() && authority != "localhost" {
-                    return Err(()); // non-local authority not supported
+                    return Err(SQLITE_CANTOPEN); // non-local authority not supported
                 }
-                percent_decode(&after_slashes[pos..]).ok_or(())?
+                percent_decode(&after_slashes[pos..]).ok_or(SQLITE_CANTOPEN)?
             }
             None => {
                 // file:// with no path after authority
-                return Err(());
+                return Err(SQLITE_CANTOPEN);
             }
         }
     } else {
-        percent_decode(raw_path).ok_or(())?
+        percent_decode(raw_path).ok_or(SQLITE_CANTOPEN)?
     };
 
-    let mut is_memory = path == ":memory:";
     let mut cache_shared = false;
     if let Some(query) = query {
         for param in query.split('&') {
@@ -647,11 +651,25 @@ fn parse_uri_filename(uri: &str) -> Result<(String, bool, bool), ()> {
                 None => (param, ""),
             };
             match key {
-                "mode" => match value {
-                    "memory" => is_memory = true,
-                    "ro" | "rw" | "rwc" => {} // valid modes, no-op (Turso doesn't enforce read-only yet)
-                    _ => return Err(()),      // unknown mode -> SQLITE_CANTOPEN
-                },
+                "mode" => {
+                    let mode = match value {
+                        "ro" => SQLITE_OPEN_READONLY,
+                        "rw" => SQLITE_OPEN_READWRITE,
+                        "rwc" => SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                        "memory" => SQLITE_OPEN_MEMORY,
+                        _ => return Err(SQLITE_CANTOPEN),
+                    };
+                    // As in SQLite (sqlite3ParseUri), a mode can remove
+                    // permissions from the open flags, but it cannot add them.
+                    let mask = SQLITE_OPEN_READONLY
+                        | SQLITE_OPEN_READWRITE
+                        | SQLITE_OPEN_CREATE
+                        | SQLITE_OPEN_MEMORY;
+                    if (mode & !SQLITE_OPEN_MEMORY) > (flags & mask) {
+                        return Err(SQLITE_PERM);
+                    }
+                    flags = (flags & !mask) | mode;
+                }
                 "cache" => {
                     if value == "shared" {
                         cache_shared = true;
@@ -663,7 +681,8 @@ fn parse_uri_filename(uri: &str) -> Result<(String, bool, bool), ()> {
         }
     }
 
-    Ok((path, is_memory, cache_shared))
+    let is_memory = path == ":memory:" || (flags & SQLITE_OPEN_MEMORY) != 0;
+    Ok((path, is_memory, cache_shared, flags))
 }
 
 #[no_mangle]
@@ -681,6 +700,15 @@ pub unsafe extern "C" fn sqlite3_open_v2(
     if filename.is_null() || db_out.is_null() {
         return SQLITE_MISUSE;
     }
+    // As in SQLite, the flags must ask for exactly one of read-only,
+    // read-write, or read-write with create.
+    let access = flags & (SQLITE_OPEN_READONLY | SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+    if access != SQLITE_OPEN_READONLY
+        && access != SQLITE_OPEN_READWRITE
+        && access != SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+    {
+        return SQLITE_MISUSE;
+    }
     let filename_cstr = CStr::from_ptr(filename);
     let filename_str = match filename_cstr.to_str() {
         Ok(s) => s,
@@ -688,14 +716,14 @@ pub unsafe extern "C" fn sqlite3_open_v2(
     };
 
     // Determine the effective filename and whether to use in-memory IO
-    let (effective_filename, use_memory, cache_shared) =
+    let (effective_filename, use_memory, cache_shared, flags) =
         if (flags & SQLITE_OPEN_URI) != 0 && filename_str.starts_with("file:") {
-            match parse_uri_filename(filename_str) {
+            match parse_uri_filename(filename_str, flags) {
                 Ok(result) => result,
-                Err(()) => return SQLITE_CANTOPEN,
+                Err(rc) => return rc,
             }
         } else if (flags & SQLITE_OPEN_MEMORY) != 0 || filename_str == ":memory:" {
-            (":memory:".to_string(), true, false)
+            (":memory:".to_string(), true, false, flags)
         } else if filename_str.is_empty() {
             // SQLite opens a private on-disk database for "" and deletes it
             // when the connection closes.
@@ -703,9 +731,10 @@ pub unsafe extern "C" fn sqlite3_open_v2(
                 temp_database_path().to_string_lossy().into_owned(),
                 false,
                 false,
+                flags,
             )
         } else {
-            (filename_str.to_string(), false, false)
+            (filename_str.to_string(), false, false, flags)
         };
     let temp_path = if filename_str.is_empty() && !use_memory {
         Some(std::path::PathBuf::from(&effective_filename))
@@ -720,10 +749,15 @@ pub unsafe extern "C" fn sqlite3_open_v2(
         && std::fs::metadata(&effective_filename)
             .map(|m| m.permissions().readonly())
             .unwrap_or(false);
-    let file_open_flags = if (flags & SQLITE_OPEN_READONLY) != 0 || file_is_readonly {
+    let readonly = (flags & SQLITE_OPEN_READONLY) != 0 || file_is_readonly;
+    // Without SQLITE_OPEN_CREATE, a missing file is an error, as in SQLite.
+    // The private database for "" is always created.
+    let file_open_flags = if readonly {
         turso_core::OpenFlags::ReadOnly
+    } else if (flags & SQLITE_OPEN_CREATE) != 0 || temp_path.is_some() {
+        turso_core::OpenFlags::Create
     } else {
-        turso_core::OpenFlags::default()
+        turso_core::OpenFlags::None
     };
 
     let use_shared_memory = use_memory && cache_shared;
@@ -774,7 +808,7 @@ pub unsafe extern "C" fn sqlite3_open_v2(
         }
     };
 
-    match db.connect(ConnectOpts::new(SessionRole::Superuser)) {
+    match db.connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(readonly)) {
         Ok(conn) => {
             let stored_filename = if use_memory || temp_path.is_some() {
                 CString::new("".to_string()).unwrap()
