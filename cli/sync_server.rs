@@ -872,60 +872,73 @@ impl TursoSyncServer {
         db: &DbHandle,
         req: &PullUpdatesReqProtoBody,
     ) -> Result<HttpResponse> {
-        let log_path = match logical_log_path(&db.path) {
-            Ok(path) => path,
-            Err(_) if is_in_memory_db_path(&db.path) => {
-                info!(
-                    "logical pull requested for in-memory sync server database; returning incremental pages"
-                );
-                return self.handle_page_pull_updates(db, req, PullUpdatesApplyMode::Incremental);
-            }
-            Err(err) => return Err(err),
-        };
-        let (db_size, fallback_revision, legacy_current_revision, log) = {
+        if is_in_memory_db_path(&db.path) {
+            info!(
+                "logical pull requested for in-memory sync server database; returning incremental pages"
+            );
+            return self.handle_page_pull_updates(db, req, PullUpdatesApplyMode::Incremental);
+        }
+        let ((db_size, fallback_revision, legacy_current_revision), log) = {
             let conn = db.conn.lock().expect("database connection lock poisoned");
-            let wal_state = conn.wal_state()?;
             // The log is read under the connection lock so that no commit or
-            // checkpoint changes it between the snapshot and the read.
-            let log = std::fs::read(&log_path).map(|mut log| {
-                if let Some(mv_store) = conn.mv_store().as_ref() {
-                    // Recovery ends the log at the last valid frame without
-                    // truncating the file, and the next commit overwrites
-                    // only part of the bytes after it. Serve only the
-                    // frames up to the write offset, as core reads them.
-                    // Core reports offset 0 until its first commit, while the
-                    // file already holds the header, so keep the header.
-                    let offset = mv_store.logical_log_offset() as usize;
-                    log.truncate(offset.max(MVCC_LOG_HEADER_SIZE));
-                }
-                log
-            });
-            (
-                current_snapshot_db_size_pages(&conn, wal_state.max_frame)?,
-                format!("page:{}", wal_state.max_frame),
-                wal_state.max_frame.to_string(),
-                log,
-            )
+            // checkpoint on this connection changes it between the snapshot
+            // and the read.
+            let log = if conn.experimental_mvcc_passive_checkpoint_enabled() {
+                read_logical_log_file(&conn, &db.path)?
+            } else {
+                conn.read_mvcc_logical_log()?.map(|copy| {
+                    // Serve the log as the file holds it: a header that is
+                    // only in memory is not served, so that the revision is
+                    // the same before and after the database is opened again.
+                    match (copy.header, copy.header_in_file) {
+                        (Some(header), true) => {
+                            let mut log = Vec::with_capacity(header.len() + copy.frames.len());
+                            log.extend_from_slice(&header);
+                            log.extend_from_slice(&copy.frames);
+                            log
+                        }
+                        _ => Vec::new(),
+                    }
+                })
+            };
+            (logical_pull_fallback_state(&conn)?, log)
         };
-        let log = match log {
-            Ok(log) => log,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                info!(
-                    "logical pull requested but no MVCC log exists at {}; returning replace-base fallback",
-                    log_path.display()
-                );
-                return self.handle_logical_fallback(
-                    db,
-                    req,
-                    fallback_revision,
-                    &legacy_current_revision,
-                    db_size,
-                );
-            }
-            Err(err) => return Err(err.into()),
+        let Some(log) = log else {
+            info!(
+                "logical pull requested but {} has no MVCC log; returning replace-base fallback",
+                db.path
+            );
+            return self.handle_logical_fallback(
+                db,
+                req,
+                fallback_revision,
+                &legacy_current_revision,
+                db_size,
+            );
         };
+        self.logical_pull_response_from_log(
+            db,
+            req,
+            &log,
+            fallback_revision,
+            &legacy_current_revision,
+            db_size,
+        )
+    }
+
+    /// Builds the response to a logical pull from `log`: the log header
+    /// followed by the frames, as core copies them.
+    fn logical_pull_response_from_log(
+        &self,
+        db: &DbHandle,
+        req: &PullUpdatesReqProtoBody,
+        log: &[u8],
+        fallback_revision: String,
+        legacy_current_revision: &str,
+        db_size: u64,
+    ) -> Result<HttpResponse> {
         if log.len() == MVCC_LOG_HEADER_SIZE {
-            frame_codec::validate_log_header(&log)?;
+            frame_codec::validate_log_header(log)?;
             let start = parse_mvcc_revision_offset(&req.client_revision, log.len() as u64)?;
             anyhow::ensure!(
                 start == 0 || start == log.len() as u64,
@@ -941,14 +954,14 @@ impl TursoSyncServer {
             .map(SyncEncryption::local_context)
             .transpose()?
             .flatten();
-        let normalized = match normalize_mvcc_log(&log, crypto.as_ref()) {
+        let normalized = match normalize_mvcc_log(log, crypto.as_ref()) {
             Ok(normalized) => normalized,
             Err(err) if is_nonportable_mvcc_log_error(&err) => {
                 return self.handle_logical_fallback(
                     db,
                     req,
                     fallback_revision,
-                    &legacy_current_revision,
+                    legacy_current_revision,
                     db_size,
                 );
             }
@@ -1010,7 +1023,7 @@ impl TursoSyncServer {
 
         debug!(
             "pull-updates logical: path={} client_revision={} end_offset={} body_bytes={}",
-            log_path.display(),
+            db.path,
             req.client_revision,
             snapshot.end_offset,
             end - start
@@ -1365,6 +1378,42 @@ impl MvccLogSnapshot {
                 anyhow!("MVCC logical pull offset is not a transaction boundary: {offset}")
             })
     }
+}
+
+/// Returns the page count, the fallback revision and the legacy revision
+/// that a logical pull reports when it cannot serve the log.
+fn logical_pull_fallback_state(conn: &Connection) -> Result<(u64, String, String)> {
+    let max_frame = conn.wal_state()?.max_frame;
+    Ok((
+        current_snapshot_db_size_pages(conn, max_frame)?,
+        format!("page:{max_frame}"),
+        max_frame.to_string(),
+    ))
+}
+
+/// Reads the logical log file, cut at the write offset. Returns `None` when
+/// the file does not exist.
+///
+/// Used only with passive checkpoints: a passive checkpoint empties the log
+/// without the lock that `Connection::read_mvcc_logical_log` holds, so core
+/// refuses to copy the log in that mode.
+fn read_logical_log_file(conn: &Connection, db_path: &str) -> Result<Option<Vec<u8>>> {
+    let log_path = logical_log_path(db_path)?;
+    let mut log = match std::fs::read(&log_path) {
+        Ok(log) => log,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if let Some(mv_store) = conn.mv_store().as_ref() {
+        // Recovery ends the log at the last valid frame without truncating
+        // the file, and the next commit overwrites only part of the bytes
+        // after it. Serve only the frames up to the write offset, as core
+        // reads them. Core reports offset 0 until its first commit, while the
+        // file already holds the header, so keep the header.
+        let offset = mv_store.logical_log_offset() as usize;
+        log.truncate(offset.max(MVCC_LOG_HEADER_SIZE));
+    }
+    Ok(Some(log))
 }
 
 fn logical_log_path(db_path: &str) -> Result<PathBuf> {
@@ -1990,12 +2039,13 @@ mod tests {
             }
             let mut server = dir_server(dir.path());
             server.encryption = Some(encryption);
+            // The server serves the log copy that core holds, so the test
+            // gives the tampered bytes to the step that builds the response.
             let request = PullUpdatesReqProtoBody {
                 stream_kind: PullUpdatesStreamKind::MvccLogicalLog as i32,
                 client_revision: "g1:o0".into(),
                 ..Default::default()
-            }
-            .encode_to_vec();
+            };
             let log_path = logical_log_path(path.to_str().unwrap()).unwrap();
             let original = std::fs::read(&log_path).unwrap();
             assert_eq!(original[4], MVCC_LOG_VERSION);
@@ -2015,8 +2065,8 @@ mod tests {
                 start + layout.header_size(),
                 original.len() - 1,
             ] {
-                std::fs::write(&log_path, &original[..end]).unwrap();
-                let response = server.handle_pull_updates(&handle, &request).unwrap();
+                let response =
+                    pull_from_log_bytes(&server, &handle, &request, &original[..end]).unwrap();
                 assert_eq!(response.status, 200);
                 let mut bytes = response.body.as_slice();
                 let header = PullUpdatesRespProtoBody::decode_length_delimited(&mut bytes).unwrap();
@@ -2029,8 +2079,7 @@ mod tests {
             for version in [2, 4] {
                 let mut corrupt = original.clone();
                 corrupt[4] = version;
-                std::fs::write(&log_path, &corrupt).unwrap();
-                let result = server.handle_pull_updates(&handle, &request);
+                let result = pull_from_log_bytes(&server, &handle, &request, &corrupt);
                 assert!(
                     result.is_err(),
                     "corrupt version {version} must not return replacement pages"
@@ -2058,8 +2107,8 @@ mod tests {
                     .expect("valid older log must request replacement");
                     assert!(is_nonportable_mvcc_log_error(&error));
                 }
-                std::fs::write(&log_path, header_only).unwrap();
-                let response = server.handle_pull_updates(&handle, &request).unwrap();
+                let response =
+                    pull_from_log_bytes(&server, &handle, &request, &header_only).unwrap();
                 let mut bytes = response.body.as_slice();
                 let header = PullUpdatesRespProtoBody::decode_length_delimited(&mut bytes).unwrap();
                 assert_eq!(
@@ -2073,7 +2122,207 @@ mod tests {
                 );
                 assert!(bytes.is_empty());
             }
-            std::fs::write(log_path, original).unwrap();
+        }
+    }
+
+    /// Runs a logical pull on `log` as if core had copied these bytes.
+    fn pull_from_log_bytes(
+        server: &TursoSyncServer,
+        handle: &DbHandle,
+        req: &PullUpdatesReqProtoBody,
+        log: &[u8],
+    ) -> Result<HttpResponse> {
+        let (db_size, fallback_revision, legacy_current_revision) =
+            logical_pull_fallback_state(&handle.conn.lock().unwrap())?;
+        server.logical_pull_response_from_log(
+            handle,
+            req,
+            log,
+            fallback_revision,
+            &legacy_current_revision,
+            db_size,
+        )
+    }
+
+    /// The server serves the log that core holds, not the bytes in the file.
+    /// A change to the file while the database is open does not change a
+    /// pull, and a file that is shorter than the log makes the pull fail.
+    #[test]
+    fn changes_to_the_log_file_of_an_open_database_are_not_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = plaintext_server(dir.path(), false);
+        let handle = server
+            .resolve_db(None)
+            .unwrap_or_else(|_| panic!("open source"));
+        {
+            let conn = handle.conn.lock().unwrap();
+            conn.execute("PRAGMA journal_mode=mvcc").unwrap();
+            conn.execute("CREATE TABLE items(value TEXT)").unwrap();
+            conn.execute("INSERT INTO items VALUES ('one')").unwrap();
+        }
+        let before = pull_logical(&server, &handle, "g1:o0").unwrap();
+        let log_path = logical_log_path(&handle.path).unwrap();
+        let original = std::fs::read(&log_path).unwrap();
+
+        let mut corrupt = original.clone();
+        corrupt[4] = 4;
+        std::fs::write(&log_path, &corrupt).unwrap();
+        let after = pull_logical(&server, &handle, "g1:o0").unwrap();
+        assert_eq!(after.0.server_revision, before.0.server_revision);
+        assert_eq!(after.1, before.1);
+
+        std::fs::write(&log_path, &original[..original.len() - 1]).unwrap();
+        let error = pull_logical(&server, &handle, "g1:o0").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("logical log is shorter than its end offset"),
+            "{error}"
+        );
+        std::fs::write(&log_path, &original).unwrap();
+    }
+
+    /// A crash can tear the first frame after the header. Recovery then ends
+    /// the log after the header, and a pull must report the header revision.
+    #[test]
+    fn header_with_torn_first_frame_keeps_the_header_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path;
+        {
+            let server = plaintext_server(dir.path(), false);
+            let handle = server
+                .resolve_db(None)
+                .unwrap_or_else(|_| panic!("open source"));
+            let conn = handle.conn.lock().unwrap().clone();
+            conn.execute("PRAGMA journal_mode=mvcc").unwrap();
+            log_path = logical_log_path(&handle.path).unwrap();
+            conn.close().unwrap();
+        }
+        assert_eq!(
+            std::fs::metadata(&log_path).unwrap().len(),
+            MVCC_LOG_HEADER_SIZE as u64
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .unwrap()
+            .write_all(&[0xAB; 100])
+            .unwrap();
+        let server = plaintext_server(dir.path(), false);
+        let handle = server
+            .resolve_db(None)
+            .unwrap_or_else(|_| panic!("open source"));
+        let revision = format!("g1:o{MVCC_LOG_HEADER_SIZE}");
+        for client_revision in ["g1:o0", revision.as_str()] {
+            let (header, body) = pull_logical(&server, &handle, client_revision).unwrap();
+            assert_eq!(header.server_revision, revision);
+            assert!(body.is_empty());
+        }
+    }
+
+    /// After a TRUNCATE checkpoint the log file is empty. The revision is
+    /// g1:o0 while the database is open and after it is opened again.
+    #[test]
+    fn revision_after_truncate_checkpoint_does_not_change_across_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let server = plaintext_server(dir.path(), false);
+            let handle = server
+                .resolve_db(None)
+                .unwrap_or_else(|_| panic!("open source"));
+            let conn = handle.conn.lock().unwrap().clone();
+            conn.execute("PRAGMA journal_mode=mvcc").unwrap();
+            conn.execute("CREATE TABLE items(value TEXT)").unwrap();
+            conn.execute("INSERT INTO items VALUES ('one')").unwrap();
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            let (header, body) = pull_logical(&server, &handle, "g1:o0").unwrap();
+            assert_eq!(header.server_revision, "g1:o0");
+            assert!(body.is_empty());
+            conn.close().unwrap();
+        }
+        let server = plaintext_server(dir.path(), false);
+        let handle = server
+            .resolve_db(None)
+            .unwrap_or_else(|_| panic!("open source"));
+        let (header, body) = pull_logical(&server, &handle, "g1:o0").unwrap();
+        assert_eq!(header.server_revision, "g1:o0");
+        assert!(body.is_empty());
+    }
+
+    /// With passive checkpoints the server reads the log file, as it did
+    /// before the copy from core existed. A pull returns the commits.
+    #[test]
+    fn passive_checkpoint_mode_serves_logical_pulls() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = plaintext_server_with_opts(
+            dir.path(),
+            DatabaseOpts::new().with_experimental_mvcc_passive_checkpoint(true),
+        );
+        let handle = server
+            .resolve_db(None)
+            .unwrap_or_else(|_| panic!("open source"));
+        let conn = handle.conn.lock().unwrap().clone();
+        conn.execute("PRAGMA journal_mode=mvcc").unwrap();
+        conn.execute("CREATE TABLE items(value TEXT)").unwrap();
+        conn.execute("INSERT INTO items VALUES ('one')").unwrap();
+        let log = std::fs::read(logical_log_path(&handle.path).unwrap()).unwrap();
+        let (header, body) = pull_logical(&server, &handle, "g1:o0").unwrap();
+        assert_eq!(header.server_revision, format!("g1:o{}", log.len()));
+        assert_eq!(body, normalize_mvcc_log(&log, None).unwrap().body.as_ref());
+
+        conn.execute("INSERT INTO items VALUES ('two')").unwrap();
+        let log = std::fs::read(logical_log_path(&handle.path).unwrap()).unwrap();
+        let (next, body) = pull_logical(&server, &handle, &header.server_revision).unwrap();
+        assert_eq!(next.server_revision, format!("g1:o{}", log.len()));
+        assert!(!body.is_empty());
+    }
+
+    /// A logical pull of an encrypted database through the whole request path:
+    /// the body is the normalized log file, and after a TRUNCATE checkpoint the
+    /// pull is empty at g1:o0.
+    #[test]
+    fn encrypted_logical_pull_serves_the_log() {
+        for cipher in [CipherMode::Aes256Gcm, CipherMode::Aegis256] {
+            let dir = tempfile::tempdir().unwrap();
+            let encryption =
+                SyncEncryption::new(cipher, Some(EncryptionKey::new_256([11; 32])), None).unwrap();
+            let path = dir.path().join("data");
+            let handle = open_db_handle(
+                &path,
+                &OpenConfig {
+                    vfs: None,
+                    flags: OpenFlags::Create,
+                    db_opts: DatabaseOpts::new(),
+                    max_open: 1,
+                    encryption: Some(encryption.clone()),
+                },
+            )
+            .unwrap();
+            {
+                let conn = handle.conn.lock().unwrap();
+                conn.execute("PRAGMA journal_mode=mvcc").unwrap();
+                conn.execute("CREATE TABLE secrets(value TEXT)").unwrap();
+                conn.execute("INSERT INTO secrets VALUES ('committed secret')")
+                    .unwrap();
+            }
+            let mut server = dir_server(dir.path());
+            server.encryption = Some(encryption);
+            let crypto = server.encryption.as_ref().unwrap().local_context().unwrap();
+            let log = std::fs::read(logical_log_path(path.to_str().unwrap()).unwrap()).unwrap();
+            let normalized = normalize_mvcc_log(&log, crypto.as_ref()).unwrap();
+            let (header, body) = pull_logical(&server, &handle, "g1:o0").unwrap();
+            assert_eq!(header.server_revision, format!("g1:o{}", log.len()));
+            assert_eq!(body, normalized.body.as_ref());
+
+            handle
+                .conn
+                .lock()
+                .unwrap()
+                .execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                .unwrap();
+            let (header, body) = pull_logical(&server, &handle, "g1:o0").unwrap();
+            assert_eq!(header.server_revision, "g1:o0");
+            assert!(body.is_empty());
         }
     }
 
@@ -2655,12 +2904,16 @@ mod tests {
         if directory {
             return dir_server(base);
         }
+        plaintext_server_with_opts(base, DatabaseOpts::new())
+    }
+
+    fn plaintext_server_with_opts(base: &Path, db_opts: DatabaseOpts) -> TursoSyncServer {
         let path = base.join("source.db");
         let db = Database::open_file_with_flags(
             Arc::new(turso_core::PlatformIO::new().unwrap()),
             path.to_str().unwrap(),
             OpenFlags::Create,
-            DatabaseOpts::new(),
+            db_opts,
             None,
             Arc::new(SqliteDialect),
         )

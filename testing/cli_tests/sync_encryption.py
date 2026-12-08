@@ -132,28 +132,46 @@ class EncryptedSync(unittest.TestCase):
                     Path(str(replica) + "-info"),
                 ])
                 if mvcc:
-                    before = run("scalar", "SELECT count(*) FROM items", remote="-")
-                    source_log = source.with_suffix(".db-log")
-                    original = source_log.read_bytes()
-                    corrupt = bytearray(original)
-                    self.assertEqual(corrupt[4], 3)
-                    corrupt[4] = 2  # Leave the header CRC invalid.
-                    source_log.write_bytes(corrupt)
-                    try:
-                        result = subprocess.run(
-                            [str(DRIVER), str(replica), url, "pull"],
-                            env=env, capture_output=True, text=True, timeout=30,
-                        )
-                        self.assertNotEqual(result.returncode, 0, result.stdout)
-                        self.assertIn("header checksum mismatch", result.stderr)
-                        after = run("scalar", "SELECT count(*) FROM items", remote="-")
-                        self.assertEqual(after["revision"], before["revision"])
-                        self.assertEqual(after["value"], before["value"])
-                    finally:
-                        source_log.write_bytes(original)
+                    # A lambda, not a nested def, keeps scenario under the ruff complexity limit.
+                    self.check_corrupt_log_on_disk(run, source, directory,
+                                                   lambda: (stop_server(process), start()),
+                                                   [str(DRIVER), str(replica), url, "pull"], env)
             finally:
                 stop_server(process)
                 log.close()
+
+    def check_corrupt_log_on_disk(self, run, source, directory, restart_server, pull_command, env):
+        before = run("scalar", "SELECT count(*) FROM items", remote="-")
+        source_log = source.with_suffix(".db-log")
+        original = source_log.read_bytes()
+        corrupt = bytearray(original)
+        self.assertEqual(corrupt[4], 3)
+        corrupt[4] = 2  # Leave the header CRC invalid.
+        source_log.write_bytes(corrupt)
+        try:
+            # The running server serves the log that it holds in
+            # memory, so a change to the file does not change a pull.
+            run("pull")
+            after = run("scalar", "SELECT count(*) FROM items", remote="-")
+            self.assertEqual(after["revision"], before["revision"])
+            self.assertEqual(after["value"], before["value"])
+            # A restarted server sees the corrupt log when it opens
+            # the database. Only directory mode opens it on the
+            # request; in single-database mode the server does not
+            # start, which is the job of the recovery tests.
+            if directory:
+                restart_server()
+                result = subprocess.run(pull_command, env=env, capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("Logical log header corrupt", result.stderr)
+                after = run("scalar", "SELECT count(*) FROM items", remote="-")
+                self.assertEqual(after["revision"], before["revision"])
+                self.assertEqual(after["value"], before["value"])
+        finally:
+            source_log.write_bytes(original)
+        run("pull")
+        after = run("scalar", "SELECT count(*) FROM items", remote="-")
+        self.assertEqual(after["value"], before["value"])
 
     def check_partial_checkpoint_reads(self, run, pipeline, cipher):
         if cipher:
