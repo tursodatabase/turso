@@ -15,8 +15,8 @@ use crate::translate::optimizer::access_method::{
     ChosenBtreeCandidate, ChosenInSeekCandidate,
 };
 use crate::translate::optimizer::constraints::{
-    analyze_binary_term_for_index, partial_index_predicate_terms, summarize_binary_term_for_index,
-    table_constraints_from_where_clause, Constraint, RangeConstraintRef, TableConstraints,
+    partial_index_predicate_terms, table_constraints_from_where_clause, Constraint,
+    RangeConstraintRef, TableConstraints,
 };
 use crate::translate::optimizer::cost::{
     estimate_rows_per_seek, estimate_seek_cost, rows_per_leaf_page_for_index, where_expr_steps,
@@ -760,21 +760,10 @@ impl<'p> AccessMethodSearch<'_, 'p> {
             rhs_table: table_reference,
             ..
         } = *self;
-        let JoinPlanningContext {
-            where_clause,
-            table_references,
-            subqueries,
-            resolver,
-            ..
-        } = *planning_context;
-        let table_id = table_reference.internal_id;
+        let where_clause = planning_context.where_clause;
         let indexes = planning_context
             .available_indexes
             .indexes_for_table(table_reference.internal_id);
-        let rowid_alias_column = table_reference
-            .columns()
-            .iter()
-            .position(|c| c.is_rowid_alias());
 
         // Collect AND terms that:
         // 1. Reference this table
@@ -792,17 +781,7 @@ impl<'p> AccessMethodSearch<'_, 'p> {
                 continue;
             }
 
-            let Some(summary) = summarize_binary_term_for_index(
-                &term.expr,
-                table_id,
-                table_reference,
-                where_clause,
-                indexes,
-                rowid_alias_column,
-                table_references,
-                subqueries,
-                resolver,
-            ) else {
+            let Some(summary) = self.summarize_binary_term_for_index(&term.expr) else {
                 continue;
             };
 
@@ -877,21 +856,12 @@ impl<'p> AccessMethodSearch<'_, 'p> {
         let unique_branches = selected_branches
             .into_iter()
             .map(|branch| {
-                let analyzed = analyze_binary_term_for_index(
-                    &where_clause[branch.where_term_idx].expr,
-                    branch.where_term_idx,
-                    table_id,
-                    table_reference,
-                    where_clause,
-                    indexes,
-                    rowid_alias_column,
-                    table_references,
-                    subqueries,
-                    planning_context.schema,
-                    planning_context.params,
-                    resolver,
-                )
-                .expect("multi-index prepass accepted a term that full analysis rejected");
+                let analyzed = self
+                    .analyze_binary_term_for_index(
+                        &where_clause[branch.where_term_idx].expr,
+                        branch.where_term_idx,
+                    )
+                    .expect("multi-index prepass accepted a term that full analysis rejected");
 
                 turso_assert_eq!(analyzed.constraint.table_col_pos, branch.table_col_pos);
 
