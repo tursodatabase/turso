@@ -751,3 +751,20 @@ expect {
     p_pkey|0|n
 }
 
+# The dependency of a foreign key on an index in pg_depend is the index in
+# conindid, not a partial index on the same columns.
+test fk-pg-depend-index-is-conindid {
+    CREATE TABLE p (id int, u int);
+    CREATE UNIQUE INDEX pp ON p (u) WHERE u > 0;
+    CREATE UNIQUE INDEX pu ON p (u);
+    CREATE TABLE c (b int CONSTRAINT f REFERENCES p (u));
+    SELECT refobjid::regclass::text, refobjsubid, deptype FROM pg_depend
+    WHERE classid = 'pg_constraint'::regclass
+      AND objid = (SELECT oid FROM pg_constraint WHERE conname = 'f')
+      AND refobjid <> 'c'::regclass
+    ORDER BY 1, 2;
+}
+expect {
+    p|2|n
+    pu|0|n
+}
