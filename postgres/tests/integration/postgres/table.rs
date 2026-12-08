@@ -428,6 +428,76 @@ fn refused_drop_quotes_names_and_names_the_schema_the_search_path_lacks() {
     );
 }
 
+/// The DETAIL of a refused DROP gives the foreign keys and the views that
+/// depend on the dropped table or index in the order in which they were
+/// made, as PostgreSQL 18 gives them.
+#[test]
+fn refused_drop_names_the_foreign_keys_that_depend_on_the_relation() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE p (id int PRIMARY KEY, u int)",
+        "CREATE UNIQUE INDEX pu ON p (u)",
+        "CREATE TABLE c1 (b int REFERENCES p, x int, CONSTRAINT second FOREIGN KEY (x) REFERENCES p)",
+        "CREATE VIEW v AS SELECT id FROM p",
+        "CREATE VIEW w AS SELECT id FROM v",
+        "CREATE VIEW a AS SELECT u FROM p",
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.c3 (b int REFERENCES p (u))",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+
+    let error = conn.execute("DROP TABLE p").unwrap_err();
+    assert_eq!(error.sqlstate, "2BP01");
+    assert_eq!(
+        error.message,
+        "cannot drop table p because other objects depend on it"
+    );
+    assert_eq!(
+        error.detail.as_deref(),
+        Some(
+            "constraint c1_b_fkey on table c1 depends on table p\n\
+             constraint second on table c1 depends on table p\n\
+             view v depends on table p\n\
+             view w depends on view v\n\
+             view a depends on table p\n\
+             constraint c3_b_fkey on table s.c3 depends on table p"
+        )
+    );
+    assert_eq!(
+        error.hint.as_deref(),
+        Some("Use DROP ... CASCADE to drop the dependent objects too.")
+    );
+
+    let error = conn.execute("DROP INDEX pu").unwrap_err();
+    assert_eq!(error.sqlstate, "2BP01");
+    assert_eq!(
+        error.message,
+        "cannot drop index pu because other objects depend on it"
+    );
+    assert_eq!(
+        error.detail.as_deref(),
+        Some("constraint c3_b_fkey on table s.c3 depends on index pu")
+    );
+
+    let error = conn.execute("DROP TABLE p, c1").unwrap_err();
+    assert_eq!(error.sqlstate, "2BP01");
+    assert_eq!(
+        error.message,
+        "cannot drop desired object(s) because other objects depend on them"
+    );
+    assert_eq!(
+        error.detail.as_deref(),
+        Some(
+            "view v depends on table p\n\
+             view w depends on view v\n\
+             view a depends on table p\n\
+             constraint c3_b_fkey on table s.c3 depends on table p"
+        )
+    );
+}
+
 #[test]
 fn failed_drop_of_several_relations_drops_none() {
     let db = TempDatabase::builder().build();
