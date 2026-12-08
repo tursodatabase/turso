@@ -80,6 +80,16 @@ impl Zone {
         Some(Zone::new(Vec::new(), types, 0, Some(rule)))
     }
 
+    /// The offset of a zone that never changes it, which is the only kind that has one without a date.
+    pub fn fixed_offset(&self) -> Option<Offset<'_>> {
+        let unchanging = self.transitions.is_empty()
+            && self
+                .rule
+                .as_ref()
+                .is_none_or(|rule| rule.daylight.is_none());
+        unchanging.then(|| self.types[0].offset())
+    }
+
     /// The offset in effect at the UTC instant `utc`, in seconds since 1970-01-01.
     pub fn offset_at(&self, utc: i64) -> Offset<'_> {
         self.segment(utc).current.offset()

@@ -13,7 +13,7 @@ mod reader;
 mod tzif;
 mod zone;
 
-pub use data::{zone, NamedZone};
+pub use data::{lookup, zone, FoundZone, NamedZone};
 pub use zone::{Offset, Resolved, Zone};
 
 pub const MAGIC: &[u8; 4] = b"TZDB";

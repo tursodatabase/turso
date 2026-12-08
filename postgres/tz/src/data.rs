@@ -43,6 +43,40 @@ fn text(reader: &mut Reader<'static>) -> &'static str {
     std::str::from_utf8(take(reader, length)).expect("zones.bin has UTF-8 names")
 }
 
+/// A zone that a name stands for.
+#[derive(Debug)]
+pub enum FoundZone {
+    Database(NamedZone),
+    Posix { name: String, zone: Box<Zone> },
+}
+
+impl FoundZone {
+    pub fn name(&self) -> &str {
+        match self {
+            FoundZone::Database(named) => named.name,
+            FoundZone::Posix { name, .. } => name,
+        }
+    }
+
+    pub fn zone(&self) -> &Zone {
+        match self {
+            FoundZone::Database(named) => named.zone,
+            FoundZone::Posix { zone, .. } => zone,
+        }
+    }
+}
+
+/// The zone of the database called `name`, or else the zone of the POSIX TZ string `name`.
+pub fn lookup(name: &str) -> Option<FoundZone> {
+    if let Some(named) = zone(name) {
+        return Some(FoundZone::Database(named));
+    }
+    Some(FoundZone::Posix {
+        name: name.to_owned(),
+        zone: Box::new(Zone::from_posix(name)?),
+    })
+}
+
 /// The zone called `name`, in any letter case, or a link to it.
 pub fn zone(name: &str) -> Option<NamedZone> {
     let database = database();

@@ -1,5 +1,5 @@
 use crate::civil::{days_from_civil, SECONDS_PER_DAY};
-use crate::{zone, Offset, Zone};
+use crate::{lookup, zone, Offset, Zone};
 
 fn instant(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> i64 {
     days_from_civil(year, month, day) * SECONDS_PER_DAY + hour * 3600 + minute * 60 + second
@@ -213,4 +213,32 @@ fn offsets_and_local_times_agree_with_postgres() {
         checked += 1;
     }
     assert!(checked > 1000);
+}
+
+#[test]
+fn only_a_zone_that_never_changes_has_a_fixed_offset() {
+    assert_eq!(named("Asia/Tokyo").fixed_offset(), None);
+    assert_eq!(
+        named("Etc/GMT+5").fixed_offset().unwrap().utc_offset,
+        -18000
+    );
+    assert_eq!(named("UTC").fixed_offset().unwrap().abbreviation, "UTC");
+    assert!(Zone::from_posix("<+03>-3")
+        .unwrap()
+        .fixed_offset()
+        .is_some());
+    assert!(Zone::from_posix("EST5EDT")
+        .unwrap()
+        .fixed_offset()
+        .is_none());
+}
+
+#[test]
+fn a_lookup_prefers_the_database_and_falls_back_to_a_posix_string() {
+    assert_eq!(lookup("europe/helsinki").unwrap().name(), "Europe/Helsinki");
+    assert_eq!(lookup("EST5EDT").unwrap().name(), "EST5EDT");
+    let posix = lookup("XYZ5ABC").unwrap();
+    assert_eq!(posix.name(), "XYZ5ABC");
+    assert_eq!(posix.zone().offset_at(0).utc_offset, -18000);
+    assert!(lookup("nonsense").is_none());
 }
