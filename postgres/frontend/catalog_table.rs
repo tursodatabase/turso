@@ -275,6 +275,12 @@ impl Catalog {
         self.rows.key_columns()
     }
 
+    /// The position of the column with the oid of the object that a row
+    /// belongs to.
+    pub(crate) fn object_oid_column(&self) -> usize {
+        self.object.oid_column
+    }
+
     /// Whether a statement can write the row with the key `key`: insert it,
     /// delete it or replace it. The object that the row belongs to decides,
     /// as [`is_writable_object`] says.
