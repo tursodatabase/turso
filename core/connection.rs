@@ -20,6 +20,8 @@ use crate::types::IOResult;
 use crate::types::{WalFrameInfo, WalState};
 #[cfg(feature = "fs")]
 use crate::util::{OpenMode, OpenOptions};
+use crate::vdbe::builder::ProgramBuilder;
+use crate::vdbe::insn::Insn;
 use crate::vdbe::MvccCommitStateMachine;
 #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
 use crate::Page;
@@ -412,10 +414,11 @@ impl TriggerStack {
 }
 
 /// A boolean setting of the connection that the compiler reads into prepared
-/// statements. Only `Connection::set_compiled_flag` and
-/// `Connection::set_pragma_flag` change it. After a change through the first
-/// method, each prepared statement prepares again before it runs. The second
-/// method leaves that to the `Expire` instruction of the PRAGMA, as in SQLite.
+/// statements. Only `Connection::store_setting` changes it. After a change
+/// through the Rust API (`Connection::set_compiled_flag`), each prepared
+/// statement prepares again before it runs. A flag PRAGMA
+/// (`Connection::set_pragma_flag`) leaves that to its `Expire` instruction, as
+/// in SQLite.
 pub(crate) struct CompiledFlag(AtomicBool);
 
 impl CompiledFlag {
@@ -428,18 +431,22 @@ impl CompiledFlag {
     }
 }
 
-/// A compiled flag that a PRAGMA changes.
+/// The name of each `CompiledFlag` of a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PragmaFlag {
+pub(crate) enum CompiledSetting {
     ForeignKeys,
     DeferForeignKeys,
     IgnoreCheckConstraints,
     AutomaticIndex,
     QueryOnly,
+    TxReadOnly,
     RequireWhere,
     CountChanges,
+    DqsDml,
     FullColumnNames,
     ShortColumnNames,
+    TriggersEnabled,
+    WritesStoredValues,
 }
 
 /// Database connection handle.
@@ -1730,7 +1737,7 @@ impl Connection {
     }
 
     pub fn set_foreign_keys_enabled(&self, enable: bool) {
-        self.set_compiled_flag(&self.fk_pragma, enable);
+        self.set_compiled_flag(CompiledSetting::ForeignKeys, enable);
     }
 
     pub fn foreign_keys_enabled(&self) -> bool {
@@ -1754,7 +1761,7 @@ impl Connection {
     /// `SQLITE_DBCONFIG_ENABLE_TRIGGER` rule). Already-prepared statements are
     /// unaffected until they are reprepared.
     pub fn set_triggers_enabled(&self, enable: bool) {
-        self.set_compiled_flag(&self.triggers_enabled, enable);
+        self.set_compiled_flag(CompiledSetting::TriggersEnabled, enable);
     }
 
     pub fn triggers_enabled(&self) -> bool {
@@ -1762,7 +1769,7 @@ impl Connection {
     }
 
     pub(crate) fn set_writes_stored_values(&self, enable: bool) {
-        self.set_compiled_flag(&self.writes_stored_values, enable);
+        self.set_compiled_flag(CompiledSetting::WritesStoredValues, enable);
     }
 
     pub(crate) fn writes_stored_values(&self) -> bool {
@@ -1772,10 +1779,7 @@ impl Connection {
     /// Like SQLite, turning the pragma off also drops every counted foreign
     /// key violation, including those of DEFERRABLE INITIALLY DEFERRED keys.
     pub fn set_defer_foreign_keys(&self, enable: bool) {
-        self.set_compiled_flag(&self.defer_fk_pragma, enable);
-        if !enable {
-            self.clear_deferred_foreign_key_violations();
-        }
+        self.set_compiled_flag(CompiledSetting::DeferForeignKeys, enable);
     }
 
     pub fn defer_foreign_keys(&self) -> bool {
@@ -1783,7 +1787,7 @@ impl Connection {
     }
 
     pub fn set_check_constraints_ignored(&self, ignore: bool) {
-        self.set_compiled_flag(&self.check_constraints_pragma, ignore);
+        self.set_compiled_flag(CompiledSetting::IgnoreCheckConstraints, ignore);
     }
 
     pub fn check_constraints_ignored(&self) -> bool {
@@ -3603,7 +3607,7 @@ impl Connection {
     }
 
     pub fn set_query_only(&self, value: bool) {
-        self.set_compiled_flag(&self.query_only, value);
+        self.set_compiled_flag(CompiledSetting::QueryOnly, value);
     }
 
     pub fn is_tx_read_only(&self) -> bool {
@@ -3611,7 +3615,7 @@ impl Connection {
     }
 
     pub fn set_tx_read_only(&self, value: bool) {
-        self.set_compiled_flag(&self.tx_read_only, value);
+        self.set_compiled_flag(CompiledSetting::TxReadOnly, value);
     }
 
     pub fn set_vdbe_trace(&self, value: bool) {
@@ -3635,7 +3639,7 @@ impl Connection {
     }
 
     pub fn set_dml_require_where(&self, value: bool) {
-        self.set_compiled_flag(&self.dml_require_where, value);
+        self.set_compiled_flag(CompiledSetting::RequireWhere, value);
     }
 
     pub fn get_count_changes(&self) -> bool {
@@ -3643,7 +3647,7 @@ impl Connection {
     }
 
     pub fn set_count_changes(&self, value: bool) {
-        self.set_compiled_flag(&self.count_changes, value);
+        self.set_compiled_flag(CompiledSetting::CountChanges, value);
     }
 
     pub fn get_dqs_dml(&self) -> bool {
@@ -3651,7 +3655,7 @@ impl Connection {
     }
 
     pub fn set_dqs_dml(&self, value: bool) {
-        self.set_compiled_flag(&self.dqs_dml, value);
+        self.set_compiled_flag(CompiledSetting::DqsDml, value);
     }
 
     pub fn get_full_column_names(&self) -> bool {
@@ -3659,7 +3663,7 @@ impl Connection {
     }
 
     pub fn set_full_column_names(&self, value: bool) {
-        self.set_compiled_flag(&self.full_column_names, value);
+        self.set_compiled_flag(CompiledSetting::FullColumnNames, value);
     }
 
     pub fn get_short_column_names(&self) -> bool {
@@ -3667,40 +3671,61 @@ impl Connection {
     }
 
     pub fn set_short_column_names(&self, value: bool) {
-        self.set_compiled_flag(&self.short_column_names, value);
+        self.set_compiled_flag(CompiledSetting::ShortColumnNames, value);
     }
 
-    /// Set a setting that the compiler reads. A change increments the prepare
-    /// generation, so that a statement prepared with the old value is
-    /// prepared again before it runs.
-    fn set_compiled_flag(&self, flag: &CompiledFlag, value: bool) {
-        if flag.0.swap(value, Ordering::AcqRel) != value {
+    /// Set a setting that the compiler reads, through the Rust API. A change
+    /// increments the prepare generation, so that a statement prepared with
+    /// the old value is prepared again before it runs.
+    fn set_compiled_flag(&self, setting: CompiledSetting, value: bool) {
+        if self.store_setting(setting, value) {
             self.bump_prepare_context_generation();
         }
     }
 
-    /// Set a flag while the PRAGMA that changes it is prepared. As in SQLite,
+    /// Set a flag while the PRAGMA that changes it is prepared, and add the
+    /// `Expire` instruction to the program of the PRAGMA. As in SQLite,
     /// statements prepared from now on see the new value, but a statement
-    /// that is already prepared keeps its program until the PRAGMA runs its
-    /// `Expire` instruction. Thus a PRAGMA that is prepared and not run does
-    /// not change the statements that were prepared before it.
-    pub(crate) fn set_pragma_flag(&self, flag: PragmaFlag, value: bool) {
-        let compiled = match flag {
-            PragmaFlag::ForeignKeys => &self.fk_pragma,
-            PragmaFlag::DeferForeignKeys => &self.defer_fk_pragma,
-            PragmaFlag::IgnoreCheckConstraints => &self.check_constraints_pragma,
-            PragmaFlag::AutomaticIndex => &self.automatic_index_pragma,
-            PragmaFlag::QueryOnly => &self.query_only,
-            PragmaFlag::RequireWhere => &self.dml_require_where,
-            PragmaFlag::CountChanges => &self.count_changes,
-            PragmaFlag::FullColumnNames => &self.full_column_names,
-            PragmaFlag::ShortColumnNames => &self.short_column_names,
-        };
-        compiled.0.store(value, Ordering::Release);
-        if flag == PragmaFlag::DeferForeignKeys && !value {
+    /// that is already prepared keeps its program until the PRAGMA runs
+    /// `Expire`. Thus a PRAGMA that is prepared and not run does not change
+    /// the statements that were prepared before it.
+    pub(crate) fn set_pragma_flag(
+        &self,
+        program: &mut ProgramBuilder,
+        setting: CompiledSetting,
+        value: bool,
+    ) {
+        self.store_setting(setting, value);
+        program.emit_insn(Insn::Expire);
+    }
+
+    /// Store a compiled flag and do the side effects of its new value.
+    /// Returns whether the value changed.
+    fn store_setting(&self, setting: CompiledSetting, value: bool) -> bool {
+        let changed = self.compiled_flag(setting).0.swap(value, Ordering::AcqRel) != value;
+        if setting == CompiledSetting::DeferForeignKeys && !value {
             // Like SQLite, turning the pragma off also drops every counted
             // foreign key violation.
             self.clear_deferred_foreign_key_violations();
+        }
+        changed
+    }
+
+    fn compiled_flag(&self, setting: CompiledSetting) -> &CompiledFlag {
+        match setting {
+            CompiledSetting::ForeignKeys => &self.fk_pragma,
+            CompiledSetting::DeferForeignKeys => &self.defer_fk_pragma,
+            CompiledSetting::IgnoreCheckConstraints => &self.check_constraints_pragma,
+            CompiledSetting::AutomaticIndex => &self.automatic_index_pragma,
+            CompiledSetting::QueryOnly => &self.query_only,
+            CompiledSetting::TxReadOnly => &self.tx_read_only,
+            CompiledSetting::RequireWhere => &self.dml_require_where,
+            CompiledSetting::CountChanges => &self.count_changes,
+            CompiledSetting::DqsDml => &self.dqs_dml,
+            CompiledSetting::FullColumnNames => &self.full_column_names,
+            CompiledSetting::ShortColumnNames => &self.short_column_names,
+            CompiledSetting::TriggersEnabled => &self.triggers_enabled,
+            CompiledSetting::WritesStoredValues => &self.writes_stored_values,
         }
     }
 

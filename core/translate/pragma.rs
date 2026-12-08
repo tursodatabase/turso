@@ -13,7 +13,7 @@ use super::foreign_key_check::translate_foreign_key_check;
 use super::integrity_check::{
     translate_integrity_check, translate_quick_check, MAX_INTEGRITY_CHECK_ERRORS,
 };
-use crate::connection::PragmaFlag;
+use crate::connection::CompiledSetting;
 use crate::function::Func;
 use crate::namespace::{mangle_name, NamespaceId, NamespaceRef};
 use crate::pragma::pragma_for;
@@ -462,14 +462,12 @@ fn update_pragma(
         }
         PragmaName::FullColumnNames => {
             let enabled = parse_pragma_enabled(&value);
-            connection.set_pragma_flag(PragmaFlag::FullColumnNames, enabled);
-            program.emit_insn(Insn::Expire);
+            connection.set_pragma_flag(program, CompiledSetting::FullColumnNames, enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::ShortColumnNames => {
             let enabled = parse_pragma_enabled(&value);
-            connection.set_pragma_flag(PragmaFlag::ShortColumnNames, enabled);
-            program.emit_insn(Insn::Expire);
+            connection.set_pragma_flag(program, CompiledSetting::ShortColumnNames, enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::LegacyFileFormat | PragmaName::EmptyResultCallbacks => {
@@ -750,39 +748,33 @@ fn update_pragma(
         PragmaName::ForeignKeys => {
             if connection.get_auto_commit() {
                 let enabled = parse_pragma_enabled(&value);
-                connection.set_pragma_flag(PragmaFlag::ForeignKeys, enabled);
-                program.emit_insn(Insn::Expire);
+                connection.set_pragma_flag(program, CompiledSetting::ForeignKeys, enabled);
             }
             Ok(TransactionMode::None)
         }
         PragmaName::IAmADummy | PragmaName::RequireWhere => {
             let enabled = parse_pragma_enabled(&value);
-            connection.set_pragma_flag(PragmaFlag::RequireWhere, enabled);
-            program.emit_insn(Insn::Expire);
+            connection.set_pragma_flag(program, CompiledSetting::RequireWhere, enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::CountChanges => {
             let enabled = parse_pragma_enabled(&value);
-            connection.set_pragma_flag(PragmaFlag::CountChanges, enabled);
-            program.emit_insn(Insn::Expire);
+            connection.set_pragma_flag(program, CompiledSetting::CountChanges, enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::DeferForeignKeys => {
             let enabled = parse_pragma_enabled(&value);
-            connection.set_pragma_flag(PragmaFlag::DeferForeignKeys, enabled);
-            program.emit_insn(Insn::Expire);
+            connection.set_pragma_flag(program, CompiledSetting::DeferForeignKeys, enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::IgnoreCheckConstraints => {
             let enabled = parse_pragma_enabled(&value);
-            connection.set_pragma_flag(PragmaFlag::IgnoreCheckConstraints, enabled);
-            program.emit_insn(Insn::Expire);
+            connection.set_pragma_flag(program, CompiledSetting::IgnoreCheckConstraints, enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::AutomaticIndex => {
             let enabled = parse_pragma_enabled(&value);
-            connection.set_pragma_flag(PragmaFlag::AutomaticIndex, enabled);
-            program.emit_insn(Insn::Expire);
+            connection.set_pragma_flag(program, CompiledSetting::AutomaticIndex, enabled);
             Ok(TransactionMode::None)
         }
         #[cfg(target_vendor = "apple")]
@@ -1739,8 +1731,7 @@ fn query_pragma(
                         )));
                     }
                 };
-                connection.set_pragma_flag(PragmaFlag::QueryOnly, is_query_only);
-                program.emit_insn(Insn::Expire);
+                connection.set_pragma_flag(program, CompiledSetting::QueryOnly, is_query_only);
                 return Ok(TransactionMode::None);
             };
 
