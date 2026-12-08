@@ -4721,6 +4721,19 @@ impl Pager {
 
     #[instrument(skip_all, level = Level::DEBUG)]
     #[aristo::intent("A commit frame must reach stable storage via fsync before the transaction is reported as durable\n", id = "aristos:wal_commit_requires_fsync", verify = "full", parent = "wal_protocol_correctness")]
+    #[aristo::intent(
+        "With data_sync_retry off, a failed WAL fsync of a commit panics before the \
+         commit reports success. The check runs where Wal::sync returns the error, \
+         where WaitSync reads the finished completion, and in CommitInfo::reset when \
+         the rollback runs after the commit yielded. A failed fsync can make the \
+         kernel drop dirty WAL pages, so a later fsync that succeeds does not make the \
+         earlier frames durable. An aborted completion comes from IO::cancel, not \
+         from the kernel, so it is not a failure. The WAL header fsync, the \
+         checkpoint fsyncs and wal_insert_end do not follow this rule yet.",
+        verify = "neural",
+        id = "wal_commit_fsync_failure_is_fatal",
+        parent = "wal_protocol_correctness"
+    )]
     fn commit_wal_inner(
         &self,
         allowed_auto_actions: WalAutoActions,
