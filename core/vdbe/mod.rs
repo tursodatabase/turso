@@ -788,7 +788,9 @@ enum ActiveOpState {
     Delete(OpDeleteState),
     Destroy(OpDestroyState),
     IdxDelete(OpIdxDeleteState),
-    IntegrityCheck(OpIntegrityCheckState),
+    // Boxed: the opcode is rare, and its state is one of the two largest.
+    // The slot of each statement is as large as its largest unboxed state.
+    IntegrityCheck(Box<OpIntegrityCheckState>),
     OpenEphemeral(OpOpenEphemeralState),
     Program(OpProgramState),
     NewRowid(OpNewRowidState),
@@ -798,7 +800,8 @@ enum ActiveOpState {
     Column(OpColumnState),
     Transaction(OpTransactionState),
     Attach(OpAttachState),
-    JournalMode(OpJournalModeState),
+    // Boxed for the reason of `IntegrityCheck`.
+    JournalMode(Box<OpJournalModeState>),
     ParseSchema(OpParseSchemaState),
     HashBuild(Option<OpHashBuildState>),
     HashProbe(Option<OpHashProbeState>),
@@ -840,6 +843,12 @@ struct ActiveOpStateSlot {
 
 macro_rules! active_state_accessor {
     ($name:ident, $variant:ident, $ty:ty, $init:expr) => {
+        active_state_accessor!(@accessor $name, $variant, $ty, $init, |state| state);
+    };
+    (boxed $name:ident, $variant:ident, $ty:ty, $init:expr) => {
+        active_state_accessor!(@accessor $name, $variant, $ty, Box::new($init), |state| &mut **state);
+    };
+    (@accessor $name:ident, $variant:ident, $ty:ty, $init:expr, |$state:ident| $inner:expr) => {
         fn $name(&mut self) -> &mut $ty {
             if matches!(self.state, ActiveOpState::None) {
                 // None owns nothing, so skip the drop glue of the enum that
@@ -850,7 +859,7 @@ macro_rules! active_state_accessor {
                 ));
             }
             match &mut self.state {
-                ActiveOpState::$variant(state) => state,
+                ActiveOpState::$variant($state) => $inner,
                 state => unreachable!(
                     "active opcode state mismatch: expected {}, got {:?}",
                     stringify!($variant),
@@ -916,7 +925,7 @@ impl ActiveOpStateSlot {
         OpIdxDeleteState::Seeking
     );
     active_state_accessor!(
-        integrity_check,
+        boxed integrity_check,
         IntegrityCheck,
         OpIntegrityCheckState,
         OpIntegrityCheckState::Start
@@ -961,7 +970,7 @@ impl ActiveOpStateSlot {
     );
     active_state_accessor!(attach, Attach, OpAttachState, OpAttachState::default());
     active_state_accessor!(
-        journal_mode,
+        boxed journal_mode,
         JournalMode,
         OpJournalModeState,
         OpJournalModeState::default()
