@@ -959,9 +959,7 @@ pub trait Dialect: Send + Sync + 'static {
 
     /// What ALTER TABLE DROP COLUMN does with a constraint that uses the
     /// dropped column. See [DropColumnInConstraint].
-    fn drop_column_in_constraint(&self) -> DropColumnInConstraint {
-        DropColumnInConstraint::Refuse
-    }
+    fn drop_column_in_constraint(&self) -> DropColumnInConstraint;
 
     /// Decides a cast of `operand` to the type `target`, as written. `source`
     /// gives the type of the operand, and is only called by a dialect that

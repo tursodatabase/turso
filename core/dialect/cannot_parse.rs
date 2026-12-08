@@ -53,6 +53,10 @@ impl Dialect for DialectThatCannotParse {
     fn checks(&self) -> &dyn DialectChecks {
         self
     }
+
+    fn drop_column_in_constraint(&self) -> crate::dialect::DropColumnInConstraint {
+        crate::dialect::DropColumnInConstraint::Refuse
+    }
 }
 
 /// Unit tests attach databases through the API, so ATTACH is permitted. This

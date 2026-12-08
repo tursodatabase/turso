@@ -925,6 +925,10 @@ impl Dialect for SecretTableDialect {
         &SqliteDialect
     }
 
+    fn drop_column_in_constraint(&self) -> turso_core::dialect::DropColumnInConstraint {
+        turso_core::dialect::DropColumnInConstraint::Refuse
+    }
+
     fn role_has_privilege(
         &self,
         _schema: &Schema,

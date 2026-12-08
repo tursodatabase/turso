@@ -100,6 +100,10 @@ impl Dialect for TestDialect {
         &SqliteDialect
     }
 
+    fn drop_column_in_constraint(&self) -> turso_core::dialect::DropColumnInConstraint {
+        turso_core::dialect::DropColumnInConstraint::Refuse
+    }
+
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         self.statement_parse_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(sql) = sql.strip_prefix("test: ") {
@@ -221,6 +225,10 @@ impl Dialect for StrictTestDialect {
 
     fn checks(&self) -> &dyn DialectChecks {
         &SqliteDialect
+    }
+
+    fn drop_column_in_constraint(&self) -> turso_core::dialect::DropColumnInConstraint {
+        turso_core::dialect::DropColumnInConstraint::Refuse
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -629,6 +637,10 @@ impl Dialect for NoFunctionsDialect {
         &SqliteDialect
     }
 
+    fn drop_column_in_constraint(&self) -> turso_core::dialect::DropColumnInConstraint {
+        turso_core::dialect::DropColumnInConstraint::Refuse
+    }
+
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         SqliteDialect.parse_internal(sql)
     }
@@ -712,6 +724,10 @@ impl Dialect for ShoutingUpperDialect {
 
     fn checks(&self) -> &dyn DialectChecks {
         &SqliteDialect
+    }
+
+    fn drop_column_in_constraint(&self) -> turso_core::dialect::DropColumnInConstraint {
+        turso_core::dialect::DropColumnInConstraint::Refuse
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -843,6 +859,10 @@ impl Dialect for NoMinusForTextDialect {
 
     fn checks(&self) -> &dyn DialectChecks {
         &SqliteDialect
+    }
+
+    fn drop_column_in_constraint(&self) -> turso_core::dialect::DropColumnInConstraint {
+        turso_core::dialect::DropColumnInConstraint::Refuse
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -1659,6 +1679,10 @@ impl Dialect for NamespacesAndOwnBuilderDialect {
         &SqliteDialect
     }
 
+    fn drop_column_in_constraint(&self) -> turso_core::dialect::DropColumnInConstraint {
+        turso_core::dialect::DropColumnInConstraint::Refuse
+    }
+
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         SqliteDialect.parse_internal(sql)
     }
@@ -1858,6 +1882,10 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
 
     fn checks(&self) -> &dyn DialectChecks {
         &SqliteDialect
+    }
+
+    fn drop_column_in_constraint(&self) -> turso_core::dialect::DropColumnInConstraint {
+        turso_core::dialect::DropColumnInConstraint::Refuse
     }
 
     fn catalog(&self) -> &dyn turso_core::Catalog {
@@ -2183,6 +2211,10 @@ impl Dialect for DialectThatKeepsNan {
         &SqliteDialect
     }
 
+    fn drop_column_in_constraint(&self) -> turso_core::dialect::DropColumnInConstraint {
+        turso_core::dialect::DropColumnInConstraint::Refuse
+    }
+
     fn nan_is_a_value(&self) -> bool {
         true
     }
@@ -2384,6 +2416,10 @@ impl Dialect for LabelledDialect {
 
     fn checks(&self) -> &dyn DialectChecks {
         &SqliteDialect
+    }
+
+    fn drop_column_in_constraint(&self) -> turso_core::dialect::DropColumnInConstraint {
+        turso_core::dialect::DropColumnInConstraint::Refuse
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
