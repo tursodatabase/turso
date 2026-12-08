@@ -108,8 +108,12 @@ pub fn translate(
                 query_mode,
                 schema.ident_rules(),
                 capture_data_changes_info,
-                // These options will be extended whithin each translate program
-                ProgramBuilderOpts::new(1, 32, 2),
+                // The translation of each statement extends these options.
+                // Room for 16 labels, because the list of labels of a simple
+                // INSERT grew two times from room for 2. The builder drops the
+                // list when it builds the program, so the program does not keep
+                // this room.
+                ProgramBuilderOpts::new(1, 32, 16),
             )
         })?;
     program.set_mvcc_enabled(connection.mvcc_enabled());
