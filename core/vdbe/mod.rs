@@ -1274,7 +1274,7 @@ pub struct ProgramState {
     fk_deferred_violations_when_stmt_started: AtomicIsize,
     /// Immediate foreign key violations tracked during the active statement.
     /// If non-empty at statement end, the statement subtransaction rolls back.
-    pub(crate) fk_violations: StmtFkViolations,
+    fk_violations: StmtFkViolations,
     uses_subjournal: bool,
     /// Whether this statement is an active write inside an explicit transaction.
     pub(crate) is_active_write: bool,
@@ -2163,6 +2163,17 @@ impl ProgramState {
         self.fk_violations = violations;
     }
 
+    /// Resets the statement's immediate FK violation state to empty.
+    pub(crate) fn clear_fk_immediate_violations(&mut self) {
+        self.fk_violations.clear();
+    }
+
+    /// Keeps the first RESTRICT violation that `FkRestrict` leaves for the
+    /// end of the statement (see [StmtFkViolations::pending_error]).
+    pub(crate) fn record_fk_restrict(&mut self, error: LimboError) {
+        self.fk_violations.record_restrict(error);
+    }
+
     /// Takes the statement's immediate FK violation state, resetting it to empty.
     pub(crate) fn take_fk_immediate_violations(&mut self) -> StmtFkViolations {
         std::mem::take(&mut self.fk_violations)
@@ -2228,11 +2239,11 @@ struct PendingFkRestrictViolation {
 }
 
 impl StmtFkViolations {
-    pub(crate) fn count(&self) -> isize {
+    fn count(&self) -> isize {
         self.count
     }
 
-    pub(crate) fn clear(&mut self) {
+    fn clear(&mut self) {
         self.count = 0;
         self.open_violation = OpenFkViolation::None;
         self.restrict_violation = None;
@@ -2275,7 +2286,7 @@ impl StmtFkViolations {
         }
     }
 
-    pub(crate) fn record_restrict(&mut self, error: LimboError) {
+    fn record_restrict(&mut self, error: LimboError) {
         if self.restrict_violation.is_none() {
             self.restrict_violation = Some(PendingFkRestrictViolation {
                 error,
@@ -2284,7 +2295,7 @@ impl StmtFkViolations {
         }
     }
 
-    pub(crate) fn pending_error(&self) -> Option<LimboError> {
+    fn pending_error(&self) -> Option<LimboError> {
         let has_open_count = self.count > 0;
         match (has_open_count, &self.restrict_violation) {
             (false, None) => None,

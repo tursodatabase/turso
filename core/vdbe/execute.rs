@@ -5295,7 +5295,7 @@ pub fn op_transaction_inner(
                                 connection.fk_deferred_violations.load(Ordering::Acquire),
                                 Ordering::SeqCst,
                             );
-                            state.fk_violations.clear();
+                            state.clear_fk_immediate_violations();
                         }
                         if let Some(mv_store) = mv_store.as_ref() {
                             // Attached MVCC DB: open an MvStore savepoint.
@@ -18296,10 +18296,10 @@ pub fn op_fk_restrict(
     // this RESTRICT violation so earlier actions and later repairs finish
     // before statement end picks the earliest surviving violation. A queue of
     // trigger events for each statement would replace this.
-    if state.fk_violations.count() == 0 {
+    if state.get_fk_immediate_violations_during_stmt() == 0 {
         return Err(error.into());
     }
-    state.fk_violations.record_restrict(error);
+    state.record_fk_restrict(error);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
