@@ -996,13 +996,18 @@ enum CommandContext {
     DropSchema {
         schema: String,
     },
-    /// One statement of a DROP of tables or views with CASCADE.
-    Cascade,
+    /// One statement of a DROP of tables or views with CASCADE. `relations`
+    /// are all the relations that the DROP removes.
+    Cascade {
+        relations: Arc<[Relation]>,
+    },
     /// One statement of a DROP of several tables or views without CASCADE.
-    DropSeveral,
+    DropSeveral {
+        relations: Arc<[Relation]>,
+    },
     /// One statement of a TRUNCATE of several tables.
     TruncateSeveral {
-        tables: Arc<[Relation]>,
+        relations: Arc<[Relation]>,
     },
 }
 
@@ -1138,21 +1143,47 @@ impl DeferredExecution {
                 }
                 result.map_err(|error| unsupported_cascade_to_other_schemas(&schema, error))
             }
-            CommandContext::Cascade => self
-                .run_phase_inner(inner)
-                .map_err(unsupported_cascade_to_other_objects),
-            CommandContext::DropSeveral => self
-                .run_phase_inner(inner)
-                .map_err(crate::error::several_dropped_objects_have_dependents),
-            CommandContext::TruncateSeveral { tables } => {
-                let tables = Arc::clone(tables);
-                let state = session_state(&conn)?;
-                state.set_truncated_tables(Some(tables));
-                let result = self.run_phase_inner(inner);
-                state.set_truncated_tables(None);
-                result
+            CommandContext::Cascade { relations } => {
+                let relations = Arc::clone(relations);
+                self.run_removing_together(inner, relations)
+                    .map_err(unsupported_cascade_to_other_objects)
+            }
+            CommandContext::DropSeveral { relations } => {
+                let relations = Arc::clone(relations);
+                self.run_removing_together(inner, relations)
+                    .map_err(crate::error::several_dropped_objects_have_dependents)
+            }
+            CommandContext::TruncateSeveral { relations } => {
+                let relations = Arc::clone(relations);
+                self.run_removing_together(inner, relations)
             }
         }
+    }
+
+    /// Runs one statement of a DROP or TRUNCATE that removes `relations`
+    /// together. As in PostgreSQL, a foreign key between two of them does not
+    /// stop the removal, even in a cycle, so the statement runs without
+    /// foreign key enforcement. `check_table_removal` refuses foreign keys
+    /// from tables outside `relations`, and the savepoint around the
+    /// statements undoes the ones that ran before a refusal.
+    fn run_removing_together(
+        &mut self,
+        inner: &mut Statement,
+        relations: Arc<[Relation]>,
+    ) -> Result<IOResult<()>> {
+        let conn = Arc::clone(&self.pg_conn.conn);
+        let state = session_state(&conn)?;
+        state.set_removed_together(Some(relations));
+        let foreign_keys_enabled = conn.foreign_keys_enabled();
+        if foreign_keys_enabled {
+            conn.set_foreign_keys_enabled(false);
+        }
+        let result = self.run_phase_inner(inner);
+        if foreign_keys_enabled {
+            conn.set_foreign_keys_enabled(true);
+        }
+        state.set_removed_together(None);
+        result
     }
 
     fn run_phase_inner(&mut self, inner: &mut Statement) -> Result<IOResult<()>> {
@@ -3145,8 +3176,7 @@ fn ast_statement(stmt: ast::Stmt) -> DeferredStatement {
 
 /// The DROP statements that `stmt` runs, one for each relation: the
 /// relations it names, and with CASCADE the views that read them. A relation
-/// is dropped after the views that read it and the dropped tables that
-/// reference it by a foreign key.
+/// is dropped after the views among them that read it.
 fn drop_relations_commands(
     conn: &Arc<Connection>,
     stmt: &PgDropRelationsStmt,
@@ -3171,49 +3201,46 @@ fn drop_relations_commands(
             ));
         }
     }
-    for relation in dropped {
+    for relation in &dropped {
         let target_sql = targets
             .iter()
-            .find(|(target, _)| *target == relation)
+            .find(|(target, _)| target == relation)
             .map(|(_, sql)| sql.clone());
-        statements.extend(target_sql.or_else(|| drop_view_sql(&schema, &relation)));
+        statements.extend(target_sql.or_else(|| drop_view_sql(&schema, relation)));
     }
+    let relations: Arc<[Relation]> = dropped.into();
     Ok(statements
         .into_iter()
         .map(|sql| DeferredStatement {
             command: DeferredCommand::Postgres(sql),
             context: if stmt.cascade {
-                CommandContext::Cascade
+                CommandContext::Cascade {
+                    relations: Arc::clone(&relations),
+                }
             } else {
-                CommandContext::DropSeveral
+                CommandContext::DropSeveral {
+                    relations: Arc::clone(&relations),
+                }
             },
         })
         .collect())
 }
 
-/// The TRUNCATE statements that `stmt` runs, one for each table, with
-/// referencing tables truncated before the tables they reference.
+/// The TRUNCATE statements that `stmt` runs, one for each table.
 fn truncate_commands(
     conn: &Arc<Connection>,
     stmt: &PgTruncateStmt,
 ) -> Result<Vec<DeferredStatement>> {
-    let schema = conn.current_schema();
     let (mut statements, targets) =
         resolve_relation_targets(conn, &stmt.names, |quoted| format!("TRUNCATE {quoted}"));
-    let relations: Vec<Relation> = targets.iter().map(|(target, _)| target.clone()).collect();
-    let ordered = in_drop_order(&schema, &relations, false);
-    for relation in &ordered {
-        if let Some((_, sql)) = targets.iter().find(|(target, _)| target == relation) {
-            statements.push(sql.clone());
-        }
-    }
-    let tables: Arc<[Relation]> = ordered.into();
+    let relations: Arc<[Relation]> = targets.iter().map(|(target, _)| target.clone()).collect();
+    statements.extend(targets.into_iter().map(|(_, sql)| sql));
     Ok(statements
         .into_iter()
         .map(|sql| DeferredStatement {
             command: DeferredCommand::Postgres(sql),
             context: CommandContext::TruncateSeveral {
-                tables: Arc::clone(&tables),
+                relations: Arc::clone(&relations),
             },
         })
         .collect())
@@ -3306,22 +3333,11 @@ fn foreign_key_from_outside(schema: &Schema, dropped: &[Relation]) -> Option<(St
 }
 
 /// `relations` in an order in which they can be dropped: each one after the
-/// views that depend on it in pg_depend, and each table after the tables among
-/// `relations` whose foreign keys reference it. With `with_dependents` those
-/// views are all in the result; otherwise only the ones among `relations` are.
+/// views that depend on it in pg_depend. With `with_dependents` those views
+/// are all in the result; otherwise only the ones among `relations` are.
 fn in_drop_order(schema: &Schema, relations: &[Relation], with_dependents: bool) -> Vec<Relation> {
-    fn visit(
-        schema: &Schema,
-        index: usize,
-        relations: &[Relation],
-        with_dependents: bool,
-        visited: &mut [bool],
-        order: &mut Vec<Relation>,
-    ) {
-        if std::mem::replace(&mut visited[index], true) {
-            return;
-        }
-        let relation = &relations[index];
+    let mut order: Vec<Relation> = Vec::new();
+    for relation in relations {
         for dependent in crate::catalog::relation_dependents(schema, relation.0, &relation.1) {
             let DependentObject::View { namespace, name } = dependent.object;
             let view = (namespace, name);
@@ -3329,48 +3345,11 @@ fn in_drop_order(schema: &Schema, relations: &[Relation], with_dependents: bool)
                 order.push(view);
             }
         }
-        for (child_index, child) in relations.iter().enumerate() {
-            if child_index != index && table_references(schema, child, relation) {
-                visit(
-                    schema,
-                    child_index,
-                    relations,
-                    with_dependents,
-                    visited,
-                    order,
-                );
-            }
-        }
         if !order.contains(relation) {
             order.push(relation.clone());
         }
     }
-
-    let mut visited = vec![false; relations.len()];
-    let mut order = Vec::new();
-    for index in 0..relations.len() {
-        visit(
-            schema,
-            index,
-            relations,
-            with_dependents,
-            &mut visited,
-            &mut order,
-        );
-    }
     order
-}
-
-/// Whether table `child` has a foreign key referencing table `parent`.
-fn table_references(schema: &Schema, child: &Relation, parent: &Relation) -> bool {
-    schema
-        .get_btree_table(child.0, &child.1)
-        .is_some_and(|table| {
-            table
-                .foreign_keys
-                .iter()
-                .any(|fk| fk.parent_namespace == parent.0 && fk.parent_table.is(&parent.1))
-        })
 }
 
 /// The statement that drops view `view`, when its namespace has a name.

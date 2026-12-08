@@ -10,7 +10,7 @@ pub(crate) enum SettingScope {
     Transaction,
 }
 
-pub(crate) type TruncatedTables = Arc<[(NamespaceId, String)]>;
+pub(crate) type RemovedTogether = Arc<[(NamespaceId, String)]>;
 
 #[derive(Default)]
 pub(crate) struct PgSessionState {
@@ -21,9 +21,9 @@ pub(crate) struct PgSessionState {
     /// text back when it stores the function, and with this the frontend
     /// does not parse the text a second time.
     created_function: Mutex<Option<(String, crate::sql_functions::Definition)>>,
-    /// Tables being truncated together by a multi-table TRUNCATE statement,
-    /// so each table's check skips foreign keys from the others.
-    truncated_tables: Mutex<Option<TruncatedTables>>,
+    /// The relations that the running DROP or TRUNCATE removes together.
+    /// `check_table_removal` ignores the foreign keys among them.
+    removed_together: Mutex<Option<RemovedTogether>>,
 }
 
 impl PgSessionState {
@@ -50,12 +50,12 @@ impl PgSessionState {
         }
     }
 
-    pub(crate) fn set_truncated_tables(&self, tables: Option<TruncatedTables>) {
-        *self.truncated_tables.lock().unwrap() = tables;
+    pub(crate) fn set_removed_together(&self, relations: Option<RemovedTogether>) {
+        *self.removed_together.lock().unwrap() = relations;
     }
 
-    pub(crate) fn truncated_tables(&self) -> Option<TruncatedTables> {
-        self.truncated_tables.lock().unwrap().clone()
+    pub(crate) fn removed_together(&self) -> Option<RemovedTogether> {
+        self.removed_together.lock().unwrap().clone()
     }
 
     /// Keeps a statement of `PREPARE`. Fails when the session has one with
