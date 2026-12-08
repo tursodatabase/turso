@@ -5,7 +5,7 @@ use crate::types::IOResultOr;
 use turso_macros::spec;
 
 use crate::mvcc::clock::LogicalClock;
-use crate::mvcc::database::read_set::{CursorReadRanges, OpenRange};
+use crate::mvcc::database::read_set::{CursorReadRanges, FkRead, OpenRange};
 use crate::mvcc::database::{
     create_seek_range, ChainView, IndexKeyProbe, MVTableId, MvStore, MvccReadSnapshot, Row, RowID,
     RowKey, RowVersions, SortableIndexKey, TxSharedState,
@@ -678,9 +678,10 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     }
 
     /// Makes the cursor record the key ranges that it reads, if its transaction records
-    /// them. `fk_cursor` tells whether a foreign key check or action opened the cursor.
-    pub(crate) fn with_read_ranges(mut self, fk_cursor: bool) -> Self {
-        if let Some(check) = self.tx_shared.read_tracking.range_check(fk_cursor) {
+    /// them. `fk_read` is how the cursor reads for a foreign key check or action, or None
+    /// when it does not read for one.
+    pub(crate) fn with_read_ranges(mut self, fk_read: Option<FkRead>) -> Self {
+        if let Some(check) = self.tx_shared.read_tracking.range_check(fk_read) {
             self.tx_shared
                 .read_set
                 .lock()

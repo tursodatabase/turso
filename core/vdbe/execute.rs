@@ -1374,7 +1374,7 @@ pub fn op_open_read(
                         btree_cursor,
                     )?
                     .with_work_counters(cursor_work.clone())
-                    .with_read_ranges(false),
+                    .with_read_ranges(program.fk_reads.get(*cursor_id)),
                 )))
             } else {
                 Ok(OpenedBTree::Plain(btree_cursor))
@@ -13801,7 +13801,7 @@ pub fn op_open_write(
                         btree_cursor,
                     )?
                     .with_work_counters(cursor_work.clone())
-                    .with_read_ranges(false),
+                    .with_read_ranges(program.fk_reads.get(*cursor_id)),
                 )))
             } else if mv_store.is_some() {
                 Err(LimboError::InternalError(
@@ -16574,7 +16574,8 @@ pub fn op_open_dup(
                             cursor,
                         )?
                         .with_work_counters(state.cursor_work.clone())
-                        .with_read_ranges(false),
+                        // The copy reads for the same purpose as the cursor it copies.
+                        .with_read_ranges(program.fk_reads.get(*original_cursor_id)),
                     ))
                 } else {
                     OpenedBTree::Plain(cursor)

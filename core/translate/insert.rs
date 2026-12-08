@@ -3,6 +3,7 @@ use crate::ast::{
     self, Expr, InsertBody, OneSelect, QualifiedName, ResolveType, ResultColumn, TriggerEvent,
     TriggerTime, Upsert, UpsertDo, With,
 };
+use crate::mvcc::database::read_set::FkRead;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ColumnLayout;
 use crate::security::permission::Object;
@@ -4492,7 +4493,7 @@ pub fn emit_fk_child_insert_checks(
             })
             .expect("parent btree");
         if fk_ref.parent_uses_rowid {
-            let pcur = open_read_table(program, &parent_tbl, database_id);
+            let pcur = open_read_table(program, &parent_tbl, database_id, Some(FkRead::Probe))?;
 
             // first child col carries rowid
             let (i_child, col_child) = child_tbl.get_column(&fk_ref.fk.child_columns[0]).unwrap();
@@ -4597,7 +4598,7 @@ pub fn emit_fk_child_insert_checks(
                 program.preassign_label_to_next_insn(mismatch);
             }
 
-            let icur = open_read_index(program, idx, database_id);
+            let icur = open_read_index(program, idx, database_id, Some(FkRead::Probe))?;
 
             // Build NEW child probe from child NEW values, apply parent-index affinities.
             let probe = {

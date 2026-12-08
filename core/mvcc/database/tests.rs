@@ -1214,7 +1214,7 @@ fn recording_table_cursor(
         )),
     )
     .unwrap()
-    .with_read_ranges(false)
+    .with_read_ranges(None)
 }
 
 /// A read range of rowids: its lower and upper bound.
@@ -1255,11 +1255,12 @@ fn current_rowid(cursor: &mut impl CursorTrait) -> Option<i64> {
 }
 
 /// Only a BEGIN CONCURRENT transaction that can write records reads: all of them at
-/// SERIALIZABLE, and those of foreign key cursors at REPEATABLE READ.
+/// SERIALIZABLE, and those of foreign key cursors at REPEATABLE READ. A foreign key probe
+/// checks the existence of keys, and each other read checks versions.
 #[test]
 fn test_read_tracking_at_begin() {
     use crate::TransactionMode;
-    use read_set::RangeCheck;
+    use read_set::{FkRead, RangeCheck};
     let cases = [
         (
             TransactionMode::Concurrent,
@@ -1305,14 +1306,23 @@ fn test_read_tracking_at_begin() {
             "{mode:?} {isolation:?} read_only={read_only}"
         );
     }
-    let checks = [ReadTracking::Off, ReadTracking::FkOnly, ReadTracking::All]
-        .map(|tracking| (tracking.range_check(false), tracking.range_check(true)));
+    let checks = [ReadTracking::Off, ReadTracking::FkOnly, ReadTracking::All].map(|tracking| {
+        [None, Some(FkRead::Probe), Some(FkRead::Scan)].map(|fk_read| tracking.range_check(fk_read))
+    });
     assert_eq!(
         checks,
         [
-            (None, None),
-            (None, Some(RangeCheck::Existence)),
-            (Some(RangeCheck::Versions), Some(RangeCheck::Existence)),
+            [None, None, None],
+            [
+                None,
+                Some(RangeCheck::Existence),
+                Some(RangeCheck::Versions)
+            ],
+            [
+                Some(RangeCheck::Versions),
+                Some(RangeCheck::Existence),
+                Some(RangeCheck::Versions)
+            ],
         ]
     );
 }
@@ -1500,7 +1510,7 @@ fn test_seek_to_write_at_current_row_keeps_open_range() {
         .unwrap()
         .with_work_counters(work.clone());
         let mut cursor = if records {
-            cursor.with_read_ranges(false)
+            cursor.with_read_ranges(None)
         } else {
             cursor
         };
@@ -1634,7 +1644,7 @@ fn test_read_range_of_index_prefix_seek_is_the_prefix() {
         Box::new(BTreeCursor::new(pager, -i64::from(index_id), 2)),
     )
     .unwrap()
-    .with_read_ranges(false);
+    .with_read_ranges(None);
     let prefix = ImmutableRecord::from_values(&[Value::from_i64(3)], 1).unwrap();
     let found = cursor
         .seek(

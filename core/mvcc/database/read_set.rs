@@ -52,24 +52,41 @@ impl ReadTracking {
     }
 
     /// The check of the ranges that a cursor records, or None when the cursor records
-    /// nothing. `fk_cursor` tells whether a foreign key check or action opened the cursor.
-    pub(crate) fn range_check(self, fk_cursor: bool) -> Option<RangeCheck> {
-        match (self, fk_cursor) {
-            (Self::Off, _) | (Self::FkOnly, false) => None,
-            (Self::FkOnly | Self::All, true) => Some(RangeCheck::Existence),
-            (Self::All, false) => Some(RangeCheck::Versions),
+    /// nothing. `fk_read` is how the cursor reads for a foreign key check or action, or
+    /// None when it does not read for one.
+    pub(crate) fn range_check(self, fk_read: Option<FkRead>) -> Option<RangeCheck> {
+        match (self, fk_read) {
+            (Self::Off, _) | (Self::FkOnly, None) => None,
+            (Self::FkOnly | Self::All, Some(FkRead::Probe)) => Some(RangeCheck::Existence),
+            (Self::FkOnly | Self::All, Some(FkRead::Scan)) | (Self::All, None) => {
+                Some(RangeCheck::Versions)
+            }
         }
     }
+}
+
+/// How a cursor reads for a foreign key check or a foreign key action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FkRead {
+    /// The cursor reads keys that hold the values of the foreign key columns: the rowid of
+    /// a parent, or a probe of a parent UNIQUE index or of a child index. A change of such
+    /// a value removes a key and adds another, so a check of the existence of keys finds
+    /// it.
+    Probe,
+    /// The cursor reads rows and compares the values of their foreign key columns, as a
+    /// scan of a child table without an index on those columns does. A change of such a
+    /// value keeps the key of the row, so only a check of its versions finds it.
+    Scan,
 }
 
 /// What COMMIT checks in a recorded range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RangeCheck {
-    /// A SERIALIZABLE read: each version in the range that began or ended after the
-    /// transaction began is a conflict.
+    /// A SERIALIZABLE read, or an [`FkRead::Scan`]: each version in the range that began
+    /// or ended after the transaction began is a conflict.
     Versions,
-    /// A foreign key check: a key of the range is a conflict only if it exists at the
-    /// end of the transaction and not at its begin, or the opposite.
+    /// An [`FkRead::Probe`]: a key of the range is a conflict only if it exists at the end
+    /// of the transaction and not at its begin, or the opposite.
     Existence,
 }
 

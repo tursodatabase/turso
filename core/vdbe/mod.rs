@@ -2511,6 +2511,10 @@ pub struct PreparedProgram {
     pub write_databases: BitSet,
     /// Set of attached database indices that need read transactions.
     pub read_databases: BitSet,
+    /// How cursors read for foreign key checks and actions. In a BEGIN CONCURRENT
+    /// transaction, the MVCC cursors of these reads record the key ranges that they read,
+    /// so that COMMIT can check them (see `ReadTracking`).
+    pub(crate) fk_reads: builder::FkReads,
     /// Whether the program frees a b-tree (`Insn::Destroy`) or the storage of an
     /// index method (`Insn::IndexMethodDestroy`), as DROP TABLE and DROP INDEX do.
     pub destroys_btree: bool,
