@@ -568,7 +568,16 @@ struct PreparedParentUpdateKey<'a> {
 
 struct PreparedParentUpdateKeys<'a> {
     keys: Vec<PreparedParentUpdateKey<'a>>,
-    runs: Vec<(usize, &'a [ResolvedFkRef])>,
+    runs: Vec<ParentKeyRun<'a>>,
+}
+
+/// Consecutive foreign keys, in `affected_parent_fks` order, that reference
+/// the same parent key.
+#[derive(Clone, Copy)]
+struct ParentKeyRun<'a> {
+    /// The index of the parent key in `PreparedParentUpdateKeys::keys`.
+    key_idx: usize,
+    fks: &'a [ResolvedFkRef],
 }
 
 /// Emits all pre-rewrite foreign key checks for an updated row (UPDATE and
@@ -651,7 +660,7 @@ pub fn emit_fk_update_checks(
     )?;
 
     // Phase 2: Parent OLD checks, in dialect.foreign_key_order().
-    for &(key_idx, fks) in &prepared.runs {
+    for &ParentKeyRun { key_idx, fks } in &prepared.runs {
         let key = &prepared.keys[key_idx];
         let skip = program.allocate_label();
         let changed = program.allocate_label();
@@ -695,7 +704,7 @@ pub fn emit_fk_update_checks(
     }
 
     // Phase 4: Parent NEW repair decrements.
-    for &(key_idx, fks) in &prepared.runs {
+    for &ParentKeyRun { key_idx, fks } in &prepared.runs {
         let key = &prepared.keys[key_idx];
         let skip = program.allocate_label();
         let all_immediate = fks.iter().all(|fk| !resolver.fk_is_deferred(&fk.fk));
@@ -835,7 +844,7 @@ fn prepare_parent_update_keys<'a>(
         key_indices.push(key_idx);
     }
 
-    let mut runs: Vec<(usize, &'a [ResolvedFkRef])> = Vec::new();
+    let mut runs: Vec<ParentKeyRun<'a>> = Vec::new();
     let mut run_start = 0;
     while run_start < key_indices.len() {
         let key_idx = key_indices[run_start];
@@ -843,7 +852,10 @@ fn prepare_parent_update_keys<'a>(
         while run_end < key_indices.len() && key_indices[run_end] == key_idx {
             run_end += 1;
         }
-        runs.push((key_idx, &affected_parent_fks[run_start..run_end]));
+        runs.push(ParentKeyRun {
+            key_idx,
+            fks: &affected_parent_fks[run_start..run_end],
+        });
         run_start = run_end;
     }
 
