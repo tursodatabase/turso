@@ -76,10 +76,11 @@ pub struct FunctionScope<'a> {
 /// the parameters, so the optimizer sees what the function computes.
 pub struct SqlFunction {
     /// A name that finds this function with any search path, such as
-    /// `public.f`. An expression stored in the schema calls the function
-    /// by this name, so the expression keeps its function when the search
-    /// path changes.
-    pub qualified_name: String,
+    /// `public.f`: it names the namespace of the function. An expression
+    /// stored in the schema calls the function by this name, so the
+    /// expression keeps its function when the search path changes, as the
+    /// name of a table does that a view stores.
+    pub qualified_name: ast::FunctionName,
     /// The type of the value that a call returns. A call that the engine
     /// has not compiled the body in place of yet, such as one in a column
     /// default that is checked against its column, has this type.

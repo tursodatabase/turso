@@ -204,9 +204,9 @@ fn bind_function_name(expr: &mut ast::Expr, resolver: &Resolver) -> Result<bool>
     let Some(function) = resolver.catalog.resolve_sql_function(name, args.len())? else {
         return Ok(false);
     };
-    if name.unqualified() == Some(function.qualified_name.as_str()) {
+    if *name == function.qualified_name {
         return Ok(false);
     }
-    *name = ast::Name::exact(function.qualified_name).into();
+    *name = function.qualified_name;
     Ok(true)
 }

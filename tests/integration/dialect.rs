@@ -250,13 +250,13 @@ impl Dialect for TestDialect {
             },
             schema_expr: Default::default(),
         };
-        let name = match name.namespace() {
+        let function = match name.namespace() {
             None => name.name.as_str(),
             // The namespace fns has test_twice under the name twice.
             Some("fns") if name.name.as_str() == "twice" => "test_twice",
             Some(_) => return Ok(SqlFunctionLookup::None),
         };
-        let body = match name.to_ascii_lowercase().as_str() {
+        let body = match function.to_ascii_lowercase().as_str() {
             // Reads its parameter once.
             "test_twice" => Expr::Binary(parameter(), Operator::Multiply, two()),
             // Reads its parameter twice.
@@ -316,7 +316,7 @@ impl Dialect for TestDialect {
             _ => return Ok(SqlFunctionLookup::None),
         };
         Ok(SqlFunctionLookup::Found(SqlFunction {
-            qualified_name: name.to_string(),
+            qualified_name: name.clone(),
             return_type: turso_core::ast::Type {
                 name: "INTEGER".to_string(),
                 size: None,

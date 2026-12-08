@@ -32,9 +32,8 @@ use turso_pg_parser::sqlstate::{
     SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_PARAMETER,
 };
 use turso_pg_parser::translator::{
-    parse_sql_function_definition, qualified_function_name, split_function_name,
-    FunctionPlannerHints, FunctionVolatility, PgCreateFunctionStmt, PgDropFunctionStmt,
-    PgFunctionTarget, SqlFunctionDefinition, SqlFunctionParameter,
+    parse_sql_function_definition, FunctionPlannerHints, FunctionVolatility, PgCreateFunctionStmt,
+    PgDropFunctionStmt, PgFunctionTarget, SqlFunctionDefinition, SqlFunctionParameter,
 };
 
 use crate::error::{not_supported, sqlstate_error};
@@ -82,21 +81,33 @@ pub(crate) struct Definition {
 /// PostgreSQL stores the oid of the function that a default, a CHECK
 /// constraint or a view calls, so the call keeps its function when the
 /// search path changes. tursopg stores a name, so the name that the engine
-/// gets with the function has the schema that the function is found in now.
+/// gets with the function has the schema that the function is found in now
+/// as its namespace.
 pub(crate) fn resolve_sql_function(
     scope: &FunctionScope<'_>,
-    name: &str,
+    name: &ast::FunctionName,
     argument_count: usize,
     argument_types: Option<&dyn Fn() -> Vec<OperandType>>,
 ) -> turso_core::Result<SqlFunctionLookup> {
-    let (schema_name, function_name) = split_function_name(name);
-    let function = match find_functions(scope, name, argument_count)? {
+    let schema_name = name.namespace();
+    let function_name = name.name.as_str();
+    let function = match find_functions(scope, schema_name, function_name, argument_count)? {
         Candidates::None => {
-            // The engine matches the names of its functions without regard to
-            // case, and PostgreSQL matches them exactly. No function of tursopg
-            // itself has an uppercase letter in its name, so a name with one
-            // that no user defined names no function.
-            if schema_name.is_some() && function_name.bytes().any(|b| b.is_ascii_uppercase()) {
+            let names_no_function = match schema_name {
+                // The engine matches the names of its functions without
+                // regard to case, and PostgreSQL matches them exactly. No
+                // function of tursopg itself has an uppercase letter in its
+                // name, so a name with one that no user defined names no
+                // function.
+                Some(_) => function_name.bytes().any(|b| b.is_ascii_uppercase()),
+                // tursopg gives the engine its own functions of a schema,
+                // such as auth.uid(), under the name `schema.function`,
+                // which is the name that the engine looks up for a call that
+                // names a schema. A call that names no schema finds no such
+                // function.
+                None => function_name.contains('.'),
+            };
+            if names_no_function {
                 return Err(sqlstate_error(
                     SQLSTATE_UNDEFINED_FUNCTION,
                     format!("no such function: {name}"),
@@ -134,8 +145,11 @@ pub(crate) fn resolve_sql_function(
     };
     let definition = function.definition()?;
     let qualified_name = match schema_name {
-        Some(_) => name.to_string(),
-        None => qualified_function_name(function.schema_name(scope.schema)?, function_name),
+        Some(_) => name.clone(),
+        None => ast::FunctionName::in_namespace(
+            ast::Name::exact(function.schema_name(scope.schema)?.to_string()),
+            name.name.clone(),
+        ),
     };
     // translate_function_body casts the body to the return type.
     let ast::Expr::Cast {
@@ -310,11 +324,11 @@ pub(crate) struct PrintedCall {
 /// schema out when the search path finds the function without it.
 pub(crate) fn printed_call(
     conn: &Connection,
-    name: &str,
+    name: &ast::FunctionName,
     argument_count: usize,
 ) -> Option<PrintedCall> {
-    let (schema_name, function_name) = split_function_name(name);
-    let schema_name = schema_name?;
+    let schema_name = name.namespace()?;
+    let function_name = name.name.as_str();
     let namespace = schema_namespace(schema_name, conn.qualifier(schema_name)).ok()?;
     let schema = conn.current_schema();
     let functions = &schema_state::schema_state(&schema)?.functions;
@@ -348,8 +362,8 @@ pub(crate) fn printed_call(
     })
 }
 
-/// The functions that users defined that a call of `name`, as the translated
-/// statement names it, with `argument_count` arguments can call.
+/// The functions that users defined that a call with `argument_count`
+/// arguments can call.
 enum Candidates<'a> {
     None,
     /// The first schema that has the name and the number of arguments, when
@@ -364,12 +378,15 @@ enum Candidates<'a> {
     },
 }
 
+/// The functions that a call of `function_name` with `argument_count`
+/// arguments can call. `schema_name` is the schema that the call names, if
+/// it names one.
 fn find_functions<'a>(
     scope: &'a FunctionScope<'_>,
-    name: &str,
+    schema_name: Option<&str>,
+    function_name: &str,
     argument_count: usize,
 ) -> turso_core::Result<Candidates<'a>> {
-    let (schema_name, function_name) = split_function_name(name);
     let namespaces = match schema_name {
         Some(schema_name) => {
             let namespace = schema_namespace(schema_name, scope.qualifiers.get(schema_name))?;
@@ -870,8 +887,8 @@ fn dependents_of(
         &mut |owner_namespace, owner, expr| {
             if let ast::Expr::FunctionCall { name, args, .. } = expr {
                 let is_call = args.len() == function.argument_count
-                    && name.unqualified().map(split_function_name)
-                        == Some((Some(schema_name), function.name.as_str()));
+                    && name.namespace() == Some(schema_name)
+                    && name.name.as_str() == function.name;
                 if is_call && outside != Some(owner_namespace) {
                     let owner = owner.to_string();
                     if !dependents.contains(&owner) {
