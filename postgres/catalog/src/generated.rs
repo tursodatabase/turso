@@ -4,7 +4,7 @@
 // `cargo run -p turso_pg_catalog_gen`.
 
 use crate::builtin_rows::{put, Array, CatalogRow, CatalogRows, Vector};
-use crate::builtin_catalog::{CatalogTable, BuiltinRows, BuiltinCatalog, RowSink};
+use crate::builtin_catalog::{CatalogTable, BuiltinRows, BuiltinCatalog, ObjectCatalog, RowObject, RowSink};
 use crate::pinned::PinRule;
 use crate::Oid;
 
@@ -263,6 +263,7 @@ impl CatalogTable for PgAggregate {
     const CREATE_SQL: &'static str = PgAggregate::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgAggregate::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["regproc", "char", "int2", "regproc", "regproc", "regproc", "regproc", "regproc", "regproc", "regproc", "regproc", "bool", "bool", "char", "char", "oid", "oid", "int4", "oid", "int4", "text", "text"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgProc as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_AGGREGATE_CATALOG.rows;
 }
 
@@ -321,6 +322,7 @@ impl CatalogTable for PgAm {
     const CREATE_SQL: &'static str = PgAm::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgAm::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "regproc", "char"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgAm as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_AM_CATALOG.rows;
 }
 
@@ -1323,6 +1325,7 @@ impl CatalogTable for PgAmop {
     const CREATE_SQL: &'static str = PgAmop::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgAmop::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "oid", "oid", "int2", "char", "oid", "oid", "oid"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgAmop as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_AMOP_CATALOG.rows;
 }
 
@@ -2090,6 +2093,7 @@ impl CatalogTable for PgAmproc {
     const CREATE_SQL: &'static str = PgAmproc::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgAmproc::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "oid", "oid", "int2", "regproc"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgAmproc as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_AMPROC_CATALOG.rows;
 }
 
@@ -2141,6 +2145,7 @@ impl CatalogTable for PgAttrdef {
     const CREATE_SQL: &'static str = PgAttrdef::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgAttrdef::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "int2", "pg_node_tree"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgAttrdef as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_ATTRDEF_CATALOG.rows;
 }
 
@@ -5370,6 +5375,7 @@ impl CatalogTable for PgAttribute {
     const CREATE_SQL: &'static str = PgAttribute::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgAttribute::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "int2", "int2", "int4", "int2", "bool", "char", "char", "char", "bool", "bool", "bool", "char", "char", "bool", "bool", "int2", "oid", "int2", "_aclitem", "_text", "_text", "anyarray"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgClass as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_ATTRIBUTE_CATALOG.rows;
 }
 
@@ -5429,6 +5435,7 @@ impl CatalogTable for PgAuthMembers {
     const CREATE_SQL: &'static str = PgAuthMembers::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgAuthMembers::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "oid", "oid", "bool", "bool", "bool"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgAuthMembers as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_AUTH_MEMBERS_CATALOG.rows;
 }
 
@@ -5505,6 +5512,7 @@ impl CatalogTable for PgAuthid {
     const CREATE_SQL: &'static str = PgAuthid::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgAuthid::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "bool", "bool", "bool", "bool", "bool", "bool", "bool", "int4", "text", "timestamptz"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgAuthid as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_AUTHID_CATALOG.rows;
 }
 
@@ -5793,6 +5801,7 @@ impl CatalogTable for PgCast {
     const CREATE_SQL: &'static str = PgCast::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgCast::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "oid", "oid", "char", "char"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgCast as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_CAST_CATALOG.rows;
 }
 
@@ -6290,6 +6299,7 @@ impl CatalogTable for PgClass {
     const CREATE_SQL: &'static str = PgClass::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgClass::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "oid", "oid", "oid", "oid", "oid", "oid", "int4", "float4", "int4", "int4", "oid", "bool", "bool", "char", "char", "int2", "int2", "bool", "bool", "bool", "bool", "bool", "bool", "char", "bool", "oid", "xid", "xid", "_aclitem", "_text", "pg_node_tree"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgClass as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_CLASS_CATALOG.rows;
 }
 
@@ -7229,6 +7239,7 @@ impl CatalogTable for PgCollation {
     const CREATE_SQL: &'static str = PgCollation::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgCollation::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "oid", "char", "bool", "int4", "text", "text", "text", "text", "text"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgCollation as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_COLLATION_CATALOG.rows;
 }
 
@@ -7501,6 +7512,7 @@ impl CatalogTable for PgConstraint {
     const CREATE_SQL: &'static str = PgConstraint::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgConstraint::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "char", "bool", "bool", "bool", "bool", "oid", "oid", "oid", "oid", "oid", "char", "char", "char", "bool", "int2", "bool", "bool", "_int2", "_int2", "_oid", "_oid", "_oid", "_int2", "_oid", "pg_node_tree"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgConstraint as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_CONSTRAINT_CATALOG.rows;
 }
 
@@ -7685,6 +7697,7 @@ impl CatalogTable for PgConversion {
     const CREATE_SQL: &'static str = PgConversion::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgConversion::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "oid", "int4", "int4", "regproc", "bool"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgConversion as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_CONVERSION_CATALOG.rows;
 }
 
@@ -7753,6 +7766,7 @@ impl CatalogTable for PgDatabase {
     const CREATE_SQL: &'static str = PgDatabase::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgDatabase::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "int4", "char", "bool", "bool", "bool", "int4", "xid", "xid", "oid", "text", "text", "text", "text", "text", "_aclitem"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgDatabase as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_DATABASE_CATALOG.rows;
 }
 
@@ -7798,6 +7812,7 @@ impl CatalogTable for PgDbRoleSetting {
     const CREATE_SQL: &'static str = PgDbRoleSetting::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgDbRoleSetting::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "_text"];
+    const OBJECT: Option<RowObject> = None;
     const ROWS: &'static dyn BuiltinRows = PG_DB_ROLE_SETTING_CATALOG.rows;
 }
 
@@ -7850,6 +7865,7 @@ impl CatalogTable for PgDefaultAcl {
     const CREATE_SQL: &'static str = PgDefaultAcl::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgDefaultAcl::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "oid", "char", "_aclitem"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgDefaultAcl as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_DEFAULT_ACL_CATALOG.rows;
 }
 
@@ -9625,6 +9641,7 @@ impl CatalogTable for PgDepend {
     const CREATE_SQL: &'static str = PgDepend::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgDepend::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "int4", "oid", "oid", "int4", "char"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Column(0), oid_column: 1 });
     const ROWS: &'static dyn BuiltinRows = PG_DEPEND_CATALOG.rows;
 }
 
@@ -15043,6 +15060,7 @@ impl CatalogTable for PgDescription {
     const CREATE_SQL: &'static str = PgDescription::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgDescription::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "int4", "text"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Column(1), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_DESCRIPTION_CATALOG.rows;
 }
 
@@ -15095,6 +15113,7 @@ impl CatalogTable for PgEnum {
     const CREATE_SQL: &'static str = PgEnum::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgEnum::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "float4", "name"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgEnum as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_ENUM_CATALOG.rows;
 }
 
@@ -15149,6 +15168,7 @@ impl CatalogTable for PgEventTrigger {
     const CREATE_SQL: &'static str = PgEventTrigger::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgEventTrigger::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "name", "oid", "oid", "char", "_text"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgEventTrigger as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_EVENT_TRIGGER_CATALOG.rows;
 }
 
@@ -15205,6 +15225,7 @@ impl CatalogTable for PgExtension {
     const CREATE_SQL: &'static str = PgExtension::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgExtension::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "oid", "bool", "text", "_oid", "_text"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgExtension as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_EXTENSION_CATALOG.rows;
 }
 
@@ -15261,6 +15282,7 @@ impl CatalogTable for PgForeignDataWrapper {
     const CREATE_SQL: &'static str = PgForeignDataWrapper::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgForeignDataWrapper::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "oid", "oid", "_aclitem", "_text"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgForeignDataWrapper as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_FOREIGN_DATA_WRAPPER_CATALOG.rows;
 }
 
@@ -15316,6 +15338,7 @@ impl CatalogTable for PgForeignServer {
     const CREATE_SQL: &'static str = PgForeignServer::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgForeignServer::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "oid", "text", "text", "_aclitem", "_text"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgForeignServer as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_FOREIGN_SERVER_CATALOG.rows;
 }
 
@@ -15368,6 +15391,7 @@ impl CatalogTable for PgForeignTable {
     const CREATE_SQL: &'static str = PgForeignTable::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgForeignTable::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "_text"];
+    const OBJECT: Option<RowObject> = None;
     const ROWS: &'static dyn BuiltinRows = PG_FOREIGN_TABLE_CATALOG.rows;
 }
 
@@ -15602,6 +15626,7 @@ impl CatalogTable for PgIndex {
     const CREATE_SQL: &'static str = PgIndex::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgIndex::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "int2", "int2", "bool", "bool", "bool", "bool", "bool", "bool", "bool", "bool", "bool", "bool", "bool", "int2vector", "oidvector", "oidvector", "int2vector", "pg_node_tree", "pg_node_tree"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgClass as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_INDEX_CATALOG.rows;
 }
 
@@ -15649,6 +15674,7 @@ impl CatalogTable for PgInherits {
     const CREATE_SQL: &'static str = PgInherits::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgInherits::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "int4", "bool"];
+    const OBJECT: Option<RowObject> = None;
     const ROWS: &'static dyn BuiltinRows = PG_INHERITS_CATALOG.rows;
 }
 
@@ -15925,6 +15951,7 @@ impl CatalogTable for PgInitPrivs {
     const CREATE_SQL: &'static str = PgInitPrivs::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgInitPrivs::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "int4", "char", "_aclitem"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Column(1), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_INIT_PRIVS_CATALOG.rows;
 }
 
@@ -15985,6 +16012,7 @@ impl CatalogTable for PgLanguage {
     const CREATE_SQL: &'static str = PgLanguage::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgLanguage::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "bool", "bool", "oid", "oid", "oid", "_aclitem"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgLanguage as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_LANGUAGE_CATALOG.rows;
 }
 
@@ -16030,6 +16058,7 @@ impl CatalogTable for PgLargeobject {
     const CREATE_SQL: &'static str = PgLargeobject::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgLargeobject::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "int4", "bytea"];
+    const OBJECT: Option<RowObject> = None;
     const ROWS: &'static dyn BuiltinRows = PG_LARGEOBJECT_CATALOG.rows;
 }
 
@@ -16080,6 +16109,7 @@ impl CatalogTable for PgLargeobjectMetadata {
     const CREATE_SQL: &'static str = PgLargeobjectMetadata::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgLargeobjectMetadata::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "_aclitem"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgLargeobjectMetadata as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_LARGEOBJECT_METADATA_CATALOG.rows;
 }
 
@@ -16135,6 +16165,7 @@ impl CatalogTable for PgNamespace {
     const CREATE_SQL: &'static str = PgNamespace::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgNamespace::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "_aclitem"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgNamespace as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_NAMESPACE_CATALOG.rows;
 }
 
@@ -16368,6 +16399,7 @@ impl CatalogTable for PgOpclass {
     const CREATE_SQL: &'static str = PgOpclass::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgOpclass::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "name", "oid", "oid", "oid", "oid", "bool", "oid"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgOpclass as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_OPCLASS_CATALOG.rows;
 }
 
@@ -17229,6 +17261,7 @@ impl CatalogTable for PgOperator {
     const CREATE_SQL: &'static str = PgOperator::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgOperator::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "oid", "char", "bool", "bool", "oid", "oid", "oid", "oid", "oid", "regproc", "regproc", "regproc"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgOperator as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_OPERATOR_CATALOG.rows;
 }
 
@@ -17427,6 +17460,7 @@ impl CatalogTable for PgOpfamily {
     const CREATE_SQL: &'static str = PgOpfamily::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgOpfamily::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "name", "oid", "oid"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgOpfamily as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_OPFAMILY_CATALOG.rows;
 }
 
@@ -17477,6 +17511,7 @@ impl CatalogTable for PgParameterAcl {
     const CREATE_SQL: &'static str = PgParameterAcl::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgParameterAcl::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "text", "_aclitem"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgParameterAcl as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_PARAMETER_ACL_CATALOG.rows;
 }
 
@@ -17534,6 +17569,7 @@ impl CatalogTable for PgPartitionedTable {
     const CREATE_SQL: &'static str = PgPartitionedTable::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgPartitionedTable::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "char", "int2", "oid", "int2vector", "oidvector", "oidvector", "pg_node_tree"];
+    const OBJECT: Option<RowObject> = None;
     const ROWS: &'static dyn BuiltinRows = PG_PARTITIONED_TABLE_CATALOG.rows;
 }
 
@@ -17589,6 +17625,7 @@ impl CatalogTable for PgPolicy {
     const CREATE_SQL: &'static str = PgPolicy::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgPolicy::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "char", "bool", "_oid", "pg_node_tree", "pg_node_tree"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgPolicy as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_POLICY_CATALOG.rows;
 }
 
@@ -21079,6 +21116,7 @@ impl CatalogTable for PgProc {
     const CREATE_SQL: &'static str = PgProc::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgProc::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "oid", "oid", "float4", "float4", "oid", "regproc", "char", "bool", "bool", "bool", "bool", "char", "char", "int2", "int2", "oid", "oidvector", "_oid", "_char", "_text", "pg_node_tree", "_oid", "text", "text", "pg_node_tree", "_text", "_aclitem"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgProc as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_PROC_CATALOG.rows;
 }
 
@@ -21136,6 +21174,7 @@ impl CatalogTable for PgPublication {
     const CREATE_SQL: &'static str = PgPublication::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgPublication::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "bool", "bool", "bool", "bool", "bool", "bool", "char"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgPublication as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_PUBLICATION_CATALOG.rows;
 }
 
@@ -21188,6 +21227,7 @@ impl CatalogTable for PgPublicationNamespace {
     const CREATE_SQL: &'static str = PgPublicationNamespace::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgPublicationNamespace::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "oid"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgPublicationNamespace as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_PUBLICATION_NAMESPACE_CATALOG.rows;
 }
 
@@ -21243,6 +21283,7 @@ impl CatalogTable for PgPublicationRel {
     const CREATE_SQL: &'static str = PgPublicationRel::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgPublicationRel::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "oid", "pg_node_tree", "int2vector"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgPublicationRel as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_PUBLICATION_REL_CATALOG.rows;
 }
 
@@ -21306,6 +21347,7 @@ impl CatalogTable for PgRange {
     const CREATE_SQL: &'static str = PgRange::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgRange::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "oid", "oid", "oid", "regproc", "regproc"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgType as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_RANGE_CATALOG.rows;
 }
 
@@ -21358,6 +21400,7 @@ impl CatalogTable for PgReplicationOrigin {
     const CREATE_SQL: &'static str = PgReplicationOrigin::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgReplicationOrigin::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "text"];
+    const OBJECT: Option<RowObject> = None;
     const ROWS: &'static dyn BuiltinRows = PG_REPLICATION_ORIGIN_CATALOG.rows;
 }
 
@@ -21413,6 +21456,7 @@ impl CatalogTable for PgRewrite {
     const CREATE_SQL: &'static str = PgRewrite::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgRewrite::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "char", "char", "bool", "pg_node_tree", "pg_node_tree"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgRewrite as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_REWRITE_CATALOG.rows;
 }
 
@@ -21460,6 +21504,7 @@ impl CatalogTable for PgSeclabel {
     const CREATE_SQL: &'static str = PgSeclabel::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgSeclabel::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "int4", "text", "text"];
+    const OBJECT: Option<RowObject> = None;
     const ROWS: &'static dyn BuiltinRows = PG_SECLABEL_CATALOG.rows;
 }
 
@@ -21517,6 +21562,7 @@ impl CatalogTable for PgSequence {
     const CREATE_SQL: &'static str = PgSequence::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgSequence::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "int8", "int8", "int8", "int8", "int8", "bool"];
+    const OBJECT: Option<RowObject> = None;
     const ROWS: &'static dyn BuiltinRows = PG_SEQUENCE_CATALOG.rows;
 }
 
@@ -21567,6 +21613,7 @@ impl CatalogTable for PgShdepend {
     const CREATE_SQL: &'static str = PgShdepend::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgShdepend::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "oid", "int4", "oid", "oid", "char"];
+    const OBJECT: Option<RowObject> = None;
     const ROWS: &'static dyn BuiltinRows = PG_SHDEPEND_CATALOG.rows;
 }
 
@@ -21615,6 +21662,7 @@ impl CatalogTable for PgShdescription {
     const CREATE_SQL: &'static str = PgShdescription::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgShdescription::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "text"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Column(1), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_SHDESCRIPTION_CATALOG.rows;
 }
 
@@ -21661,6 +21709,7 @@ impl CatalogTable for PgShseclabel {
     const CREATE_SQL: &'static str = PgShseclabel::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgShseclabel::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "text", "text"];
+    const OBJECT: Option<RowObject> = None;
     const ROWS: &'static dyn BuiltinRows = PG_SHSECLABEL_CATALOG.rows;
 }
 
@@ -21734,6 +21783,7 @@ impl CatalogTable for PgStatistic {
     const CREATE_SQL: &'static str = PgStatistic::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgStatistic::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "int2", "bool", "float4", "int4", "float4", "int2", "int2", "int2", "int2", "int2", "oid", "oid", "oid", "oid", "oid", "oid", "oid", "oid", "oid", "oid", "_float4", "_float4", "_float4", "_float4", "_float4", "anyarray", "anyarray", "anyarray", "anyarray", "anyarray"];
+    const OBJECT: Option<RowObject> = None;
     const ROWS: &'static dyn BuiltinRows = PG_STATISTIC_CATALOG.rows;
 }
 
@@ -21791,6 +21841,7 @@ impl CatalogTable for PgStatisticExt {
     const CREATE_SQL: &'static str = PgStatisticExt::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgStatisticExt::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "name", "oid", "oid", "int2vector", "int2", "_char", "pg_node_tree"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgStatisticExt as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_STATISTIC_EXT_CATALOG.rows;
 }
 
@@ -21839,6 +21890,7 @@ impl CatalogTable for PgStatisticExtData {
     const CREATE_SQL: &'static str = PgStatisticExtData::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgStatisticExtData::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "bool", "pg_ndistinct", "pg_dependencies", "pg_mcv_list", "_pg_statistic"];
+    const OBJECT: Option<RowObject> = None;
     const ROWS: &'static dyn BuiltinRows = PG_STATISTIC_EXT_DATA_CATALOG.rows;
 }
 
@@ -21904,6 +21956,7 @@ impl CatalogTable for PgSubscription {
     const CREATE_SQL: &'static str = PgSubscription::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgSubscription::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "pg_lsn", "name", "oid", "bool", "bool", "char", "char", "bool", "bool", "bool", "bool", "text", "name", "text", "_text", "text"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgSubscription as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_SUBSCRIPTION_CATALOG.rows;
 }
 
@@ -21950,6 +22003,7 @@ impl CatalogTable for PgSubscriptionRel {
     const CREATE_SQL: &'static str = PgSubscriptionRel::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgSubscriptionRel::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "char", "pg_lsn"];
+    const OBJECT: Option<RowObject> = None;
     const ROWS: &'static dyn BuiltinRows = PG_SUBSCRIPTION_REL_CATALOG.rows;
 }
 
@@ -22004,6 +22058,7 @@ impl CatalogTable for PgTablespace {
     const CREATE_SQL: &'static str = PgTablespace::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgTablespace::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "_aclitem", "_text"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgTablespace as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_TABLESPACE_CATALOG.rows;
 }
 
@@ -22056,6 +22111,7 @@ impl CatalogTable for PgTransform {
     const CREATE_SQL: &'static str = PgTransform::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgTransform::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "oid", "regproc", "regproc"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgTransform as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_TRANSFORM_CATALOG.rows;
 }
 
@@ -22123,6 +22179,7 @@ impl CatalogTable for PgTrigger {
     const CREATE_SQL: &'static str = PgTrigger::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgTrigger::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "oid", "name", "oid", "int2", "char", "bool", "oid", "oid", "oid", "bool", "bool", "int2", "int2vector", "bytea", "pg_node_tree", "name", "name"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgTrigger as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_TRIGGER_CATALOG.rows;
 }
 
@@ -22205,6 +22262,7 @@ impl CatalogTable for PgTsConfig {
     const CREATE_SQL: &'static str = PgTsConfig::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgTsConfig::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "oid", "oid"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgTsConfig as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_TS_CONFIG_CATALOG.rows;
 }
 
@@ -22821,6 +22879,7 @@ impl CatalogTable for PgTsConfigMap {
     const CREATE_SQL: &'static str = PgTsConfigMap::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgTsConfigMap::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "int4", "int4", "oid"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgTsConfig as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_TS_CONFIG_MAP_CATALOG.rows;
 }
 
@@ -22904,6 +22963,7 @@ impl CatalogTable for PgTsDict {
     const CREATE_SQL: &'static str = PgTsDict::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgTsDict::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "oid", "oid", "text"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgTsDict as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_TS_DICT_CATALOG.rows;
 }
 
@@ -22960,6 +23020,7 @@ impl CatalogTable for PgTsParser {
     const CREATE_SQL: &'static str = PgTsParser::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgTsParser::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "regproc", "regproc", "regproc", "regproc", "regproc"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgTsParser as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_TS_PARSER_CATALOG.rows;
 }
 
@@ -23017,6 +23078,7 @@ impl CatalogTable for PgTsTemplate {
     const CREATE_SQL: &'static str = PgTsTemplate::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgTsTemplate::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "regproc", "regproc"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgTsTemplate as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_TS_TEMPLATE_CATALOG.rows;
 }
 
@@ -23717,6 +23779,7 @@ impl CatalogTable for PgType {
     const CREATE_SQL: &'static str = PgType::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgType::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "oid", "int2", "bool", "char", "char", "bool", "bool", "char", "oid", "regproc", "oid", "oid", "regproc", "regproc", "regproc", "regproc", "regproc", "regproc", "regproc", "char", "char", "bool", "oid", "int4", "int4", "oid", "pg_node_tree", "text", "_aclitem"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgType as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_TYPE_CATALOG.rows;
 }
 
@@ -23768,6 +23831,7 @@ impl CatalogTable for PgUserMapping {
     const CREATE_SQL: &'static str = PgUserMapping::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgUserMapping::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "oid", "_text"];
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgUserMapping as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_USER_MAPPING_CATALOG.rows;
 }
 
