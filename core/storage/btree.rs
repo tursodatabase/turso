@@ -1470,8 +1470,7 @@ impl BTreeCursor {
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
     fn is_empty_table(&mut self) -> IOResultOr<bool> {
         loop {
-            let state = self.is_empty_table_state.clone();
-            match state {
+            match std::mem::replace(&mut self.is_empty_table_state, EmptyTableState::Start) {
                 EmptyTableState::Start => {
                     // On spill `return_if_io!` propagates `IO` up unchanged —
                     // we have not produced a page yet, the state stays at
@@ -14714,6 +14713,38 @@ mod tests {
             Some(3)
         );
         run_until_done(|| cursor.next(), pager.deref()).unwrap();
+        assert!(!cursor.has_record());
+    }
+
+    #[test]
+    fn seek_to_last_on_empty_table_reloads_root_after_cache_clear() {
+        let pager = empty_pager(4096, PageCache::default());
+        pager.begin_read_tx().unwrap();
+        run_until_done(
+            || pager.begin_write_tx(WalAutoActions::all_enabled()),
+            &pager,
+        )
+        .unwrap();
+        let page2 = run_until_done(|| pager.allocate_page(), &pager).unwrap();
+        btree_init_page(&page2, PageType::TableLeaf, 0, pager.usable_space());
+        let root_page = page2.get().id() as i64;
+        drop(page2);
+        commit_tx(&pager);
+
+        pager.begin_read_tx().unwrap();
+        let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+
+        run_until_done(|| cursor.seek_to_last(), pager.deref()).unwrap();
+        assert!(!cursor.has_record());
+
+        // Clear the cursor's page stack and flush clean cached pages, as happens
+        // after a peer clear/rollback and cache invalidation.
+        cursor.invalidate_btree_cache();
+        pager.clear_page_cache(false);
+
+        // A second seek_to_last() must re-read the root page instead of using an
+        // unloaded PageRef left behind in is_empty_table_state.
+        run_until_done(|| cursor.seek_to_last(), pager.deref()).unwrap();
         assert!(!cursor.has_record());
     }
 
