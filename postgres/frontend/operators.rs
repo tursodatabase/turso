@@ -1691,7 +1691,7 @@ fn checked_engine_type(ty: EngineType, array_dimensions: u32) -> Option<Checked>
 /// FIXME(registered-types): The engine type stands for several PostgreSQL types, and this takes the one that PostgreSQL gives a literal of that kind, or the widest: an integer may also be a bigint (`count(*)`), and a real may also be a real. A type for each value replaces this.
 /// The PostgreSQL type that an engine type is taken to be, `None` for one that
 /// `CHECKED_TYPES` does not name.
-fn engine_type_oid(ty: EngineType) -> Option<i64> {
+pub(crate) fn engine_type_oid(ty: EngineType) -> Option<i64> {
     match ty {
         EngineType::Integer => Some(INT4),
         EngineType::Real => Some(FLOAT8),

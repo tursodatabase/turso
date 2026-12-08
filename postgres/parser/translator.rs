@@ -81,6 +81,7 @@ type ScalarFunctionCheck = Box<dyn Fn(&str) -> bool>;
 /// Says whether the type with this name takes no modifier: its `typmodin` in
 /// `pg_type` is 0.
 type TypeTakesNoModifierCheck = Box<dyn Fn(&str) -> bool>;
+type InternalFunctionCheck = Box<dyn Fn(&str) -> bool>;
 
 /// A function that returns what the schema of a table uses a name for. Its
 /// arguments are the name of the schema if the statement gives one, the name of
@@ -115,6 +116,8 @@ pub struct PostgreSQLTranslator {
     is_scalar_function: Option<ScalarFunctionCheck>,
     /// None when nothing is known about the types, as in tests.
     type_takes_no_modifier: Option<TypeTakesNoModifierCheck>,
+    /// None when nothing is known about the functions, as in tests.
+    is_internal_function: Option<InternalFunctionCheck>,
     /// Table name in scope while a generation expression is being translated.
     generation_expression_table: std::cell::RefCell<Option<String>>,
     /// Generated columns already present in the table, used for ADD COLUMN validation.
@@ -154,6 +157,18 @@ impl PostgreSQLTranslator {
         is_scalar: impl Fn(&str) -> bool + 'static,
     ) -> Self {
         self.is_scalar_function = Some(Box::new(is_scalar));
+        self
+    }
+
+    /// A translator that fails with 42883, as PostgreSQL does, for a call of
+    /// a name that `is_internal(name)` says is the internal source of a
+    /// function and not a name of one: the frontend runs the function under
+    /// that name, which a statement does not write.
+    pub fn with_internal_function_check(
+        mut self,
+        is_internal: impl Fn(&str) -> bool + 'static,
+    ) -> Self {
+        self.is_internal_function = Some(Box::new(is_internal));
         self
     }
 
@@ -5203,6 +5218,16 @@ impl PostgreSQLTranslator {
         func_call: &pg_query::protobuf::FuncCall,
     ) -> Result<ast::Expr, ParseError> {
         let func_name = function_name(&func_call.funcname)?;
+        if self
+            .is_internal_function
+            .as_ref()
+            .is_some_and(|is_internal| is_internal(&func_name.to_ascii_lowercase()))
+        {
+            return Err(ParseError::sqlstate(
+                SQLSTATE_UNDEFINED_FUNCTION,
+                format!("function {func_name} does not exist"),
+            ));
+        }
         if func_call.agg_star
             && self
                 .is_scalar_function

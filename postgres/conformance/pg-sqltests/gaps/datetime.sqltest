@@ -542,7 +542,6 @@ expect {
 @sqlstate 42883
 expect @tursopg error {}
 
-@compat-gap "function:isfinite"
 test isfinite-timestamptz {
     CREATE TABLE t (ts timestamptz);
     INSERT INTO t VALUES ('2026-01-31 10:20:30.5+00');
@@ -551,8 +550,6 @@ test isfinite-timestamptz {
 expect {
     finite
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 @compat-gap "function:make_timestamptz"
 test make-timestamptz {

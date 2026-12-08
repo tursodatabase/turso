@@ -629,6 +629,7 @@ fn translate_statement<'a>(
         })
         .with_scalar_function_check(move |name| is_scalar_function(&conn_for_functions, name))
         .with_type_modifier_check(crate::pg_type::takes_no_type_modifier)
+        .with_internal_function_check(crate::procs::is_internal_name)
         .with_existing_generated_columns(existing_generated)
         .with_constraint_name_check(move |schema, table, name| {
             constraint_name_use(&conn_for_constraints, &constraint_rows, schema, table, name)

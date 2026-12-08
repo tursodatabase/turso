@@ -15,6 +15,7 @@ mod descriptions;
 mod enum_labels;
 mod error;
 mod function_choice;
+mod function_resolution;
 mod functions;
 mod identifiers;
 mod namespaces;
@@ -25,7 +26,6 @@ mod options;
 mod pg_type;
 mod policies;
 mod procs;
-#[allow(dead_code)]
 mod resolve;
 mod role_keywords;
 mod roles;

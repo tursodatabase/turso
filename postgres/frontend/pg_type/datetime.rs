@@ -7,6 +7,7 @@
 
 mod arithmetic;
 mod calendar;
+mod functions;
 mod input;
 pub(super) mod interval;
 mod operators;
@@ -23,6 +24,7 @@ use calendar::{
     POSTGRES_EPOCH_JDATE, TIMESTAMP_NOBEGIN, TIMESTAMP_NOEND, UNIX_EPOCH_JDATE, USECS_PER_DAY,
     USECS_PER_SEC,
 };
+pub(crate) use functions::register_datetime_functions;
 use input::{DateTimeError, Decoded};
 pub(crate) use operators::{register_date_operator_functions, DateOperator};
 use std::sync::Arc;

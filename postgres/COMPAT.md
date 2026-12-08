@@ -368,7 +368,7 @@ one of these is read as PostgreSQL resolves it: `timestamp + '1 day'` reads an i
 named arguments and `age` work. A time casts to an interval implicitly, so the operators of interval, `sum` and `avg` take a time too. Gaps: an interval type
 modifier (`interval(3)`, `interval day to second`) and an interval array fail with 0A000;
 `sum` and `avg` of an interval fail with 0A000 as window functions; `extract`, `date_part` and `to_char` of an
-interval, `isfinite(interval)` are not supported; `generate_series` with an argument written as an interval or a time fails with 0A000, and a column
+interval are not supported; `generate_series` with an argument written as an interval or a time fails with 0A000, and a column
 of those types still runs on the stored numbers, where an interval step counts as one microsecond; the functions behind the
 operators (`interval_pl`, `timestamp_mi`) cannot be called by name; the session setting `IntervalStyle` is `postgres` only;
 a timestamptz plus an interval is computed in UTC; the binary format is refused.
