@@ -2862,6 +2862,24 @@ fn test_repeatable_read_records_no_ranges() {
     run(&conn, "COMMIT");
 }
 
+/// A statement rollback at REPEATABLE READ, in a transaction without foreign keys,
+/// records no range. No cursor of the transaction recorded a read, so the rollback has
+/// no read to put back.
+#[test]
+fn test_statement_rollback_at_repeatable_read_records_no_range() {
+    let (db, conn) = read_range_db(34);
+    run(&conn, "BEGIN CONCURRENT");
+    // The first row is written, the second fails on the PRIMARY KEY, and the statement
+    // rollback removes the first row and its index entry.
+    assert!(conn
+        .execute("INSERT INTO t VALUES (1000, 0), (1, 0)")
+        .is_err());
+    for check in [RangeCheck::Versions, RangeCheck::Existence] {
+        assert_eq!(tx_read_range_count(&db, &conn, check), 0, "{check:?}");
+    }
+    run(&conn, "COMMIT");
+}
+
 /// A SERIALIZABLE transaction records one range for each seek or rewind, whatever the
 /// number of rows that the walk after it returns.
 #[test]

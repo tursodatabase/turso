@@ -1450,6 +1450,158 @@ fn test_insert_after_missed_probe_removes_probe_range() {
     );
 }
 
+/// A savepoint rollback removes an insert from the write set. The insert had removed the
+/// point of the probe that decided it, so the rollback puts that point back.
+#[test]
+fn test_savepoint_rollback_restores_point_of_probe_before_insert() {
+    let (db, tx_id, table_id) = setup_recording_db(&[1, 2, 3]);
+    db.mvcc_store.begin_savepoint(tx_id);
+    let mut cursor = recording_table_cursor(&db, tx_id, table_id);
+    assert!(matches!(
+        cursor.exists(&Value::from_i64(100)).unwrap(),
+        IOResult::Done(false)
+    ));
+    let record = generate_simple_string_record("new_row");
+    assert!(matches!(
+        cursor
+            .insert(&BTreeKey::TableRowId((100, Some(&record))))
+            .unwrap(),
+        IOResult::Done(())
+    ));
+    drop(cursor);
+    assert_eq!(recorded_int_ranges(&db, tx_id, table_id), (vec![], false));
+    assert!(db.mvcc_store.rollback_first_savepoint(tx_id).unwrap());
+    let row = db
+        .mvcc_store
+        .read(tx_id, &RowID::new(table_id, RowKey::Int(100)))
+        .unwrap();
+    assert!(row.is_none());
+    assert_eq!(
+        recorded_int_ranges(&db, tx_id, table_id),
+        (vec![(Bound::Included(100), Bound::Included(100))], false)
+    );
+}
+
+/// An INSERT into a UNIQUE index probes the indexed columns, a prefix of the index key,
+/// and then inserts the full key with the rowid. The insert removes the point of the
+/// prefix. A savepoint rollback that removes the insert puts back the point of the
+/// prefix, so the range covers a key with the same value and another rowid.
+#[test]
+fn test_savepoint_rollback_restores_unique_prefix_point() {
+    let db = MvccTestDb::new();
+    let index_id = new_uncheckpointed_table_id(&db);
+    let index_info = Arc::new(
+        IndexInfo::new(
+            std::array::from_fn::<_, 2, _>(|_| crate::types::KeyInfo {
+                sort_order: crate::ast::SortOrder::Asc,
+                collation: CollationSeq::BINARY,
+                nulls_order: None,
+            }),
+            true,
+            2,
+            true,
+        )
+        .unwrap(),
+    );
+    let pager = db.conn.pager.load().clone();
+    let tx_id = db
+        .mvcc_store
+        .begin_tx_with_schema_generation_and_checkpoint_read_guard(
+            pager.clone(),
+            None,
+            CheckpointReadLockState::NotHeld,
+            false,
+            IsolationLevel::Serializable,
+            ReadTracking::All,
+        )
+        .unwrap();
+    db.mvcc_store.begin_savepoint(tx_id);
+    let mut cursor = MvccLazyCursor::new(
+        db.mvcc_store.clone(),
+        &db.conn,
+        tx_id,
+        i64::from(index_id),
+        MvccCursorType::Index(index_info),
+        Box::new(BTreeCursor::new(pager, -i64::from(index_id), 2)),
+    )
+    .unwrap()
+    .with_read_ranges(None);
+    // The probe of NoConflict for the indexed column u = 5.
+    let prefix = ImmutableRecord::from_values(&[Value::from_i64(5)], 1).unwrap();
+    let found = cursor
+        .seek(
+            SeekKey::IndexKey(prefix.as_record_ref()),
+            SeekOp::GE { eq_only: true },
+        )
+        .unwrap();
+    assert!(matches!(found, IOResult::Done(SeekResult::NotFound)));
+    // The IdxInsert of (5, rowid 100).
+    let full =
+        ImmutableRecord::from_values(&[Value::from_i64(5), Value::from_i64(100)], 2).unwrap();
+    let found = cursor
+        .seek_for(
+            SeekKey::IndexKey(full.as_record_ref()),
+            SeekOp::GE { eq_only: true },
+            SeekPurpose::Write,
+        )
+        .unwrap();
+    assert!(matches!(found, IOResult::Done(SeekResult::NotFound)));
+    assert!(matches!(
+        cursor
+            .insert(&BTreeKey::new_index_key(full.as_record_ref()))
+            .unwrap(),
+        IOResult::Done(())
+    ));
+    drop(cursor);
+
+    let recorded = || {
+        let shared = db.mvcc_store.tx_shared_state(tx_id).unwrap();
+        let read_set = shared.read_set.lock();
+        let (ranges, whole_table, open_cursors) = read_set
+            .table_ranges(index_id, read_set::RangeCheck::Versions)
+            .unwrap();
+        assert_eq!((whole_table, open_cursors), (false, 0));
+        let values = |bound: &Bound<RowKey>| match bound {
+            Bound::Included(RowKey::Record(key)) => key
+                .key
+                .get_values_inline()
+                .unwrap()
+                .iter()
+                .map(|value| value.to_owned().unwrap())
+                .collect::<Vec<Value>>(),
+            other => panic!("expected an included index key, got {other:?}"),
+        };
+        ranges
+            .iter()
+            .map(|range| (values(&range.lo), values(&range.hi)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(recorded(), vec![]);
+    assert!(db.mvcc_store.rollback_first_savepoint(tx_id).unwrap());
+    assert_eq!(
+        recorded(),
+        vec![(vec![Value::from_i64(5)], vec![Value::from_i64(5)])]
+    );
+}
+
+/// A savepoint rollback of an insert that removed no point of a probe records nothing.
+#[test]
+fn test_savepoint_rollback_of_insert_without_probe_records_nothing() {
+    let (db, tx_id, table_id) = setup_recording_db(&[1, 2, 3]);
+    db.mvcc_store.begin_savepoint(tx_id);
+    let mut cursor = recording_table_cursor(&db, tx_id, table_id);
+    let record = generate_simple_string_record("new_row");
+    assert!(matches!(
+        cursor
+            .insert(&BTreeKey::TableRowId((100, Some(&record))))
+            .unwrap(),
+        IOResult::Done(())
+    ));
+    drop(cursor);
+    assert!(db.mvcc_store.rollback_first_savepoint(tx_id).unwrap());
+    assert_eq!(recorded_int_ranges(&db, tx_id, table_id), (vec![], false));
+}
+
 /// A seek that positions the cursor for a write records nothing. A step after it reads,
 /// so it records a range from the position of the write.
 #[test]

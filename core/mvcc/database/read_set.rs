@@ -10,6 +10,7 @@ use crate::translate::plan::IterationDirection;
 use crate::{turso_assert, IsolationLevel, TransactionMode};
 use rustc_hash::FxHashMap as HashMap;
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::ops::Bound;
 
 /// The most ranges that a cursor keeps. Past it, the cursor records the whole table.
@@ -80,7 +81,7 @@ pub(crate) enum FkRead {
 }
 
 /// What COMMIT checks in a recorded range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RangeCheck {
     /// A SERIALIZABLE read, or an [`FkRead::Scan`]: each version in the range that began
     /// or ended after the transaction began is a conflict.
@@ -163,6 +164,16 @@ impl CursorReadRanges {
             _ => None,
         }
     }
+
+    /// Removes the last range, which is one key, and returns its key.
+    #[turso_macros::spec(requires: self.last_point().is_some())]
+    pub(crate) fn pop_point(&mut self) -> RowKey {
+        let last = self.ranges.pop().expect("the cursor has a last range");
+        match (last.lo, last.hi) {
+            (Bound::Included(lo), Bound::Included(hi)) if lo == hi => lo,
+            (lo, hi) => panic!("the last range is not one key: {lo:?} to {hi:?}"),
+        }
+    }
 }
 
 /// The side of the keys equal to the key of a bound where the bound cuts the key order.
@@ -199,10 +210,6 @@ fn cut_order((a, a_side): (&RowKey, Side), (b, b_side): (&RowKey, Side)) -> Orde
     if order != Ordering::Equal {
         return order;
     }
-    let num_cols = |key: &RowKey| match key {
-        RowKey::Int(_) => 0,
-        RowKey::Record(key) => key.metadata.num_cols,
-    };
     match num_cols(a).cmp(&num_cols(b)) {
         Ordering::Equal => a_side.cmp(&b_side),
         Ordering::Less => match a_side {
@@ -213,6 +220,14 @@ fn cut_order((a, a_side): (&RowKey, Side), (b, b_side): (&RowKey, Side)) -> Orde
             Side::Before => Ordering::Greater,
             Side::After => Ordering::Less,
         },
+    }
+}
+
+/// The number of columns of an index key, or 0 for a rowid.
+fn num_cols(key: &RowKey) -> usize {
+    match key {
+        RowKey::Int(_) => 0,
+        RowKey::Record(key) => key.metadata.num_cols,
     }
 }
 
@@ -259,6 +274,15 @@ fn upper_reaches(hi: &Bound<RowKey>, lo: &Bound<RowKey>) -> bool {
 #[derive(Debug, Default)]
 pub(crate) struct TxReadSet {
     tables: HashMap<(MVTableId, RangeCheck), TableRanges>,
+    /// The points that cursors removed from their ranges because the transaction wrote
+    /// a key that the point matches, by the table or index, the written key and the
+    /// check. The value is the key of the point: the written key, or a prefix of it.
+    /// While the write is in the write set, the check of the write set at COMMIT covers
+    /// the point. A rollback that removes the write puts the point back. The map gets
+    /// one entry for each insert after a probe of its key, and only from a cursor that
+    /// records: at SERIALIZABLE, or of a foreign key check or action. An empty map does
+    /// not allocate.
+    covered_points: BTreeMap<(MVTableId, RowKey, RangeCheck), RowKey>,
 }
 
 /// The ranges of one table or index and check.
@@ -292,7 +316,56 @@ impl TxReadSet {
             "more cursors closed than opened for a table"
         );
         table.open_cursors -= 1;
-        table.add(cursor.ranges);
+        table.add(cursor.ranges.into_iter());
+    }
+
+    /// Keeps the point `point` with `check`, which a cursor removed from its ranges
+    /// because the transaction wrote `written` to `table_id` (see
+    /// `close_read_range_before_insert`), until a rollback removes that write. When
+    /// two points of the same write and check come, the point with fewer columns
+    /// stays: it matches each key that the other point matches.
+    pub(crate) fn point_covered_by_write(
+        &mut self,
+        table_id: MVTableId,
+        written: RowKey,
+        check: RangeCheck,
+        point: RowKey,
+    ) {
+        match self.covered_points.entry((table_id, written, check)) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(point);
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                if num_cols(&point) < num_cols(entry.get()) {
+                    entry.insert(point);
+                }
+            }
+        }
+    }
+
+    /// Records again the points that the write of `written` to `table_id` covered,
+    /// because a savepoint rollback or a statement rollback removed that write. Each
+    /// point keeps the key and the check that its cursor recorded.
+    pub(crate) fn write_removed(&mut self, table_id: MVTableId, written: &RowKey) {
+        if self.covered_points.is_empty() {
+            return;
+        }
+        for check in [RangeCheck::Versions, RangeCheck::Existence] {
+            let Some(point) = self
+                .covered_points
+                .remove(&(table_id, written.clone(), check))
+            else {
+                continue;
+            };
+            let range = KeyRange {
+                lo: Bound::Included(point.clone()),
+                hi: Bound::Included(point),
+            };
+            self.tables
+                .entry((table_id, check))
+                .or_default()
+                .add(std::iter::once(range));
+        }
     }
 
     /// Records that the transaction read all of `table_id`.
@@ -336,7 +409,7 @@ impl TxReadSet {
 
 impl TableRanges {
     /// Adds `ranges`. Past [`MAX_RANGES_PER_TABLE`] ranges, the table is read whole.
-    fn add(&mut self, ranges: Vec<KeyRange>) {
+    fn add(&mut self, ranges: impl ExactSizeIterator<Item = KeyRange>) {
         if self.whole_table {
             return;
         }

@@ -1345,8 +1345,11 @@ pub(crate) struct TxSharedState {
     /// transaction begins.
     pub(crate) read_tracking: ReadTracking,
     /// The key ranges that the closed cursors of this transaction read. `ROLLBACK TO` and
-    /// a statement rollback keep them: the reads before the savepoint can still have
-    /// decided the writes that the transaction keeps.
+    /// a statement rollback keep them, because the reads before the savepoint can still
+    /// have decided the writes that the transaction keeps. A cursor that writes a key that
+    /// it just probed moves the point of the probe aside, because the check of the write
+    /// set covers it. A rollback that removes the write puts that point back (see
+    /// [`TxReadSet::write_removed`]).
     pub(crate) read_set: Mutex<TxReadSet>,
 }
 
@@ -7815,6 +7818,24 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             deleted_index_versions.len()
         );
 
+        let tx_entry = self
+            .txs
+            .get(&tx_id)
+            .unwrap_or_else(|| panic!("Transaction {tx_id} not found while restoring savepoint"));
+        let tx = tx_entry.value();
+        if tx.shared.read_tracking != ReadTracking::Off {
+            // A cursor moves a point aside only after an insert, and the insert creates a
+            // version. So only the removal of a created version removes the write that
+            // covers a point.
+            let mut read_set = tx.shared.read_set.lock();
+            for (rowid, _) in &created_table_versions {
+                read_set.write_removed(rowid.table_id, &rowid.row_id);
+            }
+            for ((table_id, key), _) in &created_index_versions {
+                read_set.write_removed(*table_id, &RowKey::Record(key.clone()));
+            }
+        }
+
         let undoes_table_versions =
             !created_table_versions.is_empty() || !deleted_table_versions.is_empty();
         let undoes_index_versions =
@@ -7906,14 +7927,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             self.bump_index_rows_epoch();
         }
 
-        let tx = self
-            .txs
-            .get(&tx_id)
-            .unwrap_or_else(|| panic!("Transaction {tx_id} not found while restoring savepoint"));
         if undoes_table_versions || undoes_index_versions {
-            tx.value().note_write();
+            tx.note_write();
         }
-        let tx = tx.value();
         Self::remove_rolled_back_chains_from_write_set(tx, write_set_len_at_begin);
         *tx.header.write() = header;
         tx.header_dirty.store(header_dirty, Ordering::Release);
