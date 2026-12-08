@@ -5,7 +5,7 @@ use crate::pg_type::{
 };
 use crate::roles::{connection_roles, schema_roles, Role, RoleCatalog};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-use std::fmt::{self, Debug, Display, Formatter, Write as _};
+use std::fmt::{self, Debug, Display, Formatter};
 use std::marker::PhantomData;
 use std::sync::Arc;
 use turso_core::ast::{self, NullsOrder, RefAct, SortOrder};
@@ -325,19 +325,19 @@ impl Dialect for PostgresDialect {
     fn resolve_sql_function(
         &self,
         scope: &turso_core::FunctionScope<'_>,
-        name: &str,
+        name: &turso_core::ast::FunctionName,
         argument_count: usize,
     ) -> Result<Option<turso_core::SqlFunction>> {
         crate::sql_functions::resolve_sql_function(scope, name, argument_count)
     }
 
-    fn stored_function_name(
+    fn stored_function_namespace(
         &self,
         scope: &turso_core::FunctionScope<'_>,
         name: &str,
         argument_count: usize,
-    ) -> Result<Option<String>> {
-        crate::sql_functions::stored_call_name(scope, name, argument_count)
+    ) -> Result<Option<ast::Name>> {
+        crate::sql_functions::stored_call_namespace(scope, name, argument_count)
     }
 
     fn call_scalar(
@@ -5848,107 +5848,26 @@ fn render_expr(conn: &Connection, expr: &ast::Expr) -> String {
             }
         }
         if let ast::Expr::FunctionCall { name, args, .. } = expr {
+            let unqualified = name.unqualified().unwrap_or_default();
             if args.is_empty() {
-                if let Some(keyword) = turso_pg_parser::translator::role_keyword(name.as_str()) {
+                if let Some(keyword) = turso_pg_parser::translator::role_keyword(unqualified) {
                     *expr = ast::Expr::Id(ast::Name::from_string(keyword));
                 }
             } else if args.len() > 1 {
-                let pg_name = match name.as_str().to_ascii_uppercase().as_str() {
+                let pg_name = match unqualified.to_ascii_uppercase().as_str() {
                     "MAX" => Some("greatest"),
                     "MIN" => Some("least"),
                     _ => None,
                 };
                 if let Some(pg_name) = pg_name {
-                    *name = ast::Name::from_string(pg_name);
+                    *name = ast::Name::from_string(pg_name).into();
                 }
             }
         }
         Ok(WalkControl::Continue)
     })
     .expect("rewriting role functions and collations does not fail");
-    let mut sql = String::new();
-    let mut writer = SchemaFunctionCallWriter {
-        sql: &mut sql,
-        held: None,
-    };
-    write!(writer, "{expr}")
-        .and_then(|()| writer.finish())
-        .expect("writing to a string does not fail");
-    sql
-}
-
-/// Writes the SQL text of an expression as the engine's printer writes it,
-/// except for the call of a function of a schema. Its name is the schema and
-/// the function in one name, which the engine prints as one quoted
-/// identifier: `"auth.uid" ()`. PostgreSQL prints `auth.uid()`. The printer
-/// writes each token with its own call, so a quoted identifier is held until
-/// the next token shows whether it names a function, followed by `(`, or
-/// something else.
-// FIXME(pg-function-schema): ast::Expr::FunctionCall has no schema, so the
-// translator joins the schema and the function into one name. A schema in
-// FunctionCall, which the printer writes as `schema.function`, would
-// replace this writer.
-struct SchemaFunctionCallWriter<'a> {
-    sql: &'a mut String,
-    /// The quoted name of a function of a schema that the printer wrote
-    /// last, as it wrote it, and whether a space came after it.
-    held: Option<(String, bool)>,
-}
-
-impl fmt::Write for SchemaFunctionCallWriter<'_> {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        if let Some((held, space)) = self.held.take() {
-            match text {
-                " " if !space => {
-                    self.held = Some((held, true));
-                    return Ok(());
-                }
-                "(" => {
-                    let name = ast::Name::from_string(&held);
-                    let (schema, function) =
-                        turso_pg_parser::translator::split_function_name(name.as_str());
-                    let schema = schema.expect("only a name with a schema is held");
-                    self.sql.push_str(&quote_identifier(schema));
-                    self.sql.push('.');
-                    self.sql.push_str(&quote_identifier(function));
-                    self.sql.push('(');
-                    return Ok(());
-                }
-                _ => self.write_held(&held, space),
-            }
-        }
-        if text.starts_with('"') {
-            let name = ast::Name::from_string(text);
-            if turso_pg_parser::translator::split_function_name(name.as_str())
-                .0
-                .is_some()
-            {
-                self.held = Some((text.to_string(), false));
-                return Ok(());
-            }
-        }
-        self.sql.push_str(text);
-        Ok(())
-    }
-}
-
-impl SchemaFunctionCallWriter<'_> {
-    /// Writes the name that the expression may end with.
-    fn finish(&mut self) -> fmt::Result {
-        if let Some((held, space)) = self.held.take() {
-            self.write_held(&held, space);
-        }
-        Ok(())
-    }
-
-    /// Writes a held name that turned out not to name a function, as the
-    /// printer wrote it.
-    fn write_held(&mut self, held: &str, space: bool) {
-        self.sql.push_str(held);
-        if space {
-            self.sql.push(' ');
-        }
-    }
+    expr.to_string()
 }
 
 /// Look up an index by OID and return its definition (CREATE INDEX ...).

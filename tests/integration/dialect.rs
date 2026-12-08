@@ -60,12 +60,12 @@ impl Dialect for TestDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
-    fn stored_function_name(
+    fn stored_function_namespace(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
         _name: &str,
         _argument_count: usize,
-    ) -> turso_core::Result<Option<String>> {
+    ) -> turso_core::Result<Option<turso_core::ast::Name>> {
         Ok(None)
     }
 
@@ -162,7 +162,7 @@ impl Dialect for TestDialect {
     fn resolve_sql_function(
         &self,
         _scope: &FunctionScope<'_>,
-        name: &str,
+        name: &turso_core::ast::FunctionName,
         argument_count: usize,
     ) -> Result<Option<SqlFunction>> {
         use turso_core::ast::{Literal, Name, Operator, Parameter};
@@ -177,7 +177,7 @@ impl Dialect for TestDialect {
         };
         let two = || Box::new(Expr::Literal(Literal::Numeric("2".to_string())));
         let call_again = |name: &str| Expr::FunctionCall {
-            name: Name::exact(name.to_string()),
+            name: Name::exact(name.to_string()).into(),
             distinctness: None,
             args: vec![parameter()],
             order_by: Vec::new(),
@@ -187,6 +187,12 @@ impl Dialect for TestDialect {
                 over_clause: None,
             },
             schema_expr: Default::default(),
+        };
+        let name = match name.namespace() {
+            None => name.name.as_str(),
+            // The namespace fns has test_twice under the name twice.
+            Some("fns") if name.name.as_str() == "twice" => "test_twice",
+            Some(_) => return Ok(None),
         };
         let body = match name.to_ascii_lowercase().as_str() {
             // Reads its parameter once.
@@ -200,7 +206,7 @@ impl Dialect for TestDialect {
                 parameter(),
                 Operator::Multiply,
                 Box::new(Expr::FunctionCall {
-                    name: Name::exact("random".to_string()),
+                    name: Name::exact("random".to_string()).into(),
                     distinctness: None,
                     args: Vec::new(),
                     order_by: Vec::new(),
@@ -261,19 +267,19 @@ impl Dialect for StrictTestDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
-    fn stored_function_name(
+    fn stored_function_namespace(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
         _name: &str,
         _argument_count: usize,
-    ) -> turso_core::Result<Option<String>> {
+    ) -> turso_core::Result<Option<turso_core::ast::Name>> {
         Ok(None)
     }
 
     fn resolve_sql_function(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
+        _name: &turso_core::ast::FunctionName,
         _argument_count: usize,
     ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
         Ok(None)
@@ -689,19 +695,19 @@ impl Dialect for NoFunctionsDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
-    fn stored_function_name(
+    fn stored_function_namespace(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
         _name: &str,
         _argument_count: usize,
-    ) -> turso_core::Result<Option<String>> {
+    ) -> turso_core::Result<Option<turso_core::ast::Name>> {
         Ok(None)
     }
 
     fn resolve_sql_function(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
+        _name: &turso_core::ast::FunctionName,
         _argument_count: usize,
     ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
         Ok(None)
@@ -796,19 +802,19 @@ impl Dialect for ShoutingUpperDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
-    fn stored_function_name(
+    fn stored_function_namespace(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
         _name: &str,
         _argument_count: usize,
-    ) -> turso_core::Result<Option<String>> {
+    ) -> turso_core::Result<Option<turso_core::ast::Name>> {
         Ok(None)
     }
 
     fn resolve_sql_function(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
+        _name: &turso_core::ast::FunctionName,
         _argument_count: usize,
     ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
         Ok(None)
@@ -937,19 +943,19 @@ impl Dialect for NoMinusForTextDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
-    fn stored_function_name(
+    fn stored_function_namespace(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
         _name: &str,
         _argument_count: usize,
-    ) -> turso_core::Result<Option<String>> {
+    ) -> turso_core::Result<Option<turso_core::ast::Name>> {
         Ok(None)
     }
 
     fn resolve_sql_function(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
+        _name: &turso_core::ast::FunctionName,
         _argument_count: usize,
     ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
         Ok(None)
@@ -1465,6 +1471,26 @@ fn call_of_an_sql_function_is_inlined() {
         query("SELECT test_square(test_square(2))"),
         vec![vec![Value::from_i64(16)]]
     );
+    // A call that names a namespace finds a function of that namespace
+    // only, and a call that names none finds no function of a namespace.
+    assert_eq!(
+        query("SELECT fns.twice(2), fns.twice(test_twice(2))"),
+        vec![vec![Value::from_i64(4), Value::from_i64(8)]]
+    );
+    for (sql, name) in [
+        ("SELECT fns.test_twice(2)", "fns.test_twice"),
+        ("SELECT other.twice(2)", "other.twice"),
+        ("SELECT twice(2)", "twice"),
+        ("SELECT main.abs(2)", "main.abs"),
+        ("SELECT fns.count(*) FROM t", "fns.count"),
+    ] {
+        let err = conn.prepare(sql).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("no such function: {name}")),
+            "{sql}: {err}"
+        );
+    }
     // The limits on inlining also end the look at an argument whose
     // functions call each other. Each level of test_fork doubles the calls.
     let err = conn
@@ -1983,19 +2009,19 @@ impl Dialect for NamespacesAndOwnBuilderDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
-    fn stored_function_name(
+    fn stored_function_namespace(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
         _name: &str,
         _argument_count: usize,
-    ) -> turso_core::Result<Option<String>> {
+    ) -> turso_core::Result<Option<turso_core::ast::Name>> {
         Ok(None)
     }
 
     fn resolve_sql_function(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
+        _name: &turso_core::ast::FunctionName,
         _argument_count: usize,
     ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
         Ok(None)
@@ -2204,19 +2230,19 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
-    fn stored_function_name(
+    fn stored_function_namespace(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
         _name: &str,
         _argument_count: usize,
-    ) -> turso_core::Result<Option<String>> {
+    ) -> turso_core::Result<Option<turso_core::ast::Name>> {
         Ok(None)
     }
 
     fn resolve_sql_function(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
+        _name: &turso_core::ast::FunctionName,
         _argument_count: usize,
     ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
         Ok(None)
@@ -2645,19 +2671,19 @@ impl Dialect for DialectThatKeepsNan {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
-    fn stored_function_name(
+    fn stored_function_namespace(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
         _name: &str,
         _argument_count: usize,
-    ) -> turso_core::Result<Option<String>> {
+    ) -> turso_core::Result<Option<turso_core::ast::Name>> {
         Ok(None)
     }
 
     fn resolve_sql_function(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
+        _name: &turso_core::ast::FunctionName,
         _argument_count: usize,
     ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
         Ok(None)
@@ -2868,19 +2894,19 @@ impl Dialect for LabelledDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
-    fn stored_function_name(
+    fn stored_function_namespace(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
         _name: &str,
         _argument_count: usize,
-    ) -> turso_core::Result<Option<String>> {
+    ) -> turso_core::Result<Option<turso_core::ast::Name>> {
         Ok(None)
     }
 
     fn resolve_sql_function(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
+        _name: &turso_core::ast::FunctionName,
         _argument_count: usize,
     ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
         Ok(None)

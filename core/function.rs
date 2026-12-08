@@ -2257,6 +2257,19 @@ impl Func {
         crate::functions::builtin::resolve_builtin_function_name(name, arg_count)
     }
 
+    /// [Func::resolve_function] for the name of a call. A call that names
+    /// a namespace calls no built-in function: each of them has a name
+    /// without one.
+    pub fn resolve_call(
+        name: &crate::ast::FunctionName,
+        arg_count: usize,
+    ) -> Result<Option<Self>, LimboError> {
+        match name.unqualified() {
+            Some(name) => Self::resolve_function(name, arg_count),
+            None => Ok(None),
+        }
+    }
+
     /// Whether a call of a function that is not an aggregate or a window
     /// function can have `arg_count` arguments. SQLite checks this when it
     /// resolves the name, so also in the stored schema. The name resolution

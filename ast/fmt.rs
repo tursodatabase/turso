@@ -1656,6 +1656,16 @@ impl WriteSql for Name {
     }
 }
 
+impl WriteSql for FunctionName {
+    fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, context: &C) -> fmt::Result {
+        if let Some(namespace) = &self.namespace {
+            namespace.write_sql(s, context)?;
+            s.punct(".")?;
+        }
+        self.name.write_sql(s, context)
+    }
+}
+
 impl_display_for_write_sql!(QualifiedName);
 impl WriteSql for QualifiedName {
     fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, context: &C) -> fmt::Result {

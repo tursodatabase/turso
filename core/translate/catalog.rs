@@ -197,7 +197,27 @@ impl<'a> CatalogContext<'a> {
         (scope.kind == "view").then(|| (scope.namespace, scope.object_name.clone()))
     }
 
+    /// The function of the dialect or of an extension that a call of `name`
+    /// with `arg_count` arguments calls.
     pub fn resolve_function(
+        &self,
+        name: &ast::FunctionName,
+        arg_count: usize,
+    ) -> Result<Option<Func>, LimboError> {
+        match name.unqualified() {
+            Some(name) => self.resolve_unqualified_function(name, arg_count),
+            // A function of a namespace is not one of the dialect's own
+            // functions, which have names without a namespace.
+            None => Ok(self
+                .symbol_table
+                .resolve_call(name, arg_count)
+                .map(Func::External)),
+        }
+    }
+
+    /// [CatalogContext::resolve_function] for a call that names function
+    /// `func_name` and no namespace.
+    pub fn resolve_unqualified_function(
         &self,
         func_name: &str,
         arg_count: usize,
@@ -223,7 +243,7 @@ impl<'a> CatalogContext<'a> {
     /// subqueries of `args`, which are compiled on their own.
     pub(crate) fn inline_function_call(
         &self,
-        name: &str,
+        name: &ast::FunctionName,
         args: &[Box<ast::Expr>],
         clauses: AggregateClauses,
     ) -> Result<Option<ast::Expr>> {
@@ -244,7 +264,7 @@ impl<'a> CatalogContext<'a> {
     fn inline_function_calls_in(
         &self,
         expr: &mut ast::Expr,
-        called: &str,
+        called: &ast::FunctionName,
         depth: usize,
         inlined_calls: &mut usize,
     ) -> Result<()> {
@@ -258,14 +278,9 @@ impl<'a> CatalogContext<'a> {
         }
         if let ast::Expr::FunctionCall { name, args, .. } = &*expr {
             let clauses = AggregateClauses::of(expr);
-            if let Some(inlined) = self.inline_one_function_call(
-                name.as_str(),
-                args,
-                clauses,
-                called,
-                depth,
-                inlined_calls,
-            )? {
+            if let Some(inlined) =
+                self.inline_one_function_call(name, args, clauses, called, depth, inlined_calls)?
+            {
                 count_inlined_calls(inlined_calls, 1, called)?;
                 *expr = ast::Expr::Parenthesized(vec![Box::new(inlined)]);
             }
@@ -292,10 +307,10 @@ impl<'a> CatalogContext<'a> {
     /// `inlined_calls` counts the calls inlined for it.
     fn inline_one_function_call(
         &self,
-        name: &str,
+        name: &ast::FunctionName,
         args: &[Box<ast::Expr>],
         clauses: AggregateClauses,
-        called: &str,
+        called: &ast::FunctionName,
         depth: usize,
         inlined_calls: &mut usize,
     ) -> Result<Option<ast::Expr>> {
@@ -383,7 +398,7 @@ impl<'a> CatalogContext<'a> {
     /// it is defined now, and would not match a later definition of it.
     pub(crate) fn refuse_sql_function_call(
         &self,
-        name: &str,
+        name: &ast::FunctionName,
         argument_count: usize,
         place: &str,
     ) -> Result<()> {
@@ -395,13 +410,17 @@ impl<'a> CatalogContext<'a> {
         )))
     }
 
-    /// [`crate::Dialect::stored_function_name`] for a call of function
+    /// [`crate::Dialect::stored_function_namespace`] for a call of function
     /// `name` with `argument_count` arguments.
-    pub(crate) fn stored_function_name(
+    pub(crate) fn stored_function_namespace(
         &self,
-        name: &str,
+        name: &ast::FunctionName,
         argument_count: usize,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<ast::Name>> {
+        // A call that names a namespace is stored as written.
+        let Some(name) = name.unqualified() else {
+            return Ok(None);
+        };
         // A name of a function of the dialect's own names no SQL function.
         if !matches!(
             self.dialect.resolve_function(name, argument_count),
@@ -410,7 +429,7 @@ impl<'a> CatalogContext<'a> {
             return Ok(None);
         }
         self.dialect
-            .stored_function_name(&self.function_scope(), name, argument_count)
+            .stored_function_namespace(&self.function_scope(), name, argument_count)
     }
 
     /// The SQL function that a call of `name` with `argument_count`
@@ -418,15 +437,17 @@ impl<'a> CatalogContext<'a> {
     /// extension function, or no function at all.
     fn resolve_sql_function(
         &self,
-        name: &str,
+        name: &ast::FunctionName,
         argument_count: usize,
     ) -> Result<Option<crate::dialect::SqlFunction>> {
         // A name with the wrong number of arguments for a built-in function
         // is still that function's name.
-        if !matches!(
-            self.dialect.resolve_function(name, argument_count),
-            Ok(None)
-        ) {
+        if name.unqualified().is_some_and(|name| {
+            !matches!(
+                self.dialect.resolve_function(name, argument_count),
+                Ok(None)
+            )
+        }) {
             return Ok(None);
         }
         let function =
@@ -918,7 +939,7 @@ impl AggregateClauses {
     /// Fails when the call of scalar function `name` has one of the clauses.
     /// ORDER BY, OVER and FILTER are reported as on a call of a built-in
     /// scalar function.
-    fn check_scalar_function(self, name: &str) -> Result<()> {
+    fn check_scalar_function(self, name: &ast::FunctionName) -> Result<()> {
         let clause = if self.distinct {
             Some(AggregateClause::Distinct)
         } else if self.within_group {
@@ -937,7 +958,11 @@ impl AggregateClauses {
 
 /// Adds `calls` to `inlined_calls`, the calls of SQL functions inlined for
 /// a call of function `called`, and fails when they are too many.
-fn count_inlined_calls(inlined_calls: &mut usize, calls: usize, called: &str) -> Result<()> {
+fn count_inlined_calls(
+    inlined_calls: &mut usize,
+    calls: usize,
+    called: &ast::FunctionName,
+) -> Result<()> {
     *inlined_calls = inlined_calls.saturating_add(calls);
     if *inlined_calls > MAX_INLINED_CALLS {
         return Err(LimboError::NotSupported(format!(

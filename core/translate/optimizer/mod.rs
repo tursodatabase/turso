@@ -898,7 +898,7 @@ fn transform_match_to_fts_match(
                     args.push(rhs.clone());
 
                     let func_call = Expr::FunctionCall {
-                        name: Name::exact("fts_match".to_string()),
+                        name: Name::exact("fts_match".to_string()).into(),
                         distinctness: None,
                         args,
                         order_by: vec![],
@@ -4418,11 +4418,7 @@ impl Optimizable for ast::Expr {
                 if filter_over.over_clause.is_some() {
                     return false;
                 }
-                let Some(func) = resolver
-                    .resolve_function(name.as_str(), args.len())
-                    .ok()
-                    .flatten()
-                else {
+                let Some(func) = resolver.resolve_function(name, args.len()).ok().flatten() else {
                     return false;
                 };
                 // Like SQLite's SQLITE_FUNC_SLOCHNG functions, the date and time
@@ -5243,7 +5239,7 @@ mod tests {
 
     fn fn_call(name: &str, args: Vec<Expr>) -> Expr {
         Expr::FunctionCall {
-            name: Name::exact(name.to_string()),
+            name: Name::exact(name.to_string()).into(),
             distinctness: None,
             args: args.into_iter().map(Box::new).collect(),
             order_by: vec![],

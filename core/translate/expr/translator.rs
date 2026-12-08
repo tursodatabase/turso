@@ -299,7 +299,7 @@ fn translate_expr_by_kind(
                 else {
                     unreachable!("an aggregate of an enclosing query is a function call");
                 };
-                crate::bail_parse_error!("misuse of aggregate: {}()", name.as_str());
+                crate::bail_parse_error!("misuse of aggregate: {}()", name);
             };
             program.emit_insn(Insn::Copy {
                 src_reg: cached,
@@ -997,7 +997,7 @@ fn emit_output_before_cast(
 fn is_array_element_call(expr: &ast::Expr) -> bool {
     matches!(
         expr,
-        ast::Expr::FunctionCall { name, .. } if name.as_str().eq_ignore_ascii_case("array_element")
+        ast::Expr::FunctionCall { name, .. } if name.is_named("array_element")
     )
 }
 
@@ -1202,7 +1202,7 @@ fn translate_function_call_expr(
     if let Some(inlined) =
         resolver
             .catalog
-            .inline_function_call(name.as_str(), args, AggregateClauses::of(expr))?
+            .inline_function_call(name, args, AggregateClauses::of(expr))?
     {
         return translate_expr(
             program,
@@ -1212,8 +1212,8 @@ fn translate_function_call_expr(
             resolver,
         );
     }
-    let Some(func) = resolver.resolve_function(name.as_str(), args_count)? else {
-        crate::bail_parse_error!("no such function: {}", name.as_str());
+    let Some(func) = resolver.resolve_function(name, args_count)? else {
+        crate::bail_parse_error!("no such function: {}", name);
     };
     let collation = if func.needs_collation() {
         first_collation(
@@ -1246,14 +1246,14 @@ fn translate_function_call_expr(
         // An aggregate that no query computes, as SQLite's TK_AGG_FUNCTION
         // with no AggInfo (expr.c).
         func if func.is_aggregate() && filter_over.over_clause.is_none() => {
-            crate::bail_parse_error!("misuse of aggregate: {}()", name.as_str())
+            crate::bail_parse_error!("misuse of aggregate: {}()", name)
         }
         func if func.is_aggregate() => {
-            crate::bail_parse_error!("misuse of window function {}()", name.as_str())
+            crate::bail_parse_error!("misuse of window function {}()", name)
         }
         Func::Agg(_) => unreachable!("is_aggregate() is true for every built-in aggregate"),
         Func::Window(_) => {
-            crate::bail_parse_error!("misuse of window function {}()", name.as_str())
+            crate::bail_parse_error!("misuse of window function {}()", name)
         }
         Func::External(_) | Func::Dialect(_) => {
             let argument_types: Vec<String> = match &func_ctx.func {
@@ -2123,11 +2123,11 @@ fn translate_function_call_expr(
             referenced_tables,
             args,
             target_register,
-            name.as_str(),
+            &name.to_string(),
         ),
         #[cfg(all(feature = "fts", not(target_family = "wasm")))]
         Func::Fts(FtsFunc::Match) => {
-            crate::bail_parse_error!("{} requires an FTS index query", name.as_str())
+            crate::bail_parse_error!("{} requires an FTS index query", name)
         }
         Func::AlterTable(_) => unreachable!(),
     }
@@ -2152,10 +2152,10 @@ fn translate_function_call_star_expr(
     // Handle func(*) syntax as a function call with 0 arguments
     // This is equivalent to func() for functions that accept 0 arguments
     let args_count = 0;
-    let func_type = resolver.resolve_function(name.as_str(), args_count)?;
+    let func_type = resolver.resolve_function(name, args_count)?;
 
     if func_type.is_none() {
-        crate::bail_parse_error!("no such function: {}", name.as_str());
+        crate::bail_parse_error!("no such function: {}", name);
     }
 
     let func = func_type.unwrap();
@@ -2163,26 +2163,25 @@ fn translate_function_call_star_expr(
     // Check if this function supports the (*) syntax by verifying it can be called with 0 args
     let args = match &func {
         Func::Agg(_) if filter_over.over_clause.is_none() => {
-            crate::bail_parse_error!("misuse of aggregate: {}()", name.as_str())
+            crate::bail_parse_error!("misuse of aggregate: {}()", name)
         }
         Func::Agg(_) => {
-            crate::bail_parse_error!("misuse of window function {}(*)", name.as_str())
+            crate::bail_parse_error!("misuse of window function {}(*)", name)
         }
         Func::Window(_) => {
-            crate::bail_parse_error!("misuse of window function {}()", name.as_str())
+            crate::bail_parse_error!("misuse of window function {}()", name)
         }
         // For functions that need star expansion (json_object, jsonb_object),
         // expand the * to all columns from the referenced tables as key-value pairs
         _ if func.needs_star_expansion() => {
             let tables = referenced_tables.ok_or_else(|| {
-                LimboError::ParseError(format!("{}(*) requires a FROM clause", name.as_str()))
+                LimboError::ParseError(format!("{name}(*) requires a FROM clause"))
             })?;
 
             // Verify there's at least one table to expand
             if tables.joined_tables().is_empty() {
                 return Err(LimboError::ParseError(format!(
-                    "{}(*) requires a FROM clause",
-                    name.as_str()
+                    "{name}(*) requires a FROM clause"
                 )));
             }
 

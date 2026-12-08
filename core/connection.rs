@@ -5280,6 +5280,19 @@ impl SymbolTable {
             .cloned()
     }
 
+    /// The function that a call of `name` with `arg_count` arguments runs.
+    /// An extension has function `f` of namespace `n` under the name `n.f`.
+    pub fn resolve_call(
+        &self,
+        name: &ast::FunctionName,
+        arg_count: usize,
+    ) -> Option<Arc<function::ExternalFunc>> {
+        match name.unqualified() {
+            Some(name) => self.resolve_function(name, arg_count),
+            None => self.resolve_function(&name.to_string(), arg_count),
+        }
+    }
+
     /// The function with the name `name`, whatever number of arguments it
     /// takes.
     pub(crate) fn function_named(&self, name: &str) -> Option<&Arc<function::ExternalFunc>> {
