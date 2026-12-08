@@ -570,6 +570,24 @@ expect @tursopg {
     c_pid_fkey|t|2|1
 }
 
+# FK without parent columns: confkey holds the parent primary key columns
+@compat-gap "syntax:catalog"
+test fk-without-parent-columns-confkey-is-parent-primary-key {
+    CREATE TABLE p1 (a int, id int PRIMARY KEY);
+    CREATE TABLE c1 (r int REFERENCES p1);
+    CREATE TABLE p2 (x int, a int, b int, PRIMARY KEY (b, a));
+    CREATE TABLE c2 (r int, s int, FOREIGN KEY (r, s) REFERENCES p2);
+    SELECT conname, conkey::text, confkey::text, pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f' ORDER BY conname;
+}
+expect {
+    c1_r_fkey|{1}|{2}|FOREIGN KEY (r) REFERENCES p1(id)
+    c2_r_s_fkey|{1,2}|{3,2}|FOREIGN KEY (r, s) REFERENCES p2(b, a)
+}
+expect @tursopg {
+    c1_r_fkey|1|2|FOREIGN KEY (r) REFERENCES p1(id)
+    c2_r_s_fkey|1 2|3 2|FOREIGN KEY (r, s) REFERENCES p2(b, a)
+}
+
 # E-40: COMMENT ON TABLE + obj_description
 test comment-on-table-obj-description {
     CREATE TABLE t (id int);

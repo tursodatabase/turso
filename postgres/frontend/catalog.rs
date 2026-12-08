@@ -3635,7 +3635,7 @@ impl SnapshotRows for PgConstraintTable {
                         schema.get_btree_table(fk.parent_namespace, fk.parent_table.as_str());
                     column_numbers_text(
                         parent.as_deref(),
-                        fk.parent_columns.iter().map(String::as_str),
+                        referenced_columns(fk, parent.as_deref()),
                     )
                 });
                 let conbin = match constraint.source {
