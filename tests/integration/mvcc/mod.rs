@@ -198,6 +198,45 @@ fn test_mvcc_create_table_on_attached_db(tmp_db: TempDatabase) -> anyhow::Result
     Ok(())
 }
 
+/// A COMMIT of a CREATE TABLE on an attached MVCC database that is dropped
+/// after its log record is written is committed by the drop. The connection
+/// must keep the new table and must not discard it as a rolled-back change.
+#[turso_macros::test]
+fn test_mvcc_dropped_ddl_commit_on_attached_db_keeps_schema(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    use turso_core::mvcc::database::CommitYieldPoint;
+    use turso_core::mvcc::yield_hooks::YieldPointMarker;
+    let conn = tmp_db.connect_limbo();
+    conn.pragma_update("journal_mode", "'mvcc'")?;
+    let aux_path = tmp_db.path.with_extension("aux.db");
+    create_mvcc_db(&tmp_db.io, &aux_path)?;
+    conn.execute(format!("ATTACH '{}' AS aux", aux_path.display()))?;
+    conn.execute("CREATE TABLE aux.t (x INTEGER PRIMARY KEY)")?;
+
+    conn.execute("BEGIN")?;
+    conn.execute("CREATE TABLE aux.u (y)")?;
+    let injector =
+        checkpoint::FixedYieldInjector::new([CommitYieldPoint::LogRecordMarkedWritten.point()]);
+    conn.set_yield_injector(Some(injector.clone()));
+    let mut commit = conn.prepare("COMMIT")?;
+    while !injector.is_empty() {
+        let step = commit.step()?;
+        assert!(
+            matches!(step, StepResult::Yield | StepResult::IO),
+            "COMMIT finished without reaching LogRecordMarkedWritten: {step:?}"
+        );
+    }
+    conn.set_yield_injector(None);
+    drop(commit);
+
+    conn.execute("INSERT INTO aux.u VALUES (1)")?;
+    conn.execute("INSERT INTO aux.t VALUES (1)")?;
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT count(*) FROM aux.u");
+    assert_that!(rows).single_element().is_equal_to((1,));
+    Ok(())
+}
+
 /// Injecting a custom MVCC durable storage implementation via
 /// `Database::open` with `OpenOptions::durable_storage` should work.
 /// We validate that MVCC commits route through the injected storage by recording `log_tx` calls.
