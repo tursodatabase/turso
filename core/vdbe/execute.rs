@@ -18294,7 +18294,10 @@ pub fn op_fk_restrict(
     // at the end of the statement in its trigger queue. When no counted
     // violation or pending action is open, fail immediately; otherwise record
     // this RESTRICT violation so earlier actions and later repairs finish
-    // before statement end picks the earliest surviving violation. A queue of
+    // before statement end picks the earliest surviving violation. PostgreSQL
+    // also lets a later step of the statement remove the referencing row: it
+    // accepts `DELETE FROM t` when t references itself ON DELETE RESTRICT and
+    // the statement deletes the child row too, which fails here. A queue of
     // trigger events for each statement would replace this.
     if state.get_fk_immediate_violations_during_stmt() == 0 {
         return Err(error.into());

@@ -2202,9 +2202,16 @@ impl ProgramState {
 
 /// Immediate foreign key violation state for a single statement.
 ///
-/// Tracks the repairable violation count (`FkCounter`), the earliest counted
-/// violation error when unambiguous, and the first non-repairable `RESTRICT`
-/// violation recorded while `count > 0` (`FkRestrict`).
+/// Tracks the count of open violations (`FkCounter`), the earliest counted
+/// violation error when it is known, and the first `RESTRICT` violation
+/// that `FkRestrict` keeps while `count > 0`.
+///
+/// FIXME(pg-triggers): the state keeps one total count, not each open key.
+/// After a repair while other counts stay open, it no longer knows which
+/// violation is first, and the error has no key. PostgreSQL names the first
+/// violation that is still open, for example the NO ACTION key of row 1 when
+/// row 2 repairs its own CASCADE count and row 3 breaks a RESTRICT key. A
+/// record of each open key would replace `OpenFkViolation::Unknown`.
 #[derive(Clone, Default)]
 pub(crate) struct StmtFkViolations {
     /// Net count of open immediate FK violations (and pending CASCADE,
@@ -2212,7 +2219,7 @@ pub(crate) struct StmtFkViolations {
     count: isize,
     /// Earliest non-action violation among the currently open counts.
     open_violation: OpenFkViolation,
-    /// First non-repairable RESTRICT violation deferred because `count > 0`.
+    /// First RESTRICT violation that `FkRestrict` kept because `count > 0`.
     restrict_violation: Option<PendingFkRestrictViolation>,
 }
 

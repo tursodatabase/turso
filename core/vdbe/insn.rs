@@ -2344,10 +2344,10 @@ pub enum Insn {
     FkCheck {
         deferred: bool,
     },
-    /// Record a non-repairable immediate RESTRICT foreign key violation.
-    /// Fails immediately when no counted immediate violations are open;
-    /// otherwise records the first RESTRICT violation on the statement so
-    /// pending actions and later-row repairs can settle before statement end.
+    /// Reports an immediate RESTRICT foreign key violation. It fails at once
+    /// when no counted immediate violation is open. Otherwise it keeps the
+    /// first RESTRICT violation of the statement, and the end of the
+    /// statement reports it unless an earlier violation is still open.
     FkRestrict {
         constraint_info: Option<Box<ConstraintInfo>>,
     },
