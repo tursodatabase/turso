@@ -1529,13 +1529,10 @@ fn bind_function_name(expr: &mut ast::Expr, resolver: &Resolver) -> Result<bool>
     let ast::Expr::FunctionCall { name, args, .. } = expr else {
         return Ok(false);
     };
-    let Some(stored_name) = resolver
-        .catalog
-        .stored_function_name(name.as_str(), args.len())?
-    else {
+    let Some(stored_name) = resolver.catalog.stored_function_name(name, args.len())? else {
         return Ok(false);
     };
-    *name = ast::Name::exact(stored_name);
+    *name = ast::Name::exact(stored_name).into();
     Ok(true)
 }
 
@@ -1543,7 +1540,7 @@ fn bind_sequence_call(expr: &mut ast::Expr, resolver: &Resolver) -> bool {
     let ast::Expr::FunctionCall { name, args, .. } = expr else {
         return false;
     };
-    if !is_sequence_function(name.as_str()) {
+    if !name.unqualified().is_some_and(is_sequence_function) {
         return false;
     }
     // A sequence named by its mangled name is bound to its namespace already.
@@ -1731,7 +1728,7 @@ pub(crate) fn sequence_called_by(
     let ast::Expr::FunctionCall { name, args, .. } = expr else {
         return None;
     };
-    if !is_sequence_function(name.as_str()) {
+    if !name.unqualified().is_some_and(is_sequence_function) {
         return None;
     }
     let ast::Expr::Literal(ast::Literal::String(text)) = args.first()?.as_ref() else {

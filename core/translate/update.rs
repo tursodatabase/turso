@@ -886,7 +886,7 @@ fn compose_update_set_clause(existing: &mut UpdateSetClause, expr: Box<Expr>) {
         ..
     } = expr.as_ref()
     {
-        if name.as_str().eq_ignore_ascii_case("array_set_element") && new_args.len() == 3 {
+        if name.is_named("array_set_element") && new_args.len() == 3 {
             let mut composed_args = new_args.clone();
             composed_args[0].clone_from(&existing.expr);
             existing.expr = Box::new(Expr::FunctionCall {

@@ -883,7 +883,7 @@ impl Dialect for SecretTableDialect {
     fn stored_function_name(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
+        _name: &turso_core::ast::FunctionName,
         _argument_count: usize,
     ) -> turso_core::Result<Option<String>> {
         Ok(None)
@@ -892,7 +892,7 @@ impl Dialect for SecretTableDialect {
     fn resolve_sql_function(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
+        _name: &turso_core::ast::FunctionName,
         _argument_count: usize,
     ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
         Ok(None)

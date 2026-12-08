@@ -21,7 +21,7 @@ impl Dialect for DialectThatCannotParse {
     fn stored_function_name(
         &self,
         _scope: &crate::dialect::FunctionScope<'_>,
-        _name: &str,
+        _name: &crate::ast::FunctionName,
         _argument_count: usize,
     ) -> crate::Result<Option<String>> {
         Ok(None)
@@ -30,7 +30,7 @@ impl Dialect for DialectThatCannotParse {
     fn resolve_sql_function(
         &self,
         _scope: &crate::dialect::FunctionScope<'_>,
-        _name: &str,
+        _name: &crate::ast::FunctionName,
         _argument_count: usize,
     ) -> crate::Result<Option<crate::dialect::SqlFunction>> {
         Ok(None)

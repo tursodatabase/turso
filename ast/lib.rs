@@ -598,7 +598,7 @@ pub enum Expr {
     /// call to a built-in function
     FunctionCall {
         /// function name
-        name: Name,
+        name: FunctionName,
         /// `DISTINCT`
         distinctness: Option<Distinctness>,
         /// arguments
@@ -616,7 +616,7 @@ pub enum Expr {
     /// Function call expression with '*' as arg
     FunctionCallStar {
         /// function name
-        name: Name,
+        name: FunctionName,
         /// `FILTER`
         filter_over: FunctionTail,
         /// The schema expression that holds the call. Name binding sets it.
@@ -1442,6 +1442,84 @@ pub struct GroupBy {
     pub exprs: Vec<Box<Expr>>,
     /// `HAVING`
     pub having: Option<Box<Expr>>, // HAVING clause on a non-aggregate query
+}
+
+/// The name of a function as a call writes it.
+///
+/// It has no method that gives only the name of the function, so that code
+/// which knows a function by its name cannot take a function of a namespace
+/// for it: such code asks for [FunctionName::unqualified].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FunctionName {
+    /// The namespace that the call names the function in, as
+    /// [QualifiedName::namespace] is for a table. None for a call that
+    /// names only the function. Such calls are rare, so it is boxed, as
+    /// the other rare parts of [Expr] are.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub namespace: Option<Box<Name>>,
+    /// The name of the function.
+    pub name: Name,
+}
+
+impl FunctionName {
+    /// The name of a call that names function `name` in `namespace`.
+    pub fn in_namespace(namespace: Name, name: Name) -> Self {
+        Self {
+            namespace: Some(Box::new(namespace)),
+            name,
+        }
+    }
+
+    /// The name of the function when the call names no namespace, and
+    /// None when it names one.
+    pub fn unqualified(&self) -> Option<&str> {
+        match self.namespace {
+            None => Some(self.name.as_str()),
+            Some(_) => None,
+        }
+    }
+
+    /// Whether the call names function `name` and no namespace. The case of
+    /// ASCII letters does not matter, as for the built-in functions that
+    /// code knows by name.
+    pub fn is_named(&self, name: &str) -> bool {
+        self.unqualified()
+            .is_some_and(|unqualified| unqualified.eq_ignore_ascii_case(name))
+    }
+
+    /// Whether `other` names the same function: the same namespace or
+    /// none, and a function name that differs at most in the case of ASCII
+    /// letters.
+    pub fn is_same_function(&self, other: &Self) -> bool {
+        self.namespace == other.namespace
+            && self.name.as_str().eq_ignore_ascii_case(other.name.as_str())
+    }
+
+    /// The namespace that the call names, if it names one.
+    pub fn namespace(&self) -> Option<&str> {
+        self.namespace.as_deref().map(Name::as_str)
+    }
+}
+
+/// The name of a call that names no namespace.
+impl From<Name> for FunctionName {
+    fn from(name: Name) -> Self {
+        Self {
+            namespace: None,
+            name,
+        }
+    }
+}
+
+/// Writes the name for a message: the values of the names, without quotes.
+impl std::fmt::Display for FunctionName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(namespace) = &self.namespace {
+            write!(f, "{}.", namespace.as_str())?;
+        }
+        f.write_str(self.name.as_str())
+    }
 }
 
 /// identifier or string or `CROSS` or `FULL` or `INNER` or `LEFT` or `NATURAL` or `OUTER` or `RIGHT`.

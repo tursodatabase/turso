@@ -26,7 +26,7 @@ impl Dialect for SqliteDialect {
     fn stored_function_name(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
+        _name: &turso_core::ast::FunctionName,
         _argument_count: usize,
     ) -> turso_core::Result<Option<String>> {
         // SQLite has no functions that users define in SQL.
@@ -36,7 +36,7 @@ impl Dialect for SqliteDialect {
     fn resolve_sql_function(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
+        _name: &turso_core::ast::FunctionName,
         _argument_count: usize,
     ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
         // SQLite has no functions that users define in SQL.

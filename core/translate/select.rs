@@ -1672,7 +1672,7 @@ fn set_values_condition_types(plan: &mut SelectPlan, resolver: &Resolver) {
 pub(crate) fn first_aggregate_without_over_clause<'a>(
     expr: &'a ast::Expr,
     resolver: &Resolver,
-) -> Result<Option<&'a str>> {
+) -> Result<Option<&'a ast::FunctionName>> {
     let mut found = None;
     walk_expr(expr, &mut |e: &'a ast::Expr| -> Result<WalkControl> {
         if found.is_none() {
@@ -1684,7 +1684,10 @@ pub(crate) fn first_aggregate_without_over_clause<'a>(
 }
 
 /// The function name when `expr` itself is an aggregate call without an OVER clause.
-pub(crate) fn aggregate_call_name<'a>(expr: &'a ast::Expr, resolver: &Resolver) -> Option<&'a str> {
+pub(crate) fn aggregate_call_name<'a>(
+    expr: &'a ast::Expr,
+    resolver: &Resolver,
+) -> Option<&'a ast::FunctionName> {
     let (name, args_count, filter_over, within_group) = match expr {
         ast::Expr::FunctionCall {
             name,
@@ -1710,10 +1713,10 @@ pub(crate) fn aggregate_call_name<'a>(expr: &'a ast::Expr, resolver: &Resolver) 
     // reports a function that is not one.
     (!within_group.is_empty()
         || matches!(
-            resolver.resolve_function(name.as_str(), args_count),
+            resolver.resolve_function(name, args_count),
             Ok(Some(func)) if func.is_aggregate()
         ))
-    .then_some(name.as_str())
+    .then_some(name)
 }
 
 /// Validate that all expressions in the plan return the correct number of values;

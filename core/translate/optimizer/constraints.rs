@@ -1690,7 +1690,7 @@ fn iif_condition(expr: &ast::Expr) -> Option<&ast::Expr> {
             filter_over: _filter_over,
             schema_expr: _schema_expr,
         } if matches!(
-            Func::resolve_function(name.as_str(), args.len()),
+            Func::resolve_call(name, args.len()),
             Ok(Some(Func::Scalar(ScalarFunc::Iif)))
         ) =>
         {

@@ -888,7 +888,7 @@ fn containment_func(
         && !is_array(rhs_expr, referenced_tables, resolver)
     {
         if let Some(name) = resolver.catalog.dialect.json_contains_function() {
-            let func = resolver.resolve_function(name, 2)?;
+            let func = resolver.resolve_unqualified_function(name, 2)?;
             return Ok(func.unwrap_or_else(|| {
                 panic!("the dialect gives {name}() for @>, but no function has that name")
             }));

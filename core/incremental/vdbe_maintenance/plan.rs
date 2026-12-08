@@ -66,10 +66,7 @@ fn validate_stream_expr(
                 ));
             }
             ast::Expr::FunctionCall { name, args, .. } => {
-                if matches!(
-                    Func::resolve_function(name.as_str(), args.len()),
-                    Ok(Some(Func::Agg(_)))
-                ) {
+                if matches!(Func::resolve_call(name, args.len()), Ok(Some(Func::Agg(_)))) {
                     if published_value {
                         return Ok(WalkControl::SkipChildren);
                     }
@@ -80,10 +77,7 @@ fn validate_stream_expr(
                 }
             }
             ast::Expr::FunctionCallStar { name, .. } => {
-                if matches!(
-                    Func::resolve_function(name.as_str(), 0),
-                    Ok(Some(Func::Agg(_)))
-                ) {
+                if matches!(Func::resolve_call(name, 0), Ok(Some(Func::Agg(_)))) {
                     if published_value {
                         return Ok(WalkControl::SkipChildren);
                     }
@@ -619,7 +613,7 @@ fn referenced_binding_positions(
 
 fn hidden_count_aggregate(resolver: &Resolver) -> Result<Vec<Aggregate>> {
     let count_star = ast::Expr::FunctionCallStar {
-        name: ast::Name::exact("count".to_string()),
+        name: ast::Name::exact("count".to_string()).into(),
         filter_over: ast::FunctionTail {
             filter_clause: None,
             over_clause: None,
@@ -2042,7 +2036,7 @@ mod tests {
 
     fn sum_expr(column: usize) -> ast::Expr {
         ast::Expr::FunctionCall {
-            name: ast::Name::exact("sum".to_string()),
+            name: ast::Name::exact("sum".to_string()).into(),
             distinctness: None,
             args: vec![Box::new(ast::Expr::Column {
                 database: None,
@@ -2062,7 +2056,7 @@ mod tests {
 
     fn abs_expr(column: usize) -> ast::Expr {
         ast::Expr::FunctionCall {
-            name: ast::Name::exact("abs".to_string()),
+            name: ast::Name::exact("abs".to_string()).into(),
             distinctness: None,
             args: vec![Box::new(ast::Expr::Column {
                 database: None,

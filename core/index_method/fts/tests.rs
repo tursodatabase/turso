@@ -79,7 +79,7 @@ fn score_result_uses_the_fields_selected_by_the_query() {
         Box::new(Expr::Parameter(Parameter::indexed(NonZeroU32::MIN))),
     ];
     let score = Expr::FunctionCall {
-        name: Name::exact("fts_score".to_string()),
+        name: Name::exact("fts_score".to_string()).into(),
         distinctness: None,
         args: args.clone(),
         order_by: vec![],

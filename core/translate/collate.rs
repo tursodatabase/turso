@@ -937,9 +937,7 @@ pub(crate) fn check_expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -
             check_comparable_results(results, context)
         }
         Expr::FunctionCall { name, args, .. } => {
-            let func = context
-                .catalog()
-                .resolve_function(name.as_str(), args.len())?;
+            let func = context.catalog().resolve_function(name, args.len())?;
             let needs_collation = func.as_ref().is_some_and(|func| func.needs_collation());
             if needs_collation {
                 check_comparable_results(args.iter().map(|arg| arg.as_ref()), context)?;
@@ -1905,7 +1903,7 @@ mod tests {
             is_rowid_alias: false,
         };
         let function_of_binary_column = Expr::FunctionCall {
-            name: Name::exact("lower".to_string()),
+            name: Name::exact("lower".to_string()).into(),
             distinctness: None,
             args: std::vec![Box::new(Expr::Column {
                 database: None,

@@ -1004,7 +1004,7 @@ impl IndexMethodAttachment for FtsIndexAttachment {
         let ast::Expr::FunctionCall { name, args, .. } = result.as_mut() else {
             return Some(result);
         };
-        if !name.as_str().eq_ignore_ascii_case("fts_score") {
+        if !name.is_named("fts_score") {
             return Some(result);
         }
         let ast::Expr::Literal(ast::Literal::String(fields)) =

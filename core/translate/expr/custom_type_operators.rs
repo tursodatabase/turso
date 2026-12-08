@@ -197,15 +197,20 @@ fn choose_case_type(
 /// choice: the arguments it casts are wrapped in a CAST, and the function it
 /// replaces is renamed. Gives the type to cast the call to.
 fn choose_function_call(
-    name: &mut ast::Name,
+    name: &mut ast::FunctionName,
     windowed: bool,
     args: &mut [Box<ast::Expr>],
     within_group: &[ast::SortedColumn],
     context: &ExprContext<'_, '_>,
     dialect: &dyn Dialect,
 ) -> Result<Option<ast::Type>> {
+    // The dialect chooses among its own functions, which have names without
+    // a namespace.
+    let Some(unqualified) = name.unqualified() else {
+        return Ok(None);
+    };
     let env = context.type_env();
-    let choice = dialect.choose_function(name.as_str(), windowed, &|| {
+    let choice = dialect.choose_function(unqualified, windowed, &|| {
         args.iter()
             .map(|arg| arg.as_ref())
             .chain(within_group.iter().map(|sorted| sorted.expr.as_ref()))
@@ -216,7 +221,7 @@ fn choose_function_call(
         return Ok(None);
     };
     if let Some(function) = chosen.function {
-        *name = ast::Name::exact(function);
+        *name = ast::Name::exact(function).into();
     }
     for (arg, ty) in args.iter_mut().zip(chosen.cast_args) {
         let Some(ty) = ty else {
@@ -516,7 +521,7 @@ fn operator_uses(expr: &mut ast::Expr) -> (Vec<&mut ast::Expr>, Vec<OperatorUse>
             (operands, uses)
         }
         ast::Expr::FunctionCall { name, args, .. }
-            if name.as_str().eq_ignore_ascii_case("nullif") && args.len() == 2 =>
+            if name.is_named("nullif") && args.len() == 2 =>
         {
             let operands = args.iter_mut().map(|arg| arg.as_mut()).collect();
             (operands, first_with_each("=", 1..2))

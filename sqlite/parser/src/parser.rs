@@ -9,14 +9,15 @@ use turso_ast::{
     ColumnDefinition, CommonTableExpr, CompoundOperator, CompoundSelect, CreateTableBody,
     CreateTypeBody, CreateVirtualTable, DeferSubclause, Distinctness, DomainConstraint, EnumLabel,
     EnumPosition, EqpFormat, Expr, ForeignKeyClause, FrameBound, FrameClause, FrameExclude,
-    FrameMode, FromClause, FunctionTail, GeneratedColumnType, GroupBy, Indexed, IndexedColumn,
-    InitDeferredPred, InsertBody, JoinConstraint, JoinOperator, JoinType, JoinedSelectTable,
-    LikeOperator, Limit, Literal, Materialized, Name, NamedColumnConstraint, NamedTableConstraint,
-    NullsOrder, OneSelect, Operator, Over, Parameter, PragmaBody, PragmaValue, QualifiedName,
-    RefAct, RefArg, ResolveType, ResultColumn, Select, SelectBody, SelectDistinctness, SelectTable,
-    Set, SortOrder, SortedColumn, Stmt, TableConstraint, TableOptions, TransactionType, TriggerCmd,
-    TriggerEvent, TriggerTime, Type, TypeField, TypeSize, UnaryOperator, Update, Upsert, UpsertDo,
-    UpsertIndex, Window, WindowDef, With, MAX_ARRAY_DIMENSIONS,
+    FrameMode, FromClause, FunctionName, FunctionTail, GeneratedColumnType, GroupBy, Indexed,
+    IndexedColumn, InitDeferredPred, InsertBody, JoinConstraint, JoinOperator, JoinType,
+    JoinedSelectTable, LikeOperator, Limit, Literal, Materialized, Name, NamedColumnConstraint,
+    NamedTableConstraint, NullsOrder, OneSelect, Operator, Over, Parameter, PragmaBody,
+    PragmaValue, QualifiedName, RefAct, RefArg, ResolveType, ResultColumn, Select, SelectBody,
+    SelectDistinctness, SelectTable, Set, SortOrder, SortedColumn, Stmt, TableConstraint,
+    TableOptions, TransactionType, TriggerCmd, TriggerEvent, TriggerTime, Type, TypeField,
+    TypeSize, UnaryOperator, Update, Upsert, UpsertDo, UpsertIndex, Window, WindowDef, With,
+    MAX_ARRAY_DIMENSIONS,
 };
 use turso_ast::{query_nested_too_deeply_message, MAX_QUERY_DEPTH};
 use turso_macros::match_ignore_ascii_case;
@@ -2131,7 +2132,7 @@ impl<'a> Parser<'a> {
                     self.last_expr_height += 1;
                     // Desugar ARRAY[...] into array(...) function call
                     return Ok(Box::new(Expr::FunctionCall {
-                        name: Name::from_bytes(b"array"),
+                        name: Name::from_bytes(b"array").into(),
                         distinctness: None,
                         args: elements,
                         order_by: vec![],
@@ -2146,10 +2147,24 @@ impl<'a> Parser<'a> {
             }
         }
 
+        // The function that the expression calls, when it is a call.
+        let mut called = None;
         let second_name = if let Some(tok) = self.peek()? {
             if tok.token_type == TK_DOT {
                 eat_assert!(self, TK_DOT);
-                Some(self.parse_nm()?)
+                let second_name = self.parse_nm()?;
+                // A call of a function of a namespace. SQLite has no such
+                // call. The engine writes one in the SQL that it stores for
+                // a dialect that has functions in namespaces.
+                if !can_be_lit_str && self.peek()?.is_some_and(|tok| tok.token_type == TK_LP) {
+                    called = Some(FunctionName::in_namespace(
+                        Name::from_bytes(name),
+                        second_name,
+                    ));
+                    None
+                } else {
+                    Some(second_name)
+                }
             } else if tok.token_type == TK_LP {
                 if can_be_lit_str {
                     let token = self.peek_no_eof()?;
@@ -2165,55 +2180,18 @@ impl<'a> Parser<'a> {
                     });
                 } // can not be literal string in function name
 
-                eat_assert!(self, TK_LP);
-                let tok = self.peek_no_eof()?;
-                match tok.token_type {
-                    TK_STAR => {
-                        eat_assert!(self, TK_STAR);
-                        eat_expect!(self, TK_RP);
-                        let filter_over = self.parse_filter_over()?;
-                        // No arguments, but later passes still walk any
-                        // FILTER/OVER sub-expressions, so fold their
-                        // height into this node's height.
-                        self.last_expr_height += 1;
-                        return Ok(Box::new(Expr::FunctionCallStar {
-                            name: Name::from_bytes(name),
-                            filter_over,
-                            schema_expr: Default::default(),
-                        }));
-                    }
-                    _ => {
-                        let distinct = self.parse_distinct()?;
-                        let exprs = self.parse_expr_list()?;
-                        // Height is the tallest sub-expression later
-                        // passes can descend into: the arguments plus the
-                        // ORDER BY / WITHIN GROUP / FILTER / OVER clauses.
-                        let mut clause_height = self.last_expr_height;
-                        let order_by = self.parse_order_by()?;
-                        clause_height = clause_height.max(self.last_expr_height);
-                        eat_expect!(self, TK_RP);
-                        let within_group = self.parse_within_group()?;
-                        clause_height = clause_height.max(self.last_expr_height);
-                        let filter_over = self.parse_filter_over()?;
-                        clause_height = clause_height.max(self.last_expr_height);
-                        self.last_expr_height = 1 + clause_height;
-                        return Ok(Box::new(Expr::FunctionCall {
-                            name: Name::from_bytes(name),
-                            distinctness: distinct,
-                            args: exprs,
-                            order_by,
-                            within_group,
-                            filter_over,
-                            schema_expr: Default::default(),
-                        }));
-                    }
-                }
+                called = Some(Name::from_bytes(name).into());
+                None
             } else {
                 None
             }
         } else {
             None
         };
+
+        if let Some(called) = called {
+            return self.parse_function_call_arguments(called);
+        }
 
         let third_name = if let Some(tok) = self.peek()? {
             if tok.token_type == TK_DOT {
@@ -2252,6 +2230,57 @@ impl<'a> Parser<'a> {
                 }
                 _ => Ok(Box::new(Expr::Id(Name::from_bytes(name)))),
             })
+        }
+    }
+
+    /// Parses the rest of a call of function `name`, from the parenthesis
+    /// that opens its arguments. It is a part of its one caller, which
+    /// runs once for each level of a nested expression, so it adds no
+    /// stack frame of its own.
+    #[inline(always)]
+    fn parse_function_call_arguments(&mut self, name: FunctionName) -> Result<Box<Expr>> {
+        eat_assert!(self, TK_LP);
+        let tok = self.peek_no_eof()?;
+        match tok.token_type {
+            TK_STAR => {
+                eat_assert!(self, TK_STAR);
+                eat_expect!(self, TK_RP);
+                let filter_over = self.parse_filter_over()?;
+                // No arguments, but later passes still walk any
+                // FILTER/OVER sub-expressions, so fold their
+                // height into this node's height.
+                self.last_expr_height += 1;
+                Ok(Box::new(Expr::FunctionCallStar {
+                    name,
+                    filter_over,
+                    schema_expr: Default::default(),
+                }))
+            }
+            _ => {
+                let distinct = self.parse_distinct()?;
+                let exprs = self.parse_expr_list()?;
+                // Height is the tallest sub-expression later
+                // passes can descend into: the arguments plus the
+                // ORDER BY / WITHIN GROUP / FILTER / OVER clauses.
+                let mut clause_height = self.last_expr_height;
+                let order_by = self.parse_order_by()?;
+                clause_height = clause_height.max(self.last_expr_height);
+                eat_expect!(self, TK_RP);
+                let within_group = self.parse_within_group()?;
+                clause_height = clause_height.max(self.last_expr_height);
+                let filter_over = self.parse_filter_over()?;
+                clause_height = clause_height.max(self.last_expr_height);
+                self.last_expr_height = 1 + clause_height;
+                Ok(Box::new(Expr::FunctionCall {
+                    name,
+                    distinctness: distinct,
+                    args: exprs,
+                    order_by,
+                    within_group,
+                    filter_over,
+                    schema_expr: Default::default(),
+                }))
+            }
         }
     }
 
@@ -2677,7 +2706,7 @@ impl<'a> Parser<'a> {
             eat_expect!(self, TK_RBRACKET);
             // Desugar to array_slice(expr, start, end)
             Ok(Box::new(Expr::FunctionCall {
-                name: Name::from_bytes(b"array_slice"),
+                name: Name::from_bytes(b"array_slice").into(),
                 distinctness: None,
                 args: vec![lhs, first, second],
                 order_by: vec![],
@@ -2692,7 +2721,7 @@ impl<'a> Parser<'a> {
             // Desugar expr[index] into array_element(expr, index)
             eat_expect!(self, TK_RBRACKET);
             Ok(Box::new(Expr::FunctionCall {
-                name: Name::from_bytes(b"array_element"),
+                name: Name::from_bytes(b"array_element").into(),
                 distinctness: None,
                 args: vec![lhs, first],
                 order_by: vec![],
@@ -4879,7 +4908,7 @@ impl<'a> Parser<'a> {
                     Ok(Set {
                         col_names: vec![name],
                         expr: Box::new(Expr::FunctionCall {
-                            name: Name::from_bytes(b"array_set_element"),
+                            name: Name::from_bytes(b"array_set_element").into(),
                             distinctness: None,
                             args: vec![col_ref, idx_expr, val_expr],
                             order_by: vec![],
@@ -7177,7 +7206,7 @@ mod tests {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::FunctionCall {
-                                    name: Name::exact("func_name".to_owned()),
+                                    name: Name::exact("func_name".to_owned()).into(),
                                     distinctness: None,
                                     args: vec![],
                                     order_by: vec![],
@@ -7210,7 +7239,7 @@ mod tests {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::FunctionCall {
-                                    name: Name::exact("func_name".to_owned()),
+                                    name: Name::exact("func_name".to_owned()).into(),
                                     distinctness: Some(Distinctness::Distinct),
                                     args: vec![
                                         Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
@@ -7250,7 +7279,7 @@ mod tests {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::FunctionCall {
-                                    name: Name::exact("func_name".to_owned()),
+                                    name: Name::exact("func_name".to_owned()).into(),
                                     distinctness: Some(Distinctness::Distinct),
                                     args: vec![
                                         Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
@@ -7293,7 +7322,7 @@ mod tests {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::FunctionCall {
-                                    name: Name::exact("func_name".to_owned()),
+                                    name: Name::exact("func_name".to_owned()).into(),
                                     distinctness: Some(Distinctness::Distinct),
                                     args: vec![
                                         Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
@@ -7336,7 +7365,7 @@ mod tests {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::FunctionCall {
-                                    name: Name::exact("func_name".to_owned()),
+                                    name: Name::exact("func_name".to_owned()).into(),
                                     distinctness: Some(Distinctness::Distinct),
                                     args: vec![
                                         Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
@@ -7385,7 +7414,7 @@ mod tests {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::FunctionCall {
-                                    name: Name::exact("func_name".to_owned()),
+                                    name: Name::exact("func_name".to_owned()).into(),
                                     distinctness: Some(Distinctness::Distinct),
                                     args: vec![
                                         Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
@@ -7433,7 +7462,7 @@ mod tests {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::FunctionCall {
-                                    name: Name::exact("func_name".to_owned()),
+                                    name: Name::exact("func_name".to_owned()).into(),
                                     distinctness: Some(Distinctness::Distinct),
                                     args: vec![
                                         Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
@@ -7481,7 +7510,7 @@ mod tests {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::FunctionCall {
-                                    name: Name::exact("func_name".to_owned()),
+                                    name: Name::exact("func_name".to_owned()).into(),
                                     distinctness: Some(Distinctness::Distinct),
                                     args: vec![
                                         Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
@@ -7529,7 +7558,7 @@ mod tests {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::FunctionCall {
-                                    name: Name::exact("func_name".to_owned()),
+                                    name: Name::exact("func_name".to_owned()).into(),
                                     distinctness: Some(Distinctness::Distinct),
                                     args: vec![
                                         Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
@@ -7577,7 +7606,7 @@ mod tests {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::FunctionCall {
-                                    name: Name::exact("func_name".to_owned()),
+                                    name: Name::exact("func_name".to_owned()).into(),
                                     distinctness: Some(Distinctness::Distinct),
                                     args: vec![
                                         Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
@@ -7625,7 +7654,7 @@ mod tests {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::FunctionCall {
-                                    name: Name::exact("func_name".to_owned()),
+                                    name: Name::exact("func_name".to_owned()).into(),
                                     distinctness: Some(Distinctness::Distinct),
                                     args: vec![
                                         Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
@@ -7673,7 +7702,7 @@ mod tests {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::FunctionCall {
-                                    name: Name::exact("func_name".to_owned()),
+                                    name: Name::exact("func_name".to_owned()).into(),
                                     distinctness: Some(Distinctness::Distinct),
                                     args: vec![
                                         Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
@@ -7721,7 +7750,7 @@ mod tests {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::FunctionCall {
-                                    name: Name::exact("func_name".to_owned()),
+                                    name: Name::exact("func_name".to_owned()).into(),
                                     distinctness: Some(Distinctness::Distinct),
                                     args: vec![
                                         Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
@@ -7771,7 +7800,7 @@ mod tests {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::FunctionCall {
-                                    name: Name::exact("func_name".to_owned()),
+                                    name: Name::exact("func_name".to_owned()).into(),
                                     distinctness: Some(Distinctness::Distinct),
                                     args: vec![
                                         Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
@@ -7821,7 +7850,7 @@ mod tests {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::FunctionCall {
-                                    name: Name::exact("func_name".to_owned()),
+                                    name: Name::exact("func_name".to_owned()).into(),
                                     distinctness: Some(Distinctness::Distinct),
                                     args: vec![
                                         Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
@@ -7869,7 +7898,7 @@ mod tests {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::FunctionCall {
-                                    name: Name::exact("func_name".to_owned()),
+                                    name: Name::exact("func_name".to_owned()).into(),
                                     distinctness: Some(Distinctness::Distinct),
                                     args: vec![
                                         Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
@@ -7917,7 +7946,7 @@ mod tests {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::FunctionCall {
-                                    name: Name::exact("func_name".to_owned()),
+                                    name: Name::exact("func_name".to_owned()).into(),
                                     distinctness: Some(Distinctness::Distinct),
                                     args: vec![
                                         Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
@@ -7965,7 +7994,7 @@ mod tests {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::FunctionCall {
-                                    name: Name::exact("func_name".to_owned()),
+                                    name: Name::exact("func_name".to_owned()).into(),
                                     distinctness: Some(Distinctness::Distinct),
                                     args: vec![
                                         Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
@@ -10886,7 +10915,7 @@ mod tests {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
                                 Box::new(Expr::FunctionCall {
-                                    name: Name::exact("sum".to_owned()),
+                                    name: Name::exact("sum".to_owned()).into(),
                                     distinctness: None,
                                     args: vec![Box::new(Expr::Id(Name::exact("a".to_owned())))],
                                     order_by: vec![],
@@ -13864,6 +13893,61 @@ mod tests {
         let written = cmd.to_string();
         let again = Parser::new(written.as_bytes()).next().unwrap().unwrap();
         assert_eq!(cmd, again);
+    }
+
+    #[test]
+    fn test_call_of_a_function_of_a_namespace() {
+        let parse = |sql: &str| {
+            let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+            let Cmd::Stmt(Stmt::Select(select)) = &cmd else {
+                panic!("{sql} is not a SELECT");
+            };
+            let OneSelect::Select { columns, .. } = &select.body.select else {
+                panic!("{sql} is not a simple SELECT");
+            };
+            let ResultColumn::Expr(expr, _) = &columns[0] else {
+                panic!("{sql} has no expression");
+            };
+            (cmd.to_string(), expr.as_ref().clone())
+        };
+        let call = |sql: &str| {
+            let (written, expr) = parse(sql);
+            // The text that the engine stores for the call names the same
+            // function.
+            assert_eq!(expr, parse(&written).1, "{sql} is written as {written}");
+            expr
+        };
+        let name_of = |expr: &Expr| match expr {
+            Expr::FunctionCall { name, .. } | Expr::FunctionCallStar { name, .. } => name.clone(),
+            other => panic!("{other:?} is not a function call"),
+        };
+
+        let name = name_of(&call("SELECT ns.f(1)"));
+        assert_eq!(name.namespace(), Some("ns"));
+        assert_eq!(name.unqualified(), None);
+        assert_eq!(name.to_string(), "ns.f");
+        assert!(!name.is_named("f"));
+
+        let star = call("SELECT ns.f(*)");
+        assert!(matches!(star, Expr::FunctionCallStar { .. }));
+        assert_eq!(name_of(&star).namespace(), Some("ns"));
+
+        // A dot inside a quoted name is part of the name.
+        let quoted = name_of(&call(r#"SELECT "a.b"."c.d"(1)"#));
+        assert_eq!(
+            quoted,
+            FunctionName::in_namespace(
+                Name::from_string(r#""a.b""#),
+                Name::from_string(r#""c.d""#)
+            )
+        );
+        let unqualified = name_of(&call(r#"SELECT "a.b"(1)"#));
+        assert_eq!(unqualified.namespace(), None);
+        assert!(!quoted.is_same_function(&unqualified));
+
+        assert_eq!(name_of(&call("SELECT f(1)")).unqualified(), Some("f"));
+        // A name with two qualifiers is a column, so no call follows it.
+        assert!(Parser::new(b"SELECT a.b.c(1)").next().unwrap().is_err());
     }
 
     #[test]

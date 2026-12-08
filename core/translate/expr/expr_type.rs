@@ -309,10 +309,28 @@ impl<'a> TypeEnv<'a> {
         }
     }
 
+    /// The function that a call of `name` with `arg_count` arguments runs.
+    pub(crate) fn resolve_call(
+        &self,
+        name: &ast::FunctionName,
+        arg_count: usize,
+    ) -> Result<Option<Func>> {
+        match (self, name.unqualified()) {
+            (Self::Statement { resolver, .. }, _) => resolver.resolve_function(name, arg_count),
+            (Self::Table { .. }, Some(name)) => self.resolve_function(name, arg_count),
+            // A built-in function has a name without a namespace.
+            (Self::Table { syms, .. }, None) => {
+                Ok(syms.resolve_call(name, arg_count).map(Func::External))
+            }
+        }
+    }
+
     /// The function a custom type's operator calls.
     pub(crate) fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
         match self {
-            Self::Statement { resolver, .. } => resolver.resolve_function(name, arg_count),
+            Self::Statement { resolver, .. } => {
+                resolver.resolve_unqualified_function(name, arg_count)
+            }
             // The schema is read without the connection's dialect. Both
             // dialects resolve built-in functions the same way.
             Self::Table { syms, .. } => {
@@ -397,8 +415,8 @@ impl ExprTyper<'_, '_> {
     }
 
     /// The function that a call of `name` with `arg_count` arguments runs.
-    pub fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
-        self.env.resolve_function(name, arg_count)
+    pub fn resolve_call(&self, name: &ast::FunctionName, arg_count: usize) -> Result<Option<Func>> {
+        self.env.resolve_call(name, arg_count)
     }
 
     /// Whether the expression is read in a statement that is being translated.

@@ -368,11 +368,12 @@ pub trait Dialect: Send + Sync + 'static {
     /// arguments calls, or None when the dialect has no such function. A
     /// dialect uses it for functions that users define with an SQL
     /// expression. Consulted for a name that [`Dialect::resolve_function`]
-    /// does not resolve, before extension functions.
+    /// does not resolve and for a name with a namespace, before extension
+    /// functions.
     fn resolve_sql_function(
         &self,
         scope: &FunctionScope<'_>,
-        name: &str,
+        name: &ast::FunctionName,
         argument_count: usize,
     ) -> Result<Option<SqlFunction>>;
 
@@ -385,7 +386,7 @@ pub trait Dialect: Send + Sync + 'static {
     fn stored_function_name(
         &self,
         scope: &FunctionScope<'_>,
-        name: &str,
+        name: &ast::FunctionName,
         argument_count: usize,
     ) -> Result<Option<String>>;
 

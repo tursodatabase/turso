@@ -315,14 +315,14 @@ fn resolve_check_expr_type(
             filter_over: _filter_over,
             schema_expr: _schema_expr,
         } => {
-            if let Some(func) = resolver.resolve_function(name.as_str(), args.len())? {
-                resolve_func_return_type(&func, name.as_str(), args, columns, resolver)
+            if let Some(func) = resolver.resolve_function(name, args.len())? {
+                resolve_func_return_type(&func, &name.to_string(), args, columns, resolver)
             } else {
                 bail_parse_error!(
                     "cannot determine return type of function {}() in CHECK constraint; \
                      wrap with CAST to specify the type, e.g. CAST({}(...) AS INTEGER)",
-                    name.as_str(),
-                    name.as_str()
+                    name,
+                    name
                 );
             }
         }
@@ -331,14 +331,14 @@ fn resolve_check_expr_type(
             filter_over: _filter_over,
             schema_expr: _schema_expr,
         } => {
-            if let Some(func) = resolver.resolve_function(name.as_str(), 0)? {
-                resolve_func_return_type(&func, name.as_str(), &[], columns, resolver)
+            if let Some(func) = resolver.resolve_function(name, 0)? {
+                resolve_func_return_type(&func, &name.to_string(), &[], columns, resolver)
             } else {
                 bail_parse_error!(
                     "cannot determine return type of function {}() in CHECK constraint; \
                      wrap with CAST to specify the type, e.g. CAST({}(...) AS INTEGER)",
-                    name.as_str(),
-                    name.as_str()
+                    name,
+                    name
                 );
             }
         }
@@ -3009,15 +3009,15 @@ fn validate_type_expr(expr: &ast::Expr, kind: &str, resolver: &CatalogContext) -
                 // then inline the function again, without end. A domain or
                 // type also keeps values that the function computed.
                 resolver.refuse_sql_function_call(
-                    name.as_str(),
+                    name,
                     args.len(),
                     &format!("{kind} expressions"),
                 )?;
-                if let Some(func) = resolver.resolve_function(name.as_str(), args.len())? {
+                if let Some(func) = resolver.resolve_function(name, args.len())? {
                     if func.is_aggregate() {
                         bail_parse_error!(
                             "aggregate functions prohibited in {kind} expressions: {}",
-                            name.as_str()
+                            name
                         );
                     }
                     // Reject known non-deterministic built-in functions.
@@ -3027,7 +3027,7 @@ fn validate_type_expr(expr: &ast::Expr, kind: &str, resolver: &CatalogContext) -
                     if !matches!(func, Func::External(_)) && !func.is_deterministic() {
                         bail_parse_error!(
                             "non-deterministic functions prohibited in {kind} expressions: {}",
-                            name.as_str()
+                            name
                         );
                     }
                 }
@@ -3039,7 +3039,7 @@ fn validate_type_expr(expr: &ast::Expr, kind: &str, resolver: &CatalogContext) -
             } => {
                 bail_parse_error!(
                     "aggregate functions prohibited in {kind} expressions: {}",
-                    name.as_str()
+                    name
                 );
             }
             _ => {}

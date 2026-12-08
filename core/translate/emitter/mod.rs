@@ -660,10 +660,19 @@ impl<'a> Resolver<'a> {
 
     pub fn resolve_function(
         &self,
+        name: &ast::FunctionName,
+        arg_count: usize,
+    ) -> Result<Option<Func>, LimboError> {
+        self.catalog.resolve_function(name, arg_count)
+    }
+
+    pub fn resolve_unqualified_function(
+        &self,
         func_name: &str,
         arg_count: usize,
     ) -> Result<Option<Func>, LimboError> {
-        self.catalog.resolve_function(func_name, arg_count)
+        self.catalog
+            .resolve_unqualified_function(func_name, arg_count)
     }
 
     pub(crate) fn enable_expr_to_reg_cache(&mut self) {

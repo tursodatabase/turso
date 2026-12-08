@@ -393,7 +393,7 @@ impl Printer<'_> {
                 && filter_over.filter_clause.is_none()
                 && filter_over.over_clause.is_none() =>
             {
-                self.function_call(name.as_str(), args)
+                self.function_call(name.unqualified()?, args)
             }
             ast::Expr::Subquery(select) => self.scalar_subquery(select),
             ast::Expr::Collate(operand, collation) => self.collate(operand, collation),

@@ -325,18 +325,24 @@ impl Dialect for PostgresDialect {
     fn resolve_sql_function(
         &self,
         scope: &turso_core::FunctionScope<'_>,
-        name: &str,
+        name: &turso_core::ast::FunctionName,
         argument_count: usize,
     ) -> Result<Option<turso_core::SqlFunction>> {
+        let Some(name) = name.unqualified() else {
+            return Ok(None);
+        };
         crate::sql_functions::resolve_sql_function(scope, name, argument_count)
     }
 
     fn stored_function_name(
         &self,
         scope: &turso_core::FunctionScope<'_>,
-        name: &str,
+        name: &turso_core::ast::FunctionName,
         argument_count: usize,
     ) -> Result<Option<String>> {
+        let Some(name) = name.unqualified() else {
+            return Ok(None);
+        };
         crate::sql_functions::stored_call_name(scope, name, argument_count)
     }
 
@@ -5848,18 +5854,19 @@ fn render_expr(conn: &Connection, expr: &ast::Expr) -> String {
             }
         }
         if let ast::Expr::FunctionCall { name, args, .. } = expr {
+            let unqualified = name.unqualified().unwrap_or_default();
             if args.is_empty() {
-                if let Some(keyword) = turso_pg_parser::translator::role_keyword(name.as_str()) {
+                if let Some(keyword) = turso_pg_parser::translator::role_keyword(unqualified) {
                     *expr = ast::Expr::Id(ast::Name::from_string(keyword));
                 }
             } else if args.len() > 1 {
-                let pg_name = match name.as_str().to_ascii_uppercase().as_str() {
+                let pg_name = match unqualified.to_ascii_uppercase().as_str() {
                     "MAX" => Some("greatest"),
                     "MIN" => Some("least"),
                     _ => None,
                 };
                 if let Some(pg_name) = pg_name {
-                    *name = ast::Name::from_string(pg_name);
+                    *name = ast::Name::from_string(pg_name).into();
                 }
             }
         }

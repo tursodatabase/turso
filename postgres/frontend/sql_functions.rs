@@ -618,8 +618,8 @@ fn dependents_of(
         &mut |owner_namespace, owner, expr| {
             if let ast::Expr::FunctionCall { name, args, .. } = expr {
                 let is_call = args.len() == function.argument_count
-                    && split_function_name(name.as_str())
-                        == (Some(schema_name), function.name.as_str());
+                    && name.unqualified().map(split_function_name)
+                        == Some((Some(schema_name), function.name.as_str()));
                 if is_call && outside != Some(owner_namespace) {
                     let owner = owner.to_string();
                     if !dependents.contains(&owner) {
@@ -920,7 +920,10 @@ impl Definition {
                 } => {
                     let is_aggregate_or_window = filter_over.over_clause.is_some()
                         || matches!(
-                            resolve_builtin_function(name.as_str(), args.len()),
+                            resolve_builtin_function(
+                                name.unqualified().unwrap_or_default(),
+                                args.len()
+                            ),
                             Ok(Some(Func::Agg(_) | Func::Window(_)))
                         );
                     if is_aggregate_or_window {
@@ -998,7 +1001,7 @@ impl Definition {
             } = expr
             {
                 let calls_itself = args.len() == self.parameters.len()
-                    && match split_function_name(called.as_str()) {
+                    && match split_function_name(called.unqualified().unwrap_or_default()) {
                         (Some(schema), called) => schema == schema_name && called == name,
                         (None, called) => {
                             called == name
