@@ -713,12 +713,12 @@ Modifiers:
 
 | Interface                    | Status  | Comment |
 |------------------------------|---------|---------|
-| sqlite3_create_function      | ❌ No      |         |
-| sqlite3_create_function_v2   | ❌ No      | Stub    |
+| sqlite3_create_function      | ✅ Yes     | UTF-8 only. `SQLITE_DETERMINISTIC` is ignored. |
+| sqlite3_create_function_v2   | ✅ Yes     | Scalars and aggregates, one for each connection. UTF-8 only. `SQLITE_DETERMINISTIC` is ignored. |
 | sqlite3_create_function16    | ❌ No      |         |
 | sqlite3_create_window_function | ❌ No    | Stub    |
-| sqlite3_aggregate_context    | ❌ No      | Stub    |
-| sqlite3_user_data            | ❌ No      | Stub    |
+| sqlite3_aggregate_context    | ✅ Yes     |         |
+| sqlite3_user_data            | ✅ Yes     |         |
 | sqlite3_context_db_handle    | ✅ Yes     |         |
 | sqlite3_get_auxdata          | ❌ No      |         |
 | sqlite3_set_auxdata          | ❌ No      |         |
@@ -746,8 +746,8 @@ Modifiers:
 
 | Interface                   | Status  | Comment |
 |-----------------------------|---------|---------|
-| sqlite3_create_collation    | ❌ No      |         |
-| sqlite3_create_collation_v2 | ❌ No      | Stub    |
+| sqlite3_create_collation    | ✅ Yes     | UTF-8 only |
+| sqlite3_create_collation_v2 | ✅ Yes     | UTF-8 only |
 | sqlite3_create_collation16  | ❌ No      |         |
 | sqlite3_collation_needed    | ❌ No      |         |
 | sqlite3_collation_needed16  | ❌ No      |         |
