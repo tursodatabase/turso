@@ -1574,9 +1574,9 @@ impl BTreeCursor {
                         if self.stack.has_parent() {
                             let child_page_id = self.stack.top_ref().get().id();
                             self.pop_upwards();
-                            // Descending into an index interior cell's left child (via forward
-                            // seek or backward iteration) leaves the parent at that cell.
-                            // That cell sorts after the child, so step back to the one before it.
+                            // Each descent into the left child of an index interior cell
+                            // leaves the parent at that cell. That cell sorts after the
+                            // child, so step back to the cell before it.
                             let came_from_left_child_of_current_cell = {
                                 let contents = self.stack.top_ref().get_contents();
                                 let cell_idx = self.stack.current_cell_index();
@@ -2432,7 +2432,6 @@ impl BTreeCursor {
         tie_breaker: Ordering,
         state: &mut InteriorPageBinarySearchState,
     ) -> Result<ControlFlow<IOResult<()>>> {
-        let iter_dir = cmp.iteration_direction();
         // Compare cells until the range is exhausted: only an overflow key
         // read can yield here, and it returns before the range changes, so
         // re-entry retries the same cell. The caller persists the state once
@@ -2561,17 +2560,13 @@ impl BTreeCursor {
             .get_page_contents_at_level(old_top_idx)
             .unwrap()
             .cell_interior_read_left_child_page(leftmost_matching_cell)?;
-        // We don't advance in case of forward iteration and index tree
-        // internal nodes because we will visit this node going up.
-        // In backwards iteration, we must retreat because otherwise we
-        // would unnecessarily visit this node again. Example:
-        //   parent:     key 666 (target found in left child)
-        //   left child: key 663, key 664, key 665
-        // we need to move to the previous parent (e.g. key 662) when
-        // iterating backwards so that we don't end up back here again.
+        // Leave the parent at this cell for both seek directions. Forward and
+        // backward iteration do the same when they enter a left child, and
+        // `balance_non_root()` reads this index to find the child. When a
+        // forward scan leaves the child, it returns this cell. When a backward
+        // scan leaves the child, `get_prev_record` steps back past this cell.
         //
-        // On `IO(spill_c)` we MUST NOT mutate `cell_idx` (set or
-        // retreat) — see the Done branch.
+        // On `IO(spill_c)` we MUST NOT mutate `cell_idx` — see the Done branch.
         {
             let page = self.stack.get_page_at_level(old_top_idx).unwrap();
             turso_assert!(
@@ -2584,9 +2579,6 @@ impl BTreeCursor {
         match self.read_page(left_child_page as i64)? {
             IOResult::Done((mem_page, c)) => {
                 self.stack.set_cell_index(leftmost_matching_cell as i32);
-                if iter_dir == IterationDirection::Backwards {
-                    self.stack.retreat();
-                }
                 self.stack.push(mem_page)?;
                 self.seek_state = CursorSeekState::MovingBetweenPages {
                     eq_seen: state.eq_seen,
@@ -14952,6 +14944,53 @@ mod tests {
         assert!(errors.is_empty(), "integrity errors: {errors:?}");
     }
 
+    #[test]
+    fn index_next_after_backward_seek_returns_following_key() {
+        let count = 150i64;
+        let (pager, mut cursor) = create_populated_index_cursor(count);
+
+        for key in 0..count - 1 {
+            seek_index_last_key_below(&mut cursor, pager.deref(), key + 1);
+            assert_eq!(read_index_key_i64(&mut cursor, pager.deref()), key);
+
+            run_until_done(|| cursor.next(), pager.deref()).unwrap();
+            assert!(
+                cursor.has_record(),
+                "next() after a backward seek to key {key} lost record"
+            );
+            assert_eq!(
+                read_index_key_i64(&mut cursor, pager.deref()),
+                key + 1,
+                "next() after a backward seek to key {key} must return key {}",
+                key + 1
+            );
+        }
+    }
+
+    #[test]
+    fn index_delete_after_backward_seek_preserves_remaining_keys() {
+        let count = 150i64;
+        let (pager, mut cursor) = create_populated_index_cursor(count);
+
+        // The leftmost leaf holds the keys below the first divider. Delete
+        // most of its keys, so that it underflows and `balance_non_root`
+        // runs on a leaf that a backward seek entered.
+        let first_kept = count / 5;
+        for key in (0..first_kept).rev() {
+            seek_index_last_key_below(&mut cursor, pager.deref(), key + 1);
+            assert_eq!(read_index_key_i64(&mut cursor, pager.deref()), key);
+            run_until_done(|| cursor.delete(), pager.deref()).unwrap();
+        }
+
+        let mut observed = Vec::new();
+        run_until_done(|| cursor.rewind(), pager.deref()).unwrap();
+        while cursor.has_record() {
+            observed.push(read_index_key_i64(&mut cursor, pager.deref()));
+            run_until_done(|| cursor.next(), pager.deref()).unwrap();
+        }
+        assert_eq!(observed, (first_kept..count).collect::<Vec<_>>());
+    }
+
     fn create_populated_index_cursor(count: i64) -> (Arc<Pager>, BTreeCursor) {
         let (pager, _) = empty_btree();
         let root_page = run_until_done(
@@ -15013,6 +15052,20 @@ mod tests {
                 }
                 IOResult::IO(io) => io.wait(&*pager.io).unwrap(),
             }
+        }
+    }
+
+    /// Puts the cursor on the last entry whose first column is less than `bound`.
+    fn seek_index_last_key_below(cursor: &mut BTreeCursor, pager: &Pager, bound: i64) {
+        let regs = [Register::Value(Value::from_i64(bound))];
+        let record = ImmutableRecord::from_registers(&regs, regs.len()).unwrap();
+        let result = run_until_done(
+            || cursor.seek(SeekKey::IndexKey(record.as_record_ref()), SeekOp::LT),
+            pager,
+        )
+        .unwrap();
+        if matches!(result, SeekResult::TryAdvance) {
+            run_until_done(|| cursor.prev(), pager).unwrap();
         }
     }
 
