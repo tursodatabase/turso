@@ -1033,6 +1033,14 @@ impl Default for VacuumOpState {
     }
 }
 
+/// An MVCC transaction that a statement reads in.
+#[derive(Clone)]
+pub(crate) struct StatementMvTx {
+    pub(crate) db: usize,
+    pub(crate) tx_id: crate::mvcc::database::TxID,
+    pub(crate) shared: Arc<crate::mvcc::database::TxSharedState>,
+}
+
 /// The program state describes the environment in which the program executes.
 /// Bookkeeping for an in-flight sequence inner-tx wrap. The
 /// `SequenceBeginInnerTx` opcode populates this on the Wrapped path
@@ -1322,6 +1330,9 @@ pub struct ProgramState {
     /// The connection's MvStore handle, revalidated with one pointer compare
     /// per use instead of a full ArcSwap load (see `ProgramState::mv_store`).
     mv_store_cache: Option<arc_swap::Cache<MvStoreHandle, Option<Arc<MvStore>>>>,
+    /// The MVCC transactions of the connection, whose shared states the statement reads for
+    /// each row. Looked up once, so that a row costs no transaction lookup.
+    pub(crate) mv_tx_shared: Option<Vec<StatementMvTx>>,
     /// Set when `begin_fresh_mvcc_tx` succeeds for the first statement of a
     /// deferred explicit transaction (`Pending { .. }`). Holds (db_index,
     /// concurrent_flag). When the statement fails before returning any rows,
@@ -1440,6 +1451,7 @@ impl ProgramState {
             subprogram_stmt_cache: FxHashMap::default(),
             subprogram_depth: 0,
             mv_store_cache: None,
+            mv_tx_shared: None,
             pending_fresh_tx: None,
         }
     }
@@ -1558,6 +1570,7 @@ impl ProgramState {
         );
         self.io_completions = None;
         self.extension_state = crate::native_ext::ExtensionState::None;
+        self.mv_tx_shared = None;
         self.pc = 0;
 
         if let Some(max_cursors) = max_cursors {
@@ -3143,7 +3156,7 @@ impl Program {
                     }
                     Err(boxed_err) => {
                         state.unfinished_dispatches += 1;
-                        program.fail_step(state, connection, pager, *boxed_err)
+                        program.fail_step(state, connection, pager, waker, *boxed_err)
                     }
                     Ok(InsnFunctionStepResult::Step) | Ok(InsnFunctionStepResult::Row) => {
                         unreachable!("the dispatch loop settles steps and rows itself")
@@ -3241,7 +3254,13 @@ impl Program {
                 None
             };
             if let Some(fk_error) = fk_error {
-                return self.fail_step(state, connection, pager, fk_error);
+                let step = self.fail_step(state, connection, pager, waker, fk_error);
+                if matches!(step, Some(ProgramStep::Yield)) {
+                    // The step waits for commit dependencies: this function runs again
+                    // and finds the same violation.
+                    state.pending_fail_error = Some(fail_error);
+                }
+                return step;
             }
         }
         let prepared = match self.maintain_views_for_kept_changes(state, connection, pager) {
@@ -3287,10 +3306,11 @@ impl Program {
                 Err(commit_error) => {
                     // The same as when the commit of a Halt fails: a busy
                     // commit runs again on the next step, and any other
-                    // error replaces the FAIL error and ends the statement.
-                    let step = self.fail_step(state, connection, pager, *commit_error);
+                    // error replaces the FAIL error and ends the statement,
+                    // also after it waits for commit dependencies.
+                    let step = self.fail_step(state, connection, pager, waker, *commit_error);
                     turso_assert!(step.is_some(), "a commit error is not a FAIL error");
-                    if matches!(step, Some(ProgramStep::Busy)) {
+                    if matches!(step, Some(ProgramStep::Busy | ProgramStep::Yield)) {
                         state.pending_fail_error = Some(fail_error);
                     }
                     return step;
@@ -3469,18 +3489,46 @@ impl Program {
         state: &mut ProgramState,
         connection: &Arc<Connection>,
         pager: &Arc<Pager>,
+        waker: Option<&Waker>,
         err: LimboError,
     ) -> Option<ProgramStep> {
-        match err.into_structured_constraint() {
-            LimboError::Busy => Some(ProgramStep::Busy),
+        let err = match err.into_structured_constraint() {
+            LimboError::Busy => return Some(ProgramStep::Busy),
             LimboError::BusySnapshot
                 if matches!(
                     connection.transaction_state.get(),
                     TransactionState::None | TransactionState::Pending { .. }
                 ) =>
             {
-                Some(ProgramStep::Busy)
+                return Some(ProgramStep::Busy)
             }
+            err => err,
+        };
+        // The error can come from a row of a transaction that has not finished its commit,
+        // and that transaction can still abort. Report the error after it commits, or
+        // report CommitDependencyAborted instead.
+        // A sequence step runs in its own transaction, which takes the place of the
+        // statement's transaction on the connection, so the statement does not wait there.
+        let err = if err.can_come_from_a_value() && state.sequence_inner_tx_pending.is_none() {
+            match execute::has_unresolved_commit_dependencies(state, connection) {
+                Ok(true) => {
+                    // Keep nothing: the instruction did not move pc, so it runs again on
+                    // the next step and finds the same error in the same registers, as
+                    // after Busy. An instruction that changed state before it failed fails
+                    // again, so that state is never used.
+                    return self.park_on_io(
+                        state,
+                        IOCompletions(crate::io::Completion::new_yield()),
+                        waker,
+                    );
+                }
+                Ok(false) => err,
+                Err(dependency_aborted) => dependency_aborted,
+            }
+        } else {
+            err
+        };
+        match err {
             err if (err.is_constraint_failure()
                 && !err.is_foreign_key_constraint()
                 && self.resolve_type == ResolveType::Fail)
@@ -4071,6 +4119,10 @@ impl Program {
             }
         }
 
+        // Decide before the cleanup below, which can end the statement's own commit and
+        // clear the connection's transaction id.
+        let statement_outlived_its_transaction =
+            execute::statement_outlived_its_transaction(state, connection);
         let mut abort_error: Option<LimboError> = None;
         if let Err(err) = execute::abort_active_subprogram(connection, state, err) {
             capture_abort_error(&mut abort_error, err, "Failed to abort active subprogram");
@@ -4282,6 +4334,12 @@ impl Program {
                 // Schema updated errors do not cause a rollback; the statement will be reprepared and retried,
                 // and the caller is expected to handle transaction cleanup explicitly if needed.
                 Some(LimboError::SchemaUpdated) => {}
+                // The statement outlived its transaction. The error is about the rows that
+                // the statement read, so it does not change a transaction that the
+                // connection began later. If that transaction read rows of the aborted
+                // transaction too, it fails by itself.
+                Some(LimboError::CommitDependencyAborted) if statement_outlived_its_transaction => {
+                }
                 Some(
                     LimboError::WriteWriteConflict
                     | LimboError::SchemaConflict

@@ -1052,12 +1052,23 @@ async fn fts_aborted_writer_scenario() {
     };
 
     ready.wait();
+    // The reader below must see the writer as Preparing. A read of row 2, which the writer
+    // inserted, waits while the writer is Preparing, because the writer can still abort.
+    // So a probe that does not end shows that state.
     let probe = db.connect().unwrap();
     probe.execute("BEGIN CONCURRENT", ()).await.unwrap();
-    assert_eq!(
-        query_i64(&probe, "SELECT count(*) FROM docs WHERE id = 2").await,
-        1
-    );
+    {
+        let mut count = Box::pin(query_i64(&probe, "SELECT count(*) FROM docs WHERE id = 2"));
+        for _ in 0..1000 {
+            std::future::poll_fn(|cx| match count.as_mut().poll(cx) {
+                Poll::Pending => Poll::Ready(()),
+                Poll::Ready(rows) => {
+                    panic!("the probe read {rows} rows instead of waiting for the writer")
+                }
+            })
+            .await;
+        }
+    }
     drop(probe);
     let reader = db.connect().unwrap();
     reader.execute("BEGIN CONCURRENT", ()).await.unwrap();

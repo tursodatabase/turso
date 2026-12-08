@@ -180,7 +180,7 @@ use crate::{
     json::PathOperationMode, vdbe::value::sqlite_text_prefix,
 };
 
-use super::{Program, ProgramState, Register};
+use super::{Program, ProgramState, Register, StatementMvTx};
 
 #[cfg(feature = "fs")]
 use crate::connection::resolve_ext_path;
@@ -3771,6 +3771,9 @@ pub fn op_result_row(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(ResultRow { start_reg, count }, insn);
+    if has_unresolved_commit_dependencies(state, connection)? {
+        return Ok(state.suspend_on_io(IOCompletions(Completion::new_yield())));
+    }
     for (column, element_output) in program.prepared.result_array_decode.iter().enumerate() {
         if let (Some(element_output), true) = (element_output, column < *count) {
             decode_array_register(state, *start_reg + column, element_output, connection)?;
@@ -3907,6 +3910,19 @@ pub fn halt(
     on_error: Option<ResolveType>,
     constraint_info: Option<&ConstraintInfo>,
 ) -> InsnResult {
+    // The end of a statement gives the client a result that can come from a transaction in
+    // its commit: a query can skip a row that the commit deletes, and a DML statement's
+    // change count can depend on a row that the commit wrote. The statement must not end
+    // before that transaction does. A trigger ends inside its statement, which waits at
+    // its own end. An error that this Halt raises (a constraint or a RAISE) can come from
+    // such a row too, also in a trigger. The wait comes before `halt_in_progress` and
+    // before any change, so that Halt runs again from the top and an interrupt can end it.
+    let raises_error = err_code > 0 && on_error != Some(ResolveType::Ignore);
+    if (!program.is_trigger_subprogram() || raises_error)
+        && has_unresolved_commit_dependencies(state, connection)?
+    {
+        return Ok(state.suspend_on_io(IOCompletions(Completion::new_yield())));
+    }
     state.halt_in_progress = true;
     let mv_store = state.mv_store(connection).cloned();
     let auto_commit = connection.auto_commit.load(Ordering::SeqCst);
@@ -4089,6 +4105,30 @@ pub fn halt(
         }
         Ok(InsnFunctionStepResult::Done)
     }
+}
+
+/// Whether a MVCC transaction of the connection read a version of a transaction that has
+/// not finished its commit. Such a transaction can still abort, so the statement waits
+/// before it gives a row, ends or reports an error.
+#[inline(always)]
+pub(crate) fn has_unresolved_commit_dependencies(
+    state: &mut ProgramState,
+    connection: &Connection,
+) -> Result<bool> {
+    let shared = match &state.mv_tx_shared {
+        Some(shared) => shared,
+        None => mv_tx_shared_states(state, connection),
+    };
+    for tx in shared {
+        if tx.shared.waits_for_commit_dependencies()? {
+            // The statement steps again until the other transaction ends. Shuttle runs another
+            // thread only when this one yields, so tell it that this is a spin loop.
+            #[cfg(shuttle)]
+            crate::thread::spin_loop();
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn build_constraint_violation_error(
@@ -4514,13 +4554,77 @@ pub fn op_transaction(
         connection.get_tx_state()
     );
     match result {
-        Ok(result) => Ok(result),
+        Ok(result) => {
+            // Keep the shared state of the transaction before the statement reads rows.
+            // After a ROLLBACK the connection no longer finds the transaction, but the
+            // statement must still wait for the commits it read from.
+            mv_tx_shared_states(state, connection);
+            Ok(result)
+        }
         Err(err) => {
             state.active_op_state.clear();
             state.stop_counting_as_reader(connection);
             Err(err)
         }
     }
+}
+
+fn mv_tx_shared_states<'a>(
+    state: &'a mut ProgramState,
+    connection: &Connection,
+) -> &'a [StatementMvTx] {
+    let mut txs = Vec::new();
+    if let Some(tx_id) = connection.get_mv_tx_id() {
+        if let Some(mv_store) = state.mv_store(connection) {
+            txs.extend(
+                mv_store
+                    .tx_shared_state(tx_id)
+                    .ok()
+                    .map(|shared| StatementMvTx {
+                        db: crate::MAIN_DB_ID,
+                        tx_id,
+                        shared,
+                    }),
+            );
+        }
+    }
+    connection.for_each_attached_mv_tx(|db, tx_id| {
+        if let Some(mv_store) = connection.mv_store_for_db(db) {
+            txs.extend(
+                mv_store
+                    .tx_shared_state(tx_id)
+                    .ok()
+                    .map(|shared| StatementMvTx { db, tx_id, shared }),
+            );
+        }
+    });
+    state.mv_tx_shared.insert(txs)
+}
+
+/// Whether the connection no longer runs the MVCC transactions that this statement read in.
+/// A statement can outlive its transaction: while the statement waits for a commit, the
+/// connection can run ROLLBACK and begin another transaction.
+pub(crate) fn statement_outlived_its_transaction(
+    state: &ProgramState,
+    connection: &Connection,
+) -> bool {
+    let Some(txs) = state.mv_tx_shared.as_deref().filter(|txs| !txs.is_empty()) else {
+        return false;
+    };
+    // A sequence opcode puts its own transaction in place of the statement's transaction
+    // for a short time.
+    let saved_outer = state
+        .sequence_inner_tx_pending
+        .as_ref()
+        .and_then(|pending| {
+            pending
+                .saved_outer
+                .map(|(outer_tx_id, _)| (pending.db, outer_tx_id))
+        });
+    !txs.iter().any(|tx| {
+        connection.get_mv_tx_id_for_db(tx.db) == Some(tx.tx_id)
+            || saved_outer == Some((tx.db, tx.tx_id))
+    })
 }
 
 /// Begin an MVCC transaction after the caller has already put pager and
@@ -6209,6 +6313,7 @@ pub fn op_program(
                         new_subprogram_statement(&subprogram, connection, pager)?
                     };
                 statement.set_subprogram_depth(state.subprogram_depth + 1);
+                statement.set_mv_tx_shared(state.mv_tx_shared.clone());
 
                 // Check if this is a trigger subprogram - if so, track execution
                 // and save last_insert_rowid so it can be restored after the trigger finishes.
@@ -9953,7 +10058,7 @@ pub fn op_agg_final(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    _connection: &Arc<Connection>,
+    connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     let (acc_reg, dest_reg, func, collation) = match insn {
@@ -9973,6 +10078,12 @@ pub fn op_agg_final(
 
     if let AccumulatorFunc::Window(win_func) = func {
         return op_window_value(state, acc_reg, dest_reg, win_func);
+    }
+    // A finalize can take the accumulator before it fails, so this instruction cannot run
+    // again after an error. Wait here for the commits that the rows came from, so that
+    // `Program::fail_step` does not make it run again.
+    if has_unresolved_commit_dependencies(state, connection)? {
+        return Ok(state.suspend_on_io(IOCompletions(Completion::new_yield())));
     }
     let func = func.expect_agg();
 

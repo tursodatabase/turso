@@ -1844,11 +1844,12 @@ fn test_commit_dependency_aborted_statement_rolls_back_txn() {
     updater_conn
         .execute("INSERT INTO hot VALUES (2, 0)")
         .unwrap();
-    let rows = get_rows(&updater_conn, "SELECT n FROM hot WHERE id = 1");
-    assert_eq!(
-        rows,
-        vec![vec![Value::from_i64(100)]],
-        "the updater should read the Preparing writer's version"
+    let mut select = updater_conn
+        .prepare("SELECT n FROM hot WHERE id = 1")
+        .unwrap();
+    assert!(
+        matches!(select.step().unwrap(), turso_core::StepResult::Yield),
+        "the updater should wait for the Preparing writer before it returns its version"
     );
 
     mvcc_store.rollback_tx(
@@ -1857,6 +1858,8 @@ fn test_commit_dependency_aborted_statement_rolls_back_txn() {
         &writer_conn,
         turso_core::MAIN_DB_ID,
     );
+
+    drop(select);
 
     let result = updater_conn.execute("UPDATE hot SET n = n + 1 WHERE id = 1");
     assert!(
@@ -2069,9 +2072,9 @@ fn commit_unique_insert_after_preparing_delete(
 }
 
 /// Runs `setup`, then A runs `a_delete` in BEGIN CONCURRENT and pauses its COMMIT right
-/// after the conflict check, so A is Preparing. B begins, runs `b_write` and starts its
-/// COMMIT, which must wait for A. Then A commits or aborts and B's COMMIT finishes.
-/// Returns B's COMMIT result and the rows of `t`.
+/// after the conflict check, so A is Preparing. B begins and runs `b_write`, which reads
+/// A's delete and must wait for A before it ends. Then A commits or aborts, and B finishes
+/// its write and commits. Returns the result of B's write and COMMIT, and the rows of `t`.
 fn commit_write_after_preparing_delete(
     setup: &[&str],
     a_delete: &str,
@@ -2103,15 +2106,13 @@ fn commit_write_after_preparing_delete(
     };
 
     conn_b.execute("BEGIN CONCURRENT").unwrap();
-    conn_b.execute(b_write).unwrap();
-    let tx_b = conn_b.get_mv_tx().unwrap().0;
-    assert!(mvcc_store.tx_snapshot(tx_b).unwrap().begin_ts > a_end_ts);
-    let mut commit_b = conn_b.prepare("COMMIT").unwrap();
-    // B's conflict check passes and B waits for A.
+    let mut write_b = conn_b.prepare(b_write).unwrap();
     assert!(matches!(
-        commit_b.step().unwrap(),
+        write_b.step().unwrap(),
         turso_core::StepResult::Yield
     ));
+    let tx_b = conn_b.get_mv_tx().unwrap().0;
+    assert!(mvcc_store.tx_snapshot(tx_b).unwrap().begin_ts > a_end_ts);
     assert_eq!(mvcc_store.tx_snapshot(tx_b).unwrap().commit_dep_count, 1);
 
     match a_end {
@@ -2125,8 +2126,11 @@ fn commit_write_after_preparing_delete(
             )));
         }
     }
-    let b_result = step_until_done(&mut commit_b);
-    drop(commit_b);
+    let b_result = step_until_done(&mut write_b).and_then(|()| {
+        let mut commit_b = conn_b.prepare("COMMIT")?;
+        step_until_done(&mut commit_b)
+    });
+    drop(write_b);
     if b_result.is_err() {
         conn_b.close().unwrap();
     }

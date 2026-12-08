@@ -1010,6 +1010,12 @@ impl Statement {
         self.state.set_fk_immediate_violations(violations);
     }
 
+    /// Gives a subprogram the MVCC transaction states of its parent statement, so that
+    /// both wait for the same commits.
+    pub(crate) fn set_mv_tx_shared(&mut self, shared: Option<Vec<vdbe::StatementMvTx>>) {
+        self.state.mv_tx_shared = shared;
+    }
+
     /// Moves this subprogram's immediate FK violation state back to the parent
     /// statement when the subprogram finishes.
     pub(crate) fn take_fk_immediate_violations(&mut self) -> vdbe::StmtFkViolations {

@@ -1031,14 +1031,12 @@ fn abandoned_committed_writer_notifies_dependents() {
             ));
 
             reader.execute("BEGIN CONCURRENT").unwrap();
-            assert_eq!(
-                get_rows(&reader, "SELECT count(*) FROM t")[0][0].as_int(),
-                Some(n_rows as i64)
-            );
+            // The count reads the rows of the writer, so it gives them only after
+            // the writer commits.
+            let mut reader_count = reader.prepare("SELECT count(*) FROM t").unwrap();
+            assert!(matches!(reader_count.step().unwrap(), StepResult::Yield));
             let reader_id = reader.get_mv_tx().map(|(tx_id, _)| tx_id).unwrap();
             assert_eq!(store.tx_snapshot(reader_id).unwrap().commit_dep_count, 1);
-            let mut reader_commit = reader.prepare("COMMIT").unwrap();
-            assert!(matches!(reader_commit.step().unwrap(), StepResult::Yield));
 
             if n_rows == 1 {
                 writer.set_yield_injector(Some(FixedYieldInjector::new([
@@ -1076,8 +1074,14 @@ fn abandoned_committed_writer_notifies_dependents() {
             assert!(!reader_tx.abort_now);
             assert!(store.tx_snapshot(writer_id).is_none());
             assert!(writer.get_mv_tx().map(|(tx_id, _)| tx_id).is_none());
-            assert!(matches!(reader_commit.step().unwrap(), StepResult::Done));
-            drop(reader_commit);
+            assert!(matches!(reader_count.step().unwrap(), StepResult::Row));
+            assert_eq!(
+                reader_count.row().unwrap().get_value(0).as_int(),
+                Some(n_rows as i64)
+            );
+            assert!(reader_count.run_collect_rows().unwrap().is_empty());
+            drop(reader_count);
+            reader.execute("COMMIT").unwrap();
             assert!(store.tx_snapshot(reader_id).is_none());
             assert!(reader.get_mv_tx().map(|(tx_id, _)| tx_id).is_none());
             reader.execute("INSERT INTO t VALUES (0)").unwrap();
@@ -2907,10 +2911,14 @@ fn test_concurrent_update_then_delete_serializes_correctly_across_restart() {
         // prepared end_ts; its DELETE plants a speculative tombstone whose
         // TxID(tx_b) lands in the `end` field of tx_a's new versions.
         conn_b.execute("BEGIN CONCURRENT").unwrap();
-        conn_b.execute("DELETE FROM t WHERE id = 1").unwrap();
+        // The DELETE read tx_a's version, so it waits for tx_a before it ends.
+        let mut delete = conn_b.prepare("DELETE FROM t WHERE id = 1").unwrap();
+        assert!(matches!(delete.step().unwrap(), StepResult::Yield));
 
         commit_stmt.run_collect_rows().unwrap();
         drop(commit_stmt);
+        delete.run_ignore_rows().unwrap();
+        drop(delete);
 
         let rows = get_rows(&conn_a, "SELECT id, v FROM t");
         assert_eq!(rows.len(), 1);
@@ -14129,19 +14137,33 @@ fn statements_of_a_connection_wait_for_its_yielded_commit() {
             "close() during a COMMIT paused at {point:?} returned {result:?}"
         );
         // Another connection still reads. It sees the rows of the committing
-        // transaction and takes a commit dependency on it, so it can finish
+        // transaction and takes a commit dependency on it, so it gives its row
         // only after the COMMIT.
         let other = db.connect();
         let mut other_select = other.prepare("SELECT count(*) FROM t").unwrap();
-        assert!(matches!(other_select.step().unwrap(), StepResult::Row));
+        let first_step = other_select.step().unwrap();
+        let committed = matches!(point, BeforeGlobalHeaderUpdate | BeforeFinishCommittedTx);
+        if committed {
+            assert!(
+                matches!(first_step, StepResult::Row),
+                "a SELECT after a COMMIT paused at {point:?} returned {first_step:?}"
+            );
+        } else {
+            assert!(
+                matches!(first_step, StepResult::Yield),
+                "a SELECT that depends on a COMMIT paused at {point:?} returned {first_step:?}"
+            );
+        }
+        commit.run_ignore_rows().unwrap();
+        drop(commit);
+        drop(started_select);
+        if !committed {
+            assert!(matches!(other_select.step().unwrap(), StepResult::Row));
+        }
         assert_eq!(
             *other_select.row().unwrap().get_value(0),
             Value::from_i64(5)
         );
-
-        commit.run_ignore_rows().unwrap();
-        drop(commit);
-        drop(started_select);
         assert!(other_select.run_collect_rows().unwrap().is_empty());
         drop(other_select);
         drop(other);
