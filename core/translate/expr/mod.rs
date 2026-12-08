@@ -137,8 +137,7 @@ pub use utils::{
 pub use vectors::expr_vector_size;
 pub(crate) use walk::expression_can_fail_on_input;
 pub use walk::{
-    expr_contains_function_that_changes_within_statement,
-    expr_contains_nondeterministic_scalar_function, expr_references_any_subquery,
+    expr_contains_nondeterministic_scalar_function, expr_is_volatile, expr_references_any_subquery,
     expr_references_outer_query, expr_references_subquery_id, walk_expr, walk_expr_mut,
     walk_expr_mut_post, WalkControl,
 };

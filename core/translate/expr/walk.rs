@@ -495,17 +495,15 @@ pub fn expr_contains_nondeterministic_scalar_function(
     expr_contains_function(expr, resolver, is_nondeterministic_scalar_like_function)
 }
 
-/// Returns true if this expression calls a scalar function that can give a
-/// different value each time it runs within one statement, such as `random()`.
+/// Whether `expr` is volatile: it calls a volatile scalar function, one that
+/// can give a different value each time it runs within one statement, such as
+/// `random()`.
 ///
-/// Unlike [expr_contains_nondeterministic_scalar_function], the date and time
-/// functions do not count. Like SQLite's SQLITE_FUNC_SLOCHNG functions, they
-/// give the same value for the whole statement. A function that the dialect
-/// says is stable does not count either.
-pub fn expr_contains_function_that_changes_within_statement(
-    expr: &ast::Expr,
-    resolver: &Resolver<'_>,
-) -> Result<bool> {
+/// Unlike [expr_contains_nondeterministic_scalar_function], a stable function
+/// does not count: a date and time function, which like SQLite's
+/// SQLITE_FUNC_SLOCHNG functions gives the same value for the whole statement,
+/// or a function that the dialect says is stable.
+pub fn expr_is_volatile(expr: &ast::Expr, resolver: &Resolver<'_>) -> Result<bool> {
     expr_contains_function(expr, resolver, |func| {
         is_nondeterministic_scalar_like_function(func)
             && !matches!(func, Func::Scalar(f) if f.is_date_time_function())
