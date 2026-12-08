@@ -371,8 +371,17 @@ fn emit_delete_index_row(
     let null_reg = program.alloc_register();
     program.emit_null(null_reg, None);
 
-    // String8; r[3] = 'some idx name'
-    let index_name_reg = program.emit_string8_new_reg(resolver.mangle_name(namespace, index.name));
+    // The row of an automatic index has the name of the index: that name has
+    // the mangled name of the table in it already.
+    let row_name = if index
+        .name
+        .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
+    {
+        index.name.to_string()
+    } else {
+        resolver.mangle_name(namespace, index.name)
+    };
+    let index_name_reg = program.emit_string8_new_reg(row_name);
     // String8; r[4] = 'index'
     let index_str_reg = program.emit_string8_new_reg("index".to_string());
 

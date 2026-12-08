@@ -1078,6 +1078,18 @@ impl Catalog for PostgresCatalog {
                 if ctx.origin != CmdOrigin::Engine && ctx.database_id == MAIN_DB_ID {
                     emit_dropped_column_comments(program, ctx, column)?;
                 }
+                // A dropped INTEGER PRIMARY KEY column takes its primary key,
+                // and the class row of the index of that key, with it.
+                let had_rowid_key = ctx
+                    .schema
+                    .get_btree_table(column.namespace, column.name)
+                    .is_some_and(|table| table.get_rowid_alias_column().is_some());
+                if had_rowid_key && column.table.get_rowid_alias_column().is_none() {
+                    if let Some(rows) = ClassRowWriter::open(program, ctx)? {
+                        let table_oid = rows.oid_of(column.namespace, column.name);
+                        rows.dropped_rowid_primary_key_index(program, table_oid)?;
+                    }
+                }
             }
             CatalogCmd::DropType(ty) => {
                 let registered = ctx.schema.get_type_def_unchecked(ty.name).map_or_else(

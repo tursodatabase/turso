@@ -14,7 +14,7 @@ use turso_core::schema::{ForeignKeyTargetProblem, RelationKind, TypeDef};
 use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
-        ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
+        ClauseKind, DropColumnInConstraint, ExistsQuery, ForeignKeyColumnCountCheck,
         ForeignKeyOrder, ResultAliases, ScalarFuncContext, Visibility, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
@@ -646,8 +646,59 @@ impl Dialect for PostgresDialect {
     fn ctas_declares_registered_types(&self) -> bool {
         true
     }
-    fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
-        DropColumnInTableForeignKey::DropConstraint
+    fn drop_column_in_constraint(&self) -> DropColumnInConstraint {
+        DropColumnInConstraint::DropConstraint
+    }
+
+    /// The generated columns of the table that use the column, and the
+    /// foreign keys whose parent columns include it. A foreign key of the
+    /// table on the column itself goes away with the column.
+    fn column_dependents(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &turso_core::schema::BTreeTable,
+        column_index: usize,
+    ) -> Result<Vec<turso_core::ColumnDependent>> {
+        let mut dependents = Vec::new();
+        for index in table.generated_columns_using(column_index)? {
+            let column = table.columns()[index]
+                .name
+                .clone()
+                .expect("a column of a table has a name");
+            dependents.push(turso_core::ColumnDependent::GeneratedColumn { column });
+        }
+        let column = table.columns()[column_index]
+            .name
+            .as_deref()
+            .expect("a column of a table has a name");
+        let rules = table.name.rules();
+        let same = |a: &str, b: &str| turso_core::schema::ident::same(rules, a, b);
+        for reference in schema.resolved_fks_referencing(namespace, &table.name.key())? {
+            if !reference
+                .parent_cols
+                .iter()
+                .any(|parent| same(parent, column))
+            {
+                continue;
+            }
+            let dropped_with_column = reference.child_namespace == namespace
+                && same(&reference.child_table.name.key(), &table.name.key())
+                && reference
+                    .fk
+                    .child_columns
+                    .iter()
+                    .any(|child| same(child, column));
+            if dropped_with_column {
+                continue;
+            }
+            dependents.push(turso_core::ColumnDependent::ForeignKey {
+                namespace: reference.child_namespace,
+                table: reference.child_table.name.key(),
+                name: foreign_key_name(&reference.child_table, &reference.fk),
+            });
+        }
+        Ok(dependents)
     }
 
     fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck {
@@ -899,6 +950,14 @@ impl DialectChecks for PostgresDialect {
         Err(sqlstate_error(
             SQLSTATE_UNDEFINED_OBJECT,
             format!("data type {shown} has no default operator class for access method \"btree\""),
+            None,
+        ))
+    }
+
+    fn check_drop_only_column(&self, _column_name: &str) -> Result<()> {
+        Err(sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "ALTER TABLE DROP COLUMN of the only column of a table is not yet supported",
             None,
         ))
     }
@@ -3536,11 +3595,7 @@ impl SnapshotRows for PgConstraintTable {
 
             // FK constraints from foreign_keys
             for fk in &btree.foreign_keys {
-                let child_cols = fk.child_columns.join("_");
-                let conname = fk
-                    .constraint_name
-                    .clone()
-                    .unwrap_or_else(|| format!("{table_name}_{child_cols}_fkey"));
+                let conname = foreign_key_name(btree, fk);
 
                 let conkey: String = fk
                     .child_columns
@@ -5977,6 +6032,19 @@ pub(crate) fn unique_set_is_primary_key(table: &BTreeTable, set: &UniqueSet) -> 
             .iter()
             .zip(&table.primary_key_columns)
             .all(|(column, (name, _))| column.name.as_str() == name)
+}
+
+/// The name of the foreign key `fk` of the table `table` in pg_constraint and
+/// in messages. A key without a name of its own gets PostgreSQL's default
+/// name, `<table>_<columns>_fkey`.
+fn foreign_key_name(table: &BTreeTable, fk: &turso_core::schema::ForeignKey) -> String {
+    fk.constraint_name.clone().unwrap_or_else(|| {
+        format!(
+            "{}_{}_fkey",
+            table.name.as_str(),
+            fk.child_columns.join("_")
+        )
+    })
 }
 
 // TODO: Fix tests to use correct API

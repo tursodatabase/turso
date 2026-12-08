@@ -318,6 +318,18 @@ pub struct AddColumnData {
     pub foreign_keys: Vec<Arc<ForeignKey>>,
 }
 
+/// Data for DropColumn instruction (boxed to keep Insn small).
+#[derive(Debug, Clone)]
+pub struct DropColumnData {
+    pub db: usize,
+    pub namespace: NamespaceId,
+    pub table: String,
+    pub column_index: usize,
+    /// The table after the drop, as translation made it and as its new
+    /// `CREATE TABLE` text describes it.
+    pub altered: crate::schema::BTreeTable,
+}
+
 /// Data for AddConstraint instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
 pub struct AddConstraintData {
@@ -2237,10 +2249,7 @@ pub enum Insn {
         data: Box<RenameTableData>,
     },
     DropColumn {
-        db: usize,
-        namespace: NamespaceId,
-        table: String,
-        column_index: usize,
+        data: Box<DropColumnData>,
     },
     AddColumn {
         data: Box<AddColumnData>,

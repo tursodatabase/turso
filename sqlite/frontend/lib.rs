@@ -9,7 +9,7 @@ mod typing;
 use std::{ops::Range, sync::Arc};
 use turso_core::dialect::{CastSource, TypeRef};
 use turso_core::schema::{ForeignKeyTargetProblem, TypeDef};
-use turso_core::{ast, Dialect, DialectChecks, Result};
+use turso_core::{ast, Dialect, DialectChecks, LimboError, Result};
 use turso_parser::{lexer::Lexer, parser::Parser, token::TokenType};
 
 pub use turso_core::dialect::{SQLITE_VERSION, SQLITE_VERSION_NUMBER};
@@ -68,9 +68,28 @@ impl Dialect for SqliteDialect {
     fn checks(&self) -> &dyn DialectChecks {
         self
     }
+
+    /// SQLite refuses the DROP COLUMN. It finds the error when it parses the
+    /// changed CREATE TABLE statement, because the constraint names a column
+    /// that is gone.
+    fn drop_column_in_constraint(&self) -> turso_core::dialect::DropColumnInConstraint {
+        turso_core::dialect::DropColumnInConstraint::Refuse
+    }
+
+    /// SQLite records no dependencies.
+    fn column_dependents(
+        &self,
+        _schema: &turso_core::schema::Schema,
+        _namespace: turso_core::namespace::NamespaceId,
+        _table: &turso_core::schema::BTreeTable,
+        _column_index: usize,
+    ) -> turso_core::Result<Vec<turso_core::ColumnDependent>> {
+        Ok(Vec::new())
+    }
 }
 
-/// SQLite accepts each of these statements.
+/// SQLite accepts each of these statements, except a DROP COLUMN of the only
+/// column of a table.
 impl DialectChecks for SqliteDialect {
     fn validate_attach(&self) -> Result<()> {
         Ok(())
@@ -132,5 +151,11 @@ impl DialectChecks for SqliteDialect {
 
     fn check_index_key_type(&self, _column_type: &TypeRef, _base_type: &TypeRef) -> Result<()> {
         Ok(())
+    }
+
+    fn check_drop_only_column(&self, column_name: &str) -> Result<()> {
+        Err(LimboError::ParseError(format!(
+            "cannot drop column \"{column_name}\": no other columns exist"
+        )))
     }
 }

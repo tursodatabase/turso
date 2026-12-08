@@ -7133,6 +7133,41 @@ impl BTreeTable {
         });
     }
 
+    /// Removes each UNIQUE constraint and the PRIMARY KEY that has the column
+    /// `column_name`, for ALTER TABLE DROP COLUMN in a dialect that drops
+    /// them with the column. The statement drops their indexes. The other
+    /// columns of a removed PRIMARY KEY stay NOT NULL, as in PostgreSQL.
+    pub fn drop_keys_of_column(&mut self, column_name: &str) {
+        let rules = self.name.rules();
+        let has_column = |name: &str| crate::schema::ident::same(rules, name, column_name);
+        self.unique_sets
+            .retain(|set| !set.columns.iter().any(|column| has_column(&column.name)));
+        if !self
+            .primary_key_columns
+            .iter()
+            .any(|(name, _)| has_column(name))
+        {
+            return;
+        }
+        let key_columns = std::mem::take(&mut self.primary_key_columns);
+        self.primary_key_placement = None;
+        self.primary_key_constraint_name = None;
+        self.rowid_alias_conflict_clause = None;
+        self.has_autoincrement = false;
+        let mut columns = self.columns_mut();
+        for column in columns.iter_mut() {
+            let in_key = column.name.as_deref().is_some_and(|name| {
+                key_columns
+                    .iter()
+                    .any(|(key, _)| crate::schema::ident::same(rules, key, name))
+            });
+            if in_key {
+                column.set_primary_key(false);
+                column.set_notnull(true);
+            }
+        }
+    }
+
     /// Binds each generated column and CHECK constraint that is not bound yet,
     /// for a statement that uses a copy of the table that the schema does not
     /// have, as ALTER TABLE does. The schema binds its own tables in
@@ -7220,6 +7255,20 @@ impl BTreeTable {
             }
         }
         Ok(affected)
+    }
+
+    /// The positions of the generated columns that use the column at
+    /// `column_index`, directly or through other generated columns, in the
+    /// order of the columns of the table.
+    pub fn generated_columns_using(&self, column_index: usize) -> Result<Vec<usize>> {
+        let affected = self.columns_affected_by_update([column_index])?;
+        let mut using = Vec::new();
+        for index in &affected {
+            if index != column_index && self.columns[index].is_generated() {
+                using.try_push(index)?;
+            }
+        }
+        Ok(using)
     }
 
     pub(crate) fn dependencies_of_columns(
@@ -9968,6 +10017,20 @@ mod tests {
 
         fn checks(&self) -> &dyn crate::dialect::DialectChecks {
             &DialectThatCannotParse
+        }
+
+        fn drop_column_in_constraint(&self) -> crate::dialect::DropColumnInConstraint {
+            crate::dialect::DropColumnInConstraint::Refuse
+        }
+
+        fn column_dependents(
+            &self,
+            _schema: &crate::schema::Schema,
+            _namespace: crate::namespace::NamespaceId,
+            _table: &crate::schema::BTreeTable,
+            _column_index: usize,
+        ) -> crate::Result<Vec<crate::ColumnDependent>> {
+            Ok(Vec::new())
         }
     }
 

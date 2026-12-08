@@ -1033,6 +1033,20 @@ mod tests {
             &DialectThatCannotParse
         }
 
+        fn drop_column_in_constraint(&self) -> crate::dialect::DropColumnInConstraint {
+            crate::dialect::DropColumnInConstraint::Refuse
+        }
+
+        fn column_dependents(
+            &self,
+            _schema: &crate::schema::Schema,
+            _namespace: crate::namespace::NamespaceId,
+            _table: &crate::schema::BTreeTable,
+            _column_index: usize,
+        ) -> crate::Result<Vec<crate::ColumnDependent>> {
+            Ok(Vec::new())
+        }
+
         fn table_rls_enabled(&self, schema: &Schema, _namespace: NamespaceId, _name: &str) -> bool {
             schema.dialect_schema.is_some()
         }

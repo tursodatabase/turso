@@ -53,6 +53,20 @@ impl Dialect for DialectThatCannotParse {
     fn checks(&self) -> &dyn DialectChecks {
         self
     }
+
+    fn drop_column_in_constraint(&self) -> crate::dialect::DropColumnInConstraint {
+        crate::dialect::DropColumnInConstraint::Refuse
+    }
+
+    fn column_dependents(
+        &self,
+        _schema: &crate::schema::Schema,
+        _namespace: crate::namespace::NamespaceId,
+        _table: &crate::schema::BTreeTable,
+        _column_index: usize,
+    ) -> crate::Result<Vec<crate::ColumnDependent>> {
+        Ok(Vec::new())
+    }
 }
 
 /// Unit tests attach databases through the API, so ATTACH is permitted. This
@@ -117,6 +131,12 @@ impl DialectChecks for DialectThatCannotParse {
 
     fn check_index_key_type(&self, _column_type: &TypeRef, _base_type: &TypeRef) -> Result<()> {
         Ok(())
+    }
+
+    fn check_drop_only_column(&self, column_name: &str) -> Result<()> {
+        Err(LimboError::ParseError(format!(
+            "cannot drop column \"{column_name}\": no other columns exist"
+        )))
     }
 }
 

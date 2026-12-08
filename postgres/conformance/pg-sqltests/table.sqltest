@@ -1368,6 +1368,292 @@ expect {
     5|0
 }
 
+test drop-column-drops-its-check-table-constraint {
+    CREATE TABLE ck_drop_t (a int, b int, CHECK (b > 0));
+    ALTER TABLE ck_drop_t DROP COLUMN b;
+    INSERT INTO ck_drop_t VALUES (5);
+    SELECT a, (SELECT count(*) FROM pg_constraint WHERE conrelid = 'ck_drop_t'::regclass AND contype = 'c') FROM ck_drop_t;
+}
+expect {
+    5|0
+}
+
+test drop-column-drops-a-two-column-check-constraint {
+    CREATE TABLE ck_drop_m (a int, b int, c int, CHECK (a < b), CHECK (c > 0));
+    ALTER TABLE ck_drop_m DROP COLUMN a;
+    INSERT INTO ck_drop_m VALUES (-1, 2);
+    SELECT conname FROM pg_constraint WHERE conrelid = 'ck_drop_m'::regclass AND contype = 'c';
+}
+expect {
+    ck_drop_m_c_check
+}
+
+test drop-column-drops-a-column-check-that-uses-it {
+    CREATE TABLE ck_drop_c (a int, b int CHECK (b > a));
+    ALTER TABLE ck_drop_c DROP COLUMN a;
+    INSERT INTO ck_drop_c VALUES (-1);
+    SELECT b, (SELECT count(*) FROM pg_constraint WHERE conrelid = 'ck_drop_c'::regclass AND contype = 'c') FROM ck_drop_c;
+}
+expect {
+    -1|0
+}
+
+test drop-column-drops-an-added-check-constraint {
+    CREATE TABLE ck_drop_a (a int, b int);
+    ALTER TABLE ck_drop_a ADD CONSTRAINT b_positive CHECK (b > 0);
+    ALTER TABLE ck_drop_a DROP COLUMN b;
+    INSERT INTO ck_drop_a VALUES (5);
+    SELECT a, (SELECT count(*) FROM pg_constraint WHERE conname = 'b_positive') FROM ck_drop_a;
+}
+expect {
+    5|0
+}
+
+test drop-column-drops-a-check-of-a-column-named-oid {
+    CREATE TABLE ck_drop_o (a int, oid int, CHECK (oid > 0));
+    ALTER TABLE ck_drop_o DROP COLUMN oid;
+    INSERT INTO ck_drop_o VALUES (1);
+    SELECT a, (SELECT count(*) FROM pg_constraint WHERE conrelid = 'ck_drop_o'::regclass AND contype = 'c') FROM ck_drop_o;
+}
+expect {
+    1|0
+}
+
+test drop-column-drops-a-check-of-a-quoted-column {
+    CREATE TABLE ck_drop_q (a int, "Bee" int, CHECK ("Bee" > a));
+    ALTER TABLE ck_drop_q DROP COLUMN "Bee";
+    SELECT count(*) FROM pg_constraint WHERE conrelid = 'ck_drop_q'::regclass AND contype = 'c';
+}
+expect {
+    0
+}
+
+test drop-column-keeps-the-check-after-a-rollback {
+    CREATE TABLE ck_drop_r (a int, b int, CHECK (b > 0));
+    BEGIN;
+    ALTER TABLE ck_drop_r DROP COLUMN b;
+    ROLLBACK;
+    INSERT INTO ck_drop_r VALUES (1, -1);
+}
+@sqlstate 23514
+expect error {
+    new row for relation "ck_drop_r" violates check constraint "ck_drop_r_b_check"
+}
+
+test drop-column-frees-the-name-of-its-check {
+    CREATE TABLE ck_drop_n (a int, b int, CHECK (b > 0));
+    ALTER TABLE ck_drop_n DROP COLUMN b;
+    ALTER TABLE ck_drop_n ADD COLUMN b int;
+    ALTER TABLE ck_drop_n ADD CHECK (b > 0);
+    SELECT conname FROM pg_constraint WHERE conrelid = 'ck_drop_n'::regclass AND contype = 'c';
+}
+expect {
+    ck_drop_n_b_check
+}
+
+test drop-column-drops-an-index-on-it {
+    CREATE TABLE ix_drop_t (a int, b int, c int);
+    CREATE INDEX ix_drop_t_a ON ix_drop_t (a);
+    CREATE INDEX ix_drop_t_bc ON ix_drop_t (b, c);
+    CREATE INDEX ix_drop_t_c ON ix_drop_t (c);
+    ALTER TABLE ix_drop_t DROP COLUMN b;
+    INSERT INTO ix_drop_t VALUES (1, 2);
+    SELECT relname FROM pg_class WHERE relname LIKE 'ix_drop_t_%' ORDER BY relname;
+    SELECT pg_get_indexdef('ix_drop_t_c'::regclass);
+    SELECT a FROM ix_drop_t WHERE c = 2;
+}
+expect {
+    ix_drop_t_a
+    ix_drop_t_c
+    CREATE INDEX ix_drop_t_c ON public.ix_drop_t USING btree (c)
+    1
+}
+
+test drop-column-drops-an-expression-index-that-uses-it {
+    CREATE TABLE ix_drop_e (a int, b int);
+    CREATE INDEX ix_drop_e_sum ON ix_drop_e ((a + b));
+    ALTER TABLE ix_drop_e DROP COLUMN b;
+    SELECT count(*) FROM pg_class WHERE relname = 'ix_drop_e_sum';
+}
+expect {
+    0
+}
+
+test drop-column-drops-a-partial-index-that-uses-it {
+    CREATE TABLE ix_drop_p (a int, b int);
+    CREATE INDEX ix_drop_p_a ON ix_drop_p (a) WHERE b > 0;
+    ALTER TABLE ix_drop_p DROP COLUMN b;
+    SELECT count(*) FROM pg_class WHERE relname = 'ix_drop_p_a';
+}
+expect {
+    0
+}
+
+test drop-column-drops-a-unique-index-on-it {
+    CREATE TABLE ix_drop_u (a int, b int);
+    CREATE UNIQUE INDEX ix_drop_u_b ON ix_drop_u (b);
+    INSERT INTO ix_drop_u VALUES (1, 1);
+    ALTER TABLE ix_drop_u DROP COLUMN b;
+    INSERT INTO ix_drop_u VALUES (1);
+    SELECT count(*), (SELECT count(*) FROM pg_class WHERE relname = 'ix_drop_u_b') FROM ix_drop_u;
+}
+expect {
+    2|0
+}
+
+test drop-column-drops-its-unique-constraint {
+    CREATE TABLE uq_drop_t (a int, b int UNIQUE);
+    INSERT INTO uq_drop_t VALUES (1, 1);
+    ALTER TABLE uq_drop_t DROP COLUMN b;
+    INSERT INTO uq_drop_t VALUES (1);
+    SELECT count(*), (SELECT count(*) FROM pg_constraint WHERE conrelid = 'uq_drop_t'::regclass) FROM uq_drop_t;
+}
+expect {
+    2|0
+}
+
+test drop-column-drops-a-two-column-unique-constraint {
+    CREATE TABLE uq_drop_m (a int, b int, UNIQUE (a, b));
+    INSERT INTO uq_drop_m VALUES (1, 1);
+    ALTER TABLE uq_drop_m DROP COLUMN b;
+    INSERT INTO uq_drop_m VALUES (1);
+    SELECT count(*), (SELECT count(*) FROM pg_class WHERE relname = 'uq_drop_m_a_b_key') FROM uq_drop_m;
+}
+expect {
+    2|0
+}
+
+test drop-column-keeps-the-other-unique-constraints {
+    CREATE TABLE uq_drop_k (a int, b int, c int, CONSTRAINT uq_drop_k_u1 UNIQUE (b), CONSTRAINT uq_drop_k_u2 UNIQUE (c));
+    ALTER TABLE uq_drop_k DROP COLUMN b;
+    ALTER TABLE uq_drop_k ADD CONSTRAINT uq_drop_k_u3 UNIQUE (a);
+    INSERT INTO uq_drop_k VALUES (1, 1);
+    SELECT conname FROM pg_constraint WHERE conrelid = 'uq_drop_k'::regclass ORDER BY conname;
+    INSERT INTO uq_drop_k VALUES (2, 1);
+}
+expect error {
+    duplicate key value violates unique constraint "uq_drop_k_u2"
+}
+
+test drop-column-drops-the-primary-key {
+    CREATE TABLE pk_drop_t (a int PRIMARY KEY, b int);
+    INSERT INTO pk_drop_t VALUES (5, 50), (6, 60);
+    ALTER TABLE pk_drop_t DROP COLUMN a;
+    INSERT INTO pk_drop_t VALUES (70);
+    SELECT b FROM pk_drop_t ORDER BY b;
+    SELECT count(*) FROM pg_constraint WHERE conrelid = 'pk_drop_t'::regclass;
+}
+expect {
+    50
+    60
+    70
+    0
+}
+
+test drop-column-drops-a-text-primary-key {
+    CREATE TABLE pk_drop_x (a text PRIMARY KEY, b int);
+    INSERT INTO pk_drop_x VALUES ('x', 1);
+    ALTER TABLE pk_drop_x DROP COLUMN a;
+    SELECT b, (SELECT count(*) FROM pg_class WHERE relname = 'pk_drop_x_pkey') FROM pk_drop_x;
+}
+expect {
+    1|0
+}
+
+test drop-column-drops-a-two-column-primary-key {
+    CREATE TABLE pk_drop_m (a int, b int, PRIMARY KEY (a, b));
+    INSERT INTO pk_drop_m VALUES (1, 1);
+    ALTER TABLE pk_drop_m DROP COLUMN b;
+    INSERT INTO pk_drop_m VALUES (1);
+    SELECT count(*), (SELECT count(*) FROM pg_constraint WHERE conrelid = 'pk_drop_m'::regclass AND contype = 'p') FROM pk_drop_m;
+}
+expect {
+    2|0
+}
+
+test drop-column-keeps-not-null-of-the-other-primary-key-columns {
+    CREATE TABLE pk_drop_n (a int, b int, PRIMARY KEY (a, b));
+    ALTER TABLE pk_drop_n DROP COLUMN b;
+    INSERT INTO pk_drop_n VALUES (NULL);
+}
+@sqlstate 23502
+expect error {
+    null value in column "a" of relation "pk_drop_n" violates not-null constraint
+}
+
+test drop-column-drops-a-serial-primary-key {
+    CREATE TABLE pk_drop_s (id serial PRIMARY KEY, b int);
+    INSERT INTO pk_drop_s (b) VALUES (1);
+    ALTER TABLE pk_drop_s DROP COLUMN id;
+    SELECT b, (SELECT count(*) FROM pg_class WHERE relname = 'pk_drop_s_id_seq') FROM pk_drop_s;
+}
+expect {
+    1|0
+}
+
+test drop-column-refuses-when-a-generated-column-uses-it {
+    CREATE TABLE gc_drop_t (a int, b int, g int GENERATED ALWAYS AS (b * 2) STORED);
+    ALTER TABLE gc_drop_t DROP COLUMN b;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column b of table gc_drop_t because other objects depend on it
+}
+
+test drop-column-refuses-when-a-foreign-key-references-the-primary-key {
+    CREATE TABLE fk_dep_p (id int PRIMARY KEY, v int);
+    CREATE TABLE fk_dep_c (pid int REFERENCES fk_dep_p);
+    ALTER TABLE fk_dep_p DROP COLUMN id;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column id of table fk_dep_p because other objects depend on it
+}
+
+test drop-column-refuses-when-a-foreign-key-of-the-table-references-it {
+    CREATE TABLE fk_dep_s (id int PRIMARY KEY, code int UNIQUE, ref int REFERENCES fk_dep_s (code));
+    ALTER TABLE fk_dep_s DROP COLUMN code;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column code of table fk_dep_s because other objects depend on it
+}
+
+test drop-column-refuses-when-a-foreign-key-references-it-from-another-schema {
+    CREATE SCHEMA fk_dep_schema;
+    CREATE TABLE fk_dep_schema.p (id int, code int UNIQUE);
+    CREATE TABLE fk_dep_q (x int REFERENCES fk_dep_schema.p (code));
+    ALTER TABLE fk_dep_schema.p DROP COLUMN code;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column code of table fk_dep_schema.p because other objects depend on it
+}
+
+test drop-column-drops-a-foreign-key-that-references-its-own-table {
+    CREATE TABLE fk_dep_r (id int PRIMARY KEY, ref int REFERENCES fk_dep_r (id));
+    ALTER TABLE fk_dep_r DROP COLUMN ref;
+    SELECT contype FROM pg_constraint WHERE conrelid = 'fk_dep_r'::regclass AND contype IN ('p', 'f');
+}
+expect {
+    p
+}
+
+@compat-gap "syntax:alter-table"
+test drop-column-of-the-only-column {
+    CREATE TABLE only_col (a int);
+    INSERT INTO only_col VALUES (1), (2);
+    ALTER TABLE only_col DROP COLUMN a;
+    SELECT count(*) FROM only_col;
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ALTER TABLE DROP COLUMN of the only column of a table is not yet supported
+}
+
 test drop-table-refuses-when-a-view-reads-it {
     CREATE TABLE dv_t (id int, a int);
     CREATE VIEW dv_v AS SELECT a FROM dv_t;
