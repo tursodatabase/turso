@@ -2024,7 +2024,7 @@ fn translate_add_constraint(
                     },
                     parent.name.as_str(),
                     ast::Privilege::References,
-                    Object::Table(parent.name.as_str().to_string()),
+                    || Object::Table(parent.name.as_str().to_string()),
                 )?;
             }
             // The check uses a copy of the table with only the new foreign key,

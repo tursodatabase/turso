@@ -2122,7 +2122,7 @@ fn check_upsert_privileges(
             target.namespace,
             &name,
             ast::Privilege::Update,
-            object(),
+            object,
         )?;
     }
     if reads_columns {
@@ -2132,7 +2132,7 @@ fn check_upsert_privileges(
             target.namespace,
             &name,
             ast::Privilege::Select,
-            object(),
+            object,
         )?;
     }
     Ok(())

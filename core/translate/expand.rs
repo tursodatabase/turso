@@ -1835,7 +1835,7 @@ fn add_schema_table(
             namespace,
             &table.name.key(),
             ast::Privilege::Select,
-            Object::Table(table.name.key()),
+            || Object::Table(table.name.key()),
         )?;
         match resolver.table_overlay(namespace, table.name.as_str()) {
             Some(overlay) => {
@@ -1953,7 +1953,7 @@ fn parse_view_table(
         namespace,
         &view.name,
         ast::Privilege::Select,
-        Object::View(view.name.clone()),
+        || Object::View(view.name.clone()),
     )?;
     // Views are essentially query aliases, so just Expand the view as a subquery.
 
@@ -2069,7 +2069,7 @@ fn add_materialized_view_table(
         namespace,
         view_guard.name(),
         ast::Privilege::Select,
-        Object::View(view_guard.name().to_string()),
+        || Object::View(view_guard.name().to_string()),
     )?;
 
     // This is a materialized view with storage - treat it as a regular BTree table
