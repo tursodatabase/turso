@@ -107,6 +107,14 @@ pub fn pragma_for(pragma: &PragmaName) -> Pragma {
             PragmaFlags::NoColumns1 | PragmaFlags::Result0,
             &["temp_store"],
         ),
+        DefaultTransactionIsolation => Pragma::new(
+            PragmaFlags::NoColumns1 | PragmaFlags::Result0,
+            &["default_transaction_isolation"],
+        ),
+        TransactionIsolation => Pragma::new(
+            PragmaFlags::NoColumns1 | PragmaFlags::Result0,
+            &["transaction_isolation"],
+        ),
         IndexInfo => Pragma::new(
             PragmaFlags::NeedSchema | PragmaFlags::Result1 | PragmaFlags::SchemaOpt,
             &["seqno", "cid", "name"],

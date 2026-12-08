@@ -2666,6 +2666,19 @@ pub fn insn_to_row(
                 format!("r[{dest}]=journal_mode(db[{db}]{})",
                     new_mode.as_ref().map_or(String::new(), |m| format!(",'{m}'"))),
             ),
+            Insn::TxIsolation { default, dest, new_level } => (
+                "TxIsolation",
+                *default as i64,
+                *dest as i64,
+                0,
+                Value::build_text(new_level.map_or("", |level| level.as_str())),
+                0,
+                format!(
+                    "{}{}",
+                    if *default { "default_transaction_isolation" } else { "transaction_isolation" },
+                    new_level.map_or(format!(" -> r[{dest}]"), |level| format!(" = '{}'", level.as_str()))
+                ),
+            ),
             Insn::IfNeg { reg, target_pc } => (
                 "IfNeg",
                 *reg as i64,

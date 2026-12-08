@@ -719,6 +719,32 @@ Sets the amount of committed work that accumulates before Turso triggers an MVCC
 PRAGMA mvcc_checkpoint_threshold = 1000;
 ```
 
+### default_transaction_isolation
+
+Sets the isolation level of the `BEGIN CONCURRENT` transactions that start on this connection after it. A transaction that is already open keeps its level. The values are `'repeatable read'` (the default, snapshot isolation) and `'serializable'`. `PRAGMA default_transaction_isolation;` returns the current value.
+
+```sql
+PRAGMA default_transaction_isolation = 'serializable';
+```
+
+The setting applies only to `BEGIN CONCURRENT`. Other transactions run one writer at a time and are already serializable. In WAL mode the pragma is accepted and has no effect.
+
+<Warning>
+A `SERIALIZABLE` `BEGIN CONCURRENT` transaction that writes fails with `SERIALIZABLE transactions that write are not supported yet`. A `SERIALIZABLE` transaction that only reads works.
+</Warning>
+
+### transaction_isolation
+
+Sets the isolation level of the current transaction, or returns it. Setting works only inside a transaction (after `BEGIN` or `BEGIN CONCURRENT`) and before its first statement that reads or writes data. `BEGIN IMMEDIATE`, `BEGIN EXCLUSIVE` and a `SAVEPOINT` that opens a transaction start reading at once, so they leave no place to set it. Anywhere else it fails with `transaction_isolation can only be set inside a transaction, before its first statement`. The level ends when the transaction ends (`COMMIT` or `ROLLBACK`), and the next transaction uses `default_transaction_isolation`. Without a value, the pragma returns the level of the current transaction, or the default outside a transaction.
+
+```sql
+BEGIN CONCURRENT;
+PRAGMA transaction_isolation = 'serializable';
+PRAGMA transaction_isolation;   -- serializable
+COMMIT;
+PRAGMA transaction_isolation;   -- repeatable read
+```
+
 ### mvcc_gc_threshold
 
 Sets the threshold that controls how aggressively Turso garbage-collects obsolete MVCC row versions.

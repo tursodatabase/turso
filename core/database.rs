@@ -3014,6 +3014,8 @@ impl Database {
             has_non_main_pagers: AtomicBool::new(false),
             query_only: AtomicBool::new(false),
             tx_read_only: AtomicBool::new(false),
+            default_tx_isolation: crate::AtomicIsolationLevel::new(crate::IsolationLevel::default()),
+            tx_isolation: RwLock::new(None),
             vdbe_trace: AtomicBool::new(false),
             dml_require_where: AtomicBool::new(false),
             count_changes: AtomicBool::new(false),

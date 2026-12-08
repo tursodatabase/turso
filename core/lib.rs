@@ -294,6 +294,36 @@ pub enum TempStore {
     Memory = 2,
 }
 
+/// Isolation level of a `BEGIN CONCURRENT` transaction in MVCC mode.
+/// Other transactions are serial and need no choice.
+#[derive(Debug, AtomicEnum, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IsolationLevel {
+    #[default]
+    RepeatableRead = 0,
+    Serializable = 1,
+}
+
+impl IsolationLevel {
+    /// The level that a user-written name stands for, ignoring ASCII case.
+    pub fn parse(value: &[u8]) -> Option<Self> {
+        if value.eq_ignore_ascii_case(b"repeatable read") {
+            Some(Self::RepeatableRead)
+        } else if value.eq_ignore_ascii_case(b"serializable") {
+            Some(Self::Serializable)
+        } else {
+            None
+        }
+    }
+
+    /// The lowercase name of the level, as PostgreSQL prints it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RepeatableRead => "repeatable read",
+            Self::Serializable => "serializable",
+        }
+    }
+}
+
 pub(crate) type MvStore = mvcc::MvStore<mvcc::MvccClock, alloc::DynAllocator>;
 
 pub(crate) type MvCursor = mvcc::cursor::MvccLazyCursor<mvcc::MvccClock, alloc::DynAllocator>;

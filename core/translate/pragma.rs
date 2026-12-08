@@ -787,6 +787,27 @@ fn update_pragma(
             connection.set_sync_type(sync_type);
             Ok(TransactionMode::None)
         }
+        PragmaName::DefaultTransactionIsolation | PragmaName::TransactionIsolation => {
+            let level = match &value {
+                Expr::Name(name) | Expr::Id(name) => {
+                    crate::IsolationLevel::parse(name.as_str().as_bytes())
+                }
+                Expr::Literal(Literal::String(s) | Literal::Keyword(s)) => {
+                    crate::IsolationLevel::parse(s.as_bytes())
+                }
+                _ => None,
+            };
+            let Some(level) = level else {
+                bail_parse_error!("{pragma} must be 'repeatable read' or 'serializable'");
+            };
+            // The setting changes when the statement runs, not when it is prepared.
+            program.emit_insn(Insn::TxIsolation {
+                default: matches!(pragma, PragmaName::DefaultTransactionIsolation),
+                dest: 0,
+                new_level: Some(level),
+            });
+            Ok(TransactionMode::None)
+        }
         PragmaName::ListTypes => bail_parse_error!("list_types cannot be set"),
         PragmaName::TempStore => {
             use crate::TempStore;
@@ -1884,6 +1905,16 @@ fn query_pragma(
             let temp_store = connection.get_temp_store();
             let register = program.alloc_register();
             program.emit_int(temp_store as i64, register);
+            program.emit_result_row(register, 1);
+            program.add_pragma_result_column(pragma.to_string());
+            Ok(TransactionMode::None)
+        }
+        PragmaName::DefaultTransactionIsolation | PragmaName::TransactionIsolation => {
+            program.emit_insn(Insn::TxIsolation {
+                default: matches!(pragma, PragmaName::DefaultTransactionIsolation),
+                dest: register,
+                new_level: None,
+            });
             program.emit_result_row(register, 1);
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)

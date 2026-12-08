@@ -30,12 +30,12 @@ use crate::{
     translate,
     translate::collate::TextCollation,
     util::IOExt,
-    vdbe, AtomicSyncMode, AtomicTempStore, BusyHandler, BusyHandlerCallback,
+    vdbe, AtomicIsolationLevel, AtomicSyncMode, AtomicTempStore, BusyHandler, BusyHandlerCallback,
     CaptureDataChangesInfo, CheckpointMode, CheckpointResult, CipherMode, Cmd, Completion,
     ConnectOpts, ConnectionMetrics, Database, DatabaseCatalog, DatabaseOpts, Duration,
-    EncryptionKey, IndexMethod, LimboError, MvStore, OpenFlags, PageSize, Pager, Program,
-    QueryMode, Result, Schema, Statement, SyncMode, TransactionMode, Trigger, Value, VirtualTable,
-    WalAutoActions, WallClockInstant,
+    EncryptionKey, IndexMethod, IsolationLevel, LimboError, MvStore, OpenFlags, PageSize, Pager,
+    Program, QueryMode, Result, Schema, Statement, SyncMode, TransactionMode, Trigger, Value,
+    VirtualTable, WalAutoActions, WallClockInstant,
 };
 use crate::{is_memory_like, turso_assert};
 use crate::{MAIN_DB_ID, TEMP_DB_ID};
@@ -491,6 +491,12 @@ pub struct Connection {
     /// Unlike query_only, this is per-transaction: it resets automatically
     /// when the transaction ends, so it is safe to use for BEGIN READ ONLY.
     pub(super) tx_read_only: AtomicBool,
+    /// The isolation level of a `BEGIN CONCURRENT` transaction that did not choose one.
+    pub(super) default_tx_isolation: AtomicIsolationLevel,
+    /// The level of the current explicit transaction. BEGIN copies the default, and
+    /// `PRAGMA transaction_isolation` can change it before the first statement.
+    /// Cleared on every end of the transaction.
+    pub(super) tx_isolation: RwLock<Option<IsolationLevel>>,
     pub(super) vdbe_trace: AtomicBool,
     /// If enabled, the UPDATE/DELETE statements must have a WHERE clause
     pub(super) dml_require_where: AtomicBool,
@@ -2170,6 +2176,7 @@ impl Connection {
 
             self.auto_commit.store(true, Ordering::SeqCst);
             self.set_tx_state(TransactionState::None);
+            self.end_transaction_options();
 
             if !force_commit {
                 // remove all non-commited changes in case if WAL session left some suffix without commit frame
@@ -2777,6 +2784,7 @@ impl Connection {
     pub(crate) fn start_explicit_transaction(&self, now: WallClockInstant) {
         let start = self.command_times().map_or(now, |times| times.transaction);
         *self.explicit_transaction_start.write() = Some(start);
+        *self.tx_isolation.write() = Some(self.default_transaction_isolation());
         self.auto_commit.store(false, Ordering::SeqCst);
     }
 
@@ -3596,6 +3604,48 @@ impl Connection {
         if self.tx_read_only.swap(value, Ordering::Relaxed) != value {
             self.bump_prepare_context_generation();
         }
+    }
+
+    /// Resets the options that the user chose for one transaction: READ ONLY and the
+    /// isolation level.
+    pub(crate) fn end_transaction_options(&self) {
+        self.set_tx_read_only(false);
+        *self.tx_isolation.write() = None;
+    }
+
+    pub fn set_default_transaction_isolation(&self, level: IsolationLevel) {
+        self.default_tx_isolation.set(level);
+    }
+
+    /// Chooses the level of the current explicit transaction. It is too late once the
+    /// first statement of the transaction has started to read or write.
+    pub fn set_transaction_isolation(&self, level: IsolationLevel) -> Result<()> {
+        let started = !matches!(
+            self.get_tx_state(),
+            TransactionState::None | TransactionState::Pending { .. }
+        );
+        if self.get_auto_commit() || started || self.get_mv_tx().is_some() {
+            return Err(LimboError::TxError(
+                "transaction_isolation can only be set inside a transaction, before its first statement"
+                    .to_string(),
+            ));
+        }
+        *self.tx_isolation.write() = Some(level);
+        Ok(())
+    }
+
+    /// The level of the current transaction, or the default outside a transaction.
+    pub fn transaction_isolation(&self) -> IsolationLevel {
+        if let (Some((tx_id, _)), Some(mv_store)) = (self.get_mv_tx(), self.mv_store().as_ref()) {
+            return mv_store
+                .tx_isolation(tx_id)
+                .expect("a live MVCC transaction id of the connection has a transaction");
+        }
+        (*self.tx_isolation.read()).unwrap_or_else(|| self.default_transaction_isolation())
+    }
+
+    pub fn default_transaction_isolation(&self) -> IsolationLevel {
+        self.default_tx_isolation.get()
     }
 
     pub fn set_vdbe_trace(&self, value: bool) {
@@ -4687,6 +4737,7 @@ impl Connection {
         // the dropped state machine has already cleared that slot.
         if db_id == MAIN_DB_ID {
             self.set_tx_state(TransactionState::None);
+            self.end_transaction_options();
         }
     }
 
@@ -5055,7 +5106,7 @@ impl Connection {
         // its RELEASE then does not commit.
         self.close_all_savepoints();
         self.set_tx_state(TransactionState::None);
-        self.set_tx_read_only(false);
+        self.end_transaction_options();
         self.clear_tx_poison();
         self.set_defer_foreign_keys(false);
         // The entire transaction is being rolled back, so every materialized
@@ -5091,7 +5142,7 @@ impl Connection {
             self.index_methods_on_transaction_rolled_back();
             self.set_tx_state(TransactionState::None);
             self.auto_commit.store(true, Ordering::SeqCst);
-            self.set_tx_read_only(false);
+            self.end_transaction_options();
             self.set_defer_foreign_keys(false);
         }
 

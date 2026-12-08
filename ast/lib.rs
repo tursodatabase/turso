@@ -2455,6 +2455,10 @@ pub enum PragmaName {
     Synchronous,
     /// Control where temporary tables and indices are stored (DEFAULT=0, FILE=1, MEMORY=2)
     TempStore,
+    /// Isolation level of BEGIN CONCURRENT transactions that start on this connection
+    DefaultTransactionIsolation,
+    /// Isolation level of the current or the next transaction
+    TransactionIsolation,
     /// returns information about the columns of an index
     IndexInfo,
     /// returns extended information about the columns of an index

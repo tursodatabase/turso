@@ -20,7 +20,7 @@ use crate::{
     translate::{collate::CollationSeq, emitter::TransactionMode, plan::BitSet},
     types::KeyInfo,
     vdbe::affinity::Affinity,
-    PreparedProgram, Value,
+    IsolationLevel, PreparedProgram, Value,
 };
 use strum::EnumCount;
 use strum_macros::{EnumDiscriminants, FromRepr, VariantArray};
@@ -2302,6 +2302,15 @@ pub enum Insn {
         dest: usize,              // P2: output register for result
         new_mode: Option<String>, // P3: new journal mode (if setting)
     },
+    /// Set or read an isolation level setting of the connection.
+    /// P1 selects the default level (`default_transaction_isolation`) or the
+    /// level of the current transaction (`transaction_isolation`).
+    /// If P3 is given, make it the new level. Otherwise store the level name in register P2.
+    TxIsolation {
+        default: bool,                     // P1: the default level, not the transaction's
+        dest: usize,                       // P2: output register when reading
+        new_level: Option<IsolationLevel>, // P3: new level (if setting)
+    },
     IfNeg {
         reg: usize,
         target_pc: BranchOffset,
@@ -2748,6 +2757,7 @@ impl InsnVariants {
             InsnVariants::AddConstraint => execute::op_add_constraint,
             InsnVariants::MaxPgcnt => execute::op_max_pgcnt,
             InsnVariants::JournalMode => execute::op_journal_mode,
+            InsnVariants::TxIsolation => execute::op_tx_isolation,
             InsnVariants::IfNeg => execute::op_if_neg,
             InsnVariants::Explain => execute::op_noop,
             InsnVariants::OpenDup => execute::op_open_dup,

@@ -188,6 +188,8 @@ When COMMIT is issued, Turso checks whether any other transaction has modified t
 
 This provides **snapshot isolation**: each transaction sees a consistent view of the database as of its first statement, without blocking other writers.
 
+To choose the isolation level, see [`default_transaction_isolation` and `transaction_isolation`](/docs/sql-reference/pragmas#default_transaction_isolation).
+
 ### Example
 
 ```sql

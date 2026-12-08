@@ -1,0 +1,75 @@
+@database :memory:
+@skip-file-if sqlite "transaction_isolation is a Turso pragma"
+
+test pragma-default-transaction-isolation-default {
+    PRAGMA default_transaction_isolation;
+}
+expect {
+    repeatable read
+}
+
+test pragma-default-transaction-isolation-set {
+    PRAGMA default_transaction_isolation = 'serializable';
+    PRAGMA default_transaction_isolation;
+}
+expect {
+    serializable
+}
+
+test pragma-transaction-isolation-follows-default {
+    PRAGMA default_transaction_isolation = 'serializable';
+    PRAGMA transaction_isolation;
+}
+expect {
+    serializable
+}
+
+test pragma-transaction-isolation-set-outside-transaction {
+    PRAGMA transaction_isolation = 'serializable';
+}
+expect error {
+    transaction_isolation can only be set inside a transaction, before its first statement
+}
+
+test pragma-transaction-isolation-set-after-first-statement {
+    CREATE TABLE t(x);
+    BEGIN;
+    SELECT count(*) FROM t;
+    PRAGMA transaction_isolation = 'serializable';
+}
+expect error {
+    transaction_isolation can only be set inside a transaction, before its first statement
+}
+
+test pragma-transaction-isolation-fixed-at-begin {
+    BEGIN;
+    PRAGMA default_transaction_isolation = 'serializable';
+    PRAGMA transaction_isolation;
+    COMMIT;
+    PRAGMA transaction_isolation;
+}
+expect {
+    repeatable read
+    serializable
+}
+
+test pragma-transaction-isolation-ends-with-transaction {
+    PRAGMA journal_mode = 'MVCC';
+    BEGIN CONCURRENT;
+    PRAGMA transaction_isolation = 'serializable';
+    PRAGMA transaction_isolation;
+    COMMIT;
+    PRAGMA transaction_isolation;
+}
+expect {
+    mvcc
+    serializable
+    repeatable read
+}
+
+test pragma-default-transaction-isolation-rejects-read-committed {
+    PRAGMA default_transaction_isolation = 'read committed';
+}
+expect error {
+    must be 'repeatable read' or 'serializable'
+}
