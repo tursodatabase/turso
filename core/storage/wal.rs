@@ -747,11 +747,17 @@ pub trait Wal: Debug + Send + Sync {
     /// Return a handle to the underlying File.
     fn wal_file(&self) -> Result<Arc<dyn File>>;
 
-    /// Write a bunch of frames to the WAL.
-    /// db_size is the database size in pages after the transaction finishes.
-    /// db_size is set  -> last frame written in transaction
-    /// db_size is none -> non-last frame written in transaction
+    /// Write a bunch of frames to the WAL for a spill or a cache flush, before
+    /// the commit. A page that already has a frame in the current write
+    /// transaction is written over that frame; the other pages are appended.
+    /// Writing over a frame makes its checksum chain stale until
+    /// [Wal::rewrite_stale_checksums] runs.
     fn append_frames_vectored(&self, pages: Vec<PageRef>, page_sz: PageSize) -> Result<Completion>;
+
+    /// Recompute and write the checksums of the frames of the current write
+    /// transaction that a spill made stale. The commit must call this before
+    /// [Wal::prepare_frames], because the commit frames continue the chain.
+    fn rewrite_stale_checksums(&self) -> IOResultOr<()>;
 
     /// Complete append of frames by updating shared wal state. Before this
     /// all changes were stored locally.
@@ -2620,6 +2626,43 @@ const MAX_INFLIGHT_WRITES: usize = 64;
 pub const MAX_INFLIGHT_READS: usize = 512;
 pub const IOV_MAX: usize = 1024;
 
+/// Number of frames that [Wal::rewrite_stale_checksums] reads and writes back
+/// in one I/O.
+const STALE_CHECKSUM_BATCH_FRAMES: u64 = 64;
+
+/// Progress of [Wal::rewrite_stale_checksums]. `last` is the last frame of the
+/// write transaction.
+#[derive(Default)]
+enum ChecksumRewrite {
+    #[default]
+    Idle,
+    /// Reading the checksum stored in frame `first - 1`, which is the start of
+    /// the chain for the frames from `first` on.
+    ReadingSeed {
+        first: u64,
+        last: u64,
+        buf: Arc<Buffer>,
+        completion: Completion,
+    },
+    /// Reading frames `first..=batch_last`, whose chain starts at `seed`.
+    ReadingFrames {
+        seed: (u32, u32),
+        first: u64,
+        batch_last: u64,
+        last: u64,
+        buf: Arc<Buffer>,
+        completion: Completion,
+    },
+    /// Writing back the frames up to `batch_last` with their new checksums.
+    /// `checksum` is the checksum of frame `batch_last`.
+    WritingFrames {
+        checksum: (u32, u32),
+        batch_last: u64,
+        last: u64,
+        completion: Completion,
+    },
+}
+
 type PageId = usize;
 struct InflightRead {
     completion: Completion,
@@ -2902,6 +2945,15 @@ pub struct WalFile {
     /// reported durable under synchronous=FULL.
     /// Shared with the fsync completion callback, hence the Arc.
     dirty: Arc<AtomicBool>,
+
+    /// The first frame of the current write transaction whose stored checksum
+    /// is stale, or 0 when the checksum chain is valid. A spill that writes
+    /// over a frame of the transaction makes the checksums of that frame and
+    /// of all later frames stale, like `iReCksum` in SQLite.
+    /// [Wal::rewrite_stale_checksums] recomputes them before the commit.
+    stale_checksums_from: AtomicU64,
+    /// Progress of [Wal::rewrite_stale_checksums].
+    checksum_rewrite: RwLock<ChecksumRewrite>,
 }
 
 impl fmt::Debug for WalFile {
@@ -3704,6 +3756,7 @@ impl Wal for WalFile {
             "end_write_tx called while write lock not held according to connection state"
         );
         self.coordination.end_write_tx();
+        self.reset_stale_checksums();
     }
 
     /// Returns true if this WAL instance currently holds a read lock.
@@ -4110,6 +4163,14 @@ impl Wal for WalFile {
                 "cannot write raw WAL frame without holding the WAL write lock".to_string(),
             ));
         }
+        // A raw frame continues the checksum chain, which is not valid while
+        // a spill has overwritten a frame of this transaction.
+        if self.stale_checksums_from.load(Ordering::Acquire) != 0 {
+            return Err(LimboError::TxError(
+                "cannot write raw WAL frame in a transaction that spilled pages over its frames"
+                    .to_string(),
+            ));
+        }
         let Some(page_size) = PageSize::new(page.len() as u32) else {
             bail_corrupt_error!("invalid page size: {}", page.len());
         };
@@ -4410,8 +4471,16 @@ impl Wal for WalFile {
         self.coordination.rollback_cache(max_frame);
         self.set_last_checksum(last_checksum);
         self.max_frame.store(max_frame, Ordering::Release);
-        if !is_savepoint {
+        if is_savepoint {
+            // The frames with stale checksums are gone. The checksum restored
+            // above is valid: the first stale frame only moves to earlier
+            // frames, so no frame was stale when the savepoint was opened.
+            if self.stale_checksums_from.load(Ordering::Acquire) > max_frame {
+                self.reset_stale_checksums();
+            }
+        } else {
             self.reset_internal_states();
+            self.reset_stale_checksums();
         }
     }
 
@@ -4637,6 +4706,10 @@ impl Wal for WalFile {
             "prepare_frames requires at least one page"
         );
         turso_assert!(
+            self.stale_checksums_from.load(Ordering::Acquire) == 0,
+            "commit frames continue the checksum chain, so rewrite_stale_checksums must run first"
+        );
+        turso_assert!(
             pages.len() <= IOV_MAX,
             "supported up to IOV_MAX pages at once"
         );
@@ -4787,7 +4860,8 @@ impl Wal for WalFile {
         self.coordination.wal_file()
     }
 
-    /// Use pwritev to append many frames to the log at once.
+    /// Use pwritev to append many frames to the log at once, and pwrite to
+    /// write over the frames that the current write transaction already has.
     ///
     /// # Safety:
     /// this method should only be used for cacheflush/spilling,
@@ -4812,12 +4886,25 @@ impl Wal for WalFile {
             { "shared_page_size": shared_page_size, "page_size": page_sz.get() }
         );
 
-        // Prepare write buffers. The batch gets consecutive frame ids from
-        // `first_frame_id` on, in the order of `pages`.
+        // The frames after the committed mark belong to this write
+        // transaction, because the mark cannot move while the write lock is
+        // held. A page that already has such a frame is written over it, as
+        // in SQLite's walFrames, so a page that spills many times uses one
+        // frame. This is safe because no reader can see these frames, and
+        // because a savepoint rollback restores the pages from the
+        // subjournal, not from the frames: `spill_append_frames_to_wal` puts
+        // each spilled page in the subjournal of the open savepoint.
+        let txn_first_frame = self.load_coordination_snapshot().max_frame + 1;
+        let local_max_frame = self.max_frame.load(Ordering::Acquire);
+
+        // Prepare write buffers. The appended frames get consecutive frame
+        // ids from `first_frame_id` on, in the order of `pages`.
+        let mut appended_pages: Vec<PageRef> = Vec::with_capacity(pages.len());
         let mut iovecs: Vec<Arc<Buffer>> = Vec::with_capacity(pages.len());
+        let mut overwrites: Vec<(PageRef, u64, Arc<Buffer>)> = Vec::new();
         let page_transform = self.io_ctx.read().page_transform().clone();
 
-        let first_frame_id = self.max_frame.load(Ordering::Acquire) + 1;
+        let first_frame_id = local_max_frame + 1;
         // Rolling checksum input to each frame build
         let mut rolling_checksum = if first_frame_id == 1 {
             (header.checksum_1, header.checksum_2)
@@ -4825,7 +4912,7 @@ impl Wal for WalFile {
             self.last_checksum()
         };
         // Build every frame in order, updating the rolling checksum
-        for page in pages.iter() {
+        for page in pages {
             tracing::debug!("append_frames_vectored: page_id={}", page.get().id());
             let page_id = page.get().id();
             let plain = page.get_contents().as_ptr();
@@ -4841,43 +4928,112 @@ impl Wal for WalFile {
                 plain,
                 &page_transform,
             )?;
-            iovecs.push(frame_bytes);
-            rolling_checksum = new_checksum;
+            let txn_frame = if txn_first_frame <= local_max_frame {
+                self.coordination.try_find_frame(
+                    page_id as u64,
+                    txn_first_frame,
+                    local_max_frame,
+                    None,
+                )?
+            } else {
+                None
+            };
+            match txn_frame {
+                // The checksum in this frame is stale until
+                // rewrite_stale_checksums runs.
+                Some(frame_id) => overwrites.push((page, frame_id, frame_bytes)),
+                None => {
+                    iovecs.push(frame_bytes);
+                    appended_pages.push(page);
+                    rolling_checksum = new_checksum;
+                }
+            }
         }
 
-        let start_off = self.frame_offset(first_frame_id);
-        let frame_count = pages.len() as u64;
-
-        // single completion for the whole batch
-        let total_len: i32 = iovecs.iter().map(|b| b.len() as i32).sum();
-        // Make the frames readable only once the write is durable. `find_frame`
-        // (reads) and `iter_latest_frames` (checkpoint) resolve a page->frame
-        // only through the frame cache, so populating it here — from the write
-        // completion callback — is what publishes the frames. Doing it before
-        // durability would let a reader or a checkpoint pick up a frame whose
-        // bytes are not on disk yet. On write failure `res` is `Err`, so we
-        // publish nothing.
-        let coordination = self.coordination.clone();
-        let on_complete = move |res: Result<i32, CompletionError>| {
-            let Ok(bytes_written) = res else {
-                return;
-            };
-            turso_assert!(
-                bytes_written == total_len,
-                "pwritev wrote unexpected number of bytes",
-                { "bytes_written": bytes_written, "expected": total_len }
-            );
-
-            for (page, fid) in pages.iter().zip(first_frame_id..) {
-                page.set_wal_tag(fid, epoch);
-                coordination.cache_frame(page.get().id() as u64, fid);
+        // Frames next to each other are written with one pwritev.
+        overwrites.sort_unstable_by_key(|(_, frame_id, _)| *frame_id);
+        if let Some((_, first_overwrite, _)) = overwrites.first() {
+            let stale_from = self.stale_checksums_from.load(Ordering::Acquire);
+            if stale_from == 0 || *first_overwrite < stale_from {
+                self.stale_checksums_from
+                    .store(*first_overwrite, Ordering::Release);
             }
-        };
-
-        let c = Completion::new_write(on_complete);
+        }
 
         let file = self.coordination.wal_file()?;
-        let c = file.pwritev(start_off, iovecs, c)?;
+        let mut group = CompletionGroup::new(|_| {});
+        // If a write cannot start, the writes that did start are cancelled,
+        // so that none of them changes a page after the transaction unwinds.
+        let mut started: Vec<Completion> = Vec::new();
+        for run in overwrites.chunk_by(|a, b| b.1 == a.1 + 1) {
+            let first_frame = run[0].1;
+            let run_iovecs: Vec<Arc<Buffer>> = run.iter().map(|(_, _, buf)| buf.clone()).collect();
+            let run_pages: Vec<PageRef> = run.iter().map(|(page, _, _)| page.clone()).collect();
+            let total_len: i32 = run_iovecs.iter().map(|b| b.len() as i32).sum();
+            // The frame cache already maps the pages to these frames.
+            let on_complete = move |res: Result<i32, CompletionError>| {
+                let Ok(bytes_written) = res else {
+                    return;
+                };
+                turso_assert!(
+                    bytes_written == total_len,
+                    "pwritev wrote unexpected number of bytes",
+                    { "bytes_written": bytes_written, "expected": total_len }
+                );
+                for (page, frame_id) in run_pages.iter().zip(first_frame..) {
+                    page.set_wal_tag(frame_id, epoch);
+                }
+            };
+            let offset = self.frame_offset(first_frame);
+            let start = start_in_group(Some(&mut group), Completion::new_write(on_complete), |c| {
+                file.pwritev(offset, run_iovecs, c)
+            });
+            match start {
+                Ok(c) => started.push(c),
+                Err(err) => {
+                    self.io.cancel(&started)?;
+                    self.io.drain_completions(&started)?;
+                    return Err(err);
+                }
+            }
+        }
+
+        let frame_count = appended_pages.len() as u64;
+        if frame_count > 0 {
+            let start_off = self.frame_offset(first_frame_id);
+            let total_len: i32 = iovecs.iter().map(|b| b.len() as i32).sum();
+            // Make the frames readable only once the write is durable. `find_frame`
+            // (reads) and `iter_latest_frames` (checkpoint) resolve a page->frame
+            // only through the frame cache, so populating it here — from the write
+            // completion callback — is what publishes the frames. Doing it before
+            // durability would let a reader or a checkpoint pick up a frame whose
+            // bytes are not on disk yet. On write failure `res` is `Err`, so we
+            // publish nothing.
+            let coordination = self.coordination.clone();
+            let on_complete = move |res: Result<i32, CompletionError>| {
+                let Ok(bytes_written) = res else {
+                    return;
+                };
+                turso_assert!(
+                    bytes_written == total_len,
+                    "pwritev wrote unexpected number of bytes",
+                    { "bytes_written": bytes_written, "expected": total_len }
+                );
+
+                for (page, fid) in appended_pages.iter().zip(first_frame_id..) {
+                    page.set_wal_tag(fid, epoch);
+                    coordination.cache_frame(page.get().id() as u64, fid);
+                }
+            };
+            let start = start_in_group(Some(&mut group), Completion::new_write(on_complete), |c| {
+                file.pwritev(start_off, iovecs, c)
+            });
+            if let Err(err) = start {
+                self.io.cancel(&started)?;
+                self.io.drain_completions(&started)?;
+                return Err(err);
+            }
+        }
 
         // Advance the connection-private write cursor (max_frame / rolling
         // checksum / dirty) synchronously so a following batch in the same
@@ -4898,14 +5054,158 @@ impl Wal for WalFile {
         // by the caller's state machine (spill: `SpillState::WritingToWal`;
         // cacheflush: the collected completions). A synchronous drain would
         // deadlock a caller that drives I/O from a single-threaded event loop.
+        self.dirty.store(true, Ordering::Release);
         if frame_count > 0 {
-            self.dirty.store(true, Ordering::Release);
             self.set_last_checksum(rolling_checksum);
             self.max_frame
                 .store(first_frame_id + frame_count - 1, Ordering::Release);
         }
 
-        Ok(c)
+        Ok(group.build())
+    }
+
+    fn rewrite_stale_checksums(&self) -> IOResultOr<()> {
+        loop {
+            let mut state = self.checksum_rewrite.write();
+            match std::mem::take(&mut *state) {
+                ChecksumRewrite::Idle => {
+                    let first = self.stale_checksums_from.load(Ordering::Acquire);
+                    if first == 0 {
+                        return Ok(IOResult::Done(()));
+                    }
+                    let last = self.max_frame.load(Ordering::Acquire);
+                    turso_assert!(
+                        first <= last,
+                        "a stale checksum must be in a frame of the write transaction",
+                        { "stale_checksums_from": first, "max_frame": last }
+                    );
+                    if first == 1 {
+                        let header = self.coordination.wal_header();
+                        *state = self.read_checksum_batch(
+                            (header.checksum_1, header.checksum_2),
+                            first,
+                            last,
+                        )?;
+                        continue;
+                    }
+                    // The checksum is the last 8 bytes of the frame header.
+                    let offset = self.frame_offset(first - 1) + 16;
+                    let buf = Arc::new(Buffer::new_temporary(8));
+                    let completion = self.read_exact(offset, buf.clone())?;
+                    *state = ChecksumRewrite::ReadingSeed {
+                        first,
+                        last,
+                        buf,
+                        completion,
+                    };
+                }
+                ChecksumRewrite::ReadingSeed {
+                    first,
+                    last,
+                    buf,
+                    completion,
+                } => {
+                    if !completion.finished() {
+                        *state = ChecksumRewrite::ReadingSeed {
+                            first,
+                            last,
+                            buf,
+                            completion: completion.clone(),
+                        };
+                        io_yield_one!(completion);
+                    }
+                    if let Some(err) = completion.get_error() {
+                        return Err(LimboError::CompletionError(err).into());
+                    }
+                    let seed = (
+                        sqlite3_ondisk::read_u32(buf.as_slice(), 0),
+                        sqlite3_ondisk::read_u32(buf.as_slice(), 4),
+                    );
+                    *state = self.read_checksum_batch(seed, first, last)?;
+                }
+                ChecksumRewrite::ReadingFrames {
+                    seed,
+                    first,
+                    batch_last,
+                    last,
+                    buf,
+                    completion,
+                } => {
+                    if !completion.finished() {
+                        *state = ChecksumRewrite::ReadingFrames {
+                            seed,
+                            first,
+                            batch_last,
+                            last,
+                            buf,
+                            completion: completion.clone(),
+                        };
+                        io_yield_one!(completion);
+                    }
+                    if let Some(err) = completion.get_error() {
+                        return Err(LimboError::CompletionError(err).into());
+                    }
+                    let header = self.coordination.wal_header();
+                    let frame_size = WAL_FRAME_HEADER_SIZE + header.page_size as usize;
+                    let mut checksum = seed;
+                    for frame in buf.as_mut_slice().chunks_exact_mut(frame_size) {
+                        turso_assert!(
+                            sqlite3_ondisk::read_u32(frame, 8) == header.salt_1
+                                && sqlite3_ondisk::read_u32(frame, 12) == header.salt_2,
+                            "a frame of the write transaction must have the salts of the WAL header"
+                        );
+                        checksum = recompute_wal_frame_checksum(frame, &header, checksum);
+                    }
+                    let total_len = buf.len() as i32;
+                    let c = Completion::new_write(move |res: Result<i32, CompletionError>| {
+                        let Ok(bytes_written) = res else {
+                            return;
+                        };
+                        turso_assert!(
+                            bytes_written == total_len,
+                            "pwrite wrote unexpected number of bytes",
+                            { "bytes_written": bytes_written, "expected": total_len }
+                        );
+                    });
+                    let completion =
+                        self.coordination
+                            .wal_file()?
+                            .pwrite(self.frame_offset(first), buf, c)?;
+                    *state = ChecksumRewrite::WritingFrames {
+                        checksum,
+                        batch_last,
+                        last,
+                        completion,
+                    };
+                }
+                ChecksumRewrite::WritingFrames {
+                    checksum,
+                    batch_last,
+                    last,
+                    completion,
+                } => {
+                    if !completion.finished() {
+                        *state = ChecksumRewrite::WritingFrames {
+                            checksum,
+                            batch_last,
+                            last,
+                            completion: completion.clone(),
+                        };
+                        io_yield_one!(completion);
+                    }
+                    if let Some(err) = completion.get_error() {
+                        return Err(LimboError::CompletionError(err).into());
+                    }
+                    if batch_last < last {
+                        *state = self.read_checksum_batch(checksum, batch_last + 1, last)?;
+                        continue;
+                    }
+                    self.set_last_checksum(checksum);
+                    self.stale_checksums_from.store(0, Ordering::Release);
+                    return Ok(IOResult::Done(()));
+                }
+            }
+        }
     }
 
     #[cfg(any(test, debug_assertions, feature = "test_helper"))]
@@ -4997,6 +5297,8 @@ impl WalFile {
             checkpoint_guard: RwLock::new(None),
             io_ctx: RwLock::new(IOContext::default()),
             dirty: Arc::new(AtomicBool::new(false)),
+            stale_checksums_from: AtomicU64::new(0),
+            checksum_rewrite: RwLock::new(ChecksumRewrite::Idle),
         }
     }
 
@@ -5057,6 +5359,60 @@ impl WalFile {
         self.set_last_checksum(checksums);
         self.max_frame.store(frame_id, Ordering::Release);
         self.coordination.cache_frame(page_id, frame_id);
+    }
+
+    /// Starts reading the next batch of frames for
+    /// [Wal::rewrite_stale_checksums]: the frames from `first`, up to `last`,
+    /// whose checksum chain starts at `seed`.
+    fn read_checksum_batch(
+        &self,
+        seed: (u32, u32),
+        first: u64,
+        last: u64,
+    ) -> Result<ChecksumRewrite> {
+        let batch_last = last.min(first + STALE_CHECKSUM_BATCH_FRAMES - 1);
+        let frame_size = WAL_FRAME_HEADER_SIZE + self.page_size() as usize;
+        let frame_count = (batch_last - first + 1) as usize;
+        let buf = Arc::new(Buffer::new_temporary(frame_size * frame_count));
+        let completion = self.read_exact(self.frame_offset(first), buf.clone())?;
+        Ok(ChecksumRewrite::ReadingFrames {
+            seed,
+            first,
+            batch_last,
+            last,
+            buf,
+            completion,
+        })
+    }
+
+    /// Starts reading `buf.len()` bytes of the WAL file at `offset`. The read
+    /// fails if the file ends before.
+    fn read_exact(&self, offset: u64, buf: Arc<Buffer>) -> Result<Completion> {
+        let expected = buf.len();
+        let c = Completion::new_read(
+            buf,
+            move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
+                let Ok((_, bytes_read)) = res else {
+                    return None;
+                };
+                if bytes_read as usize != expected {
+                    return Some(CompletionError::ShortReadWalFrame {
+                        offset,
+                        expected,
+                        actual: bytes_read as usize,
+                    });
+                }
+                None
+            },
+        );
+        self.coordination.wal_file()?.pread(offset, c)
+    }
+
+    /// Forget the stale checksums of the write transaction, because its frames
+    /// are rolled back or committed.
+    fn reset_stale_checksums(&self) {
+        self.stale_checksums_from.store(0, Ordering::Release);
+        *self.checksum_rewrite.write() = ChecksumRewrite::Idle;
     }
 
     /// Reset connection-private WAL state.
