@@ -1368,6 +1368,47 @@ expect {
     5|0
 }
 
+test drop-column-drops-its-check-table-constraint {
+    CREATE TABLE ck_drop_t (a int, b int, CHECK (b > 0));
+    ALTER TABLE ck_drop_t DROP COLUMN b;
+    INSERT INTO ck_drop_t VALUES (5);
+    SELECT a, (SELECT count(*) FROM pg_constraint WHERE conrelid = 'ck_drop_t'::regclass AND contype = 'c') FROM ck_drop_t;
+}
+expect {
+    5|0
+}
+
+test drop-column-drops-a-two-column-check-constraint {
+    CREATE TABLE ck_drop_m (a int, b int, c int, CHECK (a < b), CHECK (c > 0));
+    ALTER TABLE ck_drop_m DROP COLUMN a;
+    INSERT INTO ck_drop_m VALUES (-1, 2);
+    SELECT conname FROM pg_constraint WHERE conrelid = 'ck_drop_m'::regclass AND contype = 'c';
+}
+expect {
+    ck_drop_m_c_check
+}
+
+test drop-column-drops-a-column-check-that-uses-it {
+    CREATE TABLE ck_drop_c (a int, b int CHECK (b > a));
+    ALTER TABLE ck_drop_c DROP COLUMN a;
+    INSERT INTO ck_drop_c VALUES (-1);
+    SELECT b, (SELECT count(*) FROM pg_constraint WHERE conrelid = 'ck_drop_c'::regclass AND contype = 'c') FROM ck_drop_c;
+}
+expect {
+    -1|0
+}
+
+test drop-column-drops-an-added-check-constraint {
+    CREATE TABLE ck_drop_a (a int, b int);
+    ALTER TABLE ck_drop_a ADD CONSTRAINT b_positive CHECK (b > 0);
+    ALTER TABLE ck_drop_a DROP COLUMN b;
+    INSERT INTO ck_drop_a VALUES (5);
+    SELECT a, (SELECT count(*) FROM pg_constraint WHERE conname = 'b_positive') FROM ck_drop_a;
+}
+expect {
+    5|0
+}
+
 test drop-table-refuses-when-a-view-reads-it {
     CREATE TABLE dv_t (id int, a int);
     CREATE VIEW dv_v AS SELECT a FROM dv_t;
