@@ -4101,6 +4101,7 @@ impl PostgreSQLTranslator {
                     .as_ref()
                     .ok_or_else(|| ParseError::internal_error("AIndirection missing arg"))?;
                 let mut expr = self.translate_expr(arg)?;
+                let mut after_slice = false;
                 // Each indirection step is either an index (AIndices) or a field name (String)
                 for step in &indirection.indirection {
                     match &step.node {
@@ -4121,6 +4122,14 @@ impl PostgreSQLTranslator {
                                 })?;
                                 let start_expr = self.translate_expr(start)?;
                                 let end_expr = self.translate_expr(end)?;
+                                if let (true, ast::Expr::FunctionCall { args, .. }) =
+                                    (after_slice, &mut expr)
+                                {
+                                    args.push(Box::new(start_expr));
+                                    args.push(Box::new(end_expr));
+                                    continue;
+                                }
+                                after_slice = true;
                                 expr = ast::Expr::FunctionCall {
                                     name: exact_name("array_slice"),
                                     distinctness: None,
@@ -4138,6 +4147,7 @@ impl PostgreSQLTranslator {
                                     schema_expr: Default::default(),
                                 };
                             } else {
+                                after_slice = false;
                                 // Subscript: expr[index] → array_element(expr, index)
                                 let index_node = indices.uidx.as_ref().ok_or_else(|| {
                                     ParseError::internal_error("Array subscript missing index")
@@ -4726,7 +4736,16 @@ impl PostgreSQLTranslator {
             .ok_or_else(|| ParseError::internal_error(format!("{kw}: missing rhs")))?;
         let lhs = self.translate_operand(lhs_node)?;
 
+        let is_array_constructor = |element: &pg_query::protobuf::Node| {
+            matches!(
+                element.node,
+                Some(pg_query::protobuf::node::Node::AArrayExpr(_))
+            )
+        };
         if let Some(pg_query::protobuf::node::Node::AArrayExpr(arr)) = &rhs_node.node {
+            if arr.elements.iter().any(is_array_constructor) {
+                return self.translate_array_membership(lhs, rhs_node, not);
+            }
             let rhs = arr
                 .elements
                 .iter()
@@ -4739,6 +4758,15 @@ impl PostgreSQLTranslator {
             });
         }
 
+        self.translate_array_membership(lhs, rhs_node, not)
+    }
+
+    fn translate_array_membership(
+        &self,
+        lhs: ast::Expr,
+        rhs_node: &pg_query::protobuf::Node,
+        not: bool,
+    ) -> Result<ast::Expr, ParseError> {
         let array = self.translate_expr(rhs_node)?;
         let call = ast::Expr::FunctionCall {
             name: exact_name("array_contains"),

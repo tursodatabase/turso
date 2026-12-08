@@ -1099,6 +1099,7 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
         } => (without_domain(*element, schema), dimensions),
         scalar => (scalar, 0),
     };
+    let dimensions = dimensions.min(1);
     let registered = |name: &str| {
         OperandType::Registered(ast::Type {
             name: name.to_string(),

@@ -223,6 +223,15 @@ pub enum LimboError {
     NumberOutOfRange(String),
     #[error("string or blob too big")]
     TooBig,
+    /// Arrays whose shapes do not fit: SQLSTATE 2202E in PostgreSQL.
+    #[error("{0}")]
+    ArrayShape(String),
+    /// A function that takes only an array of one dimension, given another: SQLSTATE 22000.
+    #[error("{0}")]
+    ArrayOperand(String),
+    /// A function that does not search or change an array of more than one dimension: 0A000.
+    #[error("{0}")]
+    ArrayDimensionsUnsupported(String),
     /// An array has a bound that does not fit its 32-bit subscripts.
     #[error("array {which} bound is too large: {bound}")]
     ArrayBoundTooLarge { which: &'static str, bound: i64 },

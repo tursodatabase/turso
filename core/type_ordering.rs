@@ -273,7 +273,12 @@ impl<'a> ArraySortKey<'a> {
             ValueRef::Numeric(_) => None,
         };
         match array {
-            Some(array) => Self::Elements(ArrayElements(array, length_first)),
+            Some(array) => match (array.leaves(), array.shape()) {
+                (Ok(leaves), Ok(shape)) => {
+                    Self::Elements(ArrayElements(array, leaves, shape, length_first))
+                }
+                _ => Self::Other(value),
+            },
             None => Self::Other(value),
         }
     }
@@ -285,10 +290,9 @@ impl Hash for ArraySortKey<'_> {
             Self::Null => 0u8.hash(state),
             Self::Elements(array) => {
                 1u8.hash(state);
-                array.0.elements.len().hash(state);
-                array.0.dimensions.hash(state);
-                array.0.lower_bound.hash(state);
-                for element in &array.0.elements {
+                array.1.len().hash(state);
+                array.2.hash(state);
+                for element in &array.1 {
                     hash_sqlite_value(element.as_value_ref(), state);
                 }
             }
@@ -304,7 +308,7 @@ impl Hash for ArraySortKey<'_> {
 /// by length, then by the number of dimensions, then by lower bound. A NULL element is greater than any other
 /// element and equal to another NULL. Other elements compare in SQLite's
 /// order.
-struct ArrayElements(ArrayValue, bool);
+struct ArrayElements(ArrayValue, Vec<Value>, Vec<(i32, usize)>, bool);
 
 impl PartialEq for ArrayElements {
     fn eq(&self, other: &Self) -> bool {
@@ -322,21 +326,27 @@ impl PartialOrd for ArrayElements {
 
 impl Ord for ArrayElements {
     fn cmp(&self, other: &Self) -> Ordering {
-        let by_length = if self.1 {
-            self.0.elements.len().cmp(&other.0.elements.len())
+        let by_length = if self.3 {
+            self.1.len().cmp(&other.1.len())
         } else {
             Ordering::Equal
         };
         by_length
             .then_with(|| {
-                self.0
-                    .elements
+                self.1
                     .iter()
                     .map(null_last_key)
-                    .cmp(other.0.elements.iter().map(null_last_key))
+                    .cmp(other.1.iter().map(null_last_key))
             })
             .then(self.0.dimensions.cmp(&other.0.dimensions))
-            .then(self.0.lower_bound.cmp(&other.0.lower_bound))
+            .then_with(|| {
+                let lengths =
+                    |key: &Self| key.2.iter().map(|(_, length)| *length).collect::<Vec<_>>();
+                let bounds = |key: &Self| key.2.iter().map(|(lower, _)| *lower).collect::<Vec<_>>();
+                lengths(self)
+                    .cmp(&lengths(other))
+                    .then_with(|| bounds(self).cmp(&bounds(other)))
+            })
     }
 }
 

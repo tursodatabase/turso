@@ -1766,7 +1766,7 @@ impl ScalarFunc {
             | Self::ArrayPosition
             | Self::ArrayOverlap
             | Self::ArrayContainsAll => &[2],
-            Self::ArraySlice => &[3],
+            Self::ArraySlice => &[3, 5, 7, 9, 11, 13],
             Self::StringToArray => &[2, 3],
             Self::ArrayToString => &[2, 3],
             // Struct/Union functions

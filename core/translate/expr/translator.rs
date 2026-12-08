@@ -1986,27 +1986,8 @@ fn translate_function_call_expr(
                 | ScalarFunc::StringToArray
                 | ScalarFunc::ArrayToString
                 | ScalarFunc::ArrayOverlap
-                | ScalarFunc::ArrayContainsAll => translate_call(program),
-                ScalarFunc::Cardinality => {
-                    let env = TypeEnv::new(referenced_tables, resolver);
-                    let dimensions = type_of(&args[0], &env).array_dimensions().max(1);
-                    let start_reg = program.alloc_registers(2);
-                    translate_expr(program, referenced_tables, &args[0], start_reg, resolver)?;
-                    program.emit_insn(Insn::Integer {
-                        value: i64::from(dimensions),
-                        dest: start_reg + 1,
-                    });
-                    emit_function_call(
-                        program,
-                        FuncCtx {
-                            arg_count: 2,
-                            ..func_ctx
-                        },
-                        &[start_reg, start_reg + 1],
-                        target_register,
-                    )?;
-                    Ok(target_register)
-                }
+                | ScalarFunc::ArrayContainsAll
+                | ScalarFunc::Cardinality => translate_call(program),
                 ScalarFunc::Record => {
                     // A record is stored as an array of the values of its
                     // fields. The names of the fields are in its type.

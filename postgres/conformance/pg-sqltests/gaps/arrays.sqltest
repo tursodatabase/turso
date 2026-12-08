@@ -83,18 +83,12 @@ expect @tursopg {
 }
 
 # An array of more than one dimension is an array of arrays in a record.
-# tursopg accepts inner arrays of different lengths and reads the length of
-# a dimension from the first inner array.
-@compat-gap "type:_int4"
 test ragged-array-is-refused {
     SELECT array_length(ARRAY[ARRAY[1,2],ARRAY[3]], 2);
 }
 @sqlstate 2202E
 expect error {
     multidimensional arrays must have array expressions with matching dimensions
-}
-expect @tursopg {
-    2
 }
 
 # tursopg has no text form for an array of more than one dimension. It

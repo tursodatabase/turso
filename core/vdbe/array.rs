@@ -70,22 +70,13 @@ pub(crate) fn compute_array_length_at_dim(val: &Value, dim: i64) -> Option<i64> 
     compute_array_length_at_dim(&first, dim - 1)
 }
 
-/// The number of elements of an array of `dimensions` dimensions: the product
-/// of the lengths of its dimensions. None for NULL and for a value that is not
-/// an array. The lengths of the inner dimensions are read from the first
-/// element, as [compute_array_length_at_dim] does.
-pub(crate) fn compute_cardinality(val: &Value, dimensions: i64) -> Option<i64> {
+/// The number of elements of an array in all its dimensions. None for NULL and for a value that is
+/// not an array.
+pub(crate) fn compute_cardinality(val: &Value) -> Option<i64> {
     if matches!(val, Value::Null) {
         return None;
     }
-    let mut total = array_from_any(val)?.elements.len() as i64;
-    for dim in 2..=dimensions {
-        match array_dimension(val, dim) {
-            Some((_, length)) => total *= length,
-            None => return Some(0),
-        }
-    }
-    Some(total)
+    array_leaves(val).map(|leaves| leaves.len() as i64)
 }
 
 /// The lower bound of array dimension `dim` (1-based). None for NULL, for a
@@ -115,10 +106,21 @@ fn array_dimension(val: &Value, dim: i64) -> Option<(i64, i64)> {
     array_dimension(first, dim - 1)
 }
 
+/// Fails unless `array` is empty or has one dimension, as array_append and array_prepend need.
+fn check_one_dimension(array: &ArrayValue) -> Result<()> {
+    if array.dimensions > 1 {
+        return Err(LimboError::ArrayOperand(
+            "argument must be empty or one-dimensional array".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn exec_array_append(arr: &Value, elem: &Value) -> Result<Value> {
     let Some(mut array) = array_from_any(arr) else {
         return Ok(Value::Null);
     };
+    check_one_dimension(&array)?;
     array.elements.push(elem.clone());
     array.encode()
 }
@@ -127,6 +129,7 @@ pub(crate) fn exec_array_prepend(arr: &Value, elem: &Value) -> Result<Value> {
     let Some(array) = array_from_any(arr) else {
         return Ok(Value::Null);
     };
+    check_one_dimension(&array)?;
     if array.lower_bound == i32::MIN && !array.elements.is_empty() {
         return Err(LimboError::IntegerOverflow);
     }
@@ -137,8 +140,13 @@ pub(crate) fn exec_array_prepend(arr: &Value, elem: &Value) -> Result<Value> {
 }
 
 pub(crate) fn exec_array_cat(a: &Value, b: &Value) -> Result<Value> {
-    if matches!(a, Value::Null) || matches!(b, Value::Null) {
-        return Ok(Value::Null);
+    match (a, b) {
+        (Value::Null, Value::Null) => return Ok(Value::Null),
+        (Value::Null, other) | (other, Value::Null) => {
+            return Ok(array_from_any(other)
+                .map_or(Value::Null, |array| array.encode().unwrap_or(Value::Null)));
+        }
+        _ => {}
     }
     let Some(mut array_a) = array_from_any(a) else {
         return Ok(Value::Null);
@@ -147,10 +155,38 @@ pub(crate) fn exec_array_cat(a: &Value, b: &Value) -> Result<Value> {
         return Ok(Value::Null);
     };
     if array_a.elements.is_empty() {
-        array_a.dimensions = array_b.dimensions;
-        array_a.lower_bound = array_b.lower_bound;
+        return array_b.encode();
     }
-    array_a.elements.extend(array_b.elements);
+    if array_b.elements.is_empty() {
+        return array_a.encode();
+    }
+    let incompatible =
+        || LimboError::ArrayShape("cannot concatenate incompatible arrays".to_string());
+    let (shape_a, shape_b) = (array_a.shape()?, array_b.shape()?);
+    if array_a.dimensions == array_b.dimensions {
+        if shape_a[1..] != shape_b[1..] {
+            return Err(incompatible());
+        }
+        array_a.elements.extend(array_b.elements);
+    } else if array_a.dimensions == array_b.dimensions + 1 {
+        if shape_a[1..] != shape_b[..] {
+            return Err(incompatible());
+        }
+        array_a.elements.push(array_b.encode()?);
+    } else if array_a.dimensions + 1 == array_b.dimensions {
+        if shape_a[..] != shape_b[1..] {
+            return Err(incompatible());
+        }
+        let mut elements = vec![array_a.encode()?];
+        elements.extend(array_b.elements);
+        array_a = ArrayValue {
+            dimensions: array_b.dimensions,
+            lower_bound: array_b.lower_bound,
+            elements,
+        };
+    } else {
+        return Err(incompatible());
+    }
     array_a.encode()
 }
 
@@ -161,6 +197,11 @@ pub(crate) fn exec_array_remove(arr: &Value, target: &Value) -> Result<Value> {
     let Some(array) = array_from_any(arr) else {
         return Ok(Value::Null);
     };
+    if array.dimensions > 1 {
+        return Err(LimboError::ArrayDimensionsUnsupported(
+            "removing elements from multidimensional arrays is not supported".to_string(),
+        ));
+    }
     let result: Vec<Value> = array.elements.into_iter().filter(|e| e != target).collect();
     encode_array_of(array.dimensions, array.lower_bound, &result)
 }
@@ -169,22 +210,40 @@ pub(crate) fn exec_array_contains(arr: &Value, target: &Value) -> Value {
     if matches!(arr, Value::Null) {
         return Value::Null;
     }
-    if let Value::Blob(blob) = arr {
-        return array_find_streaming(blob, |vref| vref == *target)
-            .map(|_| Value::from_i64(1))
-            .unwrap_or_else(|| Value::from_i64(0));
+    if let (Value::Blob(blob), false) = (arr, matches!(target, Value::Null)) {
+        let is_flat = ArrayView::parse(blob).is_ok_and(|view| view.dimensions() == 1);
+        if is_flat && array_find_streaming(blob, |vref| vref == *target).is_some() {
+            return Value::from_i64(1);
+        }
     }
-    let Some(elements) = array_values_from_any(arr) else {
+    let Some(elements) = array_leaves(arr) else {
         return Value::Null;
     };
-    let found = elements.iter().any(|e| e == target);
-    Value::from_i64(found as i64)
+    if !matches!(target, Value::Null) && elements.iter().any(|e| e == target) {
+        return Value::from_i64(1);
+    }
+    let unknown = matches!(target, Value::Null) && !elements.is_empty()
+        || elements.iter().any(|e| matches!(e, Value::Null));
+    if unknown {
+        Value::Null
+    } else {
+        Value::from_i64(0)
+    }
 }
 
-pub(crate) fn exec_array_position(arr: &Value, target: &Value) -> Value {
+pub(crate) fn exec_array_position(arr: &Value, target: &Value) -> Result<Value> {
     if matches!(arr, Value::Null) {
-        return Value::Null;
+        return Ok(Value::Null);
     }
+    if array_from_any(arr).is_some_and(|array| array.dimensions > 1) {
+        return Err(LimboError::ArrayDimensionsUnsupported(
+            "searching for elements in multidimensional arrays is not supported".to_string(),
+        ));
+    }
+    Ok(position_in_one_dimension(arr, target))
+}
+
+fn position_in_one_dimension(arr: &Value, target: &Value) -> Value {
     if let Value::Blob(blob) = arr {
         return array_find_streaming(blob, |vref| vref == *target)
             .map(Value::from_i64)
@@ -218,12 +277,24 @@ fn array_find_streaming(
     None
 }
 
-pub(crate) fn exec_array_slice(arr: &Value, start: &Value, end: &Value) -> Result<Value> {
+/// `array[start:end]`, or with a pair of bounds for each dimension that is sliced: `array[a:b][c:d]`.
+/// A dimension the array does not have, or a range with no element, gives an empty array.
+pub(crate) fn exec_array_slice(arr: &Value, bounds: &[(&Value, &Value)]) -> Result<Value> {
     if matches!(arr, Value::Null) {
         return Ok(Value::Null);
     }
     let Some(array) = array_from_any(arr) else {
         return Ok(Value::Null);
+    };
+    match slice_level(array, bounds)? {
+        Some(sliced) => sliced.with_default_lower_bounds()?.encode(),
+        None => encode_array(DEFAULT_LOWER_BOUND, Vec::<Value>::new()),
+    }
+}
+
+fn slice_level(array: ArrayValue, bounds: &[(&Value, &Value)]) -> Result<Option<ArrayValue>> {
+    let Some(((start, end), inner_bounds)) = bounds.split_first() else {
+        return Ok(Some(array));
     };
     let lower_bound = i64::from(array.lower_bound);
     let start = match start {
@@ -238,11 +309,27 @@ pub(crate) fn exec_array_slice(arr: &Value, start: &Value, end: &Value) -> Resul
     };
     let end = end.clamp(0, array.elements.len() as i64) as usize;
     let start = (start.max(0) as usize).min(end);
-    encode_array_of(
-        array.dimensions,
-        DEFAULT_LOWER_BOUND,
-        &array.elements[start..end],
-    )
+    let kept = &array.elements[start..end];
+    if kept.is_empty() || (!inner_bounds.is_empty() && array.dimensions < 2) {
+        return Ok(None);
+    }
+    let mut elements = Vec::with_capacity(kept.len());
+    for element in kept {
+        match (inner_bounds.is_empty(), element) {
+            (false, Value::Blob(blob)) => {
+                let Some(inner) = slice_level(ArrayValue::decode(blob)?, inner_bounds)? else {
+                    return Ok(None);
+                };
+                elements.push(inner.encode()?);
+            }
+            _ => elements.push(element.clone()),
+        }
+    }
+    Ok(Some(ArrayValue {
+        dimensions: array.dimensions,
+        lower_bound: DEFAULT_LOWER_BOUND,
+        elements,
+    }))
 }
 
 /// Split a string into an array using a delimiter.
@@ -400,14 +487,17 @@ pub(crate) fn exec_array_overlap(a: &Value, b: &Value) -> Value {
     if matches!(a, Value::Null) || matches!(b, Value::Null) {
         return Value::Null;
     }
-    let Some(elems_a) = array_values_from_any(a) else {
+    let Some(elems_a) = array_leaves(a) else {
         return Value::Null;
     };
-    let Some(elems_b) = array_values_from_any(b) else {
+    let Some(elems_b) = array_leaves(b) else {
         return Value::Null;
     };
     // O(n log n + m log n) via BTreeSet instead of O(n*m)
-    let set: BTreeSet<&Value> = elems_a.iter().collect();
+    let set: BTreeSet<&Value> = elems_a
+        .iter()
+        .filter(|e| !matches!(e, Value::Null))
+        .collect();
     let found = elems_b.iter().any(|eb| set.contains(eb));
     Value::from_i64(found as i64)
 }
@@ -428,10 +518,13 @@ pub fn array_contains_all(a: &Value, b: &Value) -> Option<bool> {
     if matches!(a, Value::Null) || matches!(b, Value::Null) {
         return None;
     }
-    let elems_a = array_values_from_any(a)?;
-    let elems_b = array_values_from_any(b)?;
+    let elems_a = array_leaves(a)?;
+    let elems_b = array_leaves(b)?;
     // O(n log n + m log n) via BTreeSet instead of O(n*m)
-    let set: BTreeSet<&Value> = elems_a.iter().collect();
+    let set: BTreeSet<&Value> = elems_a
+        .iter()
+        .filter(|e| !matches!(e, Value::Null))
+        .collect();
     Some(elems_b.iter().all(|eb| set.contains(eb)))
 }
 
@@ -442,13 +535,36 @@ pub(crate) fn make_array_from_registers(
     count: usize,
     dimensions: u32,
 ) -> Result<Value> {
-    encode_array_of(
-        dimensions,
-        DEFAULT_LOWER_BOUND,
-        registers[start_reg..start_reg + count]
-            .iter()
-            .map(|register| register.get_value()),
-    )
+    let elements: Vec<&Value> = registers[start_reg..start_reg + count]
+        .iter()
+        .map(|register| register.get_value())
+        .collect();
+    if dimensions == 1 {
+        return encode_array(DEFAULT_LOWER_BOUND, elements);
+    }
+    let mismatch = || {
+        LimboError::ArrayShape(
+            "multidimensional arrays must have array expressions with matching dimensions"
+                .to_string(),
+        )
+    };
+    let mut inner = Vec::with_capacity(elements.len());
+    for element in &elements {
+        let Value::Blob(blob) = element else {
+            return Err(mismatch());
+        };
+        inner.push(ArrayValue::decode(blob)?);
+    }
+    if inner.iter().all(|array| array.elements.is_empty()) {
+        return encode_array(DEFAULT_LOWER_BOUND, Vec::<Value>::new());
+    }
+    let first = inner[0].shape()?;
+    for array in &inner {
+        if array.dimensions != inner[0].dimensions || array.shape()? != first {
+            return Err(mismatch());
+        }
+    }
+    encode_array_of(inner[0].dimensions + 1, DEFAULT_LOWER_BOUND, elements)
 }
 
 #[cfg(test)]
@@ -510,7 +626,7 @@ mod tests {
     #[test]
     fn test_array_position_null_array_returns_null() {
         assert_eq!(
-            exec_array_position(&Value::Null, &Value::from_i64(1)),
+            exec_array_position(&Value::Null, &Value::from_i64(1)).unwrap(),
             Value::Null,
         );
     }
@@ -569,10 +685,13 @@ mod tests {
         .unwrap();
         // 1-based: element 20 is at position 2
         assert_eq!(
-            exec_array_position(&arr, &Value::from_i64(20)),
+            exec_array_position(&arr, &Value::from_i64(20)).unwrap(),
             Value::from_i64(2)
         );
-        assert_eq!(exec_array_position(&arr, &Value::from_i64(99)), Value::Null);
+        assert_eq!(
+            exec_array_position(&arr, &Value::from_i64(99)).unwrap(),
+            Value::Null
+        );
     }
 
     #[test]
@@ -604,7 +723,7 @@ mod tests {
     #[test]
     fn test_dc4_array_slice_null_returns_null() {
         assert_eq!(
-            exec_array_slice(&Value::Null, &Value::from_i64(0), &Value::from_i64(2)).unwrap(),
+            exec_array_slice(&Value::Null, &[(&Value::from_i64(0), &Value::from_i64(2))]).unwrap(),
             Value::Null,
         );
     }
@@ -645,7 +764,8 @@ mod tests {
             (1, 0, vec![]),
         ] {
             let slice =
-                exec_array_slice(&array, &Value::from_i64(start), &Value::from_i64(end)).unwrap();
+                exec_array_slice(&array, &[(&Value::from_i64(start), &Value::from_i64(end))])
+                    .unwrap();
             assert_eq!(slice, ints(1, &expected), "[{start}:{end}]");
         }
     }
@@ -654,7 +774,7 @@ mod tests {
     fn position_is_a_subscript() {
         let array = ints(0, &[10, 20, 30]);
         for (target, expected) in [(10, Some(0)), (20, Some(1)), (30, Some(2)), (99, None)] {
-            let position = exec_array_position(&array, &Value::from_i64(target));
+            let position = exec_array_position(&array, &Value::from_i64(target)).unwrap();
             assert_eq!(position, expected.map_or(Value::Null, Value::from_i64));
         }
     }
@@ -663,7 +783,7 @@ mod tests {
     fn position_in_a_text_array_with_a_lower_bound_is_a_subscript() {
         let array = Value::build_text("[5:6]={10,20}");
         assert_eq!(
-            exec_array_position(&array, &Value::from_i64(20)),
+            exec_array_position(&array, &Value::from_i64(20)).unwrap(),
             Value::from_i64(6)
         );
     }

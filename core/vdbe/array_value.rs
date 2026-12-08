@@ -93,6 +93,31 @@ pub(crate) fn inner_array<'a>(element: &crate::ValueRef<'a>) -> Result<&'a [u8]>
 }
 
 impl ArrayValue {
+    /// This array with the lower bound 1 in every dimension.
+    pub fn with_default_lower_bounds(mut self) -> Result<ArrayValue> {
+        self.lower_bound = DEFAULT_LOWER_BOUND;
+        if self.dimensions > 1 {
+            for element in &mut self.elements {
+                if let Value::Blob(blob) = element {
+                    *element = ArrayValue::decode(blob)?
+                        .with_default_lower_bounds()?
+                        .encode()?;
+                }
+            }
+        }
+        Ok(self)
+    }
+
+    /// The lower bound and the length of each dimension, outermost first. The inner dimensions are
+    /// read from the first element, as all elements have the same shape.
+    pub fn shape(&self) -> Result<Vec<(i32, usize)>> {
+        let mut shape = vec![(self.lower_bound, self.elements.len())];
+        if let (2.., Some(Value::Blob(first))) = (self.dimensions, self.elements.first()) {
+            shape.extend(ArrayValue::decode(first)?.shape()?);
+        }
+        Ok(shape)
+    }
+
     /// The elements that are not arrays, in the order the array is written.
     pub fn leaves(&self) -> Result<Vec<Value>> {
         let mut leaves = Vec::with_capacity(self.elements.len());

@@ -438,6 +438,17 @@ pub struct IvmSumFinalizeData {
     pub dest_reg: usize,
 }
 
+/// What `||` does with an array operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrayConcatMode {
+    /// Both operands are arrays.
+    Cat,
+    /// The left operand is an array and the right one an element.
+    Append,
+    /// The left operand is an element and the right one an array.
+    Prepend,
+}
+
 /// Data for ArrayEncode instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
 pub struct ArrayEncodeData {
@@ -1204,16 +1215,13 @@ pub enum Insn {
         column: usize,
         dest: usize,
     },
-    /// Concatenate/append/prepend arrays. PostgreSQL-compatible semantics:
-    /// - blob || blob → array_cat
-    /// - blob || scalar → array_append
-    /// - scalar || blob → array_prepend
-    ///
-    /// Falls back to string Concat for non-array operands.
+    /// `lhs || rhs` where an operand is an array: array_cat, array_append or array_prepend, as the
+    /// types of the operands say.
     ArrayConcat {
         lhs: usize,
         rhs: usize,
         dest: usize,
+        mode: ArrayConcatMode,
     },
 
     /// Set element at index in a record-format array BLOB.
