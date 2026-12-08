@@ -299,6 +299,42 @@ fn test_prepared_insert_checks_constraints_after_ignore_check_constraints_off() 
     assert!(err.contains("CHECK constraint failed"), "got: {err}");
 }
 
+/// SQLite expires the prepared statements after a flag PRAGMA. An INSERT
+/// prepared before `PRAGMA count_changes = ON` must return the number of
+/// inserted rows, as an INSERT prepared after the PRAGMA does.
+#[test]
+fn test_prepared_insert_returns_change_count_after_count_changes_on() {
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("main.db");
+    let conn = open_connection(&db_path);
+
+    conn.execute("CREATE TABLE t1(a)").unwrap();
+    let mut stmt = conn.prepare("INSERT INTO t1 VALUES (1)").unwrap();
+    conn.execute("PRAGMA count_changes = ON").unwrap();
+
+    let rows = stmt.run_collect_rows().unwrap();
+    assert_eq!(rows, vec![vec![Value::from_i64(1)]]);
+}
+
+/// A DELETE without WHERE that was prepared before `PRAGMA require_where =
+/// ON` must fail as a DELETE prepared after the PRAGMA does, and it must not
+/// delete rows.
+#[test]
+fn test_prepared_delete_without_where_fails_after_require_where_on() {
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("main.db");
+    let conn = open_connection(&db_path);
+
+    conn.execute("CREATE TABLE t1(a)").unwrap();
+    conn.execute("INSERT INTO t1 VALUES (1)").unwrap();
+    let mut stmt = conn.prepare("DELETE FROM t1").unwrap();
+    conn.execute("PRAGMA require_where = ON").unwrap();
+
+    let err = stmt.run_ignore_rows().unwrap_err().to_string();
+    assert!(err.contains("DELETE without a WHERE clause"), "got: {err}");
+    assert_eq!(query_single_i64(&conn, "SELECT COUNT(*) FROM t1"), 1);
+}
+
 #[test]
 fn test_temp_trigger_abort_rolls_back_temp_writes_without_panicking() {
     let temp_dir = TempDir::new().unwrap();

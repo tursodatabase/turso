@@ -509,10 +509,10 @@ pub struct Connection {
     pub(super) tx_read_only: CompiledFlag,
     pub(super) vdbe_trace: AtomicBool,
     /// If enabled, the UPDATE/DELETE statements must have a WHERE clause
-    pub(super) dml_require_where: AtomicBool,
+    pub(super) dml_require_where: CompiledFlag,
     /// PRAGMA count_changes: when ON, each INSERT, UPDATE and DELETE returns
     /// one row with the number of rows it changed.
-    pub(super) count_changes: AtomicBool,
+    pub(super) count_changes: CompiledFlag,
     /// PRAGMA fts_merge_threshold: number of visible FTS index segments a
     /// statement flush may leave behind before the write path merges them.
     /// 0 disables write-path merging.
@@ -3611,7 +3611,7 @@ impl Connection {
     }
 
     pub fn get_dml_require_where(&self) -> bool {
-        self.dml_require_where.load(Ordering::SeqCst)
+        self.dml_require_where.get()
     }
 
     pub fn get_fts_merge_threshold(&self) -> i64 {
@@ -3623,15 +3623,15 @@ impl Connection {
     }
 
     pub fn set_dml_require_where(&self, value: bool) {
-        self.dml_require_where.store(value, Ordering::SeqCst);
+        self.set_compiled_flag(&self.dml_require_where, value);
     }
 
     pub fn get_count_changes(&self) -> bool {
-        self.count_changes.load(Ordering::SeqCst)
+        self.count_changes.get()
     }
 
     pub fn set_count_changes(&self, value: bool) {
-        self.count_changes.store(value, Ordering::SeqCst);
+        self.set_compiled_flag(&self.count_changes, value);
     }
 
     pub fn get_dqs_dml(&self) -> bool {
