@@ -412,8 +412,10 @@ impl TriggerStack {
 }
 
 /// A boolean setting of the connection that the compiler reads into prepared
-/// statements. Only `Connection::set_compiled_flag` changes it, and a change
-/// makes each prepared statement prepare again before it runs.
+/// statements. Only `Connection::set_compiled_flag` and
+/// `Connection::set_pragma_flag` change it. After a change through the first
+/// method, each prepared statement prepares again before it runs. The second
+/// method leaves that to the `Expire` instruction of the PRAGMA, as in SQLite.
 pub(crate) struct CompiledFlag(AtomicBool);
 
 impl CompiledFlag {
@@ -424,6 +426,20 @@ impl CompiledFlag {
     pub(crate) fn get(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
+}
+
+/// A compiled flag that a PRAGMA changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PragmaFlag {
+    ForeignKeys,
+    DeferForeignKeys,
+    IgnoreCheckConstraints,
+    AutomaticIndex,
+    QueryOnly,
+    RequireWhere,
+    CountChanges,
+    FullColumnNames,
+    ShortColumnNames,
 }
 
 /// Database connection handle.
@@ -1772,10 +1788,6 @@ impl Connection {
 
     pub fn check_constraints_ignored(&self) -> bool {
         self.check_constraints_pragma.get()
-    }
-
-    pub(crate) fn set_automatic_index(&self, enable: bool) {
-        self.set_compiled_flag(&self.automatic_index_pragma, enable);
     }
 
     pub(crate) fn automatic_index(&self) -> bool {
@@ -3664,6 +3676,31 @@ impl Connection {
     fn set_compiled_flag(&self, flag: &CompiledFlag, value: bool) {
         if flag.0.swap(value, Ordering::AcqRel) != value {
             self.bump_prepare_context_generation();
+        }
+    }
+
+    /// Set a flag while the PRAGMA that changes it is prepared. As in SQLite,
+    /// statements prepared from now on see the new value, but a statement
+    /// that is already prepared keeps its program until the PRAGMA runs its
+    /// `Expire` instruction. Thus a PRAGMA that is prepared and not run does
+    /// not change the statements that were prepared before it.
+    pub(crate) fn set_pragma_flag(&self, flag: PragmaFlag, value: bool) {
+        let compiled = match flag {
+            PragmaFlag::ForeignKeys => &self.fk_pragma,
+            PragmaFlag::DeferForeignKeys => &self.defer_fk_pragma,
+            PragmaFlag::IgnoreCheckConstraints => &self.check_constraints_pragma,
+            PragmaFlag::AutomaticIndex => &self.automatic_index_pragma,
+            PragmaFlag::QueryOnly => &self.query_only,
+            PragmaFlag::RequireWhere => &self.dml_require_where,
+            PragmaFlag::CountChanges => &self.count_changes,
+            PragmaFlag::FullColumnNames => &self.full_column_names,
+            PragmaFlag::ShortColumnNames => &self.short_column_names,
+        };
+        compiled.0.store(value, Ordering::Release);
+        if flag == PragmaFlag::DeferForeignKeys && !value {
+            // Like SQLite, turning the pragma off also drops every counted
+            // foreign key violation.
+            self.clear_deferred_foreign_key_violations();
         }
     }
 

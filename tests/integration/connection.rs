@@ -316,6 +316,30 @@ fn test_prepared_insert_returns_change_count_after_count_changes_on() {
     assert_eq!(rows, vec![vec![Value::from_i64(1)]]);
 }
 
+/// SQLite expires the prepared statements when a flag PRAGMA runs, not when
+/// the PRAGMA is prepared. An INSERT prepared before `PRAGMA count_changes =
+/// ON` keeps its program while the PRAGMA is only prepared. After the PRAGMA
+/// runs, the INSERT prepares again and returns the count.
+#[test]
+fn test_prepared_insert_keeps_its_program_until_count_changes_pragma_runs() {
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("main.db");
+    let conn = open_connection(&db_path);
+
+    conn.execute("CREATE TABLE t1(a)").unwrap();
+    let mut insert = conn.prepare("INSERT INTO t1 VALUES (1)").unwrap();
+    let mut pragma = conn.prepare("PRAGMA count_changes = ON").unwrap();
+
+    assert!(insert.run_collect_rows().unwrap().is_empty());
+
+    pragma.run_ignore_rows().unwrap();
+    insert.reset().unwrap();
+    assert_eq!(
+        insert.run_collect_rows().unwrap(),
+        vec![vec![Value::from_i64(1)]]
+    );
+}
+
 /// A DELETE without WHERE that was prepared before `PRAGMA require_where =
 /// ON` must fail as a DELETE prepared after the PRAGMA does, and it must not
 /// delete rows.
