@@ -409,13 +409,8 @@ pub struct ProgramBuilder {
     /// `union_value()` constructs a *new* value — the SQL syntax doesn't reference
     /// the target column, so the type must come from the INSERT/UPDATE/UPSERT context.
     ///
-    /// This follows the same save/restore pattern as `id_register_overrides`
-    /// (ENCODE context).
-    /// Callers must save with `.take()`, set the new value, translate the expression,
-    /// then restore the saved value. For nested unions (union-in-union), the
-    /// `UnionValueFunc` handler in expr.rs saves/restores this to the inner union
-    /// type before translating the value argument.
-    pub(crate) target_union_type: Option<Arc<crate::schema::TypeDef>>,
+    /// Only [Self::with_target_union_type] changes it.
+    target_union_type: Option<Arc<crate::schema::TypeDef>>,
     /// Whether the schema this program was translated against has any
     /// materialized views at all, set once by `epilogue()`. A schema change
     /// bumps the schema cookie, which forces a reprepare (see
@@ -1041,6 +1036,32 @@ impl ProgramBuilder {
         // pop
         self.views_being_expanded.pop();
 
+        result
+    }
+
+    /// The union type that `union_value()` resolves its tags against.
+    pub(crate) fn target_union_type(&self) -> Option<&Arc<crate::schema::TypeDef>> {
+        self.target_union_type.as_ref()
+    }
+
+    /// Runs `f` while `union_value()` resolves its tags against the type named
+    /// `type_name` in `schema`. If that type is not a union type, `union_value()`
+    /// fails in `f`. After `f`, also when `f` fails, the earlier type applies
+    /// again, because a nested `union_value()` is in an expression that can
+    /// still use the outer type.
+    pub(crate) fn with_target_union_type<T>(
+        &mut self,
+        schema: &Schema,
+        type_name: &str,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let union_type = schema
+            .get_type_def_unchecked(type_name)
+            .filter(|td| td.is_union())
+            .cloned();
+        let earlier = std::mem::replace(&mut self.target_union_type, union_type);
+        let result = f(self);
+        self.target_union_type = earlier;
         result
     }
 

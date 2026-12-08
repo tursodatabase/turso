@@ -3100,18 +3100,9 @@ fn translate_column(
     default_load: DefaultLoad,
 ) -> Result<()> {
     if let Some(value_index) = value_index {
-        // Save/restore target_union_type so union_value() resolves tags
-        // against this column's union type. See ProgramBuilder::target_union_type.
-        let union_td = resolver
-            .schema()
-            .get_type_def_unchecked(&column.ty_str)
-            .filter(|td| td.is_union())
-            .cloned();
-        let prev = program.target_union_type.take();
-        program.target_union_type = union_td;
-        let result = translate_value_fn(program, value_index, column_register);
-        program.target_union_type = prev;
-        result?;
+        program.with_target_union_type(resolver.schema(), &column.ty_str, |program| {
+            translate_value_fn(program, value_index, column_register)
+        })?;
     } else if column.is_generated() {
     } else if column.hidden() {
         program.emit_insn(Insn::Null {

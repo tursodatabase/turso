@@ -179,3 +179,61 @@ fn a_database_with_custom_types_is_refused() {
         );
     }
 }
+
+/// `union_value()` takes its union type from the column that it writes. A
+/// nested `union_value()` takes the type of the variant, and after it the
+/// type of the column applies again.
+#[test]
+fn union_value_resolves_tags_against_the_written_column() {
+    let db = open(
+        ":memory:",
+        DatabaseOpts::new(),
+        Arc::new(CustomTypesDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    // In each COALESCE, the second union_value() comes after a nested
+    // union_value(). Its tag is a variant of outer_u and not of inner_u.
+    for sql in [
+        "CREATE TYPE inner_u AS UNION(i INT, t TEXT)",
+        "CREATE TYPE outer_u AS UNION(n inner_u, s TEXT)",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a outer_u, b inner_u) STRICT",
+        "INSERT INTO t VALUES \
+         (1, COALESCE(union_value('n', union_value('t', 'x')), union_value('s', 'y')), \
+         union_value('i', 7))",
+        "INSERT INTO t VALUES (2, union_value('s', 'y'), union_value('t', 'z'))",
+        "UPDATE t SET \
+         a = COALESCE(union_value('n', union_value('i', 8)), union_value('s', 'y')), \
+         b = union_value('t', 'w') \
+         WHERE id = 2",
+        "INSERT INTO t VALUES (1, NULL, NULL) ON CONFLICT(id) DO UPDATE SET \
+         a = COALESCE(union_value('n', union_value('i', 9)), union_value('s', 'y')), \
+         b = union_value('t', 'v')",
+    ] {
+        conn.execute(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    let rows = crate::common::limbo_exec_rows(
+        &conn,
+        "SELECT id, union_tag(a), union_tag(b), union_extract(b, 't') FROM t ORDER BY id",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                rusqlite::types::Value::Integer(1),
+                rusqlite::types::Value::Text("n".into()),
+                rusqlite::types::Value::Text("t".into()),
+                rusqlite::types::Value::Text("v".into()),
+            ],
+            vec![
+                rusqlite::types::Value::Integer(2),
+                rusqlite::types::Value::Text("n".into()),
+                rusqlite::types::Value::Text("t".into()),
+                rusqlite::types::Value::Text("w".into()),
+            ],
+        ]
+    );
+}
