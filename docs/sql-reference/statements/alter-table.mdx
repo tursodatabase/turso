@@ -215,7 +215,14 @@ When more than one view reads the column, the error names the first of them in t
 
 A `CHECK` or `REFERENCES` constraint in the definition of the dropped column is dropped with the column.
 
-In the PostgreSQL frontend, each `CHECK` constraint that uses the dropped column is dropped with the column, as in PostgreSQL. This includes a table `CHECK` constraint and a `CHECK` constraint of another column. Thus the `CHECK` row in the table above does not apply.
+In the PostgreSQL frontend, DROP COLUMN works as in PostgreSQL, and the table above does not apply. These objects of the table are dropped with the column:
+
+- each `CHECK` constraint that uses the column, also a table `CHECK` constraint and a `CHECK` constraint of another column;
+- each index that uses the column as a key, in an expression or in a partial index `WHERE` clause;
+- each `UNIQUE` constraint and the `PRIMARY KEY` that include the column. The other columns of a dropped `PRIMARY KEY` stay `NOT NULL`;
+- each foreign key of the table that uses the column.
+
+The statement fails with SQLSTATE 2BP01 when a generated column of the table, or a foreign key of a table (also of the same table) that references the column, uses the column. The error lists each of these objects. The statement fails with SQLSTATE 0A000 when the column is the only column of the table, because the PostgreSQL frontend does not support a table without columns.
 
 ### Examples
 

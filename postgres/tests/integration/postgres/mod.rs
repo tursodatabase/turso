@@ -1,4 +1,5 @@
 mod alter_table_add_constraint;
+mod alter_table_drop_column;
 mod catalog;
 mod classes;
 mod copy;

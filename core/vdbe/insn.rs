@@ -325,9 +325,9 @@ pub struct DropColumnData {
     pub namespace: NamespaceId,
     pub table: String,
     pub column_index: usize,
-    /// The CHECK constraints of the table after the drop, as translation
-    /// decided them.
-    pub check_constraints: crate::alloc::Vec<CheckConstraint>,
+    /// The table after the drop, as translation made it and as its new
+    /// `CREATE TABLE` text describes it.
+    pub altered: crate::schema::BTreeTable,
 }
 
 /// Data for AddConstraint instruction (boxed to keep Insn small).

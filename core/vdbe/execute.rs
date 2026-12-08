@@ -17414,9 +17414,9 @@ pub fn op_drop_column(
         namespace,
         table,
         column_index,
-        check_constraints,
+        altered,
     } = &**data;
-    let new_check_constraints = check_constraints.try_to_vec()?;
+    let altered = altered.try_clone()?;
 
     let conn = connection.clone();
 
@@ -17458,9 +17458,7 @@ pub fn op_drop_column(
             &dialect,
             &conn.syms.read(),
             |btree, indexes| {
-                btree.columns_mut().remove(*column_index);
-                btree.check_constraints = new_check_constraints;
-                btree.drop_foreign_keys_of_column(&column_name);
+                *btree = altered;
 
                 // Shift left pos_in_table in all indexes to account for the dropped column.
                 // For example, if the dropped column had index 2, then anything that was

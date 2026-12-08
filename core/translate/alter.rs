@@ -1,10 +1,10 @@
 use crate::alloc::{
-    TursoFromIterator, TursoIteratorExt, TursoSliceExt, TursoTryWithCapacityExt, TursoVecExt,
+    TryClone, TursoFromIterator, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt,
 };
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, CatalogCmd, CmdContext,
-    Dialect, DropColumn, DropColumnInConstraint, ForeignKeyColumnCountCheck, NewOwner,
+    Dialect, DropColumn, DropColumnInConstraint, DropIndex, ForeignKeyColumnCountCheck, NewOwner,
     RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
@@ -674,72 +674,99 @@ pub fn translate_alter_table(
                 ));
             }
 
-            // Column cannot be dropped if:
-            // The column is a PRIMARY KEY or part of one.
-            // The column has a UNIQUE constraint.
-            // The column is indexed.
-            // The column is referenced in an expression index.
-            // The column is named in the WHERE clause of a partial index.
-            // The column is named in a table or column CHECK constraint not associated with the column being dropped.
-            // The column is named in a table-level foreign key constraint.
-            // The column is used in the expression of a generated column.
-            // The column appears in a trigger or view.
-
-            if column.primary_key() {
-                return Err(LimboError::ParseError(format!(
-                    "cannot drop column \"{column_name}\": PRIMARY KEY"
-                )));
-            }
-
-            if column.unique()
-                || btree.unique_sets.iter().any(|set| {
-                    set.columns.iter().any(|c| {
-                        c.name == normalize_ident(resolver.schema().ident_rules(), column_name)
-                    })
-                })
-            {
-                return Err(LimboError::ParseError(format!(
-                    "cannot drop column \"{column_name}\": UNIQUE"
-                )));
-            }
-
             let col_normalized = normalize_ident(resolver.schema().ident_rules(), column_name);
             // Whether `expr`, a bound expression of the table, reads the dropped column.
             let reads_dropped_column = |expr: &ast::Expr| {
                 single_table_column_usage(expr)
                     .is_some_and(|(_, columns)| columns.get(dropped_index))
             };
-            for index in table_indexes.iter() {
-                // Referenced in regular index
-                let maybe_indexed_col = index
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .find(|(_, col)| col.pos_in_table == dropped_index);
-                if let Some((pos_in_index, indexed_col)) = maybe_indexed_col {
-                    return Err(LimboError::ParseError(format!(
-                        "cannot drop column \"{column_name}\": it is referenced in the index {}; position in index is {pos_in_index}, position in table is {}",
-                        index.name.as_str(), indexed_col.pos_in_table
-                    )));
-                }
-                // Referenced in expression index
-                for pos in 0..index.columns.len() {
-                    if let Some(expr) = index.index_column_expr(pos, btree.columns()) {
-                        if reads_dropped_column(expr) {
+            let drop_column_in_constraint = resolver.catalog.dialect.drop_column_in_constraint();
+            // The indexes that go away with the column.
+            let mut dropped_indexes = Vec::new();
+            match drop_column_in_constraint {
+                DropColumnInConstraint::Refuse => {
+                    // As in SQLite, the column cannot be dropped if:
+                    // The column is a PRIMARY KEY or part of one.
+                    // The column has a UNIQUE constraint.
+                    // The column is indexed.
+                    // The column is referenced in an expression index.
+                    // The column is named in the WHERE clause of a partial index.
+                    // The column is named in a table or column CHECK constraint not associated with the column being dropped.
+                    // The column is named in a table-level foreign key constraint.
+                    // The column is used in the expression of a generated column.
+                    // The column appears in a trigger or view.
+
+                    if column.primary_key() {
+                        return Err(LimboError::ParseError(format!(
+                            "cannot drop column \"{column_name}\": PRIMARY KEY"
+                        )));
+                    }
+
+                    if column.unique()
+                        || btree.unique_sets.iter().any(|set| {
+                            set.columns.iter().any(|c| {
+                                c.name
+                                    == normalize_ident(resolver.schema().ident_rules(), column_name)
+                            })
+                        })
+                    {
+                        return Err(LimboError::ParseError(format!(
+                            "cannot drop column \"{column_name}\": UNIQUE"
+                        )));
+                    }
+                    for index in table_indexes.iter() {
+                        // Referenced in regular index
+                        let maybe_indexed_col = index
+                            .columns
+                            .iter()
+                            .enumerate()
+                            .find(|(_, col)| col.pos_in_table == dropped_index);
+                        if let Some((pos_in_index, indexed_col)) = maybe_indexed_col {
                             return Err(LimboError::ParseError(format!(
-                                "error in index {} after drop column: no such column: {column_name}",
-                                index.name.as_str()
+                                "cannot drop column \"{column_name}\": it is referenced in the index {}; position in index is {pos_in_index}, position in table is {}",
+                                index.name.as_str(), indexed_col.pos_in_table
                             )));
+                        }
+                        // Referenced in expression index
+                        for pos in 0..index.columns.len() {
+                            if let Some(expr) = index.index_column_expr(pos, btree.columns()) {
+                                if reads_dropped_column(expr) {
+                                    return Err(LimboError::ParseError(format!(
+                                        "error in index {} after drop column: no such column: {column_name}",
+                                        index.name.as_str()
+                                    )));
+                                }
+                            }
+                        }
+                        // Referenced in partial index
+                        if let Some(where_clause) = index.bound_where_clause() {
+                            if reads_dropped_column(where_clause) {
+                                return Err(LimboError::ParseError(format!(
+                                    "cannot drop column \"{column_name}\": indexed"
+                                )));
+                            }
                         }
                     }
                 }
-                // Referenced in partial index
-                if let Some(where_clause) = index.bound_where_clause() {
-                    if reads_dropped_column(where_clause) {
-                        return Err(LimboError::ParseError(format!(
-                            "cannot drop column \"{column_name}\": indexed"
-                        )));
+                // The PRIMARY KEY, the UNIQUE constraints and the indexes that
+                // use the column go away with it.
+                DropColumnInConstraint::DropConstraint => {
+                    for index in table_indexes.iter() {
+                        let uses_dropped_column = index
+                            .columns
+                            .iter()
+                            .any(|indexed| indexed.pos_in_table == dropped_index)
+                            || (0..index.columns.len()).any(|pos| {
+                                index
+                                    .index_column_expr(pos, btree.columns())
+                                    .is_some_and(reads_dropped_column)
+                            })
+                            || index.bound_where_clause().is_some_and(reads_dropped_column);
+                        if uses_dropped_column {
+                            dropped_indexes.push(index.clone());
+                        }
                     }
+                    btree.drop_keys_of_column(column_name);
                 }
             }
 
@@ -753,7 +780,6 @@ pub fn translate_alter_table(
             // A REFERENCES clause of the dropped column goes away with the
             // column. A FOREIGN KEY table constraint on it refuses the drop or
             // goes away too, as the dialect says.
-            let drop_column_in_constraint = resolver.catalog.dialect.drop_column_in_constraint();
             match drop_column_in_constraint {
                 DropColumnInConstraint::Refuse => {
                     if let Some(child) = btree
@@ -955,6 +981,15 @@ pub fn translate_alter_table(
                 ));
             }
             let cmd_context = CmdContext::new(connection, resolver, database_id);
+            for index in &dropped_indexes {
+                emit_drop_index_of_dropped_column(
+                    program,
+                    resolver,
+                    &cmd_context,
+                    namespace,
+                    index,
+                )?;
+            }
             resolver.catalog.dialect.catalog().emit(
                 program,
                 &cmd_context,
@@ -997,7 +1032,7 @@ pub fn translate_alter_table(
                     namespace: namespace.id,
                     table: btree.name.key(),
                     column_index: dropped_index,
-                    check_constraints: btree.check_constraints.try_to_vec()?,
+                    altered: btree.try_clone()?,
                 }),
             });
         }
@@ -1984,6 +2019,45 @@ pub fn translate_alter_table(
         }
     };
 
+    Ok(())
+}
+
+/// Drops `index`, an index that uses a column that ALTER TABLE DROP COLUMN
+/// drops: its row, its B-tree and its place in the schema, as DROP INDEX does.
+fn emit_drop_index_of_dropped_column(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    cmd_context: &CmdContext<'_>,
+    namespace: NamespaceRef,
+    index: &Arc<Index>,
+) -> Result<()> {
+    resolver.catalog.dialect.catalog().emit(
+        program,
+        cmd_context,
+        &CatalogCmd::DropIndex(DropIndex {
+            namespace: namespace.id,
+            name: index.name.as_str(),
+        }),
+    )?;
+    if index.index_method.is_some() && !index.is_backing_btree_index() {
+        let cursor_id = program.alloc_cursor_index(None, index)?;
+        program.emit_insn(Insn::IndexMethodDestroy {
+            db: namespace.database_id,
+            cursor_id,
+        });
+    } else {
+        program.emit_insn(Insn::Destroy {
+            db: namespace.database_id,
+            root: index.root_page,
+            former_root_reg: 0,
+            is_temp: 0,
+        });
+    }
+    program.emit_insn(Insn::DropIndex {
+        index: index.clone(),
+        db: namespace.database_id,
+        namespace: namespace.id,
+    });
     Ok(())
 }
 
