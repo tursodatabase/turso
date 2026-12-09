@@ -1411,7 +1411,6 @@ fn choose_select_table_plan(
         // Every row the WHERE clause keeps reaches the LIMIT unless an aggregate or DISTINCT
         // comes between.
         !plan.distinctness.is_distinct() && plan.aggregates.is_empty(),
-        true,
     )?;
     keep_distinct_on_if_order_by_was_removed(plan, distinct_on_order_by);
 
@@ -2776,9 +2775,6 @@ fn optimize_table_access(
         initial_input_cardinality,
         None,
         true,
-        // FIXME: The planner of a one-table UPDATE or DELETE does not use an
-        // IN column in a seek key yet. UPDATE ... FROM uses the SELECT planner.
-        false,
     )?
     else {
         return Ok(None);
@@ -2812,7 +2808,6 @@ fn find_table_access_plan(
     initial_input_cardinality: f64,
     cost_limit: Option<Cost>,
     rows_pass_through: bool,
-    in_seek_keys: bool,
 ) -> Result<Option<TableAccessPlan>> {
     // When optimizer_params feature is enabled, use lazily-loaded params (cached process-wide).
     // Otherwise, use the compile-time static for zero overhead.
@@ -3017,7 +3012,7 @@ fn find_table_access_plan(
         .iter()
         .zip(constraints_per_table.iter_mut())
     {
-        if !in_seek_keys || has_right_or_full_join {
+        if has_right_or_full_join {
             constraints.remove_in_seek_keys();
         } else if table_references.outer_join_may_null_extend(table.internal_id) {
             // A WHERE-clause IN term must also run on the row of NULL values
