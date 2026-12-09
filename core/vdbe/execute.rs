@@ -6096,6 +6096,22 @@ pub fn op_reset_count(
     Ok(InsnFunctionStepResult::Step)
 }
 
+pub fn op_expire(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    if !matches!(insn, Insn::Expire) {
+        panic!("Expected Insn::Expire, got {insn:?}");
+    }
+
+    connection.bump_prepare_context_generation();
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
 pub fn op_change_count(
     _program: &Program,
     state: &mut ProgramState,

@@ -20,6 +20,8 @@ use crate::types::IOResult;
 use crate::types::{WalFrameInfo, WalState};
 #[cfg(feature = "fs")]
 use crate::util::{OpenMode, OpenOptions};
+use crate::vdbe::builder::ProgramBuilder;
+use crate::vdbe::insn::Insn;
 use crate::vdbe::MvccCommitStateMachine;
 #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
 use crate::Page;
@@ -411,9 +413,46 @@ impl TriggerStack {
     }
 }
 
+/// A boolean setting of the connection that the compiler reads into prepared
+/// statements. Only `Connection::store_setting` changes it. After a change
+/// through the Rust API (`Connection::set_compiled_flag`), each prepared
+/// statement prepares again before it runs. A flag PRAGMA
+/// (`Connection::set_pragma_flag`) leaves that to its `Expire` instruction, as
+/// in SQLite.
+pub(crate) struct CompiledFlag(AtomicBool);
+
+impl CompiledFlag {
+    pub(crate) fn new(value: bool) -> Self {
+        Self(AtomicBool::new(value))
+    }
+
+    pub(crate) fn get(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// The name of each `CompiledFlag` of a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompiledSetting {
+    ForeignKeys,
+    DeferForeignKeys,
+    IgnoreCheckConstraints,
+    AutomaticIndex,
+    QueryOnly,
+    TxReadOnly,
+    RequireWhere,
+    CountChanges,
+    DqsDml,
+    FullColumnNames,
+    ShortColumnNames,
+    TriggersEnabled,
+    WritesStoredValues,
+}
+
 /// Database connection handle.
 ///
-/// If you add a setting that affects SQL compilation or execution, call
+/// If you add a setting that affects SQL compilation or execution, make it a
+/// `CompiledFlag` when it is a boolean. Otherwise call
 /// `bump_prepare_context_generation()` in its setter so cached prepared
 /// statements know they need to be reprepared.
 pub struct Connection {
@@ -485,29 +524,29 @@ pub struct Connection {
     /// never cleared, so the statement paths that visit the non-main pagers
     /// can skip the catalog locks while no such pager can exist.
     pub(super) has_non_main_pagers: AtomicBool,
-    pub(super) query_only: AtomicBool,
+    pub(super) query_only: CompiledFlag,
     /// True while a READ ONLY transaction is active. Cleared when the
     /// transaction ends (COMMIT, ROLLBACK, or any implicit rollback).
     /// Unlike query_only, this is per-transaction: it resets automatically
     /// when the transaction ends, so it is safe to use for BEGIN READ ONLY.
-    pub(super) tx_read_only: AtomicBool,
+    pub(super) tx_read_only: CompiledFlag,
     pub(super) vdbe_trace: AtomicBool,
     /// If enabled, the UPDATE/DELETE statements must have a WHERE clause
-    pub(super) dml_require_where: AtomicBool,
+    pub(super) dml_require_where: CompiledFlag,
     /// PRAGMA count_changes: when ON, each INSERT, UPDATE and DELETE returns
     /// one row with the number of rows it changed.
-    pub(super) count_changes: AtomicBool,
+    pub(super) count_changes: CompiledFlag,
     /// PRAGMA fts_merge_threshold: number of visible FTS index segments a
     /// statement flush may leave behind before the write path merges them.
     /// 0 disables write-path merging.
     pub(super) fts_merge_threshold: AtomicI64,
     /// SQLite DQS misfeature: when ON (default), unresolved double-quoted identifiers
     /// in DML statements fall back to string literals instead of raising an error.
-    pub(super) dqs_dml: AtomicBool,
+    pub(super) dqs_dml: CompiledFlag,
     /// Deprecated pragma: when ON, column names include table prefix (TABLE.COLUMN)
-    pub(super) full_column_names: AtomicBool,
+    pub(super) full_column_names: CompiledFlag,
     /// Deprecated pragma: when ON (default), column refs use just the column name
-    pub(super) short_column_names: AtomicBool,
+    pub(super) short_column_names: CompiledFlag,
     /// Simulator-only planner control used by the differential fuzzer.
     #[cfg(feature = "simulator")]
     pub(super) subquery_unnesting_mode: AtomicSubqueryUnnestingMode,
@@ -576,12 +615,12 @@ pub struct Connection {
     /// Whether this is an internal connection used for MVCC bootstrap
     pub(super) is_mvcc_bootstrap_connection: AtomicBool,
     /// Whether pragma foreign_keys=ON for this connection
-    pub(super) fk_pragma: AtomicBool,
+    pub(super) fk_pragma: CompiledFlag,
     /// The namespace whose objects this connection is dropping one statement
     /// at a time.
     pub(super) namespace_being_dropped: RwLock<Option<NamespaceId>>,
     /// Whether pragma defer_foreign_keys=ON for this connection
-    pub(super) defer_fk_pragma: AtomicBool,
+    pub(super) defer_fk_pragma: CompiledFlag,
     pub(crate) fk_deferred_violations: AtomicIsize,
     /// Whether non-TEMP triggers fire for statements prepared on this
     /// connection. TEMP triggers always fire, matching SQLite's
@@ -589,12 +628,12 @@ pub struct Connection {
     /// client must not be able to turn off triggers a database relies on
     /// for its own rules. Only a Rust API caller (the sync engine's row
     /// replay) can set it.
-    pub(super) triggers_enabled: AtomicBool,
+    pub(super) triggers_enabled: CompiledFlag,
     /// Whether INSERT and UPDATE statements prepared on this connection write
     /// the values they are given to custom-type columns as stored values,
     /// without ENCODE. Set only on the connection VACUUM builds its copy of
     /// the database with, like SQLite's `DBFLAG_Vacuum`.
-    pub(super) writes_stored_values: AtomicBool,
+    pub(super) writes_stored_values: CompiledFlag,
     /// Number of active top-level write statements on this connection.
     ///
     /// This is currently only 0 or 1. We return Busy instead of allowing a
@@ -627,8 +666,8 @@ pub struct Connection {
     /// Prevents root statements and explicit checkpoints from overlapping on this connection.
     pub(crate) statement_activity: Arc<Mutex<StatementActivity>>,
     /// Whether pragma ignore_check_constraints=ON for this connection
-    pub(super) check_constraints_pragma: AtomicBool,
-    pub(super) automatic_index_pragma: AtomicBool,
+    pub(super) check_constraints_pragma: CompiledFlag,
+    pub(super) automatic_index_pragma: CompiledFlag,
     /// Track when each virtual table instance is currently in transaction.
     pub(crate) vtab_txn_states: RwLock<HashSet<u64>>,
     /// One prepared cursor per index-method attachment touched by the active
@@ -650,9 +689,8 @@ pub struct Connection {
     /// Generation counter bumped whenever any setting that affects PrepareContext
     /// changes. Allows prepared statements to cheaply detect when they need to be
     /// reprepared (single u64 comparison instead of rebuilding the full context).
-    /// IMPORTANT: this is a bit of a regression landmine because the generation
-    /// MUST be incremented whenever any setting that affects PrepareContext changes,
-    /// and this is not currently centralized; each setter bumps the generation individually.
+    /// A boolean setting is a `CompiledFlag`, whose only setter increments the
+    /// counter. The setter of a setting of another type must increment it.
     pub(crate) prepare_context_generation: AtomicU64,
     /// Per-connection last-returned value for each sequence (for currval()),
     /// by the database and normalized name of the sequence.
@@ -1711,12 +1749,11 @@ impl Connection {
     }
 
     pub fn set_foreign_keys_enabled(&self, enable: bool) {
-        self.fk_pragma.store(enable, Ordering::Release);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::ForeignKeys, enable);
     }
 
     pub fn foreign_keys_enabled(&self) -> bool {
-        self.fk_pragma.load(Ordering::Acquire)
+        self.fk_pragma.get()
     }
 
     /// Names the namespace whose objects the statements prepared from now on
@@ -1736,55 +1773,41 @@ impl Connection {
     /// `SQLITE_DBCONFIG_ENABLE_TRIGGER` rule). Already-prepared statements are
     /// unaffected until they are reprepared.
     pub fn set_triggers_enabled(&self, enable: bool) {
-        self.triggers_enabled.store(enable, Ordering::Release);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::TriggersEnabled, enable);
     }
 
     pub fn triggers_enabled(&self) -> bool {
-        self.triggers_enabled.load(Ordering::Acquire)
+        self.triggers_enabled.get()
     }
 
     pub(crate) fn set_writes_stored_values(&self, enable: bool) {
-        self.writes_stored_values.store(enable, Ordering::Release);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::WritesStoredValues, enable);
     }
 
     pub(crate) fn writes_stored_values(&self) -> bool {
-        self.writes_stored_values.load(Ordering::Acquire)
+        self.writes_stored_values.get()
     }
 
     /// Like SQLite, turning the pragma off also drops every counted foreign
     /// key violation, including those of DEFERRABLE INITIALLY DEFERRED keys.
     pub fn set_defer_foreign_keys(&self, enable: bool) {
-        if self.defer_fk_pragma.swap(enable, Ordering::AcqRel) != enable {
-            self.bump_prepare_context_generation();
-        }
-        if !enable {
-            self.clear_deferred_foreign_key_violations();
-        }
+        self.set_compiled_flag(CompiledSetting::DeferForeignKeys, enable);
     }
 
     pub fn defer_foreign_keys(&self) -> bool {
-        self.defer_fk_pragma.load(Ordering::Acquire)
+        self.defer_fk_pragma.get()
     }
 
     pub fn set_check_constraints_ignored(&self, ignore: bool) {
-        self.check_constraints_pragma
-            .store(ignore, Ordering::Release);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::IgnoreCheckConstraints, ignore);
     }
 
     pub fn check_constraints_ignored(&self) -> bool {
-        self.check_constraints_pragma.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn set_automatic_index(&self, enable: bool) {
-        self.automatic_index_pragma.store(enable, Ordering::Release);
-        self.bump_prepare_context_generation();
+        self.check_constraints_pragma.get()
     }
 
     pub(crate) fn automatic_index(&self) -> bool {
-        self.automatic_index_pragma.load(Ordering::Acquire)
+        self.automatic_index_pragma.get()
     }
 
     pub(crate) fn clear_deferred_foreign_key_violations(&self) -> isize {
@@ -2660,7 +2683,7 @@ impl Connection {
     }
 
     pub fn is_query_only(&self) -> bool {
-        self.query_only.load(Ordering::SeqCst)
+        self.query_only.get()
     }
 
     pub fn get_database_canonical_path(&self) -> String {
@@ -3600,18 +3623,15 @@ impl Connection {
     }
 
     pub fn set_query_only(&self, value: bool) {
-        self.query_only.store(value, Ordering::SeqCst);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::QueryOnly, value);
     }
 
     pub fn is_tx_read_only(&self) -> bool {
-        self.tx_read_only.load(Ordering::Relaxed)
+        self.tx_read_only.get()
     }
 
     pub fn set_tx_read_only(&self, value: bool) {
-        if self.tx_read_only.swap(value, Ordering::Relaxed) != value {
-            self.bump_prepare_context_generation();
-        }
+        self.set_compiled_flag(CompiledSetting::TxReadOnly, value);
     }
 
     pub fn set_vdbe_trace(&self, value: bool) {
@@ -3623,7 +3643,7 @@ impl Connection {
     }
 
     pub fn get_dml_require_where(&self) -> bool {
-        self.dml_require_where.load(Ordering::SeqCst)
+        self.dml_require_where.get()
     }
 
     pub fn get_fts_merge_threshold(&self) -> i64 {
@@ -3635,42 +3655,94 @@ impl Connection {
     }
 
     pub fn set_dml_require_where(&self, value: bool) {
-        self.dml_require_where.store(value, Ordering::SeqCst);
+        self.set_compiled_flag(CompiledSetting::RequireWhere, value);
     }
 
     pub fn get_count_changes(&self) -> bool {
-        self.count_changes.load(Ordering::SeqCst)
+        self.count_changes.get()
     }
 
     pub fn set_count_changes(&self, value: bool) {
-        self.count_changes.store(value, Ordering::SeqCst);
+        self.set_compiled_flag(CompiledSetting::CountChanges, value);
     }
 
     pub fn get_dqs_dml(&self) -> bool {
-        self.dqs_dml.load(Ordering::SeqCst)
+        self.dqs_dml.get()
     }
 
     pub fn set_dqs_dml(&self, value: bool) {
-        self.dqs_dml.store(value, Ordering::SeqCst);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::DqsDml, value);
     }
 
     pub fn get_full_column_names(&self) -> bool {
-        self.full_column_names.load(Ordering::SeqCst)
+        self.full_column_names.get()
     }
 
     pub fn set_full_column_names(&self, value: bool) {
-        self.full_column_names.store(value, Ordering::SeqCst);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::FullColumnNames, value);
     }
 
     pub fn get_short_column_names(&self) -> bool {
-        self.short_column_names.load(Ordering::SeqCst)
+        self.short_column_names.get()
     }
 
     pub fn set_short_column_names(&self, value: bool) {
-        self.short_column_names.store(value, Ordering::SeqCst);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::ShortColumnNames, value);
+    }
+
+    /// Set a setting that the compiler reads, through the Rust API. A change
+    /// increments the prepare generation, so that a statement prepared with
+    /// the old value is prepared again before it runs.
+    fn set_compiled_flag(&self, setting: CompiledSetting, value: bool) {
+        if self.store_setting(setting, value) {
+            self.bump_prepare_context_generation();
+        }
+    }
+
+    /// Set a flag while the PRAGMA that changes it is prepared, and add the
+    /// `Expire` instruction to the program of the PRAGMA. As in SQLite,
+    /// statements prepared from now on see the new value, but a statement
+    /// that is already prepared keeps its program until the PRAGMA runs
+    /// `Expire`. Thus a PRAGMA that is prepared and not run does not change
+    /// the statements that were prepared before it.
+    pub(crate) fn set_pragma_flag(
+        &self,
+        program: &mut ProgramBuilder,
+        setting: CompiledSetting,
+        value: bool,
+    ) {
+        self.store_setting(setting, value);
+        program.emit_insn(Insn::Expire);
+    }
+
+    /// Store a compiled flag and do the side effects of its new value.
+    /// Returns whether the value changed.
+    fn store_setting(&self, setting: CompiledSetting, value: bool) -> bool {
+        let changed = self.compiled_flag(setting).0.swap(value, Ordering::AcqRel) != value;
+        if setting == CompiledSetting::DeferForeignKeys && !value {
+            // Like SQLite, turning the pragma off also drops every counted
+            // foreign key violation.
+            self.clear_deferred_foreign_key_violations();
+        }
+        changed
+    }
+
+    fn compiled_flag(&self, setting: CompiledSetting) -> &CompiledFlag {
+        match setting {
+            CompiledSetting::ForeignKeys => &self.fk_pragma,
+            CompiledSetting::DeferForeignKeys => &self.defer_fk_pragma,
+            CompiledSetting::IgnoreCheckConstraints => &self.check_constraints_pragma,
+            CompiledSetting::AutomaticIndex => &self.automatic_index_pragma,
+            CompiledSetting::QueryOnly => &self.query_only,
+            CompiledSetting::TxReadOnly => &self.tx_read_only,
+            CompiledSetting::RequireWhere => &self.dml_require_where,
+            CompiledSetting::CountChanges => &self.count_changes,
+            CompiledSetting::DqsDml => &self.dqs_dml,
+            CompiledSetting::FullColumnNames => &self.full_column_names,
+            CompiledSetting::ShortColumnNames => &self.short_column_names,
+            CompiledSetting::TriggersEnabled => &self.triggers_enabled,
+            CompiledSetting::WritesStoredValues => &self.writes_stored_values,
+        }
     }
 
     pub fn get_sync_mode(&self) -> SyncMode {

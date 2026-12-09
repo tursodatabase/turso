@@ -2529,10 +2529,10 @@ pub struct Program {
 ///
 /// # Adding New Fields
 ///
-/// If you add a new setting to `Connection` that affects statement compilation or execution,
-/// When adding a new connection setting that affects query compilation, you MUST call
-/// `bump_prepare_context_generation()` in its setter so that prepared statements know
-/// they need to be reprepared.
+/// A new boolean setting of `Connection` that affects statement compilation is a
+/// `CompiledFlag`, because its setter increments the generation. A setting of
+/// another type must call `bump_prepare_context_generation()` in its setter, so
+/// that prepared statements know they need to be reprepared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrepareContext {
     /// Identity check: the prepared statement must belong to the same database.

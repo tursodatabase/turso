@@ -1342,6 +1342,12 @@ pub enum Insn {
     /// `total_changes()` observe the just-completed statement without leaking into the next one.
     ResetCount,
 
+    /// Expire the prepared statements of the connection, as SQLite's
+    /// `OP_Expire` with P1 = 0 does. A statement that was prepared before
+    /// prepares again before its next run. A PRAGMA that changes a compiled
+    /// flag of the connection runs it.
+    Expire,
+
     /// Write the number of rows the current statement has changed so far into a register.
     /// Emitted at the end of INSERT/UPDATE/DELETE programs when PRAGMA count_changes is on,
     /// followed by a ResultRow that returns the count to the caller.
@@ -2635,6 +2641,7 @@ impl InsnVariants {
             InsnVariants::Integer => execute::op_integer,
             InsnVariants::Program => execute::op_program,
             InsnVariants::ResetCount => execute::op_reset_count,
+            InsnVariants::Expire => execute::op_expire,
             InsnVariants::ChangeCount => execute::op_change_count,
             InsnVariants::Real => execute::op_real,
             InsnVariants::RealAffinity => execute::op_real_affinity,
