@@ -6532,10 +6532,11 @@ impl PostgreSQLTranslator {
     /// The match lists each kind of node, so that a new kind must be put in
     /// one of the two groups.
     ///
-    /// FIXME(pg-stored-sql): a view, an index and a table that ALTER rebuilds
-    /// store SQL that is written from the tree (ast/fmt.rs), which writes no
-    /// parentheses that the tree does not hold. When the PostgreSQL frontend
-    /// stores PostgreSQL text, the parentheses are not needed for those.
+    /// FIXME(pg-stored-sql): ALTER TABLE RENAME, a CREATE TABLE with a serial
+    /// column, and a view or ALTER TABLE whose names the engine binds, store
+    /// SQL that is written from the tree (ast/fmt.rs), which writes no
+    /// parentheses that the tree does not hold. When these store PostgreSQL
+    /// text, the parentheses are not needed.
     fn translate_operand(&self, node: &pg_query::protobuf::Node) -> Result<ast::Expr, ParseError> {
         let expr = self.translate_expr(node)?;
         Ok(match expr {
