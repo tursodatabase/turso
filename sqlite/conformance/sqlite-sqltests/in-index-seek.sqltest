@@ -1750,3 +1750,69 @@ expect {
     4|1|0|SCAN keys
     11|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=?)
 }
+
+# The seek key holds a range on the key column after an IN column.
+@setup in_key_pk4
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-range-after-in {
+    EXPLAIN QUERY PLAN SELECT d FROM pk4 WHERE a = 'x' AND b IN ('p', 'r') AND c > 'c2';
+}
+expect {
+    1|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=? AND c>?)
+}
+
+# The seek key holds two range bounds on the key column after an IN column.
+@setup in_key_pk4
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-between-after-in {
+    EXPLAIN QUERY PLAN SELECT d FROM pk4 WHERE a = 'y' AND b IN ('q', 'r') AND c BETWEEN 'c2' AND 'c3';
+}
+expect {
+    1|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=? AND c>=? AND c<=?)
+}
+
+# A range on a DESC key column after an IN on the first key column.
+@setup in_key_desc
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-range-on-desc-column-after-in {
+    EXPLAIN QUERY PLAN SELECT id FROM ds WHERE a IN (1, 2) AND b < 3;
+}
+expect {
+    1|0|0|SEARCH ds USING COVERING INDEX ds_abc (a=? AND b<?)
+}
+
+# Ranges on a DESC key column and on the column after it, with IN lists.
+@setup in_key_desc
+test in-key-range-on-desc-column-after-in {
+    SELECT id FROM ds WHERE a IN (1, 2) AND b < 3 ORDER BY id;
+    SELECT id FROM ds WHERE a IN (2, 1) AND b IN (1, 2) AND c >= 20 ORDER BY id;
+    SELECT id FROM ds WHERE a IN (1, NULL) AND b IN (4, 1, 3) AND c BETWEEN 11 AND 49 ORDER BY id;
+}
+expect {
+    1
+    2
+    4
+    5
+    7
+    2
+    4
+    5
+    3
+    7
+}
+
+# A NULL range bound after an IN column matches no row.
+@setup in_key_desc
+test in-key-null-range-bound-after-in {
+    SELECT count(*) FROM ds WHERE a IN (1, 2) AND b < NULL;
+    SELECT count(*) FROM ds WHERE a IN (1, 2) AND b > NULL;
+    SELECT count(*) FROM ds WHERE a IN (1, 2) AND b IN (1, 2) AND c BETWEEN NULL AND 49;
+    SELECT count(*) FROM ds WHERE a IN (1, 2) AND b IN (1, 2) AND c BETWEEN 11 AND NULL;
+    SELECT id FROM ds WHERE a IN (1, 2) AND b IN (1, 2) AND c >= 11 AND c < NULL ORDER BY id;
+}
+expect {
+    0
+    0
+    0
+    0
+}
