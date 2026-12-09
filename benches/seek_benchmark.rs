@@ -186,7 +186,7 @@ fn in_subquery_after_eq_prefix(bencher: Bencher) {
         &[
             "LIST SUBQUERY 1",
             "SCAN keys",
-            "SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=?)",
+            "SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=? AND c=?)",
         ],
         IN_VALUES,
         |n| vec![pk4_a(n, 0), pk4_b(n, 0)],

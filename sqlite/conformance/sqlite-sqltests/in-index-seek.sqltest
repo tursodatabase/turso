@@ -1701,3 +1701,52 @@ test in-key-analyze-key-cut-before-second-in {
 expect {
     40|39360
 }
+
+# IN subquery values that are equal under the NOCASE collation of the key
+# column give each row once.
+@setup in_key_collate
+test in-key-subquery-nocase-duplicates {
+    SELECT id FROM co WHERE a = 1 AND b IN (SELECT 'abc' UNION ALL SELECT 'ABC' UNION ALL SELECT 'def') ORDER BY id;
+}
+expect {
+    1
+    2
+    3
+}
+
+# The seek key holds an IN subquery column after an equality prefix.
+@setup in_key_pk4
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-subquery-after-eq-prefix {
+    EXPLAIN QUERY PLAN SELECT d FROM pk4 WHERE a = 'x' AND b = 'p' AND c IN (SELECT c FROM keys);
+}
+expect {
+    1|0|0|LIST SUBQUERY 1
+    4|1|0|SCAN keys
+    11|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=? AND c=?)
+}
+
+# The seek key holds an IN subquery on the first key column and an equality
+# after it.
+@setup in_key_pk4
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-subquery-first-column {
+    EXPLAIN QUERY PLAN SELECT d FROM pk4 WHERE a IN (SELECT c FROM keys) AND b = 'p';
+}
+expect {
+    1|0|0|LIST SUBQUERY 1
+    4|1|0|SCAN keys
+    11|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=?)
+}
+
+# An IN subquery column gives the order of that column.
+@setup in_key_pk4
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-order-by-in-subquery-column {
+    EXPLAIN QUERY PLAN SELECT d FROM pk4 WHERE a = 'x' AND b IN (SELECT c FROM keys) ORDER BY b, c;
+}
+expect {
+    1|0|0|LIST SUBQUERY 1
+    4|1|0|SCAN keys
+    11|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=?)
+}
