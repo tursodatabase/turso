@@ -517,3 +517,11 @@ test timestamptz-operator-functions-in-a-generated-column-are-not-immutable {
 expect error {
     generation expression is not immutable
 }
+
+test interval-functions-give-an-interval {
+    SELECT (justify_days(interval '35 days') + interval '1 day')::text, (justify_hours(interval '25 hours') * 2)::text,
+           (justify_interval(interval '1 month -1 hour') - interval '1 hour')::text, (make_interval(1, 2) + interval '1 day')::text;
+}
+expect {
+    1 mon 6 days|2 days 02:00:00|29 days 22:00:00|1 year 2 mons 1 day
+}
