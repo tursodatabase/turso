@@ -53,7 +53,7 @@ use crate::Value;
 use crate::{io::FileSyncType, io_yield_one, return_if_io};
 use crate::{
     turso_assert, turso_assert_eq, turso_assert_less_than, turso_assert_reachable,
-    turso_debug_assert,
+    turso_assert_unreachable, turso_debug_assert,
 };
 use crate::{Connection, Pager, SyncMode};
 use rustc_hash::FxHashMap as HashMap;
@@ -4767,8 +4767,7 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// [`Self::index_rows_epoch`].
     table_rows_epoch: AtomicU64,
     txs: SkipMap<TxID, Transaction<A>, BasicComparator, A>,
-    /// Final state for removed transactions. Readers may still race with stale TxID
-    /// references in row versions after a transaction is removed from `txs`.
+    /// Commit state of writers removed from `txs`, until `drop_unused_row_versions` prunes it.
     finalized_tx_states: SkipMap<TxID, TransactionState, BasicComparator, A>,
     /// Allocator backing every skiplist in this store, including lazily
     /// created per-index maps in `index_rows`.
@@ -7045,10 +7044,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             // `finalized_tx_states` before it leaves `txs`. Other transactions'
             // commit validation (`check_version_conflicts`) and visibility
             // checks (`is_end_visible`) look a tombstone's TxID marker up in
-            // `txs` first and `finalized_tx_states` second; a writer absent
-            // from both is treated as "no conflict" / "visible", so reordering
-            // the insert above after this remove would let a conflicting
-            // commit through instead of returning WriteWriteConflict.
+            // `txs` first and `finalized_tx_states` second. Commit validation
+            // treats a writer absent from both as "no conflict", and the
+            // visibility checks fail on it, so reordering the insert above
+            // after this remove would let a conflicting commit through or
+            // crash a read.
             turso_assert!(
                 !matches!(tx.state.load(), TransactionState::Committed(_))
                     || tx.write_set.lock().is_empty()
@@ -11533,10 +11533,15 @@ fn is_begin_visible<A: ConcurrentAllocator>(
                         );
                     }
                     None => {
-                        // Transaction was removed from the map after converting its TxID refs
-                        // to Timestamps. The begin field should have been updated but we still
-                        // see the stale TxID. Conservative fallback.
-                        false
+                        // Commit and rollback rewrite every marker of a transaction under the
+                        // chain lock before it leaves `txs`, and GC prunes only the finalized
+                        // states of transactions that left `txs`. The caller holds the chain
+                        // lock, so a marker it sees names a transaction that one of the two
+                        // maps still holds.
+                        turso_assert_unreachable!(
+                            "is_begin_visible: TxID marker names a transaction that is in neither txs nor the finalized cache",
+                            { "tx_id": rv_begin }
+                        );
                     }
                 },
             };
@@ -11603,9 +11608,11 @@ fn is_end_visible<A: ConcurrentAllocator>(
                         );
                     }
                     None => {
-                        // Transaction was removed after converting its TxID refs to Timestamps.
-                        // The end field should have been updated. Conservative fallback.
-                        true
+                        // See the same case in `is_begin_visible`.
+                        turso_assert_unreachable!(
+                            "is_end_visible: TxID marker names a transaction that is in neither txs nor the finalized cache",
+                            { "tx_id": rv_end }
+                        );
                     }
                 },
             };
