@@ -288,6 +288,33 @@ expect {
     11
 }
 
+test a-subscript-of-a-column-declared-with-more-dimensions-is-an-element {
+    CREATE TABLE t (a int[][]);
+    INSERT INTO t VALUES ('{1,2}');
+    SELECT a[1] + 1, coalesce(a[1], 0) FROM t;
+}
+expect {
+    2|1
+}
+
+test a-text-subscript-of-a-column-declared-with-more-dimensions-is-text {
+    CREATE TABLE t (a text[][]);
+    INSERT INTO t VALUES ('{a,b}');
+    SELECT a[1] || 'x' FROM t;
+}
+expect {
+    ax
+}
+
+test a-bytea-element-of-a-column-declared-with-more-dimensions-is-not-an-array {
+    CREATE TABLE t (a bytea[][]);
+    INSERT INTO t VALUES (ARRAY['\x0209'::bytea]);
+    SELECT a[1] FROM t;
+}
+expect {
+    \\x0209
+}
+
 test create-table-as-keeps-the-array-type-of-a-column {
     CREATE TABLE t AS SELECT ARRAY['01','2'] a;
     SELECT a, a[1], ARRAY[a], array_append(a, '03') FROM t;

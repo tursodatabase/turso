@@ -38,3 +38,9 @@ expect {
     {1,2}|{1,2}
 }
 
+test a-subscript-of-a-float8-array-has-the-type-of-its-elements {
+    SELECT ('{{repeat:1:{}}{1,2},{3,4}}'::float8[])[1][2];
+}
+expect {
+    2
+}

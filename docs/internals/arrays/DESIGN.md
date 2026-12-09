@@ -172,6 +172,9 @@ bytes of its elements.
 - `array_length`, `array_lower` and `array_upper` read the bounds of a dimension
   from the dimensions the array stores, and a dimension the array does not have
   is NULL. `cardinality` counts the leaves of the value.
+- A subscript has the type of the element, whatever the dimensions of the array
+  are declared to be, as in PostgreSQL, whose array types have no dimensions. A
+  column declared `integer[][]` that holds `{1,2}` gives an integer for `a[1]`.
 
 ## Comparison, ordering and hashing
 
