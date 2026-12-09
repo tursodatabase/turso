@@ -384,6 +384,7 @@ impl Operation {
     /// Called when an operation finishes execution.
     /// Applies state changes based on operation type and result.
     pub fn finish_op(&self, ctx: &mut OpContext, result: &OpResult) {
+        ctx.stats.record_op_result(self, result);
         self.apply_state_changes(ctx.sim_state, ctx.stats, ctx.rng, result);
     }
 

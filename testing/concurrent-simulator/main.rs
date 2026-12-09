@@ -7,6 +7,7 @@ use clap::{
 };
 use rand::{Rng, RngCore};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+use turso_core::IsolationLevel;
 #[cfg(all(any(unix, target_os = "windows"), target_pointer_width = "64"))]
 use turso_whopper::multiprocess::{MultiprocessOpts, MultiprocessWhopper};
 use turso_whopper::{
@@ -77,6 +78,11 @@ struct Args {
     /// fire during the run.
     #[arg(long)]
     mvcc_checkpoint_threshold: Option<i64>,
+    /// Isolation level of the BEGIN CONCURRENT transactions: snapshot or serializable
+    /// (requires --enable-mvcc). Each connection runs `PRAGMA default_transaction_isolation`
+    /// with this level. If you do not give it, the transactions use the engine default, snapshot.
+    #[arg(long, value_parser = parse_isolation_level)]
+    transaction_isolation: Option<IsolationLevel>,
     /// Enable database encryption
     #[arg(long)]
     enable_encryption: bool,
@@ -165,17 +171,7 @@ fn main() -> anyhow::Result<()> {
             rng.next_u64()
         });
 
-    if args.enable_experimental_mvcc_passive_checkpoint && !args.enable_mvcc {
-        return Err(anyhow::anyhow!(
-            "--enable-experimental-mvcc-passive-checkpoint requires --enable-mvcc"
-        ));
-    }
-
-    if args.mvcc_checkpoint_threshold.is_some() && !args.enable_mvcc {
-        return Err(anyhow::anyhow!(
-            "--mvcc-checkpoint-threshold requires --enable-mvcc"
-        ));
-    }
+    check_mvcc_flags(&args)?;
 
     println!("mode = {}", args.mode);
     println!("seed = {seed}");
@@ -191,6 +187,32 @@ fn main() -> anyhow::Result<()> {
     }
 
     run_inprocess(&args, seed, swarm.as_ref())
+}
+
+/// Refuses the flags that change MVCC settings when MVCC is off.
+fn check_mvcc_flags(args: &Args) -> anyhow::Result<()> {
+    if args.enable_mvcc {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        !args.enable_experimental_mvcc_passive_checkpoint,
+        "--enable-experimental-mvcc-passive-checkpoint requires --enable-mvcc"
+    );
+    anyhow::ensure!(
+        args.mvcc_checkpoint_threshold.is_none(),
+        "--mvcc-checkpoint-threshold requires --enable-mvcc"
+    );
+    anyhow::ensure!(
+        args.transaction_isolation.is_none(),
+        "--transaction-isolation requires --enable-mvcc: it sets the isolation level of \
+         BEGIN CONCURRENT transactions, which only MVCC has"
+    );
+    Ok(())
+}
+
+fn parse_isolation_level(name: &str) -> Result<IsolationLevel, String> {
+    IsolationLevel::parse(name.as_bytes())
+        .ok_or_else(|| format!("unknown isolation level {name:?}: use snapshot or serializable"))
 }
 
 /// Gives each setting that the command line leaves unset the value that the swarm picks
@@ -470,6 +492,12 @@ fn run_inprocess(args: &Args, seed: u64, swarm: Option<&SwarmConfig>) -> anyhow:
         );
     }
 
+    let stats = &whopper.stats;
+    println!(
+        "\n{} commits; failed statements: {} write-write conflicts, {} read-write conflicts, {} other errors",
+        stats.commits, stats.write_write_conflicts, stats.read_write_conflicts, stats.other_errors
+    );
+
     if args.elle.is_some() {
         println!("\nElle history exported to: {}", args.elle_output);
     }
@@ -678,6 +706,7 @@ fn build_inprocess_opts(
             opts.disable_mvcc_auto_checkpoint = false;
             opts.mvcc_checkpoint_threshold = Some(threshold);
         }
+        opts.transaction_isolation = args.transaction_isolation;
         return Ok(opts);
     }
     let mut base_opts = match args.mode.as_str() {
@@ -707,6 +736,7 @@ fn build_inprocess_opts(
         .with_enable_mvcc(args.enable_mvcc || is_schema_clone_fault_mode(&args.mode))
         .with_experimental_mvcc_passive_checkpoint(args.enable_experimental_mvcc_passive_checkpoint)
         .with_mvcc_checkpoint_threshold(args.mvcc_checkpoint_threshold)
+        .with_transaction_isolation(args.transaction_isolation)
         .with_enable_encryption(args.enable_encryption)
         .with_elle_tables(elle_tables)
         .with_workloads(workloads)
@@ -818,6 +848,32 @@ mod tests {
                 assert_eq!(opts.chaotic_profiles.len(), 1);
             }
         }
+    }
+
+    #[test]
+    fn transaction_isolation_requires_mvcc() {
+        let mut arguments = vec![
+            "whopper",
+            "--elle",
+            "rw-register",
+            "--transaction-isolation",
+            "serializable",
+        ];
+        let args = Args::parse_from(&arguments);
+        assert!(check_mvcc_flags(&args).is_err());
+
+        arguments.push("--enable-mvcc");
+        let args = Args::parse_from(&arguments);
+        check_mvcc_flags(&args).unwrap();
+        let opts = build_inprocess_opts(&args, 811, None).unwrap();
+        assert_eq!(
+            opts.transaction_isolation,
+            Some(IsolationLevel::Serializable)
+        );
+
+        let args = Args::parse_from(["whopper", "--enable-mvcc"]);
+        let opts = build_inprocess_opts(&args, 811, None).unwrap();
+        assert_eq!(opts.transaction_isolation, None);
     }
 
     #[test]
